@@ -584,7 +584,7 @@ fn progress_fill_reaches_the_node_through_the_access_trait() {
         )],
     );
     let index = doc.document.node_by_id("row").expect("row index");
-    let tint = UiColor::from_rgb(0x0078d7, 0x80);
+    let tint = UiColor::from_rgb(0x0000_78d7, 0x80);
     doc.progress_fill(
         "row",
         Some(UiProgress {

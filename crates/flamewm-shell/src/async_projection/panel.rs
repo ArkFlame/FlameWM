@@ -103,7 +103,7 @@ pub fn project_panel_for_changed_reporting(
 /// `task_icon_device_px` (`projection::task_icon_px`), i.e.
 /// `runtime::panel_ui_scale` of the output's `shell_scale_percent`
 /// (unsupported percents fall back to 100% there, as they do for task icons).
-/// `None` (no output in view) is 100%. Carried in `TrayState` so a HiDPI
+/// `None` (no output in view) is 100%. Carried in `TrayState` so a `HiDPI`
 /// scale change redraws the Wi-Fi glyph at device size instead of letting
 /// the retained key mask it behind an unchanged CSS-size raster.
 #[must_use]
@@ -266,6 +266,7 @@ fn pager_cells_key(
 /// `retained` holds the state this document last received. An equal state
 /// means every tray node already holds its value, so the pass writes nothing.
 /// The retained state is dropped before the writes, so a failed pass is never trusted.
+#[cfg(test)]
 pub(crate) fn project_status_tray_async(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,

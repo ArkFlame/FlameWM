@@ -67,7 +67,6 @@ fn wall_clock_jumped(now: Instant, now_epoch_ms: u64) -> bool {
 /// string, and the new zone's next offset change (for example its DST transition) is
 /// caught here. The first sample never reports a change, matching `wall_clock_jumped`.
 fn zone_offset_changed(now: &chrono::DateTime<Local>) -> bool {
-    use chrono::Offset as _;
     let offset = now.offset().local_minus_utc();
     CLOCK_ZONE_OFFSET.with(|sample| {
         let previous = sample.replace(Some(offset));
@@ -99,7 +98,7 @@ fn minute_chain_arm(
     handle: &flamewm_reactor::ReactorHandle,
     due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let (live, last) = MINUTE_CHAIN.with(|chain| chain.get());
+    let (live, last) = MINUTE_CHAIN.with(std::cell::Cell::get);
     if live != 0 {
         return;
     }
@@ -307,7 +306,7 @@ impl ShellLoop {
                 match self.surfaces.close_context_menu(runtime) {
                     Ok(()) => self.context_menu = None,
                     Err(error) => {
-                        eprintln!("flamewm-shell: tray menu close over game failed: {error:?}")
+                        eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
                     }
                 }
             }
@@ -348,8 +347,6 @@ impl ShellLoop {
         let mut local_now = Local::now();
         let mut now_instant = Instant::now();
         for _ in 0..2 {
-            use chrono::Offset as _;
-
             let bracket = Local::now();
             // DST audit (E347): `timestamp_millis` is the absolute epoch and is
             // offset-independent, so a spring-forward/fall-back between the two

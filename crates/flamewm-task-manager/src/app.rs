@@ -656,7 +656,7 @@ impl Application {
             if std::mem::take(&mut self.metrics_dirty) {
                 self.paint_metrics(doc)?;
             }
-            let dirty = std::mem::replace(&mut self.graphs_dirty, [false; 3]);
+            let dirty = std::mem::take(&mut self.graphs_dirty);
             if dirty.iter().any(|&card| card) {
                 self.paint_graphs(doc, dirty)?;
             }
@@ -814,13 +814,12 @@ impl Application {
                 5.0,
             )?;
         }
-        if let Some(value) = self
-            .metrics_text
-            .net_total
-            .render(&(snapshot.net_rx + snapshot.net_tx).to_bits(), |text| {
-                rate_into(text, snapshot.net_rx + snapshot.net_tx)
-            })
-        {
+        if let Some(value) = self.metrics_text.net_total.render(
+            &(snapshot.net_rx + snapshot.net_tx).to_bits(),
+            |text| {
+                rate_into(text, snapshot.net_rx + snapshot.net_tx);
+            },
+        ) {
             doc.text_ref("net-value", value)?;
         }
         if let Some(value) = self
@@ -1260,12 +1259,16 @@ impl Application {
         self.hits_dirty = true;
         self.first = 0;
         self.ensure_hits();
-        if let Some(index) = self.selected.and_then(|identity| {
-            self.hits.iter().position(|&i| {
-                let process = &self.snapshot.processes[i];
-                (process.pid, process.start) == identity
+        if self
+            .selected
+            .and_then(|identity| {
+                self.hits.iter().position(|&i| {
+                    let process = &self.snapshot.processes[i];
+                    (process.pid, process.start) == identity
+                })
             })
-        }) {
+            .is_some()
+        {
             self.reveal_key(self.selected.unwrap_or_default());
         }
     }
@@ -1568,13 +1571,9 @@ impl Application {
         };
         self.context = true;
         self.confirm = None;
-        let (width, height) = self.window;
+        let height = self.window.1;
         let y = LIST_TOP as f32 + position.saturating_sub(self.first) as f32 * ROW_HEIGHT as f32;
-        doc.position(
-            "context",
-            5.0_f32.min(width - MENU_WIDTH).max(5.0),
-            y.min(height - MENU_HEIGHT).max(5.0),
-        )
+        doc.position("context", 5.0_f32, y.min(height - MENU_HEIGHT).max(5.0))
     }
 }
 /// Writes one row-cell element id into the reused buffer: no `format!` per cell per paint.

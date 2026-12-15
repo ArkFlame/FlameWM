@@ -168,7 +168,7 @@ fn outside_press_dismisses_the_entry_menu_and_inside_press_keeps_it() {
     )
     .expect("outside press");
     assert!(menu.is_none());
-    assert!(rects.is_empty());
+    assert_eq!(rects, Vec::<Rect>::new());
     assert!(!doc.visible.contains_key("desktop-entry-menu"));
 }
 

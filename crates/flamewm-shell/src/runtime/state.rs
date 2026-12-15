@@ -182,14 +182,13 @@ impl ShellRuntime {
             }
             set
         };
-        let changed = ChangedDomains {
+        ChangedDomains {
             windows: take(&mut self.dirty.windows, DomainKind::Windows),
             workspaces: take(&mut self.dirty.workspaces, DomainKind::Workspaces),
             panels: take(&mut self.dirty.panels, DomainKind::Panels),
             system: take(&mut self.dirty.system, DomainKind::System),
             applications: take(&mut self.dirty.applications, DomainKind::Applications),
-        };
-        changed
+        }
     }
 
     /// Compatibility name for callers that only consume applied snapshots.

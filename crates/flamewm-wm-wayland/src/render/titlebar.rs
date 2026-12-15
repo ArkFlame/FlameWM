@@ -226,7 +226,7 @@ impl ChromeBuffer {
         let mut damage: Option<Rectangle<i32, Buffer>> = None;
         let _ = ctx.draw(|mem| {
             damage = repaint_feedback_into(mem, w, h, rounded, previous, feedback, &slots);
-            Ok::<_, std::convert::Infallible>(damage.iter().cloned().collect())
+            Ok::<_, std::convert::Infallible>(damage.iter().copied().collect())
         });
         drop(ctx);
         self.feedback = feedback;
@@ -687,9 +687,7 @@ impl Decorations {
             return None;
         }
         // No capture means no backdrop to draw: check before compiling/cloning the clip program.
-        if self.desktop.is_none() {
-            return None;
-        }
+        self.desktop.as_ref()?;
         let program = self.clip_program(renderer)?;
         let desktop = self.desktop.as_ref()?;
         let generation = desktop.generation;
@@ -1195,7 +1193,7 @@ pub(super) fn chrome_pixels_over(
 /// first, so a reused buffer yields the same bytes as [`chrome_pixels_over`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn chrome_pixels_into(
-    mut out: &mut [u8],
+    out: &mut [u8],
     width: i32,
     active: bool,
     maximized: bool,
@@ -1207,10 +1205,10 @@ pub(super) fn chrome_pixels_into(
     let w = width.max(1).min(32767) as usize;
     let h = TITLEBAR_HEIGHT as usize;
     out.fill(0);
-    paint_background(&mut out, w, h, rounded, backdrop, 0, w as i32);
+    paint_background(out, w, h, rounded, backdrop, 0, w as i32);
     for slot in control_slots(width, maximized) {
         chrome_buttons::paint_control(
-            &mut out,
+            out,
             w,
             h,
             (slot.x0, slot.x1),
@@ -1248,7 +1246,7 @@ pub(super) fn chrome_pixels_into(
                 // Never paint into the controls strip, whatever the glyph overhang.
                 if gx < right_occupied {
                     let a = (u32::from(*coverage) * u32::from(alpha) / 255) as u8;
-                    put(&mut out, w, h, gx, gy, ink_rgb, a);
+                    put(out, w, h, gx, gy, ink_rgb, a);
                 }
             }
             pen += glyph.advance;
@@ -1266,7 +1264,7 @@ pub(super) fn chrome_pixels_into(
                 for x in 0..5 {
                     if row & (1 << (4 - x)) != 0 {
                         put(
-                            &mut out,
+                            out,
                             w,
                             h,
                             start_x + i as i32 * 6 + x,

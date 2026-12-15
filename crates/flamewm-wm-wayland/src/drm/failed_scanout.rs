@@ -72,21 +72,21 @@ impl FailedScanoutCache {
         }
         self.refused.push((key, now));
 
-        let index = match self.budgets.iter().position(|b| b.surface == key.surface) {
-            Some(index) => index,
-            None => {
-                if self.budgets.len() == CAPACITY {
-                    let evict = eviction_index(&self.budgets);
-                    self.budgets.remove(evict);
-                }
-                self.budgets.push(SurfaceBudget {
-                    surface: key.surface,
-                    window_start: now,
-                    failures: 0,
-                    backed_off: false,
-                });
-                self.budgets.len() - 1
+        let index = if let Some(index) = self.budgets.iter().position(|b| b.surface == key.surface)
+        {
+            index
+        } else {
+            if self.budgets.len() == CAPACITY {
+                let evict = eviction_index(&self.budgets);
+                self.budgets.remove(evict);
             }
+            self.budgets.push(SurfaceBudget {
+                surface: key.surface,
+                window_start: now,
+                failures: 0,
+                backed_off: false,
+            });
+            self.budgets.len() - 1
         };
         let budget = &mut self.budgets[index];
         if now.saturating_duration_since(budget.window_start) >= FAILURE_WINDOW {

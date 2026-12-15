@@ -174,7 +174,7 @@ impl<C: Connection> Wm<'_, C> {
                             && probe.client == client
                         {
                             let outcome = match &result {
-                                Ok(_) => String::from("ok"),
+                                Ok(()) => String::from("ok"),
                                 Err(error) => format!("error={error:?}"),
                             };
                             let detail =
@@ -738,7 +738,9 @@ mod resize_configure_pacing_tests {
     #[test]
     fn configures_inside_frame_interval_are_suppressed() {
         let now = std::time::Instant::now();
-        let last = now - std::time::Duration::from_millis(5);
+        let last = now
+            .checked_sub(std::time::Duration::from_millis(5))
+            .unwrap();
         assert!(!resize_configure_due(Some(last), now));
         let later = now + std::time::Duration::from_millis(17);
         assert!(resize_configure_due(Some(last), later));

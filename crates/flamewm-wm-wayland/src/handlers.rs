@@ -536,10 +536,8 @@ impl State {
             let out = self.output_handle_of(surface);
             let layer = {
                 let map = layer_map_for_output(&out);
-                let found = map
-                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                    .map(|layer| layer.layer());
-                found
+                map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .map(smithay::desktop::LayerSurface::layer)
             };
             return match layer {
                 // Top, Bottom and Background are all skipped by the scene walk once the cover is hit.

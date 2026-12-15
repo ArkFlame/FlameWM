@@ -212,6 +212,13 @@ struct RowScratch<'a> {
     icon_id: &'a mut String,
 }
 
+struct RowTarget<'a> {
+    slot: usize,
+    item: Option<&'a Item>,
+    selected: bool,
+    now: i64,
+}
+
 impl Finder {
     pub(super) fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         self.paint_theme(doc)?;
@@ -386,10 +393,16 @@ impl Finder {
                     parent: &mut parent,
                     icon_id: &mut icon_id,
                 };
+                let target = RowTarget {
+                    slot,
+                    item: item.as_ref(),
+                    selected,
+                    now,
+                };
                 if tiles {
-                    self.paint_tile(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
+                    self.paint_tile(doc, target, &view, scratch)?;
                 } else {
-                    self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
+                    self.paint_row(doc, target, &view, scratch)?;
                 }
             }
             if cacheable {
@@ -406,16 +419,19 @@ impl Finder {
         Ok(())
     }
 
-    pub(super) fn paint_row(
+    fn paint_row(
         &self,
         doc: &mut impl UiDocumentAccess,
-        slot: usize,
-        item: Option<&Item>,
-        selected: bool,
-        now: i64,
+        target: RowTarget<'_>,
         view: &Index,
         scratch: RowScratch<'_>,
     ) -> Result<(), String> {
+        let RowTarget {
+            slot,
+            item,
+            selected,
+            now,
+        } = target;
         let RowScratch {
             lower,
             ranges,
@@ -513,16 +529,19 @@ impl Finder {
         doc.text_ref(META_IDS[slot], meta)
     }
 
-    pub(super) fn paint_tile(
+    fn paint_tile(
         &self,
         doc: &mut impl UiDocumentAccess,
-        slot: usize,
-        item: Option<&Item>,
-        selected: bool,
-        now: i64,
+        target: RowTarget<'_>,
         view: &Index,
         scratch: RowScratch<'_>,
     ) -> Result<(), String> {
+        let RowTarget {
+            slot,
+            item,
+            selected,
+            now,
+        } = target;
         let RowScratch { meta, icon_id, .. } = scratch;
         let id = TILE_IDS[slot];
         let Some(Item::Entry(position)) = item else {
@@ -897,11 +916,8 @@ mod tests {
             assert_eq!(META_IDS[slot], formatted_id("meta-", slot, None));
             assert_eq!(TILE_IDS[slot], tile);
             assert_eq!(TILE_ICON_PREFIXES[slot], format!("{tile}-ico"));
-            for segment in 0..SEGMENT_SLOTS {
-                assert_eq!(
-                    SEGMENT_IDS[slot][segment],
-                    formatted_id("seg-", slot, Some(segment))
-                );
+            for (segment, id) in SEGMENT_IDS[slot].iter().enumerate() {
+                assert_eq!(*id, formatted_id("seg-", slot, Some(segment)));
             }
         }
     }

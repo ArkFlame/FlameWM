@@ -54,7 +54,7 @@ impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
         let stamp = self.stamp();
         {
             let entry = self.entries.get_mut(key)?;
-            entry.1 = stamp
+            entry.1 = stamp;
         }
         self.order.push_back((key.clone(), stamp));
         self.compact();

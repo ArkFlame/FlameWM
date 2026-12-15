@@ -7,7 +7,7 @@
 //! - downsample: source -> down[0] -> down[1] -> ... -> down[N-1]
 //! - upsample:   down[N-1] -> up[N-2] -> ... -> up[0]
 //! - result:     up[0] (level 1, half resolution), or down[0] when `N == 1`
-//! The result is never upscaled back to full size here; the element draws it scaled to its rect.
+//!   The result is never upscaled back to full size here; the element draws it scaled to its rect.
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::gles::{
@@ -245,7 +245,7 @@ fn draw_pass(
         Some(program),
         &uniforms,
     )?;
-    frame.finish()?;
+    let _unused = frame.finish()?;
     Ok(())
 }
 

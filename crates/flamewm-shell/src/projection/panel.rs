@@ -866,7 +866,7 @@ pub fn project(
 
 /// Full synchronous panel pass. It writes the geometry-owned nodes too, so it clears the
 /// document's retained geometry key first: a later geometry pass must not trust that key.
-pub fn project_panel(
+pub(crate) fn project_panel(
     document: &mut impl UiDocumentAccess,
     view: PanelView<'_>,
     icon_resolver: &mut IconResolver,
@@ -1136,13 +1136,15 @@ mod task_overflow_tests {
 
     #[test]
     fn label_index_resolves_names_and_keeps_the_first_duplicate() {
-        let mut snapshot = ShellSnapshot::default();
-        snapshot.applications = vec![
-            app("org.example.editor", "Editor"),
-            app("org.example.blank", ""),
-            app("org.example.dup", "First"),
-            app("org.example.dup", "Second"),
-        ];
+        let snapshot = ShellSnapshot {
+            applications: vec![
+                app("org.example.editor", "Editor"),
+                app("org.example.blank", ""),
+                app("org.example.dup", "First"),
+                app("org.example.dup", "Second"),
+            ],
+            ..ShellSnapshot::default()
+        };
         let index = app_name_index(&snapshot);
         assert_eq!(
             task_label_from_index(&index, &state("org.example.editor")),
@@ -1463,10 +1465,12 @@ thread_local! {
     /// so repeat projections at an unchanged tier and taskbar factor reuse the
     /// raster instead of re-rendering the SVG; a tier or factor change
     /// re-decodes exactly once.
-    static WIFI_TRAY_CACHE: std::cell::RefCell<
-        Option<(&'static str, u32, u32, u32, Arc<Vec<u8>>)>,
-    > = const { std::cell::RefCell::new(None) };
+    static WIFI_TRAY_CACHE: std::cell::RefCell<Option<WifiTrayCacheEntry>> =
+        const { std::cell::RefCell::new(None) };
 }
+
+/// Cached Wi-Fi tray raster: `(source, target edge, width, height, pixels)`.
+type WifiTrayCacheEntry = (&'static str, u32, u32, u32, Arc<Vec<u8>>);
 
 /// Raster edge for the Wi-Fi tray glyph at taskbar `factor` and output
 /// device scale (`device_scale_bits`, `1.0` only on the no-output legacy
@@ -1627,6 +1631,7 @@ pub(crate) fn apply_tray_state(
 /// is in view here, so the device scale is 100% (`tray_device_scale_bits(None)`);
 /// the sync panel pass, whose `PanelView` carries the output, calls
 /// [`project_status_tray_with_device_scale`] with the real scale instead.
+#[cfg(test)]
 pub(crate) fn project_status_tray(
     document: &mut impl UiDocumentAccess,
     system: &flamewm_api::system::SystemSnapshot,

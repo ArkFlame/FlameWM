@@ -54,10 +54,10 @@ impl DebugSlot {
             return;
         };
         let now = Instant::now();
-        if let Some((printed_at, previous)) = last.as_ref() {
-            if *previous == line || now.duration_since(*printed_at) < Duration::from_secs(1) {
-                return;
-            }
+        if let Some((printed_at, previous)) = last.as_ref()
+            && (*previous == line || now.duration_since(*printed_at) < Duration::from_secs(1))
+        {
+            return;
         }
         eprintln!("flamewm-cursor-debug: {line}");
         *last = Some((now, line));

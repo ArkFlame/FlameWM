@@ -160,11 +160,8 @@ impl App {
             }
             return self.set_tab_hover(Some(col));
         }
-        let hover_changed = if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion) {
-            self.set_tab_hover(None)
-        } else {
-            false
-        };
+        let hover_changed = matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion)
+            && self.set_tab_hover(None);
         // A tab drag that left the bar stays a bar gesture: its motion must not reach pane mouse handling.
         if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion)
             && self.dragging_tab()

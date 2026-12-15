@@ -5,7 +5,7 @@
 //! `src/idle.c` (`idle_manager_notify_activity`, inhibitor changes fed to `set_inhibited`).
 //!
 //! Smithay supplies the global, the notification objects and their per-timeout calloop timers.
-//! This module owns the two calls FlameWM must make:
+//! This module owns the two calls `FlameWM` must make:
 //! * activity, from the single input entry `State::process_input` (via [`note_activity`]). That
 //!   hook is not gated on the `drm` feature, so the winit backend resets idle too;
 //! * inhibition, from the idle-inhibit publish path that already feeds the DPMS timer
@@ -106,7 +106,7 @@ pub fn reschedule_idle_timer(state: &mut State) {
     let delay: Duration = release_delay(state.idle_last_input.elapsed(), after);
     state.idle_timer = state
         .loop_handle
-        .insert_source(Timer::from_duration(delay), |_, _, state: &mut State| {
+        .insert_source(Timer::from_duration(delay), |_, (), state: &mut State| {
             fire_idle_timer(state)
         })
         .ok();

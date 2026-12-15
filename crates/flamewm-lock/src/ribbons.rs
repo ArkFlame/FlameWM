@@ -77,12 +77,12 @@ impl RibbonFrames {
         let t = now.saturating_duration_since(self.started).as_secs_f64();
         self.ribbons.step_to(t);
         let len = self.width as usize * self.height as usize * 4;
-        let slot = match self.pool.iter().position(|buf| Arc::strong_count(buf) == 1) {
-            Some(slot) => slot,
-            None => {
-                self.pool.push(Arc::new(Vec::new()));
-                self.pool.len() - 1
-            }
+        let slot = if let Some(slot) = self.pool.iter().position(|buf| Arc::strong_count(buf) == 1)
+        {
+            slot
+        } else {
+            self.pool.push(Arc::new(Vec::new()));
+            self.pool.len() - 1
         };
         // Sole owner: `make_mut` returns the buffer in place. Only a shared slot would be cloned,
         // and the slot selection above rules that out, so no held frame is ever written to.

@@ -360,6 +360,10 @@ mod grab_detach_tests {
     }
 }
 
+/// `(origin, stretch, extent)` of a managed window's client surface, see
+/// [`State::window_surface_frame`].
+type SurfaceFrame = ((f64, f64), Option<(f64, f64)>, (f64, f64));
+
 impl State {
     /// A Super grab of a fullscreen window detaches it (`Model::detach_fullscreen_borderless`) only
     /// once the pointer passes the drag threshold, then rebases the grab on the detached rect: the
@@ -892,10 +896,7 @@ impl State {
     /// in client units. Taken from the canonical placement that pointer focus uses (`client_origin`,
     /// `on_client_area`), so warps and lock hints cannot disagree with hit testing. A fitted, centred
     /// or letterboxed client has its origin offset from the window rect; that offset is the point.
-    pub(crate) fn window_surface_frame(
-        &self,
-        id: WindowId,
-    ) -> Option<((f64, f64), Option<(f64, f64)>, (f64, f64))> {
+    pub(crate) fn window_surface_frame(&self, id: WindowId) -> Option<SurfaceFrame> {
         let rect = self.model.get(id)?.rect;
         Some(match self.window_placement(id) {
             Some(placement) => {
@@ -1004,7 +1005,7 @@ impl State {
         )));
         let inserted = self
             .loop_handle
-            .insert_source(timer, move |_, _, state: &mut State| {
+            .insert_source(timer, move |_, (), state: &mut State| {
                 // This source is the one firing: calloop drops it on `Drop`, so only the token is forgotten.
                 state.relative_motion.take_timer();
                 // A batch taken since this timer was armed is a different batch; it must not be flushed early.
@@ -1062,7 +1063,7 @@ impl State {
             return;
         };
         let utime = RELATIVE_UTIME_USEC.with(Cell::get);
-        let deliver = target.filter(|surface| surface.is_alive());
+        let deliver = target.filter(smithay::reexports::wayland_server::Resource::is_alive);
         if let Some(surface) = deliver {
             self.send_relative_motion(
                 &surface,
@@ -1071,15 +1072,6 @@ impl State {
                 utime,
             );
         }
-    }
-
-    /// Whether a pointer lock is active on the focused surface. The DRM path uses it to skip the
-    /// absolute cursor for the frame: a locked cursor does not move.
-    pub(crate) fn pointer_locked(&self) -> bool {
-        matches!(
-            self.motion_constraint(),
-            Some((_, MotionConstraint::Locked))
-        )
     }
 
     /// `wp_pointer_warp_v1`: moves the cursor to a surface-local point of a client surface. Honoured
@@ -1662,7 +1654,7 @@ impl State {
         if first {
             // Idle runs after this loop turn's event sources: all its axis events form one frame.
             self.loop_handle
-                .insert_idle(|state| state.flush_pending_axis());
+                .insert_idle(super::super::state::State::flush_pending_axis);
         }
     }
 
@@ -2184,7 +2176,7 @@ mod pointer_constraint_tests {
         let output = [crate::model::Rect::new(0, 0, 1920, 1080)];
         let (x, y) = crate::output_layout::clamp_point_to_layout(2500.0, -40.0, &output);
         assert!(
-            x < 1920.0 && x >= 0.0 && y >= 0.0 && y < 1080.0,
+            (0.0..1920.0).contains(&x) && (0.0..1080.0).contains(&y),
             "got ({x}, {y})"
         );
     }
@@ -2264,14 +2256,14 @@ mod constraint_gate_tests {
     fn prune_to_empty_closes_the_gate() {
         let mut recorded = vec![7, 9];
         prune_constraint_surfaces(&mut recorded, |_| false);
-        assert!(recorded.is_empty());
+        assert_eq!(recorded, [] as [i32; 0]);
     }
 
     #[test]
     fn prune_never_drops_a_holder_it_is_asked_about() {
         let mut recorded: Vec<u32> = Vec::new();
         prune_constraint_surfaces(&mut recorded, |_| true);
-        assert!(recorded.is_empty());
+        assert_eq!(recorded, [] as [u32; 0]);
         let mut recorded = vec![5];
         prune_constraint_surfaces(&mut recorded, |_| true);
         assert_eq!(recorded, vec![5]);
@@ -2698,7 +2690,7 @@ mod swallowed_button_tests {
         record_swallowed_button(&mut swallowed, BTN_LEFT);
         assert!(take_swallowed_button(&mut swallowed, BTN_LEFT));
         assert!(!take_swallowed_button(&mut swallowed, BTN_LEFT));
-        assert!(swallowed.is_empty());
+        assert_eq!(swallowed, [] as [u32; 0]);
     }
 
     #[test]

@@ -505,7 +505,12 @@ mod tests {
             assert_eq!((image.width, image.height), (64, 48), "{}", path.display());
             assert_eq!(image.pixels.len(), 64 * 48 * 4, "{}", path.display());
             assert!(
-                image.pixels.chunks_exact(4).all(|px| px[3] == 255),
+                image
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 255),
                 "cover not opaque for {}",
                 path.display()
             );

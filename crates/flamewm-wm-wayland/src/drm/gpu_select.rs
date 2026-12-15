@@ -33,10 +33,10 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) fn log_once(line: &str) {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut set) = seen.lock() {
-        if set.insert(line.to_owned()) {
-            eprintln!("flamewm-wayland: {line}");
-        }
+    if let Ok(mut set) = seen.lock()
+        && set.insert(line.to_owned())
+    {
+        eprintln!("flamewm-wayland: {line}");
     }
 }
 

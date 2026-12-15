@@ -4,6 +4,7 @@
 //! operation and is ignored. Nothing is touched before the user confirms. The dialog itself is
 //! projected by the desktop popup mechanism; this module only decides and formats.
 
+#[cfg(test)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,7 @@ pub fn summarize_names(names: &[String], shown: usize) -> String {
 
 /// Sources whose file name already exists in `directory`. A collision asks keep-both or replace
 /// before anything is written.
+#[cfg(test)]
 #[must_use]
 pub fn collisions(directory: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
     sources

@@ -304,10 +304,10 @@ impl DeviceEntry {
             // matching `device_name`; storing `Some("")` would mask a real
             // `Name` behind an empty `Alias` in snapshots.
             ("Alias", MessageItem::Str(text)) => {
-                self.alias = (!text.is_empty()).then(|| text.clone())
+                self.alias = (!text.is_empty()).then(|| text.clone());
             }
             ("Name", MessageItem::Str(text)) => {
-                self.name = (!text.is_empty()).then(|| text.clone())
+                self.name = (!text.is_empty()).then(|| text.clone());
             }
             ("Paired", MessageItem::Bool(on)) => self.paired = *on,
             ("Trusted", MessageItem::Bool(on)) => self.trusted = *on,
@@ -572,28 +572,29 @@ impl BluetoothState {
                                 self.bump();
                             }
                         }
-                    } else if iface == DEVICE_INTERFACE && self.is_device(path) {
-                        if let Some(MessageItem::Array(invalidated)) = items.get(2) {
-                            let Some(entry) = self.devices.get_mut(path) else {
-                                return true;
+                    } else if iface == DEVICE_INTERFACE
+                        && self.is_device(path)
+                        && let Some(MessageItem::Array(invalidated)) = items.get(2)
+                    {
+                        let Some(entry) = self.devices.get_mut(path) else {
+                            return true;
+                        };
+                        let before = entry.clone();
+                        for item in invalidated.iter() {
+                            let MessageItem::Str(name) = item else {
+                                continue;
                             };
-                            let before = entry.clone();
-                            for item in invalidated.iter() {
-                                let MessageItem::Str(name) = item else {
-                                    continue;
-                                };
-                                match name.as_str() {
-                                    "Alias" => entry.alias = None,
-                                    "Name" => entry.name = None,
-                                    "Paired" => entry.paired = false,
-                                    "Trusted" => entry.trusted = false,
-                                    "Connected" => entry.connected = false,
-                                    _ => {}
-                                }
+                            match name.as_str() {
+                                "Alias" => entry.alias = None,
+                                "Name" => entry.name = None,
+                                "Paired" => entry.paired = false,
+                                "Trusted" => entry.trusted = false,
+                                "Connected" => entry.connected = false,
+                                _ => {}
                             }
-                            if *entry != before && self.revision == revision_before {
-                                self.bump();
-                            }
+                        }
+                        if *entry != before && self.revision == revision_before {
+                            self.bump();
                         }
                     }
                     return true;
@@ -662,14 +663,14 @@ impl BluetoothState {
                 return Err(malformed());
             };
             for (interface, props) in interfaces {
-                if let (MessageItem::Str(interface), Some(props)) = (interface, dict_slice(props)) {
-                    if interface == ADAPTER_INTERFACE {
-                        let powered = named_values(props).iter().any(|(key, value)| {
-                            *key == "Powered" && matches!(value, MessageItem::Bool(true))
-                        });
-                        let path: &str = path;
-                        adapters.push((path, powered));
-                    }
+                if let (MessageItem::Str(interface), Some(props)) = (interface, dict_slice(props))
+                    && interface == ADAPTER_INTERFACE
+                {
+                    let powered = named_values(props).iter().any(|(key, value)| {
+                        *key == "Powered" && matches!(value, MessageItem::Bool(true))
+                    });
+                    let path: &str = path;
+                    adapters.push((path, powered));
                 }
             }
         }
@@ -692,17 +693,17 @@ impl BluetoothState {
         if message.msg_type() == MessageType::Signal {
             return Ok(self.apply_signal(message));
         }
-        if let Some(serial) = message.get_reply_serial() {
-            if let Some((adapter, want)) = self.discovery_pending.remove(&serial) {
-                // Only a success reply starts/stops a session; the `Discovering` property
-                // signal remains the final authority. An error leaves state untouched.
-                if message.msg_type() == MessageType::MethodReturn {
-                    if self.discovering.insert(adapter, want) != Some(want) {
-                        self.bump();
-                    }
-                }
-                return Ok(true);
+        if let Some(serial) = message.get_reply_serial()
+            && let Some((adapter, want)) = self.discovery_pending.remove(&serial)
+        {
+            // Only a success reply starts/stops a session; the `Discovering` property
+            // signal remains the final authority. An error leaves state untouched.
+            if message.msg_type() == MessageType::MethodReturn
+                && self.discovering.insert(adapter, want) != Some(want)
+            {
+                self.bump();
             }
+            return Ok(true);
         }
         if self.pending.is_none() || message.get_reply_serial() != self.pending {
             return Ok(false);
@@ -726,10 +727,10 @@ impl BluetoothState {
     /// Shared snapshot of the current state. Reused until `revision` moves; otherwise rebuilt once.
     fn cached_snapshot(&self) -> Arc<BluetoothSnapshot> {
         let mut cache = self.cache.borrow_mut();
-        if let Some((cached_revision, snapshot)) = cache.as_ref() {
-            if *cached_revision == self.revision {
-                return Arc::clone(snapshot);
-            }
+        if let Some((cached_revision, snapshot)) = cache.as_ref()
+            && *cached_revision == self.revision
+        {
+            return Arc::clone(snapshot);
         }
         let snapshot = Arc::new(self.snapshot());
         *cache = Some((self.revision, Arc::clone(&snapshot)));

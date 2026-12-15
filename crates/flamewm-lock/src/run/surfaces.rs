@@ -163,18 +163,17 @@ impl LockLoop {
         // return it only after the loop completes.
         let mut first_error: Option<String> = None;
         for surface in &self.surfaces {
-            if let Err(error) = runtime.destroy(surface.handle) {
-                if first_error.is_none() {
-                    first_error = Some(format!("destroy lock surface: {error:?}"));
-                }
+            if let Err(error) = runtime.destroy(surface.handle)
+                && first_error.is_none()
+            {
+                first_error = Some(format!("destroy lock surface: {error:?}"));
             }
         }
-        if let Some(fallback) = self.fallback.as_ref() {
-            if let Err(error) = runtime.destroy(fallback.handle) {
-                if first_error.is_none() {
-                    first_error = Some(format!("destroy lock coverage surface: {error:?}"));
-                }
-            }
+        if let Some(fallback) = self.fallback.as_ref()
+            && let Err(error) = runtime.destroy(fallback.handle)
+            && first_error.is_none()
+        {
+            first_error = Some(format!("destroy lock coverage surface: {error:?}"));
         }
         match first_error {
             Some(error) => Err(error),

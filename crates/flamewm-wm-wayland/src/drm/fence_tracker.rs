@@ -35,14 +35,6 @@ pub(crate) struct FenceToken {
     frame: u64,
 }
 
-impl FenceToken {
-    #[cfg_attr(not(test), allow(dead_code))] // Read by diagnostics and tests only.
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
-    pub(crate) fn frame(self) -> u64 {
-        self.frame
-    }
-}
-
 /// What one poll of the `sync_file` fd reported, already reduced to the four cases that matter.
 #[cfg_attr(not(test), allow(dead_code))] // `DeviceLost` has no producer: calloop reports errors as `error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +179,10 @@ impl FenceTracker {
         let Some(pending) = self.pending else {
             return Decision::Stale;
         };
-        if pending.token != token || token.generation != self.generation {
+        if pending.token.generation != token.generation
+            || pending.token.frame != token.frame
+            || token.generation != self.generation
+        {
             return Decision::Stale;
         }
         match poll {

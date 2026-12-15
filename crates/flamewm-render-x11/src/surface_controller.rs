@@ -361,13 +361,11 @@ impl SurfaceController {
         cycle.advance("commit")?;
         let map_status = unsafe { XMapWindow(display, window) };
         x_request_checked(map_status, "XMapWindow")?;
-        unsafe {
-            // Slides stack above application windows; the panel clip keeps the emerging part hidden.
-            if emerging.is_some() || surface_role_needs_popup_raise(role) {
-                let raise_status =
-                    raise_above_taskbars(display, window, raise_targets(role, &taskbars));
-                x_request_checked(raise_status, "XRaiseWindow")?;
-            }
+        // Slides stack above application windows; the panel clip keeps the emerging part hidden.
+        if emerging.is_some() || surface_role_needs_popup_raise(role) {
+            let raise_status =
+                raise_above_taskbars(display, window, raise_targets(role, &taskbars));
+            x_request_checked(raise_status, "XRaiseWindow")?;
         }
         cycle.advance("map_raise")?;
         let instance = self.instance_mut(id)?;

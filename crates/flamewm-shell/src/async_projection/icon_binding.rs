@@ -208,7 +208,7 @@ pub fn apply_icon_result(
     let expected_epoch = epoch_for_target(target);
     // Compare the live binding field by field: no per-result key allocation and
     // no full binding clone just to test equality.
-    let matches = bindings().lock().ok().is_some_and(|bindings| {
+    let matches = bindings().lock().is_ok_and(|bindings| {
         bindings.get(&(target, w, h)).is_some_and(|current| {
             current.generation == generation
                 && current.view_epoch == expected_epoch

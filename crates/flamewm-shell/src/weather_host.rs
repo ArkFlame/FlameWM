@@ -678,7 +678,9 @@ mod tests {
         assert_eq!(calls.get(), 1);
 
         host.tick(
-            start + WEATHER_REFRESH_INTERVAL - Duration::from_secs(1),
+            (start + WEATHER_REFRESH_INTERVAL)
+                .checked_sub(Duration::from_secs(1))
+                .expect("refresh interval exceeds 1 s"),
             fetch,
         );
         assert_eq!(calls.get(), 1, "still inside the refresh window");
@@ -790,7 +792,11 @@ mod tests {
         // 30 s doubling reaches the one hour cap on the eighth failure.
         for _ in 0..8 {
             assert_eq!(host.next_deadline(at), Some(at + delay));
-            assert!(!host.fetch_due(at + delay - Duration::from_secs(1)));
+            assert!(!host.fetch_due(
+                (at + delay)
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("retry delay exceeds 1 s")
+            ));
             assert!(host.fetch_due(at + delay));
             at += delay;
             host.tick(at, fail);

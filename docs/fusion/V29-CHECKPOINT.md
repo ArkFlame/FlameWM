@@ -20,12 +20,16 @@
 - Fixed real integration drift across api, reactor, render-core/render-x11, ui-x11/ui-document, session-core, control-wire, integrations-core/linux, applications, archiver(-app), desktop, finder, lock, remote-fs, screenshot, settings, shell(-core), task-manager, wm-x11, wm-wayland.
 - Commits: `7ff9b8390` (code/UI, 101 files), `2f789d1f9` (V28 ledgers, 404 files); normal push `d80db3072..2f789d1f9`, `PUSH_EXIT:0`, hooks ran, no bypass.
 
-## Gate C - tests (in progress)
-- `cargo test --workspace --all-targets --all-features` (`RUST_TEST_THREADS=2`) is being driven crate by crate; latest full run: passed=6240 failed=4 ignored=34 (all remaining failures in task-manager, scoped rerun in flight).
-- Verified-green crates on the current tree (scoped runs): archiver-app 21, clipboard 36+3, explorer 374, finder, lock 233, power tests 21, render-core 291, render-x11 636, session-core 79, settings 319, shell 953, task-manager (compile + earlier), utilities 9, wm-wayland all-features compile.
-- Repairs were product fixes where the code was wrong and expectation corrections only where a documented contract made the old test obsolete (each with a one-line rationale). No test was deleted, ignored or weakened.
+## Gate C - tests (PASS)
+- `cargo test --workspace --all-targets --all-features` (`RUST_TEST_THREADS=2`):
+  **10,148 passed, 0 failed, 44 ignored, `INNER_EXIT:0`** (`.agents/runtime/v29/gate-b/test-all-features-16.log`).
+  This includes the cfg-gated DRM/multi-GPU tests compiled and run by `--all-features`.
+- Committed as `715a396bd` and pushed normally (`2f789d1f9..715a396bd`, `PUSH_EXIT:0`).
+- Repairs were product fixes where the code was wrong and expectation/golden updates only where a documented contract made the old value obsolete (each with a one-line rationale). No test was deleted, ignored or weakened.
 - Known environment caveat: a leftover foreign `Xvfb :115` from another test process caused a false clipboard failure; it was removed, and the clipboard crate then passed.
-- No isolated runtime (display/bus/home) checks have been executed.
+- `tools/verify_rwr_promotion.py` accepted-baseline pins were re-accepted for six renderer/tooling owners after reviewing `a81410ba3..HEAD` and recording the exact commits (guard exits 0).
+- `scripts/check` passes end to end (`INNER_EXIT:0`, run 7): all guard suites, locked workspace check, all-feature tests, release build and the compiled-shell RWR inspection. The font-binary scan now prunes ignored `.agents` evidence and allowlists the one intentional licensed fallback font.
+- No isolated runtime (display/bus/home) checks have been executed yet.
 
 ## UI compiler subset decisions (deliberate debt, revisit after hardware acceptance)
 - Unsupported CSS properties were replaced by supported equivalents or removed where they were no-ops: `margin-top:auto`, `border-top`, `letter-spacing`, `text-transform`, `font-variant-numeric`, `text-align`, `flex-shrink:0` (-> `min-width`/`min-height`), `flex:1 1 0` (-> `flex-grow:1`).

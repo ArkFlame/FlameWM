@@ -506,7 +506,7 @@ pub(crate) fn callback_before_wait_enabled() -> bool {
     })
 }
 
-/// Pure parse of the flag value: on by default (V19, KWin and COSMIC answer a frame before the GPU
+/// Pure parse of the flag value: on by default (V19, `KWin` and COSMIC answer a frame before the GPU
 /// finishes it, so the client's next frame overlaps the wait); only the exact value `0` disables it.
 fn callback_before_wait_flag_from_env(value: Option<&str>) -> bool {
     value != Some("0")
@@ -1495,16 +1495,16 @@ mod wake_invariant_tests {
         }
     }
 
-    fn explore(m: Model, depth: usize, trace: &mut Vec<Op>, visited: &mut usize) {
-        check(&m, trace.as_slice());
+    fn explore(m: &Model, depth: usize, trace: &mut Vec<Op>, visited: &mut usize) {
+        check(m, trace.as_slice());
         *visited += 1;
         if depth == 0 {
             return;
         }
         for op in OPS {
-            let next = step(m, op);
+            let next = step(*m, op);
             trace.push(op);
-            explore(next, depth - 1, trace, visited);
+            explore(&next, depth - 1, trace, visited);
             trace.pop();
         }
     }
@@ -1515,7 +1515,7 @@ mod wake_invariant_tests {
     fn no_transition_sequence_leaves_an_orphaned_output() {
         let mut trace = Vec::new();
         let mut visited = 0usize;
-        explore(Model::new(), SEQUENCE_DEPTH, &mut trace, &mut visited);
+        explore(&Model::new(), SEQUENCE_DEPTH, &mut trace, &mut visited);
         assert!(visited > OPS.len().pow(SEQUENCE_DEPTH as u32));
     }
 
@@ -1564,8 +1564,10 @@ mod wake_invariant_tests {
     /// empty pass, after which nothing is armed.
     #[test]
     fn deferred_fence_is_served_by_the_retry_then_goes_idle() {
-        let mut f = OutputFrames::default();
-        f.dirty = true;
+        let mut f = OutputFrames {
+            dirty: true,
+            ..OutputFrames::default()
+        };
         f.defer_sync(SYNC_WAITED_MS, &FlipFifo::default());
         assert_eq!(f.plan(false, false), FrameDecision::Draw);
         assert!(retry_owed(f.needs_retry, f.dirty, f.sync_waited_ms, false));
@@ -1600,8 +1602,10 @@ mod wake_invariant_tests {
     #[test]
     fn no_pending_work_after_final_frame_is_idle() {
         let base = Instant::now();
-        let mut f = OutputFrames::default();
-        f.dirty = true;
+        let mut f = OutputFrames {
+            dirty: true,
+            ..OutputFrames::default()
+        };
         assert_eq!(f.plan(false, false), FrameDecision::Draw);
         f.queue();
         let mut flips = FlipFifo::default();

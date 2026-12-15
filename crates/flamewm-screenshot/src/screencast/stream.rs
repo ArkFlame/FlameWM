@@ -405,7 +405,7 @@ impl Drop for StreamTable {
     }
 }
 
-/// Whole Hz of an output refresh given in millihertz, rounded to nearest (59_940 gives 60).
+/// Whole Hz of an output refresh given in millihertz, rounded to nearest (`59_940` gives 60).
 /// 0 means unknown: a non-positive value such as a mode with no timing reports 0.
 pub fn refresh_hz_from_millihz(millihz: i32) -> u32 {
     u32::try_from(millihz).map_or(0, |m| m.saturating_add(500) / 1000)

@@ -615,7 +615,6 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flamewm_downloads_core::POLL;
     use std::path::Path;
     use std::time::Duration;
 
@@ -1025,7 +1024,7 @@ mod tests {
         assert!(drain_should_yield(DRAIN_MAX_EVENTS, Duration::ZERO));
         assert!(!drain_should_yield(
             0,
-            DRAIN_BUDGET - Duration::from_millis(1)
+            DRAIN_BUDGET.checked_sub(Duration::from_millis(1)).unwrap()
         ));
         assert!(drain_should_yield(0, DRAIN_BUDGET));
     }

@@ -94,22 +94,24 @@ pub use network::{
     project_network_status, project_vpn_rows, vpn_toggle_action,
 };
 pub(crate) use panel::pager_active_fill;
+#[cfg(test)]
+pub(crate) use panel::project_panel;
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
     brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
     project_battery_menu, project_battery_tray, project_brightness_row, project_input_row,
-    project_panel, project_power_profile_row, reapply_element_backgrounds, set_task_accent,
-    set_taskbar_surface, task_icon_device_px, task_icon_px, taskbar_css_height, taskbar_css_width,
-    PanelView, TaskbarItems, BATTERY_PROGRESS_HEIGHT,
+    project_power_profile_row, reapply_element_backgrounds, set_task_accent, set_taskbar_surface,
+    task_icon_device_px, task_icon_px, taskbar_css_height, taskbar_css_width, PanelView,
+    TaskbarItems, BATTERY_PROGRESS_HEIGHT,
 };
 pub(crate) use panel::{
     panel_usage_fits, project_element_backgrounds, project_pager, project_pager_visibility,
-    project_status_tray, project_task_line, project_task_overflow, project_task_progress,
-    project_task_slots_extent, project_taskbar_height, project_tray_button, set_taskbar_border,
-    task_accent, task_label, task_slot_capacity_for_panel, task_slot_capacity_for_view,
-    task_slot_split, taskbar_is_vertical, tray_any_visible, workspace_pager_visible,
-    TASK_ATTENTION, TASK_NOT_RESPONDING,
+    project_task_line, project_task_overflow, project_task_progress, project_task_slots_extent,
+    project_taskbar_height, project_tray_button, set_taskbar_border, task_accent, task_label,
+    task_slot_capacity_for_panel, task_slot_capacity_for_view, task_slot_split,
+    taskbar_is_vertical, tray_any_visible, workspace_pager_visible, TASK_ATTENTION,
+    TASK_NOT_RESPONDING,
 };
 pub(crate) use panel::{record_element_inputs, taskbar_border, taskbar_surface};
 pub use polkit::project_polkit;

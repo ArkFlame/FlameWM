@@ -108,5 +108,5 @@ fn outside_press_dismisses_the_widget_menu() {
     )
     .expect("outside press");
     assert!(menu.is_none());
-    assert!(rects.is_empty());
+    assert_eq!(rects, Vec::<Rect>::new());
 }

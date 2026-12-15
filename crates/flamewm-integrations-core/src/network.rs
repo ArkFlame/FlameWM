@@ -33,9 +33,8 @@ pub struct AccessPoint {
 pub const fn security_compatible(profile: NetworkSecurity, access_point: NetworkSecurity) -> bool {
     match (profile, access_point) {
         (NetworkSecurity::Open, NetworkSecurity::Open)
-        | (NetworkSecurity::WpaPsk, NetworkSecurity::WpaPsk)
         // A WPA2-PSK profile can use a WPA2/WPA3 transition AP, which advertises SAE.
-        | (NetworkSecurity::WpaPsk, NetworkSecurity::Sae)
+        | (NetworkSecurity::WpaPsk, NetworkSecurity::WpaPsk | NetworkSecurity::Sae)
         | (NetworkSecurity::Sae, NetworkSecurity::Sae)
         | (NetworkSecurity::WpaEap, NetworkSecurity::WpaEap)
         | (NetworkSecurity::Owe, NetworkSecurity::Owe)

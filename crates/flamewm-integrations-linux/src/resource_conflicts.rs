@@ -32,7 +32,7 @@ pub enum ConflictBus {
 /// The external policy provider or an unavailable observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictOwner {
-    /// Feral GameMode is running.
+    /// Feral `GameMode` is running.
     Feral,
     /// System76 Scheduler is running.
     System76,

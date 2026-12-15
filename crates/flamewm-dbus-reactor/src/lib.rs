@@ -151,10 +151,10 @@ impl BusPump {
             }
             // Match-call replies are pump bookkeeping, never caller traffic: acknowledge them
             // here so a subscription can observe Ready/Failed without blocking.
-            if let Some(reply_serial) = message.get_reply_serial() {
-                if self.calls.complete(reply_serial, &message) {
-                    continue;
-                }
+            if let Some(reply_serial) = message.get_reply_serial()
+                && self.calls.complete(reply_serial, &message)
+            {
+                continue;
             }
             match handler(&message) {
                 MessageDisposition::Handled => {}
@@ -172,15 +172,12 @@ impl BusPump {
                     // sent no-reply; if its sender check ever fails it falls through to the
                     // handler, and replying there would be a protocol violation. Spoofed
                     // no-reply calls are ignored the same way.
-                    if !message.get_no_reply() {
-                        if let Some(reply) = default_reply(&message) {
-                            self.channel.send(reply).map_err(|()| {
-                                FlameError::new(
-                                    ErrorCode::IoFailure,
-                                    "D-Bus default reply send failed",
-                                )
-                            })?;
-                        }
+                    if !message.get_no_reply()
+                        && let Some(reply) = default_reply(&message)
+                    {
+                        self.channel.send(reply).map_err(|()| {
+                            FlameError::new(ErrorCode::IoFailure, "D-Bus default reply send failed")
+                        })?;
                     }
                 }
             }

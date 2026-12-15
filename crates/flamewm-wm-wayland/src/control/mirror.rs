@@ -159,49 +159,6 @@ pub(super) const fn mirror_plan(full: bool, presenting: bool, structural: bool) 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn minimized_wins_over_mode() {
-        assert!(matches!(
-            window_state_of(true, WindowMode::Fullscreen),
-            WindowState::Minimized
-        ));
-        assert!(matches!(
-            window_state_of(false, WindowMode::Maximized),
-            WindowState::Maximized
-        ));
-        assert!(matches!(
-            window_state_of(false, WindowMode::Fullscreen),
-            WindowState::Fullscreen
-        ));
-        assert!(matches!(
-            window_state_of(false, WindowMode::Normal),
-            WindowState::Normal
-        ));
-    }
-
-    #[test]
-    fn unchanged_state_builds_nothing() {
-        assert_eq!(mirror_plan(true, false, false), MirrorPlan::Current);
-        assert_eq!(mirror_plan(true, true, true), MirrorPlan::Current);
-    }
-
-    #[test]
-    fn presenting_defers_only_non_structural_changes() {
-        assert_eq!(mirror_plan(false, true, true), MirrorPlan::Deferred);
-        assert_eq!(mirror_plan(false, true, false), MirrorPlan::Rebuild);
-    }
-
-    #[test]
-    fn not_presenting_rebuilds_on_any_change() {
-        assert_eq!(mirror_plan(false, false, true), MirrorPlan::Rebuild);
-        assert_eq!(mirror_plan(false, false, false), MirrorPlan::Rebuild);
-    }
-}
-
 /// Reads the compositor state into the engine's mirror.
 ///
 /// `workspace_revision` is passed in (not derived) so the engine can advance it when the topology
@@ -442,5 +399,48 @@ impl Service {
         if outline_changed {
             state.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimized_wins_over_mode() {
+        assert!(matches!(
+            window_state_of(true, WindowMode::Fullscreen),
+            WindowState::Minimized
+        ));
+        assert!(matches!(
+            window_state_of(false, WindowMode::Maximized),
+            WindowState::Maximized
+        ));
+        assert!(matches!(
+            window_state_of(false, WindowMode::Fullscreen),
+            WindowState::Fullscreen
+        ));
+        assert!(matches!(
+            window_state_of(false, WindowMode::Normal),
+            WindowState::Normal
+        ));
+    }
+
+    #[test]
+    fn unchanged_state_builds_nothing() {
+        assert_eq!(mirror_plan(true, false, false), MirrorPlan::Current);
+        assert_eq!(mirror_plan(true, true, true), MirrorPlan::Current);
+    }
+
+    #[test]
+    fn presenting_defers_only_non_structural_changes() {
+        assert_eq!(mirror_plan(false, true, true), MirrorPlan::Deferred);
+        assert_eq!(mirror_plan(false, true, false), MirrorPlan::Rebuild);
+    }
+
+    #[test]
+    fn not_presenting_rebuilds_on_any_change() {
+        assert_eq!(mirror_plan(false, false, true), MirrorPlan::Rebuild);
+        assert_eq!(mirror_plan(false, false, false), MirrorPlan::Rebuild);
     }
 }

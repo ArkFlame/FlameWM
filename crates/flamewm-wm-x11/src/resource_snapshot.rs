@@ -6,7 +6,7 @@ use flamewm_api::resource_policy::{
     WindowKind, WindowResourceSnapshot,
 };
 
-/// Maximum number of XRes client-PID entries whose identity may be trusted in one snapshot.
+/// Maximum number of `XRes` client-PID entries whose identity may be trusted in one snapshot.
 pub const XRES_CACHE_CAP: usize = 256;
 
 /// Borrowed output facts from the cached display state.
@@ -39,10 +39,10 @@ pub struct WindowView {
     pub bounds: Option<Rect>,
 }
 
-/// A local-owner PID entry from the bounded XRes cache.
+/// A local-owner PID entry from the bounded `XRes` cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XresPid {
-    /// Client PID reported by XRes; zero is never trusted.
+    /// Client PID reported by `XRes`; zero is never trusted.
     pub pid: u32,
     /// Kernel start time of the owning process at validation; zero when not validated.
     pub start_time: u64,
@@ -61,7 +61,7 @@ pub struct AppView<'a> {
     pub excluded: bool,
     /// Whether fullscreen boost is disabled for this app.
     pub fullscreen_opt_out: bool,
-    /// XRes PID entry for the app's client window, when cached.
+    /// `XRes` PID entry for the app's client window, when cached.
     pub pid: Option<XresPid>,
     /// Complete window inventory for this app.
     pub windows: &'a [WindowView],
@@ -123,7 +123,7 @@ struct AppKey {
     safety: MemberSafety,
     excluded: bool,
     fullscreen_opt_out: bool,
-    /// Raw XRes entry, so a PID or validation change re-emits even when the unit is unchanged.
+    /// Raw `XRes` entry, so a PID or validation change re-emits even when the unit is unchanged.
     pid: Option<XresPid>,
     windows: Vec<WindowKey>,
 }
@@ -226,7 +226,7 @@ fn app_key(view: &AppView<'_>, cache_bounded: bool) -> AppKey {
     }
 }
 
-/// Grants a unit only when the bounded XRes entry is a validated local owner with nonzero PID.
+/// Grants a unit only when the bounded `XRes` entry is a validated local owner with nonzero PID.
 fn trusted_unit(view: &AppView<'_>, cache_bounded: bool) -> Option<UnitId> {
     let local_owner = view
         .pid

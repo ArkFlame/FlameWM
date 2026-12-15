@@ -1,4 +1,4 @@
-//! XRes client-PID identity for managed client windows. Lookups run on one worker thread that owns
+//! `XRes` client-PID identity for managed client windows. Lookups run on one worker thread that owns
 //! its own X connection, so the WM thread never waits for a reply. Results return over a channel
 //! and are accepted only while their generation still matches a live entry. Every doubt is `None`.
 
@@ -16,7 +16,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::resource_snapshot::{XRES_CACHE_CAP, XresPid};
 
-/// XRes version that introduced `ClientIdSpec` lookups.
+/// `XRes` version that introduced `ClientIdSpec` lookups.
 const REQUIRED_VERSION: (u16, u16) = (1, 2);
 /// Client version announced during negotiation.
 const CLIENT_VERSION: (u8, u8) = (1, 2);
@@ -33,7 +33,7 @@ enum Lookup {
     Failed,
     /// The server reports no local PID for this client.
     Remote,
-    /// Local PID reported by XRes. `owner_start` holds the process start time only when the
+    /// Local PID reported by `XRes`. `owner_start` holds the process start time only when the
     /// owner check passed.
     Valid { pid: u32, owner_start: Option<u64> },
 }
@@ -81,7 +81,7 @@ struct UnitSlot {
     unit: Option<UnitId>,
 }
 
-/// Bounded per-window XRes PID cache. Queued, running, cached and forgotten-in-flight work share
+/// Bounded per-window `XRes` PID cache. Queued, running, cached and forgotten-in-flight work share
 /// one cap of `XRES_CACHE_CAP`; overflow enqueues nothing and reads as `None`. The unit cache holds
 /// at most `XRES_CACHE_CAP` windows and is dropped per window in `forget`.
 #[derive(Default)]
@@ -189,7 +189,7 @@ impl XresIdentity {
         }
     }
 
-    /// The verified launcher unit of a validated XRes PID. A hit costs one `stat` read to confirm
+    /// The verified launcher unit of a validated `XRes` PID. A hit costs one `stat` read to confirm
     /// the same process instance; a miss runs the full proof and is cached for the window. A
     /// process whose start time moved (a reused PID) yields `None` and drops its cache slot.
     pub(crate) fn unit_for(&mut self, window: Window, xres: XresPid) -> Option<UnitId> {
@@ -236,7 +236,7 @@ impl XresIdentity {
         Some(wait.map_or(delay, |current| current.min(delay)))
     }
 
-    /// The XRes PID when a lookup proved one. Pending, failed, remote and unknown windows read as
+    /// The `XRes` PID when a lookup proved one. Pending, failed, remote and unknown windows read as
     /// `None`. `local_owner_validated` is true only when the same-uid and start-time bracket held.
     #[must_use]
     pub(crate) fn pid_for(&self, window: Window) -> Option<XresPid> {
@@ -272,7 +272,7 @@ fn process_identity(pid: u32) -> Option<ProcIdentity> {
     })
 }
 
-/// Validates a PID as a same-uid local owner. The XRes answer is queried again and the process
+/// Validates a PID as a same-uid local owner. The `XRes` answer is queried again and the process
 /// identity sampled before and after it: a reused PID, a changed owner or a changed start time
 /// fails the bracket. Returns the validated start time. A window that dies between the two reads
 /// is handled by `forget`.
@@ -329,7 +329,7 @@ fn run_worker(requests: &Receiver<Request>, replies: &Sender<Reply>) {
     let conn = x11rb::connect(None)
         .ok()
         .map(|(conn, _)| conn)
-        .filter(|conn| supports_client_ids(conn));
+        .filter(supports_client_ids);
     let own_uid = wm_uid();
     for request in requests {
         let lookup = conn.as_ref().map_or(Lookup::Failed, |conn| {
@@ -356,7 +356,7 @@ fn supports_client_ids(conn: &RustConnection) -> bool {
     (reply.server_major, reply.server_minor) >= REQUIRED_VERSION
 }
 
-/// One XRes answer for a window, then the owner check when this process's uid is known.
+/// One `XRes` answer for a window, then the owner check when this process's uid is known.
 fn lookup_pid(conn: &RustConnection, window: Window, own_uid: Option<u32>) -> Lookup {
     let first = query_pid(conn, window);
     let Lookup::Valid { pid, .. } = first else {

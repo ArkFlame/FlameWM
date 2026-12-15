@@ -89,6 +89,37 @@ pub(crate) const fn frame_age(
     }
 }
 
+/// Whether the buffer-age probe is skipped from the start: a software renderer never answers it.
+pub fn buffer_age_unsupported(renderer_name: &str) -> bool {
+    is_software_renderer(renderer_name)
+}
+
+/// Whether the buffer-age probe is skipped from the start on this backend. The nested winit EGL
+/// surface answers `EGL_BAD_SURFACE` to `BUFFER_AGE` on real Intel GL too (reproduced on
+/// `Mesa Intel(R) UHD Graphics (TGL GT1)`, one ERROR per first redraw), so nested sessions always
+/// repaint in full: age 0 is the always-correct fallback.
+pub fn buffer_age_unsupported_on(backend: &str, renderer_name: &str) -> bool {
+    backend == "winit" || buffer_age_unsupported(renderer_name)
+}
+
+/// Logs the real GL driver once, so "gles" is never mistaken for hardware acceleration.
+#[allow(unsafe_code)] // glGetString is a read-only query on the current context.
+pub fn log_gl_renderer(renderer: &mut GlowRenderer, backend: &str) {
+    use smithay::reexports::glow::HasContext;
+    let name = renderer
+        .with_context(|gl| unsafe { gl.get_parameter_string(smithay::reexports::glow::RENDERER) })
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let class = if is_software_renderer(&name) {
+        "software"
+    } else {
+        "hardware"
+    };
+    if buffer_age_unsupported_on(backend, &name) {
+        BUFFER_AGE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    eprintln!("FLAMEWM_GL_RENDERER backend={backend} renderer=\"{name}\" class={class}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,35 +153,4 @@ mod tests {
         assert!(!buffer_age_probe_allowed(false, false));
         assert!(!buffer_age_probe_allowed(true, true));
     }
-}
-
-/// Whether the buffer-age probe is skipped from the start: a software renderer never answers it.
-pub fn buffer_age_unsupported(renderer_name: &str) -> bool {
-    is_software_renderer(renderer_name)
-}
-
-/// Whether the buffer-age probe is skipped from the start on this backend. The nested winit EGL
-/// surface answers `EGL_BAD_SURFACE` to `BUFFER_AGE` on real Intel GL too (reproduced on
-/// `Mesa Intel(R) UHD Graphics (TGL GT1)`, one ERROR per first redraw), so nested sessions always
-/// repaint in full: age 0 is the always-correct fallback.
-pub fn buffer_age_unsupported_on(backend: &str, renderer_name: &str) -> bool {
-    backend == "winit" || buffer_age_unsupported(renderer_name)
-}
-
-/// Logs the real GL driver once, so "gles" is never mistaken for hardware acceleration.
-#[allow(unsafe_code)] // glGetString is a read-only query on the current context.
-pub fn log_gl_renderer(renderer: &mut GlowRenderer, backend: &str) {
-    use smithay::reexports::glow::HasContext;
-    let name = renderer
-        .with_context(|gl| unsafe { gl.get_parameter_string(smithay::reexports::glow::RENDERER) })
-        .unwrap_or_else(|_| "unknown".to_owned());
-    let class = if is_software_renderer(&name) {
-        "software"
-    } else {
-        "hardware"
-    };
-    if buffer_age_unsupported_on(backend, &name) {
-        BUFFER_AGE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    eprintln!("FLAMEWM_GL_RENDERER backend={backend} renderer=\"{name}\" class={class}");
 }

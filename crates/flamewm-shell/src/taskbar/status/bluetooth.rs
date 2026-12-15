@@ -2,7 +2,7 @@ use flamewm_api::system::{BluetoothSnapshot, SystemSnapshot};
 
 use super::super::intent::StatusIntent;
 
-/// Bluetooth tray visibility and label use only authoritative BlueZ state.
+/// Bluetooth tray visibility and label use only authoritative `BlueZ` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothView {
     pub visible: bool,

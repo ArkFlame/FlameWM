@@ -97,9 +97,7 @@ impl NetworkManagerSlot {
             };
             let due =
                 unavailable.wanted && unavailable.retry_at.is_some_and(|retry_at| now >= retry_at);
-            if !due {
-                None
-            } else {
+            if due {
                 match (unavailable.connect)() {
                     Ok(provider) => Some(provider),
                     Err(error) => {
@@ -108,6 +106,8 @@ impl NetworkManagerSlot {
                         None
                     }
                 }
+            } else {
+                None
             }
         };
         let Some(mut provider) = outcome else {

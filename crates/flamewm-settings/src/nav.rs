@@ -233,7 +233,7 @@ mod tests {
     fn a_query_never_spans_two_keywords() {
         assert_eq!(slugs_matching("screen saver"), vec!["screensaver"]);
         assert_eq!(slugs_matching("font family"), vec!["fonts"]);
-        assert!(slugs_matching("saver blank").is_empty());
+        assert_eq!(slugs_matching("saver blank"), Vec::<&str>::new());
     }
 
     #[test]
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn query_with_no_match_hides_every_page() {
-        assert!(slugs_matching("zzz").is_empty());
+        assert_eq!(slugs_matching("zzz"), Vec::<&str>::new());
         assert!(!nav_has_matches("zzz"));
     }
 

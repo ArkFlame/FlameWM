@@ -117,38 +117,35 @@ impl RequestQueue {
         if state.closed {
             return false;
         }
-        match request.coalesce_key() {
-            Some(key) => {
-                while !state.latest.contains_key(&key)
-                    && state.latest.len() >= PENDING_VALUES_CAP
-                    && !state.closed
-                {
-                    state = self
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                if state.closed {
-                    return false;
-                }
-                state.next_version = state.next_version.wrapping_add(1);
-                let version = state.next_version;
-                state
-                    .latest
-                    .insert(key, VersionedRequest { version, request });
+        if let Some(key) = request.coalesce_key() {
+            while !state.latest.contains_key(&key)
+                && state.latest.len() >= PENDING_VALUES_CAP
+                && !state.closed
+            {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
-            None => {
-                while state.ordered.len() >= ORDERED_CAP && !state.closed {
-                    state = self
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                if state.closed {
-                    return false;
-                }
-                state.ordered.push_back(request);
+            if state.closed {
+                return false;
             }
+            state.next_version = state.next_version.wrapping_add(1);
+            let version = state.next_version;
+            state
+                .latest
+                .insert(key, VersionedRequest { version, request });
+        } else {
+            while state.ordered.len() >= ORDERED_CAP && !state.closed {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.closed {
+                return false;
+            }
+            state.ordered.push_back(request);
         }
         self.wake.notify_all();
         true

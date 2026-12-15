@@ -231,7 +231,7 @@ fn send_snapshot_latest(
             // retry send, so no lock is held across the send.
             let _ = receiver
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_recv();
             match sender.try_send(fresh) {
                 Ok(()) => SnapshotSend::Queued,
@@ -255,7 +255,7 @@ fn write_wake_byte(mut writer: &UnixStream) -> bool {
     loop {
         match writer.write(&[1]) {
             Ok(_) => return false,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
             Err(_) => return true,
         }
@@ -385,7 +385,7 @@ impl SamplerLifecycle {
             && self
                 .handle
                 .as_ref()
-                .is_some_and(|handle| handle.is_finished())
+                .is_some_and(std::thread::JoinHandle::is_finished)
     }
     fn spawn_ok(&mut self, handle: std::thread::JoinHandle<()>) {
         self.handle = Some(handle);
@@ -456,9 +456,8 @@ fn schedule_retry_wake(writer: &UnixStream, delay: Duration, pending: &Arc<Atomi
     if pending.load(Ordering::Relaxed) > 0 {
         return false;
     }
-    let writer = match writer.try_clone() {
-        Ok(writer) => writer,
-        Err(_) => return false,
+    let Ok(writer) = writer.try_clone() else {
+        return false;
     };
     pending.fetch_add(1, Ordering::Relaxed);
     let sleeper_pending = Arc::clone(pending);
@@ -501,13 +500,13 @@ pub fn run() -> Result<(), String> {
     let shutdown_tx = action_tx.clone();
     let mut app = Application::new(theme, action_tx);
     app.paint(&mut document)?;
-    let (mut reader, mut writer) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
     reader.set_nonblocking(true).map_err(|e| e.to_string())?;
     writer.set_nonblocking(true).map_err(|e| e.to_string())?;
     // The control-bus settings round trip runs on a worker: the window paints its default theme
     // first and the live snapshot is applied from the same wake socket as the samples.
     let (settings_tx, settings_rx) = mpsc::sync_channel::<(Instant, SettingsSnapshot)>(1);
-    let mut settings_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    let settings_wake = writer.try_clone().map_err(|e| e.to_string())?;
     // Retained clone for the spawn-refusal branch below: the closure owns
     // `settings_wake`, so without this the refusal would drop it without a
     // byte and the Disconnected resolution (drop the dead receiver, keep the
@@ -565,31 +564,28 @@ pub fn run() -> Result<(), String> {
                 wake.armed = false;
             }
         });
-    let settings_worker = match settings_worker {
-        Ok(worker) => {
-            // Spawn success makes the refusal branch unreachable; the closure's
-            // `WakeOnDrop` covers every thread exit (normal and panic paths
-            // alike), so this now-idle clone would only hold one fd for the
-            // rest of `run()`'s life if retained.
-            drop(settings_wake_refusal);
-            Some(worker)
+    let settings_worker = if let Ok(worker) = settings_worker {
+        // Spawn success makes the refusal branch unreachable; the closure's
+        // `WakeOnDrop` covers every thread exit (normal and panic paths
+        // alike), so this now-idle clone would only hold one fd for the
+        // rest of `run()`'s life if retained.
+        drop(settings_wake_refusal);
+        Some(worker)
+    } else {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        // Mirror the `WakeOnDrop` byte contract: one wake byte before
+        // this clone drops, so the drain resolves the disconnected
+        // settings channel (defaults already painted) promptly instead
+        // of waiting for a wake of any other kind.
+        if let Some(wake) = &settings_wake_refusal {
+            let _ = write_wake_byte(wake);
         }
-        Err(_) => {
-            // Mirror the `WakeOnDrop` byte contract: one wake byte before
-            // this clone drops, so the drain resolves the disconnected
-            // settings channel (defaults already painted) promptly instead
-            // of waiting for a wake of any other kind.
-            if let Some(wake) = &settings_wake_refusal {
-                let _ = write_wake_byte(wake);
-            }
-            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            if WARNED.set(()).is_ok() {
-                eprintln!(
-                    "flamewm-task-manager: settings worker could not start; defaults stay in use"
-                );
-            }
-            None
+        if WARNED.set(()).is_ok() {
+            eprintln!(
+                "flamewm-task-manager: settings worker could not start; defaults stay in use"
+            );
         }
+        None
     };
     let (sender, receiver) = mpsc::sync_channel::<model::Snapshot>(1);
     let snapshot_rx = Arc::new(std::sync::Mutex::new(receiver));
@@ -718,7 +714,7 @@ pub fn run() -> Result<(), String> {
                         // class, as at the snapshot drain).
                         let received = action_rx
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .try_recv();
                         match received {
                             Ok(WorkerMsg::VisiblePids(pids)) => {
@@ -791,7 +787,7 @@ pub fn run() -> Result<(), String> {
                         &|| {
                             worker_hidden.load(Ordering::Relaxed) || !active.load(Ordering::Relaxed)
                         },
-                        &|pid| visible_pids.as_ref().map_or(true, |set| set.contains(&pid)),
+                        &|pid| visible_pids.as_ref().is_none_or(|set| set.contains(&pid)),
                     );
                     // The hide can also land *during* the walk, after the flag check above. A sample
                     // completed once the window is obscured must not write the wake socket: that is
@@ -863,7 +859,7 @@ pub fn run() -> Result<(), String> {
                         // across the timed wait blocks nobody in the UI.
                         let received = action_rx
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .recv_timeout(remaining);
                         match received {
                             // Process operations may block, but only on this sampler worker.
@@ -1025,8 +1021,8 @@ pub fn run() -> Result<(), String> {
                     }) {
                         Ok(_) => UiWakeDrain::Keep,
                         Err(error) => {
-                            settings_watch_watcher.set(SettingsWatch::Dead);
                             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                            settings_watch_watcher.set(SettingsWatch::Dead);
                             if WARNED.set(()).is_ok() {
                                 eprintln!(
                                     "flamewm-task-manager: settings watcher stopped: {error}; \
@@ -1204,12 +1200,13 @@ pub fn run() -> Result<(), String> {
                     _ => (None, false),
                 }
             };
-            if let Some(worker) = dead_handle {
-                if worker.is_finished() && worker.join().is_err() {
-                    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-                    if WARNED.set(()).is_ok() {
-                        eprintln!("flamewm-task-manager: sampler worker panicked");
-                    }
+            if let Some(worker) = dead_handle
+                && worker.is_finished()
+                && worker.join().is_err()
+            {
+                static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if WARNED.set(()).is_ok() {
+                    eprintln!("flamewm-task-manager: sampler worker panicked");
                 }
             }
             if was_dead && app.message != missing_message {
@@ -1272,7 +1269,7 @@ pub fn run() -> Result<(), String> {
                         // strength of a sample never legitimately accepted.
                         let _ = wake_queue
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .try_recv();
                         let spawned = spawn_sampler(&state);
                         match spawned {
@@ -1333,7 +1330,9 @@ pub fn run() -> Result<(), String> {
             // (normal exit after its one send, spawn failure, or panic): keep
             // the defaults/live snapshot already in place, and drop the
             // receiver so later wakes never poll the dead channel again.
-            let settings_received = settings_rx.as_ref().map(|rx| rx.try_recv());
+            let settings_received = settings_rx
+                .as_ref()
+                .map(std::sync::mpsc::Receiver::try_recv);
             match settings_received {
                 Some(Ok((stamp, snapshot))) => {
                     if !live_settings_wake.get()
@@ -1418,25 +1417,23 @@ pub fn run() -> Result<(), String> {
                     .last
                     .get()
                     .is_none_or(|last| last.elapsed() >= SETTINGS_REPOLL_INTERVAL)
+                && let Some(poll_writer) = &settings_poll_writer
+                && let Ok(stream) = poll_writer.try_clone()
             {
-                if let Some(poll_writer) = &settings_poll_writer {
-                    if let Ok(stream) = poll_writer.try_clone() {
-                        settings_poll.last.set(Some(Instant::now()));
-                        settings_poll.in_flight.store(true, Ordering::Relaxed);
-                        let poll_tx = settings_poll_tx.clone();
-                        let in_flight = Arc::clone(&settings_poll.in_flight);
-                        let spawned = std::thread::Builder::new()
-                            .name("flamewm-taskmgr-settings-repoll".into())
-                            .spawn(move || {
-                                let _guard = SettingsPollGuard { stream, in_flight };
-                                let snapshot = initial_settings();
-                                let _ = poll_tx.try_send((Instant::now(), snapshot));
-                            })
-                            .is_ok();
-                        if !spawned {
-                            settings_poll.in_flight.store(false, Ordering::Relaxed);
-                        }
-                    }
+                settings_poll.last.set(Some(Instant::now()));
+                settings_poll.in_flight.store(true, Ordering::Relaxed);
+                let poll_tx = settings_poll_tx.clone();
+                let in_flight = Arc::clone(&settings_poll.in_flight);
+                let spawned = std::thread::Builder::new()
+                    .name("flamewm-taskmgr-settings-repoll".into())
+                    .spawn(move || {
+                        let _guard = SettingsPollGuard { stream, in_flight };
+                        let snapshot = initial_settings();
+                        let _ = poll_tx.try_send((Instant::now(), snapshot));
+                    })
+                    .is_ok();
+                if !spawned {
+                    settings_poll.in_flight.store(false, Ordering::Relaxed);
                 }
             }
             loop {
@@ -1451,7 +1448,7 @@ pub fn run() -> Result<(), String> {
                 // every other receiver lock in this file.
                 let received = wake_queue
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .try_recv();
                 match received {
                     // No viewport-generation check on apply, deliberately: a resize
@@ -1631,12 +1628,12 @@ pub fn run() -> Result<(), String> {
     // 250 ms reply call, so this join is bounded even if the connect itself
     // stalls; a timed-out inner connect thread is detached and drops its
     // result on a closed channel when it eventually returns.
-    if let Some(worker) = settings_worker {
-        if worker.join().is_err() {
-            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            if WARNED.set(()).is_ok() {
-                eprintln!("flamewm-task-manager: settings worker panicked");
-            }
+    if let Some(worker) = settings_worker
+        && worker.join().is_err()
+    {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            eprintln!("flamewm-task-manager: settings worker panicked");
         }
     }
     outcome

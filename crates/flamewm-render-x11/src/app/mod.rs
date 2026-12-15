@@ -1345,11 +1345,13 @@ pub(crate) fn forget_visual_alpha_masks_for_display(display: *mut Display) {
         .retain(|(cached_display, _), _| *cached_display != key);
 }
 
-static ARGB_VISUAL_BY_DISPLAY_SCREEN: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(usize, i32), Option<usize>>>,
-> = std::sync::OnceLock::new();
+/// ARGB32 visual lookup cached per `(display, screen)`.
+type ArgbVisualCache = HashMap<(usize, i32), Option<usize>>;
 
-fn argb_visual_cache() -> &'static std::sync::Mutex<HashMap<(usize, i32), Option<usize>>> {
+static ARGB_VISUAL_BY_DISPLAY_SCREEN: std::sync::OnceLock<std::sync::Mutex<ArgbVisualCache>> =
+    std::sync::OnceLock::new();
+
+fn argb_visual_cache() -> &'static std::sync::Mutex<ArgbVisualCache> {
     ARGB_VISUAL_BY_DISPLAY_SCREEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -1395,11 +1397,13 @@ pub(crate) fn cached_argb32_visual(display: *mut Display, screen: i32) -> Option
     visual
 }
 
-static COMPOSITOR_BY_DISPLAY_SCREEN: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(usize, i32), (bool, bool)>>,
-> = std::sync::OnceLock::new();
+/// `(compositor_backdrop, compositor)` cached per `(display, screen)`.
+type CompositorCache = HashMap<(usize, i32), (bool, bool)>;
 
-fn compositor_detection_cache() -> &'static std::sync::Mutex<HashMap<(usize, i32), (bool, bool)>> {
+static COMPOSITOR_BY_DISPLAY_SCREEN: std::sync::OnceLock<std::sync::Mutex<CompositorCache>> =
+    std::sync::OnceLock::new();
+
+fn compositor_detection_cache() -> &'static std::sync::Mutex<CompositorCache> {
     COMPOSITOR_BY_DISPLAY_SCREEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 

@@ -17,6 +17,19 @@ pub(super) type FlexBase<'a> = (
     std::borrow::Cow<'a, Style>,
 );
 
+/// Placement request for one node during the layout walk: its index, top-left position,
+/// available size, and the optional forced dimensions its parent resolved.
+#[derive(Clone, Copy)]
+pub(super) struct NodePlace {
+    pub(super) index: u32,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) avail_w: f32,
+    pub(super) avail_h: f32,
+    pub(super) forced_w: Option<f32>,
+    pub(super) forced_h: Option<f32>,
+}
+
 pub(super) struct Engine<'a, 'b> {
     pub(super) document: &'a RuntimeDocument,
     pub(super) interaction: InteractionState,
@@ -199,34 +212,23 @@ impl<'a, 'b> Engine<'a, 'b> {
         )
     }
 
-    pub(super) fn layout_node(
-        &mut self,
-        index: u32,
-        x: f32,
-        y: f32,
-        avail_w: f32,
-        avail_h: f32,
-        forced_w: Option<f32>,
-        forced_h: Option<f32>,
-    ) -> (f32, f32) {
-        let style = self.style(index);
-        self.layout_node_styled(index, x, y, avail_w, avail_h, forced_w, forced_h, &style)
+    pub(super) fn layout_node(&mut self, place: NodePlace) -> (f32, f32) {
+        let style = self.style(place.index);
+        self.layout_node_styled(place, &style)
     }
 
     /// [`layout_node`] with the caller's already-resolved style for `index`: each placement pass
     /// resolves a child's style once and must not resolve it again inside the node walk.
-    #[allow(clippy::too_many_arguments)]
-    fn layout_node_styled(
-        &mut self,
-        index: u32,
-        x: f32,
-        y: f32,
-        avail_w: f32,
-        avail_h: f32,
-        forced_w: Option<f32>,
-        forced_h: Option<f32>,
-        style: &Style,
-    ) -> (f32, f32) {
+    fn layout_node_styled(&mut self, place: NodePlace, style: &Style) -> (f32, f32) {
+        let NodePlace {
+            index,
+            x,
+            y,
+            avail_w,
+            avail_h,
+            forced_w,
+            forced_h,
+        } = place;
         let kind = self.document.document.nodes[index as usize].kind;
         if style.display == Display::None {
             self.boxes[index as usize].rect = Rect::default();
@@ -329,13 +331,15 @@ impl<'a, 'b> Engine<'a, 'b> {
             let forced_w = child_style.width.resolve(width).or(Some(child_w));
             let forced_h = child_style.height.resolve(height);
             let (actual_w, actual_h) = self.layout_node_styled(
-                child,
-                child_x,
-                cursor_y,
-                child_w,
-                height,
-                forced_w,
-                forced_h,
+                NodePlace {
+                    index: child,
+                    x: child_x,
+                    y: cursor_y,
+                    avail_w: child_w,
+                    avail_h: height,
+                    forced_w,
+                    forced_h,
+                },
                 &child_style,
             );
             cursor_y += actual_h + child_style.margin.bottom;
@@ -509,13 +513,15 @@ impl<'a, 'b> Engine<'a, 'b> {
                 (x + cross_offset, y + cursor, Some(cross), Some(main))
             };
             let (actual_w, actual_h) = self.layout_node_styled(
-                *child,
-                child_x,
-                child_y,
-                width,
-                height,
-                forced_w,
-                forced_h,
+                NodePlace {
+                    index: *child,
+                    x: child_x,
+                    y: child_y,
+                    avail_w: width,
+                    avail_h: height,
+                    forced_w,
+                    forced_h,
+                },
                 child_style,
             );
             let actual_cross = if is_row { actual_h } else { actual_w };
@@ -584,13 +590,15 @@ impl<'a, 'b> Engine<'a, 'b> {
             let child_y = y + top
                 .unwrap_or_else(|| bottom.map(|value| height - value - child_h).unwrap_or(0.0));
             self.layout_node_styled(
-                child,
-                child_x,
-                child_y,
-                width,
-                height,
-                Some(child_w),
-                Some(child_h),
+                NodePlace {
+                    index: child,
+                    x: child_x,
+                    y: child_y,
+                    avail_w: width,
+                    avail_h: height,
+                    forced_w: Some(child_w),
+                    forced_h: Some(child_h),
+                },
                 &style,
             );
         }

@@ -100,11 +100,14 @@ impl From<std::io::Error> for AssistantError {
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<CancelState>);
 
+type WakeHook = Box<dyn Fn() + Send + Sync>;
+type HookList = Vec<(u64, WakeHook)>;
+
 #[derive(Default)]
 struct CancelState {
     cancelled: AtomicBool,
     /// One-shot wake closures, e.g. a channel send that ends a blocking stream read.
-    hooks: Mutex<Vec<(u64, Box<dyn Fn() + Send + Sync>)>>,
+    hooks: Mutex<HookList>,
     next_hook: AtomicU64,
 }
 
@@ -114,6 +117,7 @@ impl fmt::Debug for CancelState {
             .debug_struct("CancelState")
             .field("cancelled", &self.cancelled.load(Ordering::SeqCst))
             .field("hooks", &self.hooks.lock().map_or(0, |hooks| hooks.len()))
+            .field("next_hook", &self.next_hook.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -127,7 +131,7 @@ pub struct CancelHook {
 }
 
 impl CancelHook {
-    fn lock(state: &CancelState) -> MutexGuard<'_, Vec<(u64, Box<dyn Fn() + Send + Sync>)>> {
+    fn lock(state: &CancelState) -> MutexGuard<'_, HookList> {
         state
             .hooks
             .lock()

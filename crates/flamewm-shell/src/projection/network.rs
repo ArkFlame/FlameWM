@@ -101,14 +101,14 @@ fn ap_adapter_label(
     ap_path: &str,
 ) -> Option<String> {
     fn label_of(ap: &flamewm_api::system::NetworkAccessPointSnapshot) -> String {
-        if !ap.interface.is_empty() {
-            ap.interface.clone()
-        } else {
+        if ap.interface.is_empty() {
             ap.device_path
                 .rsplit('/')
                 .next()
                 .unwrap_or_default()
                 .to_owned()
+        } else {
+            ap.interface.clone()
         }
     }
     let devices = network

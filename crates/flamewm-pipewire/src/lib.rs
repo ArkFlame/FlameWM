@@ -1,4 +1,4 @@
-//! PipeWire native-protocol codec for the FlameWM ScreenCast producer.
+//! `PipeWire` native-protocol codec for the `FlameWM` `ScreenCast` producer.
 //!
 //! This crate is pure byte-level encoding and decoding. It links no libpipewire, so
 //! host builds do not depend on `libpipewire-0.3` being installed. It provides:
@@ -9,7 +9,7 @@
 //!   and then publishes once a consumer has negotiated a format.
 //!
 //! Not here yet: the unix-socket handshake (core hello, registry, client-node create),
-//! SCM_RIGHTS fd passing, and the stream state machine. Until those exist, a portal
+//! `SCM_RIGHTS` fd passing, and the stream state machine. Until those exist, a portal
 //! `Start` must keep answering response 2 with no streams.
 //!
 //! Wire constants are taken from the PipeWire/SPA headers as mirrored in the vendored

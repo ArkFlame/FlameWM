@@ -62,12 +62,11 @@ impl OutputBacklog {
                 self.global.push_back(event);
                 continue;
             };
-            match self.tab_slots.get(&id).copied() {
-                Some(slot) => self.tabs[slot].1.push_back(event),
-                None => {
-                    self.tab_slots.insert(id, self.tabs.len());
-                    self.tabs.push((id, VecDeque::from([event])));
-                }
+            if let Some(slot) = self.tab_slots.get(&id).copied() {
+                self.tabs[slot].1.push_back(event);
+            } else {
+                self.tab_slots.insert(id, self.tabs.len());
+                self.tabs.push((id, VecDeque::from([event])));
             }
         }
     }
@@ -420,7 +419,7 @@ mod tests {
         assert!(!commit_due(
             false,
             true,
-            Some(FRAME - Duration::from_micros(1))
+            Some(FRAME.checked_sub(Duration::from_micros(1)).unwrap())
         ));
         assert!(
             commit_due(false, true, Some(FRAME)),

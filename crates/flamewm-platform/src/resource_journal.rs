@@ -239,7 +239,7 @@ fn marker_free(dir: &OwnedFd, name: &CStr) -> bool {
 fn check_private_file(file: &OwnedFd) -> io::Result<()> {
     let stat = fs::fstat(file)?;
     if stat.st_uid != rustix::process::getuid().as_raw()
-        || stat.st_mode & 0o170000 != 0o100000
+        || stat.st_mode & 0o170_000 != 0o100_000
         || stat.st_mode & 0o7777 != 0o600
         || stat.st_nlink != 1
     {
@@ -278,7 +278,7 @@ impl LockGuard<'_> {
             let mut file = File::from(fd);
             let stat = fs::fstat(&file)?;
             if stat.st_uid != rustix::process::getuid().as_raw()
-                || stat.st_mode & 0o170000 != 0o100000
+                || stat.st_mode & 0o170_000 != 0o100_000
                 || stat.st_mode & 0o7777 != 0o600
             {
                 return Err(io::Error::new(
@@ -325,7 +325,7 @@ impl LockGuard<'_> {
         };
         let stat = fs::fstat(&fd)?;
         if stat.st_uid != rustix::process::getuid().as_raw()
-            || stat.st_mode & 0o170000 != 0o100000
+            || stat.st_mode & 0o170_000 != 0o100_000
             || stat.st_mode & 0o7777 != 0o600
             || stat.st_size < 0
         {

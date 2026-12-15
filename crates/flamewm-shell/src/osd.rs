@@ -563,7 +563,7 @@ impl OsdController {
         let Some(surface) = self.surface else {
             return Ok(());
         };
-        if !self.state.deadline().is_some_and(|at| now < at) {
+        if self.state.deadline().is_none_or(|at| now >= at) {
             return Ok(());
         }
         let card = if self.workspace_card {

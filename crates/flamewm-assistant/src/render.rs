@@ -67,25 +67,29 @@ impl Assistant {
         let pages = rows.len().div_ceil(MODEL_ROWS).max(1);
         doc.text("model-page", format!("{} / {}", self.model_page + 1, pages))?;
         let ids = &*MODEL_IDS;
-        for slot in 0..MODEL_ROWS {
+        for (slot, id) in ids.iter().enumerate() {
             let row = rows.get(self.model_page * MODEL_ROWS + slot);
             let header = match row {
                 Some(MenuRow::Header(provider)) => Some(*provider),
                 _ => None,
             };
-            doc.visible(&ids[slot].head, open && header.is_some())?;
+            doc.visible(&id.head, open && header.is_some())?;
             if let Some(provider) = header {
-                doc.text_ref(&ids[slot].head_text, provider.title())?;
+                doc.text_ref(&id.head_text, provider.title())?;
             }
             let model_row = match row {
-                Some(MenuRow::Model { provider, id }) => Some((*provider, id)),
+                Some(MenuRow::Model {
+                    provider,
+                    id: model_id,
+                }) => Some((*provider, model_id)),
                 _ => None,
             };
-            doc.visible(&ids[slot].row, open && model_row.is_some())?;
-            if let Some((provider, id)) = model_row {
-                let current = provider == self.selection.provider && *id == self.selection.model;
-                doc.text(&ids[slot].text, pretty_model(id))?;
-                doc.visible(&ids[slot].check, current)?;
+            doc.visible(&id.row, open && model_row.is_some())?;
+            if let Some((provider, model_id)) = model_row {
+                let current =
+                    provider == self.selection.provider && *model_id == self.selection.model;
+                doc.text(&id.text, pretty_model(model_id))?;
+                doc.visible(&id.check, current)?;
             }
         }
         Ok(())
@@ -94,19 +98,19 @@ impl Assistant {
     fn paint_chat(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let rows: Vec<Row<'_>> = self.history.rows();
         let ids = &*CHAT_IDS;
-        for slot in 0..SLOTS {
+        for (slot, id) in ids.iter().enumerate() {
             let row = rows.get(slot);
             let user = row.filter(|row| row.role == Role::User);
             let other = row.filter(|row| row.role != Role::User);
             // Every bubble shrink-wraps to its text (max-width in CSS). Greedy wrap inside a box as
             // wide as its longest line yields the same lines the height estimate measured.
-            doc.visible(&ids[slot].user, user.is_some())?;
-            doc.visible(&ids[slot].assistant, other.is_some())?;
+            doc.visible(&id.user, user.is_some())?;
+            doc.visible(&id.assistant, other.is_some())?;
             if let Some(row) = user {
-                doc.text_ref(&ids[slot].user_text, row.text)?;
+                doc.text_ref(&id.user_text, row.text)?;
             }
             if let Some(row) = other {
-                doc.text_ref(&ids[slot].assistant_text, row.text)?;
+                doc.text_ref(&id.assistant_text, row.text)?;
             }
         }
         let empty = self.input.is_empty();

@@ -305,7 +305,10 @@ mod stack_layer_tests {
 
     #[test]
     fn card_already_above_the_fullscreen_frame_is_left_alone() {
-        assert!(cards_to_raise(&[entry(2, false), entry(1, true)]).is_empty());
+        assert_eq!(
+            cards_to_raise(&[entry(2, false), entry(1, true)]),
+            [] as [u32; 0]
+        );
     }
 
     #[test]
@@ -322,8 +325,11 @@ mod stack_layer_tests {
 
     #[test]
     fn no_card_or_no_other_window_raises_nothing() {
-        assert!(cards_to_raise(&[]).is_empty());
-        assert!(cards_to_raise(&[entry(1, true)]).is_empty());
-        assert!(cards_to_raise(&[entry(1, false), entry(2, false)]).is_empty());
+        assert_eq!(cards_to_raise(&[]), [] as [u32; 0]);
+        assert_eq!(cards_to_raise(&[entry(1, true)]), [] as [u32; 0]);
+        assert_eq!(
+            cards_to_raise(&[entry(1, false), entry(2, false)]),
+            [] as [u32; 0]
+        );
     }
 }

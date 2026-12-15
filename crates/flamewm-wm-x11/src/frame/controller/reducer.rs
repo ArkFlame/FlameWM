@@ -267,6 +267,7 @@ pub fn reduce_owned(
 /// motion and every non-motion event delegate to [`reduce_owned`] and move its plan into
 /// `out`, so effects, ordering, and pixels are unchanged. Step 1 of the hot-path plan:
 /// callers still use [`reduce_owned`]; wiring one long-lived buffer into `Wm` is step 2.
+#[cfg(test)]
 #[must_use]
 pub fn reduce_owned_into(
     state: ControllerState,
@@ -389,7 +390,9 @@ mod reusable_buffer_reducer_tests {
             assert_eq!(next.session, expected_next.session);
             assert_eq!(out, expected_effects);
             let capacity = out.capacity();
-            reduce_owned_into(moved(), motion(x, y), &mut out);
+            let next = reduce_owned_into(moved(), motion(x, y), &mut out);
+            assert_eq!(next.placement, expected_next.placement);
+            assert_eq!(next.session, expected_next.session);
             assert_eq!(out.capacity(), capacity);
         }
     }

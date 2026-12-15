@@ -628,11 +628,11 @@ pub(super) fn parse_wifi_profile_metadata(
                             id = Some(item_string(
                                 &unwrap_variant(value),
                                 "NetworkManager profile id",
-                            )?)
+                            )?);
                         }
                         "autoconnect" => {
                             autoconnect =
-                                item_bool(&unwrap_variant(value), "NetworkManager autoconnect")?
+                                item_bool(&unwrap_variant(value), "NetworkManager autoconnect")?;
                         }
                         _ => {}
                     }
@@ -737,7 +737,7 @@ impl NetworkManagerProvider {
                             && !interface.is_empty()
                             && device.interface != *interface
                         {
-                            device.interface = interface.clone();
+                            device.interface.clone_from(interface);
                             interface_changed = true;
                         }
                     }
@@ -952,10 +952,7 @@ impl NetworkManagerProvider {
             | PendingRequest::Action
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent { .. } => Ok(()),
-            PendingRequest::ForgetProfile {
-                generation,
-                profile: _,
-            } => {
+            PendingRequest::ForgetProfile { generation } => {
                 if generation == self.controller.generation() {
                     self.queue_profiles(generation)?;
                 }
@@ -977,16 +974,10 @@ impl NetworkManagerProvider {
                 let updated = super::actions::profile_autoconnect_settings(settings, enabled)?;
                 self.queue(
                     super::actions::update_connection_message(&profile, updated)?,
-                    PendingRequest::UpdateAutoconnect {
-                        generation,
-                        profile,
-                    },
+                    PendingRequest::UpdateAutoconnect { generation },
                 )
             }
-            PendingRequest::UpdateAutoconnect {
-                generation,
-                profile: _,
-            } => {
+            PendingRequest::UpdateAutoconnect { generation } => {
                 if generation == self.controller.generation() {
                     self.queue_profiles(generation)?;
                 }

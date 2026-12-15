@@ -584,10 +584,10 @@ fn arm(hub: &Hub) {
         }
         dirty.armed = true;
     }
-    if let Some(coalesce) = hub.coalesce.upgrade() {
-        if let Some(timer) = coalesce.borrow_mut().as_mut() {
-            timer.restart_rt(MonotonicTs::now() + COALESCE_WINDOW);
-        }
+    if let Some(coalesce) = hub.coalesce.upgrade()
+        && let Some(timer) = coalesce.borrow_mut().as_mut()
+    {
+        timer.restart_rt(MonotonicTs::now() + COALESCE_WINDOW);
     }
 }
 
@@ -647,12 +647,11 @@ fn end_pass(hub: &Hub, epoch: u64, cache: Option<ListCache>) {
             return;
         }
         dirty.busy = false;
-        match cache {
-            Some(cache) => dirty.cache = Some(cache),
-            None => {
-                dirty.cache = None;
-                dirty.full = true;
-            }
+        if let Some(cache) = cache {
+            dirty.cache = Some(cache);
+        } else {
+            dirty.cache = None;
+            dirty.full = true;
         }
         dirty.has_work()
     };
@@ -1073,7 +1072,7 @@ fn apply_patch(
 
 /// Inserts, replaces or removes the entry with `id` in a list kept sorted by `key`.
 fn upsert<T>(list: &mut Vec<T>, id: u32, entry: Option<T>, key: impl Fn(&T) -> u32) {
-    match (list.binary_search_by_key(&id, |item| key(item)), entry) {
+    match (list.binary_search_by_key(&id, key), entry) {
         (Ok(position), Some(item)) => list[position] = item,
         (Ok(position), None) => {
             list.remove(position);
@@ -1129,7 +1128,7 @@ fn mark_disconnected(hub: &Hub, generation: u64) {
     reset_connection(hub);
     emit_snapshot(hub);
     if let Some(delay) = retry_delay {
-        restart_timer(&hub.timer, Duration::from_millis(delay))
+        restart_timer(&hub.timer, Duration::from_millis(delay));
     } else {
         let delay = lock(&hub.controller).next_slow_retry_delay_ms();
         restart_timer(&hub.timer, Duration::from_millis(delay));

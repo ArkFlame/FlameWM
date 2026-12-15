@@ -89,6 +89,24 @@ impl HitRegion {
     }
 }
 
+/// Result of a hover-cache lookup: `Miss` needs a rescan, while `Cached` holds a proven answer
+/// (which may itself be `None` for "no window hit").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoverHit {
+    Miss,
+    Cached(Option<Hit>),
+}
+
+impl HoverHit {
+    /// The proven answer, or `classify` on a miss.
+    pub(crate) fn unwrap_or_else(self, classify: impl FnOnce() -> Option<Hit>) -> Option<Hit> {
+        match self {
+            Self::Miss => classify(),
+            Self::Cached(hit) => hit,
+        }
+    }
+}
+
 /// One reusable classification and the region it is valid for.
 #[derive(Default)]
 pub(super) struct HitCache {
@@ -121,15 +139,15 @@ impl HitCache {
     }
 
     /// Read-only lookup: the cached answer when the generation matches and `location` lies in the
-    /// proven region, otherwise `None` (a miss). Never classifies and never mutates the cache.
-    pub(super) fn peek(
-        &self,
-        model: &WindowModel,
-        location: Point<f64, Logical>,
-    ) -> Option<Option<Hit>> {
+    /// proven region, otherwise a `HoverHit::Miss`. Never classifies and never mutates the cache.
+    pub(super) fn peek(&self, model: &WindowModel, location: Point<f64, Logical>) -> HoverHit {
         let valid = self.generation == Some(generation_key(model))
             && self.region.contains(location.x, location.y);
-        valid.then_some(self.hit)
+        if valid {
+            HoverHit::Cached(self.hit)
+        } else {
+            HoverHit::Miss
+        }
     }
 
     /// Forget the answer: the next lookup must classify again.
@@ -259,13 +277,14 @@ pub(super) fn cached_managed_hit(
     })
 }
 
-/// Hover lookup for the render path. Outer `None` is a miss: the caller must rescan with
-/// `WindowModel::hit`. A `Some` answer equals that rescan, because the region is proven.
-pub(crate) fn hover_managed_hit(
-    model: &WindowModel,
-    location: Point<f64, Logical>,
-) -> Option<Option<Hit>> {
-    MANAGED_HIT.with(|cache| cache.try_borrow().ok()?.peek(model, location))
+/// Hover lookup for the render path. `HoverHit::Miss` needs a rescan with `WindowModel::hit`; a
+/// `Cached` answer equals that rescan, because the region is proven.
+pub(crate) fn hover_managed_hit(model: &WindowModel, location: Point<f64, Logical>) -> HoverHit {
+    MANAGED_HIT.with(|cache| {
+        cache
+            .try_borrow()
+            .map_or(HoverHit::Miss, |cache| cache.peek(model, location))
+    })
 }
 
 /// Drop the cached answer, e.g. after a lock-hint warp outside the motion path.
@@ -355,16 +374,16 @@ mod tests {
         let inside = Point::<f64, Logical>::from((400.25, 300.0));
         let outside = Point::<f64, Logical>::from((690.0, 300.0));
 
-        assert_eq!(cache.peek(&model, point), None);
+        assert_eq!(cache.peek(&model, point), HoverHit::Miss);
         assert_eq!(
             at(&mut cache, &model, point.x, point.y),
             model.hit(point.x, point.y)
         );
         assert_eq!(
             cache.peek(&model, inside),
-            Some(model.hit(inside.x, inside.y))
+            HoverHit::Cached(model.hit(inside.x, inside.y))
         );
-        assert_eq!(cache.peek(&model, outside), None);
+        assert_eq!(cache.peek(&model, outside), HoverHit::Miss);
         assert_eq!(
             at(&mut cache, &model, inside.x, inside.y),
             model.hit(inside.x, inside.y)
@@ -372,7 +391,7 @@ mod tests {
         let before = model.revision();
         model.raise(1);
         assert_ne!(model.revision(), before);
-        assert_eq!(cache.peek(&model, inside), None);
+        assert_eq!(cache.peek(&model, inside), HoverHit::Miss);
     }
 
     #[test]
@@ -380,15 +399,15 @@ mod tests {
         let model = two_windows();
         let point = Point::<f64, Logical>::from((-100.0, -100.0));
         invalidate_managed_hit();
-        assert_eq!(hover_managed_hit(&model, point), None);
+        assert_eq!(hover_managed_hit(&model, point), HoverHit::Miss);
         assert_eq!(
             cached_managed_hit(&model, point),
             model.hit(point.x, point.y)
         );
-        assert_eq!(hover_managed_hit(&model, point), Some(None));
+        assert_eq!(hover_managed_hit(&model, point), HoverHit::Cached(None));
         MANAGED_HIT.with(|cache| {
             let _borrow = cache.borrow_mut();
-            assert_eq!(hover_managed_hit(&model, point), None);
+            assert_eq!(hover_managed_hit(&model, point), HoverHit::Miss);
         });
         invalidate_managed_hit();
     }
@@ -556,7 +575,7 @@ mod tests {
     #[test]
     fn regions_are_constant_at_and_around_every_boundary() {
         let model = two_windows();
-        let mut points = vec![
+        let points = vec![
             (400.0, 300.0),
             (112.0, 300.0),
             (111.75, 300.0),

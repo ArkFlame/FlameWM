@@ -39,12 +39,12 @@ fn clone_wake_reader(fd: std::os::fd::RawFd) -> Option<std::fs::File> {
     ))
 }
 
-fn read_wake_byte(reader: &Option<std::fs::File>) -> WakeByte {
+fn read_wake_byte(reader: Option<&std::fs::File>) -> WakeByte {
     use std::io::Read;
     let Some(file) = reader else {
         return WakeByte::Empty;
     };
-    let mut handle = &*file;
+    let mut handle = file;
     let mut byte = [0_u8; 1];
     loop {
         match handle.read(&mut byte) {
@@ -592,7 +592,7 @@ pub(super) fn execute() -> Result<(), String> {
                     if slack == 0 {
                         break;
                     }
-                    match read_wake_byte(&wake_reader) {
+                    match read_wake_byte(wake_reader.as_ref()) {
                         WakeByte::Byte => slack -= 1,
                         WakeByte::Empty | WakeByte::Closed => break,
                     }
@@ -1773,12 +1773,11 @@ fn project_panel_critical(
         .panel_outputs()
         .first()
         .and_then(|(_, output)| surfaces.placement_for_output(output))
-        .map(|placement| {
+        .map_or(async_projection::START_ICON_PX, |placement| {
             async_projection::start_icon_device_px(crate::runtime::panel_ui_scale(
                 placement.output.shell_scale_percent,
             ))
-        })
-        .unwrap_or(async_projection::START_ICON_PX);
+        });
     runtime
         .with_document(surfaces.start, |document| {
             async_projection::project_start_rail_at(

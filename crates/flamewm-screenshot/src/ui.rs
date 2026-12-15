@@ -202,7 +202,7 @@ fn put_image<C: Connection>(
 
 /// Waits for the X socket without exposing the native handle to callers. Only the connection
 /// implementation can reach its read end; the rest of this module deals in typed events.
-trait EventFd {
+pub(crate) trait EventFd {
     fn wait_readable(&self, timeout: Timespec) -> rustix::io::Result<usize>;
 }
 
@@ -451,7 +451,7 @@ fn coord_i16(value: f64) -> Option<i16> {
     i16::try_from(value as i32).ok()
 }
 
-impl<'a, C: Connection> Overlay<'a, C> {
+impl<C: Connection> Overlay<'_, C> {
     /// Composites the live selection into `work` before repainting the window. Restoring the
     /// previous rectangle from `backdrop` first means a shrinking or cancelled drag never leaves
     /// a stale bright patch, and an Expose repaint cannot show a dimmed selection.
@@ -480,12 +480,12 @@ impl<'a, C: Connection> Overlay<'a, C> {
             w: u32::from(self.width),
             h: u32::from(self.height),
         };
-        if let Some(r) = rect.intersect(bounds) {
-            if let Some((x, y, w, h)) = request_geometry(r) {
-                self.conn
-                    .copy_area(self.work, self.win, self.gc, x, y, x, y, w, h)
-                    .map_err(err)?;
-            }
+        if let Some(r) = rect.intersect(bounds)
+            && let Some((x, y, w, h)) = request_geometry(r)
+        {
+            self.conn
+                .copy_area(self.work, self.win, self.gc, x, y, x, y, w, h)
+                .map_err(err)?;
         }
         Ok(())
     }
@@ -824,7 +824,7 @@ pub fn select_region<C: Connection + EventFd>(
                     ready = true;
                     eprintln!("FlameWM: region overlay ready");
                 }
-                region::SelectionStep::Redraw
+                state.apply(region::SelectionEvent::Expose, bounds)
             }
             _ => region::SelectionStep::Ignore,
         };
@@ -1310,12 +1310,11 @@ mod tests {
                 seen.push(e.sequence);
             }
             // Same refill as both modal loops: queued events first, socket only when empty.
-            next = match pending.pop_front() {
-                Some(event) => Some(event),
-                None => {
-                    polled += 1;
-                    None
-                }
+            next = if let Some(event) = pending.pop_front() {
+                Some(event)
+            } else {
+                polled += 1;
+                None
             };
         }
         assert_eq!(seen, [11, 22, 33]);
@@ -1442,7 +1441,7 @@ mod tests {
         let full = Image {
             width: 4,
             height: 4,
-            rgba: vec![200u8, 100, 50, 255].repeat(16),
+            rgba: [200u8, 100, 50, 255].repeat(16),
             captured_at: Instant::now(),
         };
         let layout = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000];
@@ -1464,7 +1463,7 @@ mod tests {
                 shown[at..at + 4].copy_from_slice(&bright[at..at + 4]);
             }
         }
-        let inside = (1 * 4 + 1) * 4;
+        let inside = (4 + 1) * 4;
         let outside = 0;
         assert_eq!(&shown[inside..inside + 4], &bright[inside..inside + 4]);
         assert_ne!(shown[outside], bright[outside]);

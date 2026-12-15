@@ -263,21 +263,17 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
         if !allowed(state, client) {
             return;
         }
-        match request {
-            zwp_virtual_keyboard_v1::Request::Key {
-                time,
-                key,
-                state: key_state,
-            } => {
-                if let (Some(code), Some(key_state)) =
-                    (evdev_to_keycode(key), key_state_from_wire(key_state))
-                {
-                    state.on_key_raw(Keycode::new(code), key_state, time);
-                }
-            }
-            // Keymap: the fd is dropped unread, the compositor's own xkb keymap stays in force.
-            // Modifiers: ignored, modifier state comes from the keys above.
-            _ => {}
+        // Keymap: the fd is dropped unread, the compositor's own xkb keymap stays in force.
+        // Modifiers: ignored, modifier state comes from the keys above.
+        if let zwp_virtual_keyboard_v1::Request::Key {
+            time,
+            key,
+            state: key_state,
+        } = request
+            && let (Some(code), Some(key_state)) =
+                (evdev_to_keycode(key), key_state_from_wire(key_state))
+        {
+            state.on_key_raw(Keycode::new(code), key_state, time);
         }
     }
 }

@@ -762,7 +762,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// A watched window repainted (open or closed): marks its preview dirty, so it is never served
     /// stale. The damage region is not subtracted here; the arm right before the next capture
-    /// clears it, and NON_EMPTY then reports the following paint. A closed switcher only marks.
+    /// clears it, and `NON_EMPTY` then reports the following paint. A closed switcher only marks.
     pub(super) fn switcher_damaged(&mut self, window: Window, _damage_id: u32) {
         self.switcher_thumbs.damage(window);
         if self.switcher.is_open() {
@@ -770,7 +770,7 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    /// A managed client reported its size (ConfigureNotify on the client window). A size change drops
+    /// A managed client reported its size (`ConfigureNotify` on the client window). A size change drops
     /// its cached thumbnail; a move keeps it. Minimised windows keep their last frame.
     pub(super) fn switcher_client_configured(&mut self, window: Window, width: u16, height: u16) {
         if self

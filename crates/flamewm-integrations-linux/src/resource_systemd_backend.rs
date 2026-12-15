@@ -46,7 +46,17 @@ pub struct SystemdResourceBackend {
     in_flight: Vec<InFlight>,
     completed: Vec<Completion>,
     early_jobs: Vec<JobRemoved>,
-    systemd_version: Option<Option<String>>,
+    systemd_version: CachedSystemdVersion,
+}
+
+/// The last manager version probe result.
+enum CachedSystemdVersion {
+    /// No probe reply has been recorded yet.
+    Unprobed,
+    /// A probe reply arrived without a usable version string.
+    Unavailable,
+    /// A probe reply reported this version.
+    Known(String),
 }
 
 /// One submitted operation awaiting a reply or a job completion.
@@ -125,7 +135,7 @@ impl SystemdResourceBackend {
             in_flight: Vec::new(),
             completed: Vec::new(),
             early_jobs: Vec::new(),
-            systemd_version: None,
+            systemd_version: CachedSystemdVersion::Unprobed,
         };
         backend.try_connect(0);
         Ok(backend)
@@ -162,7 +172,7 @@ impl SystemdResourceBackend {
             return;
         }
         // The replacement bus connection may reach a restarted manager with a different version.
-        self.systemd_version = None;
+        self.systemd_version = CachedSystemdVersion::Unprobed;
         self.early_jobs.clear();
         for entry in self.in_flight.drain(..) {
             self.completed.push(Completion {
@@ -330,7 +340,10 @@ impl SystemdResourceBackend {
                 self.await_job(ticket, deadline_ms, unit, job);
             }
             (Stage::Probe, true, Payload::Version(version)) => {
-                self.systemd_version = Some(version.clone());
+                self.systemd_version = match &version {
+                    Some(version) => CachedSystemdVersion::Known(version.clone()),
+                    None => CachedSystemdVersion::Unavailable,
+                };
                 self.finish(ticket, Outcome::Capabilities(capabilities(version)));
             }
             (
@@ -458,17 +471,26 @@ impl ResourceBackend for SystemdResourceBackend {
         let ticket = Ticket(self.next_ticket);
         self.next_ticket = self.next_ticket.wrapping_add(1);
         if matches!(&op, Op::Probe { .. }) {
-            if let Some(version) = &self.systemd_version {
-                self.finish(ticket, Outcome::Capabilities(capabilities(version.clone())));
-                return Ok(ticket);
+            match &self.systemd_version {
+                CachedSystemdVersion::Unprobed => {}
+                CachedSystemdVersion::Unavailable => {
+                    self.finish(ticket, Outcome::Capabilities(capabilities(None)));
+                    return Ok(ticket);
+                }
+                CachedSystemdVersion::Known(version) => {
+                    self.finish(
+                        ticket,
+                        Outcome::Capabilities(capabilities(Some(version.clone()))),
+                    );
+                    return Ok(ticket);
+                }
             }
         }
         if matches!(&op, Op::SetQuota { .. } | Op::RestoreQuota { .. }) {
-            let version = self
-                .systemd_version
-                .as_ref()
-                .and_then(Option::as_deref)
-                .and_then(leading_number);
+            let version = match &self.systemd_version {
+                CachedSystemdVersion::Known(version) => leading_number(version),
+                CachedSystemdVersion::Unprobed | CachedSystemdVersion::Unavailable => None,
+            };
             match version {
                 Some(major) if major >= SYSTEMD_QUOTA_MIN_VERSION => {}
                 Some(_) => {

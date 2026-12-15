@@ -216,7 +216,10 @@ impl Watcher {
                 // arrives via the parent watch's ATTRIB and retries there.
                 if !self.watch_warned {
                     self.watch_warned = true;
-                    eprintln!("flamewm-finder: cannot watch unreadable folder {dir:?}");
+                    eprintln!(
+                        "flamewm-finder: cannot watch unreadable folder {}",
+                        dir.display()
+                    );
                 }
                 false
             }
@@ -297,8 +300,10 @@ impl Watcher {
                 Ok(new_wd) => {
                     // A wd already attributed to another folder is an alias
                     // watch on this inode; keep its stable attribution.
-                    if !self.dirs.contains_key(&new_wd) {
-                        self.dirs.insert(new_wd, path);
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.dirs.entry(new_wd)
+                    {
+                        entry.insert(path);
                         self.ids.insert(new_wd, id);
                     }
                 }

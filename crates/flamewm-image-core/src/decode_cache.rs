@@ -32,6 +32,7 @@ pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 /// A temp file older than this is an orphan from a crashed writer, never an active write.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Decodes `path` to natural-size straight RGBA8, reusing a cached raster when its key matches.
 pub fn decode_file_cached(path: &Path) -> Result<RgbaImage, String> {
@@ -451,7 +452,6 @@ fn write_entry(entry: &Path, image: &RgbaImage) {
         return;
     }
     // Write to a unique temp name, then rename, so readers never see a partial entry.
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     // Stream the header and then the raster from the decoded image: staging both in one Vec
     // would duplicate the whole frame (tens of MiB for a 4K wallpaper) before it is freed.
     let mut header = [0u8; HEADER_LEN];

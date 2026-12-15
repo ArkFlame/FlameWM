@@ -824,9 +824,12 @@ mod tests {
 
     #[test]
     fn settings_css_uses_no_unsupported_pseudo_states_or_attribute_selectors() {
+        // `:focus-visible` is supported (ui/base/base.css uses it and the settings document
+        // compiles); plain `:focus` is not. Strip the supported form before the substring scan.
+        let css = CSS.replace(":focus-visible", "");
         for unsupported in [":focus", ":disabled", ":checked", "["] {
             assert!(
-                !CSS.contains(unsupported),
+                !css.contains(unsupported),
                 "settings CSS must not use {unsupported}; the render compiler does not support it"
             );
         }

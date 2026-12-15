@@ -371,20 +371,17 @@ pub fn presented_on_vblank(
     sequence: Option<u32>,
 ) {
     let key = output.name();
-    let (seq, kind) = match sequence {
-        Some(raw) => {
-            let seq = VBLANK_SEQUENCE.with(|cell| {
-                let mut map = cell.borrow_mut();
-                let next = extend_sequence(map.get(&key).copied(), raw);
-                map.insert(key, (raw, next));
-                next
-            });
-            (seq, vblank_kind(time.is_some()))
-        }
-        None => {
-            let last = VBLANK_SEQUENCE.with(|cell| cell.borrow().get(&key).map(|&(_, ext)| ext));
-            (last.unwrap_or(0), wp_presentation_feedback::Kind::empty())
-        }
+    let (seq, kind) = if let Some(raw) = sequence {
+        let seq = VBLANK_SEQUENCE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let next = extend_sequence(map.get(&key).copied(), raw);
+            map.insert(key, (raw, next));
+            next
+        });
+        (seq, vblank_kind(time.is_some()))
+    } else {
+        let last = VBLANK_SEQUENCE.with(|cell| cell.borrow().get(&key).map(|&(_, ext)| ext));
+        (last.unwrap_or(0), wp_presentation_feedback::Kind::empty())
     };
     let time = vblank_time(time, monotonic_now());
     report(feedback, output, time, seq, kind);

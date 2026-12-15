@@ -150,7 +150,6 @@ enum PendingRequest {
     },
     ForgetProfile {
         generation: u64,
-        profile: String,
     },
     ReadAutoconnect {
         generation: u64,
@@ -159,7 +158,6 @@ enum PendingRequest {
     },
     UpdateAutoconnect {
         generation: u64,
-        profile: String,
     },
     RegisterSecretAgent {
         generation: u64,
@@ -396,7 +394,7 @@ impl NetworkManagerProvider {
         self.refresh_snapshot_cache();
     }
 
-    /// Drops every piece of state tied to the current NetworkManager daemon
+    /// Drops every piece of state tied to the current `NetworkManager` daemon
     /// instance: in-flight replies, devices, cached profiles (wireless and
     /// VPN), the secret prompt, connect attempts and the last injected
     /// status. Clearing `pending` here means a late reply from the old

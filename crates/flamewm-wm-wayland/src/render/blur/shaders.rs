@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn sources_are_non_empty_and_declare_uniforms() {
         for src in [DOWNSAMPLE_FRAG, UPSAMPLE_FRAG] {
-            assert!(!src.is_empty());
+            assert_ne!(src, "");
             for name in REQUIRED_UNIFORMS {
                 assert!(src.contains(name), "missing {name}");
             }

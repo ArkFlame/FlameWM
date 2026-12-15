@@ -50,7 +50,7 @@ impl FocusOrderCache {
             )
         });
         if !valid {
-            self.order = FocusOrder::build(&document.compiled(), |index| {
+            self.order = FocusOrder::build(document.compiled(), |index| {
                 document.is_effectively_visible(index)
             });
             self.mark = Some(document.change_mark());
@@ -166,6 +166,7 @@ impl KeyboardRouter {
     }
 
     /// Collecting wrapper kept for callers (tests) that expect a `Vec`.
+    #[cfg(test)]
     pub(crate) fn route(
         &mut self,
         document: &mut flamewm_render_core::RuntimeDocument,
@@ -228,11 +229,11 @@ fn route_focus_with(
     let shift = key.modifiers.iter().any(|modifier| modifier == "Shift");
     // The document stays the focus authority (pointer focus can move it between keys);
     // syncing is O(1) and keeps the persistent owner exact.
-    owner.set(&document.compiled(), document.focus());
+    owner.set(document.compiled(), document.focus());
     let routed = if traversal {
         owner.handle_key_in_order(&key.key, shift, order.order(document))
     } else {
-        owner.handle_key_where(&document.compiled(), &key.key, shift, |_| true)
+        owner.handle_key_where(document.compiled(), &key.key, shift, |_| true)
     };
     match routed {
         FocusKey::Moved => {
@@ -242,7 +243,7 @@ fn route_focus_with(
         }
         FocusKey::Ignored if traversal => None,
         FocusKey::Ignored => Some(event),
-        FocusKey::Activate(index) => match action_for(&document.compiled(), index) {
+        FocusKey::Activate(index) => match action_for(document.compiled(), index) {
             Some(action) => Some(UiControllerEvent::Action(UiActionEvent {
                 action: action.to_owned(),
                 phase: UiActionPhase::Press,
@@ -338,7 +339,7 @@ pub fn tab_to_action_for_test(
             return None;
         }
         let focus = runtime.focus()?;
-        if action_for(&runtime.compiled(), focus) != Some(action) {
+        if action_for(runtime.compiled(), focus) != Some(action) {
             continue;
         }
         let layout = layout_memo.layout_at(&runtime, viewport);

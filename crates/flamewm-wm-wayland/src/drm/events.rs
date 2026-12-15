@@ -245,7 +245,7 @@ pub(super) fn on_drm_event(
             let sample = if super::frame_timing::enabled() {
                 vblank.and_then(|m| match m.time {
                     DrmEventTime::Monotonic(tv) => Some((m.sequence, tv)),
-                    _ => None,
+                    DrmEventTime::Realtime(_) => None,
                 })
             } else {
                 None
@@ -254,23 +254,23 @@ pub(super) fn on_drm_event(
             // Resize pacing anchors its vblank grid on the panel's last flip (docs/fusion/hunks/resize-pacing.md).
             // Not gated on the flip-trace sample: the anchor must track flips even with telemetry off.
             state.note_output_flip(std::time::Instant::now());
-            if let Some((seq, tv)) = sample {
-                if let Some(out) = d.surfaces.iter().find(|out| out.crtc == crtc) {
-                    let path = if out.scanout_hold.held() {
-                        super::frame_timing::FlipPath::Scanout
-                    } else {
-                        super::frame_timing::FlipPath::Composition
-                    };
-                    super::frame_timing::record_flip(
-                        u32::from(crtc),
-                        &out.output.name(),
-                        refresh_interval(&out.output),
-                        seq,
-                        tv,
-                        path,
-                        false,
-                    );
-                }
+            if let Some((seq, tv)) = sample
+                && let Some(out) = d.surfaces.iter().find(|out| out.crtc == crtc)
+            {
+                let path = if out.scanout_hold.held() {
+                    super::frame_timing::FlipPath::Scanout
+                } else {
+                    super::frame_timing::FlipPath::Composition
+                };
+                super::frame_timing::record_flip(
+                    u32::from(crtc),
+                    &out.output.name(),
+                    refresh_interval(&out.output),
+                    seq,
+                    tv,
+                    path,
+                    false,
+                );
             }
         }
         DrmEvent::Error(error) => {
@@ -466,7 +466,7 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
             failed + 1
         ),
         Err(error) => {
-            eprintln!("flamewm-wayland: session resume retry could not be armed: {error}")
+            eprintln!("flamewm-wayland: session resume retry could not be armed: {error}");
         }
     }
 }
@@ -673,7 +673,7 @@ pub(super) fn remember_snap_outputs(names: Vec<String>) {
 pub(super) fn occluded_windows(state: &State) -> Vec<WindowId> {
     // Both input lists live in a thread-local scratch, taken for the call and put back after it. Nothing
     // reached from `with_occluded` calls this function again, so the take never finds an empty slot in use.
-    let mut scratch = OCCLUSION_INPUT.with(|cell| cell.take());
+    let mut scratch = OCCLUSION_INPUT.with(std::cell::RefCell::take);
     scratch.order.clear();
     scratch
         .order
@@ -856,6 +856,17 @@ fn callback_time() -> Duration {
         .into()
 }
 
+/// Visibility and frame of a window in one callback pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeenFrame {
+    /// Hidden (another workspace, minimised, or over no layout output).
+    Hidden,
+    /// A window the model does not know, always seen.
+    Unknown,
+    /// Seen at `frame`.
+    At(Rect),
+}
+
 /// How one window is answered this pass. `None`: skipped (seen, but this pass does not wake its output).
 /// `Some(true)`: hidden (other workspace, minimised, over no output). A hidden client still gets its
 /// callback at the occluded cadence, so it stays live without rendering per refresh. `Some(false)`:
@@ -864,9 +875,12 @@ fn pass_answer(state: &State, id: WindowId, home: Rect, answer: Option<&[Rect]>)
     // A known window is answered by its home output's pass, not by any output its frame happens to
     // overlap: `send_frames_surface_tree` only answers a surface on its scan-out output, so a pass
     // for another output must leave the callback for the home one. `home` replaces the frame in the
-    // pure plan; an unknown window (`Some(None)`) is still answered by every pass, and a hidden one
-    // (`None`) keeps its occluded-cadence liveness answer.
-    let seen = seen_frame(state, id).map(|frame| frame.map(|_| home));
+    // pure plan; an unknown window (`SeenFrame::Unknown`) is still answered by every pass, and a
+    // hidden one (`SeenFrame::Hidden`) keeps its occluded-cadence liveness answer.
+    let seen = match seen_frame(state, id) {
+        SeenFrame::At(_) => SeenFrame::At(home),
+        other => other,
+    };
     pass_plan(seen, answer)
 }
 
@@ -901,28 +915,27 @@ fn unmanaged_home(state: &State, entry: &crate::xwayland::Unmanaged) -> (String,
 
 /// The pure half of `pass_answer`: `seen` is `seen_frame`'s answer with a known window's frame
 /// replaced by its home output rect.
-fn pass_plan(seen: Option<Option<Rect>>, answer: Option<&[Rect]>) -> Option<bool> {
+fn pass_plan(seen: SeenFrame, answer: Option<&[Rect]>) -> Option<bool> {
     match seen {
-        None => Some(true),
-        Some(frame) => answered(frame, answer).then_some(false),
+        SeenFrame::Hidden => Some(true),
+        SeenFrame::Unknown => answered(None, answer).then_some(false),
+        SeenFrame::At(frame) => answered(Some(frame), answer).then_some(false),
     }
 }
 
-/// The frame a window is seen at this pass. `None`: hidden (another workspace, minimised, or over no
-/// layout output), so it is skipped. `Some(None)`: a window the model does not know, always seen (the
-/// send path has never skipped one). `Some(Some(frame))`: seen at `frame`.
+/// The frame a window is seen at this pass.
 ///
 /// Visible means overlapping any layout output, not only the primary one: the send path answers each
 /// surface on its home output, so a window on a second output still needs its callbacks. Hidden
 /// windows are skipped because a frame callback unblocks the client's next commit, so an off-screen
 /// window would keep rasterising every refresh.
-fn seen_frame(state: &State, id: WindowId) -> Option<Option<Rect>> {
+fn seen_frame(state: &State, id: WindowId) -> SeenFrame {
     let current = state.model.current_workspace();
     let Some(window) = state.model.get(id) else {
-        return Some(None);
+        return SeenFrame::Unknown;
     };
     if window.minimized || window.workspace != current {
-        return None;
+        return SeenFrame::Hidden;
     }
     let frame = window.frame();
     let on_screen = if state.pointer_layout.is_empty() {
@@ -933,7 +946,11 @@ fn seen_frame(state: &State, id: WindowId) -> Option<Option<Rect>> {
             .iter()
             .any(|layout| rects_overlap(frame, *layout))
     };
-    on_screen.then_some(Some(frame))
+    if on_screen {
+        SeenFrame::At(frame)
+    } else {
+        SeenFrame::Hidden
+    }
 }
 
 /// The primary output, then every secondary one: the outputs whose layer shells get frame callbacks.
@@ -1000,24 +1017,28 @@ fn owes_frame_callback(surface: &WlSurface) -> bool {
 pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
     let mut owed = Vec::new();
     for (id, top) in &state.toplevels {
-        let Some(frame) = seen_frame(state, *id) else {
-            continue;
+        let frame = match seen_frame(state, *id) {
+            SeenFrame::Hidden => continue,
+            SeenFrame::Unknown => None,
+            SeenFrame::At(_) => Some(home_rect(state, top.wl_surface())),
         };
         if owes_frame_callback(top.wl_surface()) {
             // Wake the output that will answer it, not every output its frame overlaps: the send
             // path answers a surface only on its home output (`home_rect`).
-            owed.push(frame.map(|_| home_rect(state, top.wl_surface())));
+            owed.push(frame);
         }
     }
     for (id, window) in &state.x11 {
-        let Some(frame) = seen_frame(state, *id) else {
-            continue;
-        };
         let Some(surface) = window.wl_surface() else {
             continue;
         };
+        let frame = match seen_frame(state, *id) {
+            SeenFrame::Hidden => continue,
+            SeenFrame::Unknown => None,
+            SeenFrame::At(_) => Some(home_rect(state, &surface)),
+        };
         if owes_frame_callback(&surface) {
-            owed.push(frame.map(|_| home_rect(state, &surface)));
+            owed.push(frame);
         }
     }
     // Unmanaged windows are answered on the output they are actually drawn on. Their surface is
@@ -1040,28 +1061,29 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
             .layers()
             .any(|layer| owes_frame_callback(layer.layer_surface().wl_surface()));
         let rect = state.output_rect_on(&name);
-        owed.extend(owed_output_frame(
-            output_callbacks_allowed(state, &name),
-            owes,
-            rect,
-        ));
+        owed.extend(
+            owed_output_frame(output_callbacks_allowed(state, &name), owes, rect).map(Some),
+        );
     }
     for locked in &state.locked_outputs {
         let owes = owes_frame_callback(locked.surface.wl_surface());
         let rect = state.output_rect_on(&locked.output_name);
-        owed.extend(owed_output_frame(
-            output_callbacks_allowed(state, &locked.output_name),
-            owes,
-            rect,
-        ));
+        owed.extend(
+            owed_output_frame(
+                output_callbacks_allowed(state, &locked.output_name),
+                owes,
+                rect,
+            )
+            .map(Some),
+        );
     }
     owed
 }
 
 /// The wake frame a layer or lock surface adds: its output's rect when the output may receive
 /// callbacks and the surface owes one, else nothing. Pure so the rule is testable without outputs.
-fn owed_output_frame(powered_on: bool, owes: bool, rect: Rect) -> Option<Option<Rect>> {
-    (powered_on && owes).then_some(Some(rect))
+fn owed_output_frame(powered_on: bool, owes: bool, rect: Rect) -> Option<Rect> {
+    (powered_on && owes).then_some(rect)
 }
 
 /// Whether an output's layer shells and lock surfaces may get callbacks: powered on, or with no power
@@ -1334,7 +1356,7 @@ fn on_throttle_recheck(
     crtc: u32,
     generation: u64,
 ) -> TimeoutAction {
-    let Ok(mut d) = drm.try_borrow_mut() else {
+    let Ok(d) = drm.try_borrow_mut() else {
         // Busy: keep the source alive and look again in a millisecond.
         return TimeoutAction::ToDuration(Duration::from_millis(1));
     };
@@ -1381,14 +1403,12 @@ pub(super) fn settle_throttle_rechecks(
             cancel_throttle_recheck(handle, crtc);
             continue;
         }
-        match skip_for(skips, &name) {
-            Some(wait) => arm_throttle_recheck(handle, drm, crtc, out.generation, wait),
-            None => {
-                let visited =
-                    answer.is_none_or(|rects| rects.contains(&state.output_rect_on(&name)));
-                if visited {
-                    cancel_throttle_recheck(handle, crtc);
-                }
+        if let Some(wait) = skip_for(skips, &name) {
+            arm_throttle_recheck(handle, drm, crtc, out.generation, wait);
+        } else {
+            let visited = answer.is_none_or(|rects| rects.contains(&state.output_rect_on(&name)));
+            if visited {
+                cancel_throttle_recheck(handle, crtc);
             }
         }
     }
@@ -1593,7 +1613,7 @@ mod tests {
             w: 1920,
             h: 1080,
         };
-        assert_eq!(super::owed_output_frame(true, true, rect), Some(Some(rect)));
+        assert_eq!(super::owed_output_frame(true, true, rect), Some(rect));
         assert_eq!(super::owed_output_frame(true, false, rect), None);
         assert_eq!(
             super::owed_output_frame(false, true, rect),
@@ -1606,8 +1626,8 @@ mod tests {
 #[cfg(test)]
 mod cover_throttle_tests {
     use super::{
-        COVER_GRACE_FRAMES, ThrottleFacts, covered_by_opaque_above, covered_throttle_step,
-        pass_plan,
+        COVER_GRACE_FRAMES, SeenFrame, ThrottleFacts, covered_by_opaque_above,
+        covered_throttle_step, pass_plan,
     };
     use crate::model::Rect;
 
@@ -1616,20 +1636,20 @@ mod cover_throttle_tests {
 
     #[test]
     fn hidden_window_is_answered_every_pass_for_liveness() {
-        // Hidden (seen = None) is answered even by a scoped pass that woke no output for it.
+        // Hidden is answered even by a scoped pass that woke no output for it.
         let elsewhere = [Rect::new(5000, 5000, 10, 10)];
-        assert_eq!(pass_plan(None, Some(&elsewhere)), Some(true));
-        assert_eq!(pass_plan(None, None), Some(true));
+        assert_eq!(pass_plan(SeenFrame::Hidden, Some(&elsewhere)), Some(true));
+        assert_eq!(pass_plan(SeenFrame::Hidden, None), Some(true));
     }
 
     #[test]
     fn visible_window_follows_the_scoped_answer() {
         let woken = [SMALL];
-        assert_eq!(pass_plan(Some(Some(BIG)), Some(&woken)), Some(false));
+        assert_eq!(pass_plan(SeenFrame::At(BIG), Some(&woken)), Some(false));
         let elsewhere = [Rect::new(5000, 5000, 10, 10)];
-        assert_eq!(pass_plan(Some(Some(BIG)), Some(&elsewhere)), None);
+        assert_eq!(pass_plan(SeenFrame::At(BIG), Some(&elsewhere)), None);
         // An unknown window is always answered.
-        assert_eq!(pass_plan(Some(None), Some(&elsewhere)), Some(false));
+        assert_eq!(pass_plan(SeenFrame::Unknown, Some(&elsewhere)), Some(false));
     }
 
     fn covered_facts() -> ThrottleFacts {

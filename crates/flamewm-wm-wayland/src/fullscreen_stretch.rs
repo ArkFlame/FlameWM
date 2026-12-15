@@ -3,11 +3,13 @@
 //! the older tuple helpers as thin shims over [`Placement`], so their numbers cannot drift from the
 //! canonical map. Callers migrate to `presentation` per docs/fusion/hunks/g06-presentation.md.
 //!
-//! Both axes scale independently under `Stretch`, as KWin's fullscreen scaling does for X11
+//! Both axes scale independently under `Stretch`, as `KWin`'s fullscreen scaling does for X11
 //! clients: the client fills the output rect exactly, so the output centre is the client centre.
 
+#[cfg(test)]
+use crate::presentation::ClientUnits;
 use crate::presentation::{
-    AspectPolicy, ClientUnits, FullscreenFit, GlobalLogical, Placement, Point, Rect, Size, fit,
+    AspectPolicy, FullscreenFit, GlobalLogical, Placement, Point, Rect, Size, fit,
 };
 
 /// Per-axis stretch from client size to target size, or `None` when no stretch applies.
@@ -146,6 +148,7 @@ pub fn to_client_space(point: (f64, f64), origin: (f64, f64), stretch: (f64, f64
 
 /// Compat shim, legacy naming. The output-global point of a client-local point (a lock's cursor
 /// hint in client units): `origin + local * stretch`. Prefer [`Placement::to_global`].
+#[cfg(test)]
 #[must_use]
 pub fn to_output_space(local: (f64, f64), origin: (f64, f64), stretch: (f64, f64)) -> (f64, f64) {
     let Ok(placement) = placement_at(origin, stretch) else {
@@ -309,6 +312,9 @@ mod tests {
             letterbox_bars((0, 0, 1000, 1000), (0.0, 100.0, 1000.0, 800.0)),
             vec![(0, 0, 1000, 100), (0, 900, 1000, 100)]
         );
-        assert!(letterbox_bars((0, 0, 1366, 768), (0.0, 0.0, 1366.0, 768.0)).is_empty());
+        assert_eq!(
+            letterbox_bars((0, 0, 1366, 768), (0.0, 0.0, 1366.0, 768.0)),
+            [] as [(i32, i32, i32, i32); 0]
+        );
     }
 }

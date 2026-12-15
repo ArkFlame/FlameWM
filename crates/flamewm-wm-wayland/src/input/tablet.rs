@@ -70,12 +70,11 @@ impl State {
     /// The seat's handle for `descriptor`, creating the tool on first sight.
     fn tablet_tool_or_add(&mut self, descriptor: &TabletToolDescriptor) -> TabletToolHandle {
         let seat = self.seat.tablet_seat();
-        match seat.get_tool(descriptor) {
-            Some(tool) => tool,
-            None => {
-                let dh = self.display.clone();
-                seat.add_tool::<State>(self, &dh, descriptor)
-            }
+        if let Some(tool) = seat.get_tool(descriptor) {
+            tool
+        } else {
+            let dh = self.display.clone();
+            seat.add_tool::<State>(self, &dh, descriptor)
         }
     }
 

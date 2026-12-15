@@ -184,24 +184,10 @@ pub fn open_via_supervisor_nonfatal(
 
 pub fn open_via_supervisor_scoped_nonfatal(
     supervisor: &mut QuickControlSupervisor,
-    kind: QuickControlKind,
-    anchor: flamewm_api::Rect,
-    work_area: flamewm_api::Rect,
-    panel_edge: flamewm_api::PanelEdge,
-    dock: Option<flamewm_api::Rect>,
+    request: super::super::protocol::OpenRequest,
     scope: super::super::protocol::OpenScope,
-    initial_tab: Option<super::super::protocol::NetworkTab>,
 ) -> bool {
     let _span = crate::runtime::shell_span("shell.quick_control.open_request").start();
-    let request = super::super::protocol::OpenRequest {
-        kind,
-        anchor,
-        work_area,
-        panel_edge,
-        dock,
-        initial_tab,
-        scope: None,
-    };
     match supervisor.open_scoped(request, scope) {
         Ok(()) => true,
         Err(error) => {

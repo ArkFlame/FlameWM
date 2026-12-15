@@ -84,10 +84,13 @@ pub(crate) fn select_backend(explicit: Option<&str>) -> Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackendFallbackOutcome {
     /// Native (tty) init succeeded; no fallback is needed.
+    #[cfg(test)]
     NativeOk,
     /// Native init failed; the nested backend is the next step.
+    #[cfg(test)]
     NativeFailed,
     /// Nested (winit) init succeeded after a native failure.
+    #[cfg(test)]
     NestedOk,
     /// Nested init failed after a native failure; only the headless step is left.
     NestedFailed,
@@ -97,8 +100,10 @@ pub(crate) enum BackendFallbackOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NextBackend {
     /// Keep the backend that is already running; start nothing else.
+    #[cfg(test)]
     Keep,
     /// Attempt the nested winit backend.
+    #[cfg(test)]
     Nested,
     /// Keep the Wayland socket alive with no rendering backend.
     Headless,
@@ -108,8 +113,11 @@ pub(crate) enum NextBackend {
 /// state; the caller starts the returned backend and appends the record for the stage that failed.
 pub(crate) fn next_backend(outcome: BackendFallbackOutcome) -> NextBackend {
     match outcome {
+        #[cfg(test)]
         BackendFallbackOutcome::NativeOk => NextBackend::Keep,
+        #[cfg(test)]
         BackendFallbackOutcome::NativeFailed => NextBackend::Nested,
+        #[cfg(test)]
         BackendFallbackOutcome::NestedOk => NextBackend::Keep,
         BackendFallbackOutcome::NestedFailed => NextBackend::Headless,
     }

@@ -161,14 +161,14 @@ mod tests {
                 "flamewm-workspace-4".to_owned()
             ]
         );
-        assert!(d.removed.is_empty());
+        assert_eq!(d.removed, Vec::<String>::new());
         assert!(d.activated.is_none());
     }
 
     #[test]
     fn shrinking_the_count_removes_the_trailing_ids() {
         let d = delta(&view(3, 0), &view(1, 0));
-        assert!(d.created.is_empty());
+        assert_eq!(d.created, Vec::<String>::new());
         assert_eq!(
             d.removed,
             vec![

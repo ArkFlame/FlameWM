@@ -192,12 +192,11 @@ fn unescape_id(line: &str) -> String {
                     .ok()
                     .and_then(char::from_u32)
                     .filter(|_| hex.len() == 4);
-                match decoded {
-                    Some(decoded) => id.push(decoded),
-                    None => {
-                        id.push_str("\\u");
-                        id.push_str(&hex);
-                    }
+                if let Some(decoded) = decoded {
+                    id.push(decoded);
+                } else {
+                    id.push_str("\\u");
+                    id.push_str(&hex);
                 }
             }
             Some(other) => {

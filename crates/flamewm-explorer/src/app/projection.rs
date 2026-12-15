@@ -68,9 +68,9 @@ impl RowsKey {
         } == other
     }
 }
-/// Item index last written to each DOM row slot, and the row-pass inputs that produced it. A slot
-/// is skipped only while it still shows that item under the same inputs. The array is never
-/// rotated: a rotated entry would claim content the slot's node does not hold.
+// Item index last written to each DOM row slot, and the row-pass inputs that produced it. A slot
+// is skipped only while it still shows that item under the same inputs. The array is never
+// rotated: a rotated entry would claim content the slot's node does not hold.
 thread_local! {
     static ROW_WRITTEN:std::cell::RefCell<[Option<isize>;ROW_SLOTS]>=
         const { RefCell::new([None;ROW_SLOTS]) };
@@ -1956,31 +1956,28 @@ impl ExplorerApp {
         // Thumb geometry comes from the same helper the hit-test in input.rs uses.
         let track_x = layout.x + layout.w - 1.0 - SCROLLBAR_TRACK_WIDTH;
         let track_top = layout.y + 1.0 + super::input::CHOOSER_HEADER_H;
-        match self
+        if let Some((thumb_top, thumb_len)) = self
             .chooser
             .as_ref()
             .and_then(|chooser| super::input::chooser_thumb(layout.apps_h, chooser))
         {
-            Some((thumb_top, thumb_len)) => {
-                doc.position("openwith-scroll-track", track_x, track_top)?;
-                doc.size(
-                    "openwith-scroll-track",
-                    SCROLLBAR_TRACK_WIDTH,
-                    layout.apps_h,
-                )?;
-                doc.visible("openwith-scroll-track", true)?;
-                doc.position(
-                    "openwith-scroll-thumb",
-                    track_x + SCROLLBAR_THUMB_INSET,
-                    track_top + thumb_top,
-                )?;
-                doc.size("openwith-scroll-thumb", SCROLLBAR_THUMB_WIDTH, thumb_len)?;
-                doc.visible("openwith-scroll-thumb", true)?;
-            }
-            None => {
-                doc.visible("openwith-scroll-track", false)?;
-                doc.visible("openwith-scroll-thumb", false)?;
-            }
+            doc.position("openwith-scroll-track", track_x, track_top)?;
+            doc.size(
+                "openwith-scroll-track",
+                SCROLLBAR_TRACK_WIDTH,
+                layout.apps_h,
+            )?;
+            doc.visible("openwith-scroll-track", true)?;
+            doc.position(
+                "openwith-scroll-thumb",
+                track_x + SCROLLBAR_THUMB_INSET,
+                track_top + thumb_top,
+            )?;
+            doc.size("openwith-scroll-thumb", SCROLLBAR_THUMB_WIDTH, thumb_len)?;
+            doc.visible("openwith-scroll-thumb", true)?;
+        } else {
+            doc.visible("openwith-scroll-track", false)?;
+            doc.visible("openwith-scroll-thumb", false)?;
         }
         if let Some(chooser) = self.chooser.as_ref() {
             let filename = chooser

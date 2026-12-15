@@ -124,12 +124,11 @@ fn echo(message: &Message) -> MessageDisposition {
     if message.msg_type() != MessageType::MethodCall || !member_is(message, "Echo") {
         return MessageDisposition::Unhandled;
     }
-    match message.read1::<String>() {
-        Ok(text) => MessageDisposition::Reply(message.method_return().append1(text)),
-        Err(_) => {
-            let name = ErrorName::new("org.flamewm.test.Malformed").expect("valid error name");
-            MessageDisposition::Reply(message.error(&name, c"argument is not a string"))
-        }
+    if let Ok(text) = message.read1::<String>() {
+        MessageDisposition::Reply(message.method_return().append1(text))
+    } else {
+        let name = ErrorName::new("org.flamewm.test.Malformed").expect("valid error name");
+        MessageDisposition::Reply(message.error(&name, c"argument is not a string"))
     }
 }
 

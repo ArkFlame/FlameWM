@@ -43,6 +43,7 @@ pub struct Wakeup<T, U> {
 
 impl<T, U> Mailbox<T, U> {
     /// Creates an open mailbox with one producer.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -60,6 +61,7 @@ impl<T, U> Mailbox<T, U> {
     }
 
     /// Creates a receiver that remains usable after the last producer drops.
+    #[must_use]
     pub fn receiver(&self) -> Receiver<T, U> {
         Receiver {
             inner: Arc::clone(&self.inner),
@@ -105,11 +107,13 @@ impl<T, U> Mailbox<T, U> {
     }
 
     /// Returns the number of unread ordinary messages replaced so far.
+    #[must_use]
     pub fn drop_count(&self) -> u64 {
         self.inner.state.lock().map_or(0, |state| state.dropped)
     }
 
     /// Waits for and drains available messages or a timeout.
+    #[must_use]
     pub fn wait(&self, timeout: Duration) -> Wakeup<T, U> {
         wait(&self.inner, timeout)
     }
@@ -145,6 +149,7 @@ impl<T, U> Drop for Mailbox<T, U> {
 
 impl<T, U> Receiver<T, U> {
     /// Waits for and drains available messages or a timeout.
+    #[must_use]
     pub fn wait(&self, timeout: Duration) -> Wakeup<T, U> {
         wait(&self.inner, timeout)
     }
@@ -170,26 +175,23 @@ fn wait<T, U>(inner: &Inner<T, U>, timeout: Duration) -> Wakeup<T, U> {
             .map(|(state, _)| state)
             .map_err(|_| ())
     });
-    match state {
-        Ok(mut state) => {
-            let latest = state.latest.take();
-            let wakeup = Wakeup {
-                urgent: state.urgent.drain(..).collect(),
-                release_all: std::mem::take(&mut state.release_all),
-                latest: if state.closed { None } else { latest },
-                closed: state.closed,
-            };
-            drop(state);
-            wakeup
-        }
-        Err(_) => {
-            inner.wake.notify_all();
-            Wakeup {
-                urgent: Vec::new(),
-                release_all: true,
-                latest: None,
-                closed: true,
-            }
+    if let Ok(mut state) = state {
+        let latest = state.latest.take();
+        let wakeup = Wakeup {
+            urgent: state.urgent.drain(..).collect(),
+            release_all: std::mem::take(&mut state.release_all),
+            latest: if state.closed { None } else { latest },
+            closed: state.closed,
+        };
+        drop(state);
+        wakeup
+    } else {
+        inner.wake.notify_all();
+        Wakeup {
+            urgent: Vec::new(),
+            release_all: true,
+            latest: None,
+            closed: true,
         }
     }
 }

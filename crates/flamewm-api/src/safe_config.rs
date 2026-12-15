@@ -108,7 +108,7 @@ pub fn quarantine(path: &Path, epoch_secs: u64) -> io::Result<PathBuf> {
                 prune_quarantine(path);
                 return Ok(candidate);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
@@ -153,25 +153,23 @@ fn prune_quarantine(path: &Path) {
             Some((epoch, attempt, entry.path()))
         })
         .collect();
-    copies.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    copies.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
     for (_, _, old) in copies.into_iter().skip(KEEP_QUARANTINED) {
         let _ = fs::remove_file(old);
     }
 }
 
-/// Quarantine an unusable file and print the one stderr notice. Returns the notice text.
+/// Quarantine an unusable file and build its single stderr notice; the caller logs it.
 #[must_use]
 pub fn quarantine_and_warn(path: &Path, cause: &str, blast_radius: &str) -> String {
     let preserved = match quarantine(path, now_epoch_secs()) {
         Ok(backup) => format!("preserved at {}", backup.display()),
         Err(_) => "preservation failed".to_owned(),
     };
-    let notice = format!(
+    format!(
         "flamewm: {} {cause}; {preserved}; using defaults; blast radius: {blast_radius}",
         path.display()
-    );
-    eprintln!("{notice}");
-    notice
+    )
 }
 
 /// Load a config file, degrading to `T::default()` on every failure.
@@ -188,13 +186,16 @@ pub fn load_or_default<T: Default, E>(
             if let Ok(value) = parse(&text) {
                 value
             } else {
-                quarantine_and_warn(path, "unparsable", blast_radius);
+                eprintln!("{}", quarantine_and_warn(path, "unparsable", blast_radius));
                 T::default()
             }
         }
         Err(ReadFailure::NotFound) => T::default(),
         Err(failure) => {
-            quarantine_and_warn(path, failure_reason(failure), blast_radius);
+            eprintln!(
+                "{}",
+                quarantine_and_warn(path, failure_reason(failure), blast_radius)
+            );
             T::default()
         }
     }

@@ -50,6 +50,19 @@ pub const fn resolve_popup_corner_radius(rounded: bool, inir: bool, override_px:
 /// iNiR `rounding.verylarge` panel radius, clamped to the 20-28 px band the port uses.
 pub const INIR_PANEL_RADIUS_PX: i32 = 24;
 
+/// Start menu background colour: the shared surface pair, same as [`surface_background`].
+#[must_use]
+pub fn menu_background(snapshot: &SettingsSnapshot) -> UiColor {
+    surface_background(snapshot)
+}
+
+/// Shared surface colour with the `surfaceOpacity` alpha (taskbar, popups, desktop menus).
+/// The mapping is owned by `flamewm_ui_core::context_menu::surface_fill`.
+#[must_use]
+pub fn surface_background(snapshot: &SettingsSnapshot) -> UiColor {
+    shared_surface_background(snapshot)
+}
+
 #[cfg(test)]
 mod popup_radius_tests {
     use super::*;
@@ -75,17 +88,4 @@ mod popup_radius_tests {
         assert_eq!(resolve_popup_corner_radius(false, true, 16), 16);
         assert_eq!(resolve_popup_corner_radius(true, false, 4), 4);
     }
-}
-
-/// Start menu background colour: the shared surface pair, same as [`surface_background`].
-#[must_use]
-pub fn menu_background(snapshot: &SettingsSnapshot) -> UiColor {
-    surface_background(snapshot)
-}
-
-/// Shared surface colour with the `surfaceOpacity` alpha (taskbar, popups, desktop menus).
-/// The mapping is owned by `flamewm_ui_core::context_menu::surface_fill`.
-#[must_use]
-pub fn surface_background(snapshot: &SettingsSnapshot) -> UiColor {
-    shared_surface_background(snapshot)
 }

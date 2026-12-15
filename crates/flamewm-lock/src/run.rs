@@ -417,7 +417,7 @@ struct LockLoop {
     /// One-shot reactor deadline for the next screensaver phase change; set after the
     /// reactor exists. `None` means no phase change is pending.
     saver_deadline: Option<WakeDeadline>,
-    /// VisibilityNotify verdicts `(window, obscured)` from the event callback, drained by the next tick.
+    /// `VisibilityNotify` verdicts `(window, obscured)` from the event callback, drained by the next tick.
     visibility_inbox: Rc<RefCell<Vec<(SurfaceHandle, bool)>>>,
     /// Latest verdict per lock window, pruned to the live window set; see `apply_visibility`.
     obscured_windows: Vec<(SurfaceHandle, bool)>,

@@ -747,16 +747,16 @@ mod tests {
         let out = OutputId::new("DP-1");
         let top = flamewm_api::PanelEdge::Top;
         observe(&mut service, "edge change", |s| {
-            s.set_edge(&out, top, s.revision()).unwrap()
+            s.set_edge(&out, top, s.revision()).unwrap();
         });
         observe(&mut service, "edge same", |s| {
-            s.set_edge(&out, top, s.revision()).unwrap()
+            s.set_edge(&out, top, s.revision()).unwrap();
         });
         observe(&mut service, "size change", |s| {
-            s.set_size(&out, 52, s.revision()).unwrap()
+            s.set_size(&out, 52, s.revision()).unwrap();
         });
         observe(&mut service, "size same", |s| {
-            s.set_size(&out, 52, s.revision()).unwrap()
+            s.set_size(&out, 52, s.revision()).unwrap();
         });
         observe(&mut service, "size out of range", |s| {
             assert!(s.set_size(&out, 80, s.revision()).is_err());
@@ -870,7 +870,11 @@ mod tests {
         observe(&mut service, "toggle start", |s| {
             s.toggle_start();
         });
-        observe(&mut service, "close start", |s| s.close_start());
+        observe(
+            &mut service,
+            "close start",
+            super::PanelService::close_start,
+        );
         assert_eq!(service.revision(), revision);
     }
 }

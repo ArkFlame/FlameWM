@@ -411,7 +411,7 @@ enum CheapOwner {
 /// One entry of a cheap stamp: an owner, a physical rect and the commit counter of one surface in
 /// its tree. Comparable without any element, texture or allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CheapEntry {
+pub(super) struct CheapEntry {
     owner: CheapOwner,
     rect: RectKey,
     commit: CommitCounter,
@@ -1120,26 +1120,19 @@ pub(crate) fn refresh_dock_backdrops(
         probes.clear();
         let cheap_known = cheap_stamp(state, &decorations, below, region, scale, &mut probes);
         let mut cheap_reused = false;
-        if cheap_known {
-            if let Some(backing) = decorations.docks.get_mut(&site.site) {
-                if same_visual_fields(&backing.key, &wanted) {
-                    if let Some(cheap) = backing.cheap.as_mut() {
-                        cheap_reused = cheap_matches(
-                            std::slice::from_ref(&region),
-                            cheap,
-                            probes.iter().map(CheapProbe::entry),
-                            |index, cached| {
-                                probe_damage(
-                                    &probes[index],
-                                    cached,
-                                    scale,
-                                    std::slice::from_ref(&region),
-                                )
-                            },
-                        );
-                    }
-                }
-            }
+        if cheap_known
+            && let Some(backing) = decorations.docks.get_mut(&site.site)
+            && same_visual_fields(&backing.key, &wanted)
+            && let Some(cheap) = backing.cheap.as_mut()
+        {
+            cheap_reused = cheap_matches(
+                std::slice::from_ref(&region),
+                cheap,
+                probes.iter().map(CheapProbe::entry),
+                |index, cached| {
+                    probe_damage(&probes[index], cached, scale, std::slice::from_ref(&region))
+                },
+            );
         }
         if cheap_reused {
             CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);

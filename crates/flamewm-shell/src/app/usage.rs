@@ -379,10 +379,10 @@ impl ShellLoop {
                     if self.usage_probed_at.is_some() {
                         self.usage_probed_at = Some(now);
                     }
-                    if !stale {
-                        self.apply_usage_widget_visible(runtime, visible);
-                    } else {
+                    if stale {
                         dropped_stale = true;
+                    } else {
+                        self.apply_usage_widget_visible(runtime, visible);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}

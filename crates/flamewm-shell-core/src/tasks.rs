@@ -85,7 +85,7 @@ fn listed_task<'a>(
     workspace: Option<usize>,
 ) -> Option<(Option<WindowRef>, Option<&'a WindowSnapshot>)> {
     let mut window = entry_window(entry);
-    let mut snapshot = window.and_then(|reference| lookup(reference));
+    let mut snapshot = window.and_then(lookup);
     let elsewhere = snapshot.is_some_and(|item| {
         output.is_some_and(|output| &item.output != output)
             || workspace.is_some_and(|index| {

@@ -187,7 +187,7 @@ fn run(display: Option<&str>) -> Result<(), String> {
             continue;
         }
         match state.advance(&note) {
-            Action::Skip => continue,
+            Action::Skip => {}
             // The keeper's own re-serve echoes back. The newest history item is that exact text,
             // so adopt the generation and skip the TARGETS and text read-back.
             Action::Fetch if state.live && state.own == Some(note.owner) => {

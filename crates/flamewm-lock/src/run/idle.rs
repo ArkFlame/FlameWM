@@ -104,7 +104,7 @@ impl LockLoop {
 
     /// Records whether every lock window is fully obscured. While obscured the frame cadence is
     /// parked: the reactor gets no frame wake and no frame is rendered into a hidden window. The
-    /// screensaver phase timers are unaffected, so DisplayOff still arrives on schedule. On uncover
+    /// screensaver phase timers are unaffected, so `DisplayOff` still arrives on schedule. On uncover
     /// the next frame is due at once, so the first frame after the uncover is a catch-up frame.
     pub(super) fn set_obscured(&mut self, obscured: bool, now: Instant) {
         if self.obscured == obscured {
@@ -119,7 +119,7 @@ impl LockLoop {
         }
     }
 
-    /// Folds queued VisibilityNotify verdicts into the per-window table, drops windows that are no
+    /// Folds queued `VisibilityNotify` verdicts into the per-window table, drops windows that are no
     /// longer lock windows, and parks the cadence only when ALL lock windows (the full-root coverage
     /// window included) are fully obscured. A window with no verdict counts as visible, so an
     /// unknown window never parks the cadence. One visible monitor keeps Ribbons running.
@@ -227,7 +227,9 @@ mod display_retry_tests {
         assert!(!display_retry_due(Some(last), last));
         assert!(!display_retry_due(
             Some(last),
-            last + DISPLAY_RETRY_INTERVAL - Duration::from_millis(1)
+            (last + DISPLAY_RETRY_INTERVAL)
+                .checked_sub(Duration::from_millis(1))
+                .expect("retry interval exceeds one millisecond")
         ));
         assert!(display_retry_due(Some(last), last + DISPLAY_RETRY_INTERVAL));
         assert!(display_retry_due(Some(last), last + Duration::from_secs(5)));

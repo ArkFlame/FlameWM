@@ -87,14 +87,13 @@ const TOOL_MISSING_TTL: Duration = Duration::from_secs(5);
 /// past [`TOOL_PROBE_TIMEOUT`] (killed and reaped here) counts as absent, so the next name
 /// is tried.
 fn tool_present(name: &str) -> bool {
-    let mut child = match Command::new(name)
+    let Ok(mut child) = Command::new(name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
+    else {
+        return false;
     };
     let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
     let mut wait = POLL_FIRST;
@@ -128,7 +127,9 @@ fn tool_present(name: &str) -> bool {
 fn find_tool() -> Result<PathBuf> {
     static TOOL: Mutex<Option<(OsString, Option<PathBuf>, Instant)>> = Mutex::new(None);
     let path_env = std::env::var_os("PATH").unwrap_or_default();
-    let mut cache = TOOL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut cache = TOOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Outer `Some` = a reusable cached answer (inner `None` = tool missing, still within TTL).
     let reusable = match cache.as_ref() {
         Some((cached_path, cached, probed_at))
@@ -139,29 +140,22 @@ fn find_tool() -> Result<PathBuf> {
         }
         _ => None,
     };
-    let found = match reusable {
-        Some(cached) => cached,
-        None => {
-            let probed = TOOL_NAMES
-                .iter()
-                .find_map(|name| tool_present(name).then(|| PathBuf::from(*name)));
-            *cache = Some((path_env, probed.clone(), Instant::now()));
-            probed
-        }
+    let found = if let Some(cached) = reusable {
+        cached
+    } else {
+        let probed = TOOL_NAMES
+            .iter()
+            .find_map(|name| tool_present(name).then(|| PathBuf::from(*name)));
+        *cache = Some((path_env, probed.clone(), Instant::now()));
+        probed
     };
     found.ok_or_else(|| ArchiveError::Unsupported("7z archives need 7zz or 7z on PATH".to_owned()))
-}
-
-/// Output of one tool run: the first `stdout_cap` bytes of stdout, and whether more was produced.
-struct Output {
-    text: String,
-    truncated: bool,
 }
 
 /// Runs the tool and discards its stdout. Extraction and creation print progress nobody reads, so
 /// keeping none of it bounds memory no matter how many entries the archive has.
 fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken) -> Result<()> {
-    run_capped(tool, args, cwd, cancel, 0).map(|_| ())
+    run_capped(tool, args, cwd, cancel, 0)
 }
 
 /// Sets a child pipe non-blocking (Unix) so its reader thread can poll a closed flag between
@@ -192,7 +186,7 @@ fn run_capped(
     cwd: Option<&Path>,
     cancel: &CancelToken,
     stdout_cap: usize,
-) -> Result<Output> {
+) -> Result<()> {
     let mut cmd = Command::new(tool);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -257,12 +251,9 @@ fn run_capped(
             // (never `WouldBlock`) ends the drain after at most one further segment; the segment
             // in hand is kept, anything still buffered beyond it is discarded.
             pipes_closed.store(true, Ordering::Release);
-            let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+            let _ = stdout.and_then(|h| h.join().ok());
             if status.success() {
-                return Ok(Output {
-                    text: String::from_utf8_lossy(&out.bytes).into_owned(),
-                    truncated: out.truncated,
-                });
+                return Ok(());
             }
             let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
             return Err(ArchiveError::Io(io::Error::other(format!(
@@ -285,11 +276,13 @@ fn run_capped(
 #[derive(Default)]
 pub(crate) struct Captured {
     pub(crate) bytes: Vec<u8>,
+    #[cfg(test)]
     pub(crate) truncated: bool,
 }
 
 /// Reads a child pipe on its own thread so a full pipe can never stall the child. Only the first `cap`
 /// bytes are kept; the rest is read and dropped, so memory is bounded by `cap`, not by the tool's output.
+#[cfg(test)]
 pub(crate) fn drain<R: Read + Send + 'static>(pipe: R, cap: usize) -> JoinHandle<Captured> {
     drain_closed(pipe, cap, Arc::new(AtomicBool::new(false)))
 }
@@ -301,6 +294,7 @@ pub(crate) fn drain<R: Read + Send + 'static>(pipe: R, cap: usize) -> JoinHandle
 /// loop reading indefinitely (output already bounded by `cap`, but time was not). Once the flag
 /// is observed the segment in hand is kept and the loop breaks, so abandonment is bounded by one
 /// segment of reads past the flag being set; anything still buffered beyond it is discarded.
+#[cfg(test)]
 fn drain_closed<R: Read + Send + 'static>(
     pipe: R,
     cap: usize,
@@ -309,7 +303,7 @@ fn drain_closed<R: Read + Send + 'static>(
     try_drain_closed(pipe, cap, closed).expect("spawn drain thread")
 }
 
-/// Fallible [`drain_closed`] for the child-spawn sites: `thread::spawn` panics when the OS
+/// Fallible version of `drain_closed` for the child-spawn sites: `thread::spawn` panics when the OS
 /// refuses a thread, which would unwind past a live child (its `Child` drop neither kills nor
 /// reaps it) and detach any drain already started. Callers instead kill and reap the child,
 /// flag the pipes closed, and join the drain that did start; on failure the closure (and its
@@ -327,6 +321,7 @@ fn try_drain_closed<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     let room = cap.saturating_sub(captured.bytes.len());
+                    #[cfg(test)]
                     if n > room {
                         captured.truncated = true;
                     }
@@ -368,6 +363,23 @@ enum ListingLine {
     /// The reader thread panicked and was caught; the collector refuses the partial listing.
     Failed,
     Done,
+}
+
+/// How one listing line ended: its newline arrived, the stream ended cleanly (a pending partial
+/// line still feeds the parser, as a final `read_until` result did), the stream errored
+/// (the pending partial line is dropped, again as before), or a cap was crossed.
+enum LineEnd {
+    Complete,
+    EofClean,
+    EofError,
+    TooLarge,
+    /// The collector flagged closed (on an empty poll, or per segment below): the
+    /// child has exited or the listing was aborted, but no EOF arrived, so a
+    /// descendant may hold the write end. The segment that tripped the flag is
+    /// always discarded unfed; the pending partial line is fed (plus
+    /// `parser.finish()`) only on the exit-known grace path, and discarded on an
+    /// abort, where the child may still have been mid-write when killed.
+    Abandoned,
 }
 
 fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<Entry>> {
@@ -434,22 +446,6 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
             let mut raw: Vec<u8> = Vec::new();
             let mut parser = ListingParser::default();
             let mut total: usize = 0;
-            // How one line ended: its newline arrived, the stream ended cleanly (a pending partial
-            // line still feeds the parser, as a final `read_until` result did), the stream errored
-            // (the pending partial line is dropped, again as before), or a cap was crossed.
-            enum LineEnd {
-                Complete,
-                EofClean,
-                EofError,
-                TooLarge,
-                /// The collector flagged closed (on an empty poll, or per segment below): the
-                /// child has exited or the listing was aborted, but no EOF arrived, so a
-                /// descendant may hold the write end. The segment that tripped the flag is
-                /// always discarded unfed; the pending partial line is fed (plus
-                /// `parser.finish()`) only on the exit-known grace path, and discarded on an
-                /// abort, where the child may still have been mid-write when killed.
-                Abandoned,
-            }
             loop {
                 raw.clear();
                 // Accumulate one line segment by segment, checking both caps as the buffer grows:
@@ -1111,11 +1107,11 @@ fn stage_and_move(
             rollback_moved(&mut moved);
             return Err(ArchiveError::Cancelled);
         }
-        if let Some(parent) = target.parent() {
-            if let Err(err) = fs::create_dir_all(parent) {
-                rollback_moved(&mut moved);
-                return Err(err.into());
-            }
+        if let Some(parent) = target.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            rollback_moved(&mut moved);
+            return Err(err.into());
         }
         if let Err(err) = fs::rename(&src, &target) {
             rollback_moved(&mut moved);
@@ -1282,10 +1278,10 @@ fn create_with(
         return Err(err.into());
     }
     partial_guard.armed = false;
-    if let Some(parent) = out_abs.parent() {
-        if let Ok(directory) = fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
+    if let Some(parent) = out_abs.parent()
+        && let Ok(directory) = fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
     }
 
     let summary = Summary {

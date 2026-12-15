@@ -174,9 +174,10 @@ mod tests {
         let fail = Arc::new(Mutex::new(true));
         let flag = Arc::clone(&fail);
         let mut worker = ProbeWorker::new("probe-test", move || {
-            if std::mem::replace(&mut *flag.lock().unwrap(), false) {
-                panic!("probe failed");
-            }
+            assert!(
+                !std::mem::replace(&mut *flag.lock().unwrap(), false),
+                "probe failed"
+            );
             5_u32
         });
         assert!(worker.request());

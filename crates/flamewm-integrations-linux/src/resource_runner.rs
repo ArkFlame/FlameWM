@@ -1205,6 +1205,10 @@ impl Runner {
             self.defer_lease(unit, now_ms);
             return;
         };
+        let original = match original {
+            OriginalWeight::Unset => None,
+            OriginalWeight::Set(weight) => Some(weight),
+        };
         let members = lease_members(&unit);
         let Some(line) = weight_line(&unit, original, target, &members, token, now_ms) else {
             self.degraded.store(true, Ordering::Release);
@@ -1502,14 +1506,20 @@ fn owned_for<'a>(owned: &'a BTreeMap<String, OwnedUnit>, id: &UnitId) -> Option<
         .filter(|scope| scope.control_group() == id.cgroup_identity.as_str())
 }
 
-/// Maps an observed weight to its restorable original. `None` is unset; out of range refuses.
-fn original_weight(observed: Option<u64>) -> Option<Option<u16>> {
+/// A restorable original weight: unset, or a recorded weight value.
+enum OriginalWeight {
+    Unset,
+    Set(u16),
+}
+
+/// Maps an observed weight to its restorable original. `None` refuses out-of-range input.
+fn original_weight(observed: Option<u64>) -> Option<OriginalWeight> {
     match observed {
-        None => Some(None),
+        None => Some(OriginalWeight::Unset),
         Some(raw) => u16::try_from(raw)
             .ok()
             .filter(|weight| WEIGHT_RANGE.contains(weight))
-            .map(Some),
+            .map(OriginalWeight::Set),
     }
 }
 

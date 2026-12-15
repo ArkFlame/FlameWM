@@ -445,6 +445,9 @@ mod panel_gate_tests {
     fn hidden_panel_is_excluded_from_key() {
         let mut hidden = snapshot(PanelEdge::Bottom, 0);
         hidden.panels[0].visible = false;
-        assert!(panel_layout_key(&hidden).is_empty());
+        assert_eq!(
+            panel_layout_key(&hidden),
+            Vec::<(OutputId, PanelEdge, Rect)>::new()
+        );
     }
 }

@@ -94,7 +94,7 @@ pub fn start_flyout_row_index(
         StartCategory::Power if !crate::projection::session_available(*session) => None,
         // A category the rail does not list has no row to align with: keep the flyout hidden
         // instead of falling back to the first row.
-        _ => category_row_index(category, model, session),
+        _ => category_row_index(category, model, *session),
     }
 }
 
@@ -135,11 +135,11 @@ pub fn start_flyout_rect(
 fn category_row_index(
     category: StartCategory,
     model: &StartModel,
-    session: &SessionCapabilities,
+    session: SessionCapabilities,
 ) -> Option<usize> {
     let mut row = 0;
     for (_, value) in crate::start::PRESENTATION_CATEGORIES {
-        if crate::projection::start_category_visible(value, model, session) {
+        if crate::projection::start_category_visible(value, model, &session) {
             if value == category {
                 return Some(row);
             }
@@ -150,7 +150,7 @@ fn category_row_index(
 }
 
 /// Session rows the Power / Session flyout can offer.
-fn session_row_count(session: &SessionCapabilities) -> usize {
+fn session_row_count(session: SessionCapabilities) -> usize {
     [
         session.lock,
         session.logout,
@@ -170,7 +170,7 @@ fn flyout_session_rows(
     model: &StartModel,
     category: StartCategory,
     query: &str,
-    session: &SessionCapabilities,
+    session: SessionCapabilities,
 ) -> usize {
     let searching = !query.trim().is_empty();
     let all_programs = model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
@@ -195,7 +195,7 @@ pub fn start_flyout_has_content(
         return false;
     }
     crate::projection::start_program_row_count(model, category, query) > 0
-        || flyout_session_rows(model, category, query, session) > 0
+        || flyout_session_rows(model, category, query, *session) > 0
 }
 
 /// Thumb `(top, height)` in px on a slot track of `track_px` for `total` rows at `offset`, or
@@ -589,7 +589,7 @@ pub fn project_start_flyout_at(
         row_height,
         START_APP_SLOT_COUNT as u32 * row_height,
     ) as f32;
-    let session_rows = flyout_session_rows(model, category, query, session);
+    let session_rows = flyout_session_rows(model, category, query, *session);
     let flyout_height = START_PANEL_BORDER * 2.0
         + START_PANEL_PADDING * 2.0
         + app_height
@@ -601,7 +601,7 @@ pub fn project_start_flyout_at(
         };
     document.position(START_FLYOUT_ROOT, 0.0, 0.0)?;
     document.size(START_FLYOUT_ROOT, START_COLUMN_WIDTH, flyout_height)?;
-    project_start_power(document, model, category, query, session)?;
+    project_start_power(document, model, category, query, *session)?;
     bump_start_projection_epoch();
     Ok(())
 }
@@ -823,12 +823,12 @@ fn project_start_power(
     model: &StartModel,
     category: StartCategory,
     query: &str,
-    session: &SessionCapabilities,
+    session: SessionCapabilities,
 ) -> Result<(), String> {
     let show_session = query.trim().is_empty()
         && category == StartCategory::Power
         && model.view != flamewm_shell_core::start_menu::StartView::AllPrograms
-        && crate::projection::session_available(*session);
+        && crate::projection::session_available(session);
     document.visible("start-group-power", show_session)?;
     document.visible("start-session-lock", show_session && session.lock)?;
     document.visible("start-session-logout", show_session && session.logout)?;
@@ -1820,6 +1820,7 @@ mod start_scroll_tests {
 
     #[test]
     fn favorite_rows_have_no_star_slot_and_keep_their_launch_action() {
+        const FLYOUT_HTML: &str = include_str!("../../../../ui/shell/start-flyout.html");
         let _guard = icon_test_lock().lock();
         let mut model = StartModel::new(vec![
             start_test_app("org.example.calc", "Calculator", "Utility"),
@@ -1830,7 +1831,6 @@ mod start_scroll_tests {
         assert_eq!(doc.visible.get("start-app-slot-1"), Some(&true));
         assert_eq!(doc.visible.get("start-app-slot-2"), Some(&true));
         assert!(!doc.visible.contains_key("start-fav-slot-1"));
-        const FLYOUT_HTML: &str = include_str!("../../../../ui/shell/start-flyout.html");
         assert!(!FLYOUT_HTML.contains("start-fav-"));
         assert!(FLYOUT_HTML.contains("data-action=\"start.app.1\""));
     }

@@ -203,7 +203,10 @@ mod task_menu_tests {
         let win = WindowRef::new(9, 1);
         let snapshot = panels(vec![window_entry(win)]);
         let entry = TaskEntryId::window(win);
-        assert!(task_menu_for_entry(&snapshot, &[], &entry).is_empty());
+        assert_eq!(
+            task_menu_for_entry(&snapshot, &[], &entry),
+            Vec::<MenuEntry>::new()
+        );
     }
 
     #[test]

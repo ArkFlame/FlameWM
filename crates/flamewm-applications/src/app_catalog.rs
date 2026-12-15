@@ -515,9 +515,10 @@ fn within_revalidate_window(validated: Option<Instant>, now: Instant, window: Du
 /// longer reach through the map.
 const MAX_CACHED_ROOT_SETS: usize = 8;
 
-fn discovery_caches() -> &'static Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>> {
-    static CACHES: OnceLock<Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>>> =
-        OnceLock::new();
+type DiscoveryCaches = Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>>;
+
+fn discovery_caches() -> &'static DiscoveryCaches {
+    static CACHES: OnceLock<DiscoveryCaches> = OnceLock::new();
     CACHES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 

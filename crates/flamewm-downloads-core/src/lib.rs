@@ -3,7 +3,7 @@
 //! inotify watch and scheduling; nothing here touches X11 or the reactor.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 /// Exact text of the one-time notice shown after the first real move.
@@ -235,7 +235,6 @@ pub fn load_notice(path: &Path) -> NoticeLatch {
         if file.metadata()?.len() > MAX_NOTICE_BYTES {
             return Err(io::Error::other("notice latch too large"));
         }
-        use std::io::Read as _;
         let mut text = String::new();
         file.take(MAX_NOTICE_BYTES).read_to_string(&mut text)?;
         Ok(text)

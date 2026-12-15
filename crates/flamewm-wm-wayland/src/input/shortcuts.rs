@@ -240,7 +240,7 @@ impl State {
         }
         let timer = Timer::from_deadline(deadline);
         let wake_backlight = backlight.clone();
-        if let Err(error) = self.loop_handle.insert_source(timer, move |_, _, state| {
+        if let Err(error) = self.loop_handle.insert_source(timer, move |_, (), state| {
             let Some(service) = state.control.clone() else {
                 wake_backlight.borrow().release_timer();
                 return TimeoutAction::Drop;

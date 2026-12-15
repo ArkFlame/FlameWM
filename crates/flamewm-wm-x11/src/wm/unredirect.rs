@@ -17,7 +17,7 @@ use super::*;
 use crate::geometry::Rect;
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+use x11rb::protocol::xproto::AtomEnum;
 
 /// Env gate. Read once at startup; any value other than `1` leaves the feature off.
 pub(super) fn env_enabled() -> bool {

@@ -114,7 +114,7 @@ pub struct Search {
     pub current: usize,
     /// Exact-case matching when set; the find bar starts case-insensitive.
     pub match_case: bool,
-    /// Last scan key: (screen generation, total lines, query, match_case). A generation change covers
+    /// Last scan key: (screen generation, total lines, query, `match_case`). A generation change covers
     /// new output, scrollback eviction and resize, so an unchanged key means `matches` still hold.
     cache: Option<(u64, usize, String, bool)>,
 }

@@ -16,7 +16,7 @@ const PF_KTHREAD: u64 = 0x0020_0000;
 /// Manager identity recorded on every unit proven from a window's process.
 pub const USER_MANAGER: &str = "systemd-user";
 
-/// Application ids that are never control targets, matched ASCII case-insensitively. FlameWM's own
+/// Application ids that are never control targets, matched ASCII case-insensitively. `FlameWM`'s own
 /// binaries are the compositor (`flamewm`, `flamewm-wayland`, `flamewm-wm`), the shell processes
 /// (`flamewm-shell`, `flamewm-desktop`, `flamewm-quick-control`), the lock screen and the audio
 /// helper. Terminal, explorer, settings and the other apps are ordinary user apps and stay eligible.
@@ -310,6 +310,7 @@ pub fn app_excluded(app_id: &str, user_exclusions: &[String]) -> bool {
 }
 
 /// Walk at most sixteen same-user ancestors for a new association, stopping on uncertainty.
+#[must_use]
 pub fn lineage(identity: &ProcessIdentity) -> Vec<ProcessIdentity> {
     let mut result = Vec::new();
     if !same_process(identity) {

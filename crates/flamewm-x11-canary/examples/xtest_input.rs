@@ -1,9 +1,9 @@
 //! Synthetic pointer and key input through XTEST, for driving a nested X display in captures.
 //!
 //! usage:
-//!   cargo run -p flamewm-x11-canary --example xtest_input -- <display> move <x> <y>
-//!   cargo run -p flamewm-x11-canary --example xtest_input -- <display> click <x> <y> [button]
-//!   cargo run -p flamewm-x11-canary --example xtest_input -- <display> key <keycode>
+//!   cargo run -p flamewm-x11-canary --example `xtest_input` -- <display> move <x> <y>
+//!   cargo run -p flamewm-x11-canary --example `xtest_input` -- <display> click <x> <y> [button]
+//!   cargo run -p flamewm-x11-canary --example `xtest_input` -- <display> key <keycode>
 //!
 //! Coordinates are root pixels of the display. Escape is keycode 9 on the usual evdev keymap.
 

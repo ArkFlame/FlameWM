@@ -1,4 +1,4 @@
-//! Backend-neutral GPU contract for the FlameWM compositor.
+//! Backend-neutral GPU contract for the `FlameWM` compositor.
 //!
 //! The compositor draws through one of three backends: Vulkan, EGL/GLES, or software (CPU). This
 //! crate defines the vocabulary they share, with no dependencies and no unsafe code:

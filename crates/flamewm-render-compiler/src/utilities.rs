@@ -738,15 +738,17 @@ mod tests {
     /// Re-pinned (901_490, 0xa1b9_1719_a801_c621) -> (905_530, 0x3441_4cba_5527_2490) on 2026-12-10: the Displays page gains the fullscreen scaling (stretch / fit / integer) segmented row.
     /// Re-pinned 910_159 / 0xc110_808c_5ed0_97c5 -> 997_691 / 0xda68_2ae3_f9a7_cf3d for the
     /// V28 settings-page work integrated after the 2026-12-10 pin, then
-    /// 997_691 / 0xda68_2ae3_f9a7_cf3d -> 1_001_415 / 0x7a56_67b9_8d6a_8226: the 19 nav
-    /// count spans gained their zero-width text child so `document.text` writes target an
-    /// existing node (settings UI contract test). No class migration is part of this change.
+    /// 997_691 -> 1_001_415 / 0x7a56_67b9_8d6a_8226: the 19 nav count spans gained their
+    /// zero-width text child so `document.text` writes target an existing node, and
+    /// 1_001_415 / 0x7a56_67b9_8d6a_8226 -> 1_039_883 / 0x434f_2209_e6bc_1431: the interactive
+    /// Default Apps note rows gained a layout-neutral `:focus-visible` fill (UI contract
+    /// guard). No class migration is part of this change.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (1_001_415, 0x7a56_67b9_8d6a_8226)
+            (1_039_883, 0x434f_2209_e6bc_1431)
         );
     }
 

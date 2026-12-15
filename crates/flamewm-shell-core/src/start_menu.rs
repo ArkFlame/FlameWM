@@ -364,6 +364,9 @@ impl<'a> StartModel {
     }
 }
 
+/// `(generation, normalized needle, category, ranked application indices)`.
+type SearchCache = Option<(u64, String, StartCategory, Vec<usize>)>;
+
 #[derive(Debug)]
 pub struct StartModel {
     applications: Vec<DesktopApplication>,
@@ -374,10 +377,10 @@ pub struct StartModel {
     favorites: Vec<String>,
     /// Key is (generation, normalized needle, category): a generation bump from
     /// any application-set, favorites or stored-query change misses even where
-    /// the cache was not cleared. There is no match_case dimension to key on:
+    /// the cache was not cleared. There is no `match_case` dimension to key on:
     /// `normalize_into` lowercases unconditionally and entry fields are stored
     /// pre-lowercased, so case variants yield the same needle and same results.
-    search_cache: RefCell<Option<(u64, String, StartCategory, Vec<usize>)>>,
+    search_cache: RefCell<SearchCache>,
     query: String,
     /// Fresh on every application-set, favorites or stored-query change so callers can key caches on it.
     generation: u64,
@@ -562,13 +565,12 @@ impl StartModel {
         for _ in 0..2 {
             self.ensure_ranked(category, needle);
             let cache = self.search_cache.borrow();
-            if let Some((generation, cached_needle, cached_category, indices)) = cache.as_ref() {
-                if *generation == self.generation
-                    && cached_needle == needle
-                    && *cached_category == category
-                {
-                    return visit(indices.as_slice());
-                }
+            if let Some((generation, cached_needle, cached_category, indices)) = cache.as_ref()
+                && *generation == self.generation
+                && cached_needle == needle
+                && *cached_category == category
+            {
+                return visit(indices.as_slice());
             }
         }
         visit(&[][..])
@@ -581,13 +583,11 @@ impl StartModel {
     fn ensure_ranked(&self, category: StartCategory, needle: &str) {
         let cache = self.search_cache.borrow();
         if let Some((cached_generation, cached_needle, cached_category, _indices)) = cache.as_ref()
+            && *cached_generation == self.generation
+            && cached_needle == needle
+            && *cached_category == category
         {
-            if *cached_generation == self.generation
-                && cached_needle == needle
-                && *cached_category == category
-            {
-                return;
-            }
+            return;
         }
         // Superset invariant: both needles are `normalize_into` outputs, so
         // case folding (including length-changing folds such as `İ` ->

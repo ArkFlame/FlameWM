@@ -1,6 +1,14 @@
 //! Per-window decoration, extents, and move/resize state reads.
 use super::*;
 
+/// Result of comparing a fresh decoration hint property with the cached raw payload.
+pub(super) enum DecorationHintChange {
+    /// Fresh payload equals the cached one.
+    Unchanged,
+    /// Fresh payload differs; carries the payload read for the notified property.
+    Changed(Option<Vec<u32>>),
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn extents(&self) -> FrameExtents {
         FrameExtents::new(i32::from(self.titlebar_height()), 1)
@@ -60,19 +68,19 @@ impl<C: Connection> Wm<'_, C> {
         self.decoration_hints_cache
             .borrow_mut()
             .insert(window, (motif.clone(), gtk.clone()));
-        Self::decoration_from_hints(kind, &motif, &gtk)
+        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref())
     }
 
     fn decoration_from_hints(
         kind: WindowKind,
-        motif: &Option<Vec<u32>>,
-        gtk: &Option<Vec<u32>>,
+        motif: Option<&[u32]>,
+        gtk: Option<&[u32]>,
     ) -> Decoration {
         decoration_policy(&DecorationHints {
             override_redirect: false,
             kind,
-            motif_decorations: motif.as_deref().and_then(motif_decorations_field),
-            gtk_frame_extents: gtk.as_deref().and_then(gtk_frame_extents),
+            motif_decorations: motif.and_then(motif_decorations_field),
+            gtk_frame_extents: gtk.and_then(gtk_frame_extents),
         })
     }
 
@@ -105,7 +113,7 @@ impl<C: Connection> Wm<'_, C> {
         self.decoration_hints_cache
             .borrow_mut()
             .insert(window, (motif.clone(), gtk.clone()));
-        Self::decoration_from_hints(kind, &motif, &gtk)
+        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref())
     }
 
     /// Fresh raw payload of the notified hint property vs the cached one:
@@ -121,7 +129,7 @@ impl<C: Connection> Wm<'_, C> {
         &self,
         client: Window,
         atom: Atom,
-    ) -> Option<Option<Vec<u32>>> {
+    ) -> DecorationHintChange {
         let is_motif = atom == self.atoms.motif_wm_hints;
         let fresh = self.read_cardinals(client, atom, if is_motif { 5 } else { 4 });
         let cached = self
@@ -131,9 +139,9 @@ impl<C: Connection> Wm<'_, C> {
             .map(|(motif, gtk)| if is_motif { motif } else { gtk })
             .cloned();
         if cached.as_ref() == Some(&fresh) {
-            None
+            DecorationHintChange::Unchanged
         } else {
-            Some(fresh)
+            DecorationHintChange::Changed(fresh)
         }
     }
 

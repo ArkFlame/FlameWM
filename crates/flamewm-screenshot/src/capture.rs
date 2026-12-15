@@ -778,9 +778,9 @@ mod shm_layout_tests {
         let old = buffers.take(4);
         buffers.recycle(vec![1; 4]);
         assert_eq!(buffers.take(8).len(), 8);
-        assert!(buffers.free.is_empty());
+        assert_eq!(buffers.free.len(), 0);
         buffers.recycle(old);
-        assert!(buffers.free.is_empty());
+        assert_eq!(buffers.free.len(), 0);
         buffers.recycle(vec![2; 8]);
         assert_eq!(buffers.take(8), vec![2; 8]);
     }
@@ -1138,7 +1138,7 @@ mod tests {
         };
         let mut encoded = Vec::new();
         assert!(img.write_png(&mut encoded).is_err());
-        assert!(encoded.is_empty());
+        assert_eq!(encoded.len(), 0);
     }
     #[test]
     fn fast_8bit_path_matches_general_scaling() {

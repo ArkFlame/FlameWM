@@ -446,6 +446,7 @@ pub fn outline_blits(
 /// assets only: no application catalog lookup. `fill` is the titlebar base
 /// from [`titlebar_fill_pixels`] for this scene and origin; the control backplates are
 /// composited onto a copy of it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
@@ -470,7 +471,7 @@ pub fn render(
     )
 }
 
-/// [`render`] with explicit flush control: batch callers pass `flush: false`
+/// `render` with explicit flush control: batch callers pass `flush: false`
 /// and flush the renderer once after the whole batch. Requests stay ordered
 /// on the renderer's connection, so per-client pixels are unchanged.
 #[allow(clippy::too_many_arguments)]

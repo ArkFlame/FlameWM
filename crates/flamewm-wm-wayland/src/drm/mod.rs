@@ -238,29 +238,13 @@ enum DirtyScope {
 
 /// Classifies one redraw request before any output is woken.
 ///
-/// A pure cursor repaint with a cached scene and no batched motion, lock, readback or sync debt may
-/// wake only the outputs that can show the cursor. Every other case keeps the all-output mirror.
-fn dirty_scope(
-    redraw: bool,
-    scene_dirty: bool,
-    cached: bool,
-    motion_pending: bool,
-    locked: bool,
-    dump_pending: bool,
-    readback_pending: bool,
-    sync_pending: bool,
-) -> DirtyScope {
+/// A pure cursor repaint with a cached scene and no pending motion, lock, dump, readback or sync debt
+/// may wake only the outputs that can show the cursor. Every other case keeps the all-output mirror.
+fn dirty_scope(redraw: bool, scene_dirty: bool, cached: bool, pending: bool) -> DirtyScope {
     if !redraw {
         return DirtyScope::Idle;
     }
-    if scene_dirty
-        || !cached
-        || motion_pending
-        || locked
-        || dump_pending
-        || readback_pending
-        || sync_pending
-    {
+    if scene_dirty || !cached || pending {
         return DirtyScope::Full;
     }
     DirtyScope::Cursor
@@ -428,20 +412,11 @@ mod dpms_wake_tests {
     #[test]
     fn a_copy_for_a_dark_output_does_not_force_a_full_paint() {
         use super::{DirtyScope, dirty_scope};
-        // Arguments: redraw, scene_dirty, cached, motion_pending, locked, dump_pending, readback_pending,
-        // sync_pending. A clean cached repaint with no readback is a cursor repaint.
-        assert_eq!(
-            dirty_scope(true, false, true, false, false, false, false, false),
-            DirtyScope::Cursor
-        );
-        assert_eq!(
-            dirty_scope(true, false, true, false, false, false, true, false),
-            DirtyScope::Full
-        );
-        assert_eq!(
-            dirty_scope(false, false, true, false, false, false, false, false),
-            DirtyScope::Idle
-        );
+        // Arguments: redraw, scene_dirty, cached, pending. A clean cached repaint with no pending
+        // debt is a cursor repaint.
+        assert_eq!(dirty_scope(true, false, true, false), DirtyScope::Cursor);
+        assert_eq!(dirty_scope(true, false, true, true), DirtyScope::Full);
+        assert_eq!(dirty_scope(false, false, true, false), DirtyScope::Idle);
     }
 
     #[test]
@@ -453,7 +428,7 @@ mod dpms_wake_tests {
         assert_eq!(dark, vec![("b", 2)]);
         let (servable, dark) = split_copies_by_power(vec![("a", 1)], |copy| copy.0, |_| false);
         assert_eq!(servable, vec![("a", 1)]);
-        assert!(dark.is_empty());
+        assert_eq!(dark, Vec::new());
     }
 }
 
@@ -1179,7 +1154,9 @@ fn cursor_image_id<E: smithay::backend::renderer::element::Element>(
     match status {
         CursorImageStatus::Surface(surface) => cursor_plane::surface_revision(
             smithay::reexports::wayland_server::Resource::id(surface).protocol_id(),
-            elements.iter().map(|element| element.current_commit()),
+            elements
+                .iter()
+                .map(smithay::backend::renderer::element::Element::current_commit),
         ),
         other => {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1499,9 +1476,7 @@ fn feed_frame_clock(
     observed: Instant,
 ) -> Option<u64> {
     sync_frame_clock(out);
-    let Some(meta) = vblank else {
-        return None;
-    };
+    let meta = vblank?;
     // A realtime stamp is rebased to monotonic with the offset measured once per output.
     let ts_ns = match meta.time {
         DrmEventTime::Monotonic(time) => Some(saturating_ns(time)),
@@ -1515,9 +1490,7 @@ fn feed_frame_clock(
             flip_ts::realtime_to_monotonic(realtime_ns, offset)
         }
     };
-    let Some(ts_ns) = ts_ns.filter(|&ts| ts != 0) else {
-        return None;
-    };
+    let ts_ns = ts_ns.filter(|&ts| ts != 0)?;
     // The DRM vblank sequence is 32-bit and wraps: unwrap it against the last accepted flip.
     out.frame_clock.on_flip_u32(meta.sequence, ts_ns);
     out.flip_epoch = Some((observed, ts_ns));
@@ -1559,14 +1532,12 @@ fn clock_retry_at(out: &mut OutputSurface, now: Instant) -> Option<Instant> {
     let budget = out.render_budget.budget();
     let safety = Duration::from_nanos(out.frame_clock.interval_ns() / 4);
     let fixed = matches!(out.frame_clock.mode(), frame_clock::Mode::Fixed { .. });
-    if fixed {
-        if let Some(target) = out.frame_clock.held_target() {
-            if let Some(wake_ns) =
-                render_budget::rescheduled_render_start(now_ns, target, budget, safety)
-            {
-                return Some(now + Duration::from_nanos(wake_ns.saturating_sub(now_ns)));
-            }
-        }
+    if fixed
+        && let Some(target) = out.frame_clock.held_target()
+        && let Some(wake_ns) =
+            render_budget::rescheduled_render_start(now_ns, target, budget, safety)
+    {
+        return Some(now + Duration::from_nanos(wake_ns.saturating_sub(now_ns)));
     }
     let plan = out
         .frame_clock
@@ -1617,8 +1588,7 @@ fn retry_delay_from(
     targets
         .into_iter()
         .min()
-        .map(|target| target.saturating_duration_since(now))
-        .unwrap_or(FRAME_RETRY)
+        .map_or(FRAME_RETRY, |target| target.saturating_duration_since(now))
         .clamp(Duration::from_millis(1), cap)
 }
 
@@ -1974,6 +1944,15 @@ struct OutputSurface {
     plane_scaling: bool,
 }
 
+type SceneWindowRow = (
+    crate::model::WindowId,
+    crate::model::Rect,
+    (u8, u8),
+    bool,
+    usize,
+    bool,
+);
+
 /// The scene element list of the last full paint. Its first `cursor_len` entries are the cursor.
 #[derive(Default)]
 struct SceneCache {
@@ -2014,14 +1993,7 @@ struct SceneCache {
     /// backdrop sampled at all. Any such change mismatches here and forces a rebuild before
     /// the fast gate can trust the recorded samplers, whatever the scene-dirty classification of
     /// the transition that caused it. Compared element-wise, never hashed, like `layout`.
-    windows: Vec<(
-        crate::model::WindowId,
-        crate::model::Rect,
-        (u8, u8),
-        bool,
-        usize,
-        bool,
-    )>,
+    windows: Vec<SceneWindowRow>,
     /// Exact snapshot of the sampled Dock tiles (visible rect, corner radius, in
     /// `state.unmanaged` order) the sampled rects were built under. Docks are
     /// unmanaged, so the window rows above cannot see them map, close, move or
@@ -2178,16 +2150,7 @@ fn drm_blue_light_stamp(state: &State) -> u64 {
 
 /// Owned snapshot of the managed stack in `model.managed()` (bottom-to-top) order, stamped
 /// onto a freshly built scene alongside `scene_layout_snapshot`.
-fn scene_windows_snapshot(
-    state: &State,
-) -> Vec<(
-    crate::model::WindowId,
-    crate::model::Rect,
-    (u8, u8),
-    bool,
-    usize,
-    bool,
-)> {
+fn scene_windows_snapshot(state: &State) -> Vec<SceneWindowRow> {
     state
         .model
         .managed()
@@ -2295,10 +2258,7 @@ fn backdrop_above_blocks(
             // (`below` Docks sit under every window, so they can never reach it; a missing entry
             // is ambiguous and stays conservative).
             render::SamplerOwner::Dock(index) => {
-                state
-                    .unmanaged
-                    .get(index)
-                    .map_or(true, |entry| !entry.below)
+                state.unmanaged.get(index).is_none_or(|entry| !entry.below)
                     && crate::scene::fullscreen_cover_on(state, &state.output).is_none()
             }
             // No identity and no element index: refuse conservatively.
@@ -2309,10 +2269,10 @@ fn backdrop_above_blocks(
         }
         // Painted behind the changed window's client: it read none of the changed pixels. Sampler
         // element indices are cursor-relative like the runs, so both are absolutized the same way.
-        if let (Some(element), Some(run)) = (sampler.element, changed_run.as_ref()) {
-            if element.saturating_add(scene.cursor_len) > run.end {
-                continue;
-            }
+        if let (Some(element), Some(run)) = (sampler.element, changed_run.as_ref())
+            && element.saturating_add(scene.cursor_len) > run.end
+        {
+            continue;
         }
         if sampler.rect.overlaps(changed) {
             return true;
@@ -2490,7 +2450,7 @@ fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSu
 /// Removes one output's render-fence watch and its guard. A cancelled watch's held frame is never
 /// submitted afterwards: the source is gone and the tracker token is stale. Used by every reset path
 /// that makes the held frame's atomic state invalid.
-pub(super) fn cancel_fence_watch(handle: &LoopHandle<'static, State>, out: &mut OutputSurface) {
+fn cancel_fence_watch(handle: &LoopHandle<'static, State>, out: &mut OutputSurface) {
     if let Some(token) = out.render_watch.take() {
         handle.remove(token);
     }
@@ -3030,10 +2990,10 @@ impl Drm {
         if let Err(error) = out.compositor.reset_state() {
             eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
         }
-        if let Some(good) = out.rollback.abandon() {
-            if let Err(error) = out.compositor.use_mode(good.mode) {
-                eprintln!("flamewm-wayland: retry escalation use_mode failed: {error}");
-            }
+        if let Some(good) = out.rollback.abandon()
+            && let Err(error) = out.compositor.use_mode(good.mode)
+        {
+            eprintln!("flamewm-wayland: retry escalation use_mode failed: {error}");
         }
         stage_line(Stage::Drm, StageStatus::Fail, "render_retry_exhausted");
     }
@@ -3183,8 +3143,10 @@ impl Drm {
                 &self.seat,
                 self.primary_dev,
                 &self.gbm,
-                true,
-                changed,
+                render::multi_gpu::RefreshConditions {
+                    connected: true,
+                    topology_changed: changed,
+                },
             );
             // `refresh` invalidates the pool on a topology change or a lost node, and a successful
             // build installs a new one: both fence the dmabuf cache inside `GpuRuntime`.
@@ -3206,7 +3168,7 @@ impl Drm {
         // veil is one shared scene element, so it is suppressed only when every warm output is on
         // the hardware table.
         let mut every_warm_output_on_lut = true;
-        for out in self.surfaces.iter_mut() {
+        for out in &mut self.surfaces {
             if out.blue_light.applied != Some(state.blue_light_intensity) {
                 out.blue_light.failed = false;
                 out.blue_light.applied = None;
@@ -3325,7 +3287,7 @@ impl Drm {
         };
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
-        let mut scene_damage = if state.snap_preview.scrub_owed() {
+        let scene_damage = if state.snap_preview.scrub_owed() {
             None
         } else {
             state.paint_scene_damage()
@@ -3395,18 +3357,15 @@ impl Drm {
         );
         state.screencopy_pending = servable_copies;
         crate::screencopy::fail(dark_copies);
-        let scope = dirty_scope(
-            dirty,
-            scene_dirty,
-            self.scene.is_some(),
-            self.motion.is_pending(),
-            state.session_locked,
-            state.dump.is_some(),
-            !state.screencopy_pending.is_empty(),
-            self.surfaces
+        let pending = self.motion.is_pending()
+            || state.session_locked
+            || state.dump.is_some()
+            || !state.screencopy_pending.is_empty()
+            || self
+                .surfaces
                 .iter()
-                .any(|out| out.frames.needs_retry || out.frames.sync_waited_ms > 0),
-        );
+                .any(|out| out.frames.needs_retry || out.frames.sync_waited_ms > 0);
+        let scope = dirty_scope(dirty, scene_dirty, self.scene.is_some(), pending);
         // The snap ring is a cursor-slice overlay like the marquee: a cursor-only paint wakes the
         // outputs the ring covers now or covered on the last drawn paint, plus the cursor's outputs.
         let scoped = scope == DirtyScope::Cursor;
@@ -3436,7 +3395,7 @@ impl Drm {
         // One entry per surface: true while that output is off or its power change is in flight. Every
         // full-scene wake below reads it, so a DPMS-off CRTC is never woken, drawn or answered.
         let mut asleep = Vec::with_capacity(self.surfaces.len());
-        for out in self.surfaces.iter_mut() {
+        for out in &mut self.surfaces {
             // DPMS gate: an output that is off, or whose power change is in flight, paints nothing and
             // answers no callback until the wake lands. Its stale dirty flag is cleared so draw_pass cannot
             // draw it either. A never-registered output is not gated (`applied_mode` is None), so a missing
@@ -3567,7 +3526,6 @@ impl Drm {
             if state.take_scene_dirty() {
                 scene_dirty = true;
                 // An unscoped change: every output is owed the scene.
-                scene_damage = None;
                 wake_awake_outputs(&mut self.surfaces, &mut callbacks, &asleep);
             }
         }
@@ -3582,7 +3540,6 @@ impl Drm {
         // deliver enter/hover. The revision pair decides; an idle frame is one compare.
         if state.refocus_under_cursor() {
             scene_dirty = true;
-            scene_damage = None;
             wake_awake_outputs(&mut self.surfaces, &mut callbacks, &asleep);
         }
 
@@ -3727,7 +3684,7 @@ impl Drm {
             }
         } else {
             // A scene paint redraws every output from scratch: the next cursor-only pass must not trust these.
-            for out in self.surfaces.iter_mut() {
+            for out in &mut self.surfaces {
                 out.cursor_snapshot = None;
             }
         }
@@ -4089,21 +4046,19 @@ impl Drm {
             match self.handle.insert_source(
                 Timer::from_duration(retry_delay),
                 move |_, (), state| {
-                    let mut d = match again.try_borrow_mut() {
-                        Ok(d) => d,
-                        // The device is borrowed on this thread, so the bookkeeping cannot run yet. Keep
-                        // this source alive and look again: dropping it here would leave `retry_scheduled`
-                        // stuck at true with no timer left to clear it.
-                        Err(_) => return TimeoutAction::ToDuration(recheck),
+                    // The device is borrowed on this thread, so the bookkeeping cannot run yet. Keep
+                    // this source alive and look again: dropping it here would leave `retry_scheduled`
+                    // stuck at true with no timer left to clear it.
+                    let Ok(mut d) = again.try_borrow_mut() else {
+                        return TimeoutAction::ToDuration(recheck);
                     };
                     d.retry_scheduled = false;
                     d.retry_token = None;
                     if let Some(out) = d.surfaces.iter_mut().find(|out| {
                         timer_generation_matches(timer, u32::from(out.crtc), out.generation)
-                    }) {
-                        if spends_budget {
-                            out.retry_attempts = out.retry_attempts.saturating_add(1);
-                        }
+                    }) && spends_budget
+                    {
+                        out.retry_attempts = out.retry_attempts.saturating_add(1);
                     }
                     // The borrow must end before `render_all`, which borrows the device itself.
                     drop(d);
@@ -5222,22 +5177,21 @@ impl Drm {
             .handle
             .insert_source(Timer::from_duration(delay), move |_, (), state| {
                 let mut render = false;
-                if let Ok(mut d) = again.try_borrow_mut() {
-                    if let Some(out) = d
+                if let Ok(mut d) = again.try_borrow_mut()
+                    && let Some(out) = d
                         .surfaces
                         .iter_mut()
                         .find(|out| u32::from(out.crtc) == crtc)
-                    {
-                        // Check the generation before touching the token: a stale timer from an
-                        // unplugged surface must not clear the live token of a replugged one.
-                        render = timer_generation_matches(
-                            (crtc, generation),
-                            u32::from(out.crtc),
-                            out.generation,
-                        );
-                        if render {
-                            out.refresh_token = None;
-                        }
+                {
+                    // Check the generation before touching the token: a stale timer from an
+                    // unplugged surface must not clear the live token of a replugged one.
+                    render = timer_generation_matches(
+                        (crtc, generation),
+                        u32::from(out.crtc),
+                        out.generation,
+                    );
+                    if render {
+                        out.refresh_token = None;
                     }
                 }
                 if render {
@@ -5290,33 +5244,13 @@ mod tests {
     /// readback or sync debt keeps the mirrored all-output wake, and no request means no wake.
     #[test]
     fn dirty_classification_scopes_only_pure_cursor_repaints() {
-        let pure = |scene, cached, motion| {
-            dirty_scope(true, scene, cached, motion, false, false, false, false)
-        };
+        let pure = |scene, cached, pending| dirty_scope(true, scene, cached, pending);
         assert_eq!(pure(false, true, false), DirtyScope::Cursor);
         assert_eq!(pure(true, true, false), DirtyScope::Full);
         assert_eq!(pure(false, false, false), DirtyScope::Full);
         assert_eq!(pure(false, true, true), DirtyScope::Full);
-        assert_eq!(
-            dirty_scope(false, false, true, false, false, false, false, false),
-            DirtyScope::Idle
-        );
-        assert_eq!(
-            dirty_scope(true, false, true, false, true, false, false, false),
-            DirtyScope::Full
-        );
-        assert_eq!(
-            dirty_scope(true, false, true, false, false, true, false, false),
-            DirtyScope::Full
-        );
-        assert_eq!(
-            dirty_scope(true, false, true, false, false, false, true, false),
-            DirtyScope::Full
-        );
-        assert_eq!(
-            dirty_scope(true, false, true, false, false, false, false, true),
-            DirtyScope::Full
-        );
+        assert_eq!(dirty_scope(false, false, true, false), DirtyScope::Idle);
+        assert_eq!(dirty_scope(true, false, true, true), DirtyScope::Full);
     }
 
     /// A cursor-only wake touches at most the old and the new output; unrelated mirrors keep their
@@ -5542,7 +5476,7 @@ mod tests {
         assert!(!opaque_candidate(Some(false), false, 100, 40));
     }
 
-    /// An alpha-capable (ARGB) buffer is opaque for scanout only when its wl_surface opaque region
+    /// An alpha-capable (ARGB) buffer is opaque for scanout only when its `wl_surface` opaque region
     /// covers the whole surface. Holes, a partial region, an unknown format or a backdrop keep it out.
     #[test]
     fn opaque_region_covering_the_surface_makes_an_argb_buffer_opaque() {
@@ -5577,7 +5511,7 @@ mod tests {
         assert!(REJECTION_REASONS.iter().all(|reason| seen.insert(*reason)));
         let before = presentation_stats().scanout_rejected;
         for reason in REJECTION_REASONS {
-            note_rejection(*reason);
+            note_rejection(reason);
         }
         let after = presentation_stats();
         assert_eq!(

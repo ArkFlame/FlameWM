@@ -270,6 +270,7 @@ pub(crate) fn nodes_cover(present: &[u64], render: u64, output: u64) -> bool {
 /// The seat-wide selection and its pool. `generation` fences late frames: every invalidation bumps
 /// it, so a renderer obtained before a hotplug/modeset/resume is never reused after one.
 #[cfg(feature = "multi-gpu")]
+#[derive(Default)]
 pub(crate) struct GpuRuntime {
     selection: Option<crate::drm::device::RenderGpuSelection>,
     pool: Option<GpuPool>,
@@ -283,21 +284,6 @@ pub(crate) struct GpuRuntime {
     render_formats: Vec<Format>,
     /// Set by `install`; the next `refresh` checks the pool once before it is trusted (audit S9).
     health_pending: bool,
-}
-
-#[cfg(feature = "multi-gpu")]
-impl Default for GpuRuntime {
-    fn default() -> Self {
-        Self {
-            selection: None,
-            pool: None,
-            generation: 0,
-            attempted: false,
-            backoff: RebuildBackoff::default(),
-            render_formats: Vec::new(),
-            health_pending: false,
-        }
-    }
 }
 
 #[cfg(feature = "multi-gpu")]
@@ -509,6 +495,16 @@ impl GpuRuntime {
     }
 }
 
+/// Conditions passed by the paint path when asking the multi-GPU pool to refresh.
+#[cfg(feature = "multi-gpu")]
+#[derive(Clone, Copy)]
+pub(crate) struct RefreshConditions {
+    /// Whether the output is currently connected (an absent output never enumerates GPUs).
+    pub(crate) connected: bool,
+    /// Whether the surface set signature changed since the last paint, which invalidates the pool.
+    pub(crate) topology_changed: bool,
+}
+
 /// Rebuilds the pool when it is absent and the seat is active. Called from the paint path, which
 /// is the single owner of frame state: a hotplug/modeset/resume invalidates first, then the next
 /// active paint takes fresh devices. A failed build leaves the Glow path in charge.
@@ -520,10 +516,13 @@ pub(crate) fn refresh(
     seat: &str,
     output: u64,
     output_gbm: &GbmDevice<DrmDeviceFd>,
-    connected: bool,
-    topology_changed: bool,
+    conditions: RefreshConditions,
 ) {
     use crate::drm::device;
+    let RefreshConditions {
+        connected,
+        topology_changed,
+    } = conditions;
     if topology_changed {
         runtime.invalidate();
         nodes.clear();
@@ -647,12 +646,8 @@ where
                 &mut out,
             ),
             crate::scene::SceneItem::Unmanaged(index) => {
-                let Some(entry) = state.unmanaged.get(index) else {
-                    return None;
-                };
-                let Some(surface) = entry.surface.wl_surface() else {
-                    return None;
-                };
+                let entry = state.unmanaged.get(index)?;
+                let surface = entry.surface.wl_surface()?;
                 // Placed on its output; a fullscreen override-redirect game is stretched once, the
                 // same scale the managed path below uses.
                 match entry.placed_stretch() {

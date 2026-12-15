@@ -46,6 +46,9 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .setting-copy { flex-grow:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
 .setting-title { font-weight:500; }
 .setting-note { color:var(--text-secondary); font-size:var(--font-sm); }
+/* Some notes are interactive rows (Default Apps MIME selectors): keyboard focus must be visible
+   without shifting layout, so it paints the shared hover fill instead of a border. */
+.setting-note:focus-visible { background:var(--hover-fill); border-radius:4px; }
 .settings-button { min-width:88px; height:30px; padding:0 12px; display:flex; align-items:center; justify-content:center; white-space:nowrap; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
 .settings-button:active { background:var(--pressed-fill); border-color:var(--accent); }
 .settings-button.primary { min-width:0; width:30px; height:30px; padding:0; border-radius:15px; background:var(--accent); border-color:transparent; color:var(--on-accent); }

@@ -124,16 +124,15 @@ fn is_system_battery_in(reader: &mut AttrReader, dir: &Path) -> bool {
     {
         return false;
     }
-    match reader.text("type") {
-        Some(kind) => kind.eq_ignore_ascii_case("Battery"),
-        None => {
-            let name = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
-        }
+    if let Some(kind) = reader.text("type") {
+        kind.eq_ignore_ascii_case("Battery")
+    } else {
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
     }
 }
 
@@ -221,13 +220,9 @@ fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
         .iter()
         .filter_map(|battery| battery.percent.map(u32::from))
         .fold((0u32, 0u32), |(sum, count), value| (sum + value, count + 1));
-    let percent = if count == 0 {
-        0
-    } else {
-        u8::try_from((sum + count / 2) / count)
-            .unwrap_or(100)
-            .min(100)
-    };
+    let percent = (sum + count / 2)
+        .checked_div(count)
+        .map_or(0, |value| u8::try_from(value).unwrap_or(100).min(100));
     let state = if batteries
         .iter()
         .any(|battery| battery.state == PowerState::Discharging)
@@ -419,16 +414,13 @@ impl SysfsPower {
             }
         };
         if stale {
-            match list_batteries(&self.root, &mut self.reader) {
-                Some(dirs) => {
-                    self.batteries = dirs;
-                    self.listed_at = Some(now);
-                }
-                None => {
-                    self.batteries.clear();
-                    self.listed_at = None;
-                    return unavailable();
-                }
+            if let Some(dirs) = list_batteries(&self.root, &mut self.reader) {
+                self.batteries = dirs;
+                self.listed_at = Some(now);
+            } else {
+                self.batteries.clear();
+                self.listed_at = None;
+                return unavailable();
             }
         }
         read_listed(&mut self.reader, &self.batteries, &mut self.readings)

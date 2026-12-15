@@ -63,10 +63,6 @@ impl<C: Connector> Pool<C> {
         self.ensure_at_cancelled(key, cancel, Instant::now())
     }
 
-    fn ensure_at(&self, key: &ConnKey, now: Instant) -> Result<(), Error> {
-        self.ensure_at_cancelled(key, &Cancel::default(), now)
-    }
-
     fn ensure_at_cancelled(
         &self,
         key: &ConnKey,
@@ -237,8 +233,9 @@ mod tests {
             Duration::from_secs(300),
         );
         let t0 = Instant::now();
-        pool.ensure_at(&key("a"), t0).unwrap();
-        pool.ensure_at(&key("a"), t0 + Duration::from_secs(31))
+        let cancel = Cancel::default();
+        pool.ensure_at_cancelled(&key("a"), &cancel, t0).unwrap();
+        pool.ensure_at_cancelled(&key("a"), &cancel, t0 + Duration::from_secs(31))
             .unwrap();
         assert_eq!(fake.alive.load(Ordering::SeqCst), 1);
         assert_eq!(fake.establishes.load(Ordering::SeqCst), 1);
@@ -274,10 +271,11 @@ mod tests {
             Duration::from_secs(300),
         );
         let t0 = Instant::now();
-        pool.ensure_at(&key("a"), t0).unwrap();
-        pool.ensure_at(&key("b"), t0 + Duration::from_secs(200))
+        let cancel = Cancel::default();
+        pool.ensure_at_cancelled(&key("a"), &cancel, t0).unwrap();
+        pool.ensure_at_cancelled(&key("b"), &cancel, t0 + Duration::from_secs(200))
             .unwrap();
-        pool.ensure_at(&key("c"), t0 + Duration::from_secs(400))
+        pool.ensure_at_cancelled(&key("c"), &cancel, t0 + Duration::from_secs(400))
             .unwrap();
         assert_eq!(
             fake.closes.load(Ordering::SeqCst),

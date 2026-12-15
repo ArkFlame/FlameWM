@@ -204,7 +204,7 @@ pub(super) fn uptime_centiseconds() -> Option<u64> {
         .and_then(|mut file| file.read_to_string(&mut text))
         .ok()?;
     let seconds = text.split_whitespace().next()?.parse::<f64>().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 100.0) as u64)
+    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 100.0) as u64)
 }
 
 /// Milliseconds until `format_uptime` next renders different text. Below one day the text is

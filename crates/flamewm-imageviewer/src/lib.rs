@@ -112,6 +112,8 @@ fn startup_settings_apply(live_seen: bool) -> bool {
 type ShownFrame = (u64, (u32, u32), (u32, u32));
 
 /// The window state. Pixels never live here except inside the document after a frame arrives.
+type ViewRequest = (u64, (u32, u32), Rect, (u32, u32));
+
 struct App {
     theme: SettingsSnapshot,
     palette: Palette,
@@ -137,7 +139,7 @@ struct App {
     shown: Option<ShownFrame>,
     /// Generation, display size, visible rect and stage origin of the last viewport request. A repeat
     /// (a pan that clamped to the same place, a resize that changed nothing) is not sent again.
-    last_request: Option<(u64, (u32, u32), Rect, (u32, u32))>,
+    last_request: Option<ViewRequest>,
     drag: Option<(f32, f32)>,
     message: String,
     /// Set once a live settings snapshot is applied; a late startup answer is then dropped.
@@ -145,6 +147,7 @@ struct App {
 }
 
 impl App {
+    #[cfg(test)]
     fn new(theme: SettingsSnapshot, jobs: Sender<Job>, path: Option<&Path>) -> Self {
         Self::with_generation(theme, jobs, path, Arc::new(AtomicU64::new(0)))
     }
@@ -604,7 +607,7 @@ pub fn run() -> Result<(), String> {
     std::thread::Builder::new()
         .name("flamewm-imageviewer-decode".into())
         .spawn(move || {
-            decode::run_with_generation(&job_rx, &reply_tx, &mut writer, worker_generation)
+            decode::run_with_generation(&job_rx, &reply_tx, &mut writer, worker_generation);
         })
         .map_err(|error| error.to_string())?;
 

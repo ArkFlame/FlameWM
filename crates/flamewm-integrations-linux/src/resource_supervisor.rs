@@ -163,7 +163,7 @@ impl Authority {
 /// Mints mutation authority, or refuses without issuing any gate.
 ///
 /// The journal lock is held from the sweep through the final journal check, so no other
-/// FlameWM writer can interleave. The manager version is probed through `backend` with read-only
+/// `FlameWM` writer can interleave. The manager version is probed through `backend` with read-only
 /// access before the capability check, so no mutation gate is needed to learn it. Once the
 /// capabilities and session are verified, a [`RestoreGate`] is minted and handed to `sweep_io`,
 /// which builds the only sweep backend allowed to restore. The sweep runs through an auditing
@@ -278,9 +278,8 @@ fn sweep_clean<I: SweepIo>(
         return Err(Refused::holding(reason, session));
     }
     // Checked independently of the report: any record, from this session or another, blocks.
-    let after = match guard.read() {
-        Ok(after) => after,
-        Err(_) => return Err(Refused::holding(Refusal::Io, session)),
+    let Ok(after) = guard.read() else {
+        return Err(Refused::holding(Refusal::Io, session));
     };
     if !after.records.is_empty() {
         return Err(Refused::holding(Refusal::Leftovers, session));
@@ -515,7 +514,7 @@ fn session_token(boot_id: &str, session: u32, uid: u32) -> u64 {
         })
 }
 
-/// Reports whether a cgroup v2 path names a single FlameWM worker service unit.
+/// Reports whether a cgroup v2 path names a single `FlameWM` worker service unit.
 fn is_worker_unit_path(relative: &str) -> bool {
     let path = Path::new(relative);
     if !path.is_absolute()
@@ -534,7 +533,7 @@ fn is_worker_unit_path(relative: &str) -> bool {
 
 /// Proves this process runs alone in its own worker service cgroup.
 ///
-/// Requires exactly one cgroup v2 line naming a FlameWM worker service, and a member list that
+/// Requires exactly one cgroup v2 line naming a `FlameWM` worker service, and a member list that
 /// contains only this process. Any helper or foreign member refuses, so no application process
 /// can be capped through this proof.
 fn isolated_worker_group(uid: u32, pid: i32) -> Result<HotGroupProof, Refusal> {

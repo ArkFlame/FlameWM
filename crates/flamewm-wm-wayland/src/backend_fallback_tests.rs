@@ -210,7 +210,7 @@ fn inactive_session_record_fails_closed_without_fallback() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// XWayland is optional: a spawn failure leaves one `xwayland` record that keeps the Wayland socket,
+/// `XWayland` is optional: a spawn failure leaves one `xwayland` record that keeps the Wayland socket,
 /// compositor and input in `still_works`, degrades only X11 clients and autostart, and marks the
 /// degraded X11 path as the fallback that was taken.
 #[test]

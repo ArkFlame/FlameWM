@@ -826,7 +826,7 @@ impl ShellLoop {
         // visually but unselected (and strand a paint on a now-unselectable slot).
         if self.start_highlight == Some(slot)
             && self.start_selection.highlighted() == Some(slot)
-            && self.start_highlight_in_rail == !self.start_query.trim().is_empty()
+            && self.start_highlight_in_rail != self.start_query.trim().is_empty()
         {
             // The paint agrees, but the pointer identity may still have moved onto this row
             // while the keyboard already owned it; keep it current for the next repeat event.
@@ -892,21 +892,6 @@ impl ShellLoop {
         // A capability change can hide the highlighted row without a
         // reprojection running first; activation must not dispatch it.
         self.is_visible_start_session_row(row).then_some(row)
-    }
-
-    /// Sets the session-row identity without touching the app-slot selection. Returns
-    /// whether it changed, so callers repaint only on a real change. Pointer hover
-    /// goes through `hover_start_session_row`; keyboard ownership calls this directly,
-    /// so a newly claimed row is `Keyboard` while re-setting the current row keeps
-    /// its kind (a repeat hover over the keyboard row must not downgrade it).
-    pub(crate) fn set_start_session_row(&mut self, row: Option<SessionRow>) -> bool {
-        let next = row.map(|row| match self.start_session_highlight {
-            Some(current) if current.row == row => current,
-            _ => SessionHighlight::keyboard(row),
-        });
-        let changed = self.start_session_highlight != next;
-        self.start_session_highlight = next;
-        changed
     }
 
     /// Pointer over session row `row`: it takes the one highlight, so the app-slot
@@ -1227,8 +1212,10 @@ impl ShellLoop {
         // same row at the new scale. On a delta-only pass (no document rewrite)
         // an unchanged painted identity — row and kind, both stored — skips the
         // document entirely instead of repainting the same node.
-        let session_painted = self.start_session_painted.map(|row| row.highlight());
-        let session_current = self.start_session_highlight.map(|row| row.highlight());
+        let session_painted = self.start_session_painted.map(SessionHighlight::highlight);
+        let session_current = self
+            .start_session_highlight
+            .map(SessionHighlight::highlight);
         // A both-none delta writes nothing, so after a rewrite there is no tint
         // to clear: skip the borrow instead of dropping the flyout layout memo
         // for an empty pass.

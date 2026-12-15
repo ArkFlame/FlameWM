@@ -187,6 +187,7 @@ impl History {
 
     /// Exact bytes this retained line charges to scrollback RAM, by stored form. Shares `packed_cost` with `pack`
     /// so what admission compares is what the account reports.
+    #[cfg(test)]
     pub(super) fn charged_bytes(&self) -> usize {
         match self {
             Self::Plain(line) => std::mem::size_of_val(line.as_slice()),

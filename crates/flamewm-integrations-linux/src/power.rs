@@ -341,10 +341,10 @@ impl PowerProvider {
         };
         // A GetAll reply that never arrives must not wedge later refreshes:
         // abandon the stale attempt and let flush_refresh re-read below.
-        if let RequestState::Pending { since, .. } = self.request {
-            if since.elapsed() >= GET_ALL_TIMEOUT {
-                self.request = RequestState::Ready;
-            }
+        if let RequestState::Pending { since, .. } = self.request
+            && since.elapsed() >= GET_ALL_TIMEOUT
+        {
+            self.request = RequestState::Ready;
         }
         let mut events = Vec::new();
         let count = pump.on_ready(|message| {
@@ -411,8 +411,8 @@ impl PowerProvider {
             return;
         }
         self.apply_properties(items.get(1));
-        if let Some(MessageItem::Array(names)) = items.get(2) {
-            if names.iter().any(|name| {
+        if let Some(MessageItem::Array(names)) = items.get(2)
+            && names.iter().any(|name| {
                 matches!(name, MessageItem::Str(name)
                 if matches!(
                     name.as_str(),
@@ -423,9 +423,9 @@ impl PowerProvider {
                         | "TimeToEmpty"
                         | "TimeToFull"
                 ))
-            }) {
-                self.request.request_refresh();
-            }
+            })
+        {
+            self.request.request_refresh();
         }
     }
 
@@ -545,16 +545,16 @@ impl PowerProvider {
         // Estimates from an earlier state (or a non-flow state) are stale; an
         // estimate carried by this same dictionary is fresh and survives.
         let transitioned = snapshot.state != previous_state;
-        if !is_flow_state(snapshot.state) {
-            snapshot.time_to_empty_secs = None;
-            snapshot.time_to_full_secs = None;
-        } else {
+        if is_flow_state(snapshot.state) {
             if (transitioned && !fresh_empty) || snapshot.state == PowerState::Charging {
                 snapshot.time_to_empty_secs = None;
             }
             if (transitioned && !fresh_full) || snapshot.state == PowerState::Discharging {
                 snapshot.time_to_full_secs = None;
             }
+        } else {
+            snapshot.time_to_empty_secs = None;
+            snapshot.time_to_full_secs = None;
         }
         if let Some(rate) = energy_rate {
             snapshot.power_rate_mw = power_rate_mw(snapshot.state, rate);

@@ -1106,7 +1106,7 @@ fn wait_for(authenticating: bool) -> Option<std::time::Duration> {
 fn to_timespec(duration: std::time::Duration) -> rustix::event::Timespec {
     rustix::event::Timespec {
         tv_sec: duration.as_secs() as _,
-        tv_nsec: duration.subsec_nanos() as _,
+        tv_nsec: duration.subsec_nanos().into(),
     }
 }
 

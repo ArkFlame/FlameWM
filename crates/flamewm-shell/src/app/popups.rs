@@ -141,17 +141,20 @@ impl ShellLoop {
         }
         let sent = flamewm_shell::quick_controls::host::open_via_supervisor_scoped_nonfatal(
             &mut self.quick_control,
-            kind,
-            anchor,
-            work_area,
-            panel_edge,
-            dock,
+            flamewm_shell::quick_controls::protocol::OpenRequest {
+                kind,
+                anchor,
+                work_area,
+                panel_edge,
+                dock,
+                initial_tab,
+                scope: None,
+            },
             flamewm_shell::quick_controls::protocol::OpenScope {
                 output,
                 topology_generation: target.topology_generation,
                 sequence,
             },
-            initial_tab,
         );
         if sent {
             self.popup_session.commit(&transition);

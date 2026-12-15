@@ -277,6 +277,7 @@ impl Drop for CategoryCacheProbe {
 /// The single semantic owner of Start row fills: pointer hover is a faint
 /// accent wash, keyboard selection is the stronger fill plus the ring below.
 /// No CSS rule fills a Start row; this pair is the only row-background style.
+#[must_use]
 pub fn start_row_fill(
     highlight: Option<flamewm_shell_core::selection::Highlight>,
 ) -> Option<UiColor> {
@@ -293,6 +294,7 @@ pub fn start_row_fill(
 }
 
 /// Keyboard focus ring for a Start row; hover never paints it.
+#[must_use]
 pub fn start_row_ring(
     highlight: Option<flamewm_shell_core::selection::Highlight>,
 ) -> Option<UiColor> {

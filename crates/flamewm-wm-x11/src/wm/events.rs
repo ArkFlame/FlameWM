@@ -1,5 +1,6 @@
 use super::raw_keys::is_escape_chord;
 use super::window_ops::{FrameMapReason, set_frame_mapped};
+use super::window_state::DecorationHintChange;
 use super::*;
 use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
@@ -85,7 +86,7 @@ impl<C: Connection> Wm<'_, C> {
             Event::MapNotify(event) => self.handle_map_notify(event.window)?,
             Event::ConfigureNotify(event) => {
                 self.switcher_client_configured(event.window, event.width, event.height);
-                self.handle_configure_notify(event)?
+                self.handle_configure_notify(event)?;
             }
             Event::DamageNotify(event) => self.handle_damage_notify(event.damage),
             Event::Expose(event) => {
@@ -139,7 +140,7 @@ impl<C: Connection> Wm<'_, C> {
                 {
                     self.forget_opacity_verdict(event.window, event.atom);
                 }
-                self.handle_property(event.window, event.atom)?
+                self.handle_property(event.window, event.atom)?;
             }
             // The WM owns the client's corner mask; a client that shapes itself must not keep it.
             Event::ShapeNotify(event)
@@ -562,7 +563,7 @@ impl<C: Connection> Wm<'_, C> {
     /// Paints each client scheduled by title/icon notifies in this drain exactly
     /// once, with its final title/icon. Clients unmanaged since scheduling skip.
     fn flush_pending_chrome_paints(&mut self) {
-        let pending: Vec<Window> = CHROME_PAINT_PENDING.with(|pending| pending.take());
+        let pending: Vec<Window> = CHROME_PAINT_PENDING.with(std::cell::RefCell::take);
         let had_pending = !pending.is_empty();
         let mut painted_clients: Vec<Window> = Vec::new();
         for client in pending {
@@ -904,10 +905,12 @@ impl<C: Connection> Wm<'_, C> {
             // payload refreshes, reusing the read above for the notified
             // property so only the other hint is fetched again; that
             // refresh re-seeds the cache.
-            let Some(fresh) = self.decoration_hint_changed_value(window, atom) else {
-                return Ok(());
-            };
-            return self.refresh_decoration_with_hint(window, atom, fresh);
+            match self.decoration_hint_changed_value(window, atom) {
+                DecorationHintChange::Unchanged => return Ok(()),
+                DecorationHintChange::Changed(fresh) => {
+                    return self.refresh_decoration_with_hint(window, atom, fresh);
+                }
+            }
         }
         if atom == self.atoms.net_wm_state && self.clients.contains_key(&window) {
             // The fresh read stays authoritative (an external write updates the

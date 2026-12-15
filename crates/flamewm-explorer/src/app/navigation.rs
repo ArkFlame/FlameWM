@@ -70,10 +70,10 @@ impl ExplorerApp {
                 crate::search::extends_query(&query, &self.search_text)
                     && rows.iter().all(|entry| entry.path.starts_with(&root))
             });
-        if keep_hits {
-            if let Some(rows) = self.search_rows.as_mut() {
-                rows.retain(|entry| crate::search::name_matches(&entry.name, &query));
-            }
+        if keep_hits
+            && let Some(rows) = self.search_rows.as_mut()
+        {
+            rows.retain(|entry| crate::search::name_matches(&entry.name, &query));
         }
         let hidden = self.model.hidden;
         let query_text = query.clone();

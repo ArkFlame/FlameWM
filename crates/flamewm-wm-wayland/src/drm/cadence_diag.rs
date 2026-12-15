@@ -329,11 +329,11 @@ pub(crate) fn on_queued(slot: usize, started: Instant, period: impl FnOnce() -> 
                 shared.counters.record_late_queue();
             }
         }
-        if let Some(last) = shared.last_queue.get_mut(slot) {
-            if let Some(prev) = last.replace(now) {
-                let gap = micros(now.saturating_duration_since(prev));
-                shared.counters.record_gap(is_double_gap(gap, period_us));
-            }
+        if let Some(last) = shared.last_queue.get_mut(slot)
+            && let Some(prev) = last.replace(now)
+        {
+            let gap = micros(now.saturating_duration_since(prev));
+            shared.counters.record_gap(is_double_gap(gap, period_us));
         }
     });
 }
@@ -353,7 +353,7 @@ pub(crate) fn note_kernel_stamp(kernel: impl FnOnce() -> Option<Duration>) {
     with(|shared| {
         shared
             .counters
-            .record_skew(micros(now.saturating_sub(kernel)))
+            .record_skew(micros(now.saturating_sub(kernel)));
     });
 }
 
@@ -530,7 +530,6 @@ mod tests {
             late_queue: 17,
             c7_skew_last_us: 15,
             c7_skew_max_us: 16,
-            ..Counters::ZERO
         };
         assert_eq!(
             counters.summary_line(),

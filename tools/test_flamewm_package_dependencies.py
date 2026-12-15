@@ -90,7 +90,10 @@ class DependencyTableTests(unittest.TestCase):
 
     def test_recommends_stay_light(self):
         recommends = set(control_fields().get("Recommends", []))
-        heavy = {"ffmpeg", "imagemagick", "dex", "x11-xserver-utils", "x11-utils", "ark",
+        # dex and x11-utils are small, soft Recommends with a named runtime consumer
+        # (XDG autostart, xprop readiness gate) per docs/DEPENDENCIES.md; they are not
+        # heavy and must never become hard Depends.
+        heavy = {"ffmpeg", "imagemagick", "x11-xserver-utils", "ark",
                  "xdg-desktop-portal-kde", "polkit-kde-agent-1", "policykit-1-gnome"}
         self.assertFalse(heavy & recommends)
 
@@ -104,7 +107,7 @@ class DependencyTableTests(unittest.TestCase):
         fields = control_fields()
         self.assertNotIn("policykit-1", fields["Depends"])
         self.assertNotIn("fontconfig", fields["Depends"])
-        self.assertNotIn("x11-utils", fields["Recommends"])
+        self.assertNotIn("x11-utils", fields["Depends"])
         self.assertIn("polkitd", fields["Recommends"])
         lines = CONTROL.read_text().splitlines()
         recommends = next(line for line in lines if line.startswith("Recommends:"))

@@ -25,7 +25,12 @@ cargo run --quiet --release -p flamewm-render-compiler --bin flamewm-render-comp
   -o .target/flamewm/flamewm-shell.rwr ui/index.html
 cargo run --quiet --release -p flamewm-render-compiler --bin flamewm-render-inspect -- \
   .target/flamewm/flamewm-shell.rwr | grep -E '^(format=RWRB/2|assets=|nodes=|variables=)' >/dev/null
-if find . -path './.target' -prune -o -path './.vendor' -prune -o -type f \( -iname '*.ttf' -o -iname '*.otf' -o -iname '*.woff' -o -iname '*.woff2' \) -print | grep -q .; then
+# Ignored runtime evidence is not part of the package. The one intentional font
+# is the licensed last-resort fallback (assets/fonts/DejaVuSansMono.ttf, embedded
+# by flamewm-render-core glyphs.rs with LICENSE-DejaVu.txt beside it).
+if find . -path './.target' -prune -o -path './.vendor' -prune -o -path './.agents' -prune \
+    -o -type f \( -iname '*.ttf' -o -iname '*.otf' -o -iname '*.woff' -o -iname '*.woff2' \) -print \
+    | grep -v '^./assets/fonts/DejaVuSansMono.ttf$' | grep -q .; then
   echo 'ERROR: active package contains font binaries' >&2
   exit 1
 fi

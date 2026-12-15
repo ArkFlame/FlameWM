@@ -81,7 +81,7 @@ fn catalog(entries: &[(&str, &str, &[&str])]) -> StartModel {
         entries
             .iter()
             .map(|(id, name, categories)| {
-                let mut app = application(*categories);
+                let mut app = application(categories);
                 app.id = DesktopAppId::new(*id);
                 app.name = (*name).to_owned();
                 app

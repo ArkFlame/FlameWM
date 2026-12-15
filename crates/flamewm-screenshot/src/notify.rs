@@ -217,17 +217,14 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
             listen_for_stop(pump, id, stop, worker_shutdown);
         }
     });
-    let (id, reader_peer) = match ready_rx.recv_timeout(READY_TIMEOUT) {
-        Ok(ready) => ready,
-        Err(_) => {
-            // No `StopIndicator` is returned, so its `Drop` will never set `shutdown`. Set it
-            // here so a reader still setting up exits at its loop check instead of blocking in
-            // `listen_for_stop` forever. The rendezvous channel means the reader's
-            // `ready_tx.send` cannot have completed, so it never reaches `listen_for_stop` once
-            // this receiver drops; the failed send is ignored by the reader.
-            shutdown.store(true, Ordering::Release);
-            return None;
-        }
+    let Ok((id, reader_peer)) = ready_rx.recv_timeout(READY_TIMEOUT) else {
+        // No `StopIndicator` is returned, so its `Drop` will never set `shutdown`. Set it
+        // here so a reader still setting up exits at its loop check instead of blocking in
+        // `listen_for_stop` forever. The rendezvous channel means the reader's
+        // `ready_tx.send` cannot have completed, so it never reaches `listen_for_stop` once
+        // this receiver drops; the failed send is ignored by the reader.
+        shutdown.store(true, Ordering::Release);
+        return None;
     };
     Some(StopIndicator {
         id,

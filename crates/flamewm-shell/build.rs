@@ -12,7 +12,10 @@ fn main() {
         env::current_dir().unwrap_or_default()
     };
     let root = manifest.parent().and_then(Path::parent).unwrap_or_else(|| {
-        panic!("flamewm-shell build: workspace root: manifest dir {manifest:?} has no parent")
+        panic!(
+            "flamewm-shell build: workspace root: manifest dir {} has no parent",
+            manifest.display()
+        )
     });
     let css = root.join("ui/shell/flamewm.css");
     let menu_css = root.join("ui/shared/menu.css");

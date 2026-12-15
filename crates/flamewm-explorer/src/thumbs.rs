@@ -954,6 +954,7 @@ impl HiddenCache {
     }
 
     /// Forwards a covered transition at `now`. True when one thread request must be sent.
+    #[must_use]
     pub fn grace_cover(&self, now: Instant) -> bool {
         self.clock().cover(now)
     }
@@ -966,7 +967,7 @@ impl HiddenCache {
     fn clock(&self) -> std::sync::MutexGuard<'_, GraceClock> {
         self.grace
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// True while the window is covered (hidden since a change and not yet uncovered). It stays true

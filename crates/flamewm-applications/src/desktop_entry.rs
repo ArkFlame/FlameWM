@@ -307,9 +307,10 @@ pub fn desktop_id_for_path(path: &Path) -> DesktopAppId {
             return desktop_id(root, path);
         }
     }
-    path.file_name()
-        .map(|value| DesktopAppId::new(value.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| DesktopAppId::new(path.to_string_lossy().into_owned()))
+    path.file_name().map_or_else(
+        || DesktopAppId::new(path.to_string_lossy().into_owned()),
+        |value| DesktopAppId::new(value.to_string_lossy().into_owned()),
+    )
 }
 
 /// Splits a desktop file into its `[Section]` maps. Repeated headers merge; keys before the first header are ignored.
@@ -475,16 +476,18 @@ pub(super) fn parse_desktop_entry(
     Ok(parsed.entry(handlers)?.cloned())
 }
 
+type TryExecProbe = (Instant, Option<OsString>, Option<PathBuf>, bool);
+
 #[derive(Debug)]
 pub(super) struct ParsedDesktopEntry {
     visibility: BTreeMap<String, String>,
     entry: FlameResult<Option<DesktopEntry>>,
-    /// Last TryExec probe for this entry: (probe time, effective PATH for a
+    /// Last `TryExec` probe for this entry: (probe time, effective PATH for a
     /// bare program, cwd where the probe resolves a relative path, result).
     /// `catalog_entries` calls `entry()` for every cached parsed entry on
-    /// every catalog build, so an uncached probe re-stats every TryExec
+    /// every catalog build, so an uncached probe re-stats every `TryExec`
     /// candidate (and re-reads PATH) per build, not per rebuild.
-    try_exec_probe: Mutex<Option<(Instant, Option<OsString>, Option<PathBuf>, bool)>>,
+    try_exec_probe: Mutex<Option<TryExecProbe>>,
 }
 
 impl ParsedDesktopEntry {
@@ -718,7 +721,7 @@ struct PathIndex {
 }
 
 /// A PATH snapshot is reused this long, then rebuilt, so a program installed or removed
-/// mid-session is seen by TryExec without a PATH change. Matches the terminal PATH stamp TTL.
+/// mid-session is seen by `TryExec` without a PATH change. Matches the terminal PATH stamp TTL.
 const PATH_INDEX_TTL: Duration = Duration::from_secs(2);
 
 /// The single PATH interpretation shared by the index prefilter and the
@@ -736,7 +739,10 @@ fn normalized_path_dirs(paths: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
+type Snapshots = HashMap<(OsString, Option<PathBuf>), (Instant, Arc<OnceLock<Arc<PathIndex>>>)>;
+
 fn path_names(paths: &OsStr) -> Arc<PathIndex> {
+    static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
     // A relative component (including empty, normalized to ".") resolves
     // against the cwd at probe time, so the raw PATH value alone does not
     // identify the directories read here: a cwd change under an unchanged
@@ -748,8 +754,6 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
         .any(|dir| !dir.is_absolute())
         .then(|| std::env::current_dir().ok())
         .flatten();
-    type Snapshots = HashMap<(OsString, Option<PathBuf>), (Instant, Arc<OnceLock<Arc<PathIndex>>>)>;
-    static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()));
     let snapshot = {
         let mut guard = snapshots
@@ -1023,7 +1027,7 @@ mod desktop_scan_loop_tests {
         symlink(&other, root.join("linked")).unwrap();
         let mut files = Vec::new();
         collect_desktop_files(&root, &mut files).unwrap();
-        assert!(files.is_empty());
+        assert_eq!(files, Vec::<PathBuf>::new());
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&other).unwrap();
     }
@@ -1039,7 +1043,7 @@ mod desktop_scan_loop_tests {
         }
         let mut files = Vec::new();
         collect_desktop_files(&root, &mut files).unwrap();
-        assert!(!files.is_empty());
+        assert_ne!(files, Vec::<PathBuf>::new());
         assert!(files.len() <= MAX_DESKTOP_SCAN_DEPTH + 1);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1111,7 +1115,7 @@ mod details_tests {
         assert_eq!(d.name, "");
         assert!(d.hidden);
         assert!(!d.terminal);
-        assert!(d.actions.is_empty());
+        assert_eq!(d.actions, Vec::new());
         assert_eq!(
             parse_desktop_details("Name=Before header\n"),
             DesktopFileDetails::default()

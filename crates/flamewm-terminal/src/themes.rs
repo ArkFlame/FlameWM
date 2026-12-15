@@ -41,13 +41,27 @@ pub const ANSI_NAMES: [&str; 16] = [
 /// Dark+ palette, the fallback used before a configured theme resolves. Kept as a const so a
 /// fallback never parses the whole built-in table to read one row.
 pub const DEFAULT_PALETTE: Palette = Palette {
-    background: 0x1e1e1e,
-    foreground: 0xd4d4d4,
-    cursor: 0xaeafad,
-    selection: 0x264f78,
+    background: 0x001e_1e1e,
+    foreground: 0x00d4_d4d4,
+    cursor: 0x00ae_afad,
+    selection: 0x0026_4f78,
     ansi: [
-        0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, 0x666666,
-        0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+        0x0000_0000,
+        0x00cd_3131,
+        0x000d_bc79,
+        0x00e5_e510,
+        0x0024_72c8,
+        0x00bc_3fbc,
+        0x0011_a8cd,
+        0x00e5_e5e5,
+        0x0066_6666,
+        0x00f1_4c4c,
+        0x0023_d18b,
+        0x00f5_f543,
+        0x003b_8eea,
+        0x00d6_70d6,
+        0x0029_b8db,
+        0x00ff_ffff,
     ],
 };
 

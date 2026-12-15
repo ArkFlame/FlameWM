@@ -212,7 +212,7 @@ mod tests {
         // Entry painted at band rows 4..40 over columns 20..120.
         let band = band_rect(DockEdge::Bottom, 1904, 52, 44);
         let hit = |x: i32, y: i32| {
-            let inside = x >= 20 && x < 120 && y >= 4 && y < 40;
+            let inside = (20..120).contains(&x) && (4..40).contains(&y);
             inside.then_some(7)
         };
         // Screen last row (window row 51) over the entry: the nearest band row inside the entry.

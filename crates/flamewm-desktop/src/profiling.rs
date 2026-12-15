@@ -111,24 +111,6 @@ point_fn!(
 );
 
 point_fn!(
-    context_open_measure_point,
-    ProfilePoint,
-    "desktop.context.open.measure"
-);
-
-point_fn!(
-    context_open_place_point,
-    ProfilePoint,
-    "desktop.context.open.place"
-);
-
-point_fn!(
-    context_open_present_point,
-    ProfilePoint,
-    "desktop.context.open.present"
-);
-
-point_fn!(
     context_open_close_point,
     ProfilePoint,
     "desktop.context.open.close"

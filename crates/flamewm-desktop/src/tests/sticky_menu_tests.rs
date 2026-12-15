@@ -143,6 +143,6 @@ fn outside_press_dismisses_the_sticky_menu_and_inside_press_keeps_it() {
     )
     .expect("outside press");
     assert!(menu.is_none(), "a press outside dismisses the menu");
-    assert!(rects.is_empty());
+    assert_eq!(rects, Vec::<Rect>::new());
     assert!(!doc.visible.contains_key("sticky-menu"));
 }

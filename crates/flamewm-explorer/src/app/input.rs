@@ -105,41 +105,6 @@ pub(crate) fn rubber_rows(
     Some((start.min(rows), end.min(rows)))
 }
 
-#[cfg(test)]
-mod rubber_rows_tests {
-    use super::*;
-
-    #[test]
-    fn a_click_within_five_pixels_covers_no_rows() {
-        assert_eq!(rubber_rows((10.0, 100.0), (13.0, 103.0), 100.0, 8), None);
-        assert_eq!(rubber_rows((10.0, 100.0), (15.0, 105.0), 100.0, 8), None);
-    }
-
-    #[test]
-    fn rows_follow_the_rectangle_in_either_drag_direction() {
-        assert_eq!(
-            rubber_rows((10.0, 100.0), (50.0, 180.0), 100.0, 8),
-            Some((0, 2))
-        );
-        assert_eq!(
-            rubber_rows((50.0, 180.0), (10.0, 100.0), 100.0, 8),
-            Some((0, 2))
-        );
-    }
-
-    #[test]
-    fn rows_clamp_at_the_list_top_and_the_window_bottom() {
-        assert_eq!(
-            rubber_rows((10.0, 50.0), (10.0, 120.0), 100.0, 8),
-            Some((0, 0))
-        );
-        assert_eq!(
-            rubber_rows((10.0, 100.0), (10.0, 400.0), 100.0, 1),
-            Some((0, 1))
-        );
-    }
-}
-
 impl ExplorerApp {
     /// Scroll one row when an active drag reaches the list edge, retaining its latest pointer
     /// position so marquee selection is recalculated against the updated viewport.
@@ -309,6 +274,7 @@ impl ExplorerApp {
     /// Cycles footer focus rows -> Open -> Always open (reverse with Shift+Tab).
     /// Without a selected row the footer is hidden, so focus stays on the rows.
     fn chooser_focus_footer(&mut self, forward: bool) {
+        const ORDER: [usize; 3] = [CHOOSER_FOCUS_ROWS, CHOOSER_FOCUS_OPEN, CHOOSER_FOCUS_ALWAYS];
         let Some(chooser) = self.chooser.as_ref() else {
             return;
         };
@@ -316,7 +282,6 @@ impl ExplorerApp {
             self.dialog_focus = CHOOSER_FOCUS_ROWS;
             return;
         }
-        const ORDER: [usize; 3] = [CHOOSER_FOCUS_ROWS, CHOOSER_FOCUS_OPEN, CHOOSER_FOCUS_ALWAYS];
         let position = ORDER
             .iter()
             .position(|&slot| slot == self.dialog_focus)
@@ -366,7 +331,7 @@ impl ExplorerApp {
         if !self
             .chooser
             .as_mut()
-            .is_some_and(|chooser| chooser.begin_intent(action, &desktop_id))
+            .is_some_and(|chooser| chooser.begin_intent(action))
         {
             return;
         }
@@ -789,10 +754,10 @@ impl ExplorerApp {
             .and_then(|v| v.parse::<usize>().ok())
         {
             // `row` is a sidebar slot; headings have no place and ignore clicks.
-            if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied() {
-                if e.button == 1 {
-                    self.activate_place(index);
-                }
+            if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied()
+                && e.button == 1
+            {
+                self.activate_place(index);
             }
             return;
         }
@@ -914,7 +879,7 @@ impl ExplorerApp {
         }
     }
 
-    /// Dismissing a HostKey dialog whose probe is still in flight (no prompt
+    /// Dismissing a `HostKey` dialog whose probe is still in flight (no prompt
     /// yet) must stop the probe worker instead of letting it run to
     /// completion for a dialog nobody can act on. The probe's token is the
     /// one in the shared `remote_cancel` slot (installed by
@@ -1020,10 +985,10 @@ impl ExplorerApp {
                 "escape" => {
                     // Escape leaves the footer first and only then closes the chooser,
                     // so a mistaken Tab never throws away the dialog.
-                    if self.dialog_focus != CHOOSER_FOCUS_ROWS {
-                        self.dialog_focus = CHOOSER_FOCUS_ROWS;
-                    } else {
+                    if self.dialog_focus == CHOOSER_FOCUS_ROWS {
                         self.dismiss_chooser();
+                    } else {
+                        self.dialog_focus = CHOOSER_FOCUS_ROWS;
                     }
                 }
                 "return" | "enter" => self.chooser_enter(),
@@ -1161,7 +1126,7 @@ impl ExplorerApp {
                     self.dialog_action("cancel");
                 }
                 "tab" | "iso_left_tab" => {
-                    self.step_dialog_focus(slots, shift || name == "iso_left_tab")
+                    self.step_dialog_focus(slots, shift || name == "iso_left_tab");
                 }
                 "return" | "enter" | "space" | " " => {
                     if let Some(index) = dialog_focus_slot(&slots, self.dialog_focus) {
@@ -1197,12 +1162,12 @@ impl ExplorerApp {
             "f5" => self.scan(),
             "f2" => self.action_menu("rename"),
             "delete" if shift || remote::is_remote(self.model.tab().path()) => {
-                self.confirm_delete()
+                self.confirm_delete();
             }
             "delete" => self.action_menu("trash"),
             "return" | "enter" if alt => {
                 if let Some(path) = self.selected() {
-                    self.open_properties(path)
+                    self.open_properties(path);
                 }
             }
             "backspace" => self.history_navigation(flamewm_explorer::Tab::up),
@@ -1230,7 +1195,7 @@ impl ExplorerApp {
             }
             "return" | "enter" => {
                 if let Some(path) = self.selected() {
-                    self.open(&path)
+                    self.open(&path);
                 }
             }
             "left" if alt => self.history_navigation(flamewm_explorer::Tab::back),
@@ -1282,7 +1247,7 @@ impl ExplorerApp {
             "i" if ctrl => self.model.tab_mut().invert_selection_filtered(),
             "space" | " " if ctrl => {
                 if let Some(path) = self.selected() {
-                    self.model.tab_mut().toggle_selection(path)
+                    self.model.tab_mut().toggle_selection(path);
                 }
             }
             "c" if ctrl && shift => self.action_menu("copy_path"),
@@ -1350,9 +1315,9 @@ impl ExplorerApp {
         };
         let tab = self.model.tab_mut();
         if extend {
-            tab.select_range_to(path)
+            tab.select_range_to(path);
         } else {
-            tab.select_one(path)
+            tab.select_one(path);
         }
         tab.reveal(index, rows);
     }
@@ -1900,7 +1865,7 @@ impl ExplorerApp {
             }
             // Free space sampled on a worker: the projection only reads the cache.
             WorkerResult::Space { path, value } => {
-                self.space.borrow_mut().store(path, value, Instant::now())
+                self.space.borrow_mut().store(path, value, Instant::now());
             }
             WorkerResult::DeviceDone(outcome) => {
                 let message = outcome.unwrap_or_else(|error| error);
@@ -2009,7 +1974,7 @@ impl ExplorerApp {
                 self.progress = None;
                 match result {
                     Ok(message) => {
-                        self.model.status = message.clone();
+                        self.model.status.clone_from(&message);
                         self.activity = Some(message);
                         self.edit = None;
                         self.rename_target = None;
@@ -2021,5 +1986,40 @@ impl ExplorerApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rubber_rows_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_within_five_pixels_covers_no_rows() {
+        assert_eq!(rubber_rows((10.0, 100.0), (13.0, 103.0), 100.0, 8), None);
+        assert_eq!(rubber_rows((10.0, 100.0), (15.0, 105.0), 100.0, 8), None);
+    }
+
+    #[test]
+    fn rows_follow_the_rectangle_in_either_drag_direction() {
+        assert_eq!(
+            rubber_rows((10.0, 100.0), (50.0, 180.0), 100.0, 8),
+            Some((0, 2))
+        );
+        assert_eq!(
+            rubber_rows((50.0, 180.0), (10.0, 100.0), 100.0, 8),
+            Some((0, 2))
+        );
+    }
+
+    #[test]
+    fn rows_clamp_at_the_list_top_and_the_window_bottom() {
+        assert_eq!(
+            rubber_rows((10.0, 50.0), (10.0, 120.0), 100.0, 8),
+            Some((0, 0))
+        );
+        assert_eq!(
+            rubber_rows((10.0, 100.0), (10.0, 400.0), 100.0, 1),
+            Some((0, 1))
+        );
     }
 }

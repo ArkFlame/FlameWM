@@ -117,7 +117,7 @@ impl LinuxIntegrationRuntime {
     /// Connect both optional providers without creating a second event loop.
     pub fn connect() -> FlameResult<Self> {
         Ok(Self {
-            airplane: airplane::AirplanePolicy::default(),
+            airplane: airplane::AirplanePolicy,
             network_manager: NetworkManagerSlot::connect()?,
             mpris: MprisProvider::connect()?,
             power: PowerProvider::connect()?,
@@ -234,10 +234,10 @@ impl LinuxIntegrationRuntime {
         }
     }
 
-    /// Time until the next lazy reconnect attempt (MPRIS or NetworkManager);
+    /// Time until the next lazy reconnect attempt (MPRIS or `NetworkManager`);
     /// `None` while both are connected. The WM arms this as a reactor wake so
     /// an idle session picks up a bus that appears later -- including a
-    /// NetworkManager slot whose dormant fd never fires on its own.
+    /// `NetworkManager` slot whose dormant fd never fires on its own.
     #[must_use]
     pub fn next_retry_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         match (

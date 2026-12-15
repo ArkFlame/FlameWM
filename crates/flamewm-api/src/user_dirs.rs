@@ -299,7 +299,7 @@ mod tests {
         assert!(text.contains("'/home/u/.config/flamewm'"));
         match current_uid().and_then(user_name_for_uid) {
             Some(name) => {
-                assert!(text.contains(&format!("sudo chown -R '{}' ", name)));
+                assert!(text.contains(&format!("sudo chown -R '{name}' ")));
                 assert!(!text.contains("$USER"));
             }
             None => assert!(text.contains("sudo chown -R \"$USER\" ")),
@@ -365,7 +365,7 @@ mod tests {
         let uid = current_uid().unwrap_or(u32::MAX);
         let report = check_trees_for(std::slice::from_ref(&root), uid, 3, 100);
         assert!(report.repaired.contains(&blocked));
-        assert!(report.foreign.is_empty());
+        assert_eq!(report.foreign, Vec::<(PathBuf, u32)>::new());
         let mode = fs::metadata(&blocked).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode & 0o700, 0o700);
 
@@ -373,7 +373,7 @@ mod tests {
         let other = uid.wrapping_add(1);
         let foreign = check_trees_for(std::slice::from_ref(&root), other, 3, 100);
         assert_eq!(foreign.foreign, vec![(root.clone(), uid)]);
-        assert!(foreign.repaired.is_empty());
+        assert_eq!(foreign.repaired, Vec::<PathBuf>::new());
         fs::remove_dir_all(&root).unwrap();
     }
 }

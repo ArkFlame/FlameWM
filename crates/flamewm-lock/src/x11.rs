@@ -216,7 +216,7 @@ pub fn power_without_dpms(on: bool) -> bool {
     on
 }
 
-/// Both paths enable DPMS first: the server refuses `DPMSForceLevel` with BadMatch while DPMS is
+/// Both paths enable DPMS first: the server refuses `DPMSForceLevel` with `BadMatch` while DPMS is
 /// disabled (xserver Xext/dpms.c:428), and that async error would kill the lock through Xlib's
 /// default handler. Display on then reads back `DPMSInfo` and only reports success when the server
 /// shows level ON and DPMS enabled, so a refusal reaches the retry branch in `settle_display`.
@@ -276,7 +276,8 @@ impl DpmsCalls for XDpms {
         let mut state: u8 = 0;
         // SAFETY: both out-pointers are live locals of the exact width libXext writes (CARD16, BOOL=CARD8);
         // the symbol came from libXext.
-        let ok = unsafe { (self.dpms.info)(self.display, &mut power_level, &mut state) } != 0;
+        let ok =
+            unsafe { (self.dpms.info)(self.display, &raw mut power_level, &raw mut state) } != 0;
         ok.then_some((power_level, state != 0))
     }
 }
@@ -476,11 +477,7 @@ impl Session {
                     }
                     // XI2 raw events use GenericEvent; the cookie details are not needed
                     // because their only role here is to wake the loop and sample the input.
-                    GENERIC_EVENT => {
-                        if !synthetic {
-                            batch.raw_input = true;
-                        }
-                    }
+                    GENERIC_EVENT if !synthetic => batch.raw_input = true,
                     _ => {}
                 }
             }

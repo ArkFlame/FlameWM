@@ -511,7 +511,7 @@ mod solid_slot_cache_tests {
         let key = SolidKey::LockCover("DP-1".into(), 640, 480);
         let first = stable_solid(key.clone(), rect(), LOCK_COVER);
         let reused = stable_solid(key.clone(), rect(), LOCK_COVER);
-        let (id, commit) = SOLID_SLOTS.with(|cache| {
+        let (_, commit) = SOLID_SLOTS.with(|cache| {
             let cache = cache.borrow();
             let slot = &cache.slots[&key];
             (slot.id.clone(), slot.commit)
@@ -650,8 +650,8 @@ fn client_stretch(
     state.window_stretch(id)
 }
 
-/// Solid black letterbox bars of a fitted fullscreen window. Opaque, painted behind the client rect
-/// (the client never overlaps them), and keyed per bar so element identity is stable across frames.
+// Solid black letterbox bars of a fitted fullscreen window. Opaque, painted behind the client rect
+// (the client never overlaps them), and keyed per bar so element identity is stable across frames.
 thread_local! {
     /// Bar rects of the window being built. Cleared and refilled per window, so the buffer keeps its
     /// capacity across frames instead of allocating a fresh Vec for every fitted window.
@@ -1044,10 +1044,10 @@ fn managed_client_run_into(
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-    scale: f64,
     out: &mut Vec<Elem>,
     nothing_above: bool,
 ) -> Option<[u8; 4]> {
+    let scale = state.output_scale();
     let managed = state.model.get(id)?;
     let radii = if managed.client_side {
         // The client draws its own rounded frame, but its backdrop must still leave
@@ -1125,21 +1125,10 @@ pub(crate) fn rebuild_window_client_run(
     let Some(surface) = state.window_wl_surface(id) else {
         return false;
     };
-    let scale = state.output_scale();
     let mut decorations = state.decorations.borrow_mut();
     // The fast path does not know the run's absolute position in the cached list, so it keeps the
     // wrapper (`false`). Pixels are identical either way; only the scanout eligibility differs.
-    managed_client_run_into(
-        state,
-        id,
-        renderer,
-        &mut *decorations,
-        &surface,
-        scale,
-        out,
-        false,
-    )
-    .is_some()
+    managed_client_run_into(state, id, renderer, &mut decorations, &surface, out, false).is_some()
 }
 
 /// Builds the frame's scene like `build_elements_into` and also reports each managed window's client run
@@ -1155,7 +1144,7 @@ pub(crate) fn build_elements_recorded(
         *slot.borrow_mut() = Some(SceneRuns {
             cursor_len,
             ..SceneRuns::default()
-        })
+        });
     });
     build_elements_into(state, renderer, out);
     let mut recorded = SCENE_RUNS
@@ -1600,7 +1589,7 @@ const MAX_POPUP_TILE_CAPACITY: usize = 64;
 thread_local! {
     /// Translucent popup tiles held back until the desktop layer, reused by every element build.
     /// Element builds never nest, so this `RefMut` is unique for the frame.
-    static POPUP_TILE_SCRATCH: RefCell<Vec<Elem>> = RefCell::new(Vec::new());
+    static POPUP_TILE_SCRATCH: RefCell<Vec<Elem>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -1990,7 +1979,7 @@ fn scene_elements_with(
                                         rect,
                                         scale,
                                         u32::from(radius),
-                                    ))
+                                    ));
                                 }
                                 BackdropTile::None => {}
                             }
@@ -2064,7 +2053,6 @@ fn scene_elements_with(
                             renderer,
                             &mut *decorations,
                             &surface,
-                            scale,
                             out,
                             nothing_above,
                         ) else {
@@ -2879,7 +2867,7 @@ mod screencopy_routing_tests {
         let elements = [1, 2, 3, 4, 5];
         assert_eq!(readback_elements(&elements[..], 2, true), &elements[..]);
         assert_eq!(readback_elements(&elements[..], 2, false), &[3, 4, 5][..]);
-        assert!(readback_elements(&elements[..], 9, false).is_empty());
+        assert_eq!(readback_elements(&elements[..], 9, false), &[] as &[i32]);
     }
 }
 
@@ -2971,7 +2959,7 @@ mod occlusion_cache_tests {
         let order: [WindowFrame; 2] = [(2, BIG), (1, SMALL)];
         let count = |o: &[WindowFrame], s: &mut Vec<Rect>, out: &mut Vec<WindowId>| {
             calls.set(calls.get() + 1);
-            occluded_into(o, s, out)
+            occluded_into(o, s, out);
         };
         assert!(cache.refresh(&order, count), "first frame computes");
         assert!(!cache.refresh(&order, count));
@@ -3045,15 +3033,12 @@ fn push_group<T>(
     index: usize,
     value: T,
 ) {
-    if !groups.contains_key(&index) {
+    let group = groups.entry(index).or_insert_with(|| {
         let mut recycled = pool.pop().unwrap_or_default();
         recycled.clear();
-        groups.insert(index, recycled);
-    }
-    groups
-        .get_mut(&index)
-        .expect("group just inserted")
-        .push(value);
+        recycled
+    });
+    group.push(value);
 }
 
 #[cfg(test)]
@@ -3185,7 +3170,10 @@ fn send_frame_callbacks(state: &State) {
             if home.is_some_and(|_| !on_output.contains(id)) {
                 continue;
             }
-            let frame = home.map_or(crate::model::Rect::new(0, 0, 0, 0), |m| m.frame());
+            let frame = home.map_or(
+                crate::model::Rect::new(0, 0, 0, 0),
+                crate::model::Managed::frame,
+            );
             let surface = top.wl_surface();
             let index = crate::scene::primary_output_for(
                 smithay::reexports::wayland_server::Resource::id(surface),
@@ -3231,7 +3219,7 @@ fn send_frame_callbacks(state: &State) {
                     let g = window.geometry();
                     crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h)
                 },
-                |m| m.frame(),
+                crate::model::Managed::frame,
             );
             let index = crate::scene::primary_output_for(
                 smithay::reexports::wayland_server::Resource::id(&surface),
@@ -3287,7 +3275,7 @@ fn send_frame_callbacks(state: &State) {
                     .get(*index)
                     .map_or(&state.output, |name| state.output_handle_ref(name))
             };
-            for (surface, window_throttle) in surfaces.iter() {
+            for (surface, window_throttle) in surfaces {
                 send_frames_surface_tree(surface, target, time, *window_throttle, |_, _| {
                     Some(target.clone())
                 });

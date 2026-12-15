@@ -400,7 +400,7 @@ mod popup_corner_tests {
             assert_eq!(word >> 24, 0, "corner ({x},{y}) is transparent");
             assert_ne!(
                 word & 0x00ff_ffff,
-                0x00ff_00,
+                0x00ff00,
                 "corner ({x},{y}) never takes wallpaper"
             );
         }

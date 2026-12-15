@@ -303,10 +303,7 @@ fn consume_stream(
             state.cancelled = true;
             break;
         }
-        let chunk = match rx.recv() {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) | Err(_) => break,
-        };
+        let Ok(Some(chunk)) = rx.recv() else { break };
         let part = if state.head.is_some() {
             chunk
         } else {
@@ -793,7 +790,7 @@ mod tests {
             r#"{"choices":[{"delta":{"content":""}}]}"#,
             r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
             r#"{"choices":[]}"#,
-            r#"{}"#,
+            r"{}",
         ] {
             assert_eq!(stream_delta(chunk).unwrap(), None, "{chunk}");
         }

@@ -323,7 +323,7 @@ impl ExplorerApp {
             writable,
         ) {
             Verdict::Run(sources) => {
-                self.send_transfer(sources, directory, false, Conflict::Duplicate)
+                self.send_transfer(sources, directory, false, Conflict::Duplicate);
             }
             Verdict::NoOp => {}
             Verdict::Refuse(message) => self.model.status = message.into(),
@@ -916,7 +916,7 @@ impl ExplorerApp {
                 }
             }
             Pending::RemoteCopy { sources, directory } => {
-                self.start_remote_copy(sources, directory)
+                self.start_remote_copy(sources, directory);
             }
             Pending::RemoteDelete(paths) => {
                 let urls: Vec<RemoteUrl> = paths.iter().filter_map(|p| remote::url_of(p)).collect();

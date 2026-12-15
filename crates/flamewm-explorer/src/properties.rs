@@ -276,12 +276,20 @@ mod tests {
         let lines = desktop_lines(&details);
         assert_eq!(lines[0], "Name: Demo");
         assert_eq!(lines[1], "Comment: -");
-        assert!(lines.contains(&"TryExec: /x".to_string()));
-        assert!(lines.contains(&"Terminal: yes".to_string()));
-        assert!(lines.contains(&"Categories: Utility; Network".to_string()));
-        assert!(lines.contains(&"Path: /srv".to_string()));
-        assert!(lines.contains(&"MimeType: -".to_string()));
-        assert!(lines.contains(&"Hidden: no  NoDisplay: yes".to_string()));
+        assert!(lines.iter().any(|line| line == "TryExec: /x"));
+        assert!(lines.iter().any(|line| line == "Terminal: yes"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Categories: Utility; Network")
+        );
+        assert!(lines.iter().any(|line| line == "Path: /srv"));
+        assert!(lines.iter().any(|line| line == "MimeType: -"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Hidden: no  NoDisplay: yes")
+        );
         assert_eq!(lines.last().unwrap(), "Action New Window: demo --new");
     }
 

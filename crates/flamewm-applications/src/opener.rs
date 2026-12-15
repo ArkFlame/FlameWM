@@ -166,9 +166,8 @@ pub(super) fn startup_identity_for_target(
     use std::sync::{Mutex, OnceLock};
     /// A default changed by another process must be seen without restarting the session.
     const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-    static DEFAULTS: OnceLock<
-        Mutex<std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>>,
-    > = OnceLock::new();
+    type Defaults = Mutex<std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>>;
+    static DEFAULTS: OnceLock<Defaults> = OnceLock::new();
     let target_text = target.to_str();
     let mime = if let Some((scheme, _)) = target_text.and_then(|value| value.split_once("://")) {
         if scheme.is_empty()

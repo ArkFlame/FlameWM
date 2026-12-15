@@ -46,13 +46,12 @@ pub enum ChooserAction {
     AlwaysOpen,
 }
 
-/// One in-flight chooser intent. `desktop_id` identifies the candidate by its
+/// One in-flight chooser action. The accepted candidate is identified by its
 /// stable desktop id, never by row index, so a reordered or icon-updated list
 /// cannot retarget an accepted action.
 #[derive(Clone, Debug)]
 pub struct ChooserIntent {
     pub action: ChooserAction,
-    pub desktop_id: String,
 }
 
 /// Straight RGBA8 application icon for one chooser row, decoded lazily for visible rows.
@@ -120,6 +119,7 @@ struct ChoiceIconSlot {
     used: u64,
 }
 
+#[derive(Default)]
 struct ChoiceIconCache {
     theme_generation: u64,
     slots: HashMap<ChoiceIconKey, ChoiceIconSlot>,
@@ -129,18 +129,6 @@ struct ChoiceIconCache {
     pending: HashSet<ChoiceIconKey>,
     bytes: usize,
     clock: u64,
-}
-
-impl Default for ChoiceIconCache {
-    fn default() -> Self {
-        Self {
-            theme_generation: 0,
-            slots: HashMap::new(),
-            pending: HashSet::new(),
-            bytes: 0,
-            clock: 0,
-        }
-    }
 }
 
 impl std::fmt::Debug for ChoiceIconCache {
@@ -367,7 +355,7 @@ impl OpenWithChooser {
         counts
     }
     /// Records an intent unless the same action is already in flight.
-    pub fn begin_intent(&mut self, action: ChooserAction, desktop_id: &str) -> bool {
+    pub fn begin_intent(&mut self, action: ChooserAction) -> bool {
         if self
             .pending
             .as_ref()
@@ -375,10 +363,7 @@ impl OpenWithChooser {
         {
             return false;
         }
-        self.pending = Some(ChooserIntent {
-            action,
-            desktop_id: desktop_id.to_owned(),
-        });
+        self.pending = Some(ChooserIntent { action });
         true
     }
     pub fn finish_intent(&mut self, action: ChooserAction) {
@@ -410,6 +395,7 @@ impl OpenWithChooser {
     }
 }
 
+#[cfg(test)]
 pub fn desktop_supports_mime(source: &str, mime: &str) -> bool {
     let mut in_desktop_entry = false;
     for line in source.lines().map(str::trim) {
@@ -693,18 +679,16 @@ fn program_available(program: &str, path_cache: &mut HashMap<String, bool>) -> b
         if program.contains('/') {
             is_executable_file(Path::new(program))
         } else {
-            std::env::var_os("PATH")
-                .map(|path| {
-                    std::env::split_paths(&path).any(|dir| {
-                        let candidate = if dir.as_os_str().is_empty() {
-                            PathBuf::from(program)
-                        } else {
-                            dir.join(program)
-                        };
-                        is_executable_file(&candidate)
-                    })
+            std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| {
+                    let candidate = if dir.as_os_str().is_empty() {
+                        PathBuf::from(program)
+                    } else {
+                        dir.join(program)
+                    };
+                    is_executable_file(&candidate)
                 })
-                .unwrap_or(false)
+            })
         }
     })
 }
@@ -924,7 +908,7 @@ pub fn effective_default(mime: &str) -> Result<String, String> {
     }
     ApplicationSettings::from_environment()
         .and_then(|settings| settings.default_application(mime))
-        .map(|default| default.unwrap_or_default())
+        .map(Option::unwrap_or_default)
         .map_err(|error| format!("Cannot resolve MIME default: {error}"))
 }
 

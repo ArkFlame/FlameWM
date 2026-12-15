@@ -55,7 +55,7 @@ pub(crate) fn vertical_range_hz(edid: &[u8]) -> Result<Option<(u32, u32)>, EdidE
     {
         return Ok(Some(range));
     }
-    for block in edid[BLOCK_LEN..].chunks_exact(BLOCK_LEN) {
+    for block in edid[BLOCK_LEN..].as_chunks::<{ BLOCK_LEN }>().0 {
         if block[0] != CTA_TAG || !sums_to_zero(block) {
             continue;
         }

@@ -540,7 +540,7 @@ fn search_matches_each_field_case_insensitively_without_cross_field_matches() {
     assert_eq!(names("prism"), ["Prism Launcher"]);
     // Name "MyEditor" and id "myeditor-pro.desktop" both match; no field pair joins into a hit.
     assert_eq!(names("myeditor"), ["MyEditor", "MyEditor Pro"]);
-    assert!(catalog.search("dolphinfirefox").is_empty());
+    assert_eq!(catalog.search("dolphinfirefox"), Vec::new());
     assert_eq!(catalog.search("   ").len(), catalog.entries().len());
 }
 
@@ -703,7 +703,7 @@ fn locale_preference_orders_language_then_lc_messages_then_lang() {
         vec!["de_DE", "fr", "it_IT.UTF-8"]
     );
     let c_locale = |name: &str| (name == "LANG").then(|| "C".to_owned());
-    assert!(locale_preference_from_env(&c_locale).is_empty());
+    assert_eq!(locale_preference_from_env(&c_locale), Vec::<String>::new());
 }
 
 #[test]
@@ -713,7 +713,7 @@ fn localized_key_candidates_degrade_from_modifier_and_territory() {
         vec!["sr_RS@latin", "sr_RS", "sr@latin", "sr"]
     );
     assert_eq!(localized_key_candidates("fr_FR"), vec!["fr_FR", "fr"]);
-    assert!(localized_key_candidates("").is_empty());
+    assert_eq!(localized_key_candidates(""), Vec::<String>::new());
 }
 
 #[test]

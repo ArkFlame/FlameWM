@@ -71,6 +71,7 @@ fn rounded_span(w: f32, h: f32, r: f32, y: u16) -> Option<(f32, f32)> {
 /// the same shape as the desktop selection rectangle. Rows outside the corner zones are two
 /// straight strips, so the list stays short. A size thinner than two borders is one filled
 /// rectangle.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn ring_rectangles(width: u16, height: u16) -> Vec<Rectangle> {
     let mut out = Vec::new();
@@ -80,7 +81,7 @@ pub(crate) fn ring_rectangles(width: u16, height: u16) -> Vec<Rectangle> {
 
 /// Fills `out` with the ring rectangles for `width`×`height`, keeping any existing capacity so a
 /// resize-outline drag can refill the same buffer on every raster. The result is the same as
-/// [`ring_rectangles`]; only the allocation owner differs.
+/// `ring_rectangles`; only the allocation owner differs.
 fn ring_rectangles_into(out: &mut Vec<Rectangle>, width: u16, height: u16) {
     let border = RING_BORDER_PX;
     if width <= 2 * border || height <= 2 * border {

@@ -5,6 +5,7 @@ use flamewm_api::system::{
 };
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::status::AudioSettings;
+use flamewm_shell_core::status::AudioTab;
 use flamewm_shell_core::{AudioPopoverModel, AudioView};
 
 use super::super::intent::StatusIntent;
@@ -35,7 +36,7 @@ pub const AUDIO_THUMB_SIZE: f32 = 16.0;
 /// Identity of one visible-row projection.
 ///
 /// `revision` is the audio helper's status revision; `generation` and
-/// `server_generation` fence a restarted helper or PulseAudio server; `content`
+/// `server_generation` fence a restarted helper or `PulseAudio` server; `content`
 /// hashes every snapshot field a row is built from. The content hash is the
 /// safety net for snapshot paths that carry a default revision (the control-wire
 /// decoder, the unavailable reset) and for a helper whose revision restarts:
@@ -155,7 +156,10 @@ pub fn audio_available(snapshot: &SystemSnapshot) -> bool {
 /// gated constructor, so `apply` re-setting `visible` is idempotent.
 /// Use `StatusViews::from_snapshot_gated(snapshot).audio` instead.
 #[must_use]
-#[deprecated = "use StatusViews::from_snapshot_gated(snapshot).audio"]
+#[deprecated(
+    since = "0.2.48",
+    note = "use StatusViews::from_snapshot_gated(snapshot).audio"
+)]
 pub fn project(snapshot: &SystemSnapshot) -> AudioView {
     apply(
         flamewm_shell_core::StatusViews::from_snapshot(snapshot).audio,
@@ -318,7 +322,6 @@ pub fn visible_rows(
     }) {
         return rows;
     }
-    use flamewm_shell_core::status::AudioTab;
     // The window is computed from the row count, so only the visible rows build
     // their owned ids and labels; the full tab list used to be materialized first.
     let total = tab_row_count(snapshot, tab);

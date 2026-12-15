@@ -112,7 +112,7 @@ pub(super) fn opaque_covers(
     opaque.iter().any(|rect| super::covers(*rect, geometry))
 }
 
-/// Whether the surface's current buffer is provably opaque. Returns `Some(false)` only for a wl_shm
+/// Whether the surface's current buffer is provably opaque. Returns `Some(false)` only for a `wl_shm`
 /// X format (`Xrgb8888`, `Xbgr8888`) that the code below recognises. Everything else returns `None`:
 /// no buffer, dmabuf, single-pixel, EGL, and every unlisted format. smithay's own `buffer_has_alpha`
 /// is NOT used because it maps any unrecognised shm or dmabuf format to `Some(false)`.
@@ -125,7 +125,7 @@ pub(super) fn surface_buffer_has_alpha(surface: &WlSurface) -> Option<bool> {
     })
 }
 
-/// `Some(false)` only when `buffer` is a wl_shm buffer in an X (no-alpha) format this module knows.
+/// `Some(false)` only when `buffer` is a `wl_shm` buffer in an X (no-alpha) format this module knows.
 /// dmabuf buffers fail `with_buffer_contents` and fall through to `None`.
 fn shm_x_format_opaque(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
@@ -1399,6 +1399,8 @@ fn physical_rect_key(rect: Rectangle<i32, Physical>) -> StampRect {
     (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
 }
 
+type DesktopTracker = ((usize, usize), smithay::output::Output, OutputDamageTracker);
+
 thread_local! {
     /// Stamp of the desktop scene, reused by every cache check so a steady frame allocates
     /// nothing. Only the rect and commit of each entry outlive the frame in `DesktopBackdrop`.
@@ -1407,9 +1409,8 @@ thread_local! {
     /// The desktop capture's damage tracker, kept across captures. With age 0 it always
     /// damages the whole output, so no damage state carries between captures; only its
     /// buffers are reused. Keyed by output and size so a hotplug or resize starts clean.
-    static DESKTOP_TRACKER: std::cell::RefCell<
-        Option<((usize, usize), smithay::output::Output, OutputDamageTracker)>,
-    > = const { std::cell::RefCell::new(None) };
+    static DESKTOP_TRACKER: std::cell::RefCell<Option<DesktopTracker>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Blur kernel reach in output physical pixels. The capture is stored at 1/`DESKTOP_SCALE` (4) and
@@ -1455,13 +1456,13 @@ fn desktop_consumer_regions(
     // The capture is one output-sized texture: a sampled rect wholly outside it is never
     // read, so listing it only turned unrelated damage there into a false recapture.
     let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
-    let mut push_sampled = |rect: Rect, regions: &mut Vec<Rectangle<i32, Physical>>| {
+    let push_sampled = |rect: Rect, regions: &mut Vec<Rectangle<i32, Physical>>| {
         if let Some(clipped) =
             sampled_region(client_backdrop_rect(rect, scale)).intersection(output)
+            && clipped.size.w > 0
+            && clipped.size.h > 0
         {
-            if clipped.size.w > 0 && clipped.size.h > 0 {
-                regions.push(clipped);
-            }
+            regions.push(clipped);
         }
     };
     for id in state.model.visible_top_first_iter() {
@@ -1761,7 +1762,7 @@ mod capture_selection_tests {
             |_, _| StampDamage::None,
         )
         .expect("an identical stamp keeps the capture");
-        assert!(outcome.ignored.is_empty());
+        assert_eq!(outcome.ignored, [] as [Rectangle<i32, Physical>; 0]);
     }
 }
 
@@ -1794,7 +1795,7 @@ mod pending_damage_tests {
         assert_eq!(pending.bounds, None, "still exact at the bound");
         pending.add(rect(1000, 0, 5, 5));
         assert_eq!(pending.bounds, Some(rect(0, 0, 1005, 5)));
-        assert!(pending.rects.is_empty());
+        assert_eq!(pending.rects, [] as [Rectangle<i32, Physical>; 0]);
         // The box covers the gap, so this recaptures although no exact rect is hit: it can only
         // over-approximate, never miss the new damage.
         assert!(pending.overlaps(rect(500, 0, 1, 1)));
@@ -1926,7 +1927,7 @@ mod marquee_tests {
             |_, _| StampDamage::None,
         )
         .expect("a frame-callback-only commit changes nothing");
-        assert!(outcome.ignored.is_empty());
+        assert_eq!(outcome.ignored, [] as [Rectangle<i32, Physical>; 0]);
         assert_eq!(cached[0].1, committed(2));
     }
 
@@ -2072,14 +2073,15 @@ mod wrapper_skip_tests {
 
     #[test]
     fn each_required_condition_keeps_the_wrapper() {
-        let cases: [(&str, fn(&mut WrapperSkip)); 7] = [
+        type SkipCase = (&'static str, fn(&mut WrapperSkip));
+        let cases: [SkipCase; 7] = [
             ("not fullscreen", |s| s.fullscreen = false),
             ("translucent alpha", |s| s.alpha = 0.99),
             ("clip program active", |s| s.unclipped = false),
             ("buffer has alpha", |s| s.buffer_has_alpha = Some(true)),
             ("buffer opacity unknown", |s| s.buffer_has_alpha = None),
             ("opaque region short of geometry", |s| {
-                s.opaque_covers_geometry = false
+                s.opaque_covers_geometry = false;
             }),
             ("geometry short of output", |s| s.covers_output = false),
         ];

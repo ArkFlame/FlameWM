@@ -47,7 +47,7 @@ pub const PAGEFLIP_TIMEOUT: &str = "pageflip_timeout";
 pub const PAGEFLIP_STALL: &str = "pageflip_stall";
 
 /// How long a queued flip may stay in flight once the session is presenting before it counts as a
-/// stall. KWin's commit thread uses the same one second (`s_pageflipTimeout`, `drm_gpu.h:77`).
+/// stall. `KWin`'s commit thread uses the same one second (`s_pageflipTimeout`, `drm_gpu.h:77`).
 pub const PAGEFLIP_STALL_WINDOW: Duration = Duration::from_secs(1);
 
 /// Device resets tried for one output's stall before the compositor stops with [`PAGEFLIP_STALL`].
@@ -458,7 +458,7 @@ mod tests {
         assert_eq!(stall_action(false, 2), StallAction::Ignore);
     }
 
-    /// The window is the one second KWin uses, and the stall line names the driver first.
+    /// The window is the one second `KWin` uses, and the stall line names the driver first.
     #[test]
     fn stall_line_names_the_driver_and_the_window_is_one_second() {
         use super::{PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, stall_detail};

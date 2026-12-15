@@ -497,7 +497,7 @@ mod tests {
         let second = &config.window_rules[1];
         assert_eq!(second.text_mode, TextMode::Exact);
         assert_eq!(second.policy, SetPolicy::DontAffect);
-        assert!(second.window_types.is_empty());
+        assert_eq!(second.window_types, Vec::<WindowTypeSpec>::new());
     }
 
     #[test]

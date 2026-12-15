@@ -37,7 +37,12 @@ pub fn scale_and_premultiply_into(
     if (sw, sh) == (dw, dh) {
         // Identity size: exact premultiply, no resampling (also keeps the
         // masked-premultiply reference byte-identical).
-        for px in src.chunks_exact(4).take((sw as usize) * (sh as usize)) {
+        for px in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take((sw as usize) * (sh as usize))
+        {
             out.push(premul_word(
                 u32::from(px[0]),
                 u32::from(px[1]),

@@ -724,8 +724,7 @@ impl NotificationHost {
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
         let settings = self
             .settings_projected
-            .as_ref()
-            .cloned()
+            .clone()
             .unwrap_or_else(|| SettingsSnapshot::new(0));
         if let Err(error) = runtime.with_document(center, |document| {
             settings_projection::project(

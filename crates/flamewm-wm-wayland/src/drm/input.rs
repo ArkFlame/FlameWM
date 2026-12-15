@@ -415,14 +415,13 @@ mod motion_batch_tests {
             None,
             Some((1.0, 0.0, 3)),
         ] {
-            match event {
-                Some((dx, dy, time)) => batch.push(dx, dy, dx, dy, time),
-                None => {
-                    if must_flush_before(false) {
-                        delivered.push(batch.take().map(|m| (m.dx, m.dy, m.time)));
-                    }
-                    delivered.push(Some((0.0, 0.0, 0)));
+            if let Some((dx, dy, time)) = event {
+                batch.push(dx, dy, dx, dy, time);
+            } else {
+                if must_flush_before(false) {
+                    delivered.push(batch.take().map(|m| (m.dx, m.dy, m.time)));
                 }
+                delivered.push(Some((0.0, 0.0, 0)));
             }
         }
         delivered.push(batch.take().map(|m| (m.dx, m.dy, m.time)));

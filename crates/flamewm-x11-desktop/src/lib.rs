@@ -541,7 +541,6 @@ pub fn apply_workspace_plan_to_root(
     plan: &WorkspacePlan,
 ) -> FlameResult<()> {
     use x11rb::wrapper::ConnectionExt as _;
-    plan.validate()?;
     // Send all six lookups before reading any reply: one round trip, not six.
     const NAMES: [&str; 6] = [
         "_NET_CLIENT_LIST",
@@ -551,6 +550,7 @@ pub fn apply_workspace_plan_to_root(
         "_NET_CURRENT_DESKTOP",
         "UTF8_STRING",
     ];
+    plan.validate()?;
     let cookies = NAMES
         .iter()
         .map(|name| conn.intern_atom(false, name.as_bytes()))
@@ -676,7 +676,7 @@ mod desktop_rewrite_tests {
     fn no_moves_produce_no_writes() {
         let plan = insert_plan();
         let reads = [(10, Some(0))];
-        assert!(desktop_rewrites(&plan, &reads).is_empty());
+        assert_eq!(desktop_rewrites(&plan, &reads).len(), 0);
     }
 }
 

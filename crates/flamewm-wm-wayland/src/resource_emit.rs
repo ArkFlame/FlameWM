@@ -287,7 +287,7 @@ fn window_views(
         .collect()
 }
 
-/// The Wayland client owning a toplevel. XWayland windows belong to the X server process, which
+/// The Wayland client owning a toplevel. `XWayland` windows belong to the X server process, which
 /// is never the game, so they have no client here.
 fn window_client(state: &State, id: WindowId) -> Option<Client> {
     if state.x11_window(id).is_some() {
@@ -338,10 +338,10 @@ impl ClientScopes {
         if self.entries.contains_key(&id) {
             return;
         }
-        if self.order.len() >= CLIENT_SCOPE_CAP {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
-            }
+        if self.order.len() >= CLIENT_SCOPE_CAP
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
         }
         // Scope names are unique per launch and the exact cgroup path pins the instance, so a
         // re-proof after eviction yields the same identity and any journaled lease still matches.

@@ -48,20 +48,15 @@ pub enum Shown {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PairingState {
+    #[default]
     Idle,
     Requesting,
     ConfirmPasskey(u32),
     EnterPin,
     Failed(String),
     Cancelled,
-}
-
-impl Default for PairingState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Default)]

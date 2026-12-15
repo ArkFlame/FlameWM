@@ -23,9 +23,12 @@ thread_local! {
     /// accent). Lets a focus move touch only the previous and current
     /// targets instead of repainting every slot; same process-lifetime
     /// document assumption as `LAST_AUDIO_PROJECTION` (see its audit note).
-    static LAST_AUDIO_FOCUS: std::cell::RefCell<Option<(Option<usize>, usize, [u8; 4])>> =
+    static LAST_AUDIO_FOCUS: std::cell::RefCell<Option<AudioFocusKey>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// `(focus stop, visible rows, accent ARGB)` cached by [`project_audio_focus`].
+type AudioFocusKey = (Option<usize>, usize, [u8; 4]);
 
 /// Allocation-free digest of everything [`project_audio_full`] paints: tab,
 /// raise-maximum cap, live accent (the raise track), and the visible rows.
@@ -201,61 +204,59 @@ pub fn project_audio_focus(
 ) -> Result<(), String> {
     let accent = crate::projection::task_accent();
     let accent_key = [accent.r, accent.g, accent.b, accent.a];
-    let key = (focus, rows, accent_key);
+    let key: AudioFocusKey = (focus, rows, accent_key);
     let prev = LAST_AUDIO_FOCUS.with(|last| *last.borrow());
     if prev == Some(key) {
         return Ok(());
     }
-    // One target with the original semantics: a slot stop paints its row
-    // border, and a stop at `rows` also paints the raise track.
-    fn paint(
-        document: &mut impl UiDocumentAccess,
-        target: Option<usize>,
-        rows: usize,
-        accent: UiColor,
-        active: bool,
-    ) -> Result<(), String> {
-        let Some(slot) = target else {
-            return Ok(());
-        };
-        if slot < crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
-            let row = format!("audio-slot-{}", slot + 1);
-            if active {
-                document.border(&row, accent)?;
-            } else {
-                document.border_clear(&row)?;
-            }
+    if let Some((prev_focus, _, _)) =
+        prev.filter(|(_, prev_rows, prev_accent)| *prev_rows == rows && *prev_accent == accent_key)
+    {
+        paint_audio_focus_target(document, prev_focus, rows, accent, false)?;
+        paint_audio_focus_target(document, focus, rows, accent, true)?;
+    } else {
+        for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+            paint_audio_focus_target(document, Some(slot), rows, accent, focus == Some(slot))?;
         }
-        if slot == rows {
-            if active {
-                document.border("audio-raise-track", accent)?;
+        if rows >= crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+            if focus == Some(rows) {
+                paint_audio_focus_target(document, focus, rows, accent, true)?;
             } else {
                 document.border_clear("audio-raise-track")?;
             }
         }
-        Ok(())
-    }
-    match prev
-        .filter(|(_, prev_rows, prev_accent)| *prev_rows == rows && *prev_accent == accent_key)
-    {
-        Some((prev_focus, _, _)) => {
-            paint(document, prev_focus, rows, accent, false)?;
-            paint(document, focus, rows, accent, true)?;
-        }
-        None => {
-            for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
-                paint(document, Some(slot), rows, accent, focus == Some(slot))?;
-            }
-            if rows >= crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
-                if focus == Some(rows) {
-                    paint(document, focus, rows, accent, true)?;
-                } else {
-                    document.border_clear("audio-raise-track")?;
-                }
-            }
-        }
     }
     LAST_AUDIO_FOCUS.with(|last| *last.borrow_mut() = Some(key));
+    Ok(())
+}
+
+/// One target with the original semantics: a slot stop paints its row
+/// border, and a stop at `rows` also paints the raise track.
+fn paint_audio_focus_target(
+    document: &mut impl UiDocumentAccess,
+    target: Option<usize>,
+    rows: usize,
+    accent: UiColor,
+    active: bool,
+) -> Result<(), String> {
+    let Some(slot) = target else {
+        return Ok(());
+    };
+    if slot < crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+        let row = format!("audio-slot-{}", slot + 1);
+        if active {
+            document.border(&row, accent)?;
+        } else {
+            document.border_clear(&row)?;
+        }
+    }
+    if slot == rows {
+        if active {
+            document.border("audio-raise-track", accent)?;
+        } else {
+            document.border_clear("audio-raise-track")?;
+        }
+    }
     Ok(())
 }
 

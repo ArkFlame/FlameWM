@@ -106,7 +106,8 @@ fn parse_file(path: &Path) -> Result<Font, String> {
     std::fs::read(path)
         .map_err(|error| error.to_string())
         .and_then(|bytes| {
-            Font::from_bytes(bytes, FontSettings::default()).map_err(|error| error.to_string())
+            Font::from_bytes(bytes, FontSettings::default())
+                .map_err(std::string::ToString::to_string)
         })
 }
 
@@ -194,6 +195,41 @@ fn load() -> Result<TitleFont, String> {
     ))
 }
 
+/// Runs `f` with a glyph lookup, or returns `None` when no usable font is installed so the
+/// caller can fall back to its built-in glyphs.
+pub fn with_glyphs<R>(
+    px: f32,
+    f: impl FnOnce(&mut dyn FnMut(char) -> std::sync::Arc<Glyph>) -> R,
+) -> Option<R> {
+    let mut guard = FONT.lock().ok()?;
+    if matches!(*guard, FontSlot::Unloaded) {
+        *guard = slot_from_load(load());
+    }
+    let FontSlot::Loaded(font) = &mut *guard else {
+        return None;
+    };
+    let key_px = (px * 4.0).round() as u32;
+    let mut lookup = |c: char| {
+        if let Some(hit) = font.cache.get(&(c, key_px)) {
+            return hit.clone();
+        }
+        if font.cache.len() >= CACHE_LIMIT {
+            font.cache.clear();
+        }
+        let (metrics, coverage) = font.font.rasterize(c, px);
+        let glyph = std::sync::Arc::new(Glyph {
+            advance: metrics.advance_width.round() as i32,
+            left: metrics.xmin,
+            top: metrics.height as i32 + metrics.ymin,
+            width: metrics.width,
+            coverage,
+        });
+        font.cache.insert((c, key_px), glyph.clone());
+        glyph
+    };
+    Some(f(&mut lookup))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{missing_font_notice, normalise_family, replace_family};
@@ -234,39 +270,4 @@ mod tests {
         assert!(replace_family(&mut current, None));
         assert_eq!(current, None);
     }
-}
-
-/// Runs `f` with a glyph lookup, or returns `None` when no usable font is installed so the
-/// caller can fall back to its built-in glyphs.
-pub fn with_glyphs<R>(
-    px: f32,
-    f: impl FnOnce(&mut dyn FnMut(char) -> std::sync::Arc<Glyph>) -> R,
-) -> Option<R> {
-    let mut guard = FONT.lock().ok()?;
-    if matches!(*guard, FontSlot::Unloaded) {
-        *guard = slot_from_load(load());
-    }
-    let FontSlot::Loaded(font) = &mut *guard else {
-        return None;
-    };
-    let key_px = (px * 4.0).round() as u32;
-    let mut lookup = |c: char| {
-        if let Some(hit) = font.cache.get(&(c, key_px)) {
-            return hit.clone();
-        }
-        if font.cache.len() >= CACHE_LIMIT {
-            font.cache.clear();
-        }
-        let (metrics, coverage) = font.font.rasterize(c, px);
-        let glyph = std::sync::Arc::new(Glyph {
-            advance: metrics.advance_width.round() as i32,
-            left: metrics.xmin,
-            top: metrics.height as i32 + metrics.ymin,
-            width: metrics.width,
-            coverage,
-        });
-        font.cache.insert((c, key_px), glyph.clone());
-        glyph
-    };
-    Some(f(&mut lookup))
 }

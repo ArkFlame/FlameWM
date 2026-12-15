@@ -79,7 +79,7 @@ fn current_optimistic_drag(
 fn optimistic_drag(
     snapshot: &QuickControlSnapshot,
 ) -> Option<(flamewm_api::system::AudioTarget, u8)> {
-    DRAG_PROJECTION.with(|state| current_optimistic_drag(snapshot, &*state.borrow()))
+    DRAG_PROJECTION.with(|state| current_optimistic_drag(snapshot, &state.borrow()))
 }
 
 /// True when tick must reproject the audio popup. Motion inside one percent step maps
@@ -90,7 +90,7 @@ pub(crate) fn audio_drag_reprojection_needed(snapshot: &QuickControlSnapshot) ->
     let audio = &snapshot.system.audio;
     DRAG_PROJECTION.with(|state| {
         let mut state = state.borrow_mut();
-        let optimistic = current_optimistic_drag(snapshot, &*state);
+        let optimistic = current_optimistic_drag(snapshot, &state);
         let previous = state.last_reprojected;
         if previous == optimistic {
             return false;

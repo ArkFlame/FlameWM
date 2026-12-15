@@ -478,10 +478,11 @@ fn take_name_reply(
     };
     // The cache is capped: drop the first path to make room. Refusing to store the name instead
     // would leave it out of the cache, and `resolve_names` would ask for it again every turn.
-    if !names.contains_key(&device) && names.len() >= MAX_DEVICE_NAMES {
-        if let Some(evicted) = names.keys().next().cloned() {
-            names.remove(&evicted);
-        }
+    if !names.contains_key(&device)
+        && names.len() >= MAX_DEVICE_NAMES
+        && let Some(evicted) = names.keys().next().cloned()
+    {
+        names.remove(&evicted);
     }
     names.insert(device, name.unwrap_or_default());
     MessageDisposition::Handled

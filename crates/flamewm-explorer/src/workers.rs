@@ -206,14 +206,7 @@ fn snapshot_sink_impl(
 }
 
 /// Where the reporter's accepted snapshots go: the UI result channel plus the wake byte.
-pub(crate) fn snapshot_sink(
-    result: &Sender<WorkerResult>,
-    wake: &UnixStream,
-) -> impl FnMut(Snapshot) + Send + 'static {
-    snapshot_sink_impl(result, wake, None)
-}
-
-/// Like `snapshot_sink`, but a dropped UI cancels the job through its own token.
+/// A dropped UI cancels the job through its own token.
 pub(crate) fn snapshot_sink_cancellable(
     result: &Sender<WorkerResult>,
     wake: &UnixStream,

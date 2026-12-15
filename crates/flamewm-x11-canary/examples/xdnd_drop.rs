@@ -1,11 +1,11 @@
-//! Synthetic XDND drag source for the FlameWM desktop, for manual frame checks.
+//! Synthetic XDND drag source for the `FlameWM` desktop, for manual frame checks.
 //!
-//! Sends XdndEnter, XdndPosition (with the requested action), and XdndDrop to the window titled
-//! "FlameWM Desktop", then serves `text/uri-list` for XdndSelection with the given file.
+//! Sends `XdndEnter`, `XdndPosition` (with the requested action), and `XdndDrop` to the window titled
+//! "`FlameWM` Desktop", then serves `text/uri-list` for `XdndSelection` with the given file.
 //!
-//!   DISPLAY=:201 cargo run -p flamewm-x11-canary --example xdnd_drop -- <file> <move|copy|link> [x y]
+//!   DISPLAY=:201 cargo run -p flamewm-x11-canary --example `xdnd_drop` -- <file> <move|copy|link> [x y]
 //!
-//! The source owns XdndSelection until the target converts it, then exits.
+//! The source owns `XdndSelection` until the target converts it, then exits.
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -148,7 +148,7 @@ fn uri_list_bytes(file: &str) -> Result<Vec<u8>, String> {
     Ok(format!("file://{}\r\n", path.display()).into_bytes())
 }
 
-/// Depth-first search of the window tree for a window whose WM_NAME contains `title`.
+/// Depth-first search of the window tree for a window whose `WM_NAME` contains `title`.
 fn find_window(
     conn: &RustConnection,
     window: Window,

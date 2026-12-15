@@ -109,7 +109,7 @@ pub(crate) fn on_commit(surface: &WlSurface) {
     PENDING_SYNCOBJ.with(|pending| {
         pending
             .borrow_mut()
-            .push((surface.clone(), source, released))
+            .push((surface.clone(), source, released));
     });
 }
 
@@ -133,7 +133,7 @@ pub(crate) fn drain_pending_sources(handle: &LoopHandle<'static, State>, state: 
         // client handle for the failure branch instead of speculatively cloning `surface`.
         let client = surface.client();
         let callback_client = client.clone();
-        if let Err(error) = handle.insert_source(source, move |_, _, state| {
+        if let Err(error) = handle.insert_source(source, move |(), (), state| {
             // Clone the handle before taking `&mut State`: the caller's immutable borrow of
             // `state.display` would otherwise overlap with the mutable `blocker_cleared` argument.
             let display = state.display.clone();

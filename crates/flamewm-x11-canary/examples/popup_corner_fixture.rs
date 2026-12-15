@@ -1,4 +1,4 @@
-//! Repro fixture for the popup-corner bug. Run it as a client of a FlameWM X server (XWayland or
+//! Repro fixture for the popup-corner bug. Run it as a client of a `FlameWM` X server (`XWayland` or
 //! Xvfb). It maps three X windows with fixed, distinct colours:
 //! - a green `_NET_WM_WINDOW_TYPE_DESKTOP` window covering the root: the "wallpaper" layer,
 //! - a solid red normal window: the "window content" a popup corner should reveal,
@@ -166,22 +166,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // a one-off put_image, which made the first capture show no popup at all.
     loop {
         let event = conn.wait_for_event()?;
-        if let x11rb::protocol::Event::Expose(expose) = event {
-            if expose.window == popup && expose.count == 0 {
-                conn.put_image(
-                    ImageFormat::Z_PIXMAP,
-                    popup,
-                    gc,
-                    pw,
-                    ph,
-                    0,
-                    0,
-                    0,
-                    32,
-                    &pixels,
-                )?;
-                conn.flush()?;
-            }
+        if let x11rb::protocol::Event::Expose(expose) = event
+            && expose.window == popup
+            && expose.count == 0
+        {
+            conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                popup,
+                gc,
+                pw,
+                ph,
+                0,
+                0,
+                0,
+                32,
+                &pixels,
+            )?;
+            conn.flush()?;
         }
     }
 }

@@ -68,6 +68,9 @@ pub(crate) struct SurfaceBackdrop {
     pub(crate) rgba: Option<Vec<u8>>,
 }
 
+/// Crop geometry: source origin, destination origin, width and height of the copied strip.
+type BackdropCrop = ((i32, i32), (i32, i32), u32, u32);
+
 /// Source and destination sub-rect of a retained backdrop that a region restore must copy.
 ///
 /// A region repaint sets the destination clip to the strip before restoring the backdrop, so
@@ -77,7 +80,7 @@ pub(crate) struct SurfaceBackdrop {
 fn backdrop_region_crop(
     backdrop: (u32, u32),
     region: super::damage_plan::PixelRegion,
-) -> Option<((i32, i32), (i32, i32), u32, u32)> {
+) -> Option<BackdropCrop> {
     let x0 = region.x.max(0);
     let y0 = region.y.max(0);
     let x1 = region

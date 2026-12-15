@@ -427,7 +427,7 @@ fn take_expired(pending: &mut Vec<Transfer>, now: Instant) -> Vec<Transfer> {
 /// absolute deadline too ensures the loop wakes to reap a still-progressing
 /// transfer instead of blocking until its next chunk delete.
 fn next_deadline(pending: &[Transfer]) -> Option<Instant> {
-    pending.iter().map(|t| t.deadline()).min()
+    pending.iter().map(Transfer::deadline).min()
 }
 
 /// Next event, waiting at most `timeout` (`None` blocks forever, as `wait_for_event`

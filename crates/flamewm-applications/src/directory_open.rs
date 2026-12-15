@@ -17,6 +17,7 @@ const DIRECTORY_MIME: &str = "inode/directory";
 const MIMEAPPS_CACHE_LIMIT: usize = 64;
 
 type FileStamp = (SystemTime, u64);
+type MimeappsCache = std::cell::RefCell<Vec<(PathBuf, Option<FileStamp>, Option<String>)>>;
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
@@ -26,8 +27,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 thread_local! {
     // Calls on one thread share parsed configuration without synchronization; other threads
     // maintain independent bounded caches and validate filesystem stamps on every call.
-    static MIMEAPPS_CACHE: std::cell::RefCell<Vec<(PathBuf, Option<FileStamp>, Option<String>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static MIMEAPPS_CACHE: MimeappsCache = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Resolved owner for a folder open.
@@ -161,12 +161,11 @@ fn exec_availability_program(argv: &[String]) -> Option<String> {
                 if name == "split-string" {
                     // The split string's first token, not the following
                     // argv element, is the program (or a further env wrapper).
-                    let string = match attached {
-                        Some(value) => value,
-                        None => {
-                            index += 1;
-                            argv.get(index)?.as_str()
-                        }
+                    let string = if let Some(value) = attached {
+                        value
+                    } else {
+                        index += 1;
+                        argv.get(index)?.as_str()
                     };
                     return split_string_program(string);
                 }

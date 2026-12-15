@@ -534,6 +534,7 @@ fn uptime_text(text: &str) -> String {
         )
 }
 impl Sampler {
+    #[cfg(test)]
     pub fn collect(&mut self) -> Snapshot {
         self.collect_gated(&|| false, &|_| true)
     }

@@ -99,6 +99,24 @@ fn spawn_host(program: &str) -> Result<Child, SupervisorError> {
     Ok(child)
 }
 
+/// Last weather location the shell published, preserving the three states an
+/// `Option<Option<WeatherLocation>>` used to encode.
+#[derive(Debug, Clone, PartialEq)]
+enum ReplayableLocation {
+    Unset,
+    None,
+    Some(WeatherLocation),
+}
+
+impl ReplayableLocation {
+    fn from_option(location: Option<WeatherLocation>) -> Self {
+        match location {
+            Some(location) => Self::Some(location),
+            None => Self::None,
+        }
+    }
+}
+
 pub struct QuickControlSupervisor {
     child: Option<Child>,
     program: String,
@@ -109,12 +127,12 @@ pub struct QuickControlSupervisor {
     armed: bool,
     /// Latest weather feed, replayed to every host spawn so a lazily started host has it before OPEN.
     weather: Option<WeatherFeed>,
-    /// Location the shell last published as authoritative. Outer `None` means no push
-    /// was seen yet; inner `None` means the feed carried no configured location.
-    /// [`Self::spawn_child`] replays the cache only while it still names this location,
-    /// so an OPEN/restart between a settings apply and the next tick cannot resurrect
-    /// a pre-change feed; the next push delivers the new one.
-    last_replayable_location: Option<Option<WeatherLocation>>,
+    /// Location the shell last published as authoritative. [`ReplayableLocation::Unset`]
+    /// means no push was seen yet; [`ReplayableLocation::None`] means the feed carried no
+    /// configured location. [`Self::spawn_child`] replays the cache only while it still
+    /// names this location, so an OPEN/restart between a settings apply and the next tick
+    /// cannot resurrect a pre-change feed; the next push delivers the new one.
+    last_replayable_location: ReplayableLocation,
     pending: Option<OpenRequest>,
     response_bytes: Vec<u8>,
     open_results: VecDeque<OpenResult>,
@@ -137,7 +155,7 @@ impl QuickControlSupervisor {
             shut_down: false,
             armed: false,
             weather: None,
-            last_replayable_location: None,
+            last_replayable_location: ReplayableLocation::Unset,
             pending: None,
             response_bytes: Vec::new(),
             open_results: VecDeque::new(),
@@ -162,7 +180,9 @@ impl QuickControlSupervisor {
         let child = spawn_host(&self.program)?;
         self.child = Some(child);
         if let Some(feed) = self.weather.clone() {
-            if Some(&feed.settings.location) == self.last_replayable_location.as_ref() {
+            if self.last_replayable_location
+                == ReplayableLocation::from_option(feed.settings.location.clone())
+            {
                 // A full pipe on a fresh host is nonfatal: the next push resends the cached feed.
                 let _ = self.send(&Command::Weather(feed));
             }
@@ -196,7 +216,7 @@ impl QuickControlSupervisor {
     /// pre-pick feed. The next `push_weather` repopulates it from the authoritative source.
     pub fn clear_weather(&mut self) {
         self.weather = None;
-        self.last_replayable_location = None;
+        self.last_replayable_location = ReplayableLocation::Unset;
     }
 
     /// The feed cached for replay on the next host spawn, if any. Read-only, so a caller
@@ -212,7 +232,8 @@ impl QuickControlSupervisor {
     pub fn push_weather(&mut self, feed: WeatherFeed) -> Result<(), SupervisorError> {
         // Same `&mut self` as the cache: the authoritative location and the replay
         // cache can never be observed half-updated.
-        self.last_replayable_location = Some(feed.settings.location.clone());
+        self.last_replayable_location =
+            ReplayableLocation::from_option(feed.settings.location.clone());
         self.weather = Some(feed.clone());
         if self.child.is_none() {
             // Not spawned yet: the cached feed is replayed on spawn.

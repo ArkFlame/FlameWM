@@ -485,32 +485,6 @@ pub(crate) fn plan_entry_menu(
     EntryMenuPlan { rows, rect }
 }
 
-pub(crate) fn place_menu_parts(
-    document: &mut impl UiDocumentAccess,
-    state: &mut DesktopState,
-    id: &str,
-    output: &OutputId,
-    anchor: Point,
-    parts: &[MenuPart],
-) -> Result<(), String> {
-    // Shared C08 contract: size from actual parts, clamp through menu_rect.
-    // Position/size land first so the first presented frame already shows
-    // the menu above the contents.
-    let placed = {
-        let _measure = context_open_measure_point().start();
-        let _place = context_open_place_point().start();
-        parts_menu_rect(grid_for_output(state, output).work_area, anchor, parts)
-    };
-    document.position(id, placed.x as f32, placed.y as f32)?;
-    document.size(id, placed.width as f32, placed.height as f32)?;
-    // Fill and decoration shape (Rounded 12 / Squared 0) land together in project_menu_surface.
-    projection::project_menu_surface(document, id, &state.settings)?;
-    state.menu_rects.push(placed);
-    context_open_counter().increment();
-    let _present = context_open_present_point().start();
-    document.visible(id, true)
-}
-
 /// Prefer the next grid cell horizontally; never obscure a real desktop item.
 pub(crate) fn preview_cell_for(source: Cell, grid: GridConfig, occupied: &BTreeSet<Cell>) -> Cell {
     let total = grid.columns.max(1).saturating_mul(grid.rows.max(1));

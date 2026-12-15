@@ -1174,7 +1174,6 @@ impl LogindSession {
                     if let Some(signal) = event.control_signal() {
                         self.lifecycle.push(signal);
                     }
-                    continue;
                 }
                 SleepEvent::Resumed => {}
             }

@@ -79,7 +79,7 @@ pub(crate) fn stat_ppid_pgrp_session(stat: &str) -> Option<(u32, u32, u32)> {
 /// us while keeping it a session leader with `session == pid`). The forked
 /// branch also requires `ppid == 1` or an ancestor of this process: an orphan is
 /// reparented to init (the namespace's pid 1) or to the nearest ancestor that set
-/// `PR_SET_CHILD_SUBREAPER` (FlameWM sets none, but a launching shell may), whereas
+/// `PR_SET_CHILD_SUBREAPER` (`FlameWM` sets none, but a launching shell may), whereas
 /// a reused pid belonging to an unrelated session leader is normally still
 /// parented by its own launcher. This narrows, but cannot eliminate, that race: an
 /// init- or subreaper-reparented session leader could still reuse the pid.
@@ -487,15 +487,15 @@ mod pacing_tests {
     #[test]
     fn read_size_matches_the_batch_size() {
         assert_eq!(READ_BYTES, BATCH_BYTES);
-        assert!(MAX_QUEUED_BYTES >= BATCH_BYTES * 2);
+        const { assert!(MAX_QUEUED_BYTES >= BATCH_BYTES * 2) };
     }
 
     /// One event is the largest span the dispatch budget cannot interrupt, so batches stay small enough that a
     /// dispatch's byte budget still spans many events (fine-grained time checks) and one event stays under 8 KiB.
     #[test]
     fn a_batch_is_small_enough_for_the_dispatch_time_budget_to_bite() {
-        assert!(BATCH_BYTES <= 8 * 1024);
-        assert!(crate::wake::OUTPUT_BUDGET / BATCH_BYTES >= 16);
+        const { assert!(BATCH_BYTES <= 8 * 1024) };
+        const { assert!(crate::wake::OUTPUT_BUDGET / BATCH_BYTES >= 16) };
     }
 }
 

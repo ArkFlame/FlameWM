@@ -247,7 +247,9 @@ mod snapshot_serialize;
 mod validate;
 use validate::*;
 
-pub(crate) use persist::{PersistOutcome, cleanup_own_temps, persist_settings};
+#[cfg(not(test))]
+pub(crate) use persist::cleanup_own_temps;
+pub(crate) use persist::{PersistOutcome, persist_settings};
 
 #[cfg(test)]
 mod tests;

@@ -3,7 +3,7 @@ use flamewm_api::settings::DEFAULT_ACCENT_RGB;
 use flamewm_ui_x11::test_support::RecordingUiDoc;
 use std::sync::Mutex;
 
-/// RecordingUiDoc plus the accessibility `attribute` write the shell now projects;
+/// `RecordingUiDoc` plus the accessibility `attribute` write the shell now projects;
 /// the shared test double predates that trait method and keeps the trait default error.
 #[derive(Default)]
 struct RecordingDoc(RecordingUiDoc);

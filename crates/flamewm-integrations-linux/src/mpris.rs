@@ -222,13 +222,14 @@ impl MprisProvider {
         // before sending `ListNames`, so no matching signal is missed. Handles are collected
         // locally: on a synchronous send failure they drop here (non-blocking `RemoveMatch`)
         // instead of leaking a partial subscription.
-        let mut matches = Vec::with_capacity(2);
-        matches.push(pump.add_match(
-            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
-        )?);
-        matches.push(pump.add_match(
-            "type='signal',sender='org.mpris.MediaPlayer2',interface='org.freedesktop.DBus.Properties',path='/org/mpris/MediaPlayer2',member='PropertiesChanged'",
-        )?);
+        let matches = vec![
+            pump.add_match(
+                "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
+            )?,
+            pump.add_match(
+                "type='signal',sender='org.mpris.MediaPlayer2',interface='org.freedesktop.DBus.Properties',path='/org/mpris/MediaPlayer2',member='PropertiesChanged'",
+            )?,
+        ];
         self.matches = matches;
         self.state = MprisProviderState::Subscribing;
         Ok(())
@@ -385,10 +386,10 @@ impl MprisProvider {
     #[must_use]
     pub fn shared_snapshot(&self) -> Arc<MediaSnapshot> {
         let mut cache = self.snapshot_cache.borrow_mut();
-        if let Some((cached_revision, snapshot)) = cache.as_ref() {
-            if *cached_revision == self.revision {
-                return Arc::clone(snapshot);
-            }
+        if let Some((cached_revision, snapshot)) = cache.as_ref()
+            && *cached_revision == self.revision
+        {
+            return Arc::clone(snapshot);
         }
         let snapshot = Arc::new(self.controller.snapshot());
         *cache = Some((self.revision, Arc::clone(&snapshot)));

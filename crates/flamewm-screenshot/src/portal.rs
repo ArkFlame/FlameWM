@@ -308,7 +308,7 @@ impl Drop for RefreshProbeSlot {
 }
 
 /// Refresh of the output a screencast paces against, in whole Hz; 0 when unknown. Wayland is asked
-/// under a Wayland session and X11 otherwise, so a session never reads XWayland's timing by mistake.
+/// under a Wayland session and X11 otherwise, so a session never reads `XWayland`'s timing by mistake.
 /// The probe runs on a worker thread with a `REFRESH_PROBE_TIMEOUT` deadline; a timeout, a panic or
 /// a busy probe slot all yield 0 (paced at 60). Only the pacing rate depends on this value: consent
 /// and lock checks run in `answer` and are not touched here.

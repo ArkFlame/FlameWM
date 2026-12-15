@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(record.stage, "preflight");
         assert_eq!(record.code, FailureCode::SubsystemError);
         assert_eq!(record.cause, "preflight failed: no DISPLAY");
-        assert!(record.blast_radius.still_works.is_empty());
+        assert_eq!(record.blast_radius.still_works, Vec::<String>::new());
         assert_eq!(record.blast_radius.degraded, ["session"]);
         assert!(!record.fallback_taken);
         assert_eq!(record.timestamp, 21);

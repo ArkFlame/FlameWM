@@ -127,25 +127,23 @@ pub(super) fn update(state: &State) {
             let index = cache
                 .iter()
                 .position(|desktop| desktop.surface.window_id() == entry.surface.window_id());
-            let desktop = match index {
-                Some(index) => &mut cache[index],
-                None => {
-                    cache.push(Desktop {
-                        surface: entry.surface.clone(),
-                        hidden: false,
-                        was_minimized: entry.surface.is_minimized(),
-                    });
-                    cache.last_mut().unwrap()
-                }
+            let desktop = if let Some(index) = index {
+                &mut cache[index]
+            } else {
+                cache.push(Desktop {
+                    surface: entry.surface.clone(),
+                    hidden: false,
+                    was_minimized: entry.surface.is_minimized(),
+                });
+                cache.last_mut().unwrap()
             };
-            if desktop.hidden != hidden {
-                if entry
+            if desktop.hidden != hidden
+                && entry
                     .surface
                     .set_suspended(hidden || desktop.was_minimized)
                     .is_ok()
-                {
-                    desktop.hidden = hidden;
-                }
+            {
+                desktop.hidden = hidden;
             }
         }
     });

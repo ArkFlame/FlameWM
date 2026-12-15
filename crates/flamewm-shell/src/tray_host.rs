@@ -317,7 +317,9 @@ mod tray_menu_deadline_tests {
     fn layout_wait_gives_up_exactly_at_the_deadline() {
         assert!(!layout_wait_expired(Duration::ZERO));
         assert!(!layout_wait_expired(
-            MENU_LAYOUT_DEADLINE - Duration::from_millis(1)
+            MENU_LAYOUT_DEADLINE
+                .checked_sub(Duration::from_millis(1))
+                .expect("deadline exceeds 1 ms")
         ));
         assert!(layout_wait_expired(MENU_LAYOUT_DEADLINE));
         assert!(layout_wait_expired(
@@ -340,7 +342,10 @@ mod tray_menu_deadline_tests {
         // The wake itself must satisfy the expiry policy, or the loop would wake without expiring.
         assert!(layout_wait_expired(delay));
         assert!(!layout_wait_expired(
-            delay - MENU_LAYOUT_WAKE_MARGIN - Duration::from_millis(1)
+            delay
+                .checked_sub(MENU_LAYOUT_WAKE_MARGIN)
+                .and_then(|remaining| remaining.checked_sub(Duration::from_millis(1)))
+                .expect("delay exceeds margin and 1 ms")
         ));
     }
 }

@@ -401,16 +401,7 @@ impl Screencopy {
                 "screencopy session was invalidated by an earlier error".into(),
             ));
         }
-        let image = receive(
-            &mut self.queue,
-            &mut self.client,
-            &mut self.slot,
-            &self.shm,
-            &self.qh,
-            &frame,
-            stop,
-            readback,
-        );
+        let image = self.receive(&frame, stop, readback);
         frame.destroy();
         match image {
             Ok(image) => {
@@ -482,98 +473,104 @@ where
     }
 }
 
-/// Drives one capture: announces the buffer, copies into a shm file, waits for `ready`.
-fn receive<T>(
-    queue: &mut EventQueue<Client>,
-    client: &mut Client,
-    slot: &mut Option<ShmSlot>,
-    shm: &WlShm,
-    qh: &QueueHandle<Client>,
-    frame: &ZwlrScreencopyFrameV1,
-    stop: &AtomicBool,
-    readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
-) -> Result<Option<T>, ScreencopyError> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if !dispatch_until(queue, client, stop, deadline)? {
-            return Ok(None);
-        }
-        if client.frame.failed {
-            return Err(ScreencopyError::Refused(
-                "compositor refused the capture".into(),
-            ));
-        }
-        // Every announced format was unusable. Report once instead of spinning forever. On v3+
-        // wait for buffer_done so a multi-format offer cannot fail on its first, unusable entry;
-        // v1/v2 send exactly one buffer event and never send buffer_done.
-        if client.frame.format.is_none()
-            && (client.frame.buffer_done || (frame.version() < 3 && client.frame.buffer_seen))
-        {
-            return Err(ScreencopyError::Failed(
-                "unsupported compositor buffer format".into(),
-            ));
-        }
-        let announced =
-            client.frame.format.is_some() && (client.frame.buffer_done || frame.version() < 3);
-        if announced {
-            break;
-        }
-    }
-    let (width, height, stride, format) = client
-        .frame
-        .format
-        .ok_or_else(|| ScreencopyError::Failed("no buffer announced".into()))?;
-    let len = frame_len(width, height, stride)?;
-    let key = SlotKey {
-        width,
-        height,
-        stride,
-        format,
-        len,
-    };
-    // The compositor rewrites every byte of the frame on each copy, so a matching slot needs no
-    // clearing. It is reused only when the compositor has released its buffer; otherwise it is
-    // replaced, which costs the old allocation but never shows stale pixels.
-    let reusable = slot
-        .as_ref()
-        .is_some_and(|cached| cached.key == key && client.busy_buffer != Some(cached.buffer.id()));
-    if !reusable {
-        retire(slot, client);
-        let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
-        let pool: WlShmPool = shm.create_pool(file.as_fd(), len as i32, qh, ());
-        let buffer: WlBuffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            format,
-            qh,
-            (),
-        );
-        pool.destroy();
-        *slot = Some(ShmSlot { key, file, buffer });
-    }
-    let cached = slot
-        .as_ref()
-        .ok_or_else(|| ScreencopyError::Failed("shm slot missing".into()))?;
-    client.busy_buffer = Some(cached.buffer.id());
-    frame.copy(&cached.buffer);
-    (|| {
-        while !client.frame.ready && !client.frame.failed {
-            if !dispatch_until(queue, client, stop, deadline)? {
+impl Screencopy {
+    /// Drives one capture: announces the buffer, copies into a shm file, waits for `ready`.
+    fn receive<T>(
+        &mut self,
+        frame: &ZwlrScreencopyFrameV1,
+        stop: &AtomicBool,
+        readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
+    ) -> Result<Option<T>, ScreencopyError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !dispatch_until(&mut self.queue, &mut self.client, stop, deadline)? {
                 return Ok(None);
             }
+            if self.client.frame.failed {
+                return Err(ScreencopyError::Refused(
+                    "compositor refused the capture".into(),
+                ));
+            }
+            // Every announced format was unusable. Report once instead of spinning forever. On v3+
+            // wait for buffer_done so a multi-format offer cannot fail on its first, unusable entry;
+            // v1/v2 send exactly one buffer event and never send buffer_done.
+            if self.client.frame.format.is_none()
+                && (self.client.frame.buffer_done
+                    || (frame.version() < 3 && self.client.frame.buffer_seen))
+            {
+                return Err(ScreencopyError::Failed(
+                    "unsupported compositor buffer format".into(),
+                ));
+            }
+            let announced = self.client.frame.format.is_some()
+                && (self.client.frame.buffer_done || frame.version() < 3);
+            if announced {
+                break;
+            }
         }
-        if client.frame.failed {
-            return Err(ScreencopyError::Refused(
-                "compositor failed the copy".into(),
-            ));
+        let (width, height, stride, format) = self
+            .client
+            .frame
+            .format
+            .ok_or_else(|| ScreencopyError::Failed("no buffer announced".into()))?;
+        let len = frame_len(width, height, stride)?;
+        let key = SlotKey {
+            width,
+            height,
+            stride,
+            format,
+            len,
+        };
+        // The compositor rewrites every byte of the frame on each copy, so a matching slot needs no
+        // clearing. It is reused only when the compositor has released its buffer; otherwise it is
+        // replaced, which costs the old allocation but never shows stale pixels.
+        let reusable = self.slot.as_ref().is_some_and(|cached| {
+            cached.key == key && self.client.busy_buffer != Some(cached.buffer.id())
+        });
+        if !reusable {
+            retire(&mut self.slot, &mut self.client);
+            let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
+            let pool: WlShmPool = self.shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
+            let buffer: WlBuffer = pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                stride as i32,
+                format,
+                &self.qh,
+                (),
+            );
+            pool.destroy();
+            self.slot = Some(ShmSlot { key, file, buffer });
         }
-        if stop.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        readback(&cached.file, (width, height, len), client.frame.y_invert).map(Some)
-    })()
+        let cached = self
+            .slot
+            .as_ref()
+            .ok_or_else(|| ScreencopyError::Failed("shm slot missing".into()))?;
+        self.client.busy_buffer = Some(cached.buffer.id());
+        frame.copy(&cached.buffer);
+        (|| {
+            while !self.client.frame.ready && !self.client.frame.failed {
+                if !dispatch_until(&mut self.queue, &mut self.client, stop, deadline)? {
+                    return Ok(None);
+                }
+            }
+            if self.client.frame.failed {
+                return Err(ScreencopyError::Refused(
+                    "compositor failed the copy".into(),
+                ));
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            readback(
+                &cached.file,
+                (width, height, len),
+                self.client.frame.y_invert,
+            )
+            .map(Some)
+        })()
+    }
 }
 
 fn frame_len(width: u32, height: u32, stride: u32) -> Result<usize, ScreencopyError> {

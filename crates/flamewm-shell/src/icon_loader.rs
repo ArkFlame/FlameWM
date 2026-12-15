@@ -417,7 +417,7 @@ impl IconLoader {
                         // theme generation when themes change. Gate the queueing too:
                         // otherwise every icon request in a burst queues a watch job
                         // that `needs_rebuild` immediately throttles to a no-op.
-                        if last_index_check.map_or(true, |last| last.elapsed() >= WATCH_INTERVAL) {
+                        if last_index_check.is_none_or(|last| last.elapsed() >= WATCH_INTERVAL) {
                             last_index_check = Some(std::time::Instant::now());
                             if refresh_icon_index(resolver, &rebuilder) {
                                 // Release pairs with the Acquire in `observe_index_change`. The

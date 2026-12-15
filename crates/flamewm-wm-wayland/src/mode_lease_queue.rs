@@ -24,12 +24,17 @@ pub(crate) struct Owner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndReason {
     FocusLost,
+    #[cfg(test)]
     AltTabConfirmed,
+    #[cfg(test)]
     Minimized,
     Exit,
+    #[cfg(test)]
     Crash,
     Vt,
+    #[cfg(test)]
     Hotplug,
+    #[cfg(test)]
     Suspend,
     /// The window left fullscreen while it kept the lease.
     Unfullscreen,

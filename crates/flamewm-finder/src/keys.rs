@@ -58,10 +58,10 @@ pub fn command(
     let key = key.to_lowercase();
     if mods.alt && !mods.ctrl && !mods.shift {
         let digit = key.strip_prefix("kp_").unwrap_or(&key);
-        if let [digit] = digit.as_bytes() {
-            if (b'1'..=b'9').contains(digit) {
-                return Some(Command::QuickOpen(usize::from(digit - b'1')));
-            }
+        if let [digit] = digit.as_bytes()
+            && (b'1'..=b'9').contains(digit)
+        {
+            return Some(Command::QuickOpen(usize::from(digit - b'1')));
         }
     }
     match key.as_str() {

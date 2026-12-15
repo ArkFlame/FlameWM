@@ -111,56 +111,11 @@ pub struct MimeSelector {
     pub choices: Vec<HandlerChoice>,
 }
 
-impl MimeSelector {
-    /// Case-insensitive search over handler names and desktop IDs; an empty query lists all.
-    pub fn search(&self, query: &str) -> Vec<&HandlerChoice> {
-        let query = query.trim().to_lowercase();
-        self.choices
-            .iter()
-            .filter(|choice| {
-                query.is_empty()
-                    || choice.name.to_lowercase().contains(&query)
-                    || choice.id.to_lowercase().contains(&query)
-            })
-            .collect()
-    }
-
-    fn current_id(&self) -> Option<&str> {
-        match &self.current {
-            EffectiveHandler::Handler { id, .. } => Some(id),
-            EffectiveHandler::NotSet | EffectiveHandler::Unavailable(_) => None,
-        }
-    }
-}
-
 /// Explicit selector for one Default Applications group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSelector {
     pub label: &'static str,
     pub mimes: Vec<MimeSelector>,
-}
-
-impl GroupSelector {
-    /// Every handler offered by any MIME type in the group, deduplicated by desktop ID.
-    pub fn choices(&self) -> Vec<HandlerChoice> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut choices = Vec::new();
-        for mime in &self.mimes {
-            for choice in &mime.choices {
-                if seen.insert(choice.id.as_str()) {
-                    choices.push(choice.clone());
-                }
-            }
-        }
-        choices
-    }
-
-    /// True when the group's MIME types do not all share one effective handler.
-    pub fn mixed(&self) -> bool {
-        let mut ids = self.mimes.iter().map(MimeSelector::current_id);
-        let first = ids.next().flatten();
-        ids.any(|id| id != first)
-    }
 }
 
 /// What a group-level choice changes, stated before and after confirmation.
@@ -240,7 +195,7 @@ pub fn confirm_mime_with(
     handler_id: &str,
 ) -> Result<EffectiveHandler, String> {
     let group = GROUPS.get(slot).ok_or("unknown defaults row")?;
-    if !group.mimes.iter().any(|candidate| *candidate == mime) {
+    if !group.mimes.contains(&mime) {
         return Err(format!("{mime} is not part of {}", group.label));
     }
     let handler = settings

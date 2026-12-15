@@ -529,7 +529,7 @@ pub fn surface_revision(protocol_id: u32, commits: impl Iterator<Item = CommitCo
     });
     let mut guard = STATE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let state = &mut *guard;
     let mut changed = state.protocol_id != Some(protocol_id);
     state.scratch.clear();

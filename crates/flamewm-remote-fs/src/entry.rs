@@ -108,16 +108,15 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry>
         let mut chosen = None;
         let mut start = 0;
         let lossy_suspect = name_raw.contains('\u{FFFD}');
-        while !lossy_suspect {
-            let Some(rel) = name_raw[start..].find(" -> ") else {
-                break;
-            };
-            let idx = start + rel;
-            if name_raw[idx + 4..].len() as u64 == size {
-                chosen = Some(idx);
-                break;
+        if !lossy_suspect {
+            while let Some(rel) = name_raw[start..].find(" -> ") {
+                let idx = start + rel;
+                if name_raw[idx + 4..].len() as u64 == size {
+                    chosen = Some(idx);
+                    break;
+                }
+                start = idx + 1;
             }
-            start = idx + 1;
         }
         match chosen {
             Some(idx) => (&name_raw[..idx], Some(name_raw[idx + 4..].to_string())),

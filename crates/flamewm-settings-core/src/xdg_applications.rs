@@ -345,10 +345,7 @@ impl ApplicationSettings {
             atomic_write(&path, &updated)?;
             // Re-read the effective file: a competing writer between our read and rename is
             // merged by the next pass instead of being silently overwritten.
-            let after = match fs::read_to_string(&path) {
-                Ok(after) => after,
-                Err(e) => return Err(e),
-            };
+            let after = fs::read_to_string(&path)?;
             if default_lists(&after, mime, id) {
                 return self.verify_default(mime, id);
             }

@@ -76,7 +76,7 @@ fn client_side_negotiation_keeps_the_client_rect_and_reports_only_changes() {
 }
 
 /// xdg default by decoration-object presence: no object means the client draws its own frame
-/// (KWin `ClientPreference`); a bound object with no request resolves to server-side.
+/// (`KWin` `ClientPreference`); a bound object with no request resolves to server-side.
 #[test]
 fn xdg_default_follows_decoration_object_presence() {
     use crate::model::xdg_client_side;

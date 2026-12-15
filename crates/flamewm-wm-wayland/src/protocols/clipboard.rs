@@ -504,12 +504,17 @@ impl WriterSlot {
     /// Takes a place when fewer than `max` writers are alive. The count rises only through a
     /// successful compare-and-swap, so concurrent pastes cannot overshoot the cap.
     fn acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
-        counter
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-                (live < max).then_some(live + 1)
-            })
-            .ok()
-            .map(|_| Self(counter))
+        let mut live = counter.load(Ordering::Acquire);
+        loop {
+            if live >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(live, live + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => live = actual,
+            }
+        }
     }
 }
 

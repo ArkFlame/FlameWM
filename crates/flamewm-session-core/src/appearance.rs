@@ -90,14 +90,14 @@ pub(crate) fn kde_platform_theme_installed_at(
     {
         let cache = crate::session_probe_cache();
         if let Some(value) =
-            crate::probe_fresh(&crate::lock_or_recover(&cache).kde_plugin, &key, now)
+            crate::probe_fresh(&crate::lock_or_recover(cache).kde_plugin, &key, now)
         {
             return *value;
         }
     }
     let value = kde_platform_theme_installed_uncached(existing_env);
     crate::note_probe(
-        &mut crate::lock_or_recover(&crate::session_probe_cache()).kde_plugin,
+        &mut crate::lock_or_recover(crate::session_probe_cache()).kde_plugin,
         key,
         value,
         now,
@@ -205,14 +205,14 @@ fn gtk3_theme_name_at(
     {
         let cache = crate::session_probe_cache();
         if let Some(value) =
-            crate::probe_fresh(&crate::lock_or_recover(&cache).gtk3_theme, &key, now)
+            crate::probe_fresh(&crate::lock_or_recover(cache).gtk3_theme, &key, now)
         {
             return *value;
         }
     }
     let value = gtk3_theme_name_uncached(mode, existing_env);
     crate::note_probe(
-        &mut crate::lock_or_recover(&crate::session_probe_cache()).gtk3_theme,
+        &mut crate::lock_or_recover(crate::session_probe_cache()).gtk3_theme,
         key,
         value,
         now,
@@ -276,14 +276,14 @@ fn breeze_color_scheme_file_at(
     {
         let cache = crate::session_probe_cache();
         if let Some(value) =
-            crate::probe_fresh(&crate::lock_or_recover(&cache).breeze_scheme, &file, now)
+            crate::probe_fresh(&crate::lock_or_recover(cache).breeze_scheme, &file, now)
         {
             return value.clone();
         }
     }
     let value = std::fs::read_to_string(&file).ok();
     crate::note_probe(
-        &mut crate::lock_or_recover(&crate::session_probe_cache()).breeze_scheme,
+        &mut crate::lock_or_recover(crate::session_probe_cache()).breeze_scheme,
         file,
         value.clone(),
         now,

@@ -424,7 +424,11 @@ mod poll_interval_tests {
     fn image_poll_interval_ramps_at_exact_boundaries() {
         assert_eq!(image_poll_interval(Duration::ZERO), IMAGE_POLL_FAST);
         assert_eq!(
-            image_poll_interval(IMAGE_POLL_FAST_UNTIL - Duration::from_nanos(1)),
+            image_poll_interval(
+                IMAGE_POLL_FAST_UNTIL
+                    .checked_sub(Duration::from_nanos(1))
+                    .expect("fast poll boundary exceeds 1ns")
+            ),
             IMAGE_POLL_FAST
         );
         assert_eq!(
@@ -432,7 +436,11 @@ mod poll_interval_tests {
             IMAGE_POLL_MEDIUM
         );
         assert_eq!(
-            image_poll_interval(IMAGE_POLL_MEDIUM_UNTIL - Duration::from_nanos(1)),
+            image_poll_interval(
+                IMAGE_POLL_MEDIUM_UNTIL
+                    .checked_sub(Duration::from_nanos(1))
+                    .expect("medium poll boundary exceeds 1ns")
+            ),
             IMAGE_POLL_MEDIUM
         );
         assert_eq!(

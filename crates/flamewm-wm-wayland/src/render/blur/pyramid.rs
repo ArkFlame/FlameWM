@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn chain_has_one_entry_per_pass_capped_at_max() {
-        assert!(chain(FHD, 0).is_empty());
+        assert_eq!(chain(FHD, 0), [] as [(u32, u32); 0]);
         assert_eq!(chain(FHD, 3), vec![(960, 540), (480, 270), (240, 135)]);
         assert_eq!(chain(FHD, 99).len(), MAX_PASSES);
     }

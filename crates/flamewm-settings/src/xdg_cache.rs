@@ -21,6 +21,8 @@ use flamewm_settings_core::xdg_startup::StartupCandidate;
 use crate::default_apps_page::{self, GroupScope, GroupSelector};
 use crate::startup_page;
 
+type DefaultsSelectors = Rc<Vec<Result<GroupSelector, String>>>;
+
 /// Startup page projection: the visible rows and the picker candidates that exclude them.
 #[derive(Debug, Default)]
 pub(crate) struct StartupView {
@@ -38,7 +40,7 @@ pub(crate) struct XdgCache {
     startup: Option<(XdgStamp, Rc<StartupView>)>,
     defaults: Option<(XdgStamp, Rc<Vec<String>>)>,
     /// Explicit per-MIME selectors, cached under the same stamp as the labels.
-    defaults_selectors: Option<(XdgStamp, Rc<Vec<Result<GroupSelector, String>>>)>,
+    defaults_selectors: Option<(XdgStamp, DefaultsSelectors)>,
     /// Pending group-scope preview for the Default Applications page: (row, scope).
     defaults_scope: Option<(usize, GroupScope)>,
 }

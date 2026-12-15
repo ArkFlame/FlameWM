@@ -136,14 +136,11 @@ impl<M: Clone + PartialEq> Rollback<M> {
     /// still runs last-good. The surface's own bookkeeping may have moved, so `Restore` says
     /// which fields to put back.
     pub(crate) fn commit_failed(&mut self) -> Restore<M> {
-        let (good, attempted) = match (&self.last_good, self.pending.take()) {
-            (Some(good), Some(attempted)) => (good, attempted),
-            _ => {
-                return Restore {
-                    to: None,
-                    changed: Changed::default(),
-                };
-            }
+        let (Some(good), Some(attempted)) = (&self.last_good, self.pending.take()) else {
+            return Restore {
+                to: None,
+                changed: Changed::default(),
+            };
         };
         let changed = diff(good, &attempted);
         Restore {

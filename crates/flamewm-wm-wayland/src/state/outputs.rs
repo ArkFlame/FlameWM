@@ -41,7 +41,7 @@ impl State {
         let key = smithay::reexports::wayland_server::Resource::id(surface);
         self.surface_outputs
             .output_of(&key)
-            .unwrap_or_else(|| self.primary_name.as_str())
+            .unwrap_or(self.primary_name.as_str())
     }
 
     /// Owned name of the output a surface sits on, or the primary output when it is not mapped.

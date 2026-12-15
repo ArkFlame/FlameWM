@@ -236,12 +236,15 @@ pub(crate) fn pool_event_affects(
 /// Failures are logged and skipped: a display-only card or one held by another compositor leaves
 /// this seat on its single-GPU path, it never fails startup.
 #[cfg(feature = "multi-gpu")]
+type OpenedRenderGpu = (DrmNode, GbmDevice<DrmDeviceFd>, OpenedGpu);
+
+#[cfg(feature = "multi-gpu")]
 pub(crate) fn open_render_gpus(
     session: &LogindSession,
     seat: &str,
     output: u64,
     render: DrmNode,
-) -> Result<Vec<(DrmNode, GbmDevice<DrmDeviceFd>, OpenedGpu)>, Box<dyn Error>> {
+) -> Result<Vec<OpenedRenderGpu>, Box<dyn Error>> {
     let mut opened = Vec::new();
     for path in udev::all_gpus(seat).unwrap_or_default() {
         let Ok(node) = DrmNode::from_path(&path) else {
@@ -489,7 +492,7 @@ pub(crate) fn recover_render(decision: &mut RenderDecision, failure: Failure) {
             decision.log_line()
         ),
         Err(error) => {
-            eprintln!("flamewm-wayland: render_recover failure={failure:?} exhausted={error:?}")
+            eprintln!("flamewm-wayland: render_recover failure={failure:?} exhausted={error:?}");
         }
     }
 }
@@ -584,9 +587,7 @@ pub(super) fn open_scanout_gpu(
         let attempts = acquire::retry(
             acquire::RetryPolicy::KWIN_LIKE,
             std::thread::sleep,
-            |error: &Box<dyn Error>| {
-                acquire::classify(error.as_ref()) == acquire::Failure::Transient
-            },
+            |error| acquire::classify(error) == acquire::Failure::Transient,
             || open_gpu(session, path),
         );
         // One line per card: how long the acquire blocked the main loop, for the first-frame budget.
@@ -822,7 +823,7 @@ mod tests {
     /// Both lookups empty is the only way to end with no candidate, and the caller reports it.
     #[test]
     fn no_lookup_result_means_no_candidate() {
-        assert!(merge_gpu_paths(None, Vec::new()).is_empty());
+        assert_eq!(merge_gpu_paths(None, Vec::new()), Vec::<PathBuf>::new());
     }
 
     #[test]

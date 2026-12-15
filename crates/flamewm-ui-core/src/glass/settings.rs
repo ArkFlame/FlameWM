@@ -343,10 +343,11 @@ mod appearance_cache_tests {
     fn cache_stays_bounded() {
         APPEARANCE_CACHE.with(|cache| cache.borrow_mut().clear());
         for opacity in 0..20_u8 {
-            appearance_from_settings(&snapshot(
+            let appearance = appearance_from_settings(&snapshot(
                 u64::from(opacity),
                 &[("surfaceOpacity", SettingValue::Percent(opacity))],
             ));
+            assert_eq!(appearance.glass_opacity_percent, opacity);
         }
         assert!(cache_len() > 0 && cache_len() <= APPEARANCE_CACHE_CAP);
     }
@@ -355,24 +356,27 @@ mod appearance_cache_tests {
     fn eviction_removes_the_least_recently_used_content() {
         APPEARANCE_CACHE.with(|cache| cache.borrow_mut().clear());
         for opacity in 0..8_u8 {
-            appearance_from_settings(&snapshot(
+            let appearance = appearance_from_settings(&snapshot(
                 1,
                 &[("surfaceOpacity", SettingValue::Percent(opacity))],
             ));
+            assert_eq!(appearance.glass_opacity_percent, opacity);
         }
         assert_eq!(cached_opacities(), (0..8).collect::<Vec<_>>());
 
         // Touch key 0 so key 1 becomes the least recently used entry.
-        appearance_from_settings(&snapshot(
+        let touched = appearance_from_settings(&snapshot(
             1,
             &[("surfaceOpacity", SettingValue::Percent(0))],
         ));
+        assert_eq!(touched.glass_opacity_percent, 0);
         assert_eq!(cached_opacities().last(), Some(&0));
 
-        appearance_from_settings(&snapshot(
+        let evicting = appearance_from_settings(&snapshot(
             1,
             &[("surfaceOpacity", SettingValue::Percent(8))],
         ));
+        assert_eq!(evicting.glass_opacity_percent, 8);
         let keys = cached_opacities();
         assert!(keys.contains(&0), "touched key 0 must survive");
         assert!(

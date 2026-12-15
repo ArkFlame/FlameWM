@@ -1,13 +1,13 @@
 //! Synthetic XDND drag source that hovers over a taskbar entry, for the drag-hover activation check.
 //!
-//! Grabs the pointer, sends XdndEnter and then XdndPosition every 100 ms at root coordinates
-//! `(x, y)` over the taskbar surface for `hold_ms` (default 1200), then sends XdndLeave. It never
+//! Grabs the pointer, sends `XdndEnter` and then `XdndPosition` every 100 ms at root coordinates
+//! `(x, y)` over the taskbar surface for `hold_ms` (default 1200), then sends `XdndLeave`. It never
 //! drops, so no selection is requested and no file is opened. Nothing is sent to windows other
 //! than the taskbar surface.
 //!
-//!   DISPLAY=:301 cargo run -p flamewm-x11-canary --example xdnd_source -- <x> <y> [hold_ms] [title]
+//!   DISPLAY=:301 cargo run -p flamewm-x11-canary --example `xdnd_source` -- <x> <y> [`hold_ms`] [title]
 //!
-//! `title` defaults to "FlameWM panel", the WM_NAME of the floating taskbar surface.
+//! `title` defaults to "`FlameWM` panel", the `WM_NAME` of the floating taskbar surface.
 
 use std::time::{Duration, Instant};
 
@@ -115,7 +115,7 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// Depth-first search of the window tree for a window whose WM_NAME equals `title`.
+/// Depth-first search of the window tree for a window whose `WM_NAME` equals `title`.
 fn find_window(
     conn: &RustConnection,
     window: Window,

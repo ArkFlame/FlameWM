@@ -25,13 +25,17 @@ fn listing_bytes(pages: &[Arc<[Entry]>]) -> usize {
     })
 }
 
+/// Streamed listing pages shared with the cache and replayed to the UI.
+type ListingPages = Arc<Vec<Arc<[Entry]>>>;
+/// Cached value: `(stored-at, listing pages, listing string bytes)`.
+type CacheEntry = (Instant, ListingPages, usize);
+
 pub struct ListCache {
     ttl: Duration,
-    /// Value is `(stored-at, listing pages, listing string bytes)`; pages are the
-    /// exact `Arc<[Entry]>` chunks streamed to the UI, so replay clones only `Arc`s.
-    /// The byte count keeps [`Self::cached_bytes`] exact without rescanning listings
+    /// Pages are the exact `Arc<[Entry]>` chunks streamed to the UI, so replay clones only
+    /// `Arc`s. The byte count keeps [`Self::cached_bytes`] exact without rescanning listings
     /// on eviction; the entry total is the sum of page lengths.
-    map: HashMap<String, (Instant, Arc<Vec<Arc<[Entry]>>>, usize)>,
+    map: HashMap<String, CacheEntry>,
     /// Sum of the byte counts in `map`; never exceeds [`MAX_CACHED_BYTES`].
     cached_bytes: usize,
     /// Bumped on every invalidation. A listing captured under an older generation is stale.
@@ -55,13 +59,13 @@ impl ListCache {
     }
 
     /// Removes `key` if present, keeping [`Self::cached_bytes`] exact.
-    fn remove(&mut self, key: &str) -> Option<(Instant, Arc<Vec<Arc<[Entry]>>>, usize)> {
+    fn remove(&mut self, key: &str) -> Option<CacheEntry> {
         let removed = self.map.remove(key)?;
         self.cached_bytes = self.cached_bytes.saturating_sub(removed.2);
         Some(removed)
     }
 
-    pub fn get(&mut self, key: &str) -> Option<Arc<Vec<Arc<[Entry]>>>> {
+    pub fn get(&mut self, key: &str) -> Option<ListingPages> {
         let (at, v, _) = self.map.get(key)?;
         if at.elapsed() > self.ttl {
             self.remove(key);
@@ -74,7 +78,7 @@ impl ListCache {
     /// returned pages must keep the cache lock until the last page is sent: otherwise an
     /// [`Self::invalidate`] landing between the lookup and the replay would still replay
     /// the previous generation's pages. The two values are read under the same lock.
-    pub fn get_for_replay(&mut self, key: &str) -> (Option<Arc<Vec<Arc<[Entry]>>>>, u64) {
+    pub fn get_for_replay(&mut self, key: &str) -> (Option<ListingPages>, u64) {
         (self.get(key), self.generation)
     }
 

@@ -1273,6 +1273,7 @@ pub(crate) struct LayoutKey {
 }
 
 impl LayoutKey {
+    #[cfg(test)]
     fn capture(document: &RuntimeDocument) -> Self {
         Self::capture_at(document, document_viewport(document))
     }
@@ -1312,6 +1313,7 @@ impl LayoutMemo {
     }
 
     /// Retained layout, recomputed only when the validity key changed.
+    #[cfg(test)]
     pub(crate) fn layout(
         &mut self,
         document: &RuntimeDocument,
@@ -1319,7 +1321,7 @@ impl LayoutMemo {
         self.layout_at(document, document_viewport(document))
     }
 
-    /// [`layout`] at an explicit [`Viewport`] (the retained surface extent).
+    /// The same as `layout`, at an explicit [`Viewport`] (the retained surface extent).
     pub(crate) fn layout_at(
         &mut self,
         document: &RuntimeDocument,

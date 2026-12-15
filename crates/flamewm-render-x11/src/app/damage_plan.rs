@@ -1505,20 +1505,21 @@ fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
     ] {
         // `disjoint_union` passes through rects whose ends exceed i32, so these
         // conversions hold on that path; the guards keep a direct call safe.
-        if x1 > x0 && y1 > y0 {
-            if let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+        if x1 > x0
+            && y1 > y0
+            && let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
                 i32::try_from(x0),
                 i32::try_from(y0),
                 u32::try_from(x1 - x0),
                 u32::try_from(y1 - y0),
-            ) {
-                out.push(PixelRegion {
-                    x,
-                    y,
-                    width,
-                    height,
-                });
-            }
+            )
+        {
+            out.push(PixelRegion {
+                x,
+                y,
+                width,
+                height,
+            });
         }
     }
     out

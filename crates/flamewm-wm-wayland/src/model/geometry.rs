@@ -26,6 +26,7 @@ pub(super) fn clamp_into_output(rect: Rect, output: Rect) -> Rect {
 /// Keeps a pointer position on the last pixel row and column of `output`.
 ///
 /// An output with no usable area leaves the point unchanged, like `clamp_into_output`.
+#[cfg(test)]
 pub(crate) fn clamp_point_into(x: f64, y: f64, output: Rect) -> (f64, f64) {
     if output.w <= 0 || output.h <= 0 {
         return (x, y);

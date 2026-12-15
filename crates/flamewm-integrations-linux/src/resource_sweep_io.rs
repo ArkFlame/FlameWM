@@ -196,17 +196,14 @@ fn prove(
 
 impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
     fn context(&mut self) -> (String, Vec<u64>) {
-        match self.journal.live_session_tokens() {
-            Ok(live) => {
-                self.boot_id = current_boot_id();
-                (self.boot_id.clone(), live)
-            }
+        if let Ok(live) = self.journal.live_session_tokens() {
+            self.boot_id = current_boot_id();
+            (self.boot_id.clone(), live)
+        } else {
             // Fail closed: with no marker listing, nothing is provably dead. An empty boot
             // identity makes the sweep retain every lease and the audit wrapper refuse.
-            Err(_) => {
-                self.boot_id.clear();
-                (String::new(), Vec::new())
-            }
+            self.boot_id.clear();
+            (String::new(), Vec::new())
         }
     }
 

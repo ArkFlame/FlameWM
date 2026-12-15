@@ -135,13 +135,13 @@ impl ExplorerApp {
             deferred_transfer: None,
         };
         // Quick sidebar only: no mount table or GVFS listing before the first frame.
-        app.places = build_places_quick(&home, &[], &app.trash_base);
+        app.places = build_places_quick(&home, &[], app.trash_base.as_ref());
         app
     }
 
     /// Built-in and bookmark places, plus the Trash folder just before mounted devices.
     pub(crate) fn reload_places(&mut self) {
-        self.places = build_places(&home_dir(), &self.unmounted, &self.trash_base);
+        self.places = build_places(&home_dir(), &self.unmounted, self.trash_base.as_ref());
     }
 
     /// Rebuilds the sidebar on a worker: `/proc/self/mountinfo`, the GTK bookmark file, the
@@ -162,7 +162,7 @@ impl ExplorerApp {
         // No worker could be started (the wake pipe refused a clone): build the list in place instead.
         if !self.spawn_background(move || WorkerResult::Places {
             generation,
-            list: build_places(&home, &unmounted, &trash_base),
+            list: build_places(&home, &unmounted, trash_base.as_ref()),
         }) {
             self.reload_places();
         }
@@ -241,10 +241,10 @@ impl ExplorerApp {
                 true
             }));
         }
-        if self.hidden.grace_cover(now) {
-            if let Some(timer) = self.hidden_timer.as_ref() {
-                let _ = timer.send(());
-            }
+        if self.hidden.grace_cover(now)
+            && let Some(timer) = self.hidden_timer.as_ref()
+        {
+            let _ = timer.send(());
         }
     }
 
@@ -305,7 +305,7 @@ impl ExplorerApp {
 fn build_places(
     home: &Path,
     unmounted: &[bookmarks::BlockDevice],
-    trash_base: &Option<PathBuf>,
+    trash_base: Option<&PathBuf>,
 ) -> Vec<Place> {
     with_trash(places(home, unmounted), trash_base)
 }
@@ -314,12 +314,12 @@ fn build_places(
 fn build_places_quick(
     home: &Path,
     unmounted: &[bookmarks::BlockDevice],
-    trash_base: &Option<PathBuf>,
+    trash_base: Option<&PathBuf>,
 ) -> Vec<Place> {
     with_trash(places_quick(home, unmounted), trash_base)
 }
 
-fn with_trash(mut list: Vec<Place>, trash_base: &Option<PathBuf>) -> Vec<Place> {
+fn with_trash(mut list: Vec<Place>, trash_base: Option<&PathBuf>) -> Vec<Place> {
     let Some(trash_base) = trash_base else {
         return list;
     };

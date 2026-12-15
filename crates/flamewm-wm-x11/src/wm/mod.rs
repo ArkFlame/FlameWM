@@ -10,6 +10,9 @@ use flamewm_render_x11::{
     CapturedImage, PanelEdge, TransitionDirection, TransitionStyle, WarpOverlay, WarpRect,
 };
 
+/// Raw `_MOTIF_WM_HINTS` and `_GTK_FRAME_EXTENTS` payloads cached per client.
+type RawDecorationHints = (Option<Vec<u32>>, Option<Vec<u32>>);
+
 /// Frame cadence while a transition is in flight (60 Hz).
 const TRANSITION_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
@@ -452,7 +455,7 @@ pub(crate) struct Wm<'a, C: Connection> {
     deferred_icon_jobs: HashMap<Window, (u64, flamewm_integrations_linux::icon_service::IconJob)>,
     icon_requests: HashMap<flamewm_integrations_linux::icons::IconKey, Vec<(Window, u64)>>,
     next_client_lifetime: u64,
-    /// Last session-lock flag observed on the root property; `None` until the first PropertyNotify.
+    /// Last session-lock flag observed on the root property; `None` until the first `PropertyNotify`.
     session_locked: Option<bool>,
     xres: crate::xres_identity::XresIdentity,
     clients: HashMap<Window, ManagedClient>,
@@ -475,7 +478,7 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// where `refresh_decoration`'s derived `Decoration` check then returns.
     /// `WindowKind` is fixed at manage time, so equal raw hints imply an
     /// equal derived decoration.
-    decoration_hints_cache: RefCell<HashMap<Window, (Option<Vec<u32>>, Option<Vec<u32>>)>>,
+    decoration_hints_cache: RefCell<HashMap<Window, RawDecorationHints>>,
     /// Last `_NET_CLIENT_LIST` and `_NET_CLIENT_LIST_STACKING` pair published; skips identical re-publishes.
     client_list_published: Option<(Vec<Window>, Vec<Window>)>,
     /// A client-list-affecting change (manage/unmanage) asked for a publish; the event-batch

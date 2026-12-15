@@ -345,24 +345,24 @@ impl ExplorerApp {
         match cmd {
             "open" => {
                 if let Some(index) = self.context_place {
-                    self.activate_place(index)
+                    self.activate_place(index);
                 } else if let Some(path) = selected {
-                    self.open(&path)
+                    self.open(&path);
                 }
             }
             "openwith" => {
                 if let Some(path) = selected {
-                    self.request_open_with(path)
+                    self.request_open_with(path);
                 }
             }
             "convert" => {
                 if let Some(path) = selected {
-                    self.open_convert_picker(path)
+                    self.open_convert_picker(path);
                 }
             }
             "setwallpaper" => {
                 if let Some(path) = selected {
-                    self.set_as_wallpaper(path)
+                    self.set_as_wallpaper(path);
                 }
             }
             "copy" | "cut" => {
@@ -391,7 +391,7 @@ impl ExplorerApp {
                             }
                         }
                         Err(error) => {
-                            eprintln!("flamewm-explorer: system clipboard unavailable: {error}")
+                            eprintln!("flamewm-explorer: system clipboard unavailable: {error}");
                         }
                     });
                 }
@@ -440,7 +440,7 @@ impl ExplorerApp {
             "compress" => self.compress_selected(),
             "extracthere" => {
                 if let Some(path) = selected {
-                    self.start_extract_here(path)
+                    self.start_extract_here(path);
                 }
             }
             "extract" => {
@@ -478,12 +478,12 @@ impl ExplorerApp {
             }
             "properties" => {
                 if let Some(path) = self.context_place_path().or(selected) {
-                    self.open_properties(path)
+                    self.open_properties(path);
                 }
             }
             "opencontaining" => {
                 if let Some(path) = selected {
-                    self.open_containing(path)
+                    self.open_containing(path);
                 }
             }
             "restore" => {

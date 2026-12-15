@@ -36,6 +36,7 @@ pub struct UnitId(String);
 
 impl UnitId {
     /// Validates a conservative systemd unit identifier.
+    #[must_use]
     pub fn new(name: &str) -> Option<Self> {
         let valid = !name.is_empty()
             && name.len() <= 255
@@ -49,6 +50,7 @@ impl UnitId {
     }
 
     /// Returns the validated manager unit name.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -70,11 +72,13 @@ impl OwnedUnit {
     }
 
     /// Returns the name recorded at creation.
+    #[must_use]
     pub fn unit(&self) -> &UnitId {
         &self.unit
     }
 
     /// Returns the control group recorded at creation.
+    #[must_use]
     pub fn control_group(&self) -> &str {
         &self.control_group
     }
@@ -135,6 +139,7 @@ impl QuotaGate {
     }
 
     /// Reports whether quotas were explicitly enabled when the gate was opened.
+    #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }

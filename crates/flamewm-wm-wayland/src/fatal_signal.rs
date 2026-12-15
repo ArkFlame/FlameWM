@@ -25,7 +25,7 @@ unsafe extern "C" {
 const O_WRONLY: c_int = 1;
 const O_APPEND: c_int = 0o2000;
 const O_CREAT: c_int = 0o100;
-const O_CLOEXEC: c_int = 0o2000000;
+const O_CLOEXEC: c_int = 0o2_000_000;
 const SIG_DFL: usize = 0;
 const SIGNALS: [(c_int, &[u8]); 5] = [
     (4, b"SIGILL"),

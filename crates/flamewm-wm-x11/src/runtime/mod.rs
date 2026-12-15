@@ -857,7 +857,7 @@ fn run_session(
 /// and yields `None`: the WM starts and runs without the integrations instead of exiting. A
 /// `start()` failure is per-integration, not all-or-nothing: the failing provider degrades
 /// itself (MPRIS tears its connection down and arms its own backoff retry; an unreachable
-/// NetworkManager is already an `Unavailable` slot), so the runtime is kept and one bounded
+/// `NetworkManager` is already an `Unavailable` slot), so the runtime is kept and one bounded
 /// retry of `start()` lets the providers after the failed one start. No integration is
 /// essential enough to fail startup here; `connect()` failures are only local resource
 /// exhaustion (dormant-watch creation), which leaves nothing usable to keep.

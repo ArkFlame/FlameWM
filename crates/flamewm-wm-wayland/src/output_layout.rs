@@ -276,6 +276,7 @@ pub(crate) fn popups_to_dismiss<K>(popups: Vec<(K, String, String)>, removed: &s
 }
 
 /// Whether a surface moving from `previous` to `next` changes output, so `wl_surface.leave` is due.
+#[cfg(test)]
 pub(crate) fn changes_output(previous: &str, next: &str) -> bool {
     previous != next
 }

@@ -1,6 +1,6 @@
 //! Parameter objects a video producer offers and publishes on its stream.
 //!
-//! Two shapes matter for ScreenCast:
+//! Two shapes matter for `ScreenCast`:
 //! - `EnumFormat`: the formats the producer can emit. A consumer picks one by fixating it.
 //!   Modifiers are offered as a choice so the consumer can select a DRM modifier for dmabuf.
 //! - `Buffers`: after the format is fixed, the producer states buffer count, plane count and
@@ -74,6 +74,7 @@ pub struct VideoEnumFormat {
 }
 
 /// Encodes the `EnumFormat` object as a single pod.
+#[must_use]
 pub fn video_enum_format(spec: &VideoEnumFormat) -> Vec<u8> {
     // Fraction values are i32 on the wire; clamp so a huge refresh cannot wrap negative.
     let max_fps = match spec.max_framerate {
@@ -119,6 +120,7 @@ pub fn video_enum_format(spec: &VideoEnumFormat) -> Vec<u8> {
 /// Reads `framerate`; a 0 or absent value (variable rate) falls back to `maxFramerate`. A range
 /// or choice counts as its default (first value). `None` when no positive rate was sent, which
 /// the caller reports as 0 and the pacer treats as the 60 fps default.
+#[must_use]
 pub fn negotiated_fps(format: &Pod) -> Option<u32> {
     let Pod::Object { properties, .. } = format else {
         return None;
@@ -150,6 +152,7 @@ fn fraction_fps(value: &Pod) -> Option<u32> {
 
 /// Encodes the `Buffers` parameter object. `data_types` is a list of `DATA_*` ids; they
 /// are combined into one flags mask as the consumer expects.
+#[must_use]
 pub fn buffers_param(count: i32, blocks: i32, data_types: &[u32]) -> Vec<u8> {
     let mask = data_types.iter().fold(0i32, |acc, &t| acc | (1i32 << t));
     let mut b = PodBuilder::new();

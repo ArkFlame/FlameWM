@@ -131,7 +131,7 @@ struct Host {
     /// The frame last written to the document. A breathing tick whose frame is identical (the
     /// triangle wave repeats a diameter at its turning points) skips the repaint.
     painted: Option<OsdFrame>,
-    /// Fully obscured (VisibilityNotify). The frame timer stops and nothing is painted until uncover.
+    /// Fully obscured (`VisibilityNotify`). The frame timer stops and nothing is painted until uncover.
     obscured: bool,
 }
 

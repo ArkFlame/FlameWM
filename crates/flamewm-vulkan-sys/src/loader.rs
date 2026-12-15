@@ -256,9 +256,9 @@ impl<'loader> Instance<'loader> {
             has_graphics_queue,
             drm: has_drm.then(|| DrmIds {
                 primary: (drm.has_primary != 0)
-                    .then(|| (drm.primary_major as u32, drm.primary_minor as u32)),
+                    .then_some((drm.primary_major as u32, drm.primary_minor as u32)),
                 render: (drm.has_render != 0)
-                    .then(|| (drm.render_major as u32, drm.render_minor as u32)),
+                    .then_some((drm.render_major as u32, drm.render_minor as u32)),
             }),
             handle: device,
         })

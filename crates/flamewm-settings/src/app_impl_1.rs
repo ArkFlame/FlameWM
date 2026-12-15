@@ -897,7 +897,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             && let Some(target) =
                 slider_key_target(&event.key, current, slider.minimum, slider.maximum)
         {
-            let write = if target != current {
+            let write = if target == current {
+                Ok(())
+            } else {
                 match u8::try_from(target) {
                     Ok(target) => {
                         self.flush_drag_writes()?;
@@ -907,8 +909,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                     Err(_) => Err("settings slider value out of range".to_owned()),
                 }
-            } else {
-                Ok(())
             };
             return self.settle_slider_release(write, document);
         }
@@ -925,13 +925,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 ANIMATION_SPEED_STEP as i64,
             )
         {
-            let write = if target != current {
+            let write = if target == current {
+                Ok(())
+            } else {
                 self.flush_drag_writes()?;
                 self.client
                     .apply_setting("animationSpeed", SettingValue::Integer(target))
                     .map_err(control_error)
-            } else {
-                Ok(())
             };
             return self.settle_slider_release(write, document);
         }

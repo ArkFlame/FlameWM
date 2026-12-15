@@ -181,7 +181,9 @@ mod tests {
             g.note(start + Duration::from_millis(10), 12),
             RasterDecision::Wait(deadline)
         );
-        let left = OUTLINE_RASTER_INTERVAL - Duration::from_millis(10);
+        let left = OUTLINE_RASTER_INTERVAL
+            .checked_sub(Duration::from_millis(10))
+            .unwrap();
         assert_eq!(
             g.cap_wait(start + Duration::from_millis(10), None),
             Some(left)

@@ -204,15 +204,9 @@ impl<T: ConfigValue> ConfigWatch for MemoryWatch<T> {
 mod tests {
     use super::*;
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
     struct Prefs {
         hidden: bool,
-    }
-
-    impl Default for Prefs {
-        fn default() -> Self {
-            Self { hidden: false }
-        }
     }
 
     #[test]

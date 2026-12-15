@@ -711,16 +711,10 @@ fn parse_listing_line(line: &str) -> Option<Entry> {
     parse_ls_numeric(line)
 }
 
-/// [`split_link_prefix`] with a bound: once `carry` exceeds [`MAX_LINK_PREFIX`] without a marker,
-/// the prefix is declared absent (no links) and the buffered bytes are parsed as rows. Without
+/// Splits the link prefix off `carry`, declaring it absent once `carry` exceeds
+/// [`MAX_LINK_PREFIX`] without a marker: the buffered bytes are then parsed as rows. Without
 /// this, a remote that never sends the marker made `carry` grow with the whole listing, and every
-/// read rescanned it from the start.
-fn split_link_prefix_bounded(carry: &mut Vec<u8>) -> Option<HashSet<String>> {
-    let mut scanned = 0usize;
-    split_link_prefix_bounded_from(carry, &mut scanned)
-}
-
-/// As [`split_link_prefix_bounded`], resuming the marker search at `scanned` (one byte earlier,
+/// read rescanned it from the start. Resumes the marker search at `scanned` (one byte earlier,
 /// so a marker straddling the previous read is still found) instead of rescanning all of
 /// `carry` on every read: total scanning stays linear in the prefix size.
 fn split_link_prefix_bounded_from(
@@ -772,12 +766,8 @@ fn ensure_listing_room_bytes(bytes: usize) -> Result<(), Error> {
 }
 
 /// Splits the link prefix off `carry` (names up to [`shell::LINK_MARK`] followed by a newline).
-/// Returns `None` while the marker has not arrived; `carry` is untouched then.
-fn split_link_prefix(carry: &mut Vec<u8>) -> Option<HashSet<String>> {
-    split_link_prefix_from(carry, 0)
-}
-
-/// As [`split_link_prefix`], but only searches for the marker at or after `from`.
+/// Returns `None` while the marker has not arrived; `carry` is untouched then. Only searches for
+/// the marker at or after `from`.
 fn split_link_prefix_from(carry: &mut Vec<u8>, from: usize) -> Option<HashSet<String>> {
     let mark = [shell::LINK_MARK.as_bytes()[0], b'\n'];
     let pos = from + carry[from..].windows(2).position(|w| w == mark)?;
@@ -1061,15 +1051,6 @@ fn fingerprint(sh: &Shared, host: &str, line: &str, cancel: &Cancel) -> Result<S
 /// Feeds `line` to `cmd` on stdin and returns the SHA256 fingerprint it prints. The write and the
 /// wait both go through the bounded helpers: a keygen that stops reading, or never exits, is killed
 /// and reaped after `idle` instead of blocking the worker.
-fn fingerprint_from(
-    cmd: std::process::Command,
-    host: &str,
-    idle: Duration,
-    line: &str,
-) -> Result<String, Error> {
-    fingerprint_from_cancelled(cmd, host, idle, line, &Cancel::default())
-}
-
 fn fingerprint_from_cancelled(
     cmd: std::process::Command,
     host: &str,
@@ -1146,7 +1127,7 @@ mod tests {
     #[test]
     fn link_prefix_splits_names_before_the_marker_and_keeps_rows() {
         let mut carry = b"dirlink\0other link\0\x1e\n-rw-r--r-- 1 0 0 3 1700000000 file\n".to_vec();
-        let names = split_link_prefix(&mut carry).expect("marker present");
+        let names = split_link_prefix_from(&mut carry, 0).expect("marker present");
         assert_eq!(
             names,
             HashSet::from(["dirlink".to_string(), "other link".to_string()])
@@ -1157,10 +1138,13 @@ mod tests {
     #[test]
     fn link_prefix_waits_for_the_marker() {
         let mut partial = b"dirlink\0\x1e".to_vec();
-        assert!(split_link_prefix(&mut partial).is_none());
+        assert!(split_link_prefix_from(&mut partial, 0).is_none());
         assert_eq!(partial, b"dirlink\0\x1e");
         let mut empty_prefix = b"\x1e\nrow".to_vec();
-        assert_eq!(split_link_prefix(&mut empty_prefix), Some(HashSet::new()));
+        assert_eq!(
+            split_link_prefix_from(&mut empty_prefix, 0),
+            Some(HashSet::new())
+        );
     }
 
     #[test]
@@ -1191,9 +1175,14 @@ mod tests {
     #[test]
     fn link_prefix_gives_up_once_the_bound_is_passed() {
         let mut short = b"dirlink\0".to_vec();
-        assert!(split_link_prefix_bounded(&mut short).is_none());
+        let mut scanned = 0usize;
+        assert!(split_link_prefix_bounded_from(&mut short, &mut scanned).is_none());
         let mut huge = vec![b'x'; MAX_LINK_PREFIX + 1];
-        assert_eq!(split_link_prefix_bounded(&mut huge), Some(HashSet::new()));
+        let mut scanned = 0usize;
+        assert_eq!(
+            split_link_prefix_bounded_from(&mut huge, &mut scanned),
+            Some(HashSet::new())
+        );
         assert_eq!(
             huge.len(),
             MAX_LINK_PREFIX + 1,
@@ -1214,8 +1203,14 @@ mod tests {
     fn fingerprint_reads_keygen_output_once_stdin_closes() {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "cat >/dev/null; echo '256 SHA256:abc h (ED25519)'"]);
-        let fp = fingerprint_from(cmd, "h", Duration::from_secs(5), "h ssh-ed25519 AAAA")
-            .expect("fingerprint");
+        let fp = fingerprint_from_cancelled(
+            cmd,
+            "h",
+            Duration::from_secs(5),
+            "h ssh-ed25519 AAAA",
+            &Cancel::default(),
+        )
+        .expect("fingerprint");
         assert_eq!(fp, "SHA256:abc");
     }
 
@@ -1224,7 +1219,13 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exec sleep 30"]);
         let started = Instant::now();
-        let r = fingerprint_from(cmd, "h", Duration::from_millis(300), "h ssh-ed25519 AAAA");
+        let r = fingerprint_from_cancelled(
+            cmd,
+            "h",
+            Duration::from_millis(300),
+            "h ssh-ed25519 AAAA",
+            &Cancel::default(),
+        );
         assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
         assert!(
             started.elapsed() < Duration::from_secs(5),

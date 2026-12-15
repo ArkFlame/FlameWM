@@ -261,15 +261,15 @@ impl SamplerState {
         }
         let mut ranked: Vec<(UnitId, f64)> = Vec::new();
         for (key, obs) in &self.observations {
-            if let Some((at, rate)) = obs.rate {
-                if now.checked_sub(at).is_some_and(|age| age <= FRESH) {
-                    let index = ranked.partition_point(|(other, value)| {
-                        value.total_cmp(&rate).is_gt() || (*value == rate && other < key)
-                    });
-                    if index < K {
-                        ranked.insert(index, (key.clone(), rate));
-                        ranked.truncate(K);
-                    }
+            if let Some((at, rate)) = obs.rate
+                && now.checked_sub(at).is_some_and(|age| age <= FRESH)
+            {
+                let index = ranked.partition_point(|(other, value)| {
+                    value.total_cmp(&rate).is_gt() || (*value == rate && other < key)
+                });
+                if index < K {
+                    ranked.insert(index, (key.clone(), rate));
+                    ranked.truncate(K);
                 }
             }
         }
@@ -490,10 +490,10 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                 state.refresh(latest);
                 if let Some(deadline) = state.deadline.as_mut() {
                     *deadline = (*deadline).max(latest);
-                    if state.observations.values().any(|obs| obs.hot > 0) {
-                        if let Some(next) = latest.checked_add(SECOND) {
-                            *deadline = (*deadline).min(next);
-                        }
+                    if state.observations.values().any(|obs| obs.hot > 0)
+                        && let Some(next) = latest.checked_add(SECOND)
+                    {
+                        *deadline = (*deadline).min(next);
                     }
                 }
                 state.limit();
@@ -601,8 +601,8 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
     }
     if !revoked && state.gated() && state.releases.is_empty() && state.pending.is_none() {
         let occupied = state.leases.len();
-        if occupied < state.admissions {
-            if let Some(key) = state
+        if occupied < state.admissions
+            && let Some(key) = state
                 .ranked
                 .iter()
                 .find(|key| {
@@ -610,24 +610,20 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                         && state.observations.get(*key).is_some_and(|obs| obs.hot >= 2)
                 })
                 .cloned()
-            {
-                if let (Some(ctx), Some(next)) =
-                    (state.context.as_ref(), state.next_token.checked_add(1))
-                {
-                    state.next_token = next;
-                    let stamp = ctx.stamp.clone();
-                    let lease =
-                        LeaseToken(format!("{}:{}:{next}", stamp.session.0, stamp.generation));
-                    state.pending = Some((stamp.clone(), key.clone(), lease.clone()));
-                    normal.push(QuotaChange {
-                        unit: key,
-                        stamp,
-                        lease,
-                        quota_us: 10_000,
-                        period_us: 100_000,
-                    });
-                }
-            }
+            && let (Some(ctx), Some(next)) =
+                (state.context.as_ref(), state.next_token.checked_add(1))
+        {
+            state.next_token = next;
+            let stamp = ctx.stamp.clone();
+            let lease = LeaseToken(format!("{}:{}:{next}", stamp.session.0, stamp.generation));
+            state.pending = Some((stamp.clone(), key.clone(), lease.clone()));
+            normal.push(QuotaChange {
+                unit: key,
+                stamp,
+                lease,
+                quota_us: 10_000,
+                period_us: 100_000,
+            });
         }
     }
     let urgent = state

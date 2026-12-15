@@ -681,7 +681,7 @@ fn cache_matches(path: &Path, index: &Index) -> bool {
     } else {
         CACHE_HEADER_COMPLETE
     };
-    if write!(rendered, "{header}\n").is_err()
+    if writeln!(rendered, "{header}").is_err()
         || !same_line(&mut reader, &mut existing, &mut rendered)
     {
         return false;
@@ -885,7 +885,7 @@ mod tests {
     #[test]
     fn empty_doc_paths_keep_recent() {
         let entries: Vec<Entry> = (0..512)
-            .map(|i| entry(&format!("/h/f{i:03}.txt"), false, i as i64))
+            .map(|i| entry(&format!("/h/f{i:03}.txt"), false, i64::from(i)))
             .collect();
         let mut index = Index::new(entries, false);
         index.set_docs(vec!["/h/f511.txt".into()]);

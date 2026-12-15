@@ -238,7 +238,7 @@ pub fn spawn_user_program(command: &mut std::process::Command) -> io::Result<std
 mod tests {
     use super::*;
 
-    /// RealtimeKit's real-time answer wins; the nice rung is asked for only when real-time is refused.
+    /// `RealtimeKit`'s real-time answer wins; the nice rung is asked for only when real-time is refused.
     #[test]
     fn ladder_prefers_realtime_then_high_nice_then_direct() {
         assert_eq!(choose_rung(true, false, false), Rung::Realtime);
@@ -275,7 +275,7 @@ mod tests {
         assert!(!line.contains('\n'));
     }
 
-    /// The kernel encodes RLIMIT_NICE as `20 - nice`: an unlimited or 40-soft limit reaches -20,
+    /// The kernel encodes `RLIMIT_NICE` as `20 - nice`: an unlimited or 40-soft limit reaches -20,
     /// a zero limit cannot go below 20, and a limit of 20 reaches nice 0 only.
     #[test]
     fn nice_floor_follows_rlimit_encoding() {

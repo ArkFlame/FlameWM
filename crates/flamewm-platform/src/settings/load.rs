@@ -144,7 +144,7 @@ mod tests {
     fn corrupt_name_uses_timestamp_and_preserves_extension() {
         let path = Path::new("/home/user/.config/flamewm/settings.toml");
         assert_eq!(
-            corrupt_name(path, 1764200000, 0),
+            corrupt_name(path, 1_764_200_000, 0),
             Some(PathBuf::from(
                 "/home/user/.config/flamewm/settings.corrupt-1764200000.toml"
             ))

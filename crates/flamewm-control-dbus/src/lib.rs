@@ -106,9 +106,11 @@ impl ControlServer {
             let result = handle_call(
                 dispatcher,
                 host,
-                capture_owner,
-                marquee_owner,
-                pending_marquee,
+                CallOwners {
+                    capture_owner,
+                    marquee_owner,
+                    pending_marquee,
+                },
                 resource_status,
                 message,
                 now_ms,
@@ -229,16 +231,26 @@ fn settings_signal_keys(request: &ControlRequest) -> Option<Vec<String>> {
     }
 }
 
+/// Per-connection state owners consulted while handling one bus call.
+struct CallOwners<'a> {
+    capture_owner: &'a RefCell<CaptureOwner>,
+    marquee_owner: &'a RefCell<MarqueeOwner>,
+    pending_marquee: &'a RefCell<std::collections::HashMap<String, Rect>>,
+}
+
 fn handle_call<E: EnginePorts>(
     dispatcher: &Dispatcher,
     host: &mut PlatformHost<E>,
-    capture_owner: &RefCell<CaptureOwner>,
-    marquee_owner: &RefCell<MarqueeOwner>,
-    pending_marquee: &RefCell<std::collections::HashMap<String, Rect>>,
+    owners: CallOwners<'_>,
     resource_status: Option<&StatusPublisher>,
     message: &Message,
     now_ms: u64,
 ) -> FlameResult<(Option<Message>, Vec<ControlSignal>)> {
+    let CallOwners {
+        capture_owner,
+        marquee_owner,
+        pending_marquee,
+    } = owners;
     let interface = message
         .interface()
         .ok_or_else(|| FlameError::invalid("missing interface"))?
@@ -567,7 +579,7 @@ fn is_snapshot_signal(signal: &ControlSignal) -> bool {
 /// System, weather and shortcuts carry a revision that moves exactly when their content changes, so
 /// a repeated revision is dropped before encoding. A no-op shortcut mutation commits nothing and
 /// keeps its revision, so it publishes nothing. `TopologyChanged` carries only the display
-/// compare-and-swap generation derived from the RandR config timestamp, not the display service's
+/// compare-and-swap generation derived from the `RandR` config timestamp, not the display service's
 /// strict content revision, so an equal generation does not prove equal topology (timestamp
 /// granularity); the signal has no other payload to compare, so it is always forwarded like the
 /// other legacy revision signals. The authoritative topology payload is `DisplaysSnapshotChanged`,
@@ -607,6 +619,15 @@ fn is_snapshot_signal(signal: &ControlSignal) -> bool {
 ///
 /// State lives per connection and is cleared on every `NameOwnerChanged`, so a fresh connection and
 /// any new or replaced subscriber receive their first snapshot.
+/// Tri-state cache for the last `ResourceStatusChanged` verdict: `Set(None)` is a published
+/// unavailable status, distinct from `Unset` (nothing written yet).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ResourceVerdict {
+    #[default]
+    Unset,
+    Set(Option<bool>),
+}
+
 #[derive(Debug, Default, Clone)]
 struct PublishedState {
     panels: Option<u64>,
@@ -620,8 +641,8 @@ struct PublishedState {
     windows: Option<ControlSignal>,
     workspaces: Option<ControlSignal>,
     displays: Option<ControlSignal>,
-    /// Last `ResourceStatusChanged` verdict written; the outer `Some` means one was written.
-    resource: Option<Option<bool>>,
+    /// Last `ResourceStatusChanged` verdict written; `Unset` until one was sent.
+    resource: ResourceVerdict,
 }
 
 impl PublishedState {
@@ -648,7 +669,7 @@ impl PublishedState {
             }
             ControlSignal::DisplaysSnapshotChanged { .. } => self.displays.as_ref() == Some(signal),
             ControlSignal::ResourceStatusChanged { fullscreen_active } => {
-                self.resource == Some(*fullscreen_active)
+                self.resource == ResourceVerdict::Set(*fullscreen_active)
             }
             _ => false,
         }
@@ -678,7 +699,7 @@ impl PublishedState {
             }
             signal @ ControlSignal::DisplaysSnapshotChanged { .. } => self.displays = Some(signal),
             ControlSignal::ResourceStatusChanged { fullscreen_active } => {
-                self.resource = Some(fullscreen_active);
+                self.resource = ResourceVerdict::Set(fullscreen_active);
             }
             _ => {}
         }

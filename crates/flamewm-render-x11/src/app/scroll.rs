@@ -301,7 +301,7 @@ fn build_clipped(
     interaction: Interaction,
     scratch: &mut PaintScratch,
     mut out: Vec<PaintCommand>,
-    mut spans: Option<&mut Vec<PaintSpan>>,
+    spans: Option<&mut Vec<PaintSpan>>,
     mut paint_run: impl FnMut(&mut LayoutResult, &[u32], &mut Vec<PaintCommand>),
 ) -> Vec<PaintCommand> {
     let any_clip = clip_chains(document, layout, interaction, scratch);
@@ -328,7 +328,7 @@ fn build_clipped(
         if !any_clip {
             paint_run(layout, order.as_slice(), &mut out);
         } else {
-            if let Some(spans) = spans.as_deref_mut() {
+            if let Some(spans) = spans {
                 spans.clear();
             }
             let mut start = 0;

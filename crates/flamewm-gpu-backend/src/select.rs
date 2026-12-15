@@ -344,7 +344,7 @@ mod tests {
         );
         assert_eq!(selection.active, BackendKind::Vulkan);
         assert!(!selection.fell_back());
-        assert!(reasons(&selection).is_empty());
+        assert_eq!(reasons(&selection), Vec::<String>::new());
         assert_eq!(selection.capabilities.kind, BackendKind::Vulkan);
     }
 

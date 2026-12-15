@@ -720,10 +720,10 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
         let mut entry = dict.recurse(ArgType::DictEntry)?;
         let name = entry.get::<&str>();
         entry.next();
-        if let Some(name) = name.filter(|name| refresh.covers(name)) {
-            if let Some(value) = entry.get::<MessageItem>() {
-                props.insert(name.to_owned(), prop_value(name, &value));
-            }
+        if let Some(name) = name.filter(|name| refresh.covers(name))
+            && let Some(value) = entry.get::<MessageItem>()
+        {
+            props.insert(name.to_owned(), prop_value(name, &value));
         }
         dict.next();
     }

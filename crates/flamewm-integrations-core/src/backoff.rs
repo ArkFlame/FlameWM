@@ -139,9 +139,8 @@ mod tests {
     fn new_interest_restarts_the_schedule_after_a_park() {
         let mut retry = InterestGatedRetry::default();
         retry.set_interest(true);
-        for _ in 0..3 {
-            retry.next_delay_ms();
-        }
+        let delays: Vec<Option<u64>> = (0..3).map(|_| retry.next_delay_ms()).collect();
+        assert_eq!(delays, [Some(0), Some(5_000), Some(10_000)]);
         retry.set_interest(false);
         retry.set_interest(true);
         assert_eq!(retry.next_delay_ms(), Some(0));
@@ -152,9 +151,8 @@ mod tests {
     fn successful_connection_resets_the_backoff_while_interested() {
         let mut retry = InterestGatedRetry::default();
         retry.set_interest(true);
-        for _ in 0..4 {
-            retry.next_delay_ms();
-        }
+        let delays: Vec<Option<u64>> = (0..4).map(|_| retry.next_delay_ms()).collect();
+        assert_eq!(delays, [Some(0), Some(5_000), Some(10_000), Some(20_000)]);
         retry.on_connected();
         assert_eq!(retry.next_delay_ms(), Some(5_000));
     }

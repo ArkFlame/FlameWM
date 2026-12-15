@@ -381,7 +381,7 @@ mod tests {
     }
 
     fn probes() -> usize {
-        WHEEL_COUNT_PROBES.with(|probes| probes.get())
+        WHEEL_COUNT_PROBES.with(std::cell::Cell::get)
     }
 
     #[test]

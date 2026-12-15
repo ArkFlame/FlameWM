@@ -148,7 +148,7 @@ fn stage_entries(source: &Path, dest: &Path) {
             )
         }));
     }
-    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    entries.sort_by_key(|a| a.file_name());
     for entry in entries {
         let path = entry.path();
         // `file_type` does not follow symlinks, so a symlink to a

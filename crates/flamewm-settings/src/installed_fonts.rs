@@ -171,9 +171,9 @@ fn canonical_roots(dot_fonts: Option<PathBuf>, local: Option<PathBuf>) -> Canoni
 
 /// Group of a font file: `~/.fonts`, `~/.local/share/fonts` (or `XDG_DATA_HOME/fonts`), otherwise System.
 /// A user root that aliases a system seed (e.g. `XDG_DATA_HOME=/usr/share`) is dropped by the canonical
-/// dedup in `font_directories` in favour of the seed, so its files stay System rather than LocalShare.
+/// dedup in `font_directories` in favour of the seed, so its files stay System rather than `LocalShare`.
 /// The lexical seed check alone missed aliases spelled through a symlink or `..`: the local root then
-/// grouped system faces as LocalShare, and an `fc-list` path spelled canonically missed a local root
+/// grouped system faces as `LocalShare`, and an `fc-list` path spelled canonically missed a local root
 /// spelled through a symlinked prefix. Folder-scan paths keep the retained seed spelling and already
 /// matched lexically, so only the alias spellings need the canonical comparison below.
 pub(crate) fn group_for_path(
@@ -339,23 +339,20 @@ fn canonical_any(path: &Path) -> PathBuf {
     }
     let mut resolved = if path.is_absolute() {
         PathBuf::from("/")
+    } else if let Ok(current_dir) = std::env::current_dir() {
+        current_dir
     } else {
-        match std::env::current_dir() {
-            Ok(current_dir) => current_dir,
-            Err(_) => {
-                let mut key = PathBuf::new();
-                for component in path.components() {
-                    match component {
-                        Component::CurDir => {}
-                        Component::ParentDir => key.push(".."),
-                        Component::Normal(name) => key.push(name),
-                        Component::RootDir => key.push("/"),
-                        Component::Prefix(prefix) => key.push(prefix.as_os_str()),
-                    }
-                }
-                return key;
+        let mut key = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => key.push(".."),
+                Component::Normal(name) => key.push(name),
+                Component::RootDir => key.push("/"),
+                Component::Prefix(prefix) => key.push(prefix.as_os_str()),
             }
         }
+        return key;
     };
     apply(&mut resolved, path);
     resolved

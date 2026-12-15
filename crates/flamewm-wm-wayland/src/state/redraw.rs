@@ -509,10 +509,10 @@ impl State {
     /// source callback clears the gate before it dispatches, so a request raised during dispatch
     /// writes again. A closed source only reports an error, which is nothing the compositor can act on.
     fn ping_drm(&self) {
-        if let Some(waker) = self.drm_waker.as_ref() {
-            if DRM_PING_GATE.request() {
-                let () = waker.borrow_mut().ping();
-            }
+        if let Some(waker) = self.drm_waker.as_ref()
+            && DRM_PING_GATE.request()
+        {
+            let () = waker.borrow_mut().ping();
         }
     }
 
@@ -688,7 +688,7 @@ impl State {
                 }
                 (PixelScene::Clean, Some(window)) => PixelScene::Pixels(window),
                 _ => PixelScene::Mixed,
-            })
+            });
         });
     }
 
@@ -1372,9 +1372,8 @@ impl ScrubClock {
 
     /// True when a full build is owed: never built, forced, or the scrub interval has elapsed.
     pub(crate) fn scrub_due(&self, now: std::time::Instant) -> bool {
-        self.last_full.map_or(true, |last| {
-            now.saturating_duration_since(last) >= FAST_PATH_SCRUB
-        })
+        self.last_full
+            .is_none_or(|last| now.saturating_duration_since(last) >= FAST_PATH_SCRUB)
     }
 }
 

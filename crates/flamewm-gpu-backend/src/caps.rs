@@ -177,7 +177,7 @@ pub enum SyncSupport {
     None,
     /// The kernel's implicit fences only.
     Implicit,
-    /// Explicit sync through sync_file fds.
+    /// Explicit sync through `sync_file` fds.
     ExplicitSyncFd,
     /// Explicit sync through timeline syncobjs.
     ExplicitTimeline,
@@ -346,7 +346,7 @@ mod tests {
         table.insert(1, 3);
         table.insert(1, 9);
         assert_eq!(table.modifiers(1), vec![3, 9]);
-        assert!(table.modifiers(2).is_empty());
+        assert_eq!(table.modifiers(2), Vec::<u64>::new());
     }
 
     #[test]

@@ -1254,12 +1254,11 @@ impl State {
     /// toplevel's surface is borrowed in place; only the X11 path, whose accessor returns an owned
     /// surface, clones. Same surface choice as `window_wl_surface`: toplevel first, then X11.
     fn drawn_surface_size_of(&self, id: WindowId) -> Option<(i32, i32)> {
-        match self.toplevel(id) {
-            Some(top) => crate::render::drawn_surface_size(top.wl_surface()),
-            None => {
-                let surface = self.x11_window(id)?.wl_surface()?;
-                crate::render::drawn_surface_size(&surface)
-            }
+        if let Some(top) = self.toplevel(id) {
+            crate::render::drawn_surface_size(top.wl_surface())
+        } else {
+            let surface = self.x11_window(id)?.wl_surface()?;
+            crate::render::drawn_surface_size(&surface)
         }
     }
 
@@ -1306,16 +1305,9 @@ impl State {
     }
 
     /// Letterbox bars of a fitted fullscreen window, as integer logical rects, for render to paint
-    /// solid black. Empty for every window that is not letterboxed.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn window_letterbox_bars(&self, id: WindowId) -> Vec<(i32, i32, i32, i32)> {
-        let mut bars = Vec::new();
-        self.window_letterbox_bars_into(id, &mut bars);
-        bars
-    }
-
-    /// [`Self::window_letterbox_bars`] into a caller-owned buffer, which is cleared first. Per-frame
-    /// callers keep one buffer and avoid the allocation in the steady state.
+    /// solid black. Empty for every window that is not letterboxed. Written into a caller-owned
+    /// buffer, which is cleared first: per-frame callers keep one buffer and avoid the allocation
+    /// in the steady state.
     pub fn window_letterbox_bars_into(&self, id: WindowId, out: &mut Vec<(i32, i32, i32, i32)>) {
         out.clear();
         let Some(fit) = self.window_fit(id) else {

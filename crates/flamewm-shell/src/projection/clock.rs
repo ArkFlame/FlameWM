@@ -56,7 +56,7 @@ thread_local! {
 }
 
 fn clock_text_key(now: DateTime<Local>, display: ClockDisplay) -> ClockTextKey {
-    use chrono::{Offset as _, Timelike as _};
+    use chrono::Timelike as _;
     ClockTextKey {
         date: now.date_naive(),
         hour: now.hour(),

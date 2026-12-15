@@ -2,7 +2,7 @@
 //!
 //! A pod is `u32 size`, `u32 type`, then `size` bytes of body, padded with zeros so the
 //! next pod starts on an 8-byte boundary. Integers use host byte order, as the native
-//! PipeWire protocol does. Compound pods (struct, object, choice) carry child pods in
+//! `PipeWire` protocol does. Compound pods (struct, object, choice) carry child pods in
 //! their body; a choice stores one child header followed by bare child bodies.
 
 /// SPA type ids (`enum spa_type`).
@@ -63,18 +63,22 @@ pub struct PodBuilder {
 }
 
 impl PodBuilder {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
+    #[must_use]
     pub fn finish(self) -> Vec<u8> {
         self.buf
     }
@@ -144,7 +148,7 @@ impl PodBuilder {
         self.scalar(TYPE_FRACTION, &body);
     }
 
-    /// A file descriptor is sent as an index into the message's SCM_RIGHTS array.
+    /// A file descriptor is sent as an index into the message's `SCM_RIGHTS` array.
     pub fn fd_index(&mut self, index: i64) {
         self.scalar(TYPE_FD, &index.to_ne_bytes());
     }

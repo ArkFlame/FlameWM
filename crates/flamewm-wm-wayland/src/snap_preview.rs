@@ -574,11 +574,11 @@ mod tests {
         let mut preview = SnapPreview::default();
         assert!(preview.show(FRAME));
         assert!(preview.hide());
-        assert!(preview.pieces().is_empty());
+        assert_eq!(preview.pieces(), [] as [(i32, i32, i32, i32); 0]);
         assert!(preview.show(FRAME));
         assert_eq!(preview.paint.rasters, 1);
         assert!(preview.hide());
-        assert!(preview.set_accent(0x123456));
+        assert!(preview.set_accent(0x0012_3456));
         assert!(preview.show(FRAME));
         assert_eq!(preview.paint.rasters, 2);
     }
@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn an_unchanged_outline_has_no_stroke_damage() {
         let ring = [(0, 0, 10, 2), (0, 8, 10, 2), (0, 2, 2, 6), (8, 2, 2, 6)];
-        assert!(stroke_damage(&ring, &ring).is_empty());
+        assert_eq!(stroke_damage(&ring, &ring), [] as [(i32, i32, i32, i32); 0]);
     }
 
     #[test]
@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(alpha(150, 100), 0, "fill stays transparent");
         let mut paint = RingPaint::default();
         paint.set(ring_style(0x003d_aee9), 0, 200);
-        assert!(paint.rects((0, 0)).is_empty());
+        assert_eq!(paint.rects((0, 0)), [] as [(i32, i32, i32, i32); 0]);
         assert!(paint.layout.is_none());
     }
 
@@ -897,11 +897,17 @@ mod tests {
                 ring_pieces(style, w, h, (7, 9)),
                 "{w}x{h}: one source of ring geometry"
             );
-            assert!(!paint.rects((7, 9)).is_empty());
+            assert_ne!(paint.rects((7, 9)), [] as [(i32, i32, i32, i32); 0]);
         }
         assert!(paint.layout.is_none(), "the last frame took the exact path");
-        assert!(ring_pieces(style, 0, 20, (0, 0)).is_empty());
-        assert!(ring_pieces(style, 30, MAX_SIDE + 1, (0, 0)).is_empty());
+        assert_eq!(
+            ring_pieces(style, 0, 20, (0, 0)),
+            [] as [(i32, i32, i32, i32); 0]
+        );
+        assert_eq!(
+            ring_pieces(style, 30, MAX_SIDE + 1, (0, 0)),
+            [] as [(i32, i32, i32, i32); 0]
+        );
     }
 
     #[test]
@@ -919,7 +925,10 @@ mod tests {
             stroke_damage(&before, &preview.pieces())
         );
         assert_symmetric_difference(&before, &preview.pieces());
-        assert!(!preview.damage_since(&before).is_empty());
+        assert_ne!(
+            preview.damage_since(&before),
+            [] as [(i32, i32, i32, i32); 0]
+        );
     }
 
     #[test]
@@ -966,7 +975,10 @@ mod tests {
         preview.show(FRAME);
         let before = preview.pieces();
         assert!(!preview.show(FRAME));
-        assert!(preview.damage_since(&before).is_empty());
+        assert_eq!(
+            preview.damage_since(&before),
+            [] as [(i32, i32, i32, i32); 0]
+        );
     }
 
     /// A one-pixel move changes exactly the stroke pixels that differ, and the damage buffer agrees

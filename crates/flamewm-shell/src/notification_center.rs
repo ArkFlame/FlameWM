@@ -527,7 +527,7 @@ fn project(
             }
             // The row wrapper is toggled as a whole: a leaf button hidden under a visible row
             // is not repainted by the document, so the wrapper carries the transition.
-            let state = item.map_or_else(ActionState::default, |item| actions(item));
+            let state = item.map_or_else(ActionState::default, &actions);
             out.push(visible(item_ids.actions.as_str(), state.action_count() > 0));
             for (action_slot, action_id) in item_ids.action.iter().enumerate() {
                 let action = item.and_then(|item| visible_action(item, state, action_slot));

@@ -551,7 +551,7 @@ impl ShellLoop {
                     self.route_launcher_hover(runtime, slot)?;
                 }
                 ActionPhase::Hover => self.route_launcher_leave(runtime)?,
-                _ => {}
+                ActionPhase::Motion => {}
             }
             return Ok(());
         }

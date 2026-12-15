@@ -135,7 +135,7 @@ impl RecentsSaver {
             inner = self
                 .saved
                 .wait(inner)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -150,7 +150,7 @@ impl RecentsSaver {
                     inner = self
                         .ready
                         .wait(inner)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
             // A panicking save must not kill the worker: `flush_pending`

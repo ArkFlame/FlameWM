@@ -691,7 +691,7 @@ fn arm_logind_bus_timer(
     let timer_shared = shared.clone();
     handle.insert_source(
         smithay::reexports::calloop::timer::Timer::from_duration(wait),
-        move |_, _, state| {
+        move |_, (), state| {
             dispatch_logind_bus(state, &timer_drm, &timer_handle, &timer_shared);
             let session = timer_drm.borrow().session.clone();
             if let Some(error) = session.bus_error() {
@@ -724,15 +724,14 @@ fn arm_logind_bus_timer(
                         }
                     }
                 }
-                None => match session.next_reconnect_wait() {
-                    Some(wait) => {
+                None => {
+                    if let Some(wait) = session.next_reconnect_wait() {
                         smithay::reexports::calloop::timer::TimeoutAction::ToDuration(wait)
-                    }
-                    None => {
+                    } else {
                         eprintln!("flamewm-wayland: logind bus watch removed detail=bus_no_descriptor");
                         smithay::reexports::calloop::timer::TimeoutAction::Drop
                     }
-                },
+                }
             }
         },
     )?;
@@ -853,7 +852,7 @@ fn dispatch_logind_bus(
                             );
                             let inserted = handle.insert_source(
                                 smithay::reexports::calloop::timer::Timer::from_duration(SLEEP_LOCK_POLL),
-                                move |_, _, state| {
+                                move |_, (), state| {
                                     // A Resumed (or a newer Prepare) since arming makes this hold stale: drop it.
                                     if !sleep_generation_current(generation, gen_t.get()) {
                                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
@@ -1045,7 +1044,7 @@ fn arm_lock_relaunch_timer(
     let shared = Rc::clone(relaunch);
     let inserted = loop_handle.insert_source(
         smithay::reexports::calloop::timer::Timer::from_duration(LOCK_RELAUNCH_POLL),
-        move |_, _, state| poll_lock_relaunch(&shared, state),
+        move |_, (), state| poll_lock_relaunch(&shared, state),
     );
     if let Err(error) = inserted {
         relaunch.borrow_mut().timer_armed = false;
@@ -1061,7 +1060,11 @@ fn poll_lock_relaunch(
 ) -> smithay::reexports::calloop::timer::TimeoutAction {
     use smithay::reexports::calloop::timer::TimeoutAction;
     let mut r = relaunch.borrow_mut();
-    let Some(exited_now) = r.handle.as_ref().map(|h| h.take_exited()) else {
+    let Some(exited_now) = r
+        .handle
+        .as_ref()
+        .map(crate::session_lock::LockSpawnHandle::take_exited)
+    else {
         r.timer_armed = false;
         return TimeoutAction::Drop;
     };

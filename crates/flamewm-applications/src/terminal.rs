@@ -335,7 +335,7 @@ fn cached_resolve_terminal(
     guard.stamps = stamps;
     guard.candidate = candidate;
     guard.checked = Some(Instant::now());
-    guard.resolved = resolved.clone();
+    guard.resolved.clone_from(&resolved);
     guard.forced_stale = false;
     resolved
 }
@@ -645,6 +645,7 @@ mod tests {
 
     #[test]
     fn chmod_on_resolved_candidate_forces_re_resolution() {
+        use std::os::unix::fs::PermissionsExt;
         let _guard = CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -659,7 +660,6 @@ mod tests {
         assert_eq!(first.as_deref(), Some(FLAMEWM_TERMINAL));
         assert_eq!(calls(), 1);
 
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o644))
             .expect("chmod -x");
         terminal_cache().force_stale();

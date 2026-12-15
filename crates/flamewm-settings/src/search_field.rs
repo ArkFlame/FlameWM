@@ -401,7 +401,7 @@ mod tests {
         let mut query = "disp".to_owned();
         let mut focused = true;
         assert!(!apply_search_keys(&mut query, &mut focused, "\u{1b}"));
-        assert!(query.is_empty());
+        assert_eq!(query, "");
         assert!(!focused);
     }
 

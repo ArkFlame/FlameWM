@@ -1115,7 +1115,7 @@ fn run() -> Result<(), String> {
         .name("flamewm-explorer-thumbs".into())
         .spawn(move || {
             flamewm_integrations_linux::background::lower_current_thread();
-            thumb_worker(thumb_jobs, thumb_results, thumb_wake)
+            thumb_worker(thumb_jobs, thumb_results, thumb_wake);
         })
         .map_err(|e| e.to_string())?;
     // Background threads (search, watcher, recursive size) wake the UI through the same socket.
@@ -1351,7 +1351,7 @@ fn run() -> Result<(), String> {
                     ..
                 }) => app.ark_drop(service.clone(), path.clone()),
                 UiControllerEvent::Drag(UiDragEvent::Drop { paths, x, y, .. }) => {
-                    app.external_drop(paths.clone(), *x, *y)
+                    app.external_drop(paths.clone(), *x, *y);
                 }
                 // Enter/over/leave do not change the list layout.
                 UiControllerEvent::Drag(_) => {}

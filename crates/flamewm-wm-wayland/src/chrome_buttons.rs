@@ -157,7 +157,8 @@ fn paint_disk(
 /// only on the edge length, and every repaint of a hovered control asks for the same one again.
 fn disk_coverage(edge: u32) -> std::sync::Arc<[u8]> {
     use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(u32, Arc<[u8]>)>>> = OnceLock::new();
+    type DiskCache = OnceLock<Mutex<Option<(u32, Arc<[u8]>)>>>;
+    static CACHE: DiskCache = OnceLock::new();
     let Ok(mut cache) = CACHE.get_or_init(Default::default).lock() else {
         return Arc::from(hover_disk_coverage(edge));
     };
@@ -311,7 +312,7 @@ mod tests {
 
     #[test]
     fn glyph_colors_are_deduplicated_and_cover_the_close_glyph() {
-        let ink = flamewm_skin::palette::ink_palette_on(flamewm_skin::palette::Rgb(0x202020));
+        let ink = flamewm_skin::palette::ink_palette_on(flamewm_skin::palette::Rgb(0x0020_2020));
         let colors = glyph_colors_for(ink);
         assert!(
             colors.len() <= 3,
@@ -498,7 +499,7 @@ mod tests {
             glyph_origin(cell.0, cell.1 - cell.0, edge),
             glyph_origin(0, h as i32, edge),
         );
-        paint_disk(&mut pixels, W, h, origin, edge, 0xffffff, 255);
+        paint_disk(&mut pixels, W, h, origin, edge, 0x00ff_ffff, 255);
         pixels
     }
 

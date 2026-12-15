@@ -382,7 +382,7 @@ pub fn root_geometry() -> Result<(u32, u32), String> {
     flamewm_render_x11::root_geometry()
 }
 
-/// Whether an action is a pointer motion one X batch may coalesce. XDnD drag samples are motions
+/// Whether an action is a pointer motion one X batch may coalesce. `XDnD` drag samples are motions
 /// too, but each is a protocol step the owner must see in order, so they bypass the slot. Wheel
 /// ticks are motions too, but their `dx,dy` payload is a relative delta: merging two ticks would
 /// drop a scroll step, so every tick is delivered.

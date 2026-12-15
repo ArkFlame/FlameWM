@@ -203,10 +203,7 @@ impl NetworkManagerProvider {
                 self.check_wifi_profile_action(generation, &profile_path)?;
                 self.queue(
                     profile_call(&profile_path, DELETE)?,
-                    PendingRequest::ForgetProfile {
-                        generation,
-                        profile: profile_path,
-                    },
+                    PendingRequest::ForgetProfile { generation },
                 )
             }
             SystemAction::SetWifiProfileAutoconnect {

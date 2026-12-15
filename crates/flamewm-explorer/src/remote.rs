@@ -31,7 +31,7 @@ pub trait RemoteOps {
     /// Resolve the remote home directory. No explorer caller resolves home yet; implementations
     /// that support it must honour their cancel token (see [`RemoteOps::cancel`]).
     #[allow(dead_code)]
-    fn home(&self, url: &Url) -> Result<Url, Error> {
+    fn home(&self, _url: &Url) -> Result<Url, Error> {
         Err(Error::UnsupportedProtocol("home"))
     }
     /// Starts a download; the receiver ends with `TransferEvent::Done` or `Failed`.
@@ -87,6 +87,7 @@ pub struct CancellableRemoteOps {
 
 #[allow(dead_code)]
 impl CancellableRemoteOps {
+    #[must_use]
     pub fn new(fs: RemoteFs) -> Self {
         Self {
             fs,
@@ -100,7 +101,9 @@ impl CancellableRemoteOps {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RemoteCancel> {
-        self.cancel.lock().unwrap_or_else(|e| e.into_inner())
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Fetch the host key for the trust dialog under the current token (see [`RemoteOps::cancel`]).

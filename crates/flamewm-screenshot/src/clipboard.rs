@@ -19,7 +19,7 @@ use x11rb::rust_connection::RustConnection;
 const READY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Poll cap used when nothing in the wait can wake the poll for the state being
 /// sampled: without a pidfd the child's exit is sampled on this tick, and without
-/// XFixes no selection-ownership event is subscribed, so a claim can only be found
+/// `XFixes` no selection-ownership event is subscribed, so a claim can only be found
 /// by re-reading the owner on this tick.
 const NO_PIDFD_TICK: Duration = Duration::from_millis(10);
 const EXITED: &str = "clipboard owner exited before claiming selection";
@@ -97,7 +97,7 @@ fn readiness(owner: Option<Window>, previous: Window, child_exited: bool) -> Rea
     }
 }
 
-/// XFixes `SelectionNotify` names the new owner. Only a real ownership change counts; a clear
+/// `XFixes` `SelectionNotify` names the new owner. Only a real ownership change counts; a clear
 /// or a client/window close carries no owner and must not be mistaken for readiness.
 fn owner_change(event: &Event, selection: Atom) -> Option<Window> {
     match event {
@@ -121,7 +121,7 @@ fn deadline_remaining(deadline: Instant) -> Result<Duration, String> {
 
 /// Blocks on the X socket and the child's pidfd instead of sleeping and re-polling the
 /// owner. The pidfd wakes us at once when the helper exits; the caller caps the wait
-/// when neither the pidfd nor an XFixes event can wake us for the sampled state.
+/// when neither the pidfd nor an `XFixes` event can wake us for the sampled state.
 fn wait_fds(
     conn: &RustConnection,
     pidfd: Option<&OwnedFd>,
@@ -139,9 +139,9 @@ fn wait_fds(
     }
 }
 
-/// Event-driven wait. With XFixes the only roundtrips are the one initial owner read and
+/// Event-driven wait. With `XFixes` the only roundtrips are the one initial owner read and
 /// the one-time watch setup; every later wake comes from a selection-change event or the
-/// child's pidfd. Without XFixes nothing is subscribed (no XFixes input, and no core
+/// child's pidfd. Without `XFixes` nothing is subscribed (no `XFixes` input, and no core
 /// root event mask is selected), so no ownership event can wake this connection: the
 /// fd wait is capped at `NO_PIDFD_TICK` and each wake re-reads the owner, bounding
 /// claim detection to one tick instead of letting a present pidfd (which only reports

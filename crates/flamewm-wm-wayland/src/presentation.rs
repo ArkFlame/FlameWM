@@ -2,7 +2,7 @@
 //!
 //! Spaces, in forward order:
 //! - [`BufferPx`]: raw buffer pixels as committed.
-//! - [`SurfaceLogical`]: the wl_surface space. Buffer scale and buffer transform are applied, the
+//! - [`SurfaceLogical`]: the `wl_surface` space. Buffer scale and buffer transform are applied, the
 //!   same way smithay's `Size<Buffer>::to_logical` and `Point<Buffer>::to_logical` apply them
 //!   (integer-divided size, inverse transform for points). The viewport `src` crops in this space.
 //! - [`ClientUnits`]: the space clients address (surface-local positions, lock cursor hints, X11
@@ -52,7 +52,7 @@ pub fn bump_presentation_generation() -> u64 {
 /// Raw buffer pixels as committed by the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferPx {}
-/// The wl_surface coordinate space (buffer scale and transform applied).
+/// The `wl_surface` coordinate space (buffer scale and transform applied).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceLogical {}
 /// Client-addressed units: the viewport destination space.
@@ -357,10 +357,10 @@ impl Placement {
         if !(finite_nonzero(stretch.0) && finite_nonzero(stretch.1)) {
             return Err("placement stretch must be finite and nonzero");
         }
-        if let Some(b) = bounds {
-            if !(positive(b.w) && positive(b.h)) {
-                return Err("placement bounds must be positive");
-            }
+        if let Some(b) = bounds
+            && !(positive(b.w) && positive(b.h))
+        {
+            return Err("placement bounds must be positive");
         }
         Ok(Self {
             origin,
@@ -406,14 +406,14 @@ impl Placement {
         c.x >= 0.0 && c.y >= 0.0 && c.x < b.w && c.y < b.h
     }
 
-    pub fn to_global(&self, c: Point<ClientUnits>) -> Point<GlobalLogical> {
+    pub fn to_global(self, c: Point<ClientUnits>) -> Point<GlobalLogical> {
         Point::new(
             self.origin.x + c.x * self.stretch.0,
             self.origin.y + c.y * self.stretch.1,
         )
     }
 
-    pub fn to_client(&self, g: Point<GlobalLogical>) -> Point<ClientUnits> {
+    pub fn to_client(self, g: Point<GlobalLogical>) -> Point<ClientUnits> {
         Point::new(
             (g.x - self.origin.x) / self.stretch.0,
             (g.y - self.origin.y) / self.stretch.1,
@@ -471,7 +471,7 @@ impl OutputSpec {
         })
     }
 
-    fn to_physical(&self) -> Result<Affine<OutputLocal, OutputPhysical>, &'static str> {
+    fn to_physical(self) -> Result<Affine<OutputLocal, OutputPhysical>, &'static str> {
         let (dw, dh) = self.desktop_px()?;
         let t = transform_matrix(self.transform, dw, dh);
         Affine::new(scale_before(t, self.scale))
@@ -589,11 +589,11 @@ impl Presentation {
         self.client_origin_physical
     }
 
-    pub fn to_output(&self, p: Point<SurfaceLogical>) -> Point<OutputPhysical> {
+    pub fn to_output(self, p: Point<SurfaceLogical>) -> Point<OutputPhysical> {
         self.forward.apply(p)
     }
 
-    pub fn to_surface(&self, p: Point<OutputPhysical>) -> Point<SurfaceLogical> {
+    pub fn to_surface(self, p: Point<OutputPhysical>) -> Point<SurfaceLogical> {
         self.inverse.apply(p)
     }
 
@@ -601,10 +601,10 @@ impl Presentation {
     /// outside a bounded (fullscreen) client area, that is in letterbox bars.
     pub fn pick(&self, global: Point<GlobalLogical>) -> Option<Point<SurfaceLogical>> {
         let c = self.global_to_client.apply(global);
-        if let Some(b) = self.bounds {
-            if !(c.x >= 0.0 && c.y >= 0.0 && c.x < b.w && c.y < b.h) {
-                return None;
-            }
+        if let Some(b) = self.bounds
+            && !(c.x >= 0.0 && c.y >= 0.0 && c.x < b.w && c.y < b.h)
+        {
+            return None;
         }
         Some(self.client_to_surface.apply(c))
     }
@@ -1011,9 +1011,9 @@ mod tests {
         assert_eq!(checked_i32(f64::NAN), None);
         assert_eq!(checked_i32(f64::INFINITY), None);
         assert_eq!(checked_i32(3.0e9), None);
-        assert_eq!(checked_i32(-2147483648.0), Some(i32::MIN));
-        assert_eq!(checked_i32(2147483647.4), Some(i32::MAX));
-        assert_eq!(checked_i32(2147483647.6), None);
+        assert_eq!(checked_i32(-2_147_483_648.0), Some(i32::MIN));
+        assert_eq!(checked_i32(2_147_483_647.4), Some(i32::MAX));
+        assert_eq!(checked_i32(2_147_483_647.6), None);
     }
 
     #[test]

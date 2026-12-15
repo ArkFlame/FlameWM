@@ -35,9 +35,7 @@ pub const NETWORK_VIEWPORT_HEIGHT: u32 = 140;
 /// popover): the partially visible bottom row is included, then the window is
 /// capped at [`NETWORK_SLOT_COUNT`]. With 140 / 50 this is 3.
 pub const NETWORK_VISIBLE_ROWS: usize = {
-    // `div_ceil` arithmetic spelled out: const evaluation must not depend on
-    // the const-stability of `u32::div_ceil`.
-    let rows = ((NETWORK_VIEWPORT_HEIGHT + NETWORK_ROW_PITCH - 1) / NETWORK_ROW_PITCH) as usize;
+    let rows = NETWORK_VIEWPORT_HEIGHT.div_ceil(NETWORK_ROW_PITCH) as usize;
     if rows < NETWORK_SLOT_COUNT {
         rows
     } else {
@@ -110,11 +108,7 @@ fn label_or_hidden(label: &str) -> &str {
     }
 }
 
-fn visible_row(
-    slot: usize,
-    network: &NetworkSnapshot,
-    access_point: &NetworkAccessPointSnapshot,
-) -> NetworkRowView {
+fn visible_row(slot: usize, access_point: &NetworkAccessPointSnapshot) -> NetworkRowView {
     NetworkRowView {
         slot,
         path: access_point.path.clone(),
@@ -163,7 +157,7 @@ pub fn project_visible_rows(
                     .min(NETWORK_SLOT_COUNT),
             )
             .enumerate()
-            .map(|(slot, access_point)| visible_row(slot, network, access_point))
+            .map(|(slot, access_point)| visible_row(slot, access_point))
             .collect();
     }
     // A non-empty needle makes `matches_needle` lowercase (allocate) every
@@ -191,7 +185,7 @@ pub fn project_visible_rows(
                 .min(NETWORK_SLOT_COUNT),
         )
         .enumerate()
-        .map(|(slot, access_point)| visible_row(slot, network, access_point))
+        .map(|(slot, access_point)| visible_row(slot, access_point))
         .collect()
 }
 
@@ -211,7 +205,10 @@ pub fn project_visible_rows(
 /// (paged rows, per-AP `interface`, pending-secret state).
 /// Use `StatusViews::from_snapshot_gated(snapshot).network` instead.
 #[must_use]
-#[deprecated = "use StatusViews::from_snapshot_gated(snapshot).network"]
+#[deprecated(
+    since = "0.2.48",
+    note = "use StatusViews::from_snapshot_gated(snapshot).network"
+)]
 pub fn project(snapshot: &SystemSnapshot) -> NetworkView {
     apply(
         flamewm_shell_core::StatusViews::from_snapshot(snapshot).network,
@@ -273,7 +270,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
         .find(|access_point| access_point.path == network.active_access_point_path)
     {
         Some(access_point) => {
-            let mut row = visible_row(0, network, access_point);
+            let mut row = visible_row(0, access_point);
             row.connected = true;
             row
         }
@@ -325,7 +322,7 @@ pub fn popover_view(snapshot: &SystemSnapshot) -> Option<NetworkPopoverView> {
         .skip(page * NETWORK_SLOT_COUNT)
         .take(NETWORK_SLOT_COUNT)
         .enumerate()
-        .map(|(slot, access_point)| visible_row(slot, network, access_point))
+        .map(|(slot, access_point)| visible_row(slot, access_point))
         .collect();
     Some(NetworkPopoverView {
         connected_label: popover.details.clone(),
@@ -427,16 +424,16 @@ mod tests {
     fn availability_matrix_unknown_visible_disabled_available_enabled_unavailable_hidden() {
         let mut snapshot = SystemSnapshot::default();
         snapshot.network.availability = ServiceAvailability::Unknown;
-        let view = project(&snapshot);
+        let view = flamewm_shell_core::StatusViews::from_snapshot_gated(&snapshot).network;
         assert!(view.visible, "Unknown stays visible");
         assert!(!view.enabled, "Unknown stays disabled");
         assert!(intent(&snapshot).is_none(), "intent stays Available-only");
         assert!(popover(&snapshot).is_none(), "popover stays Available-only");
         snapshot.network.availability = ServiceAvailability::Available;
-        let view = project(&snapshot);
+        let view = flamewm_shell_core::StatusViews::from_snapshot_gated(&snapshot).network;
         assert!(view.visible && view.enabled);
         snapshot.network.availability = ServiceAvailability::Unavailable;
-        let view = project(&snapshot);
+        let view = flamewm_shell_core::StatusViews::from_snapshot_gated(&snapshot).network;
         assert!(!view.visible, "Unavailable hidden");
         assert!(!view.enabled);
     }

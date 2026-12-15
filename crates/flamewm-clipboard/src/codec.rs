@@ -150,8 +150,11 @@ pub fn text_plain(paths: &[PathBuf]) -> Vec<u8> {
     out
 }
 
+/// Clipboard target entries: MIME target name and its shared payload bytes.
+pub type Payloads = Vec<(&'static str, Arc<[u8]>)>;
+
 /// Every file-clipboard target the owner advertises, in publication order.
-pub fn payloads(paths: &[PathBuf], op: FileOp) -> Vec<(&'static str, Arc<[u8]>)> {
+pub fn payloads(paths: &[PathBuf], op: FileOp) -> Payloads {
     vec![
         (URI_LIST, Arc::from(uri_list(paths))),
         (GNOME_FILES, Arc::from(gnome_files(op, paths))),
@@ -164,7 +167,7 @@ pub const IMAGE_PNG: &str = "image/png";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// `image/png` target. Returns `None` unless `png` starts with the PNG signature.
-pub fn png_payloads(png: &[u8]) -> Option<Vec<(&'static str, Arc<[u8]>)>> {
+pub fn png_payloads(png: &[u8]) -> Option<Payloads> {
     png.starts_with(PNG_SIGNATURE)
         .then(|| vec![(IMAGE_PNG, Arc::from(png))])
 }
@@ -172,7 +175,7 @@ pub fn png_payloads(png: &[u8]) -> Option<Vec<(&'static str, Arc<[u8]>)>> {
 /// Text targets: `UTF8_STRING` always, STRING only for ASCII text (its Latin-1 meaning would
 /// corrupt UTF-8 bytes). Bytes are copied once into a shared allocation that both ASCII targets
 /// reuse; non-ASCII text needs only `UTF8_STRING`.
-pub fn text_payloads(text: &str) -> Vec<(&'static str, Arc<[u8]>)> {
+pub fn text_payloads(text: &str) -> Payloads {
     let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
     if text.is_ascii() {
         vec![("UTF8_STRING", Arc::clone(&bytes)), ("STRING", bytes)]

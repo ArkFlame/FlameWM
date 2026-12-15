@@ -54,15 +54,18 @@ impl AirplanePolicy {
                 )
             };
             let mut failures = Vec::new();
-            if wifi_was_on && network.wifi_enabled {
-                if let Err(error) = wifi(false) {
-                    failures.push(format!("Wi-Fi: {error}"));
-                }
+            if wifi_was_on
+                && network.wifi_enabled
+                && let Err(error) = wifi(false)
+            {
+                failures.push(format!("Wi-Fi: {error}"));
             }
-            if bt_was_on && bluetooth.available && bluetooth.powered {
-                if let Err(error) = bt(false) {
-                    failures.push(format!("Bluetooth: {error}"));
-                }
+            if bt_was_on
+                && bluetooth.available
+                && bluetooth.powered
+                && let Err(error) = bt(false)
+            {
+                failures.push(format!("Bluetooth: {error}"));
             }
             return if failures.is_empty() {
                 Ok(())
@@ -81,10 +84,11 @@ impl AirplanePolicy {
         let restore_wifi = radios.next() == Some("1");
         let restore_bt = radios.next() == Some("1");
         let mut failures = Vec::new();
-        if restore_wifi && !network.wifi_enabled {
-            if let Err(error) = wifi(true) {
-                failures.push(format!("Wi-Fi: {error}"));
-            }
+        if restore_wifi
+            && !network.wifi_enabled
+            && let Err(error) = wifi(true)
+        {
+            failures.push(format!("Wi-Fi: {error}"));
         }
         if restore_bt {
             if bluetooth.available && !bluetooth.powered {

@@ -75,12 +75,11 @@ fn clicking_the_empty_bar_enters_edit_with_the_whole_path_selected() {
 
 #[test]
 fn ctrl_l_and_f6_open_the_same_selected_path_edit() {
-    for name in ["f6"] {
-        let dir = std::env::temp_dir();
-        let (mut app, _rx, _scan_rx, _chooser_rx) = app_at(&dir);
-        app.key_inner(&key(name));
-        assert!(app.field.has_selection(), "{name} must select the path");
-    }
+    let name = "f6";
+    let dir = std::env::temp_dir();
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app_at(&dir);
+    app.key_inner(&key(name));
+    assert!(app.field.has_selection(), "{name} must select the path");
     let dir = std::env::temp_dir();
     let (mut app, _rx, _scan_rx, _chooser_rx) = app_at(&dir);
     app.key_inner(&UiKeyEvent {

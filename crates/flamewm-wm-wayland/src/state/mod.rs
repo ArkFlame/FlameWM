@@ -11,13 +11,15 @@ mod spring;
 pub(crate) use frame_pacing::scene_owed_to_output;
 #[cfg(feature = "drm")]
 pub(crate) use frame_pacing::{
-    FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET,
-    SceneBuild, SyncWait, VblankDisposition, VblankSubmission, apply_vblank,
-    callback_before_wait_due, callback_before_wait_enabled, next_generation, pick_gpu,
-    plan_frame_not_before, present_not_before, retry_owed_not_before, scan_failed, scene_build,
-    sync_wait_budget, sync_wait_decision, sync_wait_decision_with_budget, timer_generation_matches,
+    FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SceneBuild, SyncWait,
+    VblankDisposition, VblankSubmission, apply_vblank, callback_before_wait_due,
+    callback_before_wait_enabled, next_generation, pick_gpu, plan_frame_not_before,
+    retry_owed_not_before, scan_failed, scene_build, sync_wait_budget,
+    sync_wait_decision_with_budget, timer_generation_matches,
 };
 pub(crate) use frame_pacing::{NestedFrame, nested_frame};
+#[cfg(all(feature = "drm", test))]
+pub(crate) use frame_pacing::{SYNC_WAIT_BUDGET, present_not_before};
 mod outputs;
 mod process;
 mod redraw;
@@ -1914,17 +1916,14 @@ impl State {
         } else {
             surface.send_pending_configure()
         };
-        match sent {
-            Some(serial) => {
-                self.note_geometry_configure(id, key, serial);
-                true
-            }
-            None => {
-                // Smithay coalesced this into a state the client already owes or has acked.
-                self.geometry_txn.note_current(id, key);
-                self.model.settle_fullscreen(id);
-                false
-            }
+        if let Some(serial) = sent {
+            self.note_geometry_configure(id, key, serial);
+            true
+        } else {
+            // Smithay coalesced this into a state the client already owes or has acked.
+            self.geometry_txn.note_current(id, key);
+            self.model.settle_fullscreen(id);
+            false
         }
     }
 
@@ -2469,9 +2468,7 @@ mod geometry_transaction_tests {
 #[cfg(test)]
 mod surface_window_cache_tests {
     use super::SurfaceWindowLookup::{Hit, Miss};
-    use super::{
-        CachedSurfaceWindow, SURFACE_WINDOW_CACHE_MAX, SurfaceWindowCache, SurfaceWindowLookup,
-    };
+    use super::{CachedSurfaceWindow, SURFACE_WINDOW_CACHE_MAX, SurfaceWindowCache};
 
     fn entry(
         window: Option<u64>,

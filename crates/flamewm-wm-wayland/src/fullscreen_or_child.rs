@@ -1,12 +1,12 @@
 //! Pure port of gamescope's old-SDL fullscreen pattern (`src/steamcompmgr.cpp`, `sizeHintsSpecified`
 //! block): an override-redirect window that covers the output holds exactly one child that is the
-//! real game window. The child is managed (not override-redirect), InputOutput, larger than 1x1
-//! (GTK4 popups carry a 1x1 InputOnly child), and no larger than the parent. It is placed at the
+//! real game window. The child is managed (not override-redirect), `InputOutput`, larger than 1x1
+//! (GTK4 popups carry a 1x1 `InputOnly` child), and no larger than the parent. It is placed at the
 //! parent's origin and the black border goes away. No X types: the caller reads the X tree and
 //! fills [`Child`].
 #![cfg_attr(not(test), allow(dead_code))] // wiring hunk H1 in docs/fusion/vendor-fullscreen-scout.md
 
-/// One child of an override-redirect window, read with XQueryTree + XGetWindowAttributes.
+/// One child of an override-redirect window, read with `XQueryTree` + `XGetWindowAttributes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Child {
     pub override_redirect: bool,

@@ -67,6 +67,7 @@ impl WatchSet {
     }
 
     /// Every watched directory, hot then cold.
+    #[cfg(test)]
     pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.hot
             .iter()

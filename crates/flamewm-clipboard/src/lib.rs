@@ -394,7 +394,7 @@ impl Requester {
             if reply.bytes_after != 0 {
                 // The chunk is past the request, so the server kept it: delete it to release the owner.
                 refused = true;
-                data = Vec::new();
+                data.clear();
                 self.release()?;
                 continue;
             }
@@ -404,7 +404,7 @@ impl Requester {
             }
             if !refused && !accumulate(&mut data, &chunk, limit) {
                 refused = true;
-                data = Vec::new();
+                data.clear();
             }
         }
     }

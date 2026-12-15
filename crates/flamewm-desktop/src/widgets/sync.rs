@@ -27,12 +27,11 @@ fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
             && entry.height == widget.rect.height
             && entry.text_size == widget.value("textSize")
             && entry.base == base
-    }) {
-        if let Some(entry) = entries.remove(index) {
-            let lines = entry.lines.clone();
-            entries.push_front(entry);
-            return lines;
-        }
+    }) && let Some(entry) = entries.remove(index)
+    {
+        let lines = entry.lines.clone();
+        entries.push_front(entry);
+        return lines;
     }
 
     // Replacing the widget's entry invalidates template edits and geometry changes.
@@ -424,7 +423,7 @@ pub(super) fn sync_network(
 /// Borrowed equivalent of `GraphKey` equality: an unchanged graph compares without cloning
 /// each series into an owned `Vec` just to discard it on the early return.
 fn graph_matches(
-    graph: &Option<GraphKey>,
+    graph: Option<&GraphKey>,
     prefix: &'static str,
     width: u32,
     height: u32,
@@ -466,7 +465,7 @@ fn sync_graph(
         .floor() as u32;
     // The key stores the size the image was written at, so a matching graph implies the node
     // already has this size; only a rebuilt image needs the id and the size write.
-    if graph_matches(graph, prefix, width, height, series) {
+    if graph_matches(graph.as_ref(), prefix, width, height, series) {
         return Ok(());
     }
     let id = format!("widget-{}-{prefix}-image", slot + 1);

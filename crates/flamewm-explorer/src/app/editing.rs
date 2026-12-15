@@ -31,7 +31,7 @@ impl ExplorerApp {
                     match flamewm_applications::spawn_reaped(&mut command) {
                         Ok(_) => {
                             self.model.status =
-                                "Remote URL passed to the installed system handler".into()
+                                "Remote URL passed to the installed system handler".into();
                         }
                         Err(e) => self.model.status = format!("Remote handler unavailable: {e}"),
                     }

@@ -201,6 +201,7 @@ impl StatusPublisher {
     }
 
     /// Clears and returns the slot's change flag; the owner re-emits the verdict only when it is set.
+    #[must_use]
     pub fn take_changed(&self) -> bool {
         self.slot.take_changed()
     }

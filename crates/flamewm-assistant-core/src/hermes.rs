@@ -101,7 +101,7 @@ mod tests {
                 let _ = worker.join();
                 std::panic::resume_unwind(payload);
             }
-            Err(_) => panic!("bounded test work did not finish"),
+            Err(error) => panic!("bounded test work did not finish: {error}"),
         }
     }
 
@@ -242,7 +242,7 @@ mod tests {
             let mut seen = String::new();
             client
                 .chat("c/d", &[], &CancelToken::new(), &mut |piece| {
-                    seen.push_str(piece)
+                    seen.push_str(piece);
                 })
                 .unwrap();
             seen

@@ -700,7 +700,7 @@ mod lock_supervision_tests {
         assert_eq!(started, "child");
         assert_eq!(sleeps, 0);
         assert_eq!(loginctl_calls, 0);
-        assert!(records.is_empty());
+        assert_eq!(records.len(), 0);
     }
 
     #[test]

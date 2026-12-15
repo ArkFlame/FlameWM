@@ -45,6 +45,16 @@ fn paint_reply_error(error: String, frame_xid: u64) -> ReplyError {
     ReplyError::from(std::io::Error::other(error))
 }
 
+/// Geometry and paint options shared by `paint_cached_typed` and
+/// `paint_cached_deferred_typed`.
+struct PaintArgs<'a> {
+    frame_xid: u64,
+    origin: (i32, i32),
+    root: (u32, u32),
+    paint_ring: bool,
+    client_edges: Option<&'a crate::frame::chrome::ClientEdges>,
+}
+
 /// Cached identity inputs owned outside paint (manage/property paths). `Arc<str>` makes the
 /// per-paint handoff a refcount bump instead of three `String` allocations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,11 +224,13 @@ impl ChromeRuntime {
     ) -> Result<(), ReplyError> {
         self.paint_cached_inner(
             renderer,
-            frame_xid,
-            origin,
-            root,
-            paint_ring,
-            client_edges,
+            PaintArgs {
+                frame_xid,
+                origin,
+                root,
+                paint_ring,
+                client_edges,
+            },
             false,
         )
     }
@@ -238,11 +250,13 @@ impl ChromeRuntime {
     ) -> Result<(), ReplyError> {
         self.paint_cached_inner(
             renderer,
-            frame_xid,
-            origin,
-            root,
-            paint_ring,
-            client_edges,
+            PaintArgs {
+                frame_xid,
+                origin,
+                root,
+                paint_ring,
+                client_edges,
+            },
             true,
         )
     }
@@ -250,13 +264,16 @@ impl ChromeRuntime {
     fn paint_cached_inner(
         &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
-        frame_xid: u64,
-        origin: (i32, i32),
-        root: (u32, u32),
-        paint_ring: bool,
-        client_edges: Option<&crate::frame::chrome::ClientEdges>,
+        args: PaintArgs<'_>,
         defer_flush: bool,
     ) -> Result<(), ReplyError> {
+        let PaintArgs {
+            frame_xid,
+            origin,
+            root,
+            paint_ring,
+            client_edges,
+        } = args;
         let Some(scene) = self.scene.as_ref() else {
             return Ok(());
         };
@@ -316,7 +333,6 @@ impl ChromeRuntime {
                     FrameControl::Minimize => 0,
                     FrameControl::MaximizeRestore => 1,
                     FrameControl::Close => 2,
-                    _ => return None,
                 };
                 let rect = layout.controls[index];
                 let width = u16::try_from(rect.w).ok()?;

@@ -123,8 +123,8 @@ impl App {
         if full_projection {
             dirty_rows.extend(0..pool.rows);
         } else {
-            for index in 0..pool.rows {
-                let changed = match (ui.rows[index].as_ref(), frame.get(index)) {
+            for (index, previous) in ui.rows.iter().enumerate().take(pool.rows) {
+                let changed = match (previous.as_ref(), frame.get(index)) {
                     (Some(previous), Some(row)) => {
                         !Arc::ptr_eq(previous, row) && previous[..] != row[..]
                     }
@@ -189,6 +189,14 @@ impl App {
         self.ui.slots.fill(SlotState::default());
         Ok(())
     }
+}
+
+/// One run being written: its node `id`, the geometry source `run`, and its `row`. Grouped so
+/// [`UiCache::write_run`] stays within the argument limit.
+struct RunWrite<'a> {
+    id: &'a str,
+    run: &'a Run,
+    row: usize,
 }
 
 impl UiCache {
@@ -300,9 +308,7 @@ impl UiCache {
                     doc,
                     cell,
                     font_size,
-                    &id,
-                    run,
-                    row,
+                    RunWrite { id: &id, run, row },
                     &mut self.text,
                     &mut self.slots[base + slot],
                 )?;
@@ -320,12 +326,11 @@ impl UiCache {
         doc: &mut impl UiDocumentAccess,
         cell: (f32, f32),
         font_size: u16,
-        id: &str,
-        run: &Run,
-        row: usize,
+        target: RunWrite<'_>,
         text: &mut String,
         state: &mut SlotState,
     ) -> Result<(), String> {
+        let RunWrite { id, run, row } = target;
         // nowrap collapses ASCII spaces, so cells are written as no-break spaces to keep their width.
         text.clear();
         if run.text.as_bytes().contains(&b' ') {

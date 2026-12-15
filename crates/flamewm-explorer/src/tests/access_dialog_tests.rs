@@ -109,9 +109,11 @@ fn completion_of_an_administrator_fix_reports_back_and_clears_busy() {
 fn a_failed_delete_with_permission_denied_opens_the_popup_for_the_entry() {
     let root = scratch("batch");
     let (mut app, _rx, _scan_rx, _chooser_rx) = app_at(&root);
-    let mut report = BatchReport::default();
-    report.first_access_denied = Some((root.join("victim"), std::io::ErrorKind::PermissionDenied));
-    report.failed = 1;
+    let report = BatchReport {
+        first_access_denied: Some((root.join("victim"), std::io::ErrorKind::PermissionDenied)),
+        failed: 1,
+        ..BatchReport::default()
+    };
     app.access_from_batch(&report, "Deleted");
     let Some(Dialog::Access { diagnosis }) = app.dialog.as_ref() else {
         panic!("popup must open")

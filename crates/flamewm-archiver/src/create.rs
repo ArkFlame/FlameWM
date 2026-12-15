@@ -80,10 +80,7 @@ fn create_inner(
     // through `count_and_spool`/`write_walk`, e.g. a writer panic in
     // `write_one`); the explicit removals below handle the normal paths.
     let _spool_guard = SpoolGuard(spool.clone());
-    let totals = match count_and_spool(inputs, &spool) {
-        Ok(totals) => totals,
-        Err(err) => return Err(err),
-    };
+    let totals = count_and_spool(inputs, &spool)?;
     let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let mut summary = Summary {
         skipped: totals.skipped,
@@ -351,7 +348,7 @@ impl Iterator for Walk {
             let mode = meta.permissions().mode();
             if file_type.is_dir() {
                 let children = match fs::read_dir(&disk)
-                    .and_then(|dir| dir.collect::<std::io::Result<Vec<_>>>())
+                    .and_then(std::iter::Iterator::collect::<std::io::Result<Vec<_>>>)
                 {
                     Ok(mut children) => {
                         children.sort_by_key(fs::DirEntry::file_name);
@@ -407,19 +404,6 @@ fn write_walk(
     // the user already cancelled. The caller's guard removes the unfinalized partial.
     rep.check()?;
     writer.finish()
-}
-
-/// Streams `sources` into an open writer. Shared by create and by the add step of an edit.
-pub(crate) fn write_sources_into(
-    writer: &mut Writer,
-    sources: &[Source],
-    rep: &mut Reporter<'_>,
-    summary: &mut Summary,
-) -> Result<()> {
-    for source in sources {
-        write_one(writer, source, rep, summary)?;
-    }
-    Ok(())
 }
 
 fn write_one(

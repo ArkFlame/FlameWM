@@ -312,12 +312,12 @@ pub(crate) fn handle_surface(
                 let rect = normalized_selection_rect(start, point, bounds);
                 // `apply_rubber_hits` sets the rect and rescans only when it actually changes.
                 let moved = rect.width > 0 || rect.height > 0;
-                if !blank_release_keeps_selection(action.ctrl_down(), action.shift_down(), moved) {
-                    if let Err(error) = apply_rubber_hits(document, state, rect) {
-                        end_rubber_gesture(state);
-                        let _ = set_selection_overlay(document, state, None);
-                        return Err(error);
-                    }
+                if !blank_release_keeps_selection(action.ctrl_down(), action.shift_down(), moved)
+                    && let Err(error) = apply_rubber_hits(document, state, rect)
+                {
+                    end_rubber_gesture(state);
+                    let _ = set_selection_overlay(document, state, None);
+                    return Err(error);
                 }
             }
             end_rubber_gesture(state);

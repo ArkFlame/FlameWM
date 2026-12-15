@@ -293,10 +293,10 @@ impl TabBarCache {
                 Hit::Tab(index) => start = Some((*index, *from)),
                 Hit::Close(index) => {
                     after = *index + 1;
-                    if let Some((index, from)) = start.take() {
-                        if col < from + (*to - from) / 2 {
-                            return index;
-                        }
+                    if let Some((index, from)) = start.take()
+                        && col < from + (*to - from) / 2
+                    {
+                        return index;
                     }
                 }
                 _ => {}
@@ -389,10 +389,10 @@ impl App {
             .is_some_and(|rename| rename.tab == index)
         {
             self.rename = None;
-        } else if let Some(rename) = &mut self.rename {
-            if rename.tab > index {
-                rename.tab -= 1;
-            }
+        } else if let Some(rename) = &mut self.rename
+            && rename.tab > index
+        {
+            rename.tab -= 1;
         }
     }
 

@@ -412,9 +412,7 @@ impl X11App {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PixelRegion, RegionFailure, RegionOp, merge_adjacent_regions, merge_pair, region_ops,
-    };
+    use super::{PixelRegion, RegionFailure, RegionOp, region_ops};
 
     fn rects() -> [PixelRegion; 2] {
         let region = |x| PixelRegion {

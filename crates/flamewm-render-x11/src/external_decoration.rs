@@ -884,7 +884,7 @@ mod tests {
         assert!(renderer.define_cursor(42, CursorKind::Default).is_err());
         assert_eq!(renderer.cache_stats(), (0, 0));
         // Flush on an unavailable renderer must not crash.
-        renderer.flush();
+        let _ = renderer.flush();
     }
 
     #[test]

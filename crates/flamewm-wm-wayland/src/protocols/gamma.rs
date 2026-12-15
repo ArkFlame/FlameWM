@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(ramp, ramp_for_intensity(40, 128));
         assert_eq!(ramp.red.capacity(), capacity);
         fill_ramp_for_intensity(&mut ramp, 0, 0);
-        assert!(ramp.red.is_empty());
+        assert_eq!(ramp.red, Vec::<u16>::new());
     }
 
     #[test]

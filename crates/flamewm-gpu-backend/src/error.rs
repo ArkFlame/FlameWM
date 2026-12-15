@@ -202,7 +202,7 @@ mod tests {
         ];
         for error in &all {
             let code = error.code();
-            assert!(!code.is_empty());
+            assert_ne!(code, "");
             assert!(!code.contains(' '), "{code}");
             assert_eq!(code, code.to_ascii_lowercase());
         }

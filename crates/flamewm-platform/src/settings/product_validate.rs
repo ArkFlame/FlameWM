@@ -66,7 +66,7 @@ impl ProductSettings {
             flamewm_api::settings::WIDGET_OPACITY_MAX_PERCENT,
         );
         if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
-            self.appearance_style = "default".to_owned();
+            "default".clone_into(&mut self.appearance_style);
         }
         self.animation_speed = self.animation_speed.clamp(25, 200);
         self.lock_background_blur_percent = self.lock_background_blur_percent.min(100);

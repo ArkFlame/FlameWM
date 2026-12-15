@@ -171,9 +171,7 @@ fn process_register(owner_id: u64, display: *mut Display, pixmap: Pixmap, bytes:
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let registered = ledger.register(owner_id, display, pixmap, bytes);
-    if registered {
-        update_process_gauge(&ledger);
-    } else if ledger.discard_stale(display, pixmap).is_some() {
+    if registered || ledger.discard_stale(display, pixmap).is_some() {
         update_process_gauge(&ledger);
     }
     registered

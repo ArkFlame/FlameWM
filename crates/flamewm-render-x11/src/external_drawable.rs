@@ -658,12 +658,12 @@ impl ExternalDrawableTarget {
         let mut cached_hit = self.image_cache.get(&key).copied();
         // A zero pixmap can never composite (BadDrawable); purge such an
         // entry instead of reusing it forever so the next call retries.
-        if let Some(cached) = cached_hit {
-            if cached.pixmap == 0 {
-                self.image_cache.remove(&key);
-                self.image_lru.retain(|entry| entry != &key);
-                cached_hit = None;
-            }
+        if let Some(cached) = cached_hit
+            && cached.pixmap == 0
+        {
+            self.image_cache.remove(&key);
+            self.image_lru.retain(|entry| entry != &key);
+            cached_hit = None;
         }
         let mut built: Option<Vec<u32>> = None;
         if self.xrender.is_none() {

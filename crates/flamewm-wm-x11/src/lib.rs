@@ -197,9 +197,6 @@ impl X11Desktop {
             .value32()
             .and_then(|mut values| values.next()))
     }
-    fn property_bytes(&self, window: Window, name: &str) -> FlameResult<Vec<u8>> {
-        Ok(self.fetch_property(window, name)?.value)
-    }
     fn managed_windows(&self) -> FlameResult<Vec<Window>> {
         // Pipelined: both root reads are sent before either reply is awaited.
         let support_cookie = self

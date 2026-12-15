@@ -113,9 +113,10 @@ fn sheet_css(scheme: &SvgColorScheme) -> String {
 /// byte/scheme pairs are kept per thread, oldest first, so the cache is bounded.
 const TREE_CACHE_CAP: usize = 8;
 
+type TreeCache = Vec<(Rc<[u8]>, Option<SvgColorScheme>, Rc<resvg::usvg::Tree>)>;
+
 thread_local! {
-    static TREES: RefCell<Vec<(Rc<[u8]>, Option<SvgColorScheme>, Rc<resvg::usvg::Tree>)>> =
-        const { RefCell::new(Vec::new()) };
+    static TREES: RefCell<TreeCache> = const { RefCell::new(Vec::new()) };
 }
 
 /// Parses `bytes` once per exact byte/scheme pair. Rasterisation only borrows the

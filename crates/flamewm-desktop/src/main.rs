@@ -47,7 +47,6 @@ use flamewm_desktop_core::watcher::{WatchBatch, WatchEvent, WatchEventKind, redu
 use flamewm_integrations_linux::icons::IconKey;
 use flamewm_profiler::{CounterPoint, MemoryGauge, ProfilePoint, report_window};
 use flamewm_reactor::{FdAction, Reactor, WakeDeadline};
-use flamewm_ui_core::context_menu::MenuPart;
 use flamewm_ui_x11::PointerButton;
 use flamewm_ui_x11::{
     RawPress, RawPressWatch, RuntimeImage, UiActionEvent, UiActionPhase, UiColor,
@@ -78,12 +77,12 @@ fn clone_wake_reader(fd: std::os::fd::RawFd) -> Option<std::fs::File> {
     ))
 }
 
-fn read_wake_byte(reader: &Option<std::fs::File>) -> WakeByte {
+fn read_wake_byte(reader: Option<&std::fs::File>) -> WakeByte {
     use std::io::Read;
     let Some(file) = reader else {
         return WakeByte::Empty;
     };
-    let mut handle = &*file;
+    let mut handle = file;
     let mut byte = [0_u8; 1];
     loop {
         match handle.read(&mut byte) {
@@ -449,7 +448,7 @@ pub fn main() -> Result<(), String> {
                         if slack == 0 {
                             break;
                         }
-                        match read_wake_byte(&wake_reader) {
+                        match read_wake_byte(wake_reader.as_ref()) {
                             WakeByte::Byte => slack -= 1,
                             WakeByte::Empty | WakeByte::Closed => break,
                         }
@@ -1447,7 +1446,7 @@ mod watcher_reduce_tests {
         }];
         let (full, names, dirty) = apply(&events);
         assert_eq!(full, 1);
-        assert!(names.is_empty());
+        assert_eq!(names, Vec::<OsString>::new());
         assert!(dirty);
     }
 
@@ -1477,8 +1476,9 @@ mod watcher_reduce_tests {
         ];
         let (full, names, dirty) = apply(&events);
         assert_eq!(full, 1, "watch invalidation is one authoritative recheck");
-        assert!(
-            names.is_empty(),
+        assert_eq!(
+            names,
+            Vec::<OsString>::new(),
             "stale rename/touched notes must be dropped"
         );
         assert!(dirty);
@@ -1487,7 +1487,7 @@ mod watcher_reduce_tests {
         overflowed[2].kind = WatchEventKind::Overflow;
         let (full, names, dirty) = apply(&overflowed);
         assert_eq!(full, 1);
-        assert!(names.is_empty());
+        assert_eq!(names, Vec::<OsString>::new());
         assert!(dirty);
     }
 
@@ -1506,8 +1506,8 @@ mod watcher_reduce_tests {
                 path: PathBuf::from("old.desktop"),
                 cookie: 5,
             }]),
-            &note,
-            &full_inc,
+            note,
+            full_inc,
             &dirty,
         );
         apply_watch_batch(
@@ -1516,8 +1516,8 @@ mod watcher_reduce_tests {
                 path: PathBuf::from("new.desktop"),
                 cookie: 5,
             }]),
-            &note,
-            &full_inc,
+            note,
+            full_inc,
             &dirty,
         );
         assert_eq!(full.load(Ordering::Relaxed), 0);

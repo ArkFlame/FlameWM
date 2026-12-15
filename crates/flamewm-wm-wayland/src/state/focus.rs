@@ -106,7 +106,7 @@ impl State {
         self.layer_shell
             .layer_surfaces()
             .rev()
-            .filter(|layer| layer.alive())
+            .filter(smithay::wayland::shell::wlr_layer::LayerSurface::alive)
             .find_map(|layer| {
                 let surface = layer.wl_surface();
                 let (interactivity, kind) = layer_keyboard_state(&layer);

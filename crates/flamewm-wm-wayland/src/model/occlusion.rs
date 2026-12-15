@@ -74,7 +74,7 @@ thread_local! {
 /// the same thread finds an empty default and never double-borrows. The buffers are put back after
 /// `f` returns. If `f` panics they are simply dropped and rebuilt on the next call.
 pub fn with_occluded<R>(top_first: &[(WindowId, Rect)], f: impl FnOnce(&[WindowId]) -> R) -> R {
-    let mut scratch = SCRATCH.with(|cell| cell.take());
+    let mut scratch = SCRATCH.with(std::cell::RefCell::take);
     occluded_into(
         top_first,
         &mut scratch.covers_seen,
@@ -104,14 +104,14 @@ mod tests {
     fn a_window_poking_out_is_not_covered() {
         let poking = Rect::new(900, 100, 200, 200);
         assert!(!covers(BIG, poking));
-        assert!(occluded(&[(2, BIG), (1, poking)]).is_empty());
+        assert_eq!(occluded(&[(2, BIG), (1, poking)]), Vec::<WindowId>::new());
     }
 
     #[test]
     fn stacking_order_matters_the_topmost_is_never_covered() {
         // The small window is on top, so it covers nothing; the big one is not inside it.
         let small = Rect::new(100, 100, 200, 200);
-        assert!(occluded(&[(1, small), (2, BIG)]).is_empty());
+        assert_eq!(occluded(&[(1, small), (2, BIG)]), Vec::<WindowId>::new());
     }
 
     #[test]
@@ -120,7 +120,10 @@ mod tests {
         let left = Rect::new(0, 0, 500, 800);
         let right = Rect::new(500, 0, 500, 800);
         let middle = Rect::new(400, 100, 200, 200);
-        assert!(occluded(&[(1, left), (2, right), (3, middle)]).is_empty());
+        assert_eq!(
+            occluded(&[(1, left), (2, right), (3, middle)]),
+            Vec::<WindowId>::new()
+        );
     }
 
     #[test]
@@ -193,7 +196,7 @@ mod tests {
     fn empty_covers_do_not_hide_later_windows() {
         // A zero-area window above must not cover anything, and the window under it stays visible.
         let order = [(1, Rect::new(0, 0, 0, 0)), (2, Rect::new(0, 0, 10, 10))];
-        assert!(occluded(&order).is_empty());
+        assert_eq!(occluded(&order), Vec::<WindowId>::new());
         assert_eq!(occluded(&order), occluded_all_pairs(&order));
     }
 }

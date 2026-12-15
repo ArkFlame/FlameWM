@@ -227,14 +227,13 @@ impl App {
         let pane = self.pane(id)?;
         let screen = &pane.session.screen;
         let mut decoded = crate::screen::Line::new();
-        let line: &[crate::screen::Cell] = match screen.live_line(row) {
-            Some(line) => line,
-            None => {
-                if !screen.line_abs_into(row, &mut decoded) {
-                    return None;
-                }
-                decoded.as_slice()
+        let line: &[crate::screen::Cell] = if let Some(line) = screen.live_line(row) {
+            line
+        } else {
+            if !screen.line_abs_into(row, &mut decoded) {
+                return None;
             }
+            decoded.as_slice()
         };
         word_bounds_cells(line, col)
     }

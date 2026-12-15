@@ -679,12 +679,14 @@ fn appearance_style_and_radius_round_trip_through_persistence() {
     assert_eq!(defaults.appearance_style, "default");
     assert_eq!(defaults.corner_radius_px, 0, "0 keeps the shipped radius");
 
-    let mut chosen = ProductSettings::default();
-    chosen.appearance_style = "inir".to_owned();
-    chosen.corner_radius_px = 16;
-    chosen.window_margin = 6;
-    chosen.window_outline_width = 2;
-    chosen.window_outline_opacity = 40;
+    let chosen = ProductSettings {
+        appearance_style: "inir".to_owned(),
+        corner_radius_px: 16,
+        window_margin: 6,
+        window_outline_width: 2,
+        window_outline_opacity: 40,
+        ..ProductSettings::default()
+    };
     let text = ConfigStore::serialize(&chosen);
     assert!(text.contains("appearanceStyle=inir"), "{text}");
     assert!(text.contains("cornerRadiusPx=16"), "{text}");
@@ -732,9 +734,11 @@ fn surface_padding_and_widget_opacity_default_to_the_shipped_look() {
 
 #[test]
 fn surface_padding_and_widget_opacity_round_trip_through_persistence() {
-    let mut chosen = ProductSettings::default();
-    chosen.surface_padding_px = 12;
-    chosen.widget_opacity_percent = 60;
+    let chosen = ProductSettings {
+        surface_padding_px: 12,
+        widget_opacity_percent: 60,
+        ..ProductSettings::default()
+    };
     let text = ConfigStore::serialize(&chosen);
     assert!(text.contains("surfacePaddingPx=12"), "{text}");
     assert!(text.contains("widgetOpacityPercent=60"), "{text}");
@@ -759,9 +763,11 @@ fn surface_padding_and_widget_opacity_clamp_or_reject_out_of_range() {
         load("revision=2\nwidgetOpacityPercent=5\n").is_err(),
         "opacity below 20 is rejected on load"
     );
-    let mut clamped = ProductSettings::default();
-    clamped.surface_padding_px = 200;
-    clamped.widget_opacity_percent = 3;
+    let mut clamped = ProductSettings {
+        surface_padding_px: 200,
+        widget_opacity_percent: 3,
+        ..ProductSettings::default()
+    };
     clamped.clamp_ranges();
     assert_eq!(
         clamped.surface_padding_px,

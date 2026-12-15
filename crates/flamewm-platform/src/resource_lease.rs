@@ -125,6 +125,7 @@ impl LeaseTable {
     }
 
     /// Finds the lease for an exact unit and property.
+    #[must_use]
     pub fn get(&self, unit: &UnitId, property: Property) -> Option<&AppliedLease> {
         self.leases
             .iter()
@@ -330,6 +331,7 @@ fn decode_members(field: &str) -> Option<Vec<MemberIdentity>> {
 }
 
 /// Encodes a bounded journal line, rejecting invalid unit text or oversized output.
+#[must_use]
 pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
     let unit = &lease.unit;
     if !valid_component(&unit.manager)
@@ -370,6 +372,7 @@ pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
 }
 
 /// Decodes one bounded journal line, rejecting malformed or invalid unit text.
+#[must_use]
 pub fn decode_lease(line: &str) -> Option<AppliedLease> {
     if line.len() > MAX_LEASE_LINE_BYTES || line.contains('\n') || line.contains('\r') {
         return None;

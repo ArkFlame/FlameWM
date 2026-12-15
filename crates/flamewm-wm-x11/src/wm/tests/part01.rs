@@ -41,7 +41,7 @@ fn non_desktop_configure_keeps_stack_intent() {
     }
 }
 
-/// Desktop menus live in a DropdownMenu popup window (`WindowKind::Popup`) beside the desktop
+/// Desktop menus live in a `DropdownMenu` popup window (`WindowKind::Popup`) beside the desktop
 /// window. The desktop stays forced below every normal window; the popup keeps its raise above the
 /// normal window it sits over, so the menu paints above that window.
 #[test]

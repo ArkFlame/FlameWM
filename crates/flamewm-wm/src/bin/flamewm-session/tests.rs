@@ -387,7 +387,7 @@ fn fault_wm_exit_before_readiness_records_stage_cause_and_backoff() {
     assert_eq!(recovery.record.stage, "window manager");
     assert_eq!(recovery.record.code, FailureCode::SubsystemError);
     assert!(recovery.record.cause.contains("exited before readiness"));
-    assert!(recovery.record.blast_radius.still_works.is_empty());
+    assert_eq!(recovery.record.blast_radius.still_works.len(), 0);
     assert_eq!(recovery.record.blast_radius.degraded, ["desktop", "shell"]);
     assert!(!recovery.record.fallback_taken);
     assert_eq!(recovery.record.timestamp, 11);

@@ -642,7 +642,7 @@ mod target_tests {
                 reason: EndReason::FocusLost,
             });
         }
-        assert!(queue.pending.is_empty());
+        assert_eq!(queue.pending, Vec::new());
         // The owner loses focus: exactly one release for that generation.
         if matches!(queue.owner, Some(o) if o.window == 7) {
             queue.owner = None;
@@ -664,7 +664,9 @@ mod target_tests {
     #[test]
     #[allow(dead_code)] // kept for the next stage; no live caller yet
     fn default_policy_never_plans_a_mode_switch() {
-        assert!(!MODE_LEASE_OPT_IN);
+        const {
+            assert!(!MODE_LEASE_OPT_IN);
+        };
         let input = PlanInput {
             opted_in: MODE_LEASE_OPT_IN,
             native_output: true,

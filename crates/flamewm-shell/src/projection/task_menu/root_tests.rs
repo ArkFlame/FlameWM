@@ -95,35 +95,36 @@ fn task_state(id: &str) -> crate::ContextMenuState {
 /// One running unpinned window entry, so the task menu has Pin and Close rows.
 fn running_task_snapshot() -> ShellSnapshot {
     let window = flamewm_api::WindowRef::new(7, 1);
-    let mut snapshot = ShellSnapshot::default();
-    snapshot.panels = flamewm_api::panels::PanelsSnapshot {
-        revision: 1,
-        panels: Vec::new(),
-        tasks: vec![flamewm_api::panels::TaskEntry {
-            id: flamewm_api::TaskEntryId::window(window),
+    ShellSnapshot {
+        panels: flamewm_api::panels::PanelsSnapshot {
+            revision: 1,
+            panels: Vec::new(),
+            tasks: vec![flamewm_api::panels::TaskEntry {
+                id: flamewm_api::TaskEntryId::window(window),
+                app_id: flamewm_api::DesktopAppId::new("org.example.term"),
+                kind: flamewm_api::panels::TaskEntryKind::Window { window },
+                order_index: 0,
+            }],
+            pinned_apps: Vec::new(),
+        },
+        windows: vec![flamewm_api::window::WindowSnapshot {
+            reference: window,
+            title: "term".to_owned(),
             app_id: flamewm_api::DesktopAppId::new("org.example.term"),
-            kind: flamewm_api::panels::TaskEntryKind::Window { window },
-            order_index: 0,
+            outer_geometry: flamewm_api::Rect::default(),
+            restore_geometry: flamewm_api::Rect::default(),
+            state: flamewm_api::window::WindowState::Normal,
+            sticky: false,
+            focused: false,
+            workspace: flamewm_api::WorkspaceRef::default(),
+            output: flamewm_api::OutputId::new("out"),
+            state_generation: 0,
+            unresponsive: false,
+            skip_taskbar: false,
+            attention: false,
         }],
-        pinned_apps: Vec::new(),
-    };
-    snapshot.windows = vec![flamewm_api::window::WindowSnapshot {
-        reference: window,
-        title: "term".to_owned(),
-        app_id: flamewm_api::DesktopAppId::new("org.example.term"),
-        outer_geometry: flamewm_api::Rect::default(),
-        restore_geometry: flamewm_api::Rect::default(),
-        state: flamewm_api::window::WindowState::Normal,
-        sticky: false,
-        focused: false,
-        workspace: flamewm_api::WorkspaceRef::default(),
-        output: flamewm_api::OutputId::new("out"),
-        state_generation: 0,
-        unresponsive: false,
-        skip_taskbar: false,
-        attention: false,
-    }];
-    snapshot
+        ..ShellSnapshot::default()
+    }
 }
 
 #[test]

@@ -247,31 +247,6 @@ pub(crate) fn settings_path_from_env(
     }
 }
 
-#[cfg(test)]
-mod settings_path_fault_tests {
-    use super::settings_path_from_env;
-    use std::path::PathBuf;
-
-    #[test]
-    fn xdg_config_home_wins_over_home() {
-        let path =
-            settings_path_from_env(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u")));
-        assert_eq!(path, PathBuf::from("/xdg/flamewm/settings.toml"));
-    }
-
-    #[test]
-    fn home_is_used_when_xdg_is_absent() {
-        let path = settings_path_from_env(None, Some(PathBuf::from("/home/u")));
-        assert_eq!(path, PathBuf::from("/home/u/.config/flamewm/settings.toml"));
-    }
-
-    #[test]
-    fn empty_home_and_no_xdg_yield_empty_path_not_root_config() {
-        let path = settings_path_from_env(None, None);
-        assert!(path.as_os_str().is_empty(), "{}", path.display());
-    }
-}
-
 /// Installs the service: connects and turns it on every bus read wake. Outbound bytes that libdbus
 /// could not flush are driven by a write-readiness source armed in `after_dispatch`, so an idle
 /// compositor has no bus timer at all.
@@ -282,7 +257,7 @@ pub fn install(
     let status_wake = status_publisher.as_ref().and_then(service::status_wake);
     let service = Rc::new(Service::connect(state, status_publisher)?);
     if let Some(source) = status_wake {
-        state.loop_handle.insert_source(source, |(), _, _| {})?;
+        state.loop_handle.insert_source(source, |(), (), _| {})?;
     }
     let bus = flamewm_reactor::BorrowedRawFd(service.server.watch().fd);
     // The NetworkManager fd is fixed for the provider's lifetime (owner changes arrive as bus
@@ -405,5 +380,30 @@ impl Service {
     /// Time until the next sysfs battery poll; `None` while the kernel uevent source is live.
     fn power_poll_delay(&self) -> Option<std::time::Duration> {
         self.power_sysfs.borrow().next_poll_in(Instant::now())
+    }
+}
+
+#[cfg(test)]
+mod settings_path_fault_tests {
+    use super::settings_path_from_env;
+    use std::path::PathBuf;
+
+    #[test]
+    fn xdg_config_home_wins_over_home() {
+        let path =
+            settings_path_from_env(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u")));
+        assert_eq!(path, PathBuf::from("/xdg/flamewm/settings.toml"));
+    }
+
+    #[test]
+    fn home_is_used_when_xdg_is_absent() {
+        let path = settings_path_from_env(None, Some(PathBuf::from("/home/u")));
+        assert_eq!(path, PathBuf::from("/home/u/.config/flamewm/settings.toml"));
+    }
+
+    #[test]
+    fn empty_home_and_no_xdg_yield_empty_path_not_root_config() {
+        let path = settings_path_from_env(None, None);
+        assert!(path.as_os_str().is_empty(), "{}", path.display());
     }
 }

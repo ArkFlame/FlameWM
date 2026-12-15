@@ -162,8 +162,8 @@ fn alt_return_route(focus: AltReturnFocus) -> AltReturnRoute {
 fn alt_return_focus(state: &State) -> AltReturnFocus {
     let focused_window = state.focused.and_then(|id| state.model.get(id));
     let fullscreen_now = focused_window.is_some_and(|window| window.mode == Mode::Fullscreen);
-    let asked_fullscreen = focused_window.is_some_and(|window| window.asked_fullscreen());
-    let borderless = focused_window.is_some_and(|window| window.borderless_detached());
+    let asked_fullscreen = focused_window.is_some_and(crate::model::Managed::asked_fullscreen);
+    let borderless = focused_window.is_some_and(crate::model::Managed::borderless_detached);
     AltReturnFocus {
         borderless,
         // Capture owner of the focused window: true only for the focused window that holds a constraint
@@ -192,9 +192,9 @@ impl State {
     /// `new_inhibitor`, and cleared by `inhibitor_destroyed`), so the cached handle is the focused
     /// surface's active inhibitor and no per-key surface lookup is needed.
     pub(crate) fn keyboard_shortcuts_inhibited_for_focus(&self) -> bool {
-        self.active_shortcuts_inhibitor
-            .as_ref()
-            .is_some_and(|inhibitor| inhibitor.is_active())
+        self.active_shortcuts_inhibitor.as_ref().is_some_and(
+            smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor::is_active,
+        )
     }
 
     /// Activates the inhibitor of `focus` (if it has one) and releases the previously activated one.
@@ -289,11 +289,9 @@ impl State {
         keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
             let layout = xkb.active_layout();
-            let media = xkb
-                .raw_syms_for_key_in_layout(keycode, layout)
+            xkb.raw_syms_for_key_in_layout(keycode, layout)
                 .iter()
-                .any(|sym| MEDIA_KEYSYMS.contains(&sym.raw()));
-            media
+                .any(|sym| MEDIA_KEYSYMS.contains(&sym.raw()))
         })
     }
 
@@ -324,14 +322,14 @@ impl State {
             }
         }
         let mut swallowed_button = None;
-        if let InputEvent::PointerButton { event: button } = &event {
-            if super::pointer::wake_swallows_button_press(
+        if let InputEvent::PointerButton { event: button } = &event
+            && super::pointer::wake_swallows_button_press(
                 super::pointer::swallow_wake_button_enabled(),
                 self.output_power.wakes_on_input(),
                 button.state() == ButtonState::Pressed,
-            ) {
-                swallowed_button = Some(button.button_code());
-            }
+            )
+        {
+            swallowed_button = Some(button.button_code());
         }
         // One shared activity call for every physical class that reaches here (keys, pointer
         // button/axis/absolute motion, touch, gesture, tablet). Relative motion enters through
@@ -884,7 +882,7 @@ mod swallow_tests {
         let mut swallowed = Vec::new();
         record_swallowed(&mut swallowed, 30);
         assert!(take_swallowed(&mut swallowed, 30));
-        assert!(swallowed.is_empty());
+        assert_eq!(swallowed, [] as [u32; 0]);
         assert!(!take_swallowed(&mut swallowed, 30));
     }
 
@@ -915,7 +913,7 @@ mod swallow_tests {
         record_swallowed(&mut swallowed, 30);
         record_swallowed(&mut swallowed, 46);
         forget_swallowed(&mut swallowed);
-        assert!(swallowed.is_empty());
+        assert_eq!(swallowed, [] as [u32; 0]);
         assert!(!take_swallowed(&mut swallowed, 30));
     }
 }

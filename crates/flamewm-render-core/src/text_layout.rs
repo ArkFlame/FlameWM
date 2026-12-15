@@ -279,13 +279,11 @@ impl std::hash::Hasher for BucketHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in chunks.by_ref() {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(chunk);
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(Self::PRIME);
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for word in chunks {
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(Self::PRIME);
         }
-        for &byte in chunks.remainder() {
+        for &byte in remainder {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(Self::PRIME);
         }
     }

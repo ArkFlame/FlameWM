@@ -135,18 +135,33 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn rule_flags_raw_connections_and_ignores_comments_and_pumps() {
-    assert!(
-        !violations_in_line("let c = Channel::get_private(BusType::System)?;", true).is_empty()
+    assert_ne!(
+        violations_in_line("let c = Channel::get_private(BusType::System)?;", true).len(),
+        0
     );
-    assert!(!violations_in_line("let c = Channel::open_private(&address)?;", true).is_empty());
-    assert!(!violations_in_line("c.set_watch_enabled(true);", true).is_empty());
-    assert!(!violations_in_line("let w = self.conn.channel().watch().fd;", true).is_empty());
-    assert!(!violations_in_line("use dbus::channel::{BusType, Channel};", true).is_empty());
-    assert!(
-        !violations_in_line("let c = dbus::blocking::Connection::new_session()?;", true).is_empty()
+    assert_ne!(
+        violations_in_line("let c = Channel::open_private(&address)?;", true).len(),
+        0
     );
-    assert!(
-        !violations_in_line("let c = dbus::blocking::Connection::new_system()?;", true).is_empty()
+    assert_ne!(
+        violations_in_line("c.set_watch_enabled(true);", true).len(),
+        0
+    );
+    assert_ne!(
+        violations_in_line("let w = self.conn.channel().watch().fd;", true).len(),
+        0
+    );
+    assert_ne!(
+        violations_in_line("use dbus::channel::{BusType, Channel};", true).len(),
+        0
+    );
+    assert_ne!(
+        violations_in_line("let c = dbus::blocking::Connection::new_session()?;", true).len(),
+        0
+    );
+    assert_ne!(
+        violations_in_line("let c = dbus::blocking::Connection::new_system()?;", true).len(),
+        0
     );
     assert!(
         violations_in_line("// Channel::watch unwraps; see the reactor.", true).is_empty(),

@@ -16,24 +16,25 @@ fn project_theme_row(
     let nodes = theme_picker::row_images(kind);
     // The cache entry is taken out first, so a failed write leaves the row Unknown and the next
     // projection rewrites it rather than trusting a half-applied state.
-    let mut state = match std::mem::replace(row, theme_picker::Cached::Unknown) {
-        theme_picker::Cached::Shown(state) => state,
-        _ => {
-            document.visible(&format!("{node}-row-{slot}"), true)?;
-            theme_picker::RowState {
-                name: None,
-                previews: vec![theme_picker::Cached::Unknown; nodes],
-            }
+    let mut state = if let theme_picker::Cached::Shown(state) =
+        std::mem::replace(row, theme_picker::Cached::Unknown)
+    {
+        state
+    } else {
+        document.visible(&format!("{node}-row-{slot}"), true)?;
+        theme_picker::RowState {
+            name: None,
+            previews: vec![theme_picker::Cached::Unknown; nodes],
         }
     };
     if state.name.as_deref() != Some(item.name.as_str()) {
         document.text_ref(&format!("{node}-name-{slot}"), &item.name)?;
         state.name = Some(item.name.clone());
     }
-    for index in 0..nodes {
+    for (index, preview_state) in state.previews.iter_mut().enumerate().take(nodes) {
         let preview = theme_picker::preview_node(kind, slot, index);
         let want = item.previews.get(index);
-        let unchanged = match (&state.previews[index], want) {
+        let unchanged = match (&*preview_state, want) {
             (theme_picker::Cached::Shown(key), Some(image)) => key.matches(image),
             (theme_picker::Cached::Hidden, None) => true,
             _ => false,
@@ -41,23 +42,19 @@ fn project_theme_row(
         if unchanged {
             continue;
         }
-        match want {
-            Some(image) => {
-                document.visible(&preview, true)?;
-                document.image_rgba8_shared(
-                    &preview,
-                    image.source.clone(),
-                    image.width,
-                    image.height,
-                    Arc::clone(&image.pixels),
-                )?;
-                state.previews[index] =
-                    theme_picker::Cached::Shown(theme_picker::PreviewKey::of(image));
-            }
-            None => {
-                document.visible(&preview, false)?;
-                state.previews[index] = theme_picker::Cached::Hidden;
-            }
+        if let Some(image) = want {
+            document.visible(&preview, true)?;
+            document.image_rgba8_shared(
+                &preview,
+                image.source.clone(),
+                image.width,
+                image.height,
+                Arc::clone(&image.pixels),
+            )?;
+            *preview_state = theme_picker::Cached::Shown(theme_picker::PreviewKey::of(image));
+        } else {
+            document.visible(&preview, false)?;
+            *preview_state = theme_picker::Cached::Hidden;
         }
     }
     *row = theme_picker::Cached::Shown(state);
@@ -175,10 +172,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 // A closed picker hides its rows once, on the settle that closes it. Rows already
                 // hidden in the cache are not rewritten while it stays closed.
                 if projected == Some(kind) {
-                    for slot in 0..theme_picker::THEME_ROW_SLOTS {
-                        if !matches!(picker.rows[slot], theme_picker::Cached::Hidden) {
+                    for (slot, row) in picker
+                        .rows
+                        .iter_mut()
+                        .enumerate()
+                        .take(theme_picker::THEME_ROW_SLOTS)
+                    {
+                        if !matches!(*row, theme_picker::Cached::Hidden) {
                             document.visible(&format!("{node}-row-{slot}"), false)?;
-                            picker.rows[slot] = theme_picker::Cached::Hidden;
+                            *row = theme_picker::Cached::Hidden;
                         }
                     }
                 }
@@ -197,15 +199,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             // Rows and their images are uploaded only while the picker is open; a
             // closed picker keeps its previews in the registry, not in the document.
-            for slot in 0..theme_picker::THEME_ROW_SLOTS {
+            for (slot, row) in picker
+                .rows
+                .iter_mut()
+                .enumerate()
+                .take(theme_picker::THEME_ROW_SLOTS)
+            {
                 match items.get(slot) {
                     Some(item) => {
-                        project_theme_row(document, kind, slot, item, &mut picker.rows[slot])?;
+                        project_theme_row(document, kind, slot, item, row)?;
                     }
                     None => {
-                        if !matches!(picker.rows[slot], theme_picker::Cached::Hidden) {
+                        if !matches!(*row, theme_picker::Cached::Hidden) {
                             document.visible(&format!("{node}-row-{slot}"), false)?;
-                            picker.rows[slot] = theme_picker::Cached::Hidden;
+                            *row = theme_picker::Cached::Hidden;
                         }
                     }
                 }

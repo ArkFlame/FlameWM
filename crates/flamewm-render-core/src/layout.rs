@@ -397,15 +397,15 @@ impl LayoutEngine {
                 flex_bases: std::mem::take(&mut scratch.flex_bases),
                 flex_depth: std::mem::take(&mut scratch.flex_depth),
             };
-            engine.layout_node(
-                document.document.root,
-                0.0,
-                0.0,
-                viewport.width.max(0.0),
-                viewport.height.max(0.0),
-                Some(viewport.width.max(0.0)),
-                Some(viewport.height.max(0.0)),
-            );
+            engine.layout_node(NodePlace {
+                index: document.document.root,
+                x: 0.0,
+                y: 0.0,
+                avail_w: viewport.width.max(0.0),
+                avail_h: viewport.height.max(0.0),
+                forced_w: Some(viewport.width.max(0.0)),
+                forced_h: Some(viewport.height.max(0.0)),
+            });
             let measures = engine.measures;
             // Hand the rows back so the next pass reuses their allocations.
             scratch.flex_bases = engine.flex_bases;

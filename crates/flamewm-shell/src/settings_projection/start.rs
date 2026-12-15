@@ -161,6 +161,36 @@ fn read_capped(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Start presentation for the panel edge hosting Start. `start_button` is the Start button's root
+/// device rect `(x, y, width, height)`, which Magic Lamp folds into. `None` keeps the immediate
+/// show: animations disabled, `none`, an unknown style, or Magic Lamp before the button has layout.
+#[must_use]
+pub fn start_slide(
+    snapshot: &SettingsSnapshot,
+    edge: PanelEdge,
+    start_button: Option<(i32, i32, u32, u32)>,
+) -> Option<SlideConfig> {
+    let speed = motion_scale(snapshot);
+    if speed == 0
+        || !bool_setting(snapshot, "animationsEnabled", true)
+        || !bool_setting(snapshot, "startAnimationEnabled", true)
+    {
+        return None;
+    }
+    let edge = match edge {
+        PanelEdge::Bottom => SlideEdge::Bottom,
+        PanelEdge::Top => SlideEdge::Top,
+        PanelEdge::Left => SlideEdge::Left,
+        PanelEdge::Right => SlideEdge::Right,
+    };
+    match text_setting(snapshot, "startAnimation", DEFAULT_START_ANIMATION).as_str() {
+        "slide" | "slide-up" => Some(SlideConfig::slide(edge, speed)),
+        "fade" => Some(SlideConfig::fade(edge, speed)),
+        "magic-lamp" => start_button.map(|target| SlideConfig::lamp(edge, speed, target)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,35 +277,5 @@ mod tests {
         );
         let over = vec![0u8; MAX_START_ICON_BYTES as usize + 1];
         assert!(read_capped(&over[..]).is_err());
-    }
-}
-
-/// Start presentation for the panel edge hosting Start. `start_button` is the Start button's root
-/// device rect `(x, y, width, height)`, which Magic Lamp folds into. `None` keeps the immediate
-/// show: animations disabled, `none`, an unknown style, or Magic Lamp before the button has layout.
-#[must_use]
-pub fn start_slide(
-    snapshot: &SettingsSnapshot,
-    edge: PanelEdge,
-    start_button: Option<(i32, i32, u32, u32)>,
-) -> Option<SlideConfig> {
-    let speed = motion_scale(snapshot);
-    if speed == 0
-        || !bool_setting(snapshot, "animationsEnabled", true)
-        || !bool_setting(snapshot, "startAnimationEnabled", true)
-    {
-        return None;
-    }
-    let edge = match edge {
-        PanelEdge::Bottom => SlideEdge::Bottom,
-        PanelEdge::Top => SlideEdge::Top,
-        PanelEdge::Left => SlideEdge::Left,
-        PanelEdge::Right => SlideEdge::Right,
-    };
-    match text_setting(snapshot, "startAnimation", DEFAULT_START_ANIMATION).as_str() {
-        "slide" | "slide-up" => Some(SlideConfig::slide(edge, speed)),
-        "fade" => Some(SlideConfig::fade(edge, speed)),
-        "magic-lamp" => start_button.map(|target| SlideConfig::lamp(edge, speed, target)),
-        _ => None,
     }
 }

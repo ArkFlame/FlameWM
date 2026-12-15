@@ -1,6 +1,6 @@
-//! ScreenCast session state machine (S0) and the fail-closed consent and lock gate (S1).
+//! `ScreenCast` session state machine (S0) and the fail-closed consent and lock gate (S1).
 //!
-//! Pure logic: no D-Bus, no PipeWire, no lock-state source. Every session is bound to the bus
+//! Pure logic: no D-Bus, no `PipeWire`, no lock-state source. Every session is bound to the bus
 //! unique name that created it (its owner); a session handle is a random 128-bit object path, so
 //! a caller cannot name or reach another caller's session. The bus path in `screencast.rs` drives
 //! this table; no stream exists until S4.
@@ -19,14 +19,14 @@ pub const MAX_SESSIONS: usize = 16;
 /// also end with their owner or with a lock transition.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Most live sessions one caller may hold, whatever its app_ids. Stops one caller from taking
-/// every global slot by opening sessions under distinct app_ids.
+/// Most live sessions one caller may hold, whatever its `app_ids`. Stops one caller from taking
+/// every global slot by opening sessions under distinct `app_ids`.
 pub const MAX_SESSIONS_PER_CALLER: usize = 4;
 
 /// Object path prefix of every session handle this backend mints.
 pub const SESSION_PATH_PREFIX: &str = "/org/freedesktop/portal/desktop/session/flamewm/";
 
-/// Why a ScreenCast call is refused. Every refusal is portal response 2 with empty results.
+/// Why a `ScreenCast` call is refused. Every refusal is portal response 2 with empty results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The handle names no live session of this caller. Also used for a foreign caller, so a
@@ -34,7 +34,7 @@ pub enum Refusal {
     UnknownSession,
     /// `create` was asked to reuse a live handle.
     DuplicateSession,
-    /// The caller already owns a live session for this app_id.
+    /// The caller already owns a live session for this `app_id`.
     AppBusy,
     /// The call is not allowed in the session's current phase.
     WrongPhase,
@@ -263,7 +263,7 @@ impl CaptureGate for ConsentGate<'_> {
     }
 }
 
-/// Live ScreenCast sessions keyed by their random handle. Every lookup takes the caller's bus
+/// Live `ScreenCast` sessions keyed by their random handle. Every lookup takes the caller's bus
 /// name; a session answers only to the owner that created it.
 #[derive(Default)]
 pub struct SessionTable {
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(table.expire_idle(later, IDLE_TIMEOUT), 2);
         assert_eq!(table.phase(&idle, OWNER), None);
         assert_eq!(table.phase(&started, OTHER_OWNER), None);
-        assert!(table.live_started().is_empty());
+        assert_eq!(table.live_started().len(), 0);
     }
 
     #[test]

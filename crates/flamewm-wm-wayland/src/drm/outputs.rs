@@ -142,10 +142,12 @@ pub(super) fn connector_edid_hz(device: &DrmDevice, conn: connector::Handle) -> 
     range
 }
 
+type EdidRangeEntry = (u64, Option<(u32, u32)>);
+
 thread_local! {
     /// Parsed EDID range per connector, with the EDID blob id it came from. Bounded by the
     /// connector count, since each connector handle holds one entry.
-    static EDID_RANGE_CACHE: std::cell::RefCell<std::collections::HashMap<u32, (u64, Option<(u32, u32)>)>> =
+    static EDID_RANGE_CACHE: std::cell::RefCell<std::collections::HashMap<u32, EdidRangeEntry>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -273,13 +275,12 @@ pub(super) fn sync_blue_light(
         && lut_write_due(*lut, intensity)
     {
         let curves = (intensity > 0).then(|| gamma_lut(intensity, gamma.size as usize));
-        match gamma_commit(device, crtc, gamma, curves.as_ref()) {
-            Ok(()) => lut.applied = Some(intensity),
-            Err(_) => {
-                lut.failed = true;
-                lut.applied = None;
-                let _ = gamma_commit(device, crtc, gamma, None);
-            }
+        if gamma_commit(device, crtc, gamma, curves.as_ref()).is_ok() {
+            lut.applied = Some(intensity);
+        } else {
+            lut.failed = true;
+            lut.applied = None;
+            let _ = gamma_commit(device, crtc, gamma, None);
         }
     }
     decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed)
@@ -337,7 +338,7 @@ impl State {
         let delay = after.saturating_sub(self.idle_last_input.elapsed());
         self.idle_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(delay), |_, _, state: &mut State| {
+            .insert_source(Timer::from_duration(delay), |_, (), state: &mut State| {
                 crate::idle_notify::fire_idle_timer(state)
             })
             .ok();
@@ -647,7 +648,7 @@ pub(super) fn presentation_mode(mode: DrmMode) -> Mode {
 /// The stored output mode is kept when the connector still offers it: a mode that fell back after
 /// the kernel rejected the preferred one must not be retried on every hotplug settle. A changed
 /// EDID blob or a stored mode that disappeared triggers a fresh selection, staged on the compositor
-/// first so a rejected mode leaves the old geometry untouched. `use_mode` is smithay's TEST_ONLY
+/// first so a rejected mode leaves the old geometry untouched. `use_mode` is smithay's `TEST_ONLY`
 /// probe; the next paint commits it.
 fn reconcile_present_output(d: &mut Drm, state: &mut State, index: usize) {
     let connector = d.surfaces[index].connector;
@@ -1072,7 +1073,7 @@ pub(super) fn build_output(
         .iter()
         .copied()
         .collect();
-    let renderer_formats: Vec<Format> = d.formats.to_vec();
+    let renderer_formats: Vec<Format> = d.formats.clone();
     let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
     let (drm_width, drm_height) = drm_mode.size();
     let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
@@ -1234,7 +1235,7 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
     // Each output installs from its own planes and its own rung, in surface order. With one output
     // this is the same single pass as before. Each install writes that output's own slot (V16-077);
     // the global snapshot is the primary output's slot and is the default for unbound surfaces.
-    let renderer_formats: Vec<Format> = d.formats.to_vec();
+    let renderer_formats: Vec<Format> = d.formats.clone();
     for out in &d.surfaces {
         let Some(rung) = out.scanout_rung else {
             continue;
@@ -1776,7 +1777,7 @@ mod tests {
 
     #[test]
     fn empty_input_gives_empty_output() {
-        assert!(assign_crtcs::<u32>(&[], &[]).is_empty());
+        assert_eq!(assign_crtcs::<u32>(&[], &[]), Vec::new());
     }
 
     /// S4: a scanout hint needs plane AND renderer support, so a format only one side has is dropped.
@@ -1790,8 +1791,14 @@ mod tests {
         let renderer = [fmt(Fourcc::Argb8888), fmt(Fourcc::Xrgb8888)];
         let hint = crate::dmabuf::scanout_tranche_formats(&planes, &renderer);
         assert_eq!(hint, vec![fmt(Fourcc::Argb8888)]);
-        assert!(crate::dmabuf::scanout_tranche_formats(&[], &renderer).is_empty());
-        assert!(crate::dmabuf::scanout_tranche_formats(&planes, &[]).is_empty());
+        assert_eq!(
+            crate::dmabuf::scanout_tranche_formats(&[], &renderer),
+            Vec::new()
+        );
+        assert_eq!(
+            crate::dmabuf::scanout_tranche_formats(&planes, &[]),
+            Vec::new()
+        );
     }
 
     /// P1: modern hardware (plane advertises Argb8888) keeps the original order.
@@ -2061,8 +2068,11 @@ mod mode_fallback_tests {
 
     #[test]
     fn an_out_of_range_choice_gives_no_attempts() {
-        assert!(mode_attempt_order(&[], 0).is_empty());
-        assert!(mode_attempt_order(&[mode(1920, 1080, 60_000)], 3).is_empty());
+        assert_eq!(mode_attempt_order(&[], 0), Vec::new());
+        assert_eq!(
+            mode_attempt_order(&[mode(1920, 1080, 60_000)], 3),
+            Vec::new()
+        );
     }
 
     #[test]

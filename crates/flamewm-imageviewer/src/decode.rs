@@ -81,6 +81,7 @@ fn decode_target_at(width: u64, height: u64, edge: u32) -> Option<(u32, u32)> {
 }
 
 /// [`decode_target_at`] with the active-image cap ([`MAX_DECODE_EDGE`]).
+#[cfg(test)]
 fn decode_target(width: u64, height: u64) -> Option<(u32, u32)> {
     decode_target_at(width, height, MAX_DECODE_EDGE)
 }
@@ -356,28 +357,27 @@ fn decode_file_bounded(
     }
     let reduced = declared.and_then(|(width, height)| decode_target_at(width, height, edge));
     check_not_cancelled(cancelled)?;
-    let (image, full) = match reduced {
-        // Reduce at decode time: never build a full 100 MP RGBA just to scale it down afterwards.
-        Some((width, height)) => (
+    // Reduce at decode time: never build a full 100 MP RGBA just to scale it down afterwards.
+    let (image, full) = if let Some((width, height)) = reduced {
+        (
             decode_bytes_at(&bytes, format, width, height, ScaleFilter::Area)?,
             false,
-        ),
-        None => {
-            let natural = decode_bytes(&bytes, format)?;
-            if u64::from(natural.width) * u64::from(natural.height) > MAX_PIXELS {
-                return Err("image has too many pixels to show".into());
-            }
-            // No header dimensions (SVG, a malformed header): the natural decode is the only
-            // size source, so bound a preview by scaling it here rather than caching it whole.
-            if edge < MAX_DECODE_EDGE && natural.width.max(natural.height) > edge {
-                let (fit_w, fit_h) =
-                    flamewm_image_core::fit_within(natural.width, natural.height, edge, edge);
-                let scaled = scale_rgba(&natural, fit_w, fit_h, ScaleFilter::Area)
-                    .ok_or("requested size overflows")?;
-                (scaled, false)
-            } else {
-                (natural, true)
-            }
+        )
+    } else {
+        let natural = decode_bytes(&bytes, format)?;
+        if u64::from(natural.width) * u64::from(natural.height) > MAX_PIXELS {
+            return Err("image has too many pixels to show".into());
+        }
+        // No header dimensions (SVG, a malformed header): the natural decode is the only
+        // size source, so bound a preview by scaling it here rather than caching it whole.
+        if edge < MAX_DECODE_EDGE && natural.width.max(natural.height) > edge {
+            let (fit_w, fit_h) =
+                flamewm_image_core::fit_within(natural.width, natural.height, edge, edge);
+            let scaled = scale_rgba(&natural, fit_w, fit_h, ScaleFilter::Area)
+                .ok_or("requested size overflows")?;
+            (scaled, false)
+        } else {
+            (natural, true)
         }
     };
     if u64::from(image.width) * u64::from(image.height) > MAX_PIXELS {
@@ -391,6 +391,7 @@ fn decode_file_bounded(
 ///
 /// Convenience wrapper for one-off callers, which allocate their own run scratch. The decode
 /// worker uses [`crop_with_runs`] with a reused buffer so repeated View jobs do not reallocate.
+#[cfg(test)]
 #[must_use]
 pub fn crop(base: &RgbaImage, display: (u32, u32), rect: Rect) -> Vec<u8> {
     let mut runs = Vec::new();
@@ -453,6 +454,8 @@ pub type Decode = fn(&Path, &dyn Fn() -> bool) -> Result<RgbaImage, String>;
 /// longer matches the file on disk is stale and must be re-decoded.
 type FileStamp = (SystemTime, u64);
 
+type ReducedEntry = (PathBuf, Option<FileStamp>, (u32, u32), Arc<RgbaImage>);
+
 /// Display-sized copies of the source, keyed by path, file stamp and display size, bounded by
 /// [`REDUCED_SLOTS`], [`REDUCED_BUDGET_BYTES`] and the combined cap the worker passes in. Every
 /// copy is produced by the same area filter from the source, so a hit returns exactly the pixels a
@@ -460,7 +463,7 @@ type FileStamp = (SystemTime, u64);
 #[derive(Default)]
 struct Reduced {
     /// Least recently used first.
-    entries: Vec<(PathBuf, Option<FileStamp>, (u32, u32), Arc<RgbaImage>)>,
+    entries: Vec<ReducedEntry>,
     /// Sum of the entry byte counts, for the budget.
     bytes: usize,
 }
@@ -686,6 +689,7 @@ pub struct Worker {
 
 impl Worker {
     /// Starts the prefetch thread. It blocks on the queue while idle, so an idle viewer does no work.
+    #[cfg(test)]
     #[must_use]
     pub fn new(decode: Decode) -> Self {
         Self::with_preview(decode, None)
@@ -938,6 +942,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
 }
 
 /// Worker loop. Returns when the UI side drops its sender.
+#[cfg(test)]
 pub fn run(jobs: &Receiver<Job>, replies: &Sender<Reply>, wake: &mut UnixStream) {
     run_until(jobs, replies, wake, None);
 }

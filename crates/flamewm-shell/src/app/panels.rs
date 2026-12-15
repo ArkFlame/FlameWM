@@ -554,7 +554,7 @@ impl ShellLoop {
                 self.task_icon_caches
                     .get(handle)
                     .and_then(|cache| cache.tray)
-                    .map(|state| (handle.clone(), output.clone(), state))
+                    .map(|state| (*handle, output.clone(), state))
             })
             .collect();
         match self.surfaces.sync_panel_context(runtime, snapshot) {

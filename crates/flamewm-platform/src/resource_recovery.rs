@@ -210,13 +210,14 @@ pub fn run_sweep(
                     false
                 }
                 SweepDecision::Retain(_) => true,
-                SweepDecision::Restore(step) => match io.restore(&step) {
-                    Ok(true) => false,
-                    Ok(false) | Err(_) => {
+                SweepDecision::Restore(step) => {
+                    if let Ok(true) = io.restore(&step) {
+                        false
+                    } else {
                         report.restore_failures += 1;
                         true
                     }
-                },
+                }
             };
             if retain {
                 remaining.push(line);

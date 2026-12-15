@@ -1064,6 +1064,26 @@ mod owner_tests {
     }
 
     #[test]
+    fn consumer_framerate_applies_only_to_the_callers_live_stream() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Pacing");
+        backend.set_output_refresh_hz(30);
+        assert_eq!(
+            backend.set_consumer_framerate(&session, OWNER, 25, 0),
+            Ok(())
+        );
+        assert_eq!(
+            backend.set_consumer_framerate(&session, ":1.61", 25, 0),
+            Err(Refusal::UnknownSession)
+        );
+        assert_eq!(
+            backend.set_consumer_framerate(&session, OWNER, 25, 60),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn locking_revokes_every_started_stream_and_session() {
         let destroyed = Destroyed::default();
         let mut backend = wired(Box::new(Grant), &destroyed);

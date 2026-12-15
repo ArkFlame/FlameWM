@@ -230,7 +230,7 @@ impl State {
     /// timers see it. smithay ignores repeated identical values, so every publish may call it.
     fn publish_idle_inhibition(&mut self) {
         let set = &mut self.compat.idle_inhibitors;
-        let any = set.is_inhibited(|held| held.is_alive());
+        let any = set.is_inhibited(Weak::is_alive);
         let was = self.output_power.idle_inhibited();
         self.output_power.set_idle_inhibited(any);
         crate::idle_notify::set_inhibited(self, any);
@@ -241,14 +241,14 @@ impl State {
 impl IdleInhibitHandler for State {
     fn inhibit(&mut self, surface: WlSurface) {
         let set = &mut self.compat.idle_inhibitors;
-        set.prune(|held| held.is_alive());
+        set.prune(Weak::is_alive);
         set.inhibit(surface.downgrade());
         self.publish_idle_inhibition();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
         let set = &mut self.compat.idle_inhibitors;
-        set.prune(|held| held.is_alive());
+        set.prune(Weak::is_alive);
         set.uninhibit(&surface.downgrade());
         self.publish_idle_inhibition();
     }

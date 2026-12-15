@@ -431,7 +431,13 @@ impl TaskContent {
                 .tasks
                 .iter()
                 .map(|entry| entry.app_id.as_str())
-                .chain(snapshot.panels.pinned_apps.iter().map(|app| app.as_str()))
+                .chain(
+                    snapshot
+                        .panels
+                        .pinned_apps
+                        .iter()
+                        .map(flamewm_api::DesktopAppId::as_str),
+                )
                 .collect();
             resolved.retain(|entry| live.contains(entry.app_id.as_str()));
         }

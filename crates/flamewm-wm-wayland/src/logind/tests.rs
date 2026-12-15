@@ -723,7 +723,7 @@ pub(super) fn pause_kinds_carry_their_ack_requirement() {
     assert_eq!(PauseKind::Gone.name(), "gone");
 }
 
-/// P2/c: a failed GetSessionByPID is not "ours" by default. An inactive session whose owner is
+/// P2/c: a failed `GetSessionByPID` is not "ours" by default. An inactive session whose owner is
 /// another uid is rejected with a precise reason, and nothing is taken over.
 #[test]
 pub(super) fn failed_pid_lookup_does_not_make_a_foreign_session_ours() {
@@ -894,10 +894,10 @@ pub(super) fn prepare_for_sleep_is_queued_apart_from_device_events() {
         session.take_sleep_events(),
         vec![SleepEvent::Prepare, SleepEvent::Resumed]
     );
-    assert!(session.take_sleep_events().is_empty());
+    assert_eq!(session.take_sleep_events(), [] as [SleepEvent; 0]);
     assert!(session.take_events().is_empty());
     assert!(session.is_active_flag());
-    assert!(fake.pause_acks().is_empty());
+    assert_eq!(fake.pause_acks(), [] as [(u32, u32); 0]);
 
     fake.signal_pause(1, 2, PauseKind::Pause);
     session.take_events();
@@ -1091,6 +1091,6 @@ mod real_bus {
         super::super::Bus::pump(&bus).expect("a healthy bus pumps");
         drop(daemon);
         let error = super::super::Bus::pump(&bus).expect_err("a dead daemon fails the pump");
-        assert!(!error.to_string().is_empty());
+        assert_ne!(error.to_string(), "");
     }
 }

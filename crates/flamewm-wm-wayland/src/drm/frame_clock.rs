@@ -93,9 +93,7 @@ pub(crate) struct Plan {
 /// Callback deadline on the same monotonic clock as the predicted vblank.
 /// An unknown prediction is due immediately; a late deadline is never postponed.
 pub(crate) fn callback_due_ns(now_ns: u64, predicted_vblank_ns: Option<u64>, lead_ns: u64) -> u64 {
-    predicted_vblank_ns
-        .map(|vblank| vblank.saturating_sub(lead_ns).max(now_ns))
-        .unwrap_or(now_ns)
+    predicted_vblank_ns.map_or(now_ns, |vblank| vblank.saturating_sub(lead_ns).max(now_ns))
 }
 
 /// Frame clock for one output. Copy-cheap; the caller owns it per CRTC.
@@ -170,14 +168,14 @@ impl FrameClock {
         }
         let missed = seq - prev.seq - 1;
         self.missed += missed;
-        if missed == 0 {
-            if let Mode::Fixed { .. } = self.mode {
-                let step = self.interval_ns();
-                let predicted = prev.ts_ns.saturating_add(step);
-                let drift = ts_ns.abs_diff(predicted);
-                if drift > step / DRIFT_RESYNC_DIVISOR {
-                    self.resyncs += 1;
-                }
+        if missed == 0
+            && let Mode::Fixed { .. } = self.mode
+        {
+            let step = self.interval_ns();
+            let predicted = prev.ts_ns.saturating_add(step);
+            let drift = ts_ns.abs_diff(predicted);
+            if drift > step / DRIFT_RESYNC_DIVISOR {
+                self.resyncs += 1;
             }
         }
         self.anchor = Some(Flip { seq, ts_ns });

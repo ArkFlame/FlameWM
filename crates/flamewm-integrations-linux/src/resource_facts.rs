@@ -194,7 +194,7 @@ fn cgroup_capacity(identity: &str, own_quota: bool) -> Option<f64> {
     }
     while dir != root {
         let text = fs::read_to_string(dir.join("cpu.max")).ok()?;
-        if let Some(cores) = parse_cpu_max(&text)? {
+        if let CpuMax::Limited(cores) = parse_cpu_max(&text)? {
             capacity = capacity.min(cores);
         }
         dir = dir.parent()?;
@@ -207,12 +207,11 @@ fn cpu_count(text: &str) -> Option<u32> {
     let mut total: u32 = 0;
     let mut previous_high = None;
     for part in text.trim().split(',') {
-        let (low, high) = match part.split_once('-') {
-            Some((low, high)) => (low.parse::<u32>().ok()?, high.parse::<u32>().ok()?),
-            None => {
-                let single = part.parse::<u32>().ok()?;
-                (single, single)
-            }
+        let (low, high) = if let Some((low, high)) = part.split_once('-') {
+            (low.parse::<u32>().ok()?, high.parse::<u32>().ok()?)
+        } else {
+            let single = part.parse::<u32>().ok()?;
+            (single, single)
         };
         if previous_high.is_some_and(|previous| low <= previous) {
             return None;
@@ -224,9 +223,16 @@ fn cpu_count(text: &str) -> Option<u32> {
     (total > 0).then_some(total)
 }
 
-/// Parses `cpu.max` as `$MAX $PERIOD`. The outer `None` is a malformed file; the inner `None` is
-/// an unlimited `max` quota.
-fn parse_cpu_max(text: &str) -> Option<Option<f64>> {
+/// A parsed `cpu.max` quota limit.
+enum CpuMax {
+    /// An unlimited `max` quota.
+    Unlimited,
+    /// A finite quota in logical cores.
+    Limited(f64),
+}
+
+/// Parses `cpu.max` as `$MAX $PERIOD`. `None` is a malformed file.
+fn parse_cpu_max(text: &str) -> Option<CpuMax> {
     let mut fields = text.split_whitespace();
     let quota = fields.next()?;
     let period: u64 = fields.next()?.parse().ok()?;
@@ -234,8 +240,8 @@ fn parse_cpu_max(text: &str) -> Option<Option<f64>> {
         return None;
     }
     if quota == "max" {
-        return Some(None);
+        return Some(CpuMax::Unlimited);
     }
     let quota: u64 = quota.parse().ok()?;
-    Some(Some(quota as f64 / period as f64))
+    Some(CpuMax::Limited(quota as f64 / period as f64))
 }

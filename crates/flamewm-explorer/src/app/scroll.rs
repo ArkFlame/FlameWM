@@ -44,7 +44,7 @@ pub(crate) fn spawn_hidden_grace(
                 loop {
                     let step = clock
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .step(Instant::now());
                     match step {
                         thumbs::GraceStep::Sleep(delay) => std::thread::sleep(delay),
@@ -179,7 +179,7 @@ impl ExplorerApp {
     pub(crate) fn column_grip(&mut self, divider: Divider, e: &UiActionEvent) {
         match e.phase {
             UiActionPhase::Press if e.button == 1 && e.inside => {
-                self.col_drag = Some((divider, e.x))
+                self.col_drag = Some((divider, e.x));
             }
             UiActionPhase::Motion => {
                 if let Some((active, last)) = self.col_drag {

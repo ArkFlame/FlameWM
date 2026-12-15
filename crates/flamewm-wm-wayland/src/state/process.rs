@@ -116,7 +116,7 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
                             }
                         }
                         Err(error) => {
-                            eprintln!("flamewm-wayland: spawn {} failed: {error}", request.program)
+                            eprintln!("flamewm-wayland: spawn {} failed: {error}", request.program);
                         }
                     }
                 }

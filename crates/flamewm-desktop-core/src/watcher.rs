@@ -127,7 +127,7 @@ mod tests {
             .collect();
         let batch = reduce(&events);
         assert!(!batch.requires_rescan);
-        assert!(batch.renames.is_empty());
+        assert_eq!(batch.renames.len(), 0);
         assert_eq!(batch.touched.len(), MAX_PENDING_PATHS);
     }
 
@@ -144,7 +144,7 @@ mod tests {
         let batch = reduce(&events);
         assert!(batch.requires_rescan);
         assert!(!batch.watcher_invalidated);
-        assert!(batch.renames.is_empty());
+        assert_eq!(batch.renames.len(), 0);
         // Overflow sources are dropped; the rescan recovers final state.
         assert_eq!(batch.touched.len(), MAX_PENDING_PATHS);
     }
@@ -222,7 +222,7 @@ mod tests {
         }
         let batch = reduce(&events);
         assert!(!batch.requires_rescan);
-        assert!(batch.touched.is_empty());
+        assert_eq!(batch.touched.len(), 0);
         assert_eq!(batch.renames.len(), MAX_PENDING_PATHS * 2);
     }
 }

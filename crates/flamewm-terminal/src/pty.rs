@@ -139,7 +139,7 @@ impl WriteDrain {
 /// A stopped child with a full PTY buffer can stall it, but teardown kills
 /// the child (closing the slave), which errors the write and ends the thread;
 /// the writer never blocks the UI or teardown threads. Making the master
-/// nonblocking instead would share O_NONBLOCK across the reader clone
+/// nonblocking instead would share `O_NONBLOCK` across the reader clone
 /// (same open file description), so it is deliberately not done here.
 fn write_chunk(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     sink.write_all(bytes)?;
@@ -391,6 +391,7 @@ impl Drop for PtyProcess {
 
 /// Hangs `child` up, waits up to `HANGUP_GRACE` for it to exit, then kills and reaps it. Sends no
 /// signal to a child that already exited; the final `wait` reaps it either way.
+#[cfg(test)]
 fn hangup_then_reap(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     hangup_then_reap_with_master(child, None)
 }
@@ -413,12 +414,12 @@ fn hangup_then_reap_with_master(
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::HUP);
         // A shell may handle HUP without exiting while its foreground pipeline
         // keeps the slave open. Hang up that distinct foreground group too.
-        if let Some(master) = master {
-            if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
-                let own_group = rustix::process::getpgrp().as_raw_nonzero();
-                if fg.as_raw_nonzero() != pid.as_raw_nonzero() && own_group != fg.as_raw_nonzero() {
-                    let _ = rustix::process::kill_process_group(fg, rustix::process::Signal::HUP);
-                }
+        if let Some(master) = master
+            && let Ok(fg) = rustix::termios::tcgetpgrp(master)
+        {
+            let own_group = rustix::process::getpgrp().as_raw_nonzero();
+            if fg.as_raw_nonzero() != pid.as_raw_nonzero() && own_group != fg.as_raw_nonzero() {
+                let _ = rustix::process::kill_process_group(fg, rustix::process::Signal::HUP);
             }
         }
         // Block on the child's pidfd with the grace as the poll timeout: one syscall wait
@@ -435,25 +436,24 @@ fn hangup_then_reap_with_master(
             // Foreground job first: job-control shells put the foreground
             // pipeline in its own group (not the leader's), so the leader
             // group kill below would miss it.
-            if let Some(master) = master {
-                if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
-                    // Never signal our own group: without `setsid` the shell
-                    // shares it, and killpg would hit FlameWM itself. The
-                    // direct-spawn slave is never acquired as a controlling
-                    // terminal, so its foreground group is unset: rustix
-                    // maps that 0 to an error above, and `as_raw_nonzero`
-                    // cannot represent it, so a 0 never reaches killpg.
-                    let own_group = rustix::process::getpgrp().as_raw_nonzero();
-                    // Kill-time identity re-check: fresh `tcgetpgrp` plus
-                    // `fg_in_child_session` pin this pgid to our child's
-                    // session; failing closed leaves master-close hangup.
-                    if fg.as_raw_nonzero() != pid.as_raw_nonzero()
-                        && own_group != fg.as_raw_nonzero()
-                        && fg_in_child_session(fg, pid)
-                    {
-                        let _ =
-                            rustix::process::kill_process_group(fg, rustix::process::Signal::KILL);
-                    }
+            if let Some(master) = master
+                && let Ok(fg) = rustix::termios::tcgetpgrp(master)
+            {
+                // Never signal our own group: without `setsid` the shell
+                // shares it, and killpg would hit FlameWM itself. The
+                // direct-spawn slave is never acquired as a controlling
+                // terminal, so its foreground group is unset: rustix
+                // maps that 0 to an error above, and `as_raw_nonzero`
+                // cannot represent it, so a 0 never reaches killpg.
+                let own_group = rustix::process::getpgrp().as_raw_nonzero();
+                // Kill-time identity re-check: fresh `tcgetpgrp` plus
+                // `fg_in_child_session` pin this pgid to our child's
+                // session; failing closed leaves master-close hangup.
+                if fg.as_raw_nonzero() != pid.as_raw_nonzero()
+                    && own_group != fg.as_raw_nonzero()
+                    && fg_in_child_session(fg, pid)
+                {
+                    let _ = rustix::process::kill_process_group(fg, rustix::process::Signal::KILL);
                 }
             }
             // Signal only per the alive snapshot (pgid == pid after

@@ -35,7 +35,7 @@ impl GestureOpen {
     }
 
     /// Whether an update of `kind` belongs to the open gesture.
-    pub(crate) fn updates(&self, kind: GestureKind) -> bool {
+    pub(crate) fn updates(self, kind: GestureKind) -> bool {
         self.0 == Some(kind)
     }
 

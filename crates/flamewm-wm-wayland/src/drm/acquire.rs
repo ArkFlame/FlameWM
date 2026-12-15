@@ -127,10 +127,10 @@ pub(super) struct Attempts<T, E> {
 /// `sleep` is called between attempts, never after the last one. The last error is returned as is,
 /// so the caller reports the precise reason. Each failed attempt drops what it acquired before the
 /// next one starts (the operation owns its descriptors).
-pub(super) fn retry<T, E>(
+pub(super) fn retry<T, E: AsRef<dyn Error + 'static>>(
     policy: RetryPolicy,
     mut sleep: impl FnMut(Duration),
-    is_transient: impl Fn(&E) -> bool,
+    is_transient: impl Fn(&(dyn Error + 'static)) -> bool,
     mut operation: impl FnMut() -> Result<T, E>,
 ) -> Attempts<T, E> {
     let waits = policy.schedule();
@@ -144,7 +144,7 @@ pub(super) fn retry<T, E>(
                     tries,
                 };
             }
-            Err(error) if is_transient(&error) && (tries as usize) <= waits.len() => {
+            Err(error) if is_transient(error.as_ref()) && (tries as usize) <= waits.len() => {
                 sleep(waits[tries as usize - 1]);
             }
             Err(error) => {
@@ -173,7 +173,7 @@ mod tests {
         let attempts = retry(
             policy,
             |d| slept.set(slept.get() + d),
-            |e: &Box<dyn Error>| classify(e.as_ref()) == Failure::Transient,
+            |e| classify(e) == Failure::Transient,
             || {
                 let i = index.get();
                 index.set(i + 1);
