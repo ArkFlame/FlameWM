@@ -156,10 +156,12 @@ dragging enabled), ABBA order, `--scenario window-move --pairs 3`.
 
 Only **one** pair survived the harness gates in the first attempt (`pairs=1 dropped=2`). A longer
 `--pairs 5` rerun produced **`pairs=0 dropped=5`** with this rejection distribution: 6
-`tick-spacing`, 3 harness exits, 1 `sample-window-short`. A second `--pairs 5` run on the same
-host returned `pairs=0 dropped=5` again, now dominated by harness exits (6) with 3 `tick-spacing`
-and 1 `sample-window-short`. Across both runs: 9 `tick-spacing`, 9 harness exits (scoped-scenarios
-`NO_TICK`), 2 short windows, 0 valid pairs. The tick-spacing gate (900-1100 ms between profiler
+`tick-spacing`, 3 harness exits, 1 `sample-window-short`. A second `--pairs 5` run returned
+`pairs=0 dropped=5` dominated by harness exits (6) with 3 `tick-spacing` and 1
+`sample-window-short`. After fixing the `NO_TICK` selector (nearest eligible tick on drift, commit
+`4a6493d4b`) a third `--pairs 5` run returned `pairs=0 dropped=5` with **8 `tick-spacing`, 2
+`sample-window-short` and no harness exits**: the selector defect is gone, and what remains is
+host-timing validity (the 900-1100 ms profiler-tick window plus two short sample brackets). The tick-spacing gate (900-1100 ms between profiler
 ticks) and the resulting `NO_TICK` selection are the binding limit on this live desktop, not the
 phase parser (which now selects the drag block correctly, 68/55 samples). A statistically usable
 p99 needs a quiet host; the `NO_TICK` rate itself is a harness-robustness follow-up.
