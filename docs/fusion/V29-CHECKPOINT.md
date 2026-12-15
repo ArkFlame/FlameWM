@@ -44,10 +44,15 @@
 - Builder fix `46aef8c37`: `packaging/debian/builder.Dockerfile` pinned Rust 1.88 while `Cargo.toml` declares `rust-version = "1.89"`; the pinned image now installs 1.89.
 - `scripts/build-deb` gained an opt-in `FLAMEWM_DEB_DOCKER_NETWORK` (applied to `build` and the inner run) because this host's Docker bridge has no DNS; the default is unchanged. Built with `FLAMEWM_DEB_DOCKER_NETWORK=host CARGO_BUILD_JOBS=2`.
 - Artifact: `.target/dist/flamewm_0.2.49_amd64.deb` (24.6 MiB), `INNER_EXIT:0`, script reported "checksums=verified, X11 session=present, terminal=present".
-- Rebuilt from the clean commit `2973c3501` (the first build ran with the packaging script
-  edit uncommitted, which would have entered the source tarball). The rebuilt `.deb` is
-  byte-identical to the first build: `42440850aba659b83839590cda318302dc54d11cbc1f83bb87d1a0fe066c73ec`.
-- SHA256 (clean-source rebuild): deb `42440850aba659b83839590cda318302dc54d11cbc1f83bb87d1a0fe066c73ec`, source tar `dc4cb3719a3adbfe42d36ec6655d32de7f6f8c08a1141f3bf28694c8cb92acf4`, linux tar `e9e579e1bbf12d5e040e2bb7cd373aacb7d2c46be1dcba48425cb3c112347113`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
+- **Final artifact rebuilt after the RustSec dependency bumps** (`serde_json 1.0.157`,
+  `zstd 0.14.3`, `rustix 1.1.6`, commit `4322009ac`), so the shipped lockfile is the
+  audited one. The earlier build (`42440850…73ec`) is superseded and must not be used.
+- SHA256 (audited lockfile): deb `39e43fc40c99832744c76b7f07bc545b3829b49e78ec8054973fd62f520c40fc`, source tar `132c803d60a16d4a9fa8560b4fbf2c875b6523ca82a74bed74c2ef284b951899`, linux tar `a0c3122ae13b9ae1548c2ae69c5f7d19e7717525573e93af7b23a07318232b17`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
+- Re-verified on the audited artifact: `Version: 0.2.49`, `Architecture: amd64`,
+  `Installed-Size: 186144`, `Depends: libc6 (>= 2.35), …`; max symbol `GLIBC_2.35`
+  (wayland/shell/apps) and `GLIBC_2.34` (session); 12,418 package entries / 12,183 files;
+  `/usr/bin/flamewm*` 0755; both session desktop files present; 0 setuid/setgid/world-writable
+  entries.
 - Metadata: Package `flamewm`, Version `0.2.49`, Architecture `amd64`, Section `x11`, Installed-Size `186156`, `Depends: libc6 (>= 2.35), ...`.
 - ABI: max symbol requirement `GLIBC_2.35` (flamewm-wayland, flamewm-shell, flamewm-apps), `GLIBC_2.34` for session/render-x11 - the jammy baseline.
 - Contents/permissions: 12,418 entries; `/usr/bin/flamewm*` 0755 (multi-call app hard links), `/usr/share/xsessions/flamewm.desktop` and `/usr/share/wayland-sessions/flamewm-wayland.desktop` present 0644; no setuid/setgid/world-writable files; no font binaries beyond the licensed bundled fallback.
@@ -71,9 +76,13 @@ with private Xvfb displays and isolated HOME/XDG; the host session is never touc
 | `scripts/break/explorer_keys_proof.py` | **PASS** (14/14, `EXIT:0`) | arrows, type-ahead, Enter/Backspace navigation, F2 rename on disk, Delete confirm, Escape cancel, Tab focus ring and wrap, Return on Cancel keeps the file, Return on the primary trashes it (`.trashinfo` written) |
 | `scripts/flamewm-nested-smoke` | **PASS** | nested compositor survived its 10 s bound under a private Xvfb |
 | `scripts/break/shell_sweep_proof.py` | **PASS** (30/30, `INNER_EXIT:0`) | four managed fake windows; Alt+Tab one step, Right/Left equivalence, Shift+Tab back, Escape keeps focus; task menu `Down`=Pin / `Down,Down`=Close / `Up` wraps to Close / Escape fires nothing; taskbar background menu `Down,Down` fires Task Manager and closes; desktop shows `Note.txt` and F2+Return renames it on disk; lock window appears, password Return sends once, empty password sends nothing, second grab is `AlreadyGrabbed` |
+| `scripts/break/media_card_proof.py` | **PASS** (6/6, `INNER_EXIT:0`) | tray media card opens; Tab walks transport stops; `Tab,Tab,Enter` dispatches `PlayPause` exactly once; `Shift+Tab,Space` dispatches `Previous` exactly once; Escape closes it and no transport call follows (fake MPRIS player log) |
+| `scripts/break/clipboard_persist.sh` | **PASS** (`PERSIST_EXIT:0`) | a Wayland clipboard text survives its owner's exit on the nested compositor; an oversize selection (>1 MiB) is dropped and not kept |
+| `scripts/break/clipboard_history_proof.sh` | **PASS** (`HISTORY_EXIT:0`) | three history entries listed newest-first, selection works, clear empties it, and the compositor log never contains the clipboard texts |
+| `scripts/perf/startup.sh` (task-manager) | **PASS** (2/2 runs, 0 failed) | task-manager maps and paints its window in isolation (mapped/painted medians 173/182 ms); PID+start-time selection and kill safety remain covered by the unit suite |
 | `scripts/perf/matched-latency` | **NO-DATA** | all three ABBA pairs rejected by the harness's own validity gates: `dirty-tree` in the main worktree (user-provided untracked files cannot be removed), then `tick-spacing` in a clean detached worktree (the host runs a live desktop, so consecutive profiler ticks fall outside 900-1100 ms). No hover/latency number is claimed. |
 | `scripts/fullscreen-frames` | **BLOCKED** | needs a `fullscreen-grid` client (`FULLSCREEN_GRID_BIN`, default `.target/release/fullscreen-grid`); no such binary or source exists in the tree, so the Alt+Enter/Alt+Tab frame sequence cannot run. |
-| `cargo-deny` / `cargo-audit` | **UNAVAILABLE** | neither tool is installed and the repository defines no `deny.toml`/audit step in `.github/workflows`; the security-adjacent repo gates that do exist (architecture guard, UI contract guard, package dependency/install-surface tests, RWR provenance) all pass in `scripts/lint` and `scripts/check`. |
+| `cargo-audit` (RustSec) | **PASS after fixes** | `cargo-audit audit --file Cargo.lock` now exits 0 with **0 vulnerabilities**. Four real advisories found and fixed by pin bumps: `serde_json 1.0.154 -> 1.0.157` (RUSTSEC-2026-0649/0650/0659) and `zstd 0.14.2 -> 0.14.3` (RUSTSEC-2026-0391); `rustix 1.1.4 -> 1.1.6` (RUSTSEC-2026-0486, unsound xattr). Remaining 8 warnings are accepted with reasons: `cgmath` unmaintained + unsound, `chrono` and `ttf-parser` unmaintained (all "no fixed upgrade"), and `pin-project-lite`/`serde`/`serde_core`/`serde_derive` locked at yanked-but-functional versions. Logs: `.agents/runtime/v29/security/cargo-audit*.log`. |
 
 Harness correction made while running these: a **relative** sandbox `OUT_DIR`/`BREAK_RUN`
 produces a relative sandbox `HOME`, which the product correctly rejects ("HOME is not
@@ -82,10 +91,22 @@ set" / "not an absolute path"), and that surfaced as a false trash/desktop failu
 relative sandbox path with a usage error, and the task-menu keyboard checks follow the
 documented row policy (Pin above Close, Close last) instead of the older order.
 
-Not executed (no isolated fixture exists in the repo): GameMode restore, Open With
-transaction/persistence, audio final-ack, Connections radio/pairing, Task Manager
-viewport/PID safety, clipboard/capture privacy beyond the unit tests in the 10,149-test
-suite. These remain unverified claims, not passes.
+Audio final-dispatch is now covered by `media_card_proof` (exactly one transport call per
+activation, none after close); clipboard persistence/cap/history privacy by the two
+clipboard proofs; Task Manager launch by `startup.sh`, with PID+start-time selection and
+kill safety covered by the unit suite.
+
+Still not executed as an isolated runtime fixture, with the reason:
+- **GameMode restore**: the scheduler drives `systemd-run --user --scope` and reads
+  logind; the sandbox has no user systemd, so an enable/focus-loss/disable/crash restore
+  cannot be observed here. Unit tests cover the policy and journal; the restore claim
+  stays unverified until run on a real session.
+- **Open With / XDG persistence**: no runtime fixture exists; the chooser, resolver,
+  writer and Settings parity are covered only by the workspace tests.
+- **Connections radio/pairing**: needs real BlueZ hardware/adapters (user-driven).
+- **Capture privacy**: needs a PipeWire/portal session; not available in the sandbox.
+
+These remain unverified claims, not passes.
 
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
