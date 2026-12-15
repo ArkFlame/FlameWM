@@ -168,7 +168,12 @@ DRAGFROM=''
 if [[ "$SCENARIO" == window-move ]]; then
   # Calibrated default: the managed terminal maps at 880x540+60+91 on XWayland, so its titlebar
   # sits just above y=91; drag it 200 px across. Overridable for a different placement.
-  DRAGFROM="${DRAG_FROM:-500,76},${DRAG_TO:-700,76},60,3000,1000"
+  DRAGFROM="${DRAG_FROM:-500,76},${DRAG_TO:-700,76},120,3000,1000"
+  # The move must change the window rect: outline-only dragging (the default) paints just the
+  # landing ring, so the input->scene->flip probes see no scene action. The WM reads
+  # $FLAMEWM_CONFIG_DIR/settings.toml (set to $RUN/home/.config below), and windowsCustom gates
+  # the setting exactly as the WM parses it.
+  printf 'windowsCustom=true\nshowContentWhileDragging=true\n' >"$RUN/home/.config/settings.toml"
 fi
 
 # FLAMEWM_WAYLAND_AUTOSTART entries are program names only (split on ':'), so clients that need
@@ -316,7 +321,11 @@ if [[ "$SCENARIO" == marquee ]]; then
 else
   T0=$(date +%s%3N)
   before=$(snap)
-  pause "$SAMPLES"
+  # A single `read -t SAMPLES` returns early whenever a child SIGCHLD interrupts it, which
+  # shrank the sample window to ~0.23 s and made the tick selector report NO_TICK. Loop on the
+  # clock instead: an interrupted pause is simply retried until the window is really complete.
+  end=$(( T0 + SAMPLES * 1000 ))
+  while (( $(date +%s%3N) < end )); do pause 0.05; done
   T1=$(date +%s%3N)
   after=$(snap)
 fi
