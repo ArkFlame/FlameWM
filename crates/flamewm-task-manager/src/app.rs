@@ -60,10 +60,10 @@ pub(super) fn visible_rows(height: u32) -> usize {
 }
 
 /// Visible row slots for the current first row and hit count. Only these slots are formatted;
-/// the always-empty tail of the table is never touched. No fixed cap: `row_text` grows to the
-/// viewport on resize (see `grow_row_text`), and the model viewport is bounded by the template.
+/// the always-empty tail of the table is never touched. The range is also bounded by the
+/// template's physical row nodes (`ROWS`), the fixed row buffers that `row_text` indexes.
 fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<usize> {
-    0..viewport.min(hits.saturating_sub(first))
+    0..viewport.min(hits.saturating_sub(first)).min(ROWS)
 }
 
 /// Thumb geometry for the bounded process viewport, derived from the same model as the row

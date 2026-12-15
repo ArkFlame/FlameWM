@@ -1424,7 +1424,9 @@ pub(super) const DESKTOP_BLUR_MARGIN_PX: i32 = 36;
 /// surface (a menu or tooltip tile) does: a Dock blends its own `dock_backdrop` capture, a below
 /// surface is part of the captured scene rather than a reader, and an unmapped one draws nothing.
 fn unmanaged_reads_desktop(below: bool, strut: bool, has_surface: bool) -> bool {
-    unmanaged_role(below, strut, has_surface) == CaptureRole::Consumer
+    // Without a wl_surface the entry draws nothing, so it must not widen the sampled region:
+    // `unmanaged_role` still labels it a consumer for the scene-side predicates.
+    has_surface && unmanaged_role(below, strut, has_surface) == CaptureRole::Consumer
 }
 
 /// A rect the blurred desktop is read at, grown by the blur kernel reach on every side.

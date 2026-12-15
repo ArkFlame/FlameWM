@@ -161,7 +161,10 @@ fn rates_and_memory_use_readable_units() {
 fn default_rows_fit_without_clipping_and_resize_is_bounded() {
     assert_eq!(visible_rows(HEIGHT), 15);
     assert_eq!(visible_rows(0), 1);
-    assert_eq!(visible_rows(4096), ROWS);
+    // 4096px fits 125 rows after the fixed chrome; the `ROWS` cap binds once the
+    // viewport reaches the full 256-slot ceiling.
+    assert_eq!(visible_rows(4096), 125);
+    assert_eq!(visible_rows(FIXED_HEIGHT + MAX_VIEWPORT_HEIGHT), ROWS);
 }
 #[test]
 fn only_visible_slots_are_formatted() {
@@ -216,7 +219,7 @@ fn worker_checks_visibility_before_collecting() {
         .next()
         .expect("task-manager production source");
     let collect = production
-        .find("sampler.collect()")
+        .find("sampler.collect_gated(")
         .expect("worker sampler collect");
     let gate = production[..collect]
         .rfind("worker_gate.wait_visible")
@@ -232,10 +235,11 @@ fn hidden_flag_is_rechecked_after_the_sample_walk() {
         .next()
         .expect("task-manager production source");
     let collect = production
-        .find("sampler.collect()")
+        .find("sampler.collect_gated(")
         .expect("worker sampler collect");
-    let send = production
-        .find("sender.try_send(snapshot)")
+    let send = production[collect..]
+        .find("send_snapshot_latest(&sender")
+        .map(|offset| offset + collect)
         .expect("worker snapshot send");
     let recheck = production[collect..send]
         .find("worker_hidden.load(Ordering::Relaxed)")

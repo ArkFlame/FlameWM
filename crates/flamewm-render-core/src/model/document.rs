@@ -372,9 +372,10 @@ pub struct RuntimeDocument {
     /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
     /// recreated per callback, so the memo belongs to the document, not the view.
     layout_memo: RefCell<Option<LayoutMemo>>,
-    /// The single exact font snapshot: at the last full compute through `cached_layout`, or
-    /// stored by a font-refused `patch_layout` (which also drops `layout_memo`); `None` when
-    /// unknown (fresh or replaced document), which both paths treat as needing a full compute.
+    /// The single exact font snapshot: recorded at the start of every full compute
+    /// (`begin_layout_pass`), or stored by a font-refused `patch_layout` (which also drops
+    /// `layout_memo`); `None` when unknown (fresh or replaced document), which both paths treat
+    /// as needing a full compute.
     layout_font_state: RefCell<Option<FontLayoutState>>,
     /// Cached `(font_revision, font_layout_stamp)` pair. `None` until the first stamp or after
     /// `continue_counters_from` resets it. Clone copies it together with `font_revision`
@@ -774,6 +775,14 @@ impl RuntimeDocument {
         *self.layout_patch.get_mut() = None;
         self.pending_damage = self.pending_damage.merge(SurfaceDamage::Full);
         self.dirty.full = true;
+    }
+
+    /// Starts a full layout pass: no isolated geometry move is pending against it, and the exact
+    /// font snapshot records the inputs the pass measures under so a later patch can prove fonts
+    /// did not change between the full compute and the patch.
+    pub(crate) fn begin_layout_pass(&self) {
+        *self.layout_patch.borrow_mut() = Some(BTreeSet::new());
+        *self.layout_font_state.borrow_mut() = Some(self.font_layout_state());
     }
 
     /// Patches `layout` in place for the isolated geometry moves recorded since the last sync.

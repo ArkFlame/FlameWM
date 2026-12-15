@@ -1527,10 +1527,18 @@ mod tests {
         app.tx = tx;
         app.open(&archive).expect("open starts");
         assert_eq!(app.status, "Reading archive");
-        let reply = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("listing reply");
-        app.reply(reply);
+        // The listing streams: batches first, then the ListingDone sentinel that
+        // carries the exact count and clears the loading status.
+        loop {
+            let reply = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("listing reply");
+            let done = matches!(reply, Reply::ListingDone { .. });
+            app.reply(reply);
+            if done {
+                break;
+            }
+        }
         assert_eq!(app.entries.len(), 1);
         assert_eq!(app.status, "1 entries");
         let _ = std::fs::remove_dir_all(&dir);

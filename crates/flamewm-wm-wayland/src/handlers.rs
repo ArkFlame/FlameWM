@@ -877,8 +877,7 @@ fn classify_commit(
     // surface's `visible_rect` plus the 64px halo, so pixels at the old (or new) position
     // beyond that halo would never be repainted. `classify_commit` cannot tell managed from
     // unmanaged here, so both take `Geometry` (scene scope, full-damage fallback, no mirror),
-    // as resized commits do. Deferred fixture: the children/state expectations in
-    // `commit_work_maps_to_its_own_invalidation` still assert `SurfaceLocalPixels`.
+    // as resized commits do.
     if work.children && !work.frame {
         return (
             InvalidationKind::Geometry,
@@ -2158,7 +2157,7 @@ mod tests {
         assert_eq!(
             classify_commit(children, false, false, false),
             (
-                InvalidationKind::SurfaceLocalPixels,
+                InvalidationKind::Geometry,
                 InvalidationReason::SubsurfaceSync
             )
         );
@@ -2169,15 +2168,17 @@ mod tests {
         assert_eq!(
             classify_commit(state, false, false, false),
             (
-                InvalidationKind::SurfaceLocalPixels,
+                InvalidationKind::Geometry,
                 InvalidationReason::ProtocolState
             )
         );
-        // A buffer resize changes a texture, not the model window frame: no mirror scope.
+        // A resize keeps the scene scope (Geometry) so pixels outside the new window rect are
+        // repainted, but it must not set the mirror: the reason is GeometryChange, not a
+        // protocol-state or buffer invalidation.
         assert_eq!(
             classify_commit(content, false, false, true),
             (
-                InvalidationKind::SurfaceLocalPixels,
+                InvalidationKind::Geometry,
                 InvalidationReason::GeometryChange
             )
         );

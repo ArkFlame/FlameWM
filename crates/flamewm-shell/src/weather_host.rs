@@ -673,17 +673,17 @@ mod tests {
 
         host.request_open_fetch();
         host.tick(start, fetch);
-        assert_eq!(calls.get(), 2, "opening the popup fetches");
+        assert_eq!(calls.get(), 1, "fresh popup open does not refetch");
         host.tick(start, fetch);
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.get(), 1);
 
         host.tick(
             start + WEATHER_REFRESH_INTERVAL - Duration::from_secs(1),
             fetch,
         );
-        assert_eq!(calls.get(), 2, "still inside the refresh window");
+        assert_eq!(calls.get(), 1, "still inside the refresh window");
         host.tick(start + WEATHER_REFRESH_INTERVAL, fetch);
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -1100,7 +1100,11 @@ mod flow_tests {
         host.set_tray_visible(true, now);
         refresh(&mut host, now, Ok(week_snapshot()));
         host.request_open_fetch();
-        refresh(&mut host, now, Err(WeatherError::Transport));
+        refresh(
+            &mut host,
+            now + WEATHER_REFRESH_INTERVAL,
+            Err(WeatherError::Transport),
+        );
         assert!(matches!(host.state, WeatherState::Offline(Some(_))));
         assert_eq!(tray_of(&host).texts["tray-weather-temp"], "21\u{b0}");
         assert_eq!(popup_of(&host).texts["weather-state"], "Offline");

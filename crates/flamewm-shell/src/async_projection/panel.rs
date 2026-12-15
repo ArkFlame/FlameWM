@@ -982,9 +982,12 @@ mod tests {
             &mut TaskIconCache::default(),
         )
         .expect("projects");
-        // No loader/cache: rows apply the Flame fallback synchronously, so
-        // images are present but no worker request could be queued.
-        assert!(doc.images.is_empty(), "no task states, no icon nodes");
+        // No task rows and no loader/cache: only the unconditional tray glyph
+        // image is written, with no task icon node or worker request queued.
+        assert!(
+            doc.images.iter().all(|id| id == "tray-wifi"),
+            "no task icon nodes"
+        );
         for index in 0..8 {
             let id = format!("task-slot-{}", index + 1);
             assert!(doc.visible.contains_key(&id), "slot {id} projected");

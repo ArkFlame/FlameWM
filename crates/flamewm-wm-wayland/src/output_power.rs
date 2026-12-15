@@ -259,6 +259,11 @@ impl PowerRegistry {
         mode: PowerMode,
         reason: OffReason,
     ) -> Result<Option<Apply>, PowerError> {
+        if mode == PowerMode::Off && reason == OffReason::Idle {
+            // Any idle-off output must be wakeable by input, whichever path requested it;
+            // `input_activity` clears this again once nothing is idle-off.
+            self.idle_ever_fired = true;
+        }
         let state = self
             .outputs
             .get_mut(output)
@@ -395,9 +400,9 @@ impl PowerRegistry {
             .map(|(name, _)| name.clone())
             .collect();
         let issued = self.request_all(&names, PowerMode::On, OffReason::Client);
-        if !self.wakes_on_input() {
-            self.idle_ever_fired = false;
-        }
+        // Keep the flag set after issuing: if the wake apply fails, `finish_apply` restores the
+        // idle-off state and the next input must retry it. The next input clears the flag when
+        // no idle-off output remains.
         issued
     }
 

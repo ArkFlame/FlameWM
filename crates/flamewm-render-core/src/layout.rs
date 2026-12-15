@@ -368,8 +368,8 @@ impl LayoutEngine {
             row.clear();
         }
         scratch.flex_depth = 0;
-        // Full layout is the sync point: no isolated geometry move is pending against it.
-        *document.layout_patch.borrow_mut() = Some(BTreeSet::new());
+        // Full layout is the sync point for pending isolated-geometry patches and the font snapshot.
+        document.begin_layout_pass();
         let LayoutResult {
             boxes,
             contents,

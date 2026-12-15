@@ -3,6 +3,107 @@ use flamewm_api::settings::DEFAULT_ACCENT_RGB;
 use flamewm_ui_x11::test_support::RecordingUiDoc;
 use std::sync::Mutex;
 
+/// RecordingUiDoc plus the accessibility `attribute` write the shell now projects;
+/// the shared test double predates that trait method and keeps the trait default error.
+#[derive(Default)]
+struct RecordingDoc(RecordingUiDoc);
+
+impl std::ops::Deref for RecordingDoc {
+    type Target = RecordingUiDoc;
+    fn deref(&self) -> &RecordingUiDoc {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RecordingDoc {
+    fn deref_mut(&mut self) -> &mut RecordingUiDoc {
+        &mut self.0
+    }
+}
+
+impl UiDocumentAccess for RecordingDoc {
+    fn text(&mut self, id: &str, text: String) -> Result<(), String> {
+        UiDocumentAccess::text(&mut self.0, id, text)
+    }
+    fn image_rgb8(&mut self, id: &str, image: RuntimeImage) -> Result<(), String> {
+        UiDocumentAccess::image_rgb8(&mut self.0, id, image)
+    }
+    fn image_rgba8(&mut self, id: &str, image: RuntimeImage) -> Result<(), String> {
+        UiDocumentAccess::image_rgba8(&mut self.0, id, image)
+    }
+    fn image_reset(&mut self, id: &str) -> Result<(), String> {
+        UiDocumentAccess::image_reset(&mut self.0, id)
+    }
+    fn visible(&mut self, id: &str, visible: bool) -> Result<(), String> {
+        UiDocumentAccess::visible(&mut self.0, id, visible)
+    }
+    fn toggle(&mut self, track_id: &str, knob_id: &str, checked: bool) -> Result<(), String> {
+        UiDocumentAccess::toggle(&mut self.0, track_id, knob_id, checked)
+    }
+    fn position(&mut self, id: &str, left: f32, top: f32) -> Result<(), String> {
+        UiDocumentAccess::position(&mut self.0, id, left, top)
+    }
+    fn size(&mut self, id: &str, width: f32, height: f32) -> Result<(), String> {
+        UiDocumentAccess::size(&mut self.0, id, width, height)
+    }
+    fn background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        UiDocumentAccess::background(&mut self.0, id, color)
+    }
+    fn border(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        UiDocumentAccess::border(&mut self.0, id, color)
+    }
+    fn corner_radius(&mut self, id: &str, radius_px: f32) -> Result<(), String> {
+        UiDocumentAccess::corner_radius(&mut self.0, id, radius_px)
+    }
+    fn node_backdrop(&mut self, id: &str, blur_percent: Option<u8>) -> Result<(), String> {
+        UiDocumentAccess::node_backdrop(&mut self.0, id, blur_percent)
+    }
+    fn foreground(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        UiDocumentAccess::foreground(&mut self.0, id, color)
+    }
+    fn foreground_variable(&mut self, id: &str, name: &str) -> Result<(), String> {
+        UiDocumentAccess::foreground_variable(&mut self.0, id, name)
+    }
+    fn background_clear(&mut self, id: &str) -> Result<(), String> {
+        UiDocumentAccess::background_clear(&mut self.0, id)
+    }
+    fn border_clear(&mut self, id: &str) -> Result<(), String> {
+        UiDocumentAccess::border_clear(&mut self.0, id)
+    }
+    fn foreground_clear(&mut self, id: &str) -> Result<(), String> {
+        UiDocumentAccess::foreground_clear(&mut self.0, id)
+    }
+    fn font_size(&mut self, id: &str, size_px: f32) -> Result<(), String> {
+        UiDocumentAccess::font_size(&mut self.0, id, size_px)
+    }
+    fn font_weight(&mut self, id: &str, weight: u16) -> Result<(), String> {
+        UiDocumentAccess::font_weight(&mut self.0, id, weight)
+    }
+    fn opacity(&mut self, id: &str, opacity: f32) -> Result<(), String> {
+        UiDocumentAccess::opacity(&mut self.0, id, opacity)
+    }
+    fn font_family(&mut self, family: String) -> Result<(), String> {
+        UiDocumentAccess::font_family(&mut self.0, family)
+    }
+    fn color_variable(&mut self, name: &str, color: UiColor) -> Result<(), String> {
+        UiDocumentAccess::color_variable(&mut self.0, name, color)
+    }
+    fn overflow(
+        &mut self,
+        id: &str,
+        x: flamewm_ui_x11::Overflow,
+        y: flamewm_ui_x11::Overflow,
+    ) -> Result<(), String> {
+        UiDocumentAccess::overflow(&mut self.0, id, x, y)
+    }
+    fn layer(&mut self, id: &str, layer: flamewm_ui_core::style::UiLayer) -> Result<(), String> {
+        UiDocumentAccess::layer(&mut self.0, id, layer)
+    }
+    fn attribute(&mut self, _id: &str, _name: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Serializes tests that write the process-wide task accent and then read it back.
 static TASK_ACCENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -29,7 +130,7 @@ fn all_shell_surfaces_share_live_contour_settings() {
         b: 0x90,
         a: 102,
     };
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     for (kind, root) in [
         (SurfaceKind::Panel, "taskbar"),
         (SurfaceKind::Start, "start-menu"),
@@ -78,7 +179,7 @@ fn osd_projection_applies_surface_fill_and_accent_token() {
         "accent".to_owned(),
         SettingValue::Text("#00ff00".to_owned()),
     );
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Osd).expect("osd projection");
     assert_eq!(doc.backgrounds["osd"], surface_background(&snapshot));
     assert_eq!(doc.backgrounds["osd"].a, 102);
@@ -96,7 +197,7 @@ fn notification_center_projection_applies_fill_backdrop_and_popup_radius() {
     snapshot
         .values
         .insert("surfaceOpacity".to_owned(), SettingValue::Percent(40));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::NotificationCenter)
         .expect("notification center projection");
     // The html root is a transparent `.tray-popup`, so the projection owns its glass.
@@ -139,7 +240,7 @@ fn start_projection_applies_background_and_accent_tokens() {
     snapshot
         .values
         .insert("accentOpacity".to_owned(), SettingValue::Percent(50));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Start).expect("start projection");
     assert_eq!(
         doc.backgrounds["start-menu"],
@@ -177,7 +278,7 @@ fn start_root_requests_surface_blur_backdrop_only_when_blur_is_set() {
         snapshot
             .values
             .insert("surfaceBlurPercent".to_owned(), SettingValue::Percent(blur));
-        let mut doc = RecordingUiDoc::default();
+        let mut doc = RecordingDoc::default();
         project(&mut doc, &snapshot, SurfaceKind::Start).expect("start projection");
         assert_eq!(
             doc.backdrops.get("start-menu"),
@@ -197,7 +298,7 @@ fn start_projection_search_field_does_not_reapply_surface_opacity() {
     snapshot
         .values
         .insert("surfaceOpacity".to_owned(), SettingValue::Percent(0));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Start).expect("start projection");
     assert_eq!(doc.backgrounds["start-menu"].a, 0);
     assert_eq!(doc.backgrounds["start-search-box"].a, 255);
@@ -217,7 +318,7 @@ fn start_search_field_outline_matches_menu_outline() {
         "surfaceOutlineOpacity".to_owned(),
         SettingValue::Percent(30),
     );
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Start).expect("start projection");
     let contour = flamewm_ui_x11::surface_style::surface_outline(&snapshot);
     assert_eq!(doc.borders["start-search-box"], contour);
@@ -227,7 +328,7 @@ fn start_search_field_outline_matches_menu_outline() {
 
 #[test]
 fn launcher_projection_shares_start_surface_pair() {
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &SettingsSnapshot::new(1), SurfaceKind::Launcher).expect("launcher");
     project(&mut doc, &SettingsSnapshot::new(1), SurfaceKind::Start).expect("start");
     assert_eq!(
@@ -246,7 +347,7 @@ fn default_projection_uses_the_shared_product_accent() {
         "reduceTransparency".to_owned(),
         SettingValue::Boolean(false),
     );
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &glass, SurfaceKind::Start).expect("start projection");
     let accent = UiColor {
         r: (DEFAULT_ACCENT_RGB >> 16) as u8,
@@ -333,7 +434,7 @@ fn flat_default_projects_opaque_surfaces() {
         .values
         .insert("reduceTransparency".into(), SettingValue::Boolean(true));
     assert_eq!(surface_background(&defaults).a, 255);
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &defaults, SurfaceKind::Start).expect("start projection");
     assert_eq!(doc.backgrounds["start-menu"].a, 255);
 }
@@ -341,7 +442,7 @@ fn flat_default_projects_opaque_surfaces() {
 #[test]
 fn popup_and_start_corner_radius_follow_decoration_setting() {
     let _accent = lock_task_accent();
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project_menu_background(
         &mut doc,
         &snapshot_with("decoration", "rounded"),
@@ -383,7 +484,7 @@ fn start_and_popups_share_surface_pair_and_ignore_legacy_startmenu_keys() {
     snapshot
         .values
         .insert("surfaceOpacity".to_owned(), SettingValue::Percent(10));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project_menu_background(&mut doc, &snapshot, "audio-popup").expect("popup");
     assert_eq!(
         doc.backgrounds["audio-popup"],
@@ -428,7 +529,7 @@ fn every_surface_kind_gets_the_one_glass_fill_and_blur() {
     assert_eq!(fill.a, 102);
     assert_eq!(blur, 30);
     assert_eq!(surface_backdrop_percents(&snapshot), (40, 30));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     for (kind, root) in [
         (SurfaceKind::Panel, "taskbar"),
         (SurfaceKind::Start, "start-menu"),
@@ -468,7 +569,7 @@ fn every_surface_kind_gets_the_one_glass_fill_and_blur() {
 fn every_popup_root_gets_the_one_glass_fill_and_blur() {
     let _accent = lock_task_accent();
     let snapshot = configured_glass_snapshot();
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     for root in [
         "audio-popup",
         "wifi-popup",
@@ -515,7 +616,7 @@ fn taskbar_projection_and_backdrop_follow_surface_keys() {
     );
     // Taskbar capsules use the Dock material (Blur Only: neutral white at 8%, alpha 20), not the
     // legacy surfaceColor/surfaceOpacity pair, which still drives popups and menus.
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Panel).expect("panel");
     // `taskbarSeparate` now defaults off: the unified root paints the Dock tint and the
     // element capsules keep no contour of their own.
@@ -545,7 +646,7 @@ fn taskbar_projection_and_backdrop_follow_surface_keys() {
     snapshot
         .values
         .insert("taskbarSeparate".to_owned(), SettingValue::Boolean(true));
-    let mut separate = RecordingUiDoc::default();
+    let mut separate = RecordingDoc::default();
     project(&mut separate, &snapshot, SurfaceKind::Panel).expect("separate panel");
     assert_eq!(
         separate.backgrounds["taskbar"],
@@ -585,7 +686,7 @@ fn classic_taskbar_draws_one_full_width_top_outline() {
         "classic",
         "a fresh snapshot is the classic layout"
     );
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Panel).expect("classic panel");
     assert_eq!(
         doc.borders["taskbar"].a, 0,
@@ -607,7 +708,7 @@ fn floating_taskbar_keeps_the_bar_contour_and_clears_the_outline() {
         SettingValue::Text("floating".to_owned()),
     );
     let contour = flamewm_ui_x11::surface_style::surface_outline(&snapshot);
-    let mut unified = RecordingUiDoc::default();
+    let mut unified = RecordingDoc::default();
     project(&mut unified, &snapshot, SurfaceKind::Panel).expect("floating panel");
     assert_eq!(
         unified.borders["taskbar"], contour,
@@ -620,7 +721,7 @@ fn floating_taskbar_keeps_the_bar_contour_and_clears_the_outline() {
     snapshot
         .values
         .insert("taskbarSeparate".to_owned(), SettingValue::Boolean(true));
-    let mut separate = RecordingUiDoc::default();
+    let mut separate = RecordingDoc::default();
     project(&mut separate, &snapshot, SurfaceKind::Panel).expect("floating separate panel");
     assert_eq!(
         separate.borders["taskbar"].a, 0,
@@ -637,7 +738,7 @@ fn popup_menu_background_projects_live_accent_to_popup_and_task_accent() {
         "accent".to_owned(),
         SettingValue::Text("#2080e0".to_owned()),
     );
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project_menu_background(&mut doc, &snapshot, "wifi-popup").expect("popup background");
     let accent = UiColor {
         r: 0x20,
@@ -661,7 +762,7 @@ fn write_ppm_fixture(name: &str) -> std::path::PathBuf {
 #[test]
 fn configured_start_icon_projects_a_square_raster_into_the_panel_node() {
     let path = write_ppm_fixture("ok.ppm");
-    let mut document = RecordingUiDoc::default();
+    let mut document = RecordingDoc::default();
     project_start_icon(&mut document, Some(path.display().to_string())).expect("project");
     let _ = std::fs::remove_file(&path);
     // A 2x2 source must be scaled to the 25px box, not kept at natural size.
@@ -671,7 +772,7 @@ fn configured_start_icon_projects_a_square_raster_into_the_panel_node() {
 #[test]
 fn clearing_custom_start_icon_reverts_live_to_packaged_default() {
     let path = write_ppm_fixture("clear.ppm");
-    let mut document = RecordingUiDoc::default();
+    let mut document = RecordingDoc::default();
     project_start_icon(&mut document, Some(path.display().to_string())).expect("apply");
     let _ = std::fs::remove_file(&path);
     assert_eq!(document.images.get(START_ICON_ID), Some(&(25, 25)));
@@ -681,7 +782,7 @@ fn clearing_custom_start_icon_reverts_live_to_packaged_default() {
 
 #[test]
 fn missing_none_or_unsupported_start_icon_keeps_the_packaged_default() {
-    let mut document = RecordingUiDoc::default();
+    let mut document = RecordingDoc::default();
     project_start_icon(&mut document, None).expect("none");
     project_start_icon(&mut document, Some("/nonexistent/start.png".to_owned())).expect("missing");
     let path = write_ppm_fixture("unsupported.txt");
@@ -759,7 +860,7 @@ fn start_layout_settings_read_their_keys_with_off_defaults() {
 #[test]
 fn dock_pill_follows_the_taskbar_material_and_outline() {
     let blur_only = snapshot_with("taskbarMaterialMode", "blur-only");
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &blur_only, SurfaceKind::Dock).expect("dock projection");
     let fill = taskbar_fill(&blur_only);
     assert_eq!(fill.a, 20, "Blur Only is the Dock material alpha");
@@ -770,7 +871,7 @@ fn dock_pill_follows_the_taskbar_material_and_outline() {
 
     // The same setting moves the pill: changing the taskbar material re-tints the Dock.
     let inherit = snapshot_with("taskbarMaterialMode", "inherit");
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &inherit, SurfaceKind::Dock).expect("dock projection");
     assert_eq!(doc.backgrounds["dock-bar"], taskbar_fill(&inherit));
     assert_ne!(taskbar_fill(&inherit), fill);
@@ -789,7 +890,7 @@ fn dock_custom_surface_paints_only_the_dock() {
     ] {
         snapshot.values.insert(key.to_owned(), value);
     }
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Dock).expect("dock projection");
     let dock = doc.borders["dock-bar"];
     assert_eq!(
@@ -798,7 +899,7 @@ fn dock_custom_surface_paints_only_the_dock() {
         "custom Dock outline"
     );
 
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Panel).expect("taskbar projection");
     // Classic taskbar paints the global outline on `taskbar-outline`; `taskbar` border is transparent.
     let taskbar = doc.backgrounds["taskbar-outline"];
@@ -812,7 +913,7 @@ fn dock_custom_surface_paints_only_the_dock() {
         "dock.surfaceCustom".to_owned(),
         SettingValue::Boolean(false),
     );
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &snapshot, SurfaceKind::Dock).expect("dock projection");
     let inherited = doc.borders["dock-bar"];
     assert_eq!(
@@ -836,7 +937,7 @@ fn dock_pill_alpha_follows_dock_surface_opacity_in_non_inherit_modes() {
         ] {
             snapshot.values.insert(key.to_owned(), value);
         }
-        let mut doc = RecordingUiDoc::default();
+        let mut doc = RecordingDoc::default();
         project(&mut doc, &snapshot, SurfaceKind::Dock).expect("dock projection");
         doc.backgrounds["dock-bar"].a
     };
@@ -929,7 +1030,7 @@ fn opacity_percent_maps_to_alpha_bounds() {
 #[test]
 fn fresh_settings_snapshot_projects_the_red_default_accent() {
     // A snapshot with no saved accent must paint the shell with the red product default.
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project(&mut doc, &SettingsSnapshot::new(1), SurfaceKind::Start).expect("start projection");
     assert_eq!(
         doc.variables["--accent"],
@@ -963,7 +1064,7 @@ fn accent_change_reprojects_every_accent_derived_token() {
         snapshot
             .values
             .insert("accent".to_owned(), SettingValue::Text(hex.to_owned()));
-        let mut doc = RecordingUiDoc::default();
+        let mut doc = RecordingDoc::default();
         project(&mut doc, &snapshot, SurfaceKind::Start).expect("start projection");
         let base = UiColor {
             r: (rgb >> 16) as u8,
@@ -988,14 +1089,14 @@ fn neutral_tokens_project_light_palette_and_dark_defaults() {
     light
         .values
         .insert("appearance".into(), SettingValue::Text("light".into()));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project_accent_tokens(&mut doc, &light).expect("project light tokens");
     let palette = flamewm_ui_core::glass::palette_from_settings(&light);
     assert_eq!(doc.variables["--text"], rgb(palette.text.0, 255));
     assert_eq!(doc.variables["--muted"], rgb(palette.muted.0, 255));
     assert_eq!(doc.variables["--surface"], rgb(palette.surface.0, 255));
 
-    let mut dark = RecordingUiDoc::default();
+    let mut dark = RecordingDoc::default();
     project_accent_tokens(&mut dark, &SettingsSnapshot::new(1)).expect("project dark tokens");
     let shipped = flamewm_ui_core::glass::palette_from_settings(&SettingsSnapshot::new(1));
     assert_eq!(dark.variables["--text"], rgb(shipped.text.0, 255));
@@ -1011,7 +1112,7 @@ fn preview_outline_stays_opaque_when_accent_opacity_changes() {
     snapshot
         .values
         .insert("accentOpacity".into(), SettingValue::Percent(5));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project_accent_tokens(&mut doc, &snapshot).expect("project accent tokens");
     assert_eq!(doc.variables["--preview-outline"], rgb(0x0012_3456, 255));
     let css = include_str!("../../../../ui/shell/flamewm.css");
@@ -1129,7 +1230,7 @@ fn shell_rust_projections_have_no_hardcoded_red_fill() {
 // idle fill, and the active cell keeps the accent fill whatever its occupancy.
 #[test]
 fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     let snapshot = flamewm_api::workspace::WorkspaceSnapshot {
         revision: 1,
         count: 3,
@@ -1335,7 +1436,7 @@ fn high_contrast_projects_opaque_palette_surfaces_and_keeps_scrims() {
     snapshot
         .values
         .insert("highContrast".into(), SettingValue::Boolean(true));
-    let mut doc = RecordingUiDoc::default();
+    let mut doc = RecordingDoc::default();
     project_accent_tokens(&mut doc, &snapshot).expect("project high contrast tokens");
     // The start menu background is the opaque fixed tone; it must follow the palette surface.
     assert_eq!(doc.variables["--c-1c2740"], rgb(0, 255));

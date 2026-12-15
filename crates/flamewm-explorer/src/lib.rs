@@ -394,9 +394,10 @@ impl Tab {
     /// list is not in that order the listing is replaced instead of merged. Selection is reconciled
     /// against the new rows. Returns true when any row changed or was added or removed.
     pub fn apply_refresh(&mut self, items: Vec<Entry>, sort: view::ColumnSort) -> bool {
-        // `self.sorted` is the maintained invariant that `entries` is already in `sort` order, so the
-        // on-screen side needs no full comparator pass here; the fresh listing still does.
-        let changed=if !self.sorted || !view::is_sorted_by(&items,sort) {
+        // `self.sorted` is only a conservative flag (set_entries/extend_entries clear it even when the
+        // rows are already ordered), so a cleared flag still checks the actual order before replacing.
+        let changed=if (!self.sorted && !view::is_sorted_by(&self.entries,sort))
+            || !view::is_sorted_by(&items,sort) {
             self.set_entries(items);
             true
         } else {
@@ -1270,11 +1271,16 @@ pub fn copy_entry(from: &Path, to: &Path, cancel: &jobs::CancellationToken,
     sink: &mut impl jobs::TransferSink) -> io::Result<()> {
     jobs::copy_publish(from, to, false, cancel, sink)
 }
+/// Keep-both target: `name (2)`, then `name (3)`, never the source name itself.
 #[must_use] pub fn destination_for(from: &Path, directory: &Path) -> PathBuf {
     let name = from.file_name().unwrap_or_default().to_string_lossy();
     let target = directory.join(name.as_ref());
     if fs::symlink_metadata(&target).is_err() { return target; }
-    duplicate_destination(from, directory)
+    for index in 2..=10_000 {
+        let target = directory.join(format!("{name} ({index})"));
+        if fs::symlink_metadata(&target).is_err() { return target; }
+    }
+    directory.join(format!("{name} (overflow)"))
 }
 /// Duplicate target: `name (copy).ext`, then `name (copy 2).ext`, never the source name itself.
 #[must_use] pub fn duplicate_destination(from: &Path, directory: &Path) -> PathBuf {

@@ -76,7 +76,7 @@ pub(crate) struct IntegerStepper {
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 16] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 18] = [
     IntegerStepper {
         slug: "corner-radius",
         key: "cornerRadiusPx",
@@ -188,6 +188,22 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 16] = [
         step: 5,
         minimum: 0,
         maximum: 240,
+    },
+    IntegerStepper {
+        slug: "lock-bg-blur",
+        key: "lockBackgroundBlurPercent",
+        unit: ValueUnit::Percent,
+        step: 5,
+        minimum: 0,
+        maximum: 100,
+    },
+    IntegerStepper {
+        slug: "lock-bg-dim",
+        key: "lockBackgroundDimPercent",
+        unit: ValueUnit::Percent,
+        step: 5,
+        minimum: 0,
+        maximum: 80,
     },
     // The schedule times move in ten-minute steps, the granularity a desktop night shift needs.
     IntegerStepper {

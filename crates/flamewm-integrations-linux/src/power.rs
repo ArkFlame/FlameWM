@@ -623,8 +623,9 @@ mod tests {
         assert_eq!(power_state_from_upower(2), PowerState::Discharging);
         assert_eq!(power_state_from_upower(3), PowerState::Empty);
         assert_eq!(power_state_from_upower(4), PowerState::Full);
-        assert_eq!(power_state_from_upower(5), PowerState::Unknown);
-        assert_eq!(power_state_from_upower(6), PowerState::Unknown);
+        // Pending charge/discharge (5/6) keep their expected energy-flow direction.
+        assert_eq!(power_state_from_upower(5), PowerState::Charging);
+        assert_eq!(power_state_from_upower(6), PowerState::Discharging);
         assert_eq!(power_state_from_upower(99), PowerState::Unknown);
     }
 
@@ -754,7 +755,11 @@ mod tests {
             pump: None,
             dormant: DormantWatch::new().expect("pair"),
             request: RequestState::Idle,
-            snapshot: PowerSnapshot::default(),
+            // Partial property dicts omit IsPresent; the fixture describes a present battery.
+            snapshot: PowerSnapshot {
+                present: true,
+                ..PowerSnapshot::default()
+            },
             cpu: CpuSampler::default(),
             menu_open: false,
             started: false,

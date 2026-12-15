@@ -692,12 +692,16 @@ mod tests {
     /// d162695b media focus ring, b6e0b87b notification centre, 13a66467, 3966bd23, a8c1e394, d42da107).
     /// Re-pinned 284_327 / 0x6577_9431_7844_305a -> 284_345 / 0x8700_f670_70f2_b502 on 2026-12-06: the default
     /// accent is now red #D32F2F (ui/shell/flamewm.css gained the `--c-d32f2f` tone token, +18 bytes).
+    /// Re-pinned 284_505 / 0xc654_4433_80d3_cb4e -> 284_447 / 0x3a83_f394_9be2_f47f:
+    /// `ui/shell/flamewm.css` `.start-app:focus-visible` uses a supported border instead of
+    /// the unsupported `outline`/`outline-offset` pair (V29 UI compiler-subset repair). The
+    /// dock markup itself is unchanged.
     #[test]
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, false),
-            (284_505, 0xc654_4433_80d3_cb4e)
+            (284_447, 0x3a83_f394_9be2_f47f)
         );
     }
 
@@ -732,12 +736,17 @@ mod tests {
     /// Re-pinned 0x68e4_7573_9c21_e599 -> 0x9fee_7365_6b8e_e179 on 2026-12-06 at the same 889_077 bytes: the
     /// default accent is now red #D32F2F (ui/settings.css `--accent`, `--on-accent` #ffffff, `.swatch-red`).
     /// Re-pinned (901_490, 0xa1b9_1719_a801_c621) -> (905_530, 0x3441_4cba_5527_2490) on 2026-12-10: the Displays page gains the fullscreen scaling (stretch / fit / integer) segmented row.
+    /// Re-pinned 910_159 / 0xc110_808c_5ed0_97c5 -> 997_691 / 0xda68_2ae3_f9a7_cf3d for the
+    /// V28 settings-page work integrated after the 2026-12-10 pin, then
+    /// 997_691 / 0xda68_2ae3_f9a7_cf3d -> 1_001_415 / 0x7a56_67b9_8d6a_8226: the 19 nav
+    /// count spans gained their zero-width text child so `document.text` writes target an
+    /// existing node (settings UI contract test). No class migration is part of this change.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (910_159, 0xc110_808c_5ed0_97c5)
+            (1_001_415, 0x7a56_67b9_8d6a_8226)
         );
     }
 

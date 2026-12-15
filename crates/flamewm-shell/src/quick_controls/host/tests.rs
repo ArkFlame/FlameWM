@@ -97,6 +97,7 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
         ..flamewm_api::system::SystemSnapshot::default()
     };
     system.network.availability = ServiceAvailability::Available;
+    system.network.wifi_enabled = true;
     system.network.active_access_point_path = "/ap/4".to_owned();
     system.network.access_points = (0..8)
         .map(|index| NetworkAccessPointSnapshot {
@@ -118,14 +119,14 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
         network_query: NetworkQuery {
             filter: "MATCH".to_owned(),
         },
-        network_scroll_offset: 44,
+        network_scroll_offset: crate::taskbar::status::network::NETWORK_ROW_PITCH,
         calendar: crate::calendar::CalendarState::for_today((2026, 10, 13)),
         ..blank_snapshot()
     };
 
     // Filtering leaves five rows; the connected provider index 4 is excluded
-    // (it has its own container), leaving four Available rows. The 44px scroll
-    // then makes provider index 3 the visible slot 0, not raw provider slot 0.
+    // (it has its own container), leaving four Available rows. The one-row pitch
+    // scroll then makes provider index 3 the visible slot 0, not raw provider slot 0.
     let rows = crate::taskbar::status::network::project_visible_rows(
         &quick.system,
         &quick.network_query,

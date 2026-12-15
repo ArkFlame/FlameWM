@@ -248,8 +248,8 @@ impl<'a> Reader<'a> {
                         offset_x: self.f32()?,
                         offset_y: self.f32()?,
                         color: self.color_value()?,
-                        // Blur radius arrived with v10, the revision before the current one.
-                        blur_radius: if version > FORMAT_VERSION_OVERFLOW_LEGACY {
+                        // Blur radius arrived with v7 (FORMAT_VERSION_BLUR_LEGACY).
+                        blur_radius: if version >= FORMAT_VERSION_BLUR_LEGACY {
                             self.f32()?
                         } else {
                             0.0

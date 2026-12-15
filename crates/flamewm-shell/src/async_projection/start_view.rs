@@ -722,8 +722,12 @@ fn project_app_window(
     );
     let scroll_px =
         u32::try_from(scroll_rows.saturating_mul(row_height as usize)).unwrap_or(u32::MAX);
-    let (first, last) =
-        flamewm_shell_core::status::visible_window(rows.len(), row_height, 320, scroll_px);
+    let (first, last) = flamewm_shell_core::status::visible_window(
+        rows.len(),
+        row_height,
+        START_APP_SLOT_COUNT as u32 * row_height,
+        scroll_px,
+    );
     let window = rows.get(first..last.min(rows.len())).unwrap_or_default();
     let id_capacity = "start-app-slot-".len() + 2;
     let (mut button_id, mut label_id, mut icon_id) = (

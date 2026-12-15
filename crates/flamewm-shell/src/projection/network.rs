@@ -434,6 +434,7 @@ pub fn project_network_full(
 #[cfg(test)]
 mod network_template_tests {
     use super::*;
+    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, NETWORK_VIEWPORT_HEIGHT};
     use flamewm_api::system::ServiceAvailability;
 
     const NETWORK_ARTIFACT: &[u8] =
@@ -518,6 +519,7 @@ mod network_template_tests {
             font_weight(id: &str, weight: u16),
             overflow(id: &str, x: flamewm_ui_x11::Overflow, y: flamewm_ui_x11::Overflow),
             layer(id: &str, layer: flamewm_ui_core::style::UiLayer),
+            attribute(id: &str, name: &str, value: &str),
         );
     }
 
@@ -606,10 +608,9 @@ mod network_template_tests {
         let connected = network_snapshot("/ap/1", "LinsaFTW", vec![("/ap/1", "LinsaFTW", 72)]);
         let mut recorder = NetworkRecorder::new(&mut document);
         project_network(&mut recorder, &connected).expect("projection must succeed");
-        assert_eq!(
-            recorder.texts["wifi-connected-name"],
-            "Connected to LinsaFTW"
-        );
+        // The dedicated connected row names the network, so the subtitle stays
+        // empty here instead of repeating "Connected to …".
+        assert_eq!(recorder.texts["wifi-connected-name"], "");
 
         let mut disconnected =
             network_snapshot("", "Not connected", vec![("/ap/2", "Neighbor", 40)]);
@@ -955,7 +956,12 @@ mod network_template_tests {
         let mut recorder = NetworkRecorder::new(&mut document);
         project_network(&mut recorder, &snapshot).expect("network projection must succeed");
         // The window `project_visible_rows` derives from the same row height/viewport.
-        let (first, last) = flamewm_shell_core::status::visible_window(20, 44, 180, 0);
+        let (first, last) = flamewm_shell_core::status::visible_window(
+            20,
+            NETWORK_ROW_PITCH,
+            NETWORK_VIEWPORT_HEIGHT,
+            0,
+        );
         let shown = last - first;
         assert!(shown < 20, "the fixture must exceed one page");
         assert_eq!(recorder.texts["network-slot-1-name"], "Net0");
@@ -1131,16 +1137,33 @@ pub fn bluetooth_row_action(
     Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
 }
 
+/// Primary device for the compatibility route: connected first, then paired, then first known.
+fn bluetooth_primary_device(
+    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+) -> Option<&flamewm_api::system::BluetoothDevice> {
+    bluetooth
+        .devices
+        .iter()
+        .find(|device| device.connected)
+        .or_else(|| bluetooth.devices.iter().find(|device| device.paired))
+        .or_else(|| bluetooth.devices.first())
+}
+
 /// Compatibility route for the former single-device control and its callers.
 #[must_use]
 pub fn bluetooth_trust_action(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Option<flamewm_api::system::SystemAction> {
-    bluetooth_row_action(
-        bluetooth,
-        1,
-        flamewm_api::system::BluetoothDeviceOp::SetTrusted(false),
-    )
+    if !bluetooth.available || !bluetooth.powered {
+        return None;
+    }
+    let device = bluetooth_primary_device(bluetooth)?;
+    let action = flamewm_api::system::BluetoothDeviceAction::new_on_adapter(
+        flamewm_api::system::BluetoothDeviceOp::SetTrusted(!device.trusted),
+        &device.address,
+        &device.adapter,
+    )?;
+    Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
 }
 
 /// VPN rows the network popup shows. Profiles past this count stay out of the popup.

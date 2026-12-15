@@ -37,8 +37,13 @@ fn t18_reactor_only_document_mutation_presents_once_the_x_queue_drains() {
 #[test]
 fn t19_noop_reactor_wakes_use_the_dirty_skip_not_an_unconditional_paint() {
     let source = reactor_loop_source();
+    // The pre-dispatch trailing-hover pass has its own dirty-skip gate; the reactor turn itself
+    // keeps exactly one retained gate after the wait timeout.
+    let turn = source
+        .find("reactor_wait_timeout(")
+        .expect("reactor turn starts at the wait timeout");
     assert_eq!(
-        source.matches("redraw_if_dirty(document)?").count(),
+        source[turn..].matches("redraw_if_dirty(document)?").count(),
         1,
         "one retained redraw gate must admit each reactor turn"
     );
@@ -59,14 +64,16 @@ fn t20_same_turn_reactor_mutations_coalesce_at_one_final_state_gate() {
         1,
         "one reactor callback owns the same-turn mutation batch"
     );
-    assert_eq!(
-        source.matches("redraw_if_dirty(document)?").count(),
-        1,
-        "the mutation batch must have one retained presentation gate"
-    );
     let callback = source
         .find("on_reactor(document)?")
         .expect("reactor callback is present");
+    assert_eq!(
+        source[callback..]
+            .matches("redraw_if_dirty(document)?")
+            .count(),
+        1,
+        "the mutation batch must have one retained presentation gate"
+    );
     let present = source[callback..]
         .find("redraw_if_dirty(document)?")
         .expect("same-turn mutations must present through the retained gate");
@@ -142,9 +149,10 @@ fn t21_settled_resize_is_delivered_on_the_reactor_turn_that_drains_the_queue() {
     let flush = source
         .find("self.flush_pending_window_resize(document, on_action)?")
         .expect("reactor turn delivers the settled window size");
-    let gate = source
-        .find("redraw_if_dirty(document)?")
-        .expect("reactor turn keeps the retained redraw gate");
+    let gate = flush
+        + source[flush..]
+            .find("redraw_if_dirty(document)?")
+            .expect("reactor turn keeps the retained redraw gate");
     assert!(
         flush < gate,
         "the settled size must reach the explorer before the paint that shows it"
@@ -200,7 +208,17 @@ fn t22_queued_pointer_burst_defers_the_reactor_callback_within_a_bound() {
         .find("if queue_empty {")
         .expect("event loop has an empty-queue batch end");
     assert!(
-        events[drained..].contains("self.emit_batch_end(document, on_action)?;"),
+        events[drained..].contains("settle_input_burst(document, on_action, &mut buffers)?"),
+        "the drained queue must end the input burst so held motion is delivered"
+    );
+    let settle = events
+        .find("unsafe fn settle_input_burst<F>")
+        .expect("the shared drained-burst helper remains present");
+    let settle_end = events[settle..]
+        .find("fn emit_batch_end")
+        .expect("the batch-end emitter follows the settle helper");
+    assert!(
+        events[settle..settle + settle_end].contains("self.emit_batch_end(document, on_action)?;"),
         "batch end must fire when the X queue drains, so held motion is delivered"
     );
 }

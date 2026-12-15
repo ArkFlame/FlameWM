@@ -84,6 +84,14 @@ impl UiDocumentAccess for FakeDoc {
     fn font_weight(&mut self, _: &str, _: u16) -> Result<(), String> {
         Ok(())
     }
+    fn attribute(&mut self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn layout_box(&self, id: &str, _viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
+        // Synthetic layout for the Start rows measured from the stylesheet's 36px row height.
+        (id.starts_with("start-app-slot-") || id.starts_with("start-session-"))
+            .then_some((0.0, 0.0, 255.0, 36.0))
+    }
 }
 
 pub(super) fn test_image(source: &str) -> RuntimeImage {

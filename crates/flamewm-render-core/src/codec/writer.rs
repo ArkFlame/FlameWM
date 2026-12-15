@@ -144,7 +144,7 @@ impl Writer {
             self.tag(style.pointer_events);
         }
         // Mirror the reader: pre-v6 layouts have no text-shadow flag at all,
-        // and shadow blur_radius was only added in v10.
+        // and shadow blur_radius arrived in v7 (the last pre-hide-scrollbars layout).
         if version >= FORMAT_VERSION_SHADOW_LEGACY {
             match style.text_shadow {
                 Some(shadow) => {
@@ -152,7 +152,7 @@ impl Writer {
                     self.f32(shadow.offset_x);
                     self.f32(shadow.offset_y);
                     self.color_value(shadow.color);
-                    if version > FORMAT_VERSION_OVERFLOW_LEGACY {
+                    if version >= FORMAT_VERSION_BLUR_LEGACY {
                         self.f32(shadow.blur_radius);
                     }
                 }

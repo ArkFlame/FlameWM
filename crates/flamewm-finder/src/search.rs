@@ -731,7 +731,10 @@ mod tests {
         let base = Query::parse("report", "/h");
         assert!(narrows(&base, &Query::parse("report 2024", "/h")));
         assert!(narrows(&base, &Query::parse("reports", "/h")));
-        assert!(narrows(
+        // Not a narrowing: "re" matches by substring while "rep" is long enough for fuzzy
+        // subsequence matching, which can add hits (see `term_extends`). A false here only
+        // costs a full rescan, so it is the safe answer.
+        assert!(!narrows(
             &Query::parse("re", "/h"),
             &Query::parse("rep", "/h")
         ));

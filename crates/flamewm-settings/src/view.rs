@@ -336,8 +336,10 @@ mod tests {
             .map_or("", |(_, rest)| rest);
         let end = wrapper.find("</nav>").unwrap_or(wrapper.len());
         let rows = wrapper[..end].matches("class=\"nav-row\"").count();
+        // Sidebar grew past 18 pages (ARK AI and AI usage); NAV_PAGES owns the count.
         assert_eq!(
-            rows, 18,
+            rows,
+            crate::nav::NAV_PAGES.len(),
             "every settings page row must sit inside the scroll wrapper"
         );
     }

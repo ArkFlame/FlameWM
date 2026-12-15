@@ -216,8 +216,10 @@ mod tests {
         // Row 1 of Oct 2026 starts Mon Sep 28; cell 1 is that day.
         state.apply("calendar.day.1", TODAY);
         assert_eq!(state.selected, Some((2026, 9, 28)));
+        // Choosing an outside-month day follows to that month (d28bff3ab), so the
+        // next index addresses September's grid: its cell 16 is 2026-09-15.
         state.apply("calendar.day.16", TODAY);
-        assert_eq!(state.selected, Some((2026, 10, 13)));
+        assert_eq!(state.selected, Some((2026, 9, 15)));
     }
 
     #[test]

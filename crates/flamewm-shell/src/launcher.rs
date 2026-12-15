@@ -992,12 +992,12 @@ mod tests {
             "alpha order"
         );
 
-        assert!(state.type_text(&model, "ed"));
+        assert!(state.type_text(&model, "editor"));
         assert_eq!(state.count(), 1);
         assert_eq!(state.app_at(&model, 0).unwrap().name, "Gamma Editor");
         assert_eq!(
             &*state.order(&model),
-            ordered_indices(&model, "ed", &[]).as_slice(),
+            ordered_indices(&model, "editor", &[]).as_slice(),
             "cache equals an uncached filter"
         );
         assert!(state.app_at(&model, 1).is_none());

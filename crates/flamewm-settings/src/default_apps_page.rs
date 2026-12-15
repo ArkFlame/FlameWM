@@ -414,17 +414,17 @@ mod tests {
         desktop(
             &settings,
             "viewer-a.desktop",
-            "[Desktop Entry]\nType=Application\nName=Viewer A\nMimeType=image/png;image/jpeg;\n",
+            "[Desktop Entry]\nType=Application\nName=Viewer A\nExec=/bin/true\nMimeType=image/png;image/jpeg;\n",
         );
         desktop(
             &settings,
             "viewer-b.desktop",
-            "[Desktop Entry]\nType=Application\nName=Viewer B\nMimeType=image/png;\n",
+            "[Desktop Entry]\nType=Application\nName=Viewer B\nExec=/bin/true\nMimeType=image/png;\n",
         );
         desktop(
             &settings,
             "hidden.desktop",
-            "[Desktop Entry]\nType=Application\nName=Hidden\nMimeType=image/png;\nNoDisplay=true\n",
+            "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/bin/true\nMimeType=image/png;\nHidden=true\n",
         );
         let image_slot = GROUPS
             .iter()

@@ -468,7 +468,10 @@ mod audio_template_tests {
     #[test]
     fn devices_tab_projects_default_output_then_outputs_then_inputs_with_own_slider() {
         let recorded = fixture(AudioTab::Devices, false);
-        assert_eq!(text(&recorded, "audio-slot-1-label"), "Built-in Speakers");
+        assert_eq!(
+            text(&recorded, "audio-slot-1-label"),
+            "Built-in Speakers · Default"
+        );
         assert_eq!(text(&recorded, "audio-slot-2-label"), "Headphones");
         assert_eq!(text(&recorded, "audio-slot-3-label"), "Microphone");
         assert_eq!(recorded.visible.get("audio-slot-4"), Some(&false));
@@ -690,7 +693,10 @@ mod audio_template_tests {
         }];
         reset_audio_projection_cache();
         let first = project_keeping_cache(&snapshot, AudioTab::Devices, AudioSettings::default());
-        assert_eq!(text(&first, "audio-slot-1-label"), "Built-in Speakers");
+        assert_eq!(
+            text(&first, "audio-slot-1-label"),
+            "Built-in Speakers · Default"
+        );
         // Same model again: the document already holds every value, so nothing is written.
         let second = project_keeping_cache(&snapshot, AudioTab::Devices, AudioSettings::default());
         assert!(second.texts.is_empty(), "{:?}", second.texts);
@@ -741,7 +747,7 @@ mod audio_template_tests {
         assert!(!recorded.texts.contains_key("audio-details"));
         assert_eq!(
             text(&recorded, "audio-slot-1-label"),
-            "Built-in Audio Analog Stereo"
+            "Built-in Audio Analog Stereo · Default"
         );
     }
 

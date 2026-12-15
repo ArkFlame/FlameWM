@@ -38,6 +38,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "downloads-organize-on",
     "focus-mouse-on",
     "adaptive-priority-on",
+    "adaptive-priority-off",
     "hard-cpu-quota-on",
     "hard-cpu-quota-off",
     "fullscreen-game-mode-on",

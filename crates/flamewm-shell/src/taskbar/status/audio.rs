@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn active_page_keeps_default_endpoint_and_stream_rows_reachable() {
         let mut snapshot = AudioSnapshot::default();
-        for id in 1..=4 {
+        for id in 1..=5 {
             snapshot.endpoints.push(AudioEndpointSnapshot {
                 id,
                 kind: AudioEndpointKind::Sink,
@@ -823,19 +823,19 @@ mod tests {
                 description: String::new(),
                 volume_percent: 50,
                 muted: false,
-                is_default: id == 4,
+                is_default: id == 5,
             });
         }
         snapshot.streams.push(AudioStreamSnapshot {
             id: 9,
-            endpoint_id: 4,
+            endpoint_id: 5,
             name: "app".to_owned(),
             volume_percent: 50,
             muted: false,
             ..Default::default()
         });
         assert_eq!(active_page(&snapshot), 1);
-        assert_eq!(slot_id(&snapshot, 0), Some("endpoint:sink:4".to_owned()));
+        assert_eq!(slot_id(&snapshot, 0), Some("endpoint:sink:5".to_owned()));
         assert_eq!(slot_id(&snapshot, 1), Some("stream:9".to_owned()));
     }
 

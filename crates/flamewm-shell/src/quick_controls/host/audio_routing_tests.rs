@@ -157,15 +157,16 @@ fn wheel_scroll_moves_audio_rows_by_whole_rows_and_clamps_to_the_model() {
                 is_default: false,
             });
     }
-    // Six device rows in a four-row viewport: two rows of scroll room.
+    // Six device rows in a four-row viewport: two rows of scroll room. One row
+    // pitch is 92px: an 84px group plus its 8px CSS bottom margin.
     scroll_audio_rows(&mut quick, 48.0);
-    assert_eq!(quick.audio_scroll_offset, 84);
+    assert_eq!(quick.audio_scroll_offset, 92);
     scroll_audio_rows(&mut quick, 48.0);
-    assert_eq!(quick.audio_scroll_offset, 168);
+    assert_eq!(quick.audio_scroll_offset, 184);
     scroll_audio_rows(&mut quick, 48.0);
-    assert_eq!(quick.audio_scroll_offset, 168);
+    assert_eq!(quick.audio_scroll_offset, 184);
     scroll_audio_rows(&mut quick, -48.0);
-    assert_eq!(quick.audio_scroll_offset, 84);
+    assert_eq!(quick.audio_scroll_offset, 92);
     // The projected window and the routed slot both start at the scrolled row.
     let rows = crate::taskbar::status::audio::visible_rows(
         &quick.system.audio,

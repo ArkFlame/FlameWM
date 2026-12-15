@@ -207,7 +207,14 @@ fn lock_loop_paths_never_propagate_render_errors() {
     ] {
         assert_eq!(body(name).matches(")?").count(), 0, "{name} propagates");
     }
-    assert_eq!(body("fn tick(").matches(")?").count(), 1, "tick propagates");
+    // The one tolerated propagation is the destroy after successful authentication. It is
+    // bound first so every surface is attempted, then propagated as `destroyed?`.
+    let tick = body("fn tick(");
+    assert_eq!(tick.matches('?').count(), 1, "tick propagates");
+    assert!(
+        tick.contains("destroyed?"),
+        "the only propagation is the post-auth destroy"
+    );
 }
 
 /// Hiding on entry and restoring on wake must both exist, or the widgets stay hidden.

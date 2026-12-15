@@ -448,6 +448,7 @@ mod tests {
             ..SystemSnapshot::default()
         };
         snapshot.network.availability = ServiceAvailability::Available;
+        snapshot.network.wifi_enabled = true;
         snapshot
             .network
             .access_points

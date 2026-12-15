@@ -5097,9 +5097,11 @@ impl Drm {
                 // shared geometry once. It updates the stored mode, so the next vblank takes
                 // the equal-field path and does no work. A still-different mode is logged and
                 // left alone, never retried in this event.
-                if let Some(mode) = self.surfaces[index].compositor.current_mode()
-                    && self.surfaces[index].output.current_mode() != Some(mode)
-                {
+                // The compositor reports the DRM mode; the output and shared geometry use
+                // smithay's output Mode (size + refresh), which converts from it.
+                let mode =
+                    smithay::output::Mode::from(self.surfaces[index].compositor.current_mode());
+                if self.surfaces[index].output.current_mode() != Some(mode) {
                     apply_mode_geometry(self, state, index, mode);
                     let stored = self.surfaces[index].output.current_mode();
                     if stored != Some(mode) {
@@ -5270,17 +5272,18 @@ impl Drm {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, RenderTimeJournal,
-        ScanoutEligibility, SyncWait, VrrSupport, callback_owes_paint, cursor_affected,
-        dirty_scope, frame_flags, latch_cursor_change, marquee_touches, next_refresh_deadline,
-        note_cursor_change, note_rejection, note_stats, opaque_candidate, pauses_scanout,
-        plan_frame_not_before, planned_target, presentation_line, presentation_stats,
-        presented_cursor_change, retry_delay_from, retry_owed_not_before, scanout_eligible,
-        screencopy_vetoes_output, sweep_dead_surface_outputs, sync_wait_budget,
-        sync_wait_decision_with_budget, vrr_decision,
+        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, REJECTION_REASONS,
+        REJECTION_SLOTS, RenderTimeJournal, ScanoutEligibility, SyncWait, VrrSupport,
+        callback_owes_paint, cursor_affected, dirty_scope, frame_flags, latch_cursor_change,
+        marquee_touches, next_refresh_deadline, note_cursor_change, note_rejection, note_stats,
+        opaque_candidate, pauses_scanout, plan_frame_not_before, planned_target, presentation_line,
+        presentation_stats, presented_cursor_change, region_covers, retry_delay_from,
+        retry_owed_not_before, scanout_eligible, screencopy_vetoes_output,
+        sweep_dead_surface_outputs, sync_wait_budget, sync_wait_decision_with_budget, vrr_decision,
     };
     use crate::state::{SYNC_WAIT_BUDGET, present_not_before};
     use smithay::reexports::rustix::fs::makedev;
+    use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
     use std::time::{Duration, Instant};
 
     /// Only a pure cursor repaint with a cached scene is scoped. Any scene, motion, lock,

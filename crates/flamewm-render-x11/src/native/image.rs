@@ -206,10 +206,11 @@ mod tests {
     }
 
     #[test]
-    fn scale_nearest_neighbor_picks_source_texel() {
+    fn scale_down_averages_premultiplied_texels() {
+        // The old nearest-neighbour contract was replaced by the area-average/bilinear resampler.
         let src = vec![255, 0, 0, 255, 0, 0, 255, 255];
         let out = scale_and_premultiply(&src, 2, 1, 1, 1);
-        assert_eq!(out, vec![0xFFFF0000]);
+        assert_eq!(out, vec![0xFF800080]);
     }
 
     #[test]

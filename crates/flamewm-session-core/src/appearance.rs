@@ -621,17 +621,22 @@ mod tests {
     fn gtk3_theme_prefers_installed_dark_theme_and_never_invents_one() {
         let home = isolated_home("gtk3-theme");
         let env = env_with_home(&home);
-        assert_eq!(gtk3_theme_name(AppearanceMode::Dark, &env), None);
+        // The public wrapper caches probe answers for PROBE_REVALIDATION_INTERVAL; this test
+        // changes the filesystem between calls, so it exercises the uncached detection.
+        assert_eq!(gtk3_theme_name_uncached(AppearanceMode::Dark, &env), None);
         // Light-only install must not satisfy a dark request.
         std::fs::create_dir_all(home.join(".themes/Breeze/gtk-3.0")).expect("breeze");
-        assert_eq!(gtk3_theme_name(AppearanceMode::Dark, &env), None);
-        assert_eq!(gtk3_theme_name(AppearanceMode::Light, &env), Some("Breeze"));
+        assert_eq!(gtk3_theme_name_uncached(AppearanceMode::Dark, &env), None);
+        assert_eq!(
+            gtk3_theme_name_uncached(AppearanceMode::Light, &env),
+            Some("Breeze")
+        );
         // A theme dir without gtk-3.0 is not a GTK3 theme.
         std::fs::create_dir_all(home.join(".themes/Breeze-Dark")).expect("bare dark");
-        assert_eq!(gtk3_theme_name(AppearanceMode::Dark, &env), None);
+        assert_eq!(gtk3_theme_name_uncached(AppearanceMode::Dark, &env), None);
         std::fs::create_dir_all(home.join(".themes/Breeze-Dark/gtk-3.0")).expect("dark");
         assert_eq!(
-            gtk3_theme_name(AppearanceMode::Dark, &env),
+            gtk3_theme_name_uncached(AppearanceMode::Dark, &env),
             Some("Breeze-Dark")
         );
         let _ = std::fs::remove_dir_all(&home);
