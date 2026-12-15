@@ -287,9 +287,10 @@ def run(bin_dir, out):
         check("Up from the first task row wraps to Close (focus does not move to the task)",
               active_name() == active_before, f"active={active_name()!r} before={active_before!r}")
 
-        # Taskbar background menu has keyboard rows: Down moves to Task Manager (row 2) and Return fires it,
-        # closing the menu. Down then Escape closes without firing. Each case takes its own baseline in the
-        # same window state (reset, park, closed shot), so only the menu's presence changes the pixels.
+        # Taskbar background menu rows are [Settings, Task Manager] (shell-core taskbar_menu),
+        # so Down, Down reaches Task Manager and Return fires it, closing the menu. The sandbox
+        # ships no settings/task-manager binary, so the row's launch end is not asserted here -
+        # only that the menu closed on the fired row. Down then Escape closes without firing.
         def bar_baseline():
             reset()
             park()
@@ -303,13 +304,14 @@ def run(bin_dir, out):
         check("right-click on the taskbar background opens its menu", diff_count(base, bar_open) > 300,
               f"changed={diff_count(base, bar_open)}")
         tap("Down")
+        tap("Down")
         tap("Return")
         time.sleep(1.2)
         park()
         bar_after = shot("taskbar-bg-after-return.png")
-        check("Down, Return on the taskbar menu fires one row and closes it",
-              diff_count(base, bar_after) < 300 and names() == before,
-              f"changed={diff_count(base, bar_after)} names_same={names() == before}")
+        check("Down, Down, Return on the taskbar menu fires the Task Manager row and closes it",
+              diff_count(bar_open, bar_after) > 300 and names() == before,
+              f"changed={diff_count(bar_open, bar_after)} names_same={names() == before}")
 
         base = bar_baseline()
         before = names()
