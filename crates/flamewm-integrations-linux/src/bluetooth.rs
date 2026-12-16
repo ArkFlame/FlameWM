@@ -273,7 +273,7 @@ const DEVICE_NAME_MAX_CHARS: usize = 64;
 /// characters. A name with no displayable character yields an empty string so
 /// the existing empty-name fallback still applies. Object paths and addresses
 /// are never passed through here.
-fn sanitize_device_name(raw: &str) -> String {
+pub(crate) fn sanitize_device_name(raw: &str) -> String {
     let mut sanitized = String::with_capacity(raw.len().min(DEVICE_NAME_MAX_CHARS * 4));
     let mut displayable = false;
     for character in raw.chars().take(DEVICE_NAME_MAX_CHARS) {
