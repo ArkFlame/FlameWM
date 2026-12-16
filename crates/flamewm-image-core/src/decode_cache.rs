@@ -472,7 +472,10 @@ fn write_entry(entry: &Path, image: &RgbaImage) {
     };
     let written = file
         .write_all(&header)
-        .and_then(|()| file.write_all(&image.pixels));
+        .and_then(|()| file.write_all(&image.pixels))
+        // Data durable before the rename publishes it: after a power loss the entry is whole or
+        // absent, never a valid-length zero raster served as a cache hit.
+        .and_then(|()| file.sync_all());
     drop(file);
     if written.is_err() || fs::rename(&temp, entry).is_err() {
         let _ = fs::remove_file(&temp);
