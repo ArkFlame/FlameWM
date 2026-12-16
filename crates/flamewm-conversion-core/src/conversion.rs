@@ -222,7 +222,7 @@ pub fn offered_formats(path: &Path) -> Vec<&'static str> {
 /// GIF, WebP and TIFF can preserve multiple frames in one output file.
 fn source_argument(source: &Path, format: &str) -> OsString {
     let mut path = source.as_os_str().to_os_string();
-    if !matches!(format, "gif" | "webp" | "tiff") {
+    if !matches!(format, "gif" | "webp" | "tiff" | "tif") {
         path.push("[0]");
     }
     path
@@ -300,6 +300,10 @@ pub fn convert_image(source: &Path, format: &str) -> Result<PathBuf, String> {
             "-limit", "memory", "256MiB", "-limit", "map", "512MiB", "-limit", "disk", "1GiB",
         ]);
         cmd.arg(source_argument(source, format));
+        if format == "ico" {
+            // The ICO writer rejects anything above 256x256; only shrink, never enlarge.
+            cmd.args(["-resize", "256x256>"]);
+        }
         if format == "jpg" || format == "bmp" {
             cmd.args(["-background", "white", "-alpha", "remove", "-alpha", "off"]);
         }
