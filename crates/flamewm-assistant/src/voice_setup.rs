@@ -247,7 +247,13 @@ fn fetch_get_pip(
     let argv = [
         "curl",
         "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "300",
         "--proto",
+        "=https",
+        "--proto-redir",
         "=https",
         "-o",
         target.as_str(),

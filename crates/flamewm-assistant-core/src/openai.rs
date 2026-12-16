@@ -22,6 +22,7 @@ pub const SYSTEM_PROMPT: &str =
 pub const HISTORY_TURNS: usize = 12;
 
 const MAX_ERROR_BODY: usize = 64 * 1024;
+const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 const MAX_MESSAGE_CHARS: usize = 160;
 
 /// Where to reach one OpenAI-compatible server. `label` names it in user-facing messages.
@@ -329,6 +330,9 @@ fn consume_stream(
             state.json_mode = Some(current.json || first == b'{');
         }
         if state.json_mode == Some(true) {
+            if state.json_body.len() + part.len() > MAX_JSON_BODY {
+                return Err(AssistantError::Protocol("reply too large".into()));
+            }
             state.json_body.extend_from_slice(&part);
             continue;
         }
