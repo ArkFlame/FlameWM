@@ -218,6 +218,6 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - terminal: scrollback search re-scans the whole scrollback on every output batch (generation-keyed refresh in `app.rs:463`), 50-100x slowdown during a flood with the find bar open (defer to idle or incremental); scrollback capped by lines only (byte ledger is `#[cfg(test)]`, 1M lines x 480 cols ~ 552 MB); `selection_text` kept after deselect.
 - render-core: word wrap re-measures the whole candidate line per word (quadratic; 1 MB label ~1 s/pass bounded, ~1 h unbounded under `overflow-x: scroll`; texts > 16 KiB never cached); font fallback spawns one `fc-match` per distinct missing glyph (1.6-4 s per 200 chars) and the 64-entry cache clears wholesale.
 - `b3085364e` render-core: `CompiledDocument::validate` rejects child/parent link cycles and depth > 256 (layout recursion could overflow the stack).
-- `<next>` wm-wayland: last keyboard unplugged releases every held key through the normal input path (no shortcuts) and drops pending swallows.
+- `9dfeca159` wm-wayland: last keyboard unplugged releases every held key through the normal input path (no shortcuts) and drops pending swallows.
 ### Queue add (cohort 16b)
 - wm-wayland: DnD grab is not released when the drag source client dies mid-drag (smithay grab stays until the next click; `dnd_grab.rs:187` unwrap on create_object); Escape binding fires under shortcut inhibition (`keyboard.rs:535-615`); inhibitor cache not cleared on session lock; `keyboardLayout` is startup-only (no live change, no control-protocol member).
