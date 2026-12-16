@@ -243,3 +243,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - remote-fs: `trust_host_key` compares only the first token of known_hosts lines (hashed `|1|` entries never match, so a changed key can be appended); control-socket dir falls back to predictable `/tmp/flamewm-rfs-$USER` without ownership/mode checks (`client.rs:71-77`, `transport.rs:580-587`); no shutdown sweep of ssh masters (`ControlPersist=600`).
 - wm-x11 shortcuts: ScrollLock (Mod3) not in the 4-variant lock expansion (`shortcuts.rs:307`), so chords die while ScrollLock is on; MappingNotify regrab (capsule 1 of s78, see log `mxqlf6mq-a3e468`).
 - audio/brightness (s79, log `mxqlf8jc-1b9358`): brightness step can reach raw 0 (black panel; pinned by tests `system.rs:719-727`, `battery_popup_tests.rs:78-84`, so a floor needs a product call + test update); X11 `set_percent` blocks the WM thread up to 2 s on logind (Wayland already queues); volume/mute steps from the last published snapshot collapse under key autorepeat.
+
+### Cohort 20
+- `9eafdf49b` terminal: CSI REP clamped to cols*rows (10 bytes could scroll ~327 lines and push history rows).
+- wm-wayland: `client_from_frame` keeps >=1 px client height (large exclusive zone made a -10 px configure); `apply_mode_geometry` marks the layer layout dirty so a secondary output's panels re-arrange.
+### Queue add (cohort 20)
+- X11 suspend does not lock first (Wayland holds a delay inhibitor, X11 has none); lock UI PAM attempt has no deadline (`flamewm-lock/src/pam.rs:165`, Authenticating forever); Wayland has no idle-to-lock or manual lock (`session_lock.rs:368`); X11 idle ignores fullscreen video/GameMode and counts synthetic input.
+- Wayland hot-unplug of the primary output: phantom primary, windows/layers stay on it (scout s83 capsule 1, log `mxqlkork-72e808`); terminal: replies Vec unbounded, `xdg-open` without `--` (`links.rs:119`).
