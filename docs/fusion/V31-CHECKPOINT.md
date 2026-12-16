@@ -228,3 +228,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 17)
 - settings-core `xdg_startup.rs`: autostart `Exec=`/`Name=` written unescaped (spec requires quoting and `%%`); explorer has the spec tokenizer (private to that crate). Startup page shows only 8 entries with no "N more" row.
 - task-manager: external renice is not pidfd pinned; relative nice (F7/F8) uses a stale snapshot base so key repeat collapses to one step; discovery latency up to 4 s (RefreshNow does not force discovery).
+
+### Cohort 18
+- `dd7e861da` finder: `launch_app` goes through `launch_application_resolved` (field codes, `Terminal=`, `Path=`, coalescing were skipped when launching the raw tokenized Exec).
+### Queue add (cohort 18)
+- applications `exec_line.rs`: tokenizer treats `'` as a quote (an apostrophe in Exec drops the entry from the catalog), no `\s \n \t \r \\` first-layer unescape, empty quoted args dropped, `%i` ordering; spawn errors omit program and cwd (`launch.rs:233-241`); no `[Desktop Action]` launch path.
+- notifications: `image-path` reads any local PNG (<=1 MiB, 512 px) as a toast icon (file read oracle); dead-sender no-expiry toasts never pruned; DND/mute path skips the active caps so one sender can churn history and force ~4 snapshot fsyncs/s.
+- explorer: scan worker clones the full listing (`workers.rs:424` `Ok(all.clone())`), `FactCache` holds the path twice per row (~80 MB peak at 100k rows); header-click sort runs on the UI thread; JPEG EXIF orientation never applied (sideways thumbnails).
