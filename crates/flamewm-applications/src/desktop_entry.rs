@@ -688,9 +688,9 @@ pub(super) fn list_value(value: Option<&String>) -> Vec<String> {
 pub(super) fn desktop_environment_matches(
     values: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    let current = std::env::var("XDG_CURRENT_DESKTOP")
-        .ok()
-        .or_else(|| std::env::var("DESKTOP_SESSION").ok());
+    // Only `XDG_CURRENT_DESKTOP` names registered desktops. `DESKTOP_SESSION` holds a session-file
+    // stem (`plasmawayland`), which matches no `OnlyShowIn` value and could only hide entries.
+    let current = std::env::var("XDG_CURRENT_DESKTOP").ok();
     let Some(current) = current else {
         return true;
     };
