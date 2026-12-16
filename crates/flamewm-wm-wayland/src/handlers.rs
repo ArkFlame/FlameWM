@@ -1256,6 +1256,15 @@ impl XdgShellHandler for State {
             self.on_keyboard_focus_changed(prev);
             self.capture_owner_transition();
         }
+        // A grab rooted on this window has no popup left to hold, and the dead root can never
+        // receive the key that would dismiss it: end the chain and restore focus.
+        if self
+            .popup_grab
+            .as_ref()
+            .is_some_and(|grab| grab.root == *surface.wl_surface())
+        {
+            self.dismiss_popup_grab();
+        }
     }
 }
 
@@ -1516,6 +1525,15 @@ impl WlrLayerShellHandler for State {
         self.mark_layer_layout_dirty();
         self.reflow_if_work_area_changed();
         self.request_redraw();
+        // Same rule as a destroyed toplevel: a grab rooted on this layer dies with it, or the
+        // keyboard stays pinned inside a popup with no visible UI.
+        if self
+            .popup_grab
+            .as_ref()
+            .is_some_and(|grab| grab.root == *surface.wl_surface())
+        {
+            self.dismiss_popup_grab();
+        }
     }
 }
 
