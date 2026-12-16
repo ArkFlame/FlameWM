@@ -53,15 +53,26 @@
 - Rebuilt once more from `eda310db7` (test-only grid client, harness fixes, Start-hover proof) so the
   source tarball matches the delivered tree; the installed binaries are byte-identical to the
   `b6a2a1ab9` build (verified per binary), only packaging metadata changed.
-- SHA256 (final): deb `b46ee5c30c2b3b18a870cf4889d105435db4eae1df11e25e12e600df62a4286e`, source tar `0a1894318c4721cb1822a9d91e32bd6f9fec6b95ae1eb2b2cb84b68672ef7c01`, linux tar `492bd9f736b3eb61f105fedee71a0f41922d7d0aa60b682953cbd4f0b3252b1a`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
-- Re-verified on the final artifact: `Version: 0.2.49`, `Architecture: amd64`,
-  `Installed-Size: 186148`, `Depends: libc6 (>= 2.35), …`; max symbol `GLIBC_2.35`
-  (wayland/shell/apps) and `GLIBC_2.34` (session); 12,418 package entries / 12,183 files;
-  `/usr/bin/flamewm*` 0755; both session desktop files present; 0 setuid/setgid/world-writable
-  entries.
-- Metadata: Package `flamewm`, Version `0.2.49`, Architecture `amd64`, Section `x11`, Installed-Size `186156`, `Depends: libc6 (>= 2.35), ...`.
-- ABI: max symbol requirement `GLIBC_2.35` (flamewm-wayland, flamewm-shell, flamewm-apps), `GLIBC_2.34` for session/render-x11 - the jammy baseline.
-- Contents/permissions: 12,418 entries; `/usr/bin/flamewm*` 0755 (multi-call app hard links), `/usr/share/xsessions/flamewm.desktop` and `/usr/share/wayland-sessions/flamewm-wayland.desktop` present 0644; no setuid/setgid/world-writable files; no font binaries beyond the licensed bundled fallback.
+- **Rebuilt after the present-interval probe** (`cfb19b606`, real product source change: the app
+  render path now records one present interval per presented frame, a no-op when profiling is off).
+  The `b46ee5c3…286e` deb and its tarballs are superseded and must not be used.
+- SHA256 (final): deb `98061e385db357c660b1292bc81806b3fe4df05084af3500c992920571bd1907`, source tar
+  `f4ea337715b4ba0e96c3c2c3a250f1e998a739dede1f3c33ac43783566c87c54`, linux tar
+  `ea6c2dd5229597ed555f4c18bf32071fdfdadae3e91d672b28cc23ef07b00d09`; all three listed in
+  `SHA256SUMS` and verified with `sha256sum -c` (`OK` for each).
+- Re-verified on this artifact: `Version: 0.2.49`, `Architecture: amd64`, `Section: x11`,
+  `Installed-Size: 186144`, `Depends: libc6 (>= 2.35), …`; `GLIBC_2.35` is the maximum symbol
+  requirement of `flamewm-wayland`, `flamewm-desktop` and `flamewm` (the jammy baseline);
+  12,418 package entries; 22 `/usr/bin/flamewm*` at mode 0755; `/usr/share/xsessions/flamewm.desktop`
+  and `/usr/share/wayland-sessions/flamewm-wayland.desktop` present; 0 setuid, 0 setgid and 0
+  world-writable files (checked with `find -perm -4000/-2000/-0002` after extraction, because a naive
+  mode-string regex over-counts).
+- Per-binary ABI detail from the earlier verification (not re-measured here): `GLIBC_2.34` for the
+  session and `render-x11` binaries; the three binaries above were re-measured at 2.35.
+- Build-flow note: the Docker bridge on this host has no DNS (`nameserver 1.1.1.1`, `NXDOMAIN`
+  inside the container), so the rebuild requires the supported opt-in
+  `FLAMEWM_DEB_DOCKER_NETWORK=host`. Without it the container cannot sync the pinned `nightly`
+  toolchain and `scripts/build-deb` fails closed with `FLAMEWM-CONVERT-CARGO: BLOCKED` at line 167.
 - Rollback preserved: `.target/dist/flamewm_0.2.48_amd64.deb` unchanged, SHA256 `5a2e2436fafa7b59c8bcc2390850658572b175464080e92f6e5373ae3bf23e08` (plus its source/linux tarballs).
 
 ### Final-SHA gate evidence
