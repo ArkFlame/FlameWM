@@ -2622,6 +2622,15 @@ impl XwmHandler for State {
         {
             clear_primary_selection(&self.display, &self.seat);
         }
+        // XWayland is gone, so no later spawn may inherit a DISPLAY that points at a dead server;
+        // `None` is the documented native-Wayland child case.
+        self.display_number = None;
+        // Destroy/unmap events no longer arrive for the managed X11 clients, so forget each one the
+        // same way `destroyed_window` would. Collect clones first: `forget_x11` mutates `self.x11`.
+        let dead: Vec<X11Surface> = self.x11.iter().map(|(_, window)| window.clone()).collect();
+        for window in &dead {
+            self.forget_x11(window);
+        }
         // The duplicated calloop fd observes peer closure and removes its source; dropping Props
         // here also prevents a late queued property event from mutating state after XWayland ends.
         self.props = None;
