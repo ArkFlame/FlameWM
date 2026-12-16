@@ -91,10 +91,10 @@ impl Parser {
     }
 
     fn term(&mut self) -> Option<f64> {
-        let mut value = self.power()?;
+        let mut value = self.unary()?;
         while let Some(op @ ('*' | '/' | '%')) = self.peek() {
             self.pos += 1;
-            let rhs = self.power()?;
+            let rhs = self.unary()?;
             value = match op {
                 '*' => value * rhs,
                 _ if rhs == 0.0 => return None,
@@ -106,10 +106,11 @@ impl Parser {
     }
 
     fn power(&mut self) -> Option<f64> {
-        let base = self.unary()?;
+        let base = self.atom()?;
         if self.peek() == Some('^') {
             self.pos += 1;
-            return Some(base.powf(self.power()?));
+            // The exponent is a unary expression: right associative and `2^-1` still parses.
+            return Some(base.powf(self.unary()?));
         }
         Some(base)
     }
@@ -124,7 +125,8 @@ impl Parser {
                 self.pos += 1;
                 self.unary()
             }
-            _ => self.atom(),
+            // `-2^2` is `-(2^2)`: the sign binds looser than the power.
+            _ => self.power(),
         }
     }
 
