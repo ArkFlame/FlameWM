@@ -478,8 +478,13 @@ impl State {
         let slot = self.compat.clipboard.slot_mut(SelectionTarget::Clipboard);
         let generation = slot.begin();
         slot.complete_utf8(generation, TEXT_MIMES[0], bytes);
+        // Same offers as a normal kept-text publish: `text/plain` and `UTF8_STRING` clients paste too.
+        let mut offers = slot.offers();
+        if offers.is_empty() {
+            offers.push(TEXT_MIMES[0].to_owned());
+        }
         let seat = self.seat.clone();
-        set_data_device_selection(&self.display, &seat, vec![TEXT_MIMES[0].to_owned()], ());
+        set_data_device_selection(&self.display, &seat, offers, ());
         true
     }
 
