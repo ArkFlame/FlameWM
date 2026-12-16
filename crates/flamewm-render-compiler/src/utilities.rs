@@ -743,12 +743,16 @@ mod tests {
     /// 1_001_415 / 0x7a56_67b9_8d6a_8226 -> 1_039_883 / 0x434f_2209_e6bc_1431: the interactive
     /// Default Apps note rows gained a layout-neutral `:focus-visible` fill (UI contract
     /// guard). No class migration is part of this change.
+    /// Re-pinned 1_039_883 / 0x434f_2209_e6bc_1431 -> 1_049_398 / 0x327d_0f9f_ad30_05ae for the V30
+    /// taskbar-indicator work: the Taskbar items body gained the Show media / Show Bluetooth /
+    /// Show notifications / Show AI usage toggle pairs that write the same stable `taskbarShow*`
+    /// keys the status-indicator menu disables (ui/settings.html).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (1_039_883, 0x434f_2209_e6bc_1431)
+            (1_049_398, 0x327d_0f9f_ad30_05ae)
         );
     }
 

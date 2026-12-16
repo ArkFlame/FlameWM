@@ -486,8 +486,7 @@ mod network_template_tests {
         let end = html[start..]
             .find("</button>")
             .or_else(|| html[start..].find("</div>"))
-            .map(|offset| start + offset)
-            .unwrap_or(html.len());
+            .map_or(html.len(), |offset| start + offset);
         &html[start..end]
     }
 

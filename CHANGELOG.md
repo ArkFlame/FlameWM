@@ -1,3 +1,44 @@
+## 0.2.50 — V30: independent network menus, real audio app identity, indicator disable
+
+Public release. Six user-reported desktop defects fixed end to end, plus the
+regression tests that keep them fixed. Hardware-only acceptance items that could
+not be executed are listed as such and are not claimed as verified.
+
+- Wi-Fi and Bluetooth are independent popups opened by their own tray icons:
+  no tabs and no combined switch. The Wi-Fi card keeps one list with saved
+  networks inline (the dedicated Saved section is gone), an icon-only power
+  toggle, the airplane icon to the left of its toggle, no Filter label, a
+  "Search" placeholder and a refresh icon instead of the Scan text. The
+  Bluetooth card has its own power, status and paired-device rows. Service
+  states, pending/error handling and real adapter identity are preserved.
+- Playback rows resolve real application identity (desktop-entry name, then
+  application name, then executable basename, then node description) with a
+  themed icon, and keep the media title as a subtitle so two streams of one app
+  stay distinguishable. The PulseAudio placeholder "playback stream" is never
+  shown; unidentified clients fall back honestly. Volume/mute keep the stream id
+  as the control target and the authoritative acknowledgement.
+- The battery popup no longer carries a microphone control or a CPU-usage item,
+  with their battery-only projection, keyboard stops and styles removed.
+  Brightness, charge state, percentage and time estimate remain.
+- Right-clicking a supported status indicator offers "Disable indicator" and a
+  confirmation with Cancel and Ok. Cancel writes nothing; Ok persists exactly
+  that indicator through the stable `taskbarShow*` settings, hides it at once,
+  survives a restart, and the Settings taskbar toggles re-enable it immediately.
+- The Start menu Power/Session flyout no longer renders empty on a hover that
+  comes from another category: the row pitch was measured before the block's
+  visibility was applied, so the window collapsed to its padding until a click
+  reprojected it. The block is now projected before measuring.
+- Resizing Explorer relayouts completely in both directions: the row count is
+  clamped to the painted slot count (slot 0 is the glide buffer), so the last
+  viewport row is no longer blank, unreachable by hit-test, or missing from the
+  scroll range.
+
+Verification on the tagged source: `scripts/lint` (architecture guard, fmt,
+workspace check, clippy `-D warnings`, all-feature/all-target tests),
+`scripts/check`, `cargo audit` against the committed lock, and the source
+archive manifest check. Packaging uses the jammy/glibc 2.35 baseline; the 0.2.48
+package remains valid as a rollback.
+
 ## 0.2.49 — V29 stabilization: first full compile, test, lint and packaging gate pass
 
 Private candidate from a frozen source SHA. Software gates executed; hardware

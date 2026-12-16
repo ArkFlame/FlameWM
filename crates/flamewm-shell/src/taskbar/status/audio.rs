@@ -724,12 +724,12 @@ pub fn stream_identity(
         .or(binary)
         .or(app_id)
         .or(node_name)
-        .map_or_else(|| format!("Stream {}", stream.id), |value| value.to_owned());
+        .map_or_else(|| format!("Stream {}", stream.id), str::to_owned);
     let media_name = identity_text(stream.media_name.as_deref());
     let subtitle = media_name
         .filter(|value| !value.eq_ignore_ascii_case(&display_name))
         .or_else(|| node_name.filter(|value| !value.eq_ignore_ascii_case(&display_name)))
-        .map_or_else(String::new, |value| value.to_owned());
+        .map_or_else(String::new, str::to_owned);
     let icon_name = desktop
         .and_then(|application| identity_text(Some(application.icon_name.as_str())))
         .or_else(|| identity_text(stream.icon_name.as_deref()))
