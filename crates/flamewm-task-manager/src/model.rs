@@ -441,8 +441,10 @@ fn command_into(scratch: &mut Vec<u8>, path: &mut String, text: &mut String, pid
     }
 }
 fn memory(text: &str) -> (u64, u64, u64, u64) {
-    // One pass over the four counters we need: no per-sample HashMap of every field.
-    let (mut total, mut available, mut swap_total, mut swap_free) = (0_u64, 0, 0, 0);
+    // One pass over the counters we need: no per-sample HashMap of every field.
+    let (mut total, mut swap_total, mut swap_free) = (0_u64, 0, 0);
+    let (mut free, mut buffers, mut cached) = (0_u64, 0, 0);
+    let mut available = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -456,12 +458,20 @@ fn memory(text: &str) -> (u64, u64, u64, u64) {
         };
         match key {
             "MemTotal" => total = kib,
-            "MemAvailable" => available = kib,
+            "MemAvailable" => available = Some(kib),
+            "MemFree" => free = kib,
+            "Buffers" => buffers = kib,
+            "Cached" => cached = kib,
             "SwapTotal" => swap_total = kib,
             "SwapFree" => swap_free = kib,
             _ => {}
         }
     }
+    // Kernels before 3.14, some containers and sandboxed procfs mounts omit `MemAvailable`.
+    // Reporting 0 there made every sample look fully used; approximate it from the counters
+    // every kernel has, and never exceed the total.
+    let fallback = free.saturating_add(buffers).saturating_add(cached).min(total);
+    let available = available.unwrap_or(fallback);
     (
         total,
         total.saturating_sub(available),
