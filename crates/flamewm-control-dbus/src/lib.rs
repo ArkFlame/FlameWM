@@ -29,7 +29,7 @@ use flamewm_control_wire::{
 use flamewm_dbus_reactor::{BusKind, BusPump, MessageDisposition};
 use flamewm_platform::host::PlatformHost;
 
-pub use flamewm_control_core::IFACE_SETTINGS;
+pub use flamewm_control_core::{IFACE_DISPLAYS, IFACE_SETTINGS};
 pub use flamewm_control_wire::ControlSignal;
 
 pub struct ControlServer {
@@ -860,6 +860,8 @@ impl ControlClient {
 
 pub struct ControlSignalClient {
     pump: BusPump,
+    /// Match rules owned by this connection; all are removed together on drop.
+    rules: Vec<String>,
 }
 
 impl ControlSignalClient {
@@ -870,9 +872,35 @@ impl ControlSignalClient {
     /// Connects with the match rule narrowed to `interface` when given. The bus daemon then
     /// delivers only that interface's signals, so the subscriber never decodes the others.
     pub fn connect_scoped(kind: BusKind, interface: Option<&str>) -> FlameResult<Self> {
+        Self::connect_rules(kind, [signal_match_rule(interface)])
+    }
+
+    /// Connects with one match rule per requested `(interface, member)` pair. The bus daemon
+    /// delivers only those signals; all rules are removed together when the client drops.
+    pub fn connect_scoped_signals(
+        kind: BusKind,
+        signals: &[(&str, &str)],
+    ) -> FlameResult<Self> {
+        Self::connect_rules(
+            kind,
+            signals
+                .iter()
+                .map(|&(interface, member)| signal_member_match_rule(interface, member)),
+        )
+    }
+
+    fn connect_rules(kind: BusKind, rules: impl IntoIterator<Item = String>) -> FlameResult<Self> {
         let pump = BusPump::connect(kind)?;
-        add_match_rule(&pump, &signal_match_rule(interface))?;
-        Ok(Self { pump })
+        let mut client = Self {
+            pump,
+            rules: Vec::new(),
+        };
+        for rule in rules {
+            // Record before AddMatch so a failed or timed-out call is still cleaned up on drop.
+            client.rules.push(rule);
+            add_match_rule(&client.pump, client.rules.last().expect("rule just pushed"))?;
+        }
+        Ok(client)
     }
 
     pub fn connect_session() -> FlameResult<Self> {
@@ -881,6 +909,10 @@ impl ControlSignalClient {
 
     pub fn connect_session_scoped(interface: Option<&str>) -> FlameResult<Self> {
         Self::connect_scoped(BusKind::Session, interface)
+    }
+
+    pub fn connect_session_scoped_signals(signals: &[(&str, &str)]) -> FlameResult<Self> {
+        Self::connect_scoped_signals(BusKind::Session, signals)
     }
 
     #[must_use]
@@ -904,24 +936,54 @@ impl ControlSignalClient {
 /// bus daemon to its current owner, so a signal from any other peer on this object path is dropped.
 /// `interface` narrows the rule to one Flame interface; `None` keeps every Flame signal.
 fn signal_match_rule(interface: Option<&str>) -> String {
-    let scope = interface.map_or_else(String::new, |name| format!(",interface='{name}'"));
+    signal_rule_scoped(interface, None)
+}
+
+/// Match one precise Flame Control signal member on a given interface.
+fn signal_member_match_rule(interface: &str, member: &str) -> String {
+    signal_rule_scoped(Some(interface), Some(member))
+}
+
+fn signal_rule_scoped(interface: Option<&str>, member: Option<&str>) -> String {
+    let interface = interface.map_or_else(String::new, |name| format!(",interface='{name}'"));
+    let member = member.map_or_else(String::new, |name| format!(",member='{name}'"));
     format!(
-        "type='signal',sender='{}',path='{OBJECT_PATH}'{scope}",
+        "type='signal',sender='{}',path='{OBJECT_PATH}'{interface}{member}",
         flamewm_control_core::BUS_NAME
     )
 }
 
-fn add_match_rule(pump: &BusPump, rule: &str) -> FlameResult<()> {
+fn match_rule_message(member: &str, rule: &str) -> FlameResult<Message> {
     let call = Message::new_method_call(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
-        "AddMatch",
+        member,
     )
     .map_err(|error| FlameError::invalid(&error))?;
-    let call = call.append1(rule);
+    Ok(call.append1(rule))
+}
+
+fn add_match_rule(pump: &BusPump, rule: &str) -> FlameResult<()> {
+    let call = match_rule_message("AddMatch", rule)?;
     pump.send_with_reply(call, Duration::from_secs(5))
         .map(|_| ())
+}
+
+/// Queues one non-blocking `RemoveMatch` during drop; a failed cleanup is not recoverable there.
+fn remove_match_rule(pump: &BusPump, rule: &str) {
+    if let Ok(mut call) = match_rule_message("RemoveMatch", rule) {
+        call.set_no_reply(true);
+        let _ = pump.send(call);
+    }
+}
+
+impl Drop for ControlSignalClient {
+    fn drop(&mut self) {
+        for rule in &self.rules {
+            remove_match_rule(&self.pump, rule);
+        }
+    }
 }
 
 /// Decode a raw D-Bus message into a Flame Control signal.
@@ -1523,6 +1585,17 @@ mod tests {
             signal_match_rule(Some(IFACE_SETTINGS)),
             format!(
                 "type='signal',sender='{}',path='{OBJECT_PATH}',interface='{IFACE_SETTINGS}'",
+                flamewm_control_core::BUS_NAME
+            )
+        );
+    }
+
+    #[test]
+    fn signal_match_rule_narrows_to_one_interface_member() {
+        assert_eq!(
+            signal_member_match_rule(IFACE_SETTINGS, "SettingsSnapshotChanged"),
+            format!(
+                "type='signal',sender='{}',path='{OBJECT_PATH}',interface='{IFACE_SETTINGS}',member='SettingsSnapshotChanged'",
                 flamewm_control_core::BUS_NAME
             )
         );

@@ -414,18 +414,26 @@ impl X11App {
         let _capture_span = flamewm_profiler::start("render.backdrop.capture");
         let root = unsafe { self.root_size() };
         let root_window = unsafe { XRootWindow(self.display, self.screen) };
-        let (mut rx, mut ry, mut child) = (0, 0, 0);
-        unsafe {
-            XTranslateCoordinates(
-                self.display,
-                self.window,
-                root_window,
-                0,
-                0,
-                &mut rx,
-                &mut ry,
-                &mut child,
-            )
+        let pending = unsafe { XEventsQueued(self.display, crate::xlib::QUEUED_AFTER_READING) } > 0;
+        let (rx, ry) = match super::render::root_origin_reuse(self.root_origin, pending) {
+            Some(origin) => origin,
+            None => {
+                let (mut x, mut y, mut child) = (0, 0, 0);
+                unsafe {
+                    XTranslateCoordinates(
+                        self.display,
+                        self.window,
+                        root_window,
+                        0,
+                        0,
+                        &mut x,
+                        &mut y,
+                        &mut child,
+                    );
+                }
+                self.root_origin = Some((x, y));
+                (x, y)
+            }
         };
         let (width, height) = (self.width, self.height);
         let live = unsafe { self.compose_live_backdrop((rx, ry, width, height)) };

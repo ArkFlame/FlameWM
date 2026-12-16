@@ -30,3 +30,14 @@ Models: all workers `commandcode/deepseek/deepseek-v4.1-flash` (CommandCode); no
 - X11 root extent queried on every backdrop recapture.
 - Terminal Run clone in row rebuild.
 - Wayland DRM scoped paints (drm/mod.rs:3385, drm/events.rs:1017-1086): `pending_callback_frames` walks every surface tree on cursor-rate paints and allocates a Vec; low-risk option is an out-param scratch buffer. Also per-paint `Vec<String>` output-name clones (events.rs:611-633). Medium risk, claim DRM files before editing.
+
+## Cohort 2 (SOURCE-REVIEWED / UNBUILT / UNTESTED, local)
+Landed:
+6. flamewm-render-x11 window_backdrop.rs: backdrop recapture reuses the cached root origin (same
+   `root_origin_reuse` as surface_backdrop/present); root SIZE stays live per backlog B6.
+7. flamewm-control-dbus + flamewm-lock: lock subscribes only to SettingsSnapshotChanged and
+   DisplaysSnapshotChanged (per-member match rules, removed on drop). Other clients unchanged.
+Rejected:
+- DRM `pending_callback_frames` scratch via a process-wide static Mutex held across the paint scope
+  (global state and deadlock hazard for one small Vec; revisit only as a `Drm` field via init.rs).
+Done items removed from Next candidates above: X11 root extent (origin only landed), lock subscription.

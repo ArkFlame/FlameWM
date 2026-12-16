@@ -2,12 +2,16 @@
 
 use super::*;
 use crate::session::{SERVICE_BUDGET, fetch_displays, within};
+use flamewm_control_dbus::{IFACE_DISPLAYS, IFACE_SETTINGS};
 
 pub(super) fn watch_control_signals(
     reactor: &mut Reactor,
     pending: Rc<RefCell<Vec<ControlSignal>>>,
 ) {
-    let client = match ControlSignalClient::connect_session() {
+    let client = match ControlSignalClient::connect_session_scoped_signals(&[
+        (IFACE_SETTINGS, "SettingsSnapshotChanged"),
+        (IFACE_DISPLAYS, "DisplaysSnapshotChanged"),
+    ]) {
         Ok(client) => Rc::new(client),
         Err(error) => {
             eprintln!("flamewm-lock: live settings/display updates unavailable: {error}");
