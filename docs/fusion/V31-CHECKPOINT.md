@@ -378,3 +378,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 40
 - conversion-core: `21f0eca30` ffmpeg operands use `file:` (names with `:`), VideoStrip uses `-map_metadata -1 -map_chapters -1 -c copy` (was ImageMagick `-strip`); `4c1a1cce9` AudioCompress outputs `.mp3` (was `.jpg`, always failed).
 - Queue (s136 `mxqr1q0b-50275c`): converters killed by pid only (no process group, orphaned delegates), `.flamewm-convert-*` temp files never swept after a hard kill, relative `-name` operands for magick/zip/unzip; polkit helper failure shows no reason, one attempt per prompt (s135 `mxqqv8r2-e117b0`, UX call).
+
+### Cohort 41
+- conversion-core `tools.rs`/`conversion.rs` (s138 `mxqr8ip6-496b91`): VideoCompress/VideoFirst10 add `-sn` and an even-size scale filter; ICO conversion adds `-resize 256x256>`; `.tif` sources keep all pages (no `[0]`).
+- Queue: Settings `keyboardLayout` is applied once at seat creation and never live (needs a SetKeyboardLayout control command + modifier re-latch, s139 `mxqr8uun-3917d6`); taskbar drag marker/target uses the whole listed count, not the 9 drawn cells (s137 `mxqr21du-f77fe1`).
