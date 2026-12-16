@@ -78,7 +78,21 @@ pub(crate) fn decode_file_checked(
     cancelled: &impl Fn() -> bool,
 ) -> Result<RgbaImage, String> {
     check_cancelled(cancelled)?;
-    let meta = fs::metadata(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    // Open first (non-blocking, so a FIFO or device swapped in cannot hang the only worker), then
+    // validate the opened handle: the check and the read see the same file.
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux O_NONBLOCK; the crate carries no libc dependency.
+        const O_NONBLOCK: i32 = 0o4000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .map_err(|error| format!("read {}: {error}", path.display()))?
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("not a regular file: {}", path.display()));
     }
@@ -89,7 +103,9 @@ pub(crate) fn decode_file_checked(
             MAX_WALLPAPER_BYTES >> 20
         ));
     }
-    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, MAX_WALLPAPER_BYTES), &mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
     check_cancelled(cancelled)?;
     let format = ImageSourceFormat::from_extension(path)
         .ok_or_else(|| format!("unsupported wallpaper format: {}", path.display()))?;
