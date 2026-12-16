@@ -139,7 +139,7 @@ impl Clipboard {
         }
         Ok(requester
             .read_selection(primary, requester.string, deadline, MAX_READ_BYTES)?
-            .map(text_from_bytes))
+            .map(text_from_string_bytes))
     }
 
     /// Reads text from CLIPBOARD, preferring `UTF8_STRING` and falling back to STRING. Returns
@@ -160,7 +160,7 @@ impl Clipboard {
         }
         Ok(requester
             .read_within(requester.string, deadline, limit)?
-            .map(text_from_bytes))
+            .map(text_from_string_bytes))
     }
 
     /// Reads the file list on CLIPBOARD. Returns `Ok(None)` when the clipboard holds no
@@ -194,6 +194,16 @@ impl Clipboard {
 fn text_from_bytes(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+/// Decodes a `STRING` payload. ICCCM defines `STRING` as ISO-8859-1, so bytes that are not valid
+/// UTF-8 are Latin-1 characters (one char per byte) instead of three-byte U+FFFD replacements;
+/// valid UTF-8 (what many clients send in `STRING` anyway) is kept as is.
+fn text_from_string_bytes(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => error.as_bytes().iter().map(|&byte| char::from(byte)).collect(),
+    }
 }
 
 /// Requesting side: one connection and one helper window reused for every read.
