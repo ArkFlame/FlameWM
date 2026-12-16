@@ -344,6 +344,7 @@ impl App {
             focused: id,
         });
         self.active = self.tabs.len() - 1;
+        self.refresh_focused_search();
         self.sync_grid();
         Ok(())
     }
@@ -383,6 +384,7 @@ impl App {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         }
+        self.refresh_focused_search();
         if self
             .rename
             .as_ref()
@@ -648,6 +650,7 @@ impl App {
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
         self.active = remap_index(self.active, from, to);
+        self.refresh_focused_search();
         if let Some(rename) = &mut self.rename {
             rename.tab = remap_index(rename.tab, from, to);
         }
@@ -682,7 +685,8 @@ impl App {
                     index
                 } else {
                     self.active
-                }
+                };
+                self.refresh_focused_search();
             }
             Hit::Close(index) => self.close_tab(index),
             Hit::NewTab => {

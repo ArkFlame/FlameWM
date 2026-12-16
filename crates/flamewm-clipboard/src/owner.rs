@@ -45,7 +45,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) fn spawn(
     display: Option<String>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<[u8]>)>,
+    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
 ) -> Result<(), String> {
     spawn_owned(display, selection, payloads).map(|_| ())
 }
@@ -55,7 +55,7 @@ pub(crate) fn spawn(
 pub(crate) fn spawn_owned(
     display: Option<String>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<[u8]>)>,
+    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
 ) -> Result<u32, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -79,7 +79,7 @@ pub(crate) fn spawn_owned(
 pub(crate) fn serve(
     display: Option<&str>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<[u8]>)>,
+    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
 ) -> Result<(), String> {
     // `run` reports readiness on this channel; nobody waits here, so keep the receiver alive.
     let (ready_tx, _ready_rx) = mpsc::channel();
@@ -113,7 +113,7 @@ struct Served {
     incr: Atom,
     owner_time: u32,
     chunk: usize,
-    payloads: Vec<(Atom, Arc<[u8]>)>,
+    payloads: Vec<(Atom, Arc<Vec<u8>>)>,
 }
 
 /// An INCR transfer in progress: the next chunk goes out when the requestor deletes the property.
@@ -121,7 +121,7 @@ struct Transfer {
     window: u32,
     property: Atom,
     ty: Atom,
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
     offset: usize,
     /// Drop the transfer when no chunk delete arrives by this instant; each chunk
     /// sent refreshes it, so a slowly-read large value is bounded by idle time
@@ -142,7 +142,7 @@ impl Transfer {
 fn run(
     display: Option<&str>,
     selection_name: &'static str,
-    payloads: Vec<(&'static str, Arc<[u8]>)>,
+    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
     ready: &mpsc::Sender<Result<u32, String>>,
 ) -> Result<(), String> {
     let (conn, screen) = x11rb::connect(display).map_err(err)?;

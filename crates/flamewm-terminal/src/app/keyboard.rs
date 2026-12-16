@@ -279,8 +279,7 @@ impl App {
             pane.selection = None;
             pane.selection_text.clear();
             if let Some(search) = pane.search.as_mut() {
-                search.matches =
-                    crate::search::find(&pane.session.screen, &search.query, search.match_case);
+                search.refresh(&pane.session.screen);
                 search.current = 0;
             }
         }
@@ -334,8 +333,7 @@ impl App {
             return;
         };
         edit(&mut search.query);
-        search.matches =
-            crate::search::find(&pane.session.screen, &search.query, search.match_case);
+        search.refresh(&pane.session.screen);
         search.current = 0;
         self.find_reveal();
     }
@@ -352,6 +350,7 @@ impl App {
     }
 
     fn find_step(&mut self, forward: bool) {
+        self.refresh_focused_search();
         let Some(pane) = self.focused_pane_mut() else {
             return;
         };
@@ -366,6 +365,7 @@ impl App {
 
     /// Scrolls the focused pane so the current match is visible.
     fn find_reveal(&mut self) {
+        self.refresh_focused_search();
         let Some(pane) = self.focused_pane_mut() else {
             return;
         };
@@ -382,6 +382,7 @@ impl App {
     fn step_tab(&mut self, step: usize) {
         if !self.tabs.is_empty() {
             self.active = (self.active + step) % self.tabs.len();
+            self.refresh_focused_search();
         }
     }
 }

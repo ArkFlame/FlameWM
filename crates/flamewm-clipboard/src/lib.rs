@@ -29,6 +29,13 @@ pub fn serve_png(display: Option<&str>, png: &[u8]) -> Result<(), String> {
     owner::serve(display, "CLIPBOARD", payloads)
 }
 
+/// Like [`serve_png`], but takes ownership of the PNG bytes instead of copying them.
+pub fn serve_png_owned(display: Option<&str>, png: Vec<u8>) -> Result<(), String> {
+    let payloads =
+        codec::png_payloads_owned(png).ok_or_else(|| "clipboard payload is not PNG".to_owned())?;
+    owner::serve(display, "CLIPBOARD", payloads)
+}
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

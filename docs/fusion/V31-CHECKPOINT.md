@@ -59,3 +59,17 @@ notification_history incremental-append path has no production caller; screensho
 Deferred (scout 12): screenshot clipboard owner holds the PNG twice (Vec -> Arc<[u8]>); portal capture runs on the
 D-Bus loop (gated off by CONSENT_SOURCE_AVAILABLE=false); 7z listing materializes the full entry Vec (capped 1M/256 MiB).
 Models: all runs commandcode/deepseek/deepseek-v4.1-flash; no fallback. Push: still blocked (pre-push runs cargo fmt + python).
+
+## Cohort 4 (SOURCE-REVIEWED / UNBUILT / UNTESTED, local)
+Landed:
+10. flamewm-terminal: hidden panes skip the find rescan on output; every reader of search.matches/current
+    (draw_find, find_step, find_reveal, find_edit, clear_scrollback, tab open/move/retarget/click) refreshes first.
+    The refresh is idempotent via the generation cache. app/tests.rs hidden-pane search assertions were not re-checked.
+11. flamewm-clipboard/screenshot: the PNG owner moves the read Vec into `Arc<Vec<u8>>` (no second PNG-sized copy).
+    `serve_png(&[u8])`/`png_payloads(&[u8])` kept for other callers.
+12. flamewm-desktop downloads.rs: ignored-name prune is incremental (<=256 names or 4 ms per tick, name cursor,
+    BTreeSet range) instead of up to 20k stats in one reactor turn.
+Rejected:
+- NetworkManager reconcile folding Devices/ActiveConnections into the root GetAll: about 160 lines of reply-path
+  rewrite in the Wi-Fi/VPN state machine without test updates. Saves two round trips on infrequent reconciles. Revisit only
+  with a build and test pass.

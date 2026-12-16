@@ -151,15 +151,15 @@ pub fn text_plain(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Clipboard target entries: MIME target name and its shared payload bytes.
-pub type Payloads = Vec<(&'static str, Arc<[u8]>)>;
+pub type Payloads = Vec<(&'static str, Arc<Vec<u8>>)>;
 
 /// Every file-clipboard target the owner advertises, in publication order.
 pub fn payloads(paths: &[PathBuf], op: FileOp) -> Payloads {
     vec![
-        (URI_LIST, Arc::from(uri_list(paths))),
-        (GNOME_FILES, Arc::from(gnome_files(op, paths))),
-        (KDE_CUT, Arc::from(kde_cut(op))),
-        (TEXT_PLAIN, Arc::from(text_plain(paths))),
+        (URI_LIST, Arc::new(uri_list(paths))),
+        (GNOME_FILES, Arc::new(gnome_files(op, paths))),
+        (KDE_CUT, Arc::new(kde_cut(op))),
+        (TEXT_PLAIN, Arc::new(text_plain(paths))),
     ]
 }
 
@@ -168,15 +168,20 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// `image/png` target. Returns `None` unless `png` starts with the PNG signature.
 pub fn png_payloads(png: &[u8]) -> Option<Payloads> {
+    png_payloads_owned(png.to_vec())
+}
+
+/// `image/png` target taking ownership of the bytes, so the PNG is not copied again.
+pub fn png_payloads_owned(png: Vec<u8>) -> Option<Payloads> {
     png.starts_with(PNG_SIGNATURE)
-        .then(|| vec![(IMAGE_PNG, Arc::from(png))])
+        .then(|| vec![(IMAGE_PNG, Arc::new(png))])
 }
 
 /// Text targets: `UTF8_STRING` always, STRING only for ASCII text (its Latin-1 meaning would
 /// corrupt UTF-8 bytes). Bytes are copied once into a shared allocation that both ASCII targets
 /// reuse; non-ASCII text needs only `UTF8_STRING`.
 pub fn text_payloads(text: &str) -> Payloads {
-    let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+    let bytes: Arc<Vec<u8>> = Arc::new(text.as_bytes().to_vec());
     if text.is_ascii() {
         vec![("UTF8_STRING", Arc::clone(&bytes)), ("STRING", bytes)]
     } else {
@@ -312,13 +317,13 @@ mod tests {
     fn file_payload_bytes_match_the_encodings_exactly() {
         let paths = [path("/a b"), path("/ü#")];
         let payloads = payloads(&paths, FileOp::Cut);
-        assert_eq!(payloads[0].1.as_ref(), uri_list(&paths).as_slice());
+        assert_eq!(payloads[0].1.as_slice(), uri_list(&paths).as_slice());
         assert_eq!(
-            payloads[1].1.as_ref(),
+            payloads[1].1.as_slice(),
             gnome_files(FileOp::Cut, &paths).as_slice()
         );
-        assert_eq!(payloads[2].1.as_ref(), kde_cut(FileOp::Cut));
-        assert_eq!(payloads[3].1.as_ref(), text_plain(&paths).as_slice());
+        assert_eq!(payloads[2].1.as_slice(), kde_cut(FileOp::Cut));
+        assert_eq!(payloads[3].1.as_slice(), text_plain(&paths).as_slice());
     }
 }
 
@@ -336,8 +341,8 @@ mod text_tests {
     fn ascii_targets_share_one_byte_allocation() {
         let payloads = text_payloads("one copy");
         assert!(Arc::ptr_eq(&payloads[0].1, &payloads[1].1));
-        assert_eq!(payloads[0].1.as_ref(), b"one copy".as_slice());
-        assert_eq!(payloads[1].1.as_ref(), b"one copy".as_slice());
+        assert_eq!(payloads[0].1.as_slice(), b"one copy".as_slice());
+        assert_eq!(payloads[1].1.as_slice(), b"one copy".as_slice());
     }
 
     #[test]
@@ -345,7 +350,7 @@ mod text_tests {
         let payloads = text_payloads("é界");
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0].0, "UTF8_STRING");
-        assert_eq!(payloads[0].1.as_ref(), "é界".as_bytes());
+        assert_eq!(payloads[0].1.as_slice(), "é界".as_bytes());
     }
 
     #[test]
@@ -354,7 +359,7 @@ mod text_tests {
         png.extend_from_slice(b"IHDR");
         let payloads = png_payloads(&png).expect("png signature");
         assert_eq!(payloads[0].0, IMAGE_PNG);
-        assert_eq!(payloads[0].1.as_ref(), png.as_slice());
+        assert_eq!(payloads[0].1.as_slice(), png.as_slice());
         assert!(png_payloads(b"GIF89a").is_none());
         assert!(png_payloads(b"").is_none());
     }

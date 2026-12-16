@@ -45,6 +45,10 @@ const BASELINE_RETRY_MIN: Duration = Duration::from_millis(5);
 const BASELINE_RETRY_MAX: Duration = Duration::from_millis(500);
 /// Ignored names are checked against the filesystem at most this often, not on every settle tick.
 const IGNORED_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+/// Most ignored names stat'ed in one prune turn on the reactor thread.
+const IGNORED_PRUNE_MAX_ENTRIES: usize = 256;
+/// Wall-clock budget for one prune turn on the reactor thread.
+const IGNORED_PRUNE_BUDGET: Duration = Duration::from_millis(4);
 
 /// The enable-time set of names that are never moved. `incomplete` is the "baseline incomplete"
 /// flag: names past the cap or deadline are not in `names`, so they are organised like any other
@@ -194,6 +198,8 @@ pub struct Organizer {
     outstanding: Arc<AtomicUsize>,
     /// When the ignore set was last checked against the filesystem.
     next_prune: Option<Instant>,
+    /// Last ignored name checked in an in-progress prune pass; `None` starts a fresh pass.
+    prune_cursor: Option<String>,
 }
 
 impl Organizer {
@@ -219,6 +225,7 @@ impl Organizer {
             generation: 0,
             outstanding: Arc::new(AtomicUsize::new(0)),
             next_prune: None,
+            prune_cursor: None,
         })
     }
 
@@ -293,6 +300,7 @@ impl Organizer {
         self.tracked.clear();
         self.ignored.clear();
         self.next_prune = None;
+        self.prune_cursor = None;
         self.baseline = Some(pending);
         true
     }
@@ -311,6 +319,7 @@ impl Organizer {
         self.tracked.clear();
         self.ignored.clear();
         self.next_prune = None;
+        self.prune_cursor = None;
         self.disarm();
     }
 
@@ -362,12 +371,14 @@ impl Organizer {
                             }
                         }
                         self.ignored = ignored;
+                        self.prune_cursor = None;
                         true
                     }
                     // Unreadable directory: reported, and organised from an empty baseline as before.
                     Err(error) => {
                         eprintln!("desktop: downloads baseline unreadable: {error}");
                         self.ignored = BTreeSet::new();
+                        self.prune_cursor = None;
                         true
                     }
                 }
@@ -499,12 +510,45 @@ impl Organizer {
         // Bound the ignore set for long-running sessions: a name whose path has
         // vanished can no longer affect a move. Present files (baseline or failed
         // moves) stay ignored so they are not retried on every settle pass. The check
-        // stats every ignored name, so it runs at most once per IGNORED_PRUNE_INTERVAL;
-        // gone-notes already drop names immediately.
+        // stats ignored names in bounded batches across ticks, resuming after the last
+        // checked name until a full pass completes; only then wait IGNORED_PRUNE_INTERVAL.
+        // Gone-notes and mid-pass inserts/removes stay safe because the cursor is a name,
+        // not an index, and vanished names are removed only after iteration ends.
         if self.next_prune.is_none_or(|due| now >= due) {
-            self.ignored
-                .retain(|name| fs::symlink_metadata(self.dir.join(name)).is_ok());
-            self.next_prune = Some(now + IGNORED_PRUNE_INTERVAL);
+            let started = Instant::now();
+            let mut checked = 0usize;
+            let mut gone = Vec::new();
+            let mut cursor = self.prune_cursor.clone();
+            let mut complete = true;
+            let start = match cursor.as_deref() {
+                Some(last) => std::ops::Bound::Excluded(last),
+                None => std::ops::Bound::Unbounded,
+            };
+            for name in self
+                .ignored
+                .range((start, std::ops::Bound::Unbounded))
+            {
+                if checked >= IGNORED_PRUNE_MAX_ENTRIES
+                    || started.elapsed() >= IGNORED_PRUNE_BUDGET
+                {
+                    complete = false;
+                    break;
+                }
+                checked += 1;
+                if fs::symlink_metadata(self.dir.join(name)).is_err() {
+                    gone.push(name.clone());
+                }
+                cursor = Some(name.clone());
+            }
+            for name in gone {
+                self.ignored.remove(&name);
+            }
+            if complete {
+                self.prune_cursor = None;
+                self.next_prune = Some(now + IGNORED_PRUNE_INTERVAL);
+            } else {
+                self.prune_cursor = cursor;
+            }
         }
 
         for name in due.into_iter().take(MAX_MOVES_PER_TICK) {

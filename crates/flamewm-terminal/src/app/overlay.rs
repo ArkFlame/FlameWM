@@ -243,7 +243,8 @@ impl App {
 
     /// Paints the find bar over the tab row and highlights every match on screen. The current match uses the
     /// cursor colour; the others use the selection colour. Runs on top of the cached grid rows.
-    pub(super) fn draw_find(&self, rows: &mut [Row], banner: usize) {
+    pub(super) fn draw_find(&mut self, rows: &mut [Row], banner: usize) {
+        self.refresh_focused_search();
         let (Some(tab), Some(pane)) = (self.tabs.get(self.active), self.focused_pane()) else {
             return;
         };

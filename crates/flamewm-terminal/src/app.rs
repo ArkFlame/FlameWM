@@ -459,7 +459,8 @@ impl App {
                 let shown = self.shows_pane(id);
                 if let Some(pane) = self.pane_mut(id) {
                     pane.session.feed(&bytes);
-                    if let Some(search) = pane.search.as_mut() {
+                    // Hidden panes defer the find rescan until their find bar is drawn or used.
+                    if shown && let Some(search) = pane.search.as_mut() {
                         search.refresh(&pane.session.screen);
                     }
                     pane.session.consumed(bytes.len());
@@ -534,6 +535,16 @@ impl App {
                 .tabs
                 .get(self.active)
                 .is_some_and(|tab| tab.root.contains(id))
+    }
+
+    /// Rescans the focused pane's find matches when hidden output outran the last scan. Cheap when the
+    /// cached generation already matches the screen.
+    pub(super) fn refresh_focused_search(&mut self) {
+        if let Some(pane) = self.focused_pane_mut()
+            && let Some(search) = pane.search.as_mut()
+        {
+            search.refresh(&pane.session.screen);
+        }
     }
 
     fn send_to(&self, id: u64, bytes: Vec<u8>) {
