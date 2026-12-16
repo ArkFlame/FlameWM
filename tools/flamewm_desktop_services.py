@@ -285,6 +285,12 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
                         print(f"flamewm-services: dex returned {status}", file=sys.stderr)
                 except subprocess.TimeoutExpired:
                     print("flamewm-services: dex startup exceeded 8s; continuing", file=sys.stderr)
+                    # Keep the timed-out dex reaped off the main flow: an
+                    # unreaped child would stay a zombie for the whole login.
+                    def reap_dex(proc: subprocess.Popen = child) -> None:
+                        status = proc.wait()
+                        print(f"flamewm-services: dex returned {status} after startup window", file=sys.stderr)
+                    threading.Thread(target=reap_dex, daemon=True, name="dex-reaper").start()
             # Some autostart executables fork their real agent. Give them one
             # bounded bootstrap window before deciding whether to start another.
             stop.wait(0.35)
