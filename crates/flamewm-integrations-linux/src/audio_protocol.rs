@@ -187,7 +187,12 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
             escape(&endpoint.description)
         );
     }
-    for stream in &snapshot.streams {
+    // Producer and decoder must agree: stop at the decoder's stream cap and a byte budget below
+    // the reader's line bound, so a crowded mixer degrades to a shorter list, not a dead helper.
+    for stream in snapshot.streams.iter().take(MAX_STREAMS) {
+        if out.len() > MAX_LINE_BYTES * 3 / 4 {
+            break;
+        }
         let _ = writeln!(
             out,
             "stream {} {} {} {} {} {} {} {} {} {}",
