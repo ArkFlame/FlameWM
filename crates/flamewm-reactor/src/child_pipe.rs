@@ -17,6 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -271,7 +272,9 @@ impl ChildPipe {
                 let mut buf = [0u8; PIPE_LINE_MAX];
                 buf[..len].copy_from_slice(bytes);
                 buf[len] = b'\n';
-                match stdin.write(&buf[..=len])? {
+                let result = stdin.write(&buf[..=len]);
+                wipe_bytes(&mut buf[..=len]);
+                match result? {
                     written if written == len + 1 => Ok(()),
                     _ => Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -291,6 +294,7 @@ impl ChildPipe {
                 let result = write_all_nonblocking(stream, &buf, |socket| {
                     wait_for_writable(socket, SOCKET_WRITE_PATIENCE)
                 });
+                wipe_bytes(&mut buf);
                 if let Err(error) = &result {
                     // Only WouldBlock means nothing reached the peer. Any other failure, or a
                     // stall after part of the line went out, ends the stream so the helper sees
@@ -487,6 +491,14 @@ impl ChildPipe {
                 Ok(status)
             }
         }
+    }
+}
+
+/// Overwrites the given bytes with zero via volatile writes, so the optimiser cannot elide them.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, exclusive, aligned reference to an initialised u8.
+        unsafe { ptr::write_volatile(byte, 0) };
     }
 }
 

@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::ptr;
 
 use flamewm_integrations_linux::polkit_agent::{
     BeginRequest, Identity, PolkitEvent, MAX_QUEUED_EVENTS,
@@ -24,12 +25,21 @@ pub struct IdentityChoice {
     pub uid: Option<u32>,
 }
 
-/// Typed password buffer. Debug shows the length only. Bytes are overwritten on clear, on
-/// take, and on drop. Best effort: the allocator may keep older copies, and text the input
-/// method already handed to the toolkit is outside this type's reach.
-#[derive(Default)]
+/// Typed password buffer. Debug shows the length only. The backing storage is reserved once at
+/// [`MAX_PASSWORD_BYTES`] so it never reallocates. Bytes are overwritten on backspace, clear and
+/// drop; the buffer moved out by `take` is wiped by [`Submission`]. Best effort: the allocator may
+/// keep older copies, and text the input method already handed to the toolkit is outside this
+/// type's reach.
 pub struct PasswordField {
     bytes: Vec<u8>,
+}
+
+impl Default for PasswordField {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::with_capacity(MAX_PASSWORD_BYTES),
+        }
+    }
 }
 
 impl PasswordField {
@@ -55,26 +65,29 @@ impl PasswordField {
         take
     }
 
-    /// Removes the last character (UTF-8 aware).
+    /// Removes the last character (UTF-8 aware). The removed bytes are overwritten with zero.
     pub fn backspace(&mut self) {
-        let Some(mut popped) = self.bytes.pop() else {
+        let Some(&last) = self.bytes.last() else {
             return;
         };
-        while popped & 0xC0 == 0x80 {
-            match self.bytes.pop() {
-                Some(byte) => popped = byte,
-                None => break,
+        let mut start = self.bytes.len() - 1;
+        if last & 0xC0 == 0x80 {
+            while start > 0 && self.bytes[start] & 0xC0 == 0x80 {
+                start -= 1;
             }
         }
+        wipe_bytes(&mut self.bytes[start..]);
+        self.bytes.truncate(start);
     }
 
     pub fn clear(&mut self) {
         wipe(&mut self.bytes);
     }
 
-    /// Moves the bytes out for one submit. The field is empty afterwards.
+    /// Moves the bytes out for one submit. The field is empty afterwards but keeps its reserved
+    /// capacity, so later input still cannot reallocate.
     fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.bytes)
+        std::mem::replace(&mut self.bytes, Vec::with_capacity(MAX_PASSWORD_BYTES))
     }
 }
 
@@ -90,15 +103,26 @@ impl fmt::Debug for PasswordField {
     }
 }
 
-/// Overwrites the bytes with zeros, then empties the buffer. `black_box` keeps the optimiser from
-/// dropping the stores as dead. No `zeroize` crate is a dependency of this crate, so this is the
-/// minimal overwrite.
+/// Overwrites the whole allocation, live bytes and spare capacity, with zero via volatile writes,
+/// then empties the buffer. Spare capacity is wiped because bytes removed by `backspace` or left
+/// behind by a shortened buffer would otherwise linger there. No `zeroize` crate is a dependency of
+/// this crate, so this is the minimal overwrite.
 fn wipe(bytes: &mut Vec<u8>) {
-    for byte in bytes.iter_mut() {
-        *byte = 0;
+    let capacity = bytes.capacity();
+    let base = bytes.as_mut_ptr();
+    for index in 0..capacity {
+        // SAFETY: `index` stays inside the allocation of `capacity` bytes, and `u8` has no drop.
+        unsafe { ptr::write_volatile(base.add(index), 0) };
     }
-    std::hint::black_box(&*bytes);
     bytes.clear();
+}
+
+/// Overwrites the given bytes with zero via volatile writes, so the optimiser cannot elide them.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, exclusive, aligned reference to an initialised u8.
+        unsafe { ptr::write_volatile(byte, 0) };
+    }
 }
 
 /// The password leaving the dialog for one submit. The buffer is wiped on drop, so the
