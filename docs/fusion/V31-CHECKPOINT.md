@@ -73,3 +73,9 @@ Rejected:
 - NetworkManager reconcile folding Devices/ActiveConnections into the root GetAll: about 160 lines of reply-path
   rewrite in the Wi-Fi/VPN state machine without test updates. Saves two round trips on infrequent reconciles. Revisit only
   with a build and test pass.
+
+## Cohort 5 (SOURCE-REVIEWED / UNBUILT / UNTESTED)
+- explorer `search.rs`: `ci_contains` non-ASCII branch streams folded chars, no per-call String allocs (same `char::to_lowercase` mapping).
+- explorer `navigation.rs`/`main.rs`/`lifecycle.rs`: `search_paths` HashSet makes search-hit dedup O(1) (was O(hits^2)); rebuilt after retain, cleared in clear_search.
+- wm-wayland `xwayland_occlusion.rs`: early exit in `update` when no Desktop unmanaged entries and all private caches are empty.
+- Deferred (scouts s13/s14/s15/s16/s17): text layout cache O(256) eviction, adjusted-style cache, SettingsSnapshot clone on settle, theme picker per-theme index scan, GPU full-frame upload/readback (high risk), snap work-area per-motion strut scan (needs layout-revision cache).

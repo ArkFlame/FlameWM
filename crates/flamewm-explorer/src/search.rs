@@ -39,7 +39,7 @@ pub struct SearchOutcome {
 }
 
 /// Lowercased character stream, so case folding never allocates a `String` for short-lived comparisons.
-fn lower_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+fn lower_chars(text: &str) -> impl Iterator<Item = char> + Clone + '_ {
     text.chars().flat_map(char::to_lowercase)
 }
 
@@ -122,10 +122,23 @@ fn ci_contains(text: &str, needle: &str) -> bool {
     }
     // Fold with the same `char::to_lowercase` mapping as `ci_eq`/`ci_starts_with`. `str::to_lowercase`
     // is context-sensitive (Greek final sigma), so "ΟΣ" ranked as an exact match for "οσ" while this
-    // walker filter dropped it.
-    let folded_text: String = lower_chars(text).collect();
-    let folded_needle: String = lower_chars(needle).collect();
-    folded_text.contains(folded_needle.as_str())
+    // walker filter dropped it. Compare the folded streams directly so no `String` is allocated.
+    let needle_chars = lower_chars(needle);
+    let Some(first) = needle_chars.clone().next() else {
+        return true;
+    };
+    let rest = needle_chars.skip(1);
+    let mut text_chars = lower_chars(text);
+    while let Some(actual) = text_chars.next() {
+        if actual != first {
+            continue;
+        }
+        let mut candidate = text_chars.clone();
+        if rest.clone().all(|expected| candidate.next() == Some(expected)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Match tier of `name` for `query`, case-insensitive: 0 exact, 1 prefix, 2 substring. `None` when no match.

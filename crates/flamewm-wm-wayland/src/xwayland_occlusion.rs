@@ -65,6 +65,27 @@ fn covered(desktop: Rect, outputs: &[Rect]) -> bool {
 }
 
 pub(super) fn update(state: &State) {
+    let has_desktop = state
+        .unmanaged
+        .iter()
+        .any(|entry| entry.kind == Kind::Desktop);
+    if !has_desktop
+        && DESKTOPS.with(|cache| cache.borrow().is_empty())
+        && FULLSCREEN.with(|cell| {
+            let buffer = cell.take();
+            let empty = buffer.is_empty();
+            cell.set(buffer);
+            empty
+        })
+        && COVERED.with(|cell| {
+            let buffer = cell.take();
+            let empty = buffer.is_empty();
+            cell.set(buffer);
+            empty
+        })
+    {
+        return;
+    }
     let current = state.model.current_workspace();
     // Scan the managed stack once (it was rescanned per output), into a reused buffer.
     let mut fullscreen = FULLSCREEN.take();

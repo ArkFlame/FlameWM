@@ -938,6 +938,7 @@ struct ExplorerApp {
     /// True between a job's start and its `Done`, so re-committing the identical query does not restart the walk.
     search_running: bool,
     search_rows: Option<Vec<Entry>>,
+    search_paths: Option<std::collections::HashSet<PathBuf>>,
     watch: Option<DirWatch>,
     watched: Option<PathBuf>,
     device_watch: Option<DeviceWatch>,

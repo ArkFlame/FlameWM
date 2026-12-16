@@ -35,6 +35,7 @@ impl ExplorerApp {
 
     pub(crate) fn clear_search(&mut self) {
         self.search_rows = None;
+        self.search_paths = None;
         self.search_running = false;
         if let Some(search) = self.search.as_mut() {
             search.cancel();
@@ -74,6 +75,8 @@ impl ExplorerApp {
             && let Some(rows) = self.search_rows.as_mut()
         {
             rows.retain(|entry| crate::search::name_matches(&entry.name, &query));
+            self.search_paths =
+                Some(rows.iter().map(|entry| entry.path.clone()).collect());
         }
         let hidden = self.model.hidden;
         let query_text = query.clone();
@@ -88,6 +91,7 @@ impl ExplorerApp {
                 self.search_running = true;
                 if !keep_hits {
                     self.search_rows = Some(Vec::new());
+                    self.search_paths = Some(std::collections::HashSet::new());
                 }
                 self.model.status = "Searching…".into();
             }
@@ -111,8 +115,19 @@ impl ExplorerApp {
             match event {
                 SearchEvent::Batch { id, hits } if id == self.search_id => {
                     let rows = self.search_rows.get_or_insert_with(Vec::new);
+                    if self
+                        .search_paths
+                        .as_ref()
+                        .is_none_or(|paths| paths.len() != rows.len())
+                    {
+                        self.search_paths =
+                            Some(rows.iter().map(|entry| entry.path.clone()).collect());
+                    }
+                    let paths = self
+                        .search_paths
+                        .get_or_insert_with(std::collections::HashSet::new);
                     for hit in hits {
-                        if !rows.iter().any(|entry| entry.path == hit.path) {
+                        if paths.insert(hit.path.clone()) {
                             rows.push(Entry::new(
                                 hit.path,
                                 hit.name,
