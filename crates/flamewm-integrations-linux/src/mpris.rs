@@ -32,6 +32,8 @@ const GET_ALL: &str = "GetAll";
 const MAX_TRACKED_PLAYERS: usize = 32;
 /// Longest title, artist or identity kept, in characters.
 const MAX_PLAYER_TEXT_CHARS: usize = 256;
+/// Most artist entries joined into the bar label.
+const MAX_JOINED_ARTISTS: usize = 8;
 /// Reconnect schedule while the session bus is absent or lost after `start()`. The first retry
 /// waits `RETRY_FLOOR`, each failure doubles it, and it never waits longer than `RETRY_CAP`. At the
 /// cap an absent bus costs one reactor wake per five minutes, not a poll.
@@ -855,7 +857,7 @@ fn parse_property_changes(
         let value = unwrap_variant(value);
         match (interface, key.as_str()) {
             (MPRIS_ROOT_INTERFACE, "Identity") => {
-                changes.identity = Some(clip_text(item_string(&value, "MPRIS identity")?));
+                changes.identity = Some(clip_text(item_text(&value, "MPRIS identity")?));
             }
             (MPRIS_PLAYER_INTERFACE, "PlaybackStatus") => {
                 changes.playback = Some(
@@ -890,14 +892,14 @@ fn parse_metadata(item: &MessageItem, changes: &mut PropertyChanges) -> FlameRes
     let MessageItem::Dict(dict) = item else {
         return Err(FlameError::invalid("MPRIS metadata is not a dictionary"));
     };
-    for (key, value) in dict.clone().into_vec() {
-        let key = item_string(&key, "MPRIS metadata key")?;
-        let value = unwrap_variant(value);
-        match key.as_str() {
+    for (key, value) in dict.iter() {
+        let key = item_text(key, "MPRIS metadata key")?;
+        let value = variant_ref(value);
+        match key {
             "xesam:title" => {
-                changes.track_title = Some(clip_text(item_string(&value, "MPRIS title")?));
+                changes.track_title = Some(clip_text(item_text(value, "MPRIS title")?));
             }
-            "xesam:artist" => changes.artist = Some(clip_text(artists(&value)?)),
+            "xesam:artist" => changes.artist = Some(artists(value)?),
             _ => {}
         }
     }
@@ -908,21 +910,54 @@ fn artists(item: &MessageItem) -> FlameResult<String> {
     let MessageItem::Array(values) = item else {
         return Err(FlameError::invalid("MPRIS artist metadata is not an array"));
     };
-    values
-        .clone()
-        .into_vec()
-        .into_iter()
-        .map(|value| item_string(&value, "MPRIS artist value"))
-        .collect::<FlameResult<Vec<_>>>()
-        .map(|values| values.join(", "))
+    let mut joined = String::new();
+    let mut used = 0;
+    let mut first = true;
+    for value in values.iter().take(MAX_JOINED_ARTISTS) {
+        let artist = item_text(value, "MPRIS artist value")?;
+        if !first {
+            push_clipped(&mut joined, ", ", &mut used);
+        }
+        first = false;
+        push_clipped(&mut joined, artist, &mut used);
+        if used >= MAX_PLAYER_TEXT_CHARS {
+            break;
+        }
+    }
+    Ok(joined)
+}
+
+/// Appends at most the characters still free in the bar label.
+fn push_clipped(out: &mut String, text: &str, used: &mut usize) {
+    for ch in text.chars() {
+        if *used >= MAX_PLAYER_TEXT_CHARS {
+            break;
+        }
+        out.push(ch);
+        *used += 1;
+    }
+}
+
+fn item_text<'a>(item: &'a MessageItem, context: &str) -> FlameResult<&'a str> {
+    match item {
+        MessageItem::Str(value) => Ok(value.as_str()),
+        _ => Err(FlameError::invalid(context)),
+    }
+}
+
+fn variant_ref(item: &MessageItem) -> &MessageItem {
+    match item {
+        MessageItem::Variant(value) => variant_ref(value),
+        item => item,
+    }
 }
 
 /// Player text (title, artist, identity) is shown in a bar, so it is cut at parse time.
-fn clip_text(mut text: String) -> String {
-    if let Some((end, _)) = text.char_indices().nth(MAX_PLAYER_TEXT_CHARS) {
-        text.truncate(end);
+fn clip_text(text: &str) -> String {
+    match text.char_indices().nth(MAX_PLAYER_TEXT_CHARS) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text.to_owned(),
     }
-    text
 }
 
 fn apply_changes(info: &mut PlayerInfo, changes: PropertyChanges) {
