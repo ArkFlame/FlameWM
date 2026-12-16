@@ -43,7 +43,8 @@ impl Query {
                     Some(rest) => format!("{}{rest}", home.trim_end_matches('/')),
                     None => folder.to_owned(),
                 };
-                let folder = if folder.chars().all(|character| character == '/') {
+                // A bare `in:` names no folder and is dropped, like a bare `type:`.
+                let folder = if !folder.is_empty() && folder.chars().all(|character| character == '/') {
                     "/".to_owned()
                 } else {
                     folder.trim_end_matches('/').to_owned()
