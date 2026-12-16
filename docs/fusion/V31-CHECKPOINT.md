@@ -366,3 +366,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 37
 - session-env registry skips control-char values (`349ceee4e`); screenshot `new_file` retries after `create_dir_all` on NotFound.
 - Queue: screenshot writes the final path directly (no temp+rename), dirs get umask mode, one-shot window crop not revalidated after resize; shell-core `CalendarGrid::build` uses the UTC date (no production caller); session registry `.tmp` files never cleaned, default modes.
+
+### Cohort 38
+- `cb983e912` bluetooth agent sanitizes AuthorizeService UUID and DisplayPinCode PIN; `d1b862d00` wm-wayland `retire_output` moves layers to the primary before computing the work area (windows no longer overlap a migrated panel).
+- Queue: BlueZ signals not required to come from the bluez owner / DBus (unicast spoof); layer-shell exclusive keyboard arbitration ordering (s130 capsule 1, see log `mxqqauax-94d952`); explorer `clear_entries` keeps `selected_paths` (documented tradeoff).
