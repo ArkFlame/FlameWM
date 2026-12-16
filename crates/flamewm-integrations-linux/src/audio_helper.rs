@@ -9,7 +9,7 @@
 //! first user action; that is the only eager spawn.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -21,7 +21,9 @@ use flamewm_api::system::{
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
-use crate::audio_protocol::{AudioRequest, RequestKey, SnapshotDecoder, encode_request};
+use crate::audio_protocol::{
+    AudioRequest, MAX_LINE_BYTES, RequestKey, SnapshotDecoder, encode_request,
+};
 
 /// Executable name of the helper, installed next to the WM binary.
 pub const HELPER_BINARY: &str = "flamewm-audio-helper";
@@ -482,11 +484,36 @@ fn read_events(
     id: u64,
 ) {
     let mut decoder = SnapshotDecoder::default();
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else {
-            break;
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        let read = match reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buffer)
+        {
+            Ok(read) => read,
+            Err(_) => break,
         };
-        match decoder.push_line(&line) {
+        if read == 0 {
+            break;
+        }
+        if buffer.last() == Some(&b'\n') {
+            buffer.pop();
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+        } else if read > MAX_LINE_BYTES {
+            // No terminator within the cap: a newline-free flood would grow the buffer forever.
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buffer) else {
+            // Invalid UTF-8 fails the block just like a malformed line.
+            decoder = SnapshotDecoder::default();
+            continue;
+        };
+        match decoder.push_line(line) {
             Ok(Some(snapshot)) => {
                 {
                     let mut state = lock(process);

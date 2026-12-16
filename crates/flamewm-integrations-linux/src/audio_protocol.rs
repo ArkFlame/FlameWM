@@ -92,6 +92,13 @@ fn protocol_error(message: impl Into<String>) -> FlameError {
     FlameError::new(ErrorCode::InvalidArgument, message)
 }
 
+/// Longest protocol line accepted from the helper, in bytes.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Cap on endpoints in one snapshot block; a larger block is a protocol failure.
+pub(crate) const MAX_ENDPOINTS: usize = 256;
+/// Cap on streams in one snapshot block; a larger block is a protocol failure.
+pub(crate) const MAX_STREAMS: usize = 512;
+
 /// Format one request as a single line without the trailing newline.
 #[must_use]
 pub fn encode_request(request: &AudioRequest) -> String {
@@ -247,6 +254,14 @@ impl SnapshotDecoder {
                 name,
                 description,
             ] => {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.endpoints.len() >= MAX_ENDPOINTS)
+                {
+                    self.pending = None;
+                    return Err(protocol_error("too many audio endpoints in one snapshot"));
+                }
                 let snapshot = self.open()?;
                 snapshot.endpoints.push(AudioEndpointSnapshot {
                     id: parse_number(id, "endpoint id")?,
@@ -272,6 +287,14 @@ impl SnapshotDecoder {
                 process_binary,
                 media_name,
             ] => {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.streams.len() >= MAX_STREAMS)
+                {
+                    self.pending = None;
+                    return Err(protocol_error("too many audio streams in one snapshot"));
+                }
                 let snapshot = self.open()?;
                 snapshot.streams.push(AudioStreamSnapshot {
                     id: parse_number(id, "stream id")?,
