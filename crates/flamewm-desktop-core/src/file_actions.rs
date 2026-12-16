@@ -125,6 +125,45 @@ pub fn validate_rename_name(name: &str) -> FlameResult<String> {
     }
 }
 
+/// Map a rename syscall failure to the public error code shared by the atomic
+/// no-replace path and the case-only fallback.
+fn map_rename_errno(error: rustix::io::Errno) -> FlameError {
+    match error {
+        rustix::io::Errno::NOENT => FlameError::new(ErrorCode::NotFound, "rename source not found"),
+        rustix::io::Errno::EXIST => {
+            FlameError::new(ErrorCode::Conflict, "rename target already exists")
+        }
+        rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP => {
+            FlameError::new(ErrorCode::Unsupported, "atomic rename not supported")
+        }
+        other => FlameError::new(ErrorCode::IoFailure, format!("rename entry: {other}")),
+    }
+}
+
+/// True only when `target` is the very same directory entry as `old` and the
+/// names differ by case alone. Case-insensitive filesystems (vfat, exfat,
+/// cifs) resolve `target` back to `old`, so the exists pre-check must not
+/// mistake a case-only rename for an unrelated collision.
+fn is_case_only_rename(old: &Path, target: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(old_name), Some(target_name)) = (old.file_name(), target.file_name()) else {
+        return false;
+    };
+    if old_name == target_name || old.parent() != target.parent() {
+        return false;
+    }
+    if old_name.to_string_lossy().to_lowercase() != target_name.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    let Ok(old_meta) = fs::symlink_metadata(old) else {
+        return false;
+    };
+    let Ok(target_meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    old_meta.dev() == target_meta.dev() && old_meta.ino() == target_meta.ino()
+}
+
 /// Rename `old` to `new` without replacing an existing destination.
 /// Both paths must live in the same directory; no shell involved.
 pub fn rename_entry_no_replace(old: &Path, new: &Path) -> FlameResult<()> {
@@ -166,6 +205,14 @@ pub fn rename_entry_no_replace(old: &Path, new: &Path) -> FlameResult<()> {
         ));
     }
     if target.exists() || target.is_symlink() {
+        if is_case_only_rename(old, &target) {
+            return fs::rename(old, &target).map_err(|error| {
+                rustix::io::Errno::from_io_error(&error).map_or_else(
+                    || FlameError::new(ErrorCode::IoFailure, format!("rename entry: {error}")),
+                    map_rename_errno,
+                )
+            });
+        }
         return Err(FlameError::new(
             ErrorCode::Conflict,
             "rename target already exists",
@@ -178,16 +225,7 @@ pub fn rename_entry_no_replace(old: &Path, new: &Path) -> FlameResult<()> {
         &target,
         rustix::fs::RenameFlags::NOREPLACE,
     )
-    .map_err(|error| match error {
-        rustix::io::Errno::NOENT => FlameError::new(ErrorCode::NotFound, "rename source not found"),
-        rustix::io::Errno::EXIST => {
-            FlameError::new(ErrorCode::Conflict, "rename target already exists")
-        }
-        rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP => {
-            FlameError::new(ErrorCode::Unsupported, "atomic rename not supported")
-        }
-        other => FlameError::new(ErrorCode::IoFailure, format!("rename entry: {other}")),
-    })
+    .map_err(map_rename_errno)
 }
 
 /// How a desktop item opens. `.desktop` entries launch via `DesktopEntry`;
