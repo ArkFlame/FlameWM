@@ -188,3 +188,16 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - finder: NFD filenames and ß never match (no normalization); bind/FUSE mounts inside home are re-indexed; changes under unwatched dirs trigger a full rebuild.
 - lock (X11): no pointer grab, new windows can overlay the lock surface (re-raise at <=1 Hz); Wayland: data-control filter passes `session_locked=false` (`protocols/compat.rs:138`), needs a shared lock flag and already bound objects are not revoked.
 - applications: `directory_open` ignores `flamewm-mimeapps.list`.
+
+### Cohort 14 (SOURCE-REVIEWED / UNBUILT / UNTESTED; push blocked; PAUSED not COMPLETE)
+- `e4aca2ba3` integrations-linux bluetooth: device Alias/Name sanitized at ingest (controls and bidi to U+FFFD, 64 chars) so a hostile name cannot forge a line on the pairing card.
+- `802820375` x11-desktop: power verbs spawn and reap on a detached thread instead of blocking the desktop thread on `.status()` (exit status now only logged).
+- `8def8762b` tools/flamewm_desktop_services.py: a dex that outlives its 8 s window is reaped by a daemon thread (python not run).
+- `12a83f00d` explorer: unmount/eject refused while a file operation runs (a mid-copy unmount redirected writes to the bare mountpoint).
+- `dda32c78e` wm-x11: `_NET_CURRENT_DESKTOP` / `_NET_NUMBER_OF_DESKTOPS` ClientMessages honoured only on the root window.
+### Queue add (cohort 14)
+- bluetooth: facade dormant forever if bluetoothd is absent at login (`retry_if_due`/`next_retry_in` never wired, same for power_profiles); subscribe failure not retried; rfkill latched once; agent prompt expiry has no armed wake; device map uncapped; agent registration retry missing.
+- session: desktop-services barrier gives up after 25 s (no polkit/notifier/dex for the whole login); autostart delay key (`X-GNOME-Autostart-Delay`) has no consumer; bridge env lacks the session's published env; Restart/Shut Down have no confirmation or inhibitor check.
+- NetworkManager: Wi-Fi passphrase never wiped (PasswordField pattern exists in polkit_dialog.rs); wrong password reopens the prompt without an error line; one failed per-AP GetAll disables Connect/Scan.
+- explorer: Trash view only covers the home trash (per-volume `.Trash-$uid` unreachable, Empty reports success); `MAX_TRASH_ENTRIES` truncates before sorting; Empty/Restore diverge from `Trash::empty`; mount identity not checked mid-batch (only the busy gate landed).
+- wm-x11: `window_atom_list` unbounded (16 MiB per snapshot turn, Alt+Tab churn) cap 64/16; `_MOTIF_WM_HINTS` flip storm repaints chrome per event (needs a pending list like titles/icons); root-form `_NET_WM_DESKTOP`/`_NET_ACTIVE_WINDOW`/`_NET_CLOSE_WINDOW` take the target from `event.window` so pager forms are no-ops (use data[2] when on root); UrgencyHint unsupported.
