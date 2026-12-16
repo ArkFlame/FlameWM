@@ -1086,7 +1086,10 @@ impl Perform for Screen {
             (None, [], b'X') => self.erase_cells(row, col, col + n1(0)),
             (None, [], b'b') => {
                 if let Some(c) = self.last_char {
-                    for _ in 0..n1(0) {
+                    // One screenful is the most a repeat can visibly change; the parameter itself
+                    // saturates at 65535, so an unclamped REP would scroll hundreds of lines
+                    // (each pushing a history row) from ten input bytes.
+                    for _ in 0..n1(0).min(self.cols.saturating_mul(self.rows)) {
                         self.put_char(c);
                     }
                 }
