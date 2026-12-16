@@ -80,6 +80,10 @@
   (`.agents/runtime/v29/gate-c/lint-final.log`), covering the architecture guard, `cargo fmt --check`,
   `cargo check --workspace --all-targets`, `cargo clippy --all-targets --all-features -D warnings` and
   `cargo test --workspace --all-features --all-targets`.
+- **Re-run on the final source after the present probe** (`cfb19b606`, commit `bc9a2c94c`):
+  `scripts/lint` again reported **10,149 passed, 0 failed, 44 ignored**, `INNER_EXIT:0`
+  (`.agents/runtime/v29/gate-c/lint-present-probe.log`), same five stages. `Cargo.lock` did not
+  change since the RustSec gate, so `cargo-audit` was not re-run.
 - `scripts/check` at 0.2.48 source: `INNER_EXIT:0` (`.agents/runtime/v29/gate-c/check-script-8.log`).
 - `scripts/build-deb` at clean commit `2973c3501` (HEAD `09ff7f7c` adds only this ledger): `INNER_EXIT:0`.
 
