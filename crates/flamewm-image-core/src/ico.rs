@@ -137,6 +137,14 @@ fn decode_entry(entry: IcoEntry, payload: &[u8]) -> Result<RgbaImage, String> {
         ));
     }
     if payload.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        // The directory dimensions are not authoritative: an embedded PNG may declare a
+        // far larger canvas without changing the entry's size. Gate the PNG header before
+        // the decoder allocates from it.
+        if let Some((width, height)) = png::header_size(payload)
+            && (width > MAX_ENTRY_EDGE || height > MAX_ENTRY_EDGE)
+        {
+            return Err(format!("icon entry {width}x{height} is out of range"));
+        }
         return png::decode(payload);
     }
     decode_dib(payload)

@@ -18,6 +18,9 @@ pub const BACKGROUND: [u8; 4] = [0, 0, 0, 255];
 /// Packaged default wallpaper, relative to the packaged root; used when the setting is empty.
 pub const DEFAULT_WALLPAPER_PATH: &str = "assets/wallpapers/fitz-roy-dawn.webp";
 
+/// Largest wallpaper file read from disk. A regular wallpaper is far below this.
+const MAX_WALLPAPER_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Parses the `wallpaperFit` wire value. Unknown or empty values keep the `Fill` default.
 #[must_use]
 pub fn parse(value: &str) -> WallpaperFit {
@@ -75,6 +78,17 @@ pub(crate) fn decode_file_checked(
     cancelled: &impl Fn() -> bool,
 ) -> Result<RgbaImage, String> {
     check_cancelled(cancelled)?;
+    let meta = fs::metadata(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_WALLPAPER_BYTES {
+        return Err(format!(
+            "wallpaper {} is larger than {} MiB",
+            path.display(),
+            MAX_WALLPAPER_BYTES >> 20
+        ));
+    }
     let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     check_cancelled(cancelled)?;
     let format = ImageSourceFormat::from_extension(path)
