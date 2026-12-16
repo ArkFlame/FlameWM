@@ -234,6 +234,22 @@ pub fn spawn_user_program(command: &mut std::process::Command) -> io::Result<std
     Ok(child)
 }
 
+/// Spawns a user-facing program whose `Child` the caller discards, reaping it when it exits.
+/// Dropping a `Child` does not reap it, so a caller that keeps no handle must hand it to a waiter;
+/// otherwise every launched program stays a zombie until the shell exits. Returns the child pid.
+pub fn spawn_user_program_reaped(command: &mut std::process::Command) -> io::Result<u32> {
+    let mut child = spawn_user_program(command)?;
+    let pid = child.id();
+    // If the OS refuses the thread, the closure (and the child handle) is dropped and this child
+    // stays unreaped; the program itself did launch.
+    let _ = std::thread::Builder::new()
+        .name(format!("flamewm-reap-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

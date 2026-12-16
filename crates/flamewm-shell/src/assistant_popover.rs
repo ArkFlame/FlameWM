@@ -30,8 +30,8 @@ pub fn launch(runtime: &SurfaceRuntime, panel: SurfaceHandle) -> Result<(), Stri
     let anchor = resolve_source_rect(runtime, panel, NODE_ID).map_err(|error| error.to_string())?;
     let mut command = std::process::Command::new(PROGRAM);
     command.args(launch_args(anchor));
-    flamewm_integrations_linux::realtime::spawn_user_program(&mut command)
-        .map(drop)
+    flamewm_integrations_linux::realtime::spawn_user_program_reaped(&mut command)
+        .map(|_pid| ())
         .map_err(|error| format!("could not open ARK AI: {error}"))
 }
 

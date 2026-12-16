@@ -773,7 +773,7 @@ impl ShellLoop {
         if let Some(program) = general_settings_launch(action) {
             let mut command = std::process::Command::new(program);
             if let Err(error) =
-                flamewm_integrations_linux::realtime::spawn_user_program(&mut command)
+                flamewm_integrations_linux::realtime::spawn_user_program_reaped(&mut command)
             {
                 eprintln!("flamewm-shell: spawn {program}: {error}");
             }
