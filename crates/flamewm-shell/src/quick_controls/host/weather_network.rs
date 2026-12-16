@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn clear_network_secret(snapshot: &mut QuickControlSnapshot) {
-    snapshot.network_secret.clear();
+    crate::polkit_dialog::wipe_string(&mut snapshot.network_secret);
     snapshot.network_secret_masked_len = 0;
     snapshot.network_secret_request = None;
     snapshot.network_secret_submit_id = None;
@@ -138,7 +138,7 @@ pub(crate) fn submit_network_secret(
     };
     snapshot.network_secret_submit_id =
         crate::control_actions::enqueue_network_secret(dispatcher, identity, request);
-    snapshot.network_secret.clear();
+    crate::polkit_dialog::wipe_string(&mut snapshot.network_secret);
     snapshot.network_secret_masked_len = 0;
     snapshot.network_secret_visible = false;
     if snapshot.network_secret_submit_id.is_none() {

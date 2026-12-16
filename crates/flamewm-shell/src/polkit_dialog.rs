@@ -117,6 +117,13 @@ fn wipe(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
+/// [`wipe`] for a `String` secret: the allocation (live bytes and spare capacity) is zeroed and the
+/// string is left empty, unlike `String::clear`, which keeps the bytes in the buffer.
+pub(crate) fn wipe_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    wipe(&mut bytes);
+}
+
 /// Overwrites the given bytes with zero via volatile writes, so the optimiser cannot elide them.
 fn wipe_bytes(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
