@@ -325,12 +325,24 @@ fn new_file(
 ) -> Result<(), String> {
     ensure_parent(path)?;
     // create_new guards user data against accidental overwrite and symlink tricks.
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let open = || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    };
+    let mut f = match open() {
+        Ok(f) => f,
+        // The cached directory was removed while a long-lived portal daemon kept running.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            open().map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     if let Err(e) = write(&mut f).and_then(|()| f.flush().map_err(|e| e.to_string())) {
         let _ = fs::remove_file(path);
         return Err(format!("write {}: {e}", path.display()));
