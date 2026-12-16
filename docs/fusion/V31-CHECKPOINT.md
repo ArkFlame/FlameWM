@@ -286,3 +286,12 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 25; logs `mxqmclwx-02fec0`, `mxqmine8-0def54`)
 - render-core `text_layout.rs:558-585`: greedy wrap measures the whole growing line per word (W^2; 1700 words ~10 M char advances); char-split path measures growing prefixes (`:676-692`); zero avail width makes one line per char (`:520`, test pinned).
 - archiver: no expansion-ratio or total-uncompressed cap, partial tree left on failure (`remove_created_dest` uses `remove_dir`); duplicate names and pre-existing files replaced silently with no overwrite policy (`extract.rs:601-660`).
+
+### Cohort 26
+- `dae8bec58` Finder: bare `in:` no longer scopes to `/`.
+### Queue add (cohort 26; logs s95 `mxqmilsn-7e4893`, s98 `mxqmnn97-9780f4`, s100 `mxqmp0pw-73f54e`, s97 `mxqmnj72-7ef252`)
+- tray `watcher.rs:482-489`: SNI owner restart of a well-known name keeps stale title/menu path (fix: mark dirty + cancel layout when new owner non-empty).
+- shell-core `tasks.rs:87-106`: Window task entry with no snapshot is listed (phantom button until panels signal; product call, flicker risk).
+- Finder: persisted index/frecency written 0644 without fsync (`index.rs:716-741`, `quick.rs:493`); cache saved only after first walk; no mount filter for the walk.
+- screenshot `capture.rs:419` `from_x11` lacks `bounded_frame_len` (reply already resident, low value).
+- GameMode: `classify` zeroes fullscreen verdict while locked/seat inactive (`resource_policy.rs:279`), flapping game mode on lock; session wrapper 25 s readiness gate can pre-empt slow-init diagnosis (`scripts/flamewm-wayland-session:1710`).
