@@ -412,6 +412,12 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_WINDOW_SWITCH => self.switcher_step(switcher::Step::Next),
             ACTION_WINDOW_SWITCH_PREV if self.raw_keys.is_none() => self.switch_window(),
             ACTION_WINDOW_SWITCH_PREV => self.switcher_step(switcher::Step::Prev),
+            // Window-management chords are inert while the session is locked.
+            ACTION_SHOW_DESKTOP | ACTION_SHOW_DESKTOP_CTRL_ALT | ACTION_FULLSCREEN_ESCAPE
+                if self.session_is_locked() =>
+            {
+                Ok(())
+            }
             ACTION_SHOW_DESKTOP | ACTION_SHOW_DESKTOP_CTRL_ALT => self.toggle_show_desktop(),
             ACTION_FULLSCREEN_ESCAPE => self.fullscreen_escape(),
             _ => Ok(()),
@@ -617,7 +623,9 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn apply_super_tap(&mut self, outcome: SuperTapOutcome) {
-        if outcome == SuperTapOutcome::Toggle {
+        // A tap is rare, so the root-property read (one round trip) only runs on a real toggle.
+        // The Start menu must never open over the session lock.
+        if outcome == SuperTapOutcome::Toggle && !self.session_is_locked() {
             self.changes.start_menu_toggle = true;
         }
     }
