@@ -370,3 +370,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 38
 - `cb983e912` bluetooth agent sanitizes AuthorizeService UUID and DisplayPinCode PIN; `d1b862d00` wm-wayland `retire_output` moves layers to the primary before computing the work area (windows no longer overlap a migrated panel).
 - Queue: BlueZ signals not required to come from the bluez owner / DBus (unicast spoof); layer-shell exclusive keyboard arbitration ordering (s130 capsule 1, see log `mxqqauax-94d952`); explorer `clear_entries` keeps `selected_paths` (documented tradeoff).
+
+### Cohort 39
+- `1456d3209` wallpaper decode opens O_NONBLOCK and fstats the handle; `577ebde57` locale preference honours `LC_ALL`; `1821a96ef`+`fa8ef91af` X11 focus restack bounded to 128 popups (the first commit mangled a comment/const line, repaired in the second).
+- Queue (s133 `mxqqqao7-9b53e3`, s134 `mxqqqbyt-dd4232`): terminal paste has no size cap before queueing and the write backlog cap is not a memory bound; scrollback has no byte budget and find rescans the whole history per output batch on the UI thread; X11 `_NET_CLOSE_WINDOW` from any client reaches `kill_client` for windows without WM_DELETE_WINDOW (X has no isolation, product call); wallpaper loader has no read deadline for hung mounts.
