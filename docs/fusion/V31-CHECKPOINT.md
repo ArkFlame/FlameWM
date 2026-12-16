@@ -256,5 +256,5 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 21)
 - image-core SVG: no node cap/time budget for parse+raster (50k translucent full-canvas elements at 4096 px).
 - DRM (s84, log `mxqls326-366166`): resume with zero surfaces takes the kept-fd path and reports ok with a black screen (`drm/events.rs:330-357`, `resume.rs:22`; fix: rescan when surfaces empty); EACCES/ENOSPC commit errors respend the retry budget forever (~125 log lines/s then watchdog abort; `commit_errno.rs:78`, `mod.rs:2955-2966`).
-- `<sha-below>` desktop sticky notes: input capped at 8 KiB per note (hex state file + 256 KiB read bound quarantined the whole store).
+- `6f905b3bf` desktop sticky notes: input capped at 8 KiB per note (hex state file + 256 KiB read bound quarantined the whole store).
 - widgets queue (s85, log `mxqls52p-d0b0ba`): weather fetch gated on the taskbar tray item so a desktop weather widget goes stale; desktop widget timers ignore DPMS/battery (~50k wakeups per blanked night); sticky persistence writes without `quarantine_before_save`.
