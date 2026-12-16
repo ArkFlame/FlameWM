@@ -108,3 +108,25 @@ Rejected:
 
 - cohort 9: polkit password wipe (polkit_dialog.rs, child_pipe.rs); NM invalidated re-read; x11 collect_wm_signals reuses refresh_windows cache instead of a second full X property sweep (flamewm-control-core lib.rs:356,375 same pattern, follow-up).
 - Queue add: wm-x11 expected-unmap count consumed by any window of the client (events.rs:769-794) can skip unmanage on a racing client withdraw; xres 1ms reactor poll while lookup pending (xres_identity.rs:225-237); lock: hung PAM attempt wedges lock in Authenticating (state.rs/run/input.rs), PAM_MAXTRIES/PERM_DENIED bypass backoff; X11 lost-grab ignored (x11.rs:418-434).
+
+## V31.1 cohort 10 (SOURCE-REVIEWED / UNBUILT / UNTESTED; push still blocked by .githooks/pre-push running cargo fmt + python)
+- desktop-core `model.rs`: paste/parked-move scratch names (`.flamewm-paste-`, `.flamewm-moving-`) hidden from desktop icons like the converter's.
+- control-core: GetShellBootstrap/GetWindows reuse `host.cached_windows()` instead of a second `engine().snapshot()` sweep (every WindowPort yields non-zero ids, so the is_valid filter is a no-op).
+- task-manager `memory()`: missing `MemAvailable` falls back to MemFree+Buffers+Cached (was 100 % used).
+- wm-wayland: bare-Super tap is cancelled with the swallowed keys on focus change and session pause; `retire_output` drops a Move/Resize pointer grab and the keyboard grab of re-homed windows (mirrors the destroy path).
+- terminal `screen.rs`: `repair_wide_at` repairs WIDE/SPACER pairs cut by resize, DCH, ICH, ECH (scoped to the seam, no whole-line scan).
+- clipboard: read prelude deletes the shared data property and drains queued events (late SelectionNotify no longer answers the next request); keeper re-serve (`reserve_owned`) abandons when anyone already owns the selection again. `spawn_owned` removed (dead).
+- render-x11/ui-x11/shell: `resume_stale_backdrops` marks one Full frame for stale backdrop surfaces on the GameMode exit edge.
+- archiver: temp name falls back to a short stem past NAME_MAX; directory modes restored (owner rwx forced, group/other write dropped, destination root never re-moded); 7z extraction prechecks free space with the zip/tar rule (`available_bytes`, `SPACE_RESERVE`, `no_space` now pub(crate)).
+- image-core: embedded PNG in ICO gated by MAX_ENTRY_EDGE before decode; wallpaper decode refuses non-regular files and > 256 MiB.
+- wm-x11: `_NET_WM_ICON` read capped at 400k cardinals, candidates over 512 px ignored.
+- Process note: worker v311-wam-extract ran `rustfmt --check` once (read-only) outside the source-only rule; nothing was built.
+### Queue add (cohort 10)
+- control-dbus: signal acceptance has no sender check (same-UID spoof), `GetVersion` never negotiated; BusPump budget only enforced between passes (flooding by a same-UID peer). Needs BUS_NAME owner tracking.
+- wm-x11 `events.rs:35-45`: only Window/Drawable/Pixmap/Match X errors are absorbed; any other reply error exits the WM (log-and-continue for X11Error is the minimal fix, product call).
+- wm-wayland: no compositor-side key repeat (clients own it; Alt+F7/F8 grab single-steps); stuck Logo modifier on the client after Super+click focus change (smithay filter path, needs a modifiers refresh).
+- terminal: REP (CSI b) unclamped (65535 scrolls), scrollback has no byte budget (cols x limit).
+- settings: `textScalePercent` and `slowKeys` are persisted but consumed nowhere; every toggle re-projects all 16 keyed sections (global revision key); Sunset schedule gamma reset times need a runtime check.
+- task-manager: unreadable-process rows vanish on backoff and shift selection; `sampling_never_counts_process_reuse_as_cpu_usage` test asserts nothing about the sampler.
+- clipboard: INCR lifetime is per target (up to 3x30 s on the input thread).
+- panics lane: `panic = "abort"` with no catch_unwind in wm-x11/wm-wayland (architectural); wayland watchdog aborts at 8 s.
