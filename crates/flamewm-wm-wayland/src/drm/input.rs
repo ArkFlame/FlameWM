@@ -208,7 +208,17 @@ pub(super) fn handle_input(
             state.process_input::<LibinputInputBackend>(InputEvent::DeviceAdded { device });
         }
         InputEvent::DeviceRemoved { device } => {
-            drm.borrow_mut().keyboards.retain(|known| *known != device);
+            let was_keyboard = device.has_capability(DeviceCapability::Keyboard);
+            let last_keyboard = {
+                let mut d = drm.borrow_mut();
+                d.keyboards.retain(|known| *known != device);
+                d.keyboards.is_empty()
+            };
+            if was_keyboard && last_keyboard {
+                // The unplugged keyboard never sent its releases: release them now so no modifier
+                // stays latched and no pending swallow outlives its key.
+                state.release_all_pressed_keys();
+            }
             state.process_input::<LibinputInputBackend>(InputEvent::DeviceRemoved { device });
         }
         other => state.process_input(other),

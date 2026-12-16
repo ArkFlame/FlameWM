@@ -283,6 +283,36 @@ impl State {
         self.super_tap = false;
     }
 
+    /// Releases every key the seat still believes held, after the last keyboard goes away.
+    ///
+    /// An unplugged keyboard never delivers its releases, so a modifier would stay latched and a
+    /// pending swallow would eat an unrelated release later. Every release goes through the same
+    /// `input` path as a real key; the filter always forwards, so no shortcut runs and only the
+    /// client's key and modifier state change.
+    pub(crate) fn release_all_pressed_keys(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            self.forget_swallowed_keys();
+            return;
+        };
+        // No backend timestamp here: use the monotonic clock such events follow.
+        let now: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+            .now()
+            .into();
+        let time = u32::try_from(now.as_millis()).unwrap_or(0);
+        for keycode in keyboard.pressed_keys() {
+            let serial = next_serial();
+            let _ = keyboard.input::<(), _>(
+                self,
+                keycode,
+                KeyState::Released,
+                serial,
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+        self.forget_swallowed_keys();
+    }
+
     /// Whether the key's active-layout keysyms include an XF86 media or backlight key. Read before the
     /// key reaches smithay, so the wake rule can exempt it.
     fn is_media_keycode(&mut self, keycode: smithay::input::keyboard::Keycode) -> bool {
