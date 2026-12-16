@@ -80,7 +80,12 @@ impl LockLoop {
         let spawned = thread::Builder::new()
             .name("flamewm-lock-pam".to_string())
             .spawn(move || {
-                let outcome = pam::authenticate(&user, secret.as_str());
+                // A panic inside PAM must still produce a verdict, or the screen would stay in
+                // "Authenticating" with input rejected (the sender lives as long as the loop).
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pam::authenticate(&user, secret.as_str())
+                }))
+                .unwrap_or(Outcome::Unavailable);
                 drop(secret);
                 // The receiver lives as long as the loop; a send error means it is gone.
                 let _ = outcome_tx.send(outcome);
