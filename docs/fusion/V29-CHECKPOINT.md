@@ -53,12 +53,13 @@
 - Rebuilt once more from `eda310db7` (test-only grid client, harness fixes, Start-hover proof) so the
   source tarball matches the delivered tree; the installed binaries are byte-identical to the
   `b6a2a1ab9` build (verified per binary), only packaging metadata changed.
-- **Rebuilt after the present-interval probe** (`cfb19b606`, real product source change: the app
-  render path now records one present interval per presented frame, a no-op when profiling is off).
-  The `b46ee5c3…286e` deb and its tarballs are superseded and must not be used.
-- SHA256 (final): deb `98061e385db357c660b1292bc81806b3fe4df05084af3500c992920571bd1907`, source tar
-  `f4ea337715b4ba0e96c3c2c3a250f1e998a739dede1f3c33ac43783566c87c54`, linux tar
-  `ea6c2dd5229597ed555f4c18bf32071fdfdadae3e91d672b28cc23ef07b00d09`; all three listed in
+- **Rebuilt after the profiler epoch stamp** (`b79338a6c`: each profiler window summary now carries
+  `epoch_ms=<window end>`, and `matched-latency` selects present evidence by overlap instead of by
+  sample count). The `b46ee5c3…286e` and `98061e38…1907` debs and their tarballs are superseded and
+  must not be used.
+- SHA256 (final): deb `9788a1b63319123ef8d071e42e36840b8c83dbcd9f63c3ea14b3723e57a06c76`, source tar
+  `8958d28e396516fd0246040efd66d440293809aad98ac05ea0fcad6458b21355`, linux tar
+  `71ffddc9f54a5aa0cf1ae709a789321a9e71091656ccb5003ad3a9cdacb250e7`; all three listed in
   `SHA256SUMS` and verified with `sha256sum -c` (`OK` for each).
 - Re-verified on this artifact: `Version: 0.2.49`, `Architecture: amd64`, `Section: x11`,
   `Installed-Size: 186144`, `Depends: libc6 (>= 2.35), …`; `GLIBC_2.35` is the maximum symbol
@@ -82,8 +83,11 @@
   `cargo test --workspace --all-features --all-targets`.
 - **Re-run on the final source after the present probe** (`cfb19b606`, commit `bc9a2c94c`):
   `scripts/lint` again reported **10,149 passed, 0 failed, 44 ignored**, `INNER_EXIT:0`
-  (`.agents/runtime/v29/gate-c/lint-present-probe.log`), same five stages. `Cargo.lock` did not
-  change since the RustSec gate, so `cargo-audit` was not re-run.
+  (`.agents/runtime/v29/gate-c/lint-present-probe.log`), same five stages.
+- **Re-run again after the profiler epoch stamp** (`b79338a6c`): **10,150 passed, 0 failed,
+  44 ignored**, `INNER_EXIT:0` (`.agents/runtime/v29/gate-c/lint-epoch.log`) — the extra pass is the
+  new `now_epoch_ms` regression test. `Cargo.lock` still unchanged since the RustSec gate, so
+  `cargo-audit` was not re-run.
 - `scripts/check` at 0.2.48 source: `INNER_EXIT:0` (`.agents/runtime/v29/gate-c/check-script-8.log`).
 - `scripts/build-deb` at clean commit `2973c3501` (HEAD `09ff7f7c` adds only this ledger): `INNER_EXIT:0`.
 
