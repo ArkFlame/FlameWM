@@ -201,3 +201,13 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - NetworkManager: Wi-Fi passphrase never wiped (PasswordField pattern exists in polkit_dialog.rs); wrong password reopens the prompt without an error line; one failed per-AP GetAll disables Connect/Scan.
 - explorer: Trash view only covers the home trash (per-volume `.Trash-$uid` unreachable, Empty reports success); `MAX_TRASH_ENTRIES` truncates before sorting; Empty/Restore diverge from `Trash::empty`; mount identity not checked mid-batch (only the busy gate landed).
 - wm-x11: `window_atom_list` unbounded (16 MiB per snapshot turn, Alt+Tab churn) cap 64/16; `_MOTIF_WM_HINTS` flip storm repaints chrome per event (needs a pending list like titles/icons); root-form `_NET_WM_DESKTOP`/`_NET_ACTIVE_WINDOW`/`_NET_CLOSE_WINDOW` take the target from `event.window` so pager forms are no-ops (use data[2] when on root); UrgencyHint unsupported.
+
+### Cohort 15 (SOURCE-REVIEWED / UNBUILT / UNTESTED; push blocked; PAUSED not COMPLETE)
+- `85e669832` wm-x11: window type/state atom list reads capped at 64 (dock filter 16) instead of `u32::MAX`.
+- `030d2c5ca` archiver: editing refuses an archive whose kept members include symlink/special entries (they were silently dropped).
+- `930f159ad` integrations-linux mpris: metadata dict/artist array iterated by reference, at most 8 artists, clipped while joining.
+### Queue add (cohort 15)
+- shell Start: every keystroke re-runs `resize_start_group_for_output` (map_raise + shape) even when the fitted rect is unchanged; `start_program_rows` materializes the match list twice (`StartModel::slot_view` has no callers); `sync_icon_geometry` allocates per window-domain tick.
+- terminal: multi-line paste of up to 1 MiB with no confirmation or cap (drop path caps 32 KiB); needs a product call plus a test update.
+- mpris: `owners` map not capped before the 32-player check; archiver size totals use unchecked u64 addition.
+- archiver: editing could preserve symlinks (needs `Entry.link_target` and 5 construction sites) instead of refusing.
