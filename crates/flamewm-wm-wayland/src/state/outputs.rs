@@ -182,6 +182,17 @@ impl State {
                     .set_rect(*id, crate::output_layout::migrate_rect(rect, removed, work));
             }
             self.apply_geometry(*id);
+            // A grab on a window being re-homed holds the pointer position and press-time geometry
+            // from the removed output, so the next motion would recompute off stale coordinates.
+            // Mirror the window-destroy teardown (`toplevel_destroyed`): drop the pointer grab on
+            // this window, then its keyboard grab, whose work area was captured on that output.
+            if matches!(
+                self.grab,
+                Some(Grab::Move { id: g, .. } | Grab::Resize { id: g, .. }) if g == *id
+            ) {
+                self.grab = None;
+            }
+            self.clear_keyboard_grab_for(*id);
         }
         let primary = self.output.clone();
         let primary_name = self.primary_name.clone();
