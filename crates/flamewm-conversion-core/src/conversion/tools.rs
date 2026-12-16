@@ -113,7 +113,9 @@ impl Tool {
                 "-quality",
                 "80",
             ],
-            Self::ImageStrip | Self::VideoStrip => &["-strip"],
+            Self::ImageStrip => &["-strip"],
+            // ffmpeg has no `-strip`: drop global metadata and chapters, copy the streams as is.
+            Self::VideoStrip => &["-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy"],
             Self::ImageRotate => &["-rotate", "90"],
             Self::ImageGrayscale => &["-colorspace", "Gray"],
             Self::AudioCompress => &["-vn", "-c:a", "libmp3lame", "-b:a", "128k"],
@@ -375,9 +377,9 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
                     Command::new(available_program("ffmpeg").ok_or("missing ffmpeg")?);
                 command
                     .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
-                    .arg(source)
+                    .arg(ffmpeg_file(source))
                     .args(tool.arguments())
-                    .arg(&temp);
+                    .arg(ffmpeg_file(&temp));
                 let status = wait_for_converter_with_timeout(command, timeout)?;
                 if !status.success() {
                     return Err(format!("ffmpeg {} failed: {status}", tool.label()));

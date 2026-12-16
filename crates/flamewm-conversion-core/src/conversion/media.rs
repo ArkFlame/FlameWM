@@ -132,9 +132,9 @@ pub(super) fn convert_media(source: &Path, format: &str) -> Result<PathBuf, Stri
         let mut command = Command::new(executable);
         command
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(source)
+            .arg(ffmpeg_file(source))
             .args(media_codec_args(format))
-            .arg(&temp);
+            .arg(ffmpeg_file(&temp));
         let status = wait_for_converter_with_timeout(command, MEDIA_TIMEOUT)?;
         if !status.success() {
             return Err(format!("ffmpeg {format} conversion failed: {status}"));
@@ -232,4 +232,12 @@ pub(super) fn codecs_available(format: &str, arguments: &[&str]) -> bool {
     }
     // `copy` names no encoder; only these muxers need their own encoder probe.
     !matches!(format, "gif" | "png") || encoders.contains(format)
+}
+
+/// ffmpeg reads `name:rest` as a protocol and `pipe:`/`concat:` as demuxers; the `file:` prefix
+/// makes any path (`Meeting 10:30.mp3`) a plain file. The path bytes are kept as is.
+pub(super) fn ffmpeg_file(path: &Path) -> OsString {
+    let mut argument = OsString::from("file:");
+    argument.push(path);
+    argument
 }
