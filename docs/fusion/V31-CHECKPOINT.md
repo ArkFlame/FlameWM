@@ -394,3 +394,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 44
 - `50d1e3222` pulse endpoint `description` drops control chars and is bounded (name stays raw: it is the routing identifier).
 - Queue (s144 `mxqs0g8k-d14257`, s145 `mxqs0h8d-2c9f29`): audio drag and focus retain a row slot index, so a default-sink change mid-drag retargets writes to another device (store the row id); a toast visible when game mode starts is never hidden or expired; focus is part of the fullscreen verdict so alt-tab flaps game mode (no hysteresis); `subscribe()` result discarded in the pulse client.
+
+### Cohort 45
+- lock `run/input.rs`: PAM worker wraps `authenticate` in `catch_unwind` (X11 lock never learned about a dead worker; the sender lives in the loop so `Disconnected` cannot fire).
+- Queue (s146 `mxqs7ynu-60fe75`, s147 `mxqs7znx-645c52`): X11 lock has no authentication deadline and no cancel while Authenticating; lock cover appears up to ~1 s after the grab (two 500 ms service waits before the fallback cover) and 0.5-5 s gap after a locker crash; non-US layouts/AltGr/compose not honoured by the lock entry (see log head); tray menu click is sent for an id the app may have reassigned, no LayoutUpdated subscription; tray rejected registrations log per message and reply `Unhandled` (25 s caller timeout).
