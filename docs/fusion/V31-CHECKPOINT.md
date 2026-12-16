@@ -82,3 +82,6 @@ Rejected:
 
 - shell `start_view.rs`: apply_start_launch_outcomes borrows active_start_launch instead of cloning it per tick (cohort 6).
 - Still deferred: tray metadata-only refresh, text-layout eviction, SettingsSnapshot clone, theme picker scan, snap work-area cache, GPU full-frame upload.
+
+- archiver: one shared `writer::PartialGuard` + `sync_and_rename` replace 3 identical guards and 3 publish sequences (create/edit/sevenz); per-caller error mapping and cancel ordering unchanged (cohort 7).
+- Scout s19-s21 deferred: lock display refresh opens a fresh control connection per root event (medium), session readiness 100ms polling with fresh D-Bus connects (startup only), imageviewer full-view frame pixel clone (needs Arc handoff), PTY read double copy, /proc chunk copy, finder inotify event allocs (all micro or API-changing).

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
-use crate::writer::{Writer, unique_partial_path};
+use crate::writer::{PartialGuard, Writer, sync_and_rename, unique_partial_path};
 
 /// One item to store: where it lives on disk and the name it gets inside the archive.
 #[derive(Clone, Debug)]
@@ -117,19 +117,8 @@ fn create_inner(
             // (`flamewm-downloads-core::persist_notice`,
             // `flamewm-api::safe_config`): file sync is fatal, dir sync
             // is best-effort.
-            File::open(&partial)?.sync_all()?;
-            fs::rename(&partial, out)?;
+            sync_and_rename(&partial, out)?;
             partial_guard.armed = false;
-            if let Some(parent) = out.parent() {
-                let parent = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                if let Ok(directory) = File::open(parent) {
-                    let _ = directory.sync_all();
-                }
-            }
             Ok(summary)
         }
         Err(err) => {
@@ -196,22 +185,6 @@ struct SpoolGuard(PathBuf);
 impl Drop for SpoolGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Removes the `.partial` archive on drop while armed, so a panic unwinding
-/// through `write_walk` cannot orphan it; disarmed after the successful
-/// rename in `create_inner`. A no-op (ignored error) when already gone.
-struct PartialGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for PartialGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
     }
 }
 

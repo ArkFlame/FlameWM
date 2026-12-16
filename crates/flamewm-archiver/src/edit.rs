@@ -14,7 +14,7 @@ use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
 use crate::safe_path::sanitize;
 use crate::visit::{Entry, Kind, list, under_any, visit};
-use crate::writer::{Writer, unique_partial_path};
+use crate::writer::{PartialGuard, Writer, sync_and_rename, unique_partial_path};
 
 /// Removes every entry equal to or under one of `names` (archive-relative paths).
 pub fn remove(
@@ -121,24 +121,11 @@ fn rewrite(
             // the same `.partial` removal as the `Err` arm below), then sync
             // the parent directory after rename so the rename itself is
             // durable (best-effort). Mirrors `create_inner` in `create.rs`.
-            match File::open(&partial)
-                .and_then(|file| file.sync_all())
-                .and_then(|()| fs::rename(&partial, archive))
-            {
+            match sync_and_rename(&partial, archive) {
                 Ok(()) => {
                     // Sync and rename both succeeded above; the partial path
                     // is now the archive, so the guard must not remove it.
                     partial_guard.armed = false;
-                    if let Some(parent) = archive.parent() {
-                        let parent = if parent.as_os_str().is_empty() {
-                            Path::new(".")
-                        } else {
-                            parent
-                        };
-                        if let Ok(directory) = File::open(parent) {
-                            let _ = directory.sync_all();
-                        }
-                    }
                     Ok(summary)
                 }
                 Err(err) => {
@@ -150,21 +137,6 @@ fn rewrite(
         Err(err) => {
             let _ = fs::remove_file(&partial);
             Err(err)
-        }
-    }
-}
-
-/// Removes the `.partial` archive on drop while armed; disarmed after the
-/// successful rename in [`rewrite`]. Mirrors `create::PartialGuard`.
-struct PartialGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for PartialGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
         }
     }
 }

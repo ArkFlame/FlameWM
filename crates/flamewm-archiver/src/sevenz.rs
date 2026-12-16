@@ -38,7 +38,7 @@ use crate::error::{ArchiveError, Result};
 use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;
 use crate::visit::{Entry, Kind};
-use crate::writer::unique_partial_path;
+use crate::writer::{PartialGuard, sync_and_rename, unique_partial_path};
 
 const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
 /// First wait between two checks of a running child. Short, so a quick tool returns at once.
@@ -1000,21 +1000,6 @@ impl Drop for StageGuard {
     }
 }
 
-/// Removes the `.partial` archive on drop while armed; disarmed after the
-/// successful rename in [`create_with`]. Mirrors `create::PartialGuard`.
-struct PartialGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for PartialGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Totals {
     bytes: u64,
@@ -1269,20 +1254,11 @@ fn create_with(
     // could zero-fill a renamed archive. Sync before rename (fatal on
     // failure, temp removed), then best-effort sync the parent directory
     // so the rename itself is durable. Mirrors `create::create_inner`.
-    if let Err(err) = fs::File::open(&partial).and_then(|f| f.sync_all()) {
-        let _ = fs::remove_file(&partial);
-        return Err(err.into());
-    }
-    if let Err(err) = fs::rename(&partial, &out_abs) {
+    if let Err(err) = sync_and_rename(&partial, &out_abs) {
         let _ = fs::remove_file(&partial);
         return Err(err.into());
     }
     partial_guard.armed = false;
-    if let Some(parent) = out_abs.parent()
-        && let Ok(directory) = fs::File::open(parent)
-    {
-        let _ = directory.sync_all();
-    }
 
     let summary = Summary {
         files: totals.files,

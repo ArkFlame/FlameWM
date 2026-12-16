@@ -1,6 +1,6 @@
 //! Format-agnostic writer used by create, add and remove.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,6 +203,42 @@ pub fn unique_partial_path(out: &Path) -> PathBuf {
         .unwrap_or_default();
     let stem = stem.strip_suffix(".partial").unwrap_or(&stem).to_owned();
     base.with_file_name(format!("{stem}.{}.{}.partial", std::process::id(), seq))
+}
+
+/// Removes a `.partial` archive on drop while armed, so a panic unwinding
+/// through a write pass cannot orphan it; disarmed after the successful
+/// publish rename. A no-op (ignored error) when already gone.
+pub(crate) struct PartialGuard {
+    pub(crate) path: PathBuf,
+    pub(crate) armed: bool,
+}
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Syncs the closed `.partial` file before renaming it over `out`, then
+/// best-effort syncs the parent directory so the rename itself is durable.
+/// File sync and rename failures are returned; the caller decides how to
+/// clean up the still-armed partial.
+pub(crate) fn sync_and_rename(partial: &Path, out: &Path) -> io::Result<()> {
+    File::open(partial)?.sync_all()?;
+    fs::rename(partial, out)?;
+    if let Some(parent) = out.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn tar_header(kind: tar::EntryType, size: u64, mode: u32) -> tar::Header {
