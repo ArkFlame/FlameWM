@@ -387,6 +387,10 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
             from_child.pop();
             to_child.pop();
         }
+        // Every file is `sync_all`ed, but its directory entry is only durable once the directory
+        // is: a cross-device move deletes the source right after, so a power loss must not leave
+        // entries that exist on neither side. Best effort, like the parent sync in `publish`.
+        let _ = File::open(to).and_then(|dir| dir.sync_all());
         return fs::set_permissions(to, meta.permissions());
     }
     if !meta.is_file() {
