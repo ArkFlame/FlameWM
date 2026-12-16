@@ -316,3 +316,11 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - desktop: inotify drain on the desktop dir has no per-turn budget (`desktop/main.rs:1074`; `downloads.rs` bounds at 256 events/4 ms); dropped `.desktop` launcher trust (exec bit) check; rename also trims spaces silently.
 - render-compiler (build-time only): selector-list expansion across nested rules has no cumulative cap (`css.rs:117`); utility class specificity loses to compound selectors.
 - scripts: clean sweep; only `flamewm-wayland-session:929` unquoted `${LOG_FILE:+--log ...}` (INFO).
+
+### Cohort 30
+- `90c431238` explorer `Tab::visit`: same-path re-entry is a reload, not a history step (255 Enters drained Back).
+- `73195a898` shell: Wi-Fi password buffer wiped (`polkit_dialog::wipe_string`) on submit and cancel.
+### Queue add (cohort 30; logs s110 `mxqnjagm-9d5a9b`, s111 `mxqnjbq9-dc7c7b`, s112 `mxqnjg2r-f8a67c`)
+- explorer: `activity` toast shadows later status/errors indefinitely (`projection.rs:1129`, `navigation.rs:505`); properties scan materialises a whole directory before its gate check.
+- shell panels: network list wheel scroll never wired (`network_scroll_offset` always 0, only 4 of 8 AP slots reachable); BT PIN `typed` clone not wiped (`bluetooth_dialog.rs:134`); app-level `network_secret.clear()` sites (`app/control.rs:711-735`, `app/ipc.rs:212`, `app/panels.rs:117`) still use plain clear.
+- x11: `_NET_WM_DESKTOP` from a client may exceed `workspace_count` and hide the window (`events.rs:892`; deliberate for pending plans); focus-stealing guard is presence-only (`_NET_STARTUP_ID` `_TIME`, source=2 bypass).
