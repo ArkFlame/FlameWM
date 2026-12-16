@@ -258,3 +258,11 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - DRM (s84, log `mxqls326-366166`): resume with zero surfaces takes the kept-fd path and reports ok with a black screen (`drm/events.rs:330-357`, `resume.rs:22`; fix: rescan when surfaces empty); EACCES/ENOSPC commit errors respend the retry budget forever (~125 log lines/s then watchdog abort; `commit_errno.rs:78`, `mod.rs:2955-2966`).
 - `6f905b3bf` desktop sticky notes: input capped at 8 KiB per note (hex state file + 256 KiB read bound quarantined the whole store).
 - widgets queue (s85, log `mxqls52p-d0b0ba`): weather fetch gated on the taskbar tray item so a desktop weather widget goes stale; desktop widget timers ignore DPMS/battery (~50k wakeups per blanked night); sticky persistence writes without `quarantine_before_save`.
+
+### Cohort 22
+- `f0ba412fa` clipboard: non-UTF-8 `STRING` payloads decode as Latin-1 (was U+FFFD, 3x byte inflation past the 256 KiB cap).
+- `96d204692` wm-x11: `_NET_WM_ICON` content change invalidates the chrome runtime (cached scene tracked icon presence only).
+### Queue add (cohort 22)
+- clipboard keeper spawns unconditionally while docs say opt-in (`FLAMEWM_ENABLE_CLIPBOARD_HISTORY` read only by the Python helper); no purge on session lock (`event_loop.rs:80`, `keeper.rs:113-119`); duplicate detection newest-only, one clear drops all 20 entries.
+- x11 render (s89, log `mxqlxa2t-7ce181`): interactive resize repaints per motion event with a 238 KB fill `to_vec` each (`frame/chrome.rs:508`); `read_title` blocks two round trips per `_NET_WM_NAME` notify (`client_state.rs:520-538`); icon slot raster recomputed per paint.
+- control IPC (s88, log `mxqlx44b-176480`): `read_args` has no argument/element caps (128 MiB `as` array ~1 GB peak), no per-sender rate limit, X11 control turn has no wall-clock budget (Wayland caps 4 ms); no capability check on privileged actions (same-uid session bus by design).
