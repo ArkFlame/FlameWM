@@ -273,8 +273,9 @@ mod taskbar_menu_tests {
             .into_iter()
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
-        // Pin, unpin, close, favorite add/remove, Properties, workspace x3, settings, task manager.
-        assert_eq!(rows.len(), 11);
+        // Pin, unpin, close, favorite add/remove, Properties, workspace x3, settings, task manager,
+        // plus the V30 status-indicator rows: Disable indicator, Cancel and Ok.
+        assert_eq!(rows.len(), 14);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
             assert!(
