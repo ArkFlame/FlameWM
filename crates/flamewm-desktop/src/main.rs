@@ -408,6 +408,7 @@ pub fn main() -> Result<(), String> {
         state.widgets.attach_wake(widgets_wake.clone());
         let metrics = widgets::widget_metrics(&state);
         state.widgets.store.layout_grid(metrics);
+        sticky::clamp_notes_to_work_area(&mut state);
     }
     register_media_widget(&mut reactor, &state_cell);
     let panels_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -611,6 +612,7 @@ pub fn main() -> Result<(), String> {
                         state.grid = grid_for_output(&state, &state.default_output);
                         let metrics = widgets::widget_metrics(&state);
                         state.widgets.store.layout_grid(metrics);
+                        sticky::clamp_notes_to_work_area(&mut state);
                         let monitors = monitor_rects(&state.output_geometries);
                         let DesktopState {
                             wallpaper_loader,

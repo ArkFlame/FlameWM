@@ -333,6 +333,33 @@ fn schedule_persist(state: &mut DesktopState) {
     state.sticky.arm_persist(Instant::now());
 }
 
+/// Pulls every persisted note inside the current output grid's work area. Notes are always
+/// created on the `default` output and move/resize gestures clamp against `state.grid`, so this
+/// uses that same work area and is idempotent: a clamped note no longer differs, so it cannot
+/// oscillate between two clamps.
+pub(crate) fn clamp_notes_to_work_area(state: &mut DesktopState) {
+    let work_area = state.grid.work_area;
+    let clamped: Vec<(String, Rect)> = state
+        .sticky
+        .store
+        .notes()
+        .iter()
+        .filter_map(|note| {
+            let mut clamped_note = note.clone();
+            clamped_note.clamp_to_work_area(work_area);
+            (clamped_note.rect != note.rect).then(|| (note.id.clone(), clamped_note.rect))
+        })
+        .collect();
+    if clamped.is_empty() {
+        return;
+    }
+    for (id, rect) in clamped {
+        state.sticky.store.set_rect(&id, rect);
+    }
+    state.sticky.projected = None;
+    schedule_persist(state);
+}
+
 pub(crate) fn flush_now(state: &DesktopState) {
     if state.sticky.persist_pending
         && let Err(error) = sticky_persistence::persist(&state.sticky.path, &state.sticky.store)
