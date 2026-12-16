@@ -1,5 +1,9 @@
 use super::*;
 
+/// Colormap pixel cache bound: alpha participates in the key while XAllocColor
+/// ignores it, so fades would grow the map one entry per alpha step.
+const COLOR_CACHE_CAPACITY: usize = 512;
+
 /// Explicit OpaqueFallback flatten: only used when SurfaceAlphaMode is
 /// OpaqueFallback. Composited/shape paths never flatten through black.
 pub(crate) fn flatten_opaque_fallback(color: Color) -> Color {
@@ -40,6 +44,9 @@ impl X11App {
                 "XAllocColor failed for #{:02x}{:02x}{:02x}",
                 opaque.r, opaque.g, opaque.b
             ));
+        }
+        if self.colors.len() >= COLOR_CACHE_CAPACITY {
+            self.colors.clear();
         }
         self.colors.insert(opaque, xcolor.pixel as u64);
         Ok(xcolor.pixel as u64)
