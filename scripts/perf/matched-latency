@@ -24,6 +24,10 @@
 # presentation-only run with fewer than 30 presented-frame intervals is rejected with
 # reason=present-samples-low plus the measured present_count. NA is unavailable, never zero:
 # a pair with NA in either arm contributes NA, not a delta.
+# The presented-frame window is attributed to the sampled second by overlap with the arm's
+# [sample_start_epoch_ms, sample_end_epoch_ms] bracket (+OVERLAP_TOL_MS), using each window
+# header's epoch_ms (its END instant). Logs without epoch_ms fall back to the most-samples
+# window; metrics.txt records which rule ran as present_window=overlap|max-samples.
 # A pair is attempted twice. A failed attempt is moved under OUT/rejected/ (never
 # deleted) and its stale .valid/.stdout/.stderr siblings go with it. Incomplete
 # pairs are never averaged. CPU coverage gates are unchanged.
@@ -40,6 +44,10 @@ HELPER="${XTEST_BIN:-$ROOT/scripts/perf/.build/xinject_drag}"
 BASE=''; CAND=''; PAIRS=10; OUT=''; AGG_ONLY=0; DROPPED=0
 VALIDATE_ONLY=0; VO_DIR=''; VO_LABEL=''; PONLY=0; SCENARIO=marquee
 MIN_SAMPLES=30
+# A profiler present window has no start stamp, only its END epoch_ms and window length.
+# Slack (ms) added to both bracket edges so millisecond rounding on the boundary cannot
+# drop the window that actually covers the sampled second; far smaller than a window.
+OVERLAP_TOL_MS=100
 
 usage() {
   cat <<'EOF'
@@ -99,21 +107,46 @@ metrics() { # dir outfile
   local d="$1" out="$2"
   local logs=("$d"/profiles/*.profile.log)
   [[ -e "${logs[0]}" ]] || logs=()
-  awk -v min="$MIN_SAMPLES" '
+  # The arm publishes the sampled bracket in CLOCK_REALTIME epoch ms; each profiler window
+  # now stamps its END instant, so the overlapping window is the one the workload ran in.
+  local t0='' t1=''
+  if [[ -f "$d/environment.txt" ]]; then
+    t0=$(sed -n 's/.*sample_start_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$d/environment.txt" | head -1)
+    t1=$(sed -n 's/.*sample_end_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$d/environment.txt" | head -1)
+  fi
+  awk -v min="$MIN_SAMPLES" -v t0="$t0" -v t1="$t1" -v tol="$OVERLAP_TOL_MS" '
     function ns(x) { sub(/ms$/, "", x); return x * 1000000 }
     function kv(key,    i, a) {
       for (i = 1; i <= NF; i++) if (index($i, key "=") == 1) { split($i, a, "="); return a[2] }
       return ""
     }
     # PHASE probes come only from the compositor profile, never the desktop client.
-    FNR == 1 { pi_open = 0; ph_on = 0; comp = (FILENAME ~ /flamewm-wayland\.profile\.log$/) }
-    # Presentation evidence: keep the window with the most real samples. A 1-2 sample idle
-    # window cannot carry a p99, and for a marquee the presenter is the X11 desktop client.
+    FNR == 1 { pi_open = 0; ph_on = 0; cur_epoch = 0; cur_win = 0; comp = (FILENAME ~ /flamewm-wayland\.profile\.log$/) }
+    # A window header carries its END instant (epoch_ms=) and length (window=), so a present
+    # window can be attributed by overlap with the harness bracket [T0,T1] instead of by size.
+    /^PROCESS / {
+      ep = kv("epoch_ms")
+      if (ep ~ /^[0-9]+$/) { cur_epoch = ep + 0; seen_epoch = 1 } else cur_epoch = 0
+      wm = kv("window"); sub(/ms$/, "", wm); cur_win = wm + 0
+      next
+    }
+    # Presentation evidence: pick the window overlapping [T0,T1] (tolerance `tol` on both
+    # edges) with the largest overlap. Windows whose header has no epoch_ms (older logs) or
+    # a missing bracket fall back to the window with the most real samples.
     /^PRESENT_INTERVAL:/ { pi_open = 1; next }
     pi_open && /^ present-interval / {
       pi_open = 0
       p = kv("p99"); c = kv("count") + 0
-      if (p != "" && c > best_c) { best_c = c; best_v = ns(p); best_src = (comp ? "compositor" : "desktop") }
+      if (p == "") next
+      if (c > best_c) { best_c = c; best_v = ns(p); best_src = (comp ? "compositor" : "desktop") }
+      if (cur_epoch > 0) {
+        lo = cur_epoch - cur_win
+        if (lo < t0 - tol) lo = t0 - tol
+        hi = cur_epoch
+        if (hi > t1 + tol) hi = t1 + tol
+        ov = hi - lo
+        if (ov > ov_best) { ov_best = ov; ov_c = c; ov_v = ns(p); ov_src = (comp ? "compositor" : "desktop") }
+      }
       next
     }
     pi_open && NF { pi_open = 0 }
@@ -142,8 +175,13 @@ metrics() { # dir outfile
     END {
       close_phase()
       ok = (idn >= min && dsn >= min && sfn >= min) ? 1 : 0
-      if (best_c >= min) printf "present_p99_ns=%d\n", best_v; else print "present_p99_ns=NA"
-      printf "present_count=%d\npresent_source=%s\n", best_c, (best_c > 0 ? best_src : "none")
+      if (t0 ~ /^[0-9]+$/ && t1 ~ /^[0-9]+$/ && seen_epoch) {
+        rule = "overlap"; pc = ov_c + 0; pv = ov_v; psrc = ov_src
+      } else {
+        rule = "max-samples"; pc = best_c + 0; pv = best_v; psrc = best_src
+      }
+      if (pc >= min && pv != "") printf "present_p99_ns=%d\n", pv; else print "present_p99_ns=NA"
+      printf "present_count=%d\npresent_source=%s\npresent_window=%s\n", pc, (pc > 0 ? psrc : "none"), rule
       if (ok) printf "input_dispatch_p99_ns=%d\ndispatch_scene_p99_ns=%d\nscene_flip_p99_ns=%d\nphase_sum_p99_ns=%d\n", id, ds, sf, id + ds + sf
       else print "input_dispatch_p99_ns=NA\ndispatch_scene_p99_ns=NA\nscene_flip_p99_ns=NA\nphase_sum_p99_ns=NA"
       printf "phase_ok=%d\ninput_dispatch_count=%d\ndispatch_scene_count=%d\nscene_flip_count=%d\npss_kb=%d\n", ok, idn + 0, dsn + 0, sfn + 0, pss + 0
@@ -282,8 +320,9 @@ validate() { # dir label
     rm -f "$tmp"; fail compositor-motion-low; return 1
   fi
   mv "$tmp" "$dir/metrics.txt"
-  printf 'elapsed_ms=%s motions=%s reversals=%s sweeps=%s inject=[%s,%s] bracket=ok xtest_rc=0 dirty_commit=0 compositor_motions=%s phase_ok=%s\n' \
-    "$xt" "$motions" "$rev" "$sweeps" "$istart" "$iend" "$cm" "$(gval "$dir/metrics.txt" phase_ok)"
+  printf 'elapsed_ms=%s motions=%s reversals=%s sweeps=%s inject=[%s,%s] bracket=ok xtest_rc=0 dirty_commit=0 compositor_motions=%s phase_ok=%s present_window=%s\n' \
+    "$xt" "$motions" "$rev" "$sweeps" "$istart" "$iend" "$cm" "$(gval "$dir/metrics.txt" phase_ok)" \
+    "$(gval "$dir/metrics.txt" present_window)"
 }
 
 # Move a failed attempt (dir plus its .valid/.stdout/.stderr siblings) under OUT/rejected/.

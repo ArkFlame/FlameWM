@@ -110,11 +110,12 @@ pub fn report_window() -> String {
 
     let mut out = String::from("FLAMEWM_PROFILE_SUMMARY\n");
     out.push_str(&format!(
-        "PROCESS name={} cpu_total={} cpu_pct={:.1} window={}\n",
+        "PROCESS name={} cpu_total={} cpu_pct={:.1} window={} epoch_ms={}\n",
         process_name(),
         fmt_ms(proc_cpu_ns),
         proc_pct,
         fmt_ms(proc_wall_ns),
+        crate::now_epoch_ms(),
     ));
     if let Some(smaps) = smaps_rollup_kb() {
         out.push_str(&format!(

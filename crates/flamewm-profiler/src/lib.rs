@@ -37,6 +37,13 @@ pub(crate) fn now_mono_ns() -> u64 {
     clock_ns(rustix::time::ClockId::Monotonic)
 }
 
+/// Milliseconds since the UNIX epoch (CLOCK_REALTIME). A report is rendered when its
+/// window closes, so this is the window's END instant, matching the compositor tick
+/// convention where `epoch_ms=` stamps the end of a one-second window.
+pub(crate) fn now_epoch_ms() -> u64 {
+    clock_ns(rustix::time::ClockId::Realtime) / 1_000_000
+}
+
 /// Nearest-rank percentile over a sorted slice. Shared by the present-interval
 /// and phase-latency rings so both use the same definition; empty means no
 /// sample, so all percentiles are zero.
@@ -108,6 +115,19 @@ pub fn profile_interval_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_ms_tracks_std_realtime() {
+        let std_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_millis() as u64;
+        let ours = now_epoch_ms();
+        assert!(
+            ours.abs_diff(std_ms) < 2_000,
+            "now_epoch_ms={ours} std_realtime_ms={std_ms}"
+        );
+    }
 
     #[test]
     fn thread_cpu_clock_does_not_advance_while_sleeping() {
