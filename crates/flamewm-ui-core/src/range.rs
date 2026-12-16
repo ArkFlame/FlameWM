@@ -12,12 +12,16 @@ pub struct RangeSpec {
 impl RangeSpec {
     #[must_use]
     pub fn new(min: f32, max: f32, step: f32, value: f32) -> Self {
+        // `f32::clamp` panics on a NaN bound: a NaN bound degrades to 0 / the other bound, and a NaN
+        // value to the low bound, so a bad settings or layout number cannot take the UI down.
+        let min = if min.is_nan() { 0.0 } else { min };
+        let max = if max.is_nan() { min } else { max };
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
         let mut spec = Self {
             min: lo,
             max: hi,
             step: step.max(0.0),
-            value,
+            value: if value.is_nan() { lo } else { value },
         };
         spec.value = spec.clamp_value(value);
         spec

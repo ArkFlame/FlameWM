@@ -153,8 +153,8 @@ pub fn slider_value_from_pointer(
     if track_length <= 0 || low == high {
         return low;
     }
-    let offset = (pointer - track_start).clamp(0, track_length);
-    low + ((i64::from(high - low) * i64::from(offset)) / i64::from(track_length)) as i32
+    let offset = (i64::from(pointer) - i64::from(track_start)).clamp(0, i64::from(track_length));
+    (i64::from(low) + (i64::from(high) - i64::from(low)) * offset / i64::from(track_length)) as i32
 }
 
 #[cfg(test)]
