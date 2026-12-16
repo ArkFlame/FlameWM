@@ -250,3 +250,9 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 20)
 - X11 suspend does not lock first (Wayland holds a delay inhibitor, X11 has none); lock UI PAM attempt has no deadline (`flamewm-lock/src/pam.rs:165`, Authenticating forever); Wayland has no idle-to-lock or manual lock (`session_lock.rs:368`); X11 idle ignores fullscreen video/GameMode and counts synthetic input.
 - Wayland hot-unplug of the primary output: phantom primary, windows/layers stay on it (scout s83 capsule 1, log `mxqlkork-72e808`); terminal: replies Vec unbounded, `xdg-open` without `--` (`links.rs:119`).
+
+### Cohort 21
+- `df53d7bf7` image-core: themed SVG parse (`from_data`) no longer resolves `<image href>` from disk (nested path already refused).
+### Queue add (cohort 21)
+- image-core SVG: no node cap/time budget for parse+raster (50k translucent full-canvas elements at 4096 px).
+- DRM (s84, log `mxqls326-366166`): resume with zero surfaces takes the kept-fd path and reports ok with a black screen (`drm/events.rs:330-357`, `resume.rs:22`; fix: rescan when surfaces empty); EACCES/ENOSPC commit errors respend the retry budget forever (~125 log lines/s then watchdog abort; `commit_errno.rs:78`, `mod.rs:2955-2966`).
