@@ -135,7 +135,8 @@ pub(super) fn activation_assignments(
                 environment.get(*key).or_else(|| inherited.get(*key))
             };
             value
-                .filter(|value| !value.is_empty())
+                // The registry is line-oriented: a value with a newline would forge extra assignments.
+                .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
                 .map(|value| format!("{key}={value}"))
         })
         .collect()
