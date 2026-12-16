@@ -275,6 +275,10 @@ impl Requester {
         if Instant::now() >= deadline {
             return Ok(None);
         }
+        // A timed-out read leaves its answer in flight; that late `SelectionNotify` must not be
+        // accepted as this request's answer, or every later read is one generation behind. Clear
+        // the shared property and drop anything already queued for this window first.
+        self.discard_stale_answer()?;
         self.conn
             .convert_selection(self.window, selection, target, self.data, CURRENT_TIME)
             .map_err(err)?;
@@ -414,6 +418,18 @@ impl Requester {
                 data.clear();
             }
         }
+    }
+
+    /// Clears any answer left over from an earlier read that timed out or was refused: the shared
+    /// data property is deleted and everything already queued on this connection is dropped, so a
+    /// late `SelectionNotify` for this window cannot be taken for the next request's answer. The
+    /// drain is non-blocking; events still in flight reach the next request's own wait instead.
+    fn discard_stale_answer(&self) -> Result<(), String> {
+        self.conn
+            .delete_property(self.window, self.data)
+            .map_err(err)?;
+        while self.conn.poll_for_event().map_err(err)?.is_some() {}
+        Ok(())
     }
 
     /// Deletes the data property, so an owner waiting for its deletion (ICCCM INCR) is released.

@@ -215,12 +215,16 @@ fn run(display: Option<&str>) -> Result<(), String> {
             Action::Reserve => {
                 if let Some(text) = state.history.iter().next().filter(|_| state.live) {
                     // Same owner as `Clipboard::set_text`, but keeps the window id for the echo above.
-                    match owner::spawn_owned(
+                    match owner::reserve_owned(
                         clipboard.display.clone(),
                         "CLIPBOARD",
                         codec::text_payloads(text),
                     ) {
-                        Ok(window) => state.own = Some(window),
+                        Ok(Some(window)) => state.own = Some(window),
+                        // A newer copy is already owned: the re-serve is not needed, and the
+                        // state stays exactly as a failed verification left it (no window,
+                        // history and `live` untouched).
+                        Ok(None) => {}
                         Err(error) => {
                             eprintln!("flamewm: clipboard keeper could not re-serve text: {error}");
                         }

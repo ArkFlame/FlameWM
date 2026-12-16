@@ -47,23 +47,39 @@ pub(crate) fn spawn(
     selection: &'static str,
     payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
 ) -> Result<(), String> {
-    spawn_owned(display, selection, payloads).map(|_| ())
+    spawn_inner(display, selection, payloads, false).map(|_| ())
 }
 
-/// Like [`spawn`], but returns the owner window id so the caller can recognise its own
-/// `XFixes` notification for the selection it just took.
-pub(crate) fn spawn_owned(
+/// Takes `selection` only when nobody owns it again and returns the owner window id, so the
+/// caller can recognise its own `XFixes` notification for the selection it just took. `Ok(None)`
+/// means a newer owner is already in place, so the caller's re-serve was skipped instead of
+/// displacing that owner's copy.
+pub(crate) fn reserve_owned(
     display: Option<String>,
     selection: &'static str,
     payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
-) -> Result<u32, String> {
+) -> Result<Option<u32>, String> {
+    spawn_inner(display, selection, payloads, true)
+}
+
+fn spawn_inner(
+    display: Option<String>,
+    selection: &'static str,
+    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
+    only_if_unowned: bool,
+) -> Result<Option<u32>, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("flamewm-clipboard-owner".into())
         .spawn(move || {
             // Report a post-readiness failure once: no caller remains to see it.
-            if let Err(error) = run(display.as_deref(), selection, payloads, &ready_tx)
-                && ready_tx.send(Err(error.clone())).is_err()
+            if let Err(error) = run(
+                display.as_deref(),
+                selection,
+                payloads,
+                only_if_unowned,
+                &ready_tx,
+            ) && ready_tx.send(Err(error.clone())).is_err()
             {
                 eprintln!("flamewm: clipboard owner stopped: {error}");
             }
@@ -83,7 +99,7 @@ pub(crate) fn serve(
 ) -> Result<(), String> {
     // `run` reports readiness on this channel; nobody waits here, so keep the receiver alive.
     let (ready_tx, _ready_rx) = mpsc::channel();
-    run(display, selection, payloads, &ready_tx)
+    run(display, selection, payloads, false, &ready_tx)
 }
 
 /// Helper window for selection traffic: input-only, with `PropertyNotify` for ICCCM INCR.
@@ -143,7 +159,8 @@ fn run(
     display: Option<&str>,
     selection_name: &'static str,
     payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
-    ready: &mpsc::Sender<Result<u32, String>>,
+    only_if_unowned: bool,
+    ready: &mpsc::Sender<Result<Option<u32>, String>>,
 ) -> Result<(), String> {
     let (conn, screen) = x11rb::connect(display).map_err(err)?;
     let mut names = vec![
@@ -171,6 +188,21 @@ fn run(
         Some(Event::PropertyNotify(note)) => note.time,
         _ => return Err("clipboard owner setup timed out".to_owned()),
     };
+    // The keeper re-serves text after an owner vanished, but the user may have copied again in
+    // the meantime. Claiming now would displace that newer copy, so check immediately before the
+    // claim and report "not needed" when anyone already owns the selection.
+    if only_if_unowned
+        && conn
+            .get_selection_owner(selection)
+            .map_err(err)?
+            .reply()
+            .map_err(err)?
+            .owner
+            != NONE
+    {
+        ready.send(Ok(None)).map_err(err)?;
+        return Ok(());
+    }
     conn.set_selection_owner(window, selection, owner_time)
         .map_err(err)?
         .check()
@@ -185,7 +217,7 @@ fn run(
     if owner != window {
         return Err(format!("another client kept {selection_name}"));
     }
-    ready.send(Ok(window)).map_err(err)?;
+    ready.send(Ok(Some(window))).map_err(err)?;
 
     let served = Served {
         targets: atoms[1],
