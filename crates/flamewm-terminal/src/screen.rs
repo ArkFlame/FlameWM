@@ -394,10 +394,12 @@ impl Screen {
             let blank = Cell::blank(Color::Default);
             for line in &mut self.primary {
                 line.resize(cols, blank);
+                repair_wide_at(line, cols);
             }
             if self.alt_active {
                 for line in &mut self.alt {
                     line.resize(cols, blank);
+                    repair_wide_at(line, cols);
                 }
             }
         }
@@ -435,6 +437,7 @@ impl Screen {
                         };
                         let mut line = history.cells().into_owned();
                         line.resize(cols, Cell::blank(Color::Default));
+                        repair_wide_at(&mut line, cols);
                         pulled.push(line);
                     }
                 }
@@ -607,6 +610,9 @@ impl Screen {
         }
         let line = self.row_mut(row);
         line[from..to].fill(blank);
+        // The erase cut the line at both ends: a wide glyph split there lost one of its two cells.
+        repair_wide_at(line, from);
+        repair_wide_at(line, to);
     }
 
     fn erase_lines(&mut self, from: usize, to: usize) {
@@ -834,6 +840,27 @@ impl Screen {
             (self.row, self.col)
         };
         format!("\x1b[{};{}R", row + 1, col + 1)
+    }
+}
+
+/// Repairs a double-width pair cut at `boundary`, the seam between cells `boundary - 1` and `boundary`: a WIDE
+/// lead whose SPACER is gone, or a SPACER whose lead is gone, becomes blank with its background kept, exactly as
+/// the write paths blank the orphan half. Only the two cells the seam separates are read, so a line without a
+/// wide glyph there is left untouched.
+fn repair_wide_at(line: &mut Line, boundary: usize) {
+    let boundary = boundary.min(line.len());
+    let lead = boundary.saturating_sub(1);
+    if boundary > 0
+        && line[lead].attrs & attr::WIDE != 0
+        && (boundary == line.len() || line[boundary].attrs & attr::SPACER == 0)
+    {
+        line[lead] = Cell::blank(line[lead].bg);
+    }
+    if boundary < line.len()
+        && line[boundary].attrs & attr::SPACER != 0
+        && (boundary == 0 || line[boundary - 1].attrs & attr::WIDE == 0)
+    {
+        line[boundary] = Cell::blank(line[boundary].bg);
     }
 }
 
@@ -1075,6 +1102,8 @@ impl Perform for Screen {
                 let line = self.row_mut(row);
                 line.drain(col..col + count);
                 line.resize(cols, blank);
+                // Everything after the cursor moved left, so only the cut at the cursor can split a pair.
+                repair_wide_at(line, col);
             }
             (None, [], b'@') => {
                 // Insert `count` blanks at the cursor with one move: shift the kept tail right, then fill the gap.
@@ -1084,6 +1113,10 @@ impl Perform for Screen {
                 let line = self.row_mut(row);
                 line.copy_within(col..cols - count, col + count);
                 line[col..col + count].fill(blank);
+                // The shifted tail keeps its internal pairs; the two new cuts and the clipped right edge can split one.
+                repair_wide_at(line, col);
+                repair_wide_at(line, col + count);
+                repair_wide_at(line, cols);
             }
             (None, [], b'S') => self.scroll_up(n1(0)),
             (None, [], b'T') => self.scroll_down(n1(0)),
