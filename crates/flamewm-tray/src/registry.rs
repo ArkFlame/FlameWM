@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{ItemKey, ItemProps};
+use crate::item::{ItemKey, ItemProps, valid_service};
 
 /// Hard cap on registered items; registrations beyond it are refused, not evicted.
 pub const MAX_ITEMS: usize = 64;
@@ -29,6 +29,8 @@ pub enum RegistryError {
     Full,
     /// The calling connection already holds [`MAX_ITEMS_PER_SENDER`] items.
     SenderFull,
+    /// The host name is not a plausible D-Bus bus name or exceeds 255 bytes.
+    InvalidName,
 }
 
 #[derive(Debug, Default)]
@@ -155,6 +157,9 @@ impl Registry {
     pub fn add_host(&mut self, name: &str) -> Result<Registration, RegistryError> {
         if self.hosts.contains(name) {
             return Ok(Registration::Known);
+        }
+        if !valid_service(name) {
+            return Err(RegistryError::InvalidName);
         }
         if self.hosts.len() >= MAX_HOSTS {
             return Err(RegistryError::Full);

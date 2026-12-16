@@ -11,7 +11,7 @@ use flamewm_dbus_reactor::{
 
 use crate::icon_cache::{IconCache, IconCacheKey};
 use crate::item::{ITEM_INTERFACE, IconPixmap, ItemKey, ItemProps, PropValue, parse_registration};
-use crate::menu::{MenuNode, MenuValue};
+use crate::menu::{MenuNode, MenuValue, truncate_on_boundary};
 use crate::registry::{Registration, Registry};
 
 pub const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
@@ -28,6 +28,8 @@ const MAX_PENDING: usize = 256;
 /// Bounds on one `IconPixmap` property: entries per item and bytes per entry.
 const MAX_PIXMAPS: usize = 8;
 const MAX_PIXMAP_BYTES: usize = 256 * 256 * 4;
+/// Byte cap on decoded item `Title`/`ToolTip` text, so repeated revisions stay cheap to clone.
+const MAX_ITEM_TEXT_BYTES: usize = 8192;
 /// `com.canonical.dbusmenu`, the interface an item's `Menu` object path serves.
 const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 /// Nesting bound while decoding a `GetLayout` reply; `parse_layout` applies the display bound.
@@ -373,7 +375,9 @@ impl WatcherState {
             Ok(Registration::Added) => emit(pump, "StatusNotifierHostRegistered", None),
             Ok(Registration::Known) => {}
             Err(_) => {
-                eprintln!("flamewm-tray: skip StatusNotifierHost {argument}: host registry full");
+                eprintln!(
+                    "flamewm-tray: skip StatusNotifierHost {argument}: host registry full or invalid name"
+                );
                 return MessageDisposition::Unhandled;
             }
         }
@@ -746,10 +750,15 @@ fn prop_value(name: &str, item: &MessageItem) -> PropValue {
     let item = unwrap_variant(item);
     match (name, item) {
         ("ToolTip", MessageItem::Struct(fields)) => PropValue::Tooltip(match fields.get(2) {
-            Some(MessageItem::Str(title)) => title.clone(),
+            Some(MessageItem::Str(title)) => {
+                truncate_on_boundary(title, MAX_ITEM_TEXT_BYTES).to_owned()
+            }
             _ => String::new(),
         }),
         ("IconPixmap", MessageItem::Array(array)) => PropValue::Pixmaps(pixmaps(array)),
+        ("Title", MessageItem::Str(value)) => {
+            PropValue::Str(truncate_on_boundary(value, MAX_ITEM_TEXT_BYTES).to_owned())
+        }
         (_, MessageItem::Str(value)) => PropValue::Str(value.clone()),
         (_, MessageItem::ObjectPath(path)) => PropValue::Str(path.to_string()),
         (_, MessageItem::Bool(value)) => PropValue::Bool(*value),

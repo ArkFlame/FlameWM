@@ -90,7 +90,7 @@ pub fn parse_registration(
     }
 }
 
-fn valid_service(service: &str) -> bool {
+pub(crate) fn valid_service(service: &str) -> bool {
     if service.len() > MAX_NAME_BYTES {
         return false;
     }

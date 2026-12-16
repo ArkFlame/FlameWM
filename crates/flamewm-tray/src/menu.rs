@@ -4,6 +4,20 @@ use std::collections::BTreeMap;
 
 pub const MAX_MENU_DEPTH: usize = 8;
 pub const MAX_MENU_ENTRIES: usize = 256;
+/// Byte cap on one menu label, so repeated layout revisions stay cheap to clone.
+const MAX_LABEL_BYTES: usize = 1024;
+
+/// The longest prefix of `text` that is at most `max_bytes` and ends on a character boundary.
+pub(crate) fn truncate_on_boundary(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuValue {
@@ -126,6 +140,7 @@ pub fn top_level_rows(entries: &[MenuEntry]) -> Vec<TrayMenuRow> {
 /// dbusmenu mnemonics: a single `_` marks the next character and is dropped; `__` is a literal `_`.
 #[must_use]
 pub fn clean_label(raw: &str) -> String {
+    let raw = truncate_on_boundary(raw, MAX_LABEL_BYTES);
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
