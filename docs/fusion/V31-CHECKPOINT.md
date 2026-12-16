@@ -308,3 +308,11 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - imageviewer: 100 MP PNG decoded at natural size (~381 MiB) for a 4096-edge view (`decode.rs:365`, `image-core lib.rs:336`; fix: `decode_rgba_fit` with a source budget); animated GIF/WebP frozen at frame 1.
 - lock X11: synthetic `KeyPress` from `XSendEvent` is decoded (deliberate per code comment; lockout primitive); no `PR_SET_DUMPABLE(0)` in lock; >1024-byte passphrase truncated silently.
 - audio popup: level above the raise-max cap shows "150%" while thumb is at 100 and one step drops 50 points (`projection/audio.rs:155`, `system.rs:31`); endpoints list has no byte budget either.
+
+### Cohort 29
+- `d13200b0b` desktop-core: rename refuses the reserved scratch prefixes (`is_temporary_name` now `pub(crate)`); a renamed file vanished from the desktop and layout.
+### Queue add (cohort 29; logs s105 `mxqn46mz-e1722a`, s107 `mxqnas44-813935`, s108 `mxqnb2ny-484015`, s109 `mxqnb653-216c58`)
+- terminal: wide emoji widths missing from `char_width`; combining marks/ZWJ dropped (`screen/charset.rs:7`, `screen.rs:631`, copy `selection.rs:166`); OSC 52/8/7 not implemented (safe by absence).
+- desktop: inotify drain on the desktop dir has no per-turn budget (`desktop/main.rs:1074`; `downloads.rs` bounds at 256 events/4 ms); dropped `.desktop` launcher trust (exec bit) check; rename also trims spaces silently.
+- render-compiler (build-time only): selector-list expansion across nested rules has no cumulative cap (`css.rs:117`); utility class specificity loses to compound selectors.
+- scripts: clean sweep; only `flamewm-wayland-session:929` unquoted `${LOG_FILE:+--log ...}` (INFO).
