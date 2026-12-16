@@ -158,7 +158,9 @@ pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>)
         Undo::Moved { from, to } => {
             // A merged move empties and removes its source folder; put the folder back first.
             if let Some(parent) = from.parent() { let _ = fs::create_dir_all(parent); }
-            rename_into(to, from, false)
+            // An undo of a cross-device move needs the copy-then-remove path; move_publish
+            // stays a plain no-replace rename unless the rename reports EXDEV.
+            move_publish(to, from, false, &CancellationToken::new(), &mut |_| {})
         }
         Undo::Created { path } => fs::remove_dir(path),
         Undo::Trashed { original, stored, info } => {
@@ -173,7 +175,10 @@ pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>)
 /// Re-applies an undone entry. Returns the entry to keep on the undo stack (a trashed item gets a new Trash record).
 pub fn redo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<Undo> {
     match entry {
-        Undo::Moved { from, to } => rename_into(from, to, false).map(|()| entry.clone()),
+        Undo::Moved { from, to } => {
+            // Same EXDEV fallback as undo: a redo may also cross devices.
+            move_publish(from, to, false, &CancellationToken::new(), &mut |_| {}).map(|()| entry.clone())
+        }
         Undo::Created { path } => fs::create_dir(path).map(|()| entry.clone()),
         Undo::Trashed { original, .. } => trash(original),
         Undo::Copied { from, to } => {
