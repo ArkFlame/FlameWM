@@ -554,6 +554,11 @@ impl SurfaceRuntime {
         self.mark_dirty(surface, flamewm_render_core::SurfaceDamage::Full)
     }
 
+    /// Re-latch one Full frame per stale translucent window backdrop, at the game-mode exit edge.
+    pub fn resume_stale_backdrops(&mut self) {
+        self.controller.resume_stale_backdrops();
+    }
+
     /// Damage for one surface: document latch peek (no consume).
     pub fn peek_damage(
         &self,

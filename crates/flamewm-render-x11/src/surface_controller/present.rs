@@ -59,6 +59,23 @@ impl PresentCycle {
 }
 
 impl SurfaceController {
+    /// Re-latches one Full frame for every surface whose live window backdrop stayed stale while
+    /// game mode paused capture. The paused paint path leaves `stale` set without repainting, and
+    /// `redraw_if_dirty` skips clean surfaces, so the exit edge needs this explicit damage: without
+    /// it translucent windows keep their pre-game backdrop until unrelated damage arrives.
+    pub fn resume_stale_backdrops(&mut self) {
+        for instance in self.surfaces.values_mut() {
+            if instance
+                .app
+                .window_backdrop
+                .as_ref()
+                .is_some_and(|state| state.stale)
+            {
+                instance.app.mark_dirty(SurfaceDamage::Full);
+            }
+        }
+    }
+
     pub fn redraw(&mut self, id: SurfaceId) -> Result<(), String> {
         let _guard = flamewm_profiler::start("render.present");
         let flight = self.slides.kind(id.get());

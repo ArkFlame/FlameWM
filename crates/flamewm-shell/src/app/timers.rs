@@ -277,6 +277,12 @@ impl ShellLoop {
         if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
             self.clock_settings_key = None;
             flamewm_ui_x11::set_live_backdrop_paused(self.game_mode.active());
+            if game_edge == flamewm_shell::game_mode::GameModeEdge::Exited {
+                // Game mode paused live capture while windows moved, leaving every window
+                // backdrop stale but its surface clean; `redraw_if_dirty` would skip them, so
+                // latch one Full frame per stale backdrop before this tick's `redraw_dirty`.
+                runtime.resume_stale_backdrops();
+            }
             // Close an already-open tray menu here, on the edge tick itself (E354):
             // a `?` return below (or the startup tick's `?`) would otherwise skip
             // `tick_tray`'s gated close, and the edge also gates off the clock,
