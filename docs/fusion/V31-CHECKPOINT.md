@@ -295,3 +295,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - Finder: persisted index/frecency written 0644 without fsync (`index.rs:716-741`, `quick.rs:493`); cache saved only after first walk; no mount filter for the walk.
 - screenshot `capture.rs:419` `from_x11` lacks `bounded_frame_len` (reply already resident, low value).
 - GameMode: `classify` zeroes fullscreen verdict while locked/seat inactive (`resource_policy.rs:279`), flapping game mode on lock; session wrapper 25 s readiness gate can pre-empt slow-init diagnosis (`scripts/flamewm-wayland-session:1710`).
+
+### Queue add (cohort 27 scouts, no code change; logs s99 `mxqmoxis-e2770c`, s101 `mxqmtrb3-b39b1c`, s102 `mxqmtso4-7a860c`)
+- notifications: a replacement without image hint drops the prior icon; `CloseNotification`/`replaces_id` are sender-scoped yet a refused close replies success (`notifications.rs:923-939`, `:801`; product/security call).
+- wm-wayland cadence: every pointer motion over an empty desktop costs a full composite + flip (~60/s at 4K) because the hardware cursor-plane move is opt-in (`state/redraw.rs:734-801`, `drm/cursor_plane.rs:294`); fully occluded outputs still composite (capsule 1, needs hardware proof). Both need runtime validation.
+- Duplication audit: XDG-dir resolution (4 fallback policies) and atomic text write (4 real reimplementations: assistant-core `store.rs:433`, `session_app_compat.rs:39`, `launcher.rs:47`, `display_order.rs:59`) are not mechanical dedupes; owner would be `flamewm-api::paths` / `safe_config`. Human-size has no duplication.
