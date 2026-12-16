@@ -1,6 +1,7 @@
 use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use crate::client::FrameMap;
+/// Most override-redirect popups re-raised above a frame per focus change. const MAX_RESTACKED_POPUPS: usize = 128;
 
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn scan_existing(&mut self) -> Result<(), ReplyOrIdError> {
@@ -221,7 +222,9 @@ impl<C: Connection> Wm<'_, C> {
                 && other_state.visible_on(self.current_workspace)
         });
         // Popups sit directly above the raised frame and below the docks restacked after them.
-        for popup in &self.popup_windows {
+        // Bounded: a client mapping thousands of override-redirect windows must not multiply into
+        // thousands of requests per focus; popups past the bound were stacked above at map time.
+        for popup in self.popup_windows.iter().take(MAX_RESTACKED_POPUPS) {
             self.conn
                 .configure_window(*popup, &dock_above_frame_aux(frame))?;
         }
