@@ -337,3 +337,11 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - xdg-activation accepts any token with a serial (`protocols/compat.rs:49-60,182-210`): focus steal without input; needs an issued-serial ring.
 - No per-client layer-surface cap (`handlers.rs:1473`, O(M^2) arrange); popup grab also survives root unmap (`had_buffer -> !has_buffer`).
 - settings (flamewm-platform `settings/`): unknown `hotkey.<action>` from a newer version quarantines the whole file (`snapshot_parse.rs:92`, `product_validate.rs:321`); shortcut normalize does not canonicalize modifier order/aliases, so duplicates slip through (`shortcuts.rs:570-601`); no keysym validation.
+
+### Cohort 33
+- `559eaabc1` wm-wayland `select_clipboard_history`: offers all text mimes (only `text/plain;charset=utf-8` before).
+- assistant `osd_host.rs`: failed child is killed and reaped via `retiring`; `retiring` bounded at 4 (older killed).
+### Queue add (cohort 33; logs s117 `mxqoemmc-38e1e2`, s118 `mxqoemuw-7e7dd1`)
+- assistant OSD parent writes block (`writeln!` on a blocking pipe, ~3,400 stalled syncs fill 64 KiB); unbounded `.lines()` readers on both ends.
+- clipboard history previews keep control/bidi chars (`protocols/clipboard.rs:63-74`); history text not wiped on clear/eviction.
+- quick-control parent `send` does not enforce `MAX_LINE_LEN` before encode (latent, > PIPE_BUF).
