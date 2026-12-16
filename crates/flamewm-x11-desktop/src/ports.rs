@@ -361,15 +361,24 @@ impl SessionPort for X11Desktop {
             SessionAction::Reboot => ("systemctl", &["reboot"]),
             SessionAction::Shutdown => ("systemctl", &["poweroff"]),
         };
-        Command::new(program)
+        // Never block the single desktop thread while logind authorizes the action: a successful
+        // spawn reports dispatch, not completion of the power transition.
+        let mut child = Command::new(program)
             .args(args)
-            .status()
-            .map_err(FlameError::io)?
-            .success()
-            .then_some(())
-            .ok_or_else(|| {
-                FlameError::new(ErrorCode::PermissionDenied, "session action command failed")
-            })
+            .spawn()
+            .map_err(FlameError::io)?;
+        // Reap the child on a detached thread so no zombie outlives the action. A refused thread
+        // only leaves that zombie behind, which does not fail the action.
+        let _ = std::thread::Builder::new()
+            .name("flamewm-power-reaper".into())
+            .spawn(move || match child.wait() {
+                Ok(status) if !status.success() => {
+                    eprintln!("flamewm: session action exited with {status}");
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("flamewm: session action wait failed: {error}"),
+            });
+        Ok(())
     }
 }
 
