@@ -221,3 +221,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - `9dfeca159` wm-wayland: last keyboard unplugged releases every held key through the normal input path (no shortcuts) and drops pending swallows.
 ### Queue add (cohort 16b)
 - wm-wayland: DnD grab is not released when the drag source client dies mid-drag (smithay grab stays until the next click; `dnd_grab.rs:187` unwrap on create_object); Escape binding fires under shortcut inhibition (`keyboard.rs:535-615`); inhibitor cache not cleared on session lock; `keyboardLayout` is startup-only (no live change, no control-protocol member).
+
+### Cohort 17
+- `5c5b7c0d6` task-manager: session leader and process-group leader refused (rustix getsid/getpgrp, verified in rustix 1.1.6 `process/id.rs`).
+- settings: assistant child reaped on a waiter thread; `xdg-open` bounded at 30 s with kill, stdout/stdin nulled (a hung opener no longer pins `pending_open`).
+### Queue add (cohort 17)
+- settings-core `xdg_startup.rs`: autostart `Exec=`/`Name=` written unescaped (spec requires quoting and `%%`); explorer has the spec tokenizer (private to that crate). Startup page shows only 8 entries with no "N more" row.
+- task-manager: external renice is not pidfd pinned; relative nice (F7/F8) uses a stale snapshot base so key repeat collapses to one step; discovery latency up to 4 s (RefreshNow does not force discovery).
