@@ -96,16 +96,31 @@ pub struct NetworkPopoverView {
     pub secret_masked: bool,
 }
 
-fn row_label(access_point: &NetworkAccessPointSnapshot) -> &str {
+fn row_label(access_point: &NetworkAccessPointSnapshot) -> String {
     label_or_hidden(&access_point.ssid)
 }
 
-fn label_or_hidden(label: &str) -> &str {
+/// Display-only SSID label. Control characters and Unicode bidi controls are
+/// replaced with U+FFFD so a hostile SSID cannot split or reorder a row. The
+/// raw `ssid_bytes` identity used for profile matching is never touched.
+fn label_or_hidden(label: &str) -> String {
     if label.is_empty() {
-        "Hidden network"
-    } else {
-        label
+        return "Hidden network".to_owned();
     }
+    let mut sanitized = String::with_capacity(label.len());
+    for character in label.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            sanitized.push('\u{FFFD}');
+        } else {
+            sanitized.push(character);
+        }
+    }
+    sanitized
 }
 
 fn visible_row(slot: usize, access_point: &NetworkAccessPointSnapshot) -> NetworkRowView {
@@ -113,7 +128,7 @@ fn visible_row(slot: usize, access_point: &NetworkAccessPointSnapshot) -> Networ
         slot,
         path: access_point.path.clone(),
         interface: access_point.interface.clone(),
-        label: row_label(access_point).to_owned(),
+        label: row_label(access_point),
         strength_percent: access_point.strength_percent.min(100),
         secured: access_point.secured,
         security: access_point.security,
@@ -170,7 +185,7 @@ pub fn project_visible_rows(
         .filter(|access_point| {
             flamewm_shell_core::status::NetworkQuery::matches_needle(
                 &needle,
-                row_label(access_point),
+                &row_label(access_point),
             )
         })
         .collect();
@@ -278,7 +293,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             slot: 0,
             path: network.active_access_point_path.clone(),
             interface: network.interface.clone(),
-            label: label_or_hidden(&network.label).to_owned(),
+            label: label_or_hidden(&network.label),
             strength_percent: network.strength_percent.min(100),
             secured: false,
             security: NetworkSecurity::Unknown,
@@ -381,6 +396,12 @@ pub fn system_action_for_path(
         // A stale row activation can arrive after this AP became the active one.
         // Connecting it again is redundant and may restart an otherwise healthy link.
         if is_connected_path(&snapshot.network, &access_point.path) {
+            return None;
+        }
+        // NetworkManager rejects an empty `802-11-wireless.ssid`, so activating a
+        // zero-length-SSID (hidden) AP could only fail silently forever. Mirror
+        // the other disabled rows: no action.
+        if access_point.ssid_bytes.is_empty() {
             return None;
         }
         if access_point.known {
