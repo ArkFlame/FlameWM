@@ -220,7 +220,7 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// best-effort basis so the rename entry is durable.
 ///
 /// An existing file whose bounded text already equals `text` is left untouched, so repeated saves
-/// of an unchanged value do not rewrite (and do not churn the inode or mtime). A file that is
+/// of an unchanged value do not rewrite (and do not churn the inode or mtime) once the file is private. A file that is
 /// missing, oversized or not UTF-8 falls through to the crash-safe path.
 ///
 /// `create_new` means a competing writer's temp is never reused and readers only ever observe a
@@ -237,7 +237,12 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
             "atomic write path must name a file",
         ));
     };
-    if matches!(read_text(path), Ok(current) if current == text) {
+    // A group- or world-accessible file is rewritten even when the text is unchanged: every file
+    // this writes is created 0600, and config files can hold secrets (API keys).
+    let private = fs::metadata(path).is_ok_and(|meta| {
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0
+    });
+    if private && matches!(read_text(path), Ok(current) if current == text) {
         return Ok(());
     }
     let parent = path
