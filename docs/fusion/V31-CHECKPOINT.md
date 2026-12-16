@@ -271,3 +271,5 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - Wi-Fi SSID display text sanitized at ingest via the Bluetooth helper (now `pub(crate)`); `ssid_bytes` identity untouched.
 ### Queue add (cohort 23, s91 log `mxqm7frj-28539e`)
 - NM: AP PropertiesChanged storm triggers a `GetAll` per signal on the shell thread (~1200 calls/min in a dense environment); device removal mid-connect leaves the attempt pending forever (`reply.rs:55-57,1124-1141`); connect failure reasons other than 5 credential ones show no error; airplane switch visual vs click derive from different state (`projection/network.rs:50-68`).
+- explorer `jobs.rs` `copy_tree_with`: each created directory fsynced (best effort) before a move-by-copy unlinks the source.
+- fileops queue (s90, log `mxqm7cyn-195783`): move-by-copy verification is totals-only (a file appended during the copy deletes a torn image); copy is a byte replay (sparse holes materialised, xattrs/ACL/owner dropped, no `copy_file_range`/reflink).
