@@ -164,6 +164,8 @@ pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>)
         }
         Undo::Created { path } => fs::remove_dir(path),
         Undo::Trashed { original, stored, info } => {
+            // The original folder may be gone since the trash; put it back first.
+            if let Some(parent) = original.parent() { let _ = fs::create_dir_all(parent); }
             rename_into(stored, original, false)?;
             let _ = fs::remove_file(info);
             Ok(())
