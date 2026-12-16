@@ -166,11 +166,23 @@ pub(super) fn cards_to_raise(stack: &[RootEntry]) -> Vec<Window> {
         .collect()
 }
 
+/// Cap on the atoms requested for a window atom list, in 32-bit units. Normal clients set
+/// at most a few `_NET_WM_WINDOW_TYPE` / `_NET_WM_STATE` atoms; a client-controlled
+/// multi-MB property must not be fetched on every Alt+Tab walk or snapshot turn.
+const MAX_WINDOW_TYPE_ATOMS: u32 = 64;
+
 impl<C: Connection> Wm<'_, C> {
     /// Reads a window's atom list for `name` (`_NET_WM_WINDOW_TYPE`, `_NET_WM_STATE`).
     fn window_atom_list(&self, window: Window, property: Atom) -> Vec<Atom> {
         self.conn
-            .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)
+            .get_property(
+                false,
+                window,
+                property,
+                AtomEnum::ANY,
+                0,
+                MAX_WINDOW_TYPE_ATOMS,
+            )
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map_or_else(Vec::new, |reply| {
