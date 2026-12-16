@@ -162,6 +162,8 @@ impl ShellLoop {
             self.start_selection.reset();
             self.start_session_highlight = None;
             self.start_session_painted = None;
+            // A previous session's launch failure must not be shown under a fresh list.
+            self.start_error = None;
             // A closed session's painted category must not let the reopen skip its
             // fill: clearing here (the session boundary `end_start_session` leads
             // to) makes the fresh projection repaint it.
