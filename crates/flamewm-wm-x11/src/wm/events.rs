@@ -1227,10 +1227,17 @@ impl<C: Connection> Wm<'_, C> {
         if event.type_ == self.atoms.net_request_frame_extents {
             return self.answer_frame_extents_request(event.window);
         }
+        // Root-only EWMH messages: any client can make the WM receive a message addressed to its own
+        // window (the WM selects StructureNotify on every client), so only the root form is honoured.
+        let on_root = event.window == self.screen().root;
         if event.type_ == self.atoms.net_current_desktop {
-            self.switch_workspace(data[0] as usize)?;
+            if on_root {
+                self.switch_workspace(data[0] as usize)?;
+            }
         } else if event.type_ == self.atoms.net_number_of_desktops {
-            self.set_workspace_count(data[0] as usize)?;
+            if on_root {
+                self.set_workspace_count(data[0] as usize)?;
+            }
         } else if event.type_ == self.atoms.net_wm_desktop {
             if self.clients.contains_key(&event.window) {
                 self.move_to_workspace(event.window, data[0] as usize)?;
