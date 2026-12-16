@@ -412,6 +412,20 @@ pub(super) fn parse_owner_changed(items: Vec<MessageItem>) -> Result<Incoming, F
     })
 }
 
+/// Property names [`parse_property_dict`] caches. An invalidation of one of them makes the cached
+/// value stale, so the caller must re-read the object instead of trusting the changed dict.
+const TRACKED_PROPERTIES: [&str; 9] = [
+    "NetworkingEnabled",
+    "WirelessEnabled",
+    "WirelessHardwareEnabled",
+    "PrimaryConnection",
+    "State",
+    "ActiveConnection",
+    "ActiveAccessPoint",
+    "LastScan",
+    "Interface",
+];
+
 pub(super) fn parse_properties_changed(
     items: Vec<MessageItem>,
     path: String,
@@ -422,9 +436,21 @@ pub(super) fn parse_properties_changed(
         ));
     }
     let _ = item_string(&items[0], "property interface")?;
+    // The invalidated array names properties whose new values the signal does not carry. Only a
+    // tracked name stales a cached value; the changed dict remains authoritative for the rest.
+    let invalidated = match items.get(2) {
+        Some(MessageItem::Array(names)) => names.iter().any(|name| {
+            matches!(
+                name,
+                MessageItem::Str(name) if TRACKED_PROPERTIES.contains(&name.as_str())
+            )
+        }),
+        _ => false,
+    };
     Ok(Incoming::PropertiesChanged {
         path,
         properties: parse_property_dict(Some(&items[1]))?,
+        invalidated,
     })
 }
 
@@ -694,7 +720,11 @@ impl NetworkManagerProvider {
                 }
                 Ok(())
             }
-            Incoming::PropertiesChanged { path, properties } => {
+            Incoming::PropertiesChanged {
+                path,
+                properties,
+                invalidated,
+            } => {
                 if !self.controller.is_available() {
                     // A matched root signal proves its sender owns the
                     // NetworkManager name, so confirm appearance exactly as
@@ -714,11 +744,22 @@ impl NetworkManagerProvider {
                 }
                 if path == NETWORK_MANAGER_ROOT {
                     self.apply_properties(properties);
+                    // An invalidated root property has no new value in this signal, so the cached
+                    // value is stale: reconcile re-reads the root with `GetAll`.
+                    if invalidated {
+                        self.reconcile_pending = true;
+                    }
                 } else if self.wifi_devices.contains_key(&path)
                     || path.starts_with("/org/freedesktop/NetworkManager/Devices/")
                 {
                     let generation = self.controller.generation();
-                    let refresh = device_signal_refresh(self.wifi_devices.get(&path), &properties);
+                    let mut refresh =
+                        device_signal_refresh(self.wifi_devices.get(&path), &properties);
+                    // An invalidated device property carries no new value; the device `GetAll`
+                    // reply re-reads the device and re-queues its wireless properties and AP list.
+                    if invalidated {
+                        refresh.device = true;
+                    }
                     let mut scan_advanced = false;
                     let mut interface_changed = false;
                     if let Some(device) = self.wifi_devices.get_mut(&path) {

@@ -229,6 +229,9 @@ enum Incoming {
     PropertiesChanged {
         path: String,
         properties: NetworkManagerProperties,
+        /// A tracked property was named in the signal's invalidated array, so its cached value is
+        /// stale even when the changed dict is empty; the caller must re-read the object.
+        invalidated: bool,
     },
     SecretAgent(SecretAgentCall),
     DeviceStateChanged {
