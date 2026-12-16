@@ -374,3 +374,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 39
 - `1456d3209` wallpaper decode opens O_NONBLOCK and fstats the handle; `577ebde57` locale preference honours `LC_ALL`; `1821a96ef`+`fa8ef91af` X11 focus restack bounded to 128 popups (the first commit mangled a comment/const line, repaired in the second).
 - Queue (s133 `mxqqqao7-9b53e3`, s134 `mxqqqbyt-dd4232`): terminal paste has no size cap before queueing and the write backlog cap is not a memory bound; scrollback has no byte budget and find rescans the whole history per output batch on the UI thread; X11 `_NET_CLOSE_WINDOW` from any client reaches `kill_client` for windows without WM_DELETE_WINDOW (X has no isolation, product call); wallpaper loader has no read deadline for hung mounts.
+
+### Cohort 40
+- conversion-core: `21f0eca30` ffmpeg operands use `file:` (names with `:`), VideoStrip uses `-map_metadata -1 -map_chapters -1 -c copy` (was ImageMagick `-strip`); `4c1a1cce9` AudioCompress outputs `.mp3` (was `.jpg`, always failed).
+- Queue (s136 `mxqr1q0b-50275c`): converters killed by pid only (no process group, orphaned delegates), `.flamewm-convert-*` temp files never swept after a hard kill, relative `-name` operands for magick/zip/unzip; polkit helper failure shows no reason, one attempt per prompt (s135 `mxqqv8r2-e117b0`, UX call).
