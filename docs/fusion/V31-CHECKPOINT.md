@@ -273,3 +273,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - NM: AP PropertiesChanged storm triggers a `GetAll` per signal on the shell thread (~1200 calls/min in a dense environment); device removal mid-connect leaves the attempt pending forever (`reply.rs:55-57,1124-1141`); connect failure reasons other than 5 credential ones show no error; airplane switch visual vs click derive from different state (`projection/network.rs:50-68`).
 - explorer `jobs.rs` `copy_tree_with`: each created directory fsynced (best effort) before a move-by-copy unlinks the source.
 - fileops queue (s90, log `mxqm7cyn-195783`): move-by-copy verification is totals-only (a file appended during the copy deletes a torn image); copy is a byte replay (sparse holes materialised, xattrs/ACL/owner dropped, no `copy_file_range`/reflink).
+
+### Cohort 24
+- `a3fadfaf8` XWayland `send_selection` serves kept clipboard text (X11 paste of retained text was empty).
+- Start: stale launch error cleared at fresh session open.
+### Queue add (cohort 24; logs `mxqmco76-14b32e`, `mxqmcizx-c897f9`)
+- XWayland: X-owned selection proxied to Wayland has no byte cap (smithay requests up to 0x1fffffff units, `handlers.rs:1804`); no deadline for a stalled Wayland source during an X11 paste (fd+source retained per retry).
+- Start: catalog never refreshed after open (`replace_applications` only from launcher open, `launcher_session.rs:48`; fix: refresh in `open_start_surface` or on dock revision); non-empty query projects via full-list copy though `slot_view` windows exist (`start_view.rs:477-491`).
