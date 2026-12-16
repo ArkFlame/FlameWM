@@ -109,7 +109,13 @@ pub fn entry_context_menu(is_trash: bool, convertible: bool) -> Vec<EntryMenuAct
 pub fn validate_rename_name(name: &str) -> FlameResult<String> {
     use std::path::Component;
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains(['/', '\0']) {
+    // A name in the reserved scratch namespace would be hidden from the desktop after the rename.
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\0'])
+        || crate::model::is_temporary_name(std::ffi::OsStr::new(trimmed))
+    {
         return Err(FlameError::new(
             ErrorCode::InvalidArgument,
             "invalid rename name",

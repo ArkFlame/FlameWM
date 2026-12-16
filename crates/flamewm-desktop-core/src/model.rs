@@ -23,7 +23,7 @@ const TEMP_PASTE_PREFIXES: [&str; 2] = [".flamewm-paste-", ".flamewm-moving-"];
 
 /// Any private in-progress file this crate or its callers publish by rename: converter output,
 /// paste copy, parked move source. Never a desktop icon.
-fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
     is_temporary_convert_name(name)
         || name
             .to_str()
