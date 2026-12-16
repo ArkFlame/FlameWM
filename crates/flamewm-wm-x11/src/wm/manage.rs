@@ -1,7 +1,9 @@
 use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use crate::client::FrameMap;
-/// Most override-redirect popups re-raised above a frame per focus change. const MAX_RESTACKED_POPUPS: usize = 128;
+
+/// Most override-redirect popups re-raised above a frame per focus change.
+const MAX_RESTACKED_POPUPS: usize = 128;
 
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn scan_existing(&mut self) -> Result<(), ReplyOrIdError> {
