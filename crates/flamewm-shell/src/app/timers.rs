@@ -791,11 +791,15 @@ impl ShellLoop {
             // Idle dock freshness: without this candidate the 5s-gated catalog revalidation in
             // `sync_dock` waits for the next unrelated tick, so pinned icons can stay stale
             // indefinitely on an idle desktop. One wake per interval while enabled+ready.
+            // Game mode suspends it like the weather and usage schedulers: no per-interval
+            // wake (and dir stat pass) behind a fullscreen game. The exit tick runs `sync_dock`
+            // before this publish, so a stale `catalog_checked` revalidates on that turn.
             self.dock_stage
                 .next_deadline(flamewm_shell::dock::dock_enabled(
                     self.settings_cache.as_ref(),
                 ))
-                .map(|at| at.max(now)),
+                .map(|at| at.max(now))
+                .filter(|_| !self.game_mode.active()),
             dock_bounce_deadline(
                 self.dock_bounce.map(|(_, bounce)| bounce),
                 self.dock_stage

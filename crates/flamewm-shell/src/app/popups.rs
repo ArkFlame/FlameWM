@@ -7,8 +7,6 @@ impl ShellLoop {
     /// (workspace change, menus, media open, outside release, geometry
     /// invalidation). Best-effort and nonfatal: the loop always survives.
     pub(crate) fn close_quick_control_nonfatal(&mut self) {
-        self.quick_audio_open = false;
-        self.quick_kind_open = None;
         let close = self.popup_session.active().and_then(|lease| {
             is_quick_popup_kind(&lease.kind).then_some(self.popup_session.close(lease.sequence))
         });
@@ -25,11 +23,23 @@ impl ShellLoop {
             }
             _ => self.quick_control.close(),
         };
-        if let Err(error) = result {
-            let message = error.to_string();
-            // NotRunning = no helper/harmless; log the rest as diagnostics.
-            if !message.contains("not running") {
-                eprintln!("flamewm-shell: quick-control close failed (nonfatal): {message}");
+        match result {
+            // The lease and helper surface are gone only now. Keeping the
+            // flags on error leaves the close path armed for a later retry.
+            Ok(()) => {
+                self.quick_audio_open = false;
+                self.quick_kind_open = None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                // NotRunning = no helper, nothing left to close: harmless, so the flags clear.
+                // Any other failure keeps them for a retry and is logged as a diagnostic.
+                if message.contains("not running") {
+                    self.quick_audio_open = false;
+                    self.quick_kind_open = None;
+                } else {
+                    eprintln!("flamewm-shell: quick-control close failed (nonfatal): {message}");
+                }
             }
         }
     }
