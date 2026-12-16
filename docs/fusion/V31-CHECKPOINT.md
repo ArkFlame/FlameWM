@@ -266,3 +266,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - clipboard keeper spawns unconditionally while docs say opt-in (`FLAMEWM_ENABLE_CLIPBOARD_HISTORY` read only by the Python helper); no purge on session lock (`event_loop.rs:80`, `keeper.rs:113-119`); duplicate detection newest-only, one clear drops all 20 entries.
 - x11 render (s89, log `mxqlxa2t-7ce181`): interactive resize repaints per motion event with a 238 KB fill `to_vec` each (`frame/chrome.rs:508`); `read_title` blocks two round trips per `_NET_WM_NAME` notify (`client_state.rs:520-538`); icon slot raster recomputed per paint.
 - control IPC (s88, log `mxqlx44b-176480`): `read_args` has no argument/element caps (128 MiB `as` array ~1 GB peak), no per-sender rate limit, X11 control turn has no wall-clock budget (Wayland caps 4 ms); no capability check on privileged actions (same-uid session bus by design).
+
+### Cohort 23
+- Wi-Fi SSID display text sanitized at ingest via the Bluetooth helper (now `pub(crate)`); `ssid_bytes` identity untouched.
+### Queue add (cohort 23, s91 log `mxqm7frj-28539e`)
+- NM: AP PropertiesChanged storm triggers a `GetAll` per signal on the shell thread (~1200 calls/min in a dense environment); device removal mid-connect leaves the attempt pending forever (`reply.rs:55-57,1124-1141`); connect failure reasons other than 5 credential ones show no error; airplane switch visual vs click derive from different state (`projection/network.rs:50-68`).
