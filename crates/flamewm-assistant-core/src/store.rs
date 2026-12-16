@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -132,7 +132,8 @@ impl ChatStore {
 
     /// Opens or creates the store, recovering from a torn tail or a stale index.
     pub fn open_with_cache(dir: &Path, cache_cap: usize) -> Result<Self, AssistantError> {
-        fs::create_dir_all(dir)?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        tighten_mode(dir, 0o700);
         let log_path = dir.join(HISTORY_FILE);
         let idx_path = dir.join(INDEX_FILE);
 
@@ -151,11 +152,15 @@ impl ChatStore {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&log_path)?;
+        tighten_mode(&log_path, 0o600);
         let index = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&idx_path)?;
+        tighten_mode(&idx_path, 0o600);
         let reader = File::open(&log_path)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -412,11 +417,29 @@ fn read_session(dir: &Path) -> SessionState {
     }
 }
 
+/// Tightens an existing path from a looser mode (an upgrading user) to `mode`.
+///
+/// Best effort: the store stays usable when the chmod is refused.
+fn tighten_mode(path: &Path, mode: u32) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.permissions().mode() & 0o777 != mode {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+}
+
 /// Writes through a temp file, fsyncs it, renames over `path`, then fsyncs the directory.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AssistantError> {
     let tmp = path.with_extension("tmp");
     {
-        let mut file = File::create(&tmp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        tighten_mode(&tmp, 0o600);
         file.write_all(bytes)?;
         file.sync_all()?;
     }
