@@ -6,6 +6,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+/// Deepest parent/child nesting `validate` accepts. Layout and measure recurse
+/// per nesting level, so a decoded document must not be able to exhaust the
+/// thread stack; 256 leaves a wide margin over shipped UI trees.
+const MAX_DOCUMENT_DEPTH: u32 = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Element,
@@ -117,6 +122,90 @@ impl CompiledDocument {
             }
             if node.kind == NodeKind::Image && node.image.is_none() {
                 return Err(format!("image node {index} has no image asset"));
+            }
+            if node.first_child == Some(index as u32) {
+                return Err(format!("node {index} is its own first child"));
+            }
+        }
+
+        // Parent-chain cycle and depth check. Links are stored as explicit
+        // indexes and decoded without consistency checks, so walk each parent
+        // chain with a node-count step bound; a repeated node overruns it.
+        // Depths are memoized so every node is walked at most once.
+        const UNKNOWN: u32 = u32::MAX;
+        let mut depths = vec![UNKNOWN; self.nodes.len()];
+        for start in 0..self.nodes.len() {
+            if depths[start] != UNKNOWN {
+                continue;
+            }
+            let mut cursor = start;
+            let mut hops = 0usize;
+            let anchor_depth = loop {
+                let known = depths[cursor];
+                if known != UNKNOWN {
+                    break known;
+                }
+                match self.nodes[cursor].parent {
+                    Some(parent) => {
+                        hops += 1;
+                        if hops > self.nodes.len() {
+                            return Err(format!("node {start} parent chain contains a cycle"));
+                        }
+                        cursor = parent as usize;
+                    }
+                    None => break 0,
+                }
+            };
+            let depth = anchor_depth.saturating_add(hops as u32);
+            if depth > MAX_DOCUMENT_DEPTH {
+                return Err(format!(
+                    "node {start} exceeds maximum document depth {MAX_DOCUMENT_DEPTH}"
+                ));
+            }
+            let mut cursor = start;
+            let mut remaining = depth;
+            while depths[cursor] == UNKNOWN {
+                depths[cursor] = remaining;
+                match self.nodes[cursor].parent {
+                    Some(parent) => {
+                        remaining = remaining.saturating_sub(1);
+                        cursor = parent as usize;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        // `children()` follows `first_child` and then `next_sibling`, so a
+        // cycle in a child list would hang layout. Reuse `depths` as a
+        // safe-node stamp: a proven chain suffix is never walked again, which
+        // keeps the bound work O(n) even when child lists share a suffix.
+        for stamp in &mut depths {
+            *stamp = 0;
+        }
+        for start in 0..self.nodes.len() {
+            let Some(first) = self.nodes[start].first_child else {
+                continue;
+            };
+            let mut cursor = first as usize;
+            let mut steps = 0usize;
+            while depths[cursor] == 0 {
+                steps += 1;
+                if steps > self.nodes.len() {
+                    return Err(format!("node {start} child list contains a cycle"));
+                }
+                match self.nodes[cursor].next_sibling {
+                    Some(next) => cursor = next as usize,
+                    None => break,
+                }
+            }
+            let mut cursor = first as usize;
+            while depths[cursor] == 0 {
+                depths[cursor] = 1;
+                match self.nodes[cursor].next_sibling {
+                    Some(next) => cursor = next as usize,
+                    None => break,
+                }
             }
         }
         Ok(())
