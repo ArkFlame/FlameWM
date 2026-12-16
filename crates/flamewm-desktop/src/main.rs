@@ -236,8 +236,15 @@ pub fn main() -> Result<(), String> {
             .map_err(|error| format!("{error:?}"))?;
     }
     let layout_path = state_path("desktop-layout.state")?;
-    if let Ok(text) = fs::read_to_string(&layout_path) {
-        for (path, position) in LayoutStore::parse(&text).map_err(|error| format!("{error:?}"))? {
+    // A corrupt layout or sticky file is quarantined, not fatal: the desktop starts with the
+    // default placement / empty notes, exactly like the widget store below.
+    let positions = flamewm_api::safe_config::load_or_default(
+        &layout_path,
+        LayoutStore::parse,
+        "icons start at their default grid cells",
+    );
+    if !positions.is_empty() {
+        for (path, position) in positions {
             model.set_position(path, position);
         }
         model
@@ -245,7 +252,11 @@ pub fn main() -> Result<(), String> {
             .map_err(|error| format!("{error:?}"))?;
     }
     let sticky_path = sticky_persistence::state_path().map_err(|error| format!("{error:?}"))?;
-    let sticky = sticky_persistence::load(&sticky_path).map_err(|error| format!("{error:?}"))?;
+    let sticky = flamewm_api::safe_config::load_or_default(
+        &sticky_path,
+        sticky_persistence::parse,
+        "sticky notes start empty",
+    );
     let widget_path =
         flamewm_widgets_core::widgets::state_path().map_err(|error| format!("{error:?}"))?;
     // A fresh profile starts with an empty desktop: widgets are opt-in through Add Widgets.
