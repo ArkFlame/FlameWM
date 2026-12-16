@@ -354,7 +354,10 @@ impl Dispatcher {
                 let displays = host.display_snapshot()?;
                 host.resync_panels_for_displays(&displays)?;
                 host.refresh_windows()?;
-                let windows = host.engine().snapshot()?;
+                // `refresh_windows` already ran the port snapshot and cached it, and nothing
+                // below mutates the desktop before the response is built, so reuse it instead
+                // of sweeping every window property a second time.
+                let windows = host.cached_windows().to_vec();
                 let windows_revision = windows
                     .iter()
                     .map(|window| window.state_generation)
@@ -373,7 +376,8 @@ impl Dispatcher {
             }
             ControlRequest::GetWindows => {
                 host.refresh_windows()?;
-                ControlResponse::Windows(host.engine().snapshot()?)
+                // Same reuse as `GetShellBootstrap`: the refresh cached this turn's snapshot.
+                ControlResponse::Windows(host.cached_windows().to_vec())
             }
             ControlRequest::GetApplications => {
                 ControlResponse::Applications(host.search_applications(""))
