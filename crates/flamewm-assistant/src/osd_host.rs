@@ -22,6 +22,9 @@ use flamewm_ui_x11::{
 
 use crate::osd::{self, Osd, OsdFrame, OsdState};
 
+/// Most children kept waiting to exit after a hide before the oldest are killed.
+const MAX_RETIRING: usize = 4;
+
 const OSD_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-assistant-osd.rwr"));
 /// Command-line flag that selects the OSD child in `main`.
 pub const HOST_ARG: &str = "--osd";
@@ -65,6 +68,12 @@ impl OsdProcess {
     /// Hidden asks the child to exit; the child is spawned only for a visible state.
     /// `motion` is `motion_scale` of the parent's settings; it is sent before each state word.
     pub fn sync(&mut self, state: OsdState, motion: u16, click: impl Fn() + Send + 'static) {
+        // A child that ignored its hide word (stalled before reading stdin) must not accumulate
+        // one process per show/hide cycle: past the bound the oldest are killed, then reaped below.
+        let excess = self.retiring.len().saturating_sub(MAX_RETIRING);
+        for child in self.retiring.iter_mut().take(excess) {
+            let _ = child.kill();
+        }
         // Reap children that have exited since the last sync; keep the ones still shutting down.
         self.retiring
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
@@ -117,8 +126,12 @@ impl OsdProcess {
             None => false,
         };
         if failed {
+            // The pipe is dead but the process may not be: kill it and let the next sync reap it.
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                self.retiring.push(child);
+            }
             self.stdin = None;
-            self.child = None;
         }
     }
 }
