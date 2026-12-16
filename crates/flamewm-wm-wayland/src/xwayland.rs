@@ -2553,6 +2553,12 @@ impl XwmHandler for State {
         mime_type: String,
         fd: OwnedFd,
     ) {
+        // Kept text (an owner that exited, or one re-published by the compositor) has no client
+        // source to ask: serve it from the slot exactly like the Wayland-side handler does.
+        if let Some(bytes) = self.compat.clipboard.slot(selection).bytes(&mime_type) {
+            crate::clipboard::write_off_loop(bytes, fd);
+            return;
+        }
         let result = match selection {
             SelectionTarget::Clipboard => {
                 request_data_device_client_selection(&self.seat, mime_type, fd)
