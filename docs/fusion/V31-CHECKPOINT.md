@@ -53,3 +53,9 @@ Rejected / NO-CHANGE:
 New candidates: conversion-core `ffmpeg -encoders` sync probe with no timeout and PATH sweep on the UI thread
 (conversion.rs:170-200, media.rs:161-176); desktop downloads.rs:504 unbounded ignored-name prune (<=20k stats per turn);
 notification_history incremental-append path has no production caller; screenshot notify.rs:198 BusPump::connect has no timeout.
+9. flamewm-conversion-core media.rs: the one-time `ffmpeg -encoders` probe is bounded by a 5 s deadline
+   (kill+reap on expiry; result cached as before). Callers are UI-thread (desktop input/menus, explorer convert).
+   Residual: the first call can still block up to 5 s; a worker-thread prefetch would need caller changes.
+Deferred (scout 12): screenshot clipboard owner holds the PNG twice (Vec -> Arc<[u8]>); portal capture runs on the
+D-Bus loop (gated off by CONSENT_SOURCE_AVAILABLE=false); 7z listing materializes the full entry Vec (capped 1M/256 MiB).
+Models: all runs commandcode/deepseek/deepseek-v4.1-flash; no fallback. Push: still blocked (pre-push runs cargo fmt + python).

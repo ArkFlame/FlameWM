@@ -154,6 +154,10 @@ pub(super) fn convert_media(source: &Path, format: &str) -> Result<PathBuf, Stri
     result
 }
 
+/// Upper bound on the one-time ffmpeg encoder query. Callers may be on the UI
+/// thread, so a hung ffmpeg must not block menu construction indefinitely.
+const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Encoder names ffmpeg reports, probed once. `None` when ffmpeg cannot be queried.
 pub(super) static FFMPEG_ENCODERS: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
@@ -162,11 +166,45 @@ pub(super) fn ffmpeg_encoders() -> Option<&'static std::collections::HashSet<Str
     FFMPEG_ENCODERS
         .get_or_init(|| {
             let executable = available_program("ffmpeg")?;
-            let output = Command::new(executable)
+            let mut child = Command::new(executable)
                 .args(["-hide_banner", "-encoders"])
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
                 .ok()?;
-            let text = String::from_utf8_lossy(&output.stdout);
+            let stdout = child.stdout.take();
+            let reader = thread::spawn(move || {
+                let mut buffer = Vec::new();
+                if let Some(mut stdout) = stdout {
+                    let _ = std::io::Read::read_to_end(&mut stdout, &mut buffer);
+                }
+                buffer
+            });
+            let started = Instant::now();
+            let mut wait = CONVERTER_POLL_FIRST;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) if started.elapsed() >= FFMPEG_PROBE_TIMEOUT => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    Ok(None) => {
+                        thread::sleep(wait);
+                        wait = (wait * 2).min(CONVERTER_POLL_MAX);
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            };
+            let output = reader.join().unwrap_or_default();
+            let _ = status?;
+            let text = String::from_utf8_lossy(&output);
             Some(
                 text.lines()
                     .filter_map(|line| line.split_whitespace().nth(1))
