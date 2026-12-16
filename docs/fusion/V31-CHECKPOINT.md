@@ -173,3 +173,18 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - applications: `directory_open.rs` ignores the desktop-specific `flamewm-mimeapps.list` that Settings writes (folder default toggle has no effect); `DBusActivatable=true` entries without Exec are dropped by the catalog but offered by Settings.
 - tray: item slots for non-existent unique names leak (16 connections x 4 items); no GetNameOwner check.
 - terminal: pasted C0 controls (^C, ^Z, ^D) reach the pty (xterm/VTE strip them); needs the BEL-surviving test updated.
+
+### Cohort 13 (SOURCE-REVIEWED / UNBUILT / UNTESTED; push blocked)
+- `062feed6c` wm-wayland: XWayland `disconnected` clears `display_number` and forgets managed X11 windows.
+- `53880b361` desktop: sticky notes clamped into the work area on load and output change (helper `clamp_to_work_area` was dead).
+- `6b2376db0` finder: `in:` scope compares case-insensitively against the lowered path.
+- Reverted without commit: platform `services/settings.rs` skip-equal-apply (breaks `wallpaper_only_apply...` revision assertion, skips shortcut reconcile; needs a product call and a test update).
+### Queue add (cohort 13)
+- DRM: `d.device.activate(false)` ignores a failed master acquire (vendored smithay), so resume paints black with endless 16 ms failed commits; `commit_errno::decide` never returns WaitForVblank, so the EBUSY wait budget is dead (`drm/resume.rs:16`, `commit_errno.rs:78-97,282`, `drm/mod.rs:4612`).
+- XWayland selection bridge: unbounded in/out transfer buffering, no idle deadline (vendored XWM patch).
+- settings service: every accepted write marshals the full 189-key snapshot twice per subscriber; equal-value writes still bump the revision.
+- app timers: dock catalog 5 s rescan keeps running in GameMode (`app/dock.rs:579`), task manager 1 Hz and assistant 1 Hz tickers are not gated (no Visibility event for WM-unmapped windows).
+- desktop-core: full icon grid stacks overflow icons at cell (0,0) and persists it (`model.rs:290-300`).
+- finder: NFD filenames and ß never match (no normalization); bind/FUSE mounts inside home are re-indexed; changes under unwatched dirs trigger a full rebuild.
+- lock (X11): no pointer grab, new windows can overlay the lock surface (re-raise at <=1 Hz); Wayland: data-control filter passes `session_locked=false` (`protocols/compat.rs:138`), needs a shared lock flag and already bound objects are not revoked.
+- applications: `directory_open` ignores `flamewm-mimeapps.list`.
