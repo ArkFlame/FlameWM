@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -197,11 +197,26 @@ impl DesktopModel {
 
         // Keep the existing map (and its allocations) when the rebuild is equal: same contents, so
         // every caller sees the same model either way.
-        let changed = rebuilt != self.items;
-        if changed {
+        let listing_changed = rebuilt != self.items;
+        // Drop stored cells for entries this successful scan no longer lists, so deleted files stop
+        // taking grid cells and stop growing the persisted state. Only paths directly under this
+        // desktop directory are ours; positions for another parent belong to an earlier directory
+        // and say nothing about this scan.
+        let pruned = {
+            let live = rebuilt
+                .values()
+                .map(|item| item.path.as_path())
+                .collect::<HashSet<_>>();
+            let stored = self.positions.len();
+            self.positions.retain(|path, _| {
+                path.parent() != Some(desktop_dir) || live.contains(path.as_path())
+            });
+            self.positions.len() != stored
+        };
+        if listing_changed {
             self.items = rebuilt;
         }
-        Ok(changed)
+        Ok(listing_changed || pruned)
     }
 
     pub fn reflow(&mut self, output: &OutputId, grid: GridConfig) {
