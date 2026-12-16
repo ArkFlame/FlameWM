@@ -305,6 +305,9 @@ pub fn load(path: &Path) -> FlameResult<WidgetStore> {
 }
 
 pub fn persist(path: &Path, store: &WidgetStore) -> FlameResult<()> {
+    // A partially bad file must keep its bytes: quarantine it before the atomic overwrite.
+    flamewm_api::safe_config::quarantine_before_save(path, |text| parse(text).is_ok())
+        .map_err(FlameError::io)?;
     flamewm_desktop_core::atomic_file::write_text(path, "desktop widgets", &serialize(store))
 }
 
