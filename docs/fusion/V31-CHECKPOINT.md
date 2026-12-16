@@ -153,3 +153,23 @@ Model: all workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback. Loca
 - bluetooth `Pair` is fire-and-forget (no reply tracking or error surface); Wi-Fi hidden-network join form missing; WPA3/802.1x rows selectable without a supported prompt.
 - wm-x11 minimized windows are skipped by `reconcile_work_area` (restore now rehomes; strut edits while minimized still leave stale saved frames).
 - desktop-layout.state has no version header.
+
+## V31.1 cohort 12 (SOURCE-REVIEWED / UNBUILT / UNTESTED; push still blocked; PAUSED not COMPLETE)
+All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
+- image-core `svg.rs`: thread-local tree cache keeps only sources <= 512 KiB, <= 4 MiB total (`41569ab6a`).
+- integrations-linux audio helper: stdout read through a 64 KiB bounded line reader; snapshots cap 256 endpoints / 512 streams (`f0a94324a`).
+- render-x11: clip stack cleared at the start of each full/region frame replay so a mid-frame paint error cannot clip later frames (`b2c28b91d`); XRender solid-picture cache evicts one entry at the cap instead of flushing all (`9246ab3b0`).
+- explorer: undo of a trash recreates the removed parent like undo of a move (`a5970c7fd`); desktop-core: case-only rename of the same inode (dev+ino guard) allowed on case-insensitive fs (`aadf72168`).
+- tray: host names must pass `valid_service` (<= 255 B); item Title/ToolTip capped 8 KiB, dbusmenu labels 1 KiB (`fcd3d361d`).
+- wm-wayland: a popup grab is dismissed when its toplevel/layer root is destroyed (`c9a2fc8d8`).
+- conversion-core: sha256sum gets `--` and null stdin (`ae0a2330c`).
+- Reverted without commit: terminal `sanitize_paste` C0 filter (an existing test asserts BEL survives; product call).
+
+### Queue add (cohort 12, deferred)
+- wm-wayland: layer surface that commits a null buffer keeps its exclusive zone (smithay `arrange` ignores mapped state; wlroots/KWin drop it on unmap); popup placement ignores `constraint_adjustment` and uses unchecked i32 positioner math (`handlers.rs:1059,1205`).
+- explorer: copy never preserves mtime (`jobs.rs:352-408`; `File::set_times`, make non-fatal) - product call; thumbnail key carries no file identity for symlinks and failures are cached for the whole session (`thumbs.rs:73-89,781-806`).
+- conversion-core: 30 min media deadline with no stall guard, kill reaches only the direct child (no process group), zip/extract also use the media deadline (`conversion.rs:18-22,113-149`); only the Escape key cancels.
+- render-core: node font family is not part of the text measure key (clipped/gapped text in the Fonts preview).
+- applications: `directory_open.rs` ignores the desktop-specific `flamewm-mimeapps.list` that Settings writes (folder default toggle has no effect); `DBusActivatable=true` entries without Exec are dropped by the catalog but offered by Settings.
+- tray: item slots for non-existent unique names leak (16 connections x 4 items); no GetNameOwner check.
+- terminal: pasted C0 controls (^C, ^Z, ^D) reach the pty (xterm/VTE strip them); needs the BEL-surviving test updated.
