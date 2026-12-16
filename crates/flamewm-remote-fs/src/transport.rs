@@ -596,16 +596,19 @@ pub fn classify(status: i32, stderr: &str, key: &ConnKey, path: &str) -> Error {
         .trim()
         .to_string();
     if status == 255 {
-        if stderr.contains("Host key verification failed") {
-            return Error::HostKeyUnknown {
-                host: key.host.clone(),
-                port: key.port,
-            };
-        }
+        // A changed key prints its banner and then the generic "Host key verification failed."
+        // line, so the changed-key markers must be tested first or a key change would be shown
+        // as a first-time "trust this server?" prompt.
         if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
             || (stderr.contains("Host key for") && stderr.contains("has changed"))
         {
             return Error::HostKeyChanged {
+                host: key.host.clone(),
+                port: key.port,
+            };
+        }
+        if stderr.contains("Host key verification failed") {
+            return Error::HostKeyUnknown {
                 host: key.host.clone(),
                 port: key.port,
             };
