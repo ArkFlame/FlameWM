@@ -358,3 +358,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 35; logs s121 `mxqp556o-0989a1`, s122 `mxqp55hc-b1cf2f`)
 - ui-core: `RangeSpec` still keeps inf bounds (snap yields NaN fallback); scouts also listed text-field and virtual-list checks (see log).
 - image-core: `scale_rgba`/`decode_file_composed_cached` lack a pixel-budget gate (huge but representable target dims); cache entries have no checksum; cache dir/files use umask modes.
+
+### Cohort 36 (no source change; queue only)
+- remote-fs `trust_host_key` (`client.rs:1091`): compares only the first known_hosts token, so hashed `|1|` entries, `[host]:port`, comma lists, `@cert-authority`/`@revoked` markers and multi-key hosts are mishandled. Scout patch (s123 `mxqpcfvj-d7de67`) needs an `ssh-keygen -F` subprocess: product call, not applied.
+- render-x11 (s124 `mxqpcgc9-6877ea`): `protocol_error_ignore` swallows BadAlloc; raw `XCreatePixmap`/`XCreateGC`/`XRenderCreatePicture` sites bypass the checked allocator (`backend_mask.rs:87`, `live_backdrop.rs:874`); Xft color cache has no eviction bound.
