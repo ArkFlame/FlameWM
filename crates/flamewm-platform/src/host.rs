@@ -376,6 +376,12 @@ impl<E: EnginePorts> PlatformHost<E> {
         Ok(changed)
     }
 
+    /// The windows as of the last `refresh_windows`, without another port sweep.
+    #[must_use]
+    pub fn cached_windows(&self) -> &[flamewm_api::window::WindowSnapshot] {
+        self.windows.cached()
+    }
+
     pub fn activate_window(&mut self, window: WindowRef) -> FlameResult<()> {
         self.windows.activate(&mut self.engine, window)
     }

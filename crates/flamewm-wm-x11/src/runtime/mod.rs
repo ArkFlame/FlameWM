@@ -995,7 +995,10 @@ where
         let panels_before = host.panels_snapshot();
         let occupancy_before = host.workspace_snapshot()?.occupancy;
         if host.refresh_windows()? {
-            let windows = host.engine().snapshot()?;
+            // `refresh_windows` already ran the port snapshot and cached it, and nothing in this
+            // turn mutates X state before the signal is built, so the cached windows are exactly
+            // this turn's snapshot: reuse them instead of sweeping every window property again.
+            let windows = host.cached_windows().to_vec();
             let revision = windows
                 .iter()
                 .map(|window| window.state_generation)

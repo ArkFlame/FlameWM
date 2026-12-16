@@ -105,3 +105,6 @@ Rejected:
 - DRM hotplug settle forces full redraw even when connector set unchanged (init.rs:413-415); frame_clock re-anchor after VT switch.
 - render-core: measure memo lives per pass, damage scans all nodes; epoch-based memo is the sound fix (invasive).
 - Session/lock: display refresh opens fresh control connection per root event; readiness 100ms polling.
+
+- cohort 9: polkit password wipe (polkit_dialog.rs, child_pipe.rs); NM invalidated re-read; x11 collect_wm_signals reuses refresh_windows cache instead of a second full X property sweep (flamewm-control-core lib.rs:356,375 same pattern, follow-up).
+- Queue add: wm-x11 expected-unmap count consumed by any window of the client (events.rs:769-794) can skip unmanage on a racing client withdraw; xres 1ms reactor poll while lookup pending (xres_identity.rs:225-237); lock: hung PAM attempt wedges lock in Authenticating (state.rs/run/input.rs), PAM_MAXTRIES/PERM_DENIED bypass backoff; X11 lost-grab ignored (x11.rs:418-434).
