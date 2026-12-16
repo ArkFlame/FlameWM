@@ -3,7 +3,7 @@
 //!
 //! Secrets never reach argv or logs: headers are written to curl's stdin via `--config -`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use crate::{
@@ -108,11 +108,27 @@ fn request(url: &str, headers: &[(&str, String)]) -> Result<String, &'static str
             .write_all(config.as_bytes())
             .map_err(|_| "request could not be sent")?;
     }
-    let output = child.wait_with_output().map_err(|_| "request failed")?;
-    if !output.status.success() {
+    let mut buffer = Vec::new();
+    let read = match child.stdout.take() {
+        Some(out) => out
+            .take(u64::from(MAX_BODY_BYTES) + 1)
+            .read_to_end(&mut buffer)
+            .is_ok(),
+        None => false,
+    };
+    if !read || buffer.len() > MAX_BODY_BYTES as usize {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(if read {
+            "response body was too large"
+        } else {
+            "request failed"
+        });
+    }
+    if !child.wait().map_err(|_| "request failed")?.success() {
         return Err("request failed or timed out");
     }
-    String::from_utf8(output.stdout).map_err(|_| "response was not UTF-8")
+    String::from_utf8(buffer).map_err(|_| "response was not UTF-8")
 }
 
 #[cfg(test)]
