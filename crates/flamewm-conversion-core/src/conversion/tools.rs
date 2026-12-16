@@ -330,7 +330,12 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
                 let status = wait_for_converter_with_timeout(
                     {
                         let mut command = Command::new("sha256sum");
-                        command.current_dir(directory).arg(name).stdout(output);
+                        command
+                            .current_dir(directory)
+                            .stdin(std::process::Stdio::null())
+                            .arg("--")
+                            .arg(name)
+                            .stdout(output);
                         command
                     },
                     timeout,
