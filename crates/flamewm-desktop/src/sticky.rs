@@ -625,8 +625,18 @@ pub(crate) fn handle_text_input(
     if text == "\u{8}" || text == "\u{7f}" {
         edit.buffer.pop();
     } else {
-        edit.buffer
-            .extend(text.chars().filter(|ch| *ch == '\n' || !ch.is_control()));
+        // The state file is hex encoded (2 bytes per byte) and read back through a 256 KiB
+        // bound; an unbounded paste would make the whole store unreadable (and quarantined) at
+        // the next login.
+        const MAX_NOTE_TEXT_BYTES: usize = 8 * 1024;
+        let mut room = MAX_NOTE_TEXT_BYTES.saturating_sub(edit.buffer.len());
+        for ch in text.chars().filter(|ch| *ch == '\n' || !ch.is_control()) {
+            if ch.len_utf8() > room {
+                break;
+            }
+            room -= ch.len_utf8();
+            edit.buffer.push(ch);
+        }
     }
     state.sticky.store.set_text(&note_id, edit.buffer.clone());
     sticky_edit_counter().increment();
