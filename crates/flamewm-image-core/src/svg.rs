@@ -113,6 +113,14 @@ fn sheet_css(scheme: &SvgColorScheme) -> String {
 /// byte/scheme pairs are kept per thread, oldest first, so the cache is bounded.
 const TREE_CACHE_CAP: usize = 8;
 
+/// Sources larger than this are parsed but never retained: a few huge SVGs must
+/// not pin their bytes for the process lifetime.
+const MAX_CACHED_SOURCE_BYTES: usize = 512 * 1024;
+
+/// Total retained source bytes across all cached entries; oldest entries are
+/// evicted first while this is exceeded.
+const TREE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 type TreeCache = Vec<(Rc<[u8]>, Option<SvgColorScheme>, Rc<resvg::usvg::Tree>)>;
 
 thread_local! {
@@ -151,13 +159,23 @@ fn cached_tree(
         resvg::usvg::Tree::from_data_nested(bytes, &options).map_err(|error| error.to_string())?
     };
     let tree = Rc::new(tree);
-    TREES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= TREE_CACHE_CAP {
-            cache.remove(0);
-        }
-        cache.push((Rc::from(bytes), key_scheme, Rc::clone(&tree)));
-    });
+    if bytes.len() <= MAX_CACHED_SOURCE_BYTES {
+        TREES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= TREE_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push((Rc::from(bytes), key_scheme, Rc::clone(&tree)));
+            let mut total = cache
+                .iter()
+                .map(|(cached, _, _)| cached.len())
+                .sum::<usize>();
+            while total > TREE_CACHE_BYTES && !cache.is_empty() {
+                let evicted = cache.remove(0);
+                total -= evicted.0.len();
+            }
+        });
+    }
     Ok(tree)
 }
 
