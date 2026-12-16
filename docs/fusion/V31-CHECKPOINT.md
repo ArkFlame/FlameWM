@@ -390,3 +390,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 43
 - finder calculator `-2^2` = -4 (`ad35a4f78`); launcher/finder `first + slot` saturates (`67ebe90d6`).
 - Queue (s142 `mxqrrk76-c7ab82`, s143 `mxqrrlll-dd8194`): finder frecency treats a backward clock jump as maximal recency and can evict the just-recorded id; sticky window `move_to_workspace` rewrites `_NET_WM_DESKTOP` without moving (drag path refuses sticky); `_NET_WM_DESKTOP` adoption deliberately unclamped (comment says count may be pending); udisksctl text matching is English only but the text comes from udisksd (client `LC_ALL` would not help).
+
+### Cohort 44
+- `50d1e3222` pulse endpoint `description` drops control chars and is bounded (name stays raw: it is the routing identifier).
+- Queue (s144 `mxqs0g8k-d14257`, s145 `mxqs0h8d-2c9f29`): audio drag and focus retain a row slot index, so a default-sink change mid-drag retargets writes to another device (store the row id); a toast visible when game mode starts is never hidden or expired; focus is part of the fullscreen verdict so alt-tab flaps game mode (no hysteresis); `subscribe()` result discarded in the pulse client.
