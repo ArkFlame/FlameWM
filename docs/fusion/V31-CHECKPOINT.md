@@ -211,3 +211,9 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - terminal: multi-line paste of up to 1 MiB with no confirmation or cap (drop path caps 32 KiB); needs a product call plus a test update.
 - mpris: `owners` map not capped before the 32-player check; archiver size totals use unchecked u64 addition.
 - archiver: editing could preserve symlinks (needs `Entry.link_target` and 5 construction sites) instead of refusing.
+
+### Cohort 16 (in progress)
+- `c92a3b3cd` terminal: shell child drops `FLAMEWM_SESSION_SUPERVISOR_PID/LOGOUT_OWNER/LOGOUT_MARKER`.
+### Queue add (cohort 16)
+- terminal: scrollback search re-scans the whole scrollback on every output batch (generation-keyed refresh in `app.rs:463`), 50-100x slowdown during a flood with the find bar open (defer to idle or incremental); scrollback capped by lines only (byte ledger is `#[cfg(test)]`, 1M lines x 480 cols ~ 552 MB); `selection_text` kept after deselect.
+- render-core: word wrap re-measures the whole candidate line per word (quadratic; 1 MB label ~1 s/pass bounded, ~1 h unbounded under `overflow-x: scroll`; texts > 16 KiB never cached); font fallback spawns one `fc-match` per distinct missing glyph (1.6-4 s per 200 chars) and the 64-entry cache clears wholesale.
