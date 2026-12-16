@@ -386,3 +386,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 42
 - `2ea61362d` safe_config `atomic_write_text` rewrites a group/world-readable config even when unchanged (API-key file stayed 0644); remote-fs shell templates prefix `LC_ALL=C` (stderr classification on localized hosts; the one exact-string assertion on `cat` updated to match).
 - Queue (s140 `mxqriyc7-1729b9`, s141 `mxqriylq-ae8e28`): udisksctl "not mounted"/"busy" matching is English-only (`explorer/places.rs:688,695`; fix: classify by exit code or `LC_ALL=C` env on the child); settings writer has no quarantine of a file changed by another writer (last writer wins, `persist.rs:107`), line-boundary truncation accepted silently, `settings_persist.rs:72` `unwrap_or_default` persists defaults on a parse failure.
+
+### Cohort 43
+- finder calculator `-2^2` = -4 (`ad35a4f78`); launcher/finder `first + slot` saturates (`67ebe90d6`).
+- Queue (s142 `mxqrrk76-c7ab82`, s143 `mxqrrlll-dd8194`): finder frecency treats a backward clock jump as maximal recency and can evict the just-recorded id; sticky window `move_to_workspace` rewrites `_NET_WM_DESKTOP` without moving (drag path refuses sticky); `_NET_WM_DESKTOP` adoption deliberately unclamped (comment says count may be pending); udisksctl text matching is English only but the text comes from udisksd (client `LC_ALL` would not help).
