@@ -487,7 +487,7 @@ impl<C: Connection> Wm<'_, C> {
                 self.atoms.net_wm_icon,
                 AtomEnum::CARDINAL,
                 0,
-                u32::MAX,
+                chrome::MAX_ICON_CARDINALS,
             )
             .map_err(|_| "get-property-failed")?
             .reply()

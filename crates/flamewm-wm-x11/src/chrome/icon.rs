@@ -8,8 +8,18 @@ pub struct IconImage {
     pub argb: Vec<u32>,
 }
 
+/// Largest icon edge the chrome slot accepts; larger candidates are ignored.
+pub(crate) const MAX_ICON_EDGE: u32 = 512;
+
+/// Cardinal budget requested from `_NET_WM_ICON`. A typical multi-size property
+/// (16..256 px square icons) is under 90k cardinals; this leaves ample headroom
+/// while bounding a hostile 4096x4096 payload to a fraction of its 16M cardinals.
+pub(crate) const MAX_ICON_CARDINALS: u32 = 400_000;
+
 /// Parse concatenated EWMH `_NET_WM_ICON` cardinals; select largest valid image.
-/// Rejects zero/overflow dimensions and truncated payloads.
+/// Skips zero or oversized candidates, advances over every candidate by its
+/// pixel count, and rejects trailing partial headers. A final candidate cut
+/// short by the property request cap is ignored rather than treated as malformed.
 pub fn parse_net_wm_icon(cardinals: &[u32]) -> Option<IconImage> {
     let mut cursor = 0_usize;
     let mut best: Option<IconImage> = None;
@@ -17,28 +27,26 @@ pub fn parse_net_wm_icon(cardinals: &[u32]) -> Option<IconImage> {
         let width = cardinals[cursor];
         let height = cardinals[cursor + 1];
         cursor += 2;
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let count = width
-            .checked_mul(height)
-            .and_then(|pixels| usize::try_from(pixels).ok())?;
+        let count = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
         if cursor.saturating_add(count) > cardinals.len() {
-            return None;
+            // Truncated final candidate (property longer than the request cap).
+            cursor = cardinals.len();
+            break;
         }
-        let argb = cardinals[cursor..cursor + count].to_vec();
-        cursor += count;
-        let area = u64::from(width) * u64::from(height);
-        let best_area = best.as_ref().map_or(0, |image: &IconImage| {
-            u64::from(image.width) * u64::from(image.height)
-        });
-        if area >= best_area {
-            best = Some(IconImage {
-                width,
-                height,
-                argb,
+        if width != 0 && height != 0 && width <= MAX_ICON_EDGE && height <= MAX_ICON_EDGE {
+            let area = u64::from(width) * u64::from(height);
+            let best_area = best.as_ref().map_or(0, |image: &IconImage| {
+                u64::from(image.width) * u64::from(image.height)
             });
+            if area >= best_area {
+                best = Some(IconImage {
+                    width,
+                    height,
+                    argb: cardinals[cursor..cursor + count].to_vec(),
+                });
+            }
         }
+        cursor += count;
     }
     if cursor != cardinals.len() {
         return None;
