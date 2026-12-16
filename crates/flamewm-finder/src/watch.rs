@@ -151,6 +151,8 @@ struct Watcher {
     /// Device/inode per descriptor, recorded at watch time so a rebuild can tell a
     /// kept pathname whose inode changed (moved away and recreated) from a live watch.
     ids: HashMap<i32, (u64, u64)>,
+    /// Reverse index of `ids` for constant-time alias detection in `watch`.
+    ids_rev: HashMap<(u64, u64), usize>,
     /// Descriptors removed with `remove_watch` whose `IGNORED` event is still
     /// queued, per descriptor. The kernel may reuse a freed descriptor for a
     /// new folder before that `IGNORED` is read, so events for a retired
@@ -177,7 +179,7 @@ impl Watcher {
         // hardlinked) to an already-watched inode is covered by that watch.
         // Returning here keeps the first path's attribution stable instead of
         // `dirs.insert` overwriting it on every rebuild.
-        if id.is_some() && self.ids.values().any(|known| Some(*known) == id) {
+        if id.is_some_and(|id| self.ids_rev.contains_key(&id)) {
             return true;
         }
         if self.dirs.len() >= MAX_WATCHES {
@@ -197,7 +199,9 @@ impl Watcher {
                 }
                 self.dirs.insert(wd, dir.to_path_buf());
                 if let Some(id) = id {
-                    self.ids.insert(wd, id);
+                    if self.ids.insert(wd, id).is_none() {
+                        *self.ids_rev.entry(id).or_default() += 1;
+                    }
                 }
                 true
             }
@@ -294,7 +298,7 @@ impl Watcher {
             if stale {
                 self.retire(fd, wd);
                 self.dirs.remove(&wd);
-                self.ids.remove(&wd);
+                self.forget_id(wd);
             }
             match inotify::add_watch(fd.as_fd(), &path, watch_flags()) {
                 Ok(new_wd) => {
@@ -304,7 +308,9 @@ impl Watcher {
                         self.dirs.entry(new_wd)
                     {
                         entry.insert(path);
-                        self.ids.insert(new_wd, id);
+                        if self.ids.insert(new_wd, id).is_none() {
+                            *self.ids_rev.entry(id).or_default() += 1;
+                        }
                     }
                 }
                 Err(error) => {
@@ -361,6 +367,26 @@ impl Watcher {
             self.retire(fd, wd);
         }
         self.ids.retain(|wd, _| self.dirs.contains_key(wd));
+        self.ids_rev.clear();
+        for &id in self.ids.values() {
+            *self.ids_rev.entry(id).or_default() += 1;
+        }
+    }
+
+    fn forget_id(&mut self, wd: i32) {
+        let Some(id) = self.ids.remove(&wd) else {
+            return;
+        };
+        let remove = match self.ids_rev.get_mut(&id) {
+            Some(count) => {
+                *count -= 1;
+                *count == 0
+            }
+            None => false,
+        };
+        if remove {
+            self.ids_rev.remove(&id);
+        }
     }
 
     fn collect(&mut self, batch: &mut Batch, event: Event) {
@@ -404,7 +430,7 @@ impl Watcher {
                 }
             }
             self.dirs.remove(&event.wd);
-            self.ids.remove(&event.wd);
+            self.forget_id(event.wd);
             return;
         }
         if self.retired.contains_key(&event.wd) {

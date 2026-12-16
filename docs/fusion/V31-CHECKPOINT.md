@@ -41,3 +41,15 @@ Rejected:
 - DRM `pending_callback_frames` scratch via a process-wide static Mutex held across the paint scope
   (global state and deadlock hazard for one small Vec; revisit only as a `Drm` field via init.rs).
 Done items removed from Next candidates above: X11 root extent (origin only landed), lock subscription.
+
+## Cohort 3 (SOURCE-REVIEWED / UNBUILT / UNTESTED, local)
+Landed:
+8. flamewm-finder watch.rs: reverse `ids_rev` index makes the inode alias check O(1) (was a linear scan of up to
+   4096 watches per new dir). Mirrored at all 5 `ids` mutation sites. Residual: an insert that overwrites an
+   existing wd with a different id would leave a stale count (alias check runs first, so effectively unreachable).
+Rejected / NO-CHANGE:
+- Wallpaper `request_layout` sync `metadata` stat: dedupe compares mtime on the reactor; moving it needs a re-apply
+  signal from callers (refresh.rs/main.rs). Needs a cross-file design.
+New candidates: conversion-core `ffmpeg -encoders` sync probe with no timeout and PATH sweep on the UI thread
+(conversion.rs:170-200, media.rs:161-176); desktop downloads.rs:504 unbounded ignored-name prune (<=20k stats per turn);
+notification_history incremental-append path has no production caller; screenshot notify.rs:198 BusPump::connect has no timeout.
