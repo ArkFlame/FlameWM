@@ -130,3 +130,26 @@ Rejected:
 - task-manager: unreadable-process rows vanish on backoff and shift selection; `sampling_never_counts_process_reuse_as_cpu_usage` test asserts nothing about the sampler.
 - clipboard: INCR lifetime is per target (up to 3x30 s on the input thread).
 - panics lane: `panic = "abort"` with no catch_unwind in wm-x11/wm-wayland (architectural); wayland watchdog aborts at 8 s.
+
+## V31.1 cohort 11 (SOURCE-REVIEWED / UNBUILT / UNTESTED; push still blocked by .githooks/pre-push; PAUSED not COMPLETE)
+Model: all workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback. Local commits above base `288cff92e`.
+- applications: desktop-entry label parse strips a leading BOM (`408ec50f3`).
+- screenshot: shm backing files created 0600 (`d3ce3668e`).
+- render-x11: per-surface color pixel cache capped at 512, cleared when full (`7f5869e6a`).
+- desktop-core: icon positions of files that left the Desktop are pruned on rescan (`e8bc08204`).
+- assistant: get-pip curl gets connect/total timeouts and https-only redirects; JSON reply body capped 8 MiB; SSE line 256 KiB / event 4 MiB (`515cda6e6`).
+- usage: fetch reads curl stdout through a 1 MiB take() and kills/reaps curl on overflow (`34c5bddae`).
+- shell network: Wi-Fi row labels replace control/bidi chars with U+FFFD; zero-length-SSID rows return no action (`1c7727717`).
+- shell: `realtime::spawn_user_program_reaped` (detached waiter thread) for the Start/assistant launches, no more zombies (`a61146500`).
+- widgets-core: `persist` calls `quarantine_before_save` so a corrupt widget file is preserved (`5aeada8b9`).
+- desktop: corrupt desktop-layout.state / sticky-notes.state go through `load_or_default` (quarantine + defaults) instead of exiting the desktop (`878433b67`).
+- assistant-core store: dir 0700, history/idx/state 0600, existing looser modes tightened best-effort (`5c79df7f2`).
+- wm-x11: keyboard move/resize go through `plan_move`/`plan_resize` (keep-visible, hints, work-area cap); `commit_restore_with` rehomes a restored non-tiled window before mapping (`f4c09e99e`).
+
+### Queue add (cohort 11, deferred)
+- shell QuickControlSupervisor: restart budget (3) never decays, no backoff, `start_after_panel` does not reset it, `ensure_child` ignores it; replace with `session_core::ProcessSupervisorPolicy` (public struct and tests touched).
+- shortcuts (x11-desktop `shortcuts.rs:27,307,485`, wm-x11 `raw_keys.rs`, `switcher.rs`): grabs cover only none/Lock/Mod2/Lock+Mod2, so ScrollLock (Mod3/Mod5) or a non-Mod2 NumLock kills every shortcut; derive masks from `GetModifierMapping` and grab 8 variants (xfwm4 `keyboard.c:166-337`). MappingNotify(Keyboard) does not re-grab desktop shortcuts.
+- start menu / launcher: non-Latin text input is dropped (`printable_key_char` is Latin-1; no IME/XIM); dock resolves icons only by exact app id (no StartupWMClass fallback like the taskbar).
+- bluetooth `Pair` is fire-and-forget (no reply tracking or error surface); Wi-Fi hidden-network join form missing; WPA3/802.1x rows selectable without a supported prompt.
+- wm-x11 minimized windows are skipped by `reconcile_work_area` (restore now rehomes; strut edits while minimized still leave stale saved frames).
+- desktop-layout.state has no version header.
