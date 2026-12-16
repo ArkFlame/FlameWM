@@ -1007,6 +1007,11 @@ impl<C: Connection> Wm<'_, C> {
             {
                 self.request_catalog_icon(client_id);
             }
+            // The cached scene only tracks icon presence, so a changed icon of the same presence
+            // would keep painting the old raster until an unrelated state change.
+            if let Some(runtime) = self.chrome_runtimes.get_mut(&client_id) {
+                runtime.invalidate();
+            }
             self.mark_windows();
             self.defer_chrome_paint(client_id);
         } else if atom == AtomEnum::WM_TRANSIENT_FOR.into() {
