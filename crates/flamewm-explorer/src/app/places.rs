@@ -59,6 +59,11 @@ impl ExplorerApp {
     /// An eject here is a direct user action, so it carries the explicit confirmation the eject gate requires
     /// (`places::eject_device_in`); the drive is still refused while another of its partitions is mounted.
     pub(crate) fn device_action(&mut self, verb: &'static str, device: String, label: String) {
+        // A running copy/move resolves its destination paths per file: unmounting underneath it
+        // would redirect the remaining writes onto the bare mountpoint on the root filesystem.
+        if verb != "mount" && self.refuse_if_busy() {
+            return;
+        }
         self.model.status = format!(
             "{} {label}…",
             match verb {
