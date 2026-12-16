@@ -50,6 +50,8 @@ pub(crate) fn desktop_entry_labels(
 ) -> std::collections::BTreeMap<String, String> {
     let mut in_entry = false;
     let mut labels = std::collections::BTreeMap::new();
+    // A BOM would hide the first `[Desktop Entry]` header; the other parsers already skip it.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     for line in source
         .lines()
         .map(|line| line.trim().trim_end_matches('\r'))
