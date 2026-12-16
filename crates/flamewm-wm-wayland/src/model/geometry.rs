@@ -8,6 +8,9 @@ pub(super) fn centre(rect: Rect) -> (i32, i32) {
 /// Converts one shared frame rectangle to the model's client rectangle exactly once.
 pub(super) fn client_from_frame(frame: flamewm_api::Rect, titlebars: bool) -> Rect {
     let band = if titlebars { TITLEBAR_HEIGHT } else { 0 };
+    // A work area shorter than the titlebar band (a large exclusive zone) must leave at least
+    // one pixel of client height: a negative size would reach `xdg_toplevel.configure`.
+    let band = band.min((frame.height - 1).max(0));
     Rect::new(frame.x, frame.y + band, frame.width, frame.height - band)
 }
 
