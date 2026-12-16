@@ -66,6 +66,13 @@ fn rewrite(
         let Some(rel) = sanitize(&entry.path)? else {
             return Ok(());
         };
+        // Pass 2 cannot re-emit symlink or special members, so a rewrite that would keep one
+        // must refuse here, before any `.partial` exists, instead of silently dropping it.
+        if is_kept(&rel, removed) && matches!(entry.kind, Kind::Symlink | Kind::Other) {
+            return Err(ArchiveError::Unsupported(
+                "archive contains symlink or special entries and cannot be edited".to_owned(),
+            ));
+        }
         if is_kept(&rel, removed) && matches!(entry.kind, Kind::File | Kind::Dir) {
             entries_total += 1;
             if entry.kind == Kind::File {
