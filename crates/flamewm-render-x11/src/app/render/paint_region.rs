@@ -350,6 +350,10 @@ impl X11App {
         // One base pointer for the whole loop: `retained_command` re-opened the cache for every
         // command, and `paint` never replaces it.
         let commands = cached.commands.as_ptr();
+        // Each region replay also starts from the document root, and `region_ops` resets the GC
+        // clip before the first `PaintCommands`. Drop entries a failed earlier replay left behind
+        // (its `?` skipped the matching `PopClip`), which would clip this region to a stale rect.
+        self.clip_stack.clear();
         let viewport = (self.width, self.height);
         let mut visits = 0u64;
         for index in 0..count {

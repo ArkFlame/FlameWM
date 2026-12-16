@@ -183,6 +183,11 @@ impl X11App {
                     // One base pointer for the whole loop: `retained_command` re-opened the cache
                     // for every command, and `paint` never replaces it.
                     let commands = cached.commands.as_ptr();
+                    // Every frame replays the whole list from the document root, so the frame
+                    // starts with no clip. Clearing here drops the entries a failed earlier frame
+                    // left behind (a `?` below skips its `PopClip`), which otherwise clip every
+                    // later frame to a stale rect.
+                    self.clip_stack.clear();
                     {
                         let _draw_guard = flamewm_profiler::start("render.draw");
                         unsafe { self.prefetch_text_shadow_masks(count, document, scale) };
