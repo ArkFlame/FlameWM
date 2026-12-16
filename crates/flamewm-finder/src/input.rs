@@ -206,7 +206,7 @@ impl Finder {
                     .or_else(|| action.strip_prefix("finder.tile."))
                     .and_then(|slot| slot.parse::<usize>().ok());
                 if let Some(slot) = slot {
-                    let position = self.first + slot;
+                    let position = self.first.saturating_add(slot);
                     if position < self.item_count() {
                         self.navigating = true;
                         let repeat = self.last_click.is_some_and(|(prior, at)| {

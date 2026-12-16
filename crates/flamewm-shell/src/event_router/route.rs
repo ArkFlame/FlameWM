@@ -908,7 +908,7 @@ impl ShellLoop {
                 origin.x as i32 + event.action.x as i32,
                 origin.y as i32 + event.action.y as i32,
             );
-            let index = self.launcher.window().start + slot;
+            let index = self.launcher.window().start.saturating_add(slot);
             if let Some(app) = self
                 .launcher
                 .app_at(&self.start_model, index)

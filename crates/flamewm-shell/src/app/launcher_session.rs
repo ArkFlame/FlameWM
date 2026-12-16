@@ -249,7 +249,7 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         slot: usize,
     ) -> Result<(), UiBackendError> {
-        let index = self.launcher.window().start + slot;
+        let index = self.launcher.window().start.saturating_add(slot);
         self.launch_launcher_slot(runtime, index)
     }
 
