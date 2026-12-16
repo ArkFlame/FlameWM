@@ -65,13 +65,13 @@ pub fn stat(path: &str) -> String {
 
 #[must_use]
 pub fn mkdir(path: &str) -> String {
-    format!("mkdir -- {}", path_arg(path))
+    format!("LC_ALL=C mkdir -- {}", path_arg(path))
 }
 
 #[must_use]
 pub fn remove(path: &str, recursive: bool) -> String {
     format!(
-        "rm {} -- {}",
+        "LC_ALL=C rm {} -- {}",
         if recursive { "-rf" } else { "-f" },
         path_arg(path)
     )
@@ -80,26 +80,26 @@ pub fn remove(path: &str, recursive: bool) -> String {
 #[must_use]
 pub fn rename(from: &str, to: &str) -> String {
     let (f, t) = (path_arg(from), path_arg(to));
-    format!("if [ -e {t} ] || [ -L {t} ]; then exit 17; fi; mv -- {f} {t}")
+    format!("if [ -e {t} ] || [ -L {t} ]; then exit 17; fi; LC_ALL=C mv -- {f} {t}")
 }
 
 #[must_use]
 pub fn cat(path: &str) -> String {
-    format!("cat -- {}", path_arg(path))
+    format!("LC_ALL=C cat -- {}", path_arg(path))
 }
 
 /// Stream stdin into `tmp`. The move over `dst` is a separate command ([`commit_atomic`]) so a
 /// cancel between the two phases can never commit a partial file.
 #[must_use]
 pub fn stream_to(tmp: &str) -> String {
-    format!("cat > {}", path_arg(tmp))
+    format!("LC_ALL=C cat > {}", path_arg(tmp))
 }
 
 /// Move a fully streamed `tmp` over `dst`.
 #[must_use]
 pub fn commit_atomic(tmp: &str, dst: &str) -> String {
     let (t, d) = (path_arg(tmp), path_arg(dst));
-    format!("mv -f -- {t} {d}")
+    format!("LC_ALL=C mv -f -- {t} {d}")
 }
 
 #[cfg(test)]
@@ -111,6 +111,6 @@ mod tests {
         assert_eq!(quote("it's a dir"), "'it'\\''s a dir'");
         assert_eq!(path_arg("~"), "\"$HOME\"");
         assert_eq!(path_arg("~/a b"), "\"$HOME\"/'a b'");
-        assert_eq!(cat("/x;rm -rf /"), "cat -- '/x;rm -rf /'");
+        assert_eq!(cat("/x;rm -rf /"), "LC_ALL=C cat -- '/x;rm -rf /'");
     }
 }
