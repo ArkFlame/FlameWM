@@ -324,3 +324,9 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - explorer: `activity` toast shadows later status/errors indefinitely (`projection.rs:1129`, `navigation.rs:505`); properties scan materialises a whole directory before its gate check.
 - shell panels: network list wheel scroll never wired (`network_scroll_offset` always 0, only 4 of 8 AP slots reachable); BT PIN `typed` clone not wiped (`bluetooth_dialog.rs:134`); app-level `network_secret.clear()` sites (`app/control.rs:711-735`, `app/ipc.rs:212`, `app/panels.rs:117`) still use plain clear.
 - x11: `_NET_WM_DESKTOP` from a client may exceed `workspace_count` and hide the window (`events.rs:892`; deliberate for pending plans); focus-stealing guard is presence-only (`_NET_STARTUP_ID` `_TIME`, source=2 bypass).
+
+### Cohort 31
+- `d999cee5e` applications `desktop_entry.rs`: `OnlyShowIn` no longer falls back to `DESKTOP_SESSION` (could only hide entries).
+### Queue add (cohort 31; logs s113 `mxqnrq0h-8057c9`, s114 `mxqnrs0l-9ef928`)
+- explorer convert: format probe on UI thread; conversion sets no `busy`, has no cancel (30 min `MEDIA_TIMEOUT`), `cancel_conversions` never wired from Explorer.
+- archiver-app: window close joins the worker with no timeout; resume after `LoadFailed` re-decodes from start (O(n^2)); Ark drop staging dir 0755 and orphaned on kill; entry names projected without control filtering; `free_destination` exists()-then-create race.
