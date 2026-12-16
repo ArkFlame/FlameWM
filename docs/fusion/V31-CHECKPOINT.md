@@ -351,3 +351,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 34; logs s119 `mxqot45m-c43916`, s120 `mxqot4th-606741`)
 - reactor: `register_raw_fd_with_action` takes a `RawFd` with a caller-lifetime contract; X11 WM registers `x_fd` from a local `conn` that drops before the reactor (`wm-x11/wm/event_loop.rs:63,104`, `runtime/mod.rs:175,451`): stale epoll delete / fd-number reuse risk (fix: dup the fd into an `OwnedFd`).
 - task-manager at 50k processes: per-tick 6.4 MB `Vec<Process>` churn, per-pid 128-byte replay copies, `assign_depths` binary search over full `Process`, CPU sort rebuilds a 50k map each sample (`model.rs:576-847`, `app.rs:398-446`).
+
+### Cohort 35
+- `68db14e02` ui-core: `RangeSpec::new` survives NaN bounds/value (`f32::clamp` panic); `slider_value_from_pointer` computed in i64.
+- image-core `decode_cache.rs` `write_entry`: `sync_all` before rename.
+### Queue add (cohort 35; logs s121 `mxqp556o-0989a1`, s122 `mxqp55hc-b1cf2f`)
+- ui-core: `RangeSpec` still keeps inf bounds (snap yields NaN fallback); scouts also listed text-field and virtual-list checks (see log).
+- image-core: `scale_rgba`/`decode_file_composed_cached` lack a pixel-budget gate (huge but representable target dims); cache entries have no checksum; cache dir/files use umask modes.
