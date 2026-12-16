@@ -300,3 +300,11 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - notifications: a replacement without image hint drops the prior icon; `CloseNotification`/`replaces_id` are sender-scoped yet a refused close replies success (`notifications.rs:923-939`, `:801`; product/security call).
 - wm-wayland cadence: every pointer motion over an empty desktop costs a full composite + flip (~60/s at 4K) because the hardware cursor-plane move is opt-in (`state/redraw.rs:734-801`, `drm/cursor_plane.rs:294`); fully occluded outputs still composite (capsule 1, needs hardware proof). Both need runtime validation.
 - Duplication audit: XDG-dir resolution (4 fallback policies) and atomic text write (4 real reimplementations: assistant-core `store.rs:433`, `session_app_compat.rs:39`, `launcher.rs:47`, `display_order.rs:59`) are not mechanical dedupes; owner would be `flamewm-api::paths` / `safe_config`. Human-size has no duplication.
+
+### Cohort 28
+- `ef6c93098` imageviewer `decode.rs`: file read bounded by `take(MAX_SOURCE_BYTES+1)` (stat length can be stale).
+- `74e4eb5b9` integrations-linux `audio_protocol.rs`: `encode_snapshot` caps streams at `MAX_STREAMS` and a 48 KiB byte budget (oversized block killed the helper in a respawn loop).
+### Queue add (cohort 28; logs s103 `mxqmye1i-637f50`, s104 `mxqmz3rw-5ff73a`, s106 `mxqn48fg-5728a0`)
+- imageviewer: 100 MP PNG decoded at natural size (~381 MiB) for a 4096-edge view (`decode.rs:365`, `image-core lib.rs:336`; fix: `decode_rgba_fit` with a source budget); animated GIF/WebP frozen at frame 1.
+- lock X11: synthetic `KeyPress` from `XSendEvent` is decoded (deliberate per code comment; lockout primitive); no `PR_SET_DUMPABLE(0)` in lock; >1024-byte passphrase truncated silently.
+- audio popup: level above the raise-max cap shows "150%" while thumb is at 100 and one step drops 50 points (`projection/audio.rs:155`, `system.rs:31`); endpoints list has no byte budget either.
