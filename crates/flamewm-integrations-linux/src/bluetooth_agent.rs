@@ -355,7 +355,7 @@ fn prompt_kind(message: &Message, member: &str) -> Option<PromptKind> {
         ("AuthorizeService", [MessageItem::ObjectPath(path), MessageItem::Str(uuid)]) => {
             Some(PromptKind::AuthorizeService {
                 device: device(path),
-                uuid: uuid.clone(),
+                uuid: crate::bluetooth::sanitize_device_name(uuid),
             })
         }
         ("RequestPinCode", [MessageItem::ObjectPath(path)]) => Some(PromptKind::PinCode {
@@ -433,7 +433,10 @@ fn notice_kind(message: &Message, member: &str) -> Option<PromptKind> {
             Some(PromptKind::DisplayPinCode {
                 device: path.to_string(),
                 // BlueZ PINs are short; a longer value from a peer is cut, not stored whole.
-                pin: pin.chars().take(MAX_PIN_CHARS).collect(),
+                pin: crate::bluetooth::sanitize_device_name(pin)
+                    .chars()
+                    .take(MAX_PIN_CHARS)
+                    .collect(),
             })
         }
         _ => None,
