@@ -48,7 +48,9 @@ pub fn usable(outcome: io::Result<OwnedFd>) -> Option<OwnedFd> {
 /// # Errors
 /// Returns `InvalidInput` when the timeout does not fit a kernel timespec, or the poll error.
 pub fn wait_readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout out of range"))?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let limit = Timespec::try_from(remaining)
