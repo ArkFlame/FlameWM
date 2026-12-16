@@ -148,6 +148,10 @@ fn cached_tree(
         return Ok(tree);
     }
     let mut options = resvg::usvg::Options::default();
+    // `from_data` keeps the default resolver, which reads any `<image href>` path from disk (a
+    // local file read for user-installable theme SVGs). `from_data_nested` already refuses them;
+    // make the themed path match.
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     if let Some(scheme) = scheme {
         options.style_sheet = Some(sheet_css(scheme));
     }
