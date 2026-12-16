@@ -1416,7 +1416,7 @@ impl ShellLoop {
     ) -> Result<(), UiBackendError> {
         use flamewm_shell::control_actions::{start_error_after_launch, StartLaunchOutcome};
         let outcomes = flamewm_shell::control_actions::take_launch_outcomes();
-        let Some(context) = self.active_start_launch.clone() else {
+        let Some(context) = self.active_start_launch.as_ref() else {
             return Ok(());
         };
         let Some(outcome) =
@@ -1424,7 +1424,7 @@ impl ShellLoop {
         else {
             return Ok(());
         };
-        if !start_launch_session_matches(&context, self.start_open, self.popup_session.active()) {
+        if !start_launch_session_matches(context, self.start_open, self.popup_session.active()) {
             self.active_start_launch = None;
             return Ok(());
         }

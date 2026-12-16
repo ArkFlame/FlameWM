@@ -79,3 +79,6 @@ Rejected:
 - explorer `navigation.rs`/`main.rs`/`lifecycle.rs`: `search_paths` HashSet makes search-hit dedup O(1) (was O(hits^2)); rebuilt after retain, cleared in clear_search.
 - wm-wayland `xwayland_occlusion.rs`: early exit in `update` when no Desktop unmanaged entries and all private caches are empty.
 - Deferred (scouts s13/s14/s15/s16/s17): text layout cache O(256) eviction, adjusted-style cache, SettingsSnapshot clone on settle, theme picker per-theme index scan, GPU full-frame upload/readback (high risk), snap work-area per-motion strut scan (needs layout-revision cache).
+
+- shell `start_view.rs`: apply_start_launch_outcomes borrows active_start_launch instead of cloning it per tick (cohort 6).
+- Still deferred: tray metadata-only refresh, text-layout eviction, SettingsSnapshot clone, theme picker scan, snap work-area cache, GPU full-frame upload.
