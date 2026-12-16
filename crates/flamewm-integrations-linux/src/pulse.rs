@@ -1146,7 +1146,8 @@ fn sink_endpoint(info: &SinkInfo<'_>) -> AudioEndpointSnapshot {
         id: info.index,
         kind: AudioEndpointKind::Sink,
         name: info.name.as_deref().unwrap_or_default().to_owned(),
-        description: info.description.as_deref().unwrap_or_default().to_owned(),
+        description: sanitize_stream_text(info.description.as_deref().map(str::to_owned))
+            .unwrap_or_default(),
         volume_percent: volume_percent(info.volume.avg()),
         muted: info.mute,
         is_default: false,
@@ -1158,7 +1159,8 @@ fn source_endpoint(info: &SourceInfo<'_>) -> AudioEndpointSnapshot {
         id: info.index,
         kind: AudioEndpointKind::Source,
         name: info.name.as_deref().unwrap_or_default().to_owned(),
-        description: info.description.as_deref().unwrap_or_default().to_owned(),
+        description: sanitize_stream_text(info.description.as_deref().map(str::to_owned))
+            .unwrap_or_default(),
         volume_percent: volume_percent(info.volume.avg()),
         muted: info.mute,
         is_default: false,
