@@ -435,6 +435,9 @@ impl Tab {
     pub fn replace_current(&mut self, path: PathBuf) { self.history[self.cursor]=path; self.reset(); }
     pub fn visit(&mut self, path: PathBuf) {
         self.history.truncate(self.cursor + 1);
+        // Re-entering the current folder is a reload, not a step: repeating it must not drain
+        // the bounded history of every real folder behind it.
+        if self.history[self.cursor] == path { self.reset(); return; }
         self.history.push(path); self.cursor += 1;
         // Drop the oldest steps past the bound. The cursor follows the current path, so back and
         // forward still cover every retained step and the path shown to the user never changes.
