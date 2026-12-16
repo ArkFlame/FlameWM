@@ -266,6 +266,36 @@ pub(crate) fn device_props_message(path: &str) -> FlameResult<Message> {
     Ok(message)
 }
 
+const DEVICE_NAME_MAX_CHARS: usize = 64;
+
+/// Display name sanitized once at ingest: control characters and Unicode bidi
+/// controls become U+FFFD and the result is bounded to `DEVICE_NAME_MAX_CHARS`
+/// characters. A name with no displayable character yields an empty string so
+/// the existing empty-name fallback still applies. Object paths and addresses
+/// are never passed through here.
+fn sanitize_device_name(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len().min(DEVICE_NAME_MAX_CHARS * 4));
+    let mut displayable = false;
+    for character in raw.chars().take(DEVICE_NAME_MAX_CHARS) {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            sanitized.push('\u{FFFD}');
+        } else {
+            displayable = true;
+            sanitized.push(character);
+        }
+    }
+    if displayable {
+        sanitized
+    } else {
+        String::new()
+    }
+}
+
 /// `Alias`, else `Name`, from a `Device1` `GetAll` reply. Empty values count as absent.
 pub(crate) fn device_name(items: &[MessageItem]) -> Option<String> {
     let Some(MessageItem::Dict(dict)) = items.first() else {
@@ -277,7 +307,10 @@ pub(crate) fn device_name(items: &[MessageItem]) -> Option<String> {
             .iter()
             .find(|(name, _)| *name == key)
             .and_then(|(_, value)| match value {
-                MessageItem::Str(text) if !text.is_empty() => Some(text.clone()),
+                MessageItem::Str(text) => {
+                    let sanitized = sanitize_device_name(text);
+                    (!sanitized.is_empty()).then(|| sanitized)
+                }
                 _ => None,
             })
     };
@@ -304,10 +337,12 @@ impl DeviceEntry {
             // matching `device_name`; storing `Some("")` would mask a real
             // `Name` behind an empty `Alias` in snapshots.
             ("Alias", MessageItem::Str(text)) => {
-                self.alias = (!text.is_empty()).then(|| text.clone());
+                let sanitized = sanitize_device_name(text);
+                self.alias = (!sanitized.is_empty()).then(|| sanitized);
             }
             ("Name", MessageItem::Str(text)) => {
-                self.name = (!text.is_empty()).then(|| text.clone());
+                let sanitized = sanitize_device_name(text);
+                self.name = (!sanitized.is_empty()).then(|| sanitized);
             }
             ("Paired", MessageItem::Bool(on)) => self.paired = *on,
             ("Trusted", MessageItem::Bool(on)) => self.trusted = *on,
