@@ -73,7 +73,9 @@ impl Tool {
     /// Output extension; `None` keeps the source's extension.
     const fn output(self) -> Option<&'static str> {
         match self {
-            Self::ImageJpeg | Self::AudioCompress => Some("jpg"),
+            Self::ImageJpeg => Some("jpg"),
+            // The encoder is libmp3lame: an image2 `.jpg` muxer rejects an mp3 stream.
+            Self::AudioCompress => Some("mp3"),
             Self::VideoCompress => Some("mp4"),
             Self::VideoFrame => Some("png"),
             Self::Zip => Some("zip"),
