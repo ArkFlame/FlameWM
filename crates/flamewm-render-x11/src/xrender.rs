@@ -457,7 +457,17 @@ impl XRenderBackend {
             return Ok(picture);
         }
         if solid_cache_needs_flush(self.solids.len()) {
-            for (_, picture) in self.solids.drain() {
+            // Evict one entry, not all: freeing every picture meant a frame with
+            // more than SOLID_PICTURE_CAP distinct colors destroyed the hot set,
+            // so the next frame recreated every solid picture. The map still
+            // never exceeds the cap.
+            let evict = self
+                .solids
+                .iter()
+                .next()
+                .map(|(&color, &picture)| (color, picture));
+            if let Some((color, picture)) = evict {
+                self.solids.remove(&color);
                 // SAFETY: the display is live and the picture is backend-owned.
                 unsafe { (self.api.free_picture)(self.display, picture) };
             }
