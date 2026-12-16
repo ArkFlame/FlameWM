@@ -590,15 +590,38 @@ impl Application {
             .iter()
             .find(|p| p.pid == pid && p.start == start)
     }
-    /// PIDs the task manager must never signal: PID 1 anchors the system, and its own process
-    /// hosts both this UI and the sampler worker that would deliver the signal.
+    /// Resolves the session and process-group leaders once. Signalling either takes down the
+    /// terminal session that hosts this window, including the process that would paint the
+    /// refusal message.
+    fn session_leaders() -> [u32; 2] {
+        static LEADERS: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+        *LEADERS.get_or_init(|| {
+            let pgrp = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+            // `getsid(None)` reads our own session; on failure the process group is the closest
+            // safe bound, and it is protected either way.
+            let sid = rustix::process::getsid(None)
+                .map(|pid| pid.as_raw_nonzero().get() as u32)
+                .unwrap_or(pgrp);
+            [pgrp, sid]
+        })
+    }
+    /// PIDs the task manager must never signal: PID 1 anchors the system, its own process hosts
+    /// both this UI and the sampler worker that would deliver the signal, and the session and
+    /// process-group leaders host every process in this terminal session.
     fn protected(pid: u32) -> Option<&'static str> {
         if pid <= 1 {
             Some("PID 1 is the init process and cannot be ended")
         } else if pid == std::process::id() {
             Some("The task manager cannot end its own process")
         } else {
-            None
+            let [pgrp, sid] = Self::session_leaders();
+            if pid == sid {
+                Some("The task manager cannot end the session leader: this ends your session")
+            } else if pid == pgrp {
+                Some("The task manager cannot end the process-group leader: this ends your session")
+            } else {
+                None
+            }
         }
     }
     /// Opens the confirmation for the selected process, or reports why it cannot be signalled.
