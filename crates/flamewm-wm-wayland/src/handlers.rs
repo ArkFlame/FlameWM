@@ -1189,6 +1189,15 @@ impl XdgShellHandler for State {
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.window_for_surface(surface.wl_surface()) {
+            // A popup grab rooted on the window being hidden would keep keyboard focus on a popup
+            // nobody can see until an outside click.
+            if self
+                .popup_grab
+                .as_ref()
+                .is_some_and(|grab| &grab.root == surface.wl_surface())
+            {
+                self.dismiss_popup_grab();
+            }
             self.model.minimize(id);
             if self.focused == Some(id) {
                 self.refocus();
