@@ -309,9 +309,12 @@ impl Finder {
         let Some(app) = self.apps.get(position) else {
             return;
         };
-        if let Err(error) =
-            flamewm_applications::launch_argv(&app.argv, &ApplicationLaunchOptions::default())
-        {
+        // The catalog path expands `%f`/`%u` field codes, wraps `Terminal=true` entries, applies
+        // `Path=` and coalesces duplicate activations; `app.argv` is the raw tokenized `Exec`.
+        if let Err(error) = flamewm_applications::launch_application_resolved(
+            &app.id,
+            &ApplicationLaunchOptions::default(),
+        ) {
             eprintln!("flamewm-finder: launch {} failed: {error}", app.id.as_str());
             return;
         }
