@@ -614,38 +614,11 @@ fn local_file_uri_to_path(uri: &str) -> FlameResult<PathBuf> {
 }
 
 fn percent_decode(value: &str) -> FlameResult<String> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            decoded.push(bytes[index]);
-            index += 1;
-            continue;
-        }
-        if index + 2 >= bytes.len() {
-            return Err(FlameError::invalid(
-                "portal file URI has an incomplete percent escape",
-            ));
-        }
-        let high = hex_value(bytes[index + 1])?;
-        let low = hex_value(bytes[index + 2])?;
-        decoded.push(high << 4 | low);
-        index += 3;
-    }
+    let decoded = flamewm_api::uri::percent_decode_bytes(value.as_bytes()).ok_or_else(|| {
+        FlameError::invalid("portal file URI has an invalid percent escape")
+    })?;
     String::from_utf8(decoded)
         .map_err(|_| FlameError::invalid("portal file URI is not valid UTF-8 after decoding"))
-}
-
-fn hex_value(value: u8) -> FlameResult<u8> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => Err(FlameError::invalid(
-            "portal file URI has an invalid percent escape",
-        )),
-    }
 }
 
 fn one_object_path(items: &[MessageItem], context: &str) -> FlameResult<String> {

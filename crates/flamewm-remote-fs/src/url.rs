@@ -238,26 +238,9 @@ fn check_chars(s: &str, what: &str, ok: impl Fn(char) -> bool) -> Result<(), Err
 }
 
 fn percent_decode(s: &str) -> Result<String, Error> {
-    if !s.contains('%') {
-        return Ok(s.to_string());
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = bytes
-                .get(i + 1..i + 3)
-                .ok_or_else(|| invalid("truncated percent escape"))?;
-            let hex = std::str::from_utf8(hex).map_err(|_| invalid("bad percent escape"))?;
-            out.push(u8::from_str_radix(hex, 16).map_err(|_| invalid("bad percent escape"))?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| invalid("path is not UTF-8"))
+    let bytes = flamewm_api::uri::percent_decode_bytes(s.as_bytes())
+        .ok_or_else(|| invalid("bad percent escape"))?;
+    String::from_utf8(bytes).map_err(|_| invalid("path is not UTF-8"))
 }
 
 #[cfg(test)]

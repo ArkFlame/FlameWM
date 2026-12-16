@@ -85,3 +85,23 @@ Rejected:
 
 - archiver: one shared `writer::PartialGuard` + `sync_and_rename` replace 3 identical guards and 3 publish sequences (create/edit/sevenz); per-caller error mapping and cancel ordering unchanged (cohort 7).
 - Scout s19-s21 deferred: lock display refresh opens a fresh control connection per root event (medium), session readiness 100ms polling with fresh D-Bus connects (startup only), imageviewer full-view frame pixel clone (needs Arc handoff), PTY read double copy, /proc chunk copy, finder inotify event allocs (all micro or API-changing).
+
+## V31.1 cohort 8 (SOURCE-REVIEWED / UNBUILT / UNTESTED)
+- shell `popups.rs`: quick popup flags cleared only after close succeeds (or helper NotRunning); shell `timers.rs`: dock catalog wake filtered by GameMode (siblings already were).
+- explorer `jobs.rs`: undo/redo of Moved use `move_publish` so cross-device moves can be reversed (was EXDEV forever).
+- `flamewm-api::uri::percent_decode_bytes` is now the single decoder; 7 copies (remote-fs, applications, explorer trash, integrations-linux image + portal chooser, finder recent_docs, render-x11 xdnd) delegate. clipboard copy left (no flamewm-api edge; needs Cargo.toml + lock change). Two error strings folded (truncated/incomplete -> bad/invalid percent escape).
+- Worker-authored unit tests removed (campaign forbids authoring tests).
+### Queue (deferred, new this round)
+- NM `parse_properties_changed` (network_manager/reply.rs:415-430) drops the `invalidated` list; bluetooth/power/power_profiles handle it -> stale Wi-Fi state after invalidation (correctness, medium).
+- 5 duplicated Properties.GetAll/Get builders across integrations-linux (alt: flamewm-dbus-reactor or integrations-core helper).
+- Hand-rolled AddMatch in a provider is never dropped on stop (dedupe by dbus-daemon is absent) -> per-restart signal doubling.
+- Remote download commit uses `rename` and silently replaces a local file created during transfer (remote-fs client.rs:860); `.flamewm-part` name is deterministic.
+- Trash of files on non-home filesystems is invisible/unrestorable (trash_one always uses home trash; relative Path= rejected on restore).
+- Live-backdrop pause has no exit repaint (render-x11 live_backdrop.rs/window_backdrop.rs) -> stale translucent window after GameMode exit.
+- Product call: `fullscreenGameModeEnabled` + per-app exclusions never reach shell GameMode scan (shell scan uses focus+fullscreen only).
+- Shell settings style pass re-dirties panels on every domain tick (panels.rs:105-107).
+- popups.rs name->kind/kind->source-id tables duplicate popup_role.rs; needs `role_for_kind` made pub(crate) first.
+- default-MIME resolution duplicated settings-core vs applications (move to applications, settings-core delegates); desktop watcher dirties on Modify/Attrib.
+- DRM hotplug settle forces full redraw even when connector set unchanged (init.rs:413-415); frame_clock re-anchor after VT switch.
+- render-core: measure memo lives per pass, damage scans all nodes; epoch-based memo is the sound fix (invasive).
+- Session/lock: display refresh opens fresh control connection per root event; readiness 100ms polling.

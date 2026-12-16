@@ -106,20 +106,7 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
 }
 
 fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%' {
-            let hex = input.get(i + 1..i + 3)?;
-            let text = std::str::from_utf8(hex).ok()?;
-            out.push(u8::from_str_radix(text, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(input[i]);
-            i += 1;
-        }
-    }
-    Some(out)
+    flamewm_api::uri::percent_decode_bytes(input)
 }
 
 /// Largest accepted drop payload (uri-list, ark service or path), in bytes.

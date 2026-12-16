@@ -635,18 +635,5 @@ pub(super) fn image_path_hint(reference: &str) -> Option<NotificationImage> {
 /// Decodes `%XX` escapes of a `file://` URI path. Malformed escapes or non-UTF-8 results are
 /// rejected.
 pub(super) fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+    String::from_utf8(flamewm_api::uri::percent_decode_bytes(text.as_bytes())?).ok()
 }

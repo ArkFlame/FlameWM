@@ -35,27 +35,7 @@ impl TrashEntry {
 /// Percent-decodes a `Path=` value. Returns `None` for malformed escapes or invalid UTF-8.
 #[must_use]
 pub fn percent_decode(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = *bytes.get(i + 1)?;
-            let lo = *bytes.get(i + 2)?;
-            let digit = |v: u8| match v {
-                b'0'..=b'9' => Some(v - b'0'),
-                b'a'..=b'f' => Some(v - b'a' + 10),
-                b'A'..=b'F' => Some(v - b'A' + 10),
-                _ => None,
-            };
-            out.push(digit(hi)? * 16 + digit(lo)?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+    String::from_utf8(flamewm_api::uri::percent_decode_bytes(raw.as_bytes())?).ok()
 }
 
 /// Parses the contents of a `.trashinfo` file into `(original path, deletion date)`.
