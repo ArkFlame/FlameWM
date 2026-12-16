@@ -235,3 +235,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - applications `exec_line.rs`: tokenizer treats `'` as a quote (an apostrophe in Exec drops the entry from the catalog), no `\s \n \t \r \\` first-layer unescape, empty quoted args dropped, `%i` ordering; spawn errors omit program and cwd (`launch.rs:233-241`); no `[Desktop Action]` launch path.
 - notifications: `image-path` reads any local PNG (<=1 MiB, 512 px) as a toast icon (file read oracle); dead-sender no-expiry toasts never pruned; DND/mute path skips the active caps so one sender can churn history and force ~4 snapshot fsyncs/s.
 - explorer: scan worker clones the full listing (`workers.rs:424` `Ok(all.clone())`), `FactCache` holds the path twice per row (~80 MB peak at 100k rows); header-click sort runs on the UI thread; JPEG EXIF orientation never applied (sideways thumbnails).
+
+### Cohort 19
+- `1431caa49` remote-fs: `classify` tests the changed-host-key markers before the generic "Host key verification failed" (a changed key was shown as a first-time Trust prompt).
+- wm-x11 `events.rs`: Start tap toggle and show-desktop/fullscreen-escape chords refuse under `_FLAMEWM_SESSION_LOCKED` (fails open on a property read error).
+### Queue add (cohort 19)
+- remote-fs: `trust_host_key` compares only the first token of known_hosts lines (hashed `|1|` entries never match, so a changed key can be appended); control-socket dir falls back to predictable `/tmp/flamewm-rfs-$USER` without ownership/mode checks (`client.rs:71-77`, `transport.rs:580-587`); no shutdown sweep of ssh masters (`ControlPersist=600`).
+- wm-x11 shortcuts: ScrollLock (Mod3) not in the 4-variant lock expansion (`shortcuts.rs:307`), so chords die while ScrollLock is on; MappingNotify regrab (capsule 1 of s78, see log `mxqlf6mq-a3e468`).
