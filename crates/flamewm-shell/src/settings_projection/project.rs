@@ -111,7 +111,9 @@ pub fn project(
                 document,
                 taskbar_items(Some(snapshot)),
             )?;
-            project_clock_at(document, Local::now(), clock_display(snapshot))?;
+            // The clock text is owned by the tick's `clock_text_cache` path (`app/timers.rs`).
+            // It reprojects on a settings revision/clock-key change and on every boundary tick,
+            // so this settings pass must not write the clock again with a fresh `Local::now()`.
             project_start_icon(document, custom_start_icon(snapshot))?;
         }
         SurfaceKind::Start | SurfaceKind::StartFlyout => {

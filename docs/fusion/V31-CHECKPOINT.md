@@ -1,0 +1,31 @@
+# V31 checkpoint (source-only; SOURCE-REVIEWED / UNBUILT / UNTESTED)
+
+Base HEAD: 288cff92e. Remote: origin (ArkFlame/FlameWM). Policy: no build/test/run; no stable version bump.
+Push: `.githooks/pre-push` runs `cargo fmt --check` and a python guard, both forbidden by the V31 goal,
+so commits stay LOCAL until a separately authorized validation run. Not claimed as synchronized.
+
+Models: all workers `commandcode/deepseek/deepseek-v4.1-flash` (CommandCode); no fallback used.
+
+## Landed (hypotheses, no measurements)
+1. flamewm-imageviewer decode.rs/lib.rs: Frame replies go through a latest-wins `FrameSlot` instead of an
+   unbounded channel (bounds resident full-frame buffers during pan/zoom). Seq/generation gate unchanged.
+2. flamewm-reactor child_pipe.rs: post-spawn setup failure kills and detach-reaps the child (was leaked).
+3. flamewm-task-manager model.rs `change_nice`: pidfd pin plus identity recheck, mirroring `signal_with`.
+   Residual: numeric `renice` still has a small TOCTOU window.
+4. flamewm-render-x11 event_loop.rs: MAP_NOTIFY skips the `_NET_WM_STATE_HIDDEN` read when the surface
+   does not track it (`net_wm_state == 0`).
+5. flamewm-shell settings_projection: removed the duplicate panel clock write; the tick path owns it
+   (settings apply calls `request_tick`, which sees the new settings revision).
+   Stale doc comment remains in projection/clock.rs.
+
+## Rejected
+- Explorer clash probe via plain `std::fs` (loses the 250 ms hung-mount deadline, pins an aux lane).
+- Layout scratch reuse (needs owned `Style` per flex child; reverses the deliberate `Cow` choice).
+- Terminal hidden-tab find rescan: needs refresh hooks in keyboard.rs/overlay.rs/grid.rs/tabs.rs; deferred.
+
+## Next candidates
+- NM root `GetAll` already carries Devices/ActiveConnections; reconcile still issues two more reads.
+- Lock subscribes to the whole control interface set; add per-interface match rules.
+- Task Manager cold-PID cache never refreshes UID/command (needs product call).
+- X11 root extent queried on every backdrop recapture.
+- Terminal Run clone in row rebuild; scout 02 (Wayland) still pending.

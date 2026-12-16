@@ -498,7 +498,11 @@ impl X11App {
                     // the unmap. The server's VisibilityNotify after the map corrects it.
                     // SAFETY: the XMapEvent prefix is the common XAnyEvent window field.
                     if unsafe { event.xany.window } == self.window {
-                        let hidden = unsafe { self.read_state_hidden() }.unwrap_or(false);
+                        let hidden = if self.net_wm_state != 0 {
+                            unsafe { self.read_state_hidden() }.unwrap_or(false)
+                        } else {
+                            false
+                        };
                         self.update_obscured(false, hidden);
                     }
                 }

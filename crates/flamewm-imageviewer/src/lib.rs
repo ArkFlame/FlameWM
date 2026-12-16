@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 
@@ -585,6 +585,8 @@ pub fn run() -> Result<(), String> {
     let generation = Arc::new(AtomicU64::new(0));
     let worker_generation = Arc::clone(&generation);
     let (reply_tx, reply_rx) = mpsc::channel::<Reply>();
+    let frame_slot: decode::FrameSlot = Arc::new(Mutex::new(None));
+    let worker_frames = Arc::clone(&frame_slot);
     let (mut reader, mut writer) = UnixStream::pair().map_err(|error| error.to_string())?;
     reader
         .set_nonblocking(true)
@@ -607,7 +609,13 @@ pub fn run() -> Result<(), String> {
     std::thread::Builder::new()
         .name("flamewm-imageviewer-decode".into())
         .spawn(move || {
-            decode::run_with_generation(&job_rx, &reply_tx, &mut writer, worker_generation);
+            decode::run_with_generation(
+                &job_rx,
+                &reply_tx,
+                &mut writer,
+                worker_generation,
+                worker_frames,
+            );
         })
         .map_err(|error| error.to_string())?;
 
@@ -703,6 +711,13 @@ pub fn run() -> Result<(), String> {
                     Ok(reply) => app.reply(reply, doc)?,
                     Err(_) => break,
                 }
+            }
+            let frame = frame_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(reply) = frame {
+                app.reply(reply, doc)?;
             }
             Ok(())
         },

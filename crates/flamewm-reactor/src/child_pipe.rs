@@ -152,19 +152,31 @@ impl ChildPipe {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("child stdin missing"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("child stdout missing"))?;
-        let flags = fcntl_getfl(stdout.as_fd()).map_err(io::Error::from)?;
-        fcntl_setfl(stdout.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
-        // Stdin is nonblocking too: a full pipe must answer WouldBlock, never park the event loop.
-        let flags = fcntl_getfl(stdin.as_fd()).map_err(io::Error::from)?;
-        fcntl_setfl(stdin.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+        let setup = (|| -> io::Result<(ChildStdin, ChildStdout)> {
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("child stdin missing"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("child stdout missing"))?;
+            let flags = fcntl_getfl(stdout.as_fd()).map_err(io::Error::from)?;
+            fcntl_setfl(stdout.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+            // Stdin is nonblocking too: a full pipe must answer WouldBlock, never park the event loop.
+            let flags = fcntl_getfl(stdin.as_fd()).map_err(io::Error::from)?;
+            fcntl_setfl(stdin.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+            Ok((stdin, stdout))
+        })();
+        let (stdin, stdout) = match setup {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                // A dropped `Child` neither kills nor reaps, so release the spawned child here.
+                let _ = child.kill();
+                let _ = detach_reaper(child, REAPER_GRACE);
+                return Err(error);
+            }
+        };
         let pid = child.id();
         Ok(Self {
             transport: Transport::Process {

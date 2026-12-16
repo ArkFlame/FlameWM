@@ -113,6 +113,11 @@ pub enum Job {
     Siblings { path: PathBuf },
 }
 
+/// Latest-wins slot for full-frame replies between the decode worker and the UI. The worker
+/// stores a new frame here instead of queueing it on the unbounded reply channel, so a burst of
+/// pan/zoom frames leaves at most one stale frame resident until the UI drains it.
+pub type FrameSlot = Arc<Mutex<Option<Reply>>>;
+
 pub enum Reply {
     Loaded {
         generation: u64,
@@ -944,7 +949,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
 /// Worker loop. Returns when the UI side drops its sender.
 #[cfg(test)]
 pub fn run(jobs: &Receiver<Job>, replies: &Sender<Reply>, wake: &mut UnixStream) {
-    run_until(jobs, replies, wake, None);
+    run_until(jobs, replies, wake, None, None);
 }
 
 /// [`run`] with the UI-owned generation counter. A `Load` for an older generation stops at its
@@ -954,8 +959,9 @@ pub fn run_with_generation(
     replies: &Sender<Reply>,
     wake: &mut UnixStream,
     generation: Arc<AtomicU64>,
+    frames: FrameSlot,
 ) {
-    run_until(jobs, replies, wake, Some(generation));
+    run_until(jobs, replies, wake, Some(generation), Some(frames));
 }
 
 fn run_until(
@@ -963,6 +969,7 @@ fn run_until(
     replies: &Sender<Reply>,
     wake: &mut UnixStream,
     generation: Option<Arc<AtomicU64>>,
+    frames: Option<FrameSlot>,
 ) {
     let mut worker = Worker::with_preview(decode_file_until, Some(decode_file_preview_until));
     let mut load: Option<Job> = None;
@@ -1024,7 +1031,7 @@ fn run_until(
                     message,
                 },
             };
-            send(replies, wake, reply);
+            send(replies, wake, frames.as_ref(), reply);
         } else if let Some(Job::View {
             generation,
             seq,
@@ -1046,15 +1053,34 @@ fn run_until(
                     message,
                 },
             };
-            send(replies, wake, reply);
+            send(replies, wake, frames.as_ref(), reply);
         } else if let Some(path) = listing.take() {
             let images = super::siblings(&path);
-            send(replies, wake, Reply::Siblings { path, images });
+            send(
+                replies,
+                wake,
+                frames.as_ref(),
+                Reply::Siblings { path, images },
+            );
         }
     }
 }
 
-fn send(replies: &Sender<Reply>, wake: &mut UnixStream, reply: Reply) {
+fn send(
+    replies: &Sender<Reply>,
+    wake: &mut UnixStream,
+    frames: Option<&FrameSlot>,
+    reply: Reply,
+) {
+    // Frames are the only large replies and are superseded by a newer view, so the UI coalesces
+    // them through a latest-wins slot. Errors, loads and listings keep the ordered channel.
+    if let Reply::Frame { .. } = &reply {
+        if let Some(frames) = frames {
+            *frames.lock().unwrap_or_else(PoisonError::into_inner) = Some(reply);
+            let _ = wake.write(&[1]);
+            return;
+        }
+    }
     if replies.send(reply).is_ok() {
         // A full wake pipe already holds unread bytes, so the UI wakes either way.
         let _ = wake.write(&[1]);

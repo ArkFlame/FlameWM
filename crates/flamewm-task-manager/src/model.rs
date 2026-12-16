@@ -861,14 +861,33 @@ pub fn check_identity(pid: u32, start: u64) -> bool {
 }
 
 pub fn change_nice(pid: u32, start: u64, nice: i32) -> Result<(), String> {
-    if !(-20..=19).contains(&nice) || !check_identity(pid, start) {
-        return Err("Process exited, PID changed, or priority is invalid".into());
+    let changed = || "Process exited, PID changed, or priority is invalid".to_owned();
+    if !(-20..=19).contains(&nice) {
+        return Err(changed());
+    }
+    let target = i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 1)
+        .and_then(Pid::from_raw)
+        .ok_or_else(changed)?;
+    if !check_identity(pid, start) {
+        return Err(changed());
+    }
+    // Pin the identity across the numeric renice, like `signal_with` does for signals.
+    let pidfd = match pidfd_open(target, PidfdFlags::empty()) {
+        Ok(pidfd) => Some(pidfd),
+        Err(Errno::NOSYS) => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    if !check_identity(pid, start) {
+        return Err(changed());
     }
     // `renice` is executed directly with numeric argv, never through a shell or sudo.
     let output = std::process::Command::new("renice")
         .args(["-n", &nice.to_string(), "-p", &pid.to_string()])
         .output()
         .map_err(|error| error.to_string())?;
+    drop(pidfd);
     if output.status.success() {
         Ok(())
     } else {
