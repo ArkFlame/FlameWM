@@ -330,3 +330,10 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 31; logs s113 `mxqnrq0h-8057c9`, s114 `mxqnrs0l-9ef928`)
 - explorer convert: format probe on UI thread; conversion sets no `busy`, has no cancel (30 min `MEDIA_TIMEOUT`), `cancel_conversions` never wired from Explorer.
 - archiver-app: window close joins the worker with no timeout; resume after `LoadFailed` re-decodes from start (O(n^2)); Ark drop staging dir 0755 and orphaned on kill; entry names projected without control filtering; `free_destination` exists()-then-create race.
+
+### Cohort 32
+- wm-wayland `handlers.rs` `minimize_request`: dismisses a popup grab rooted on the minimized window (keyboard focus stuck on an invisible popup).
+### Queue add (cohort 32; logs s115 `mxqnwx7v-bd5a8b`, s116 `mxqnx1fq-0a9289`)
+- xdg-activation accepts any token with a serial (`protocols/compat.rs:49-60,182-210`): focus steal without input; needs an issued-serial ring.
+- No per-client layer-surface cap (`handlers.rs:1473`, O(M^2) arrange); popup grab also survives root unmap (`had_buffer -> !has_buffer`).
+- settings (flamewm-platform `settings/`): unknown `hotkey.<action>` from a newer version quarantines the whole file (`snapshot_parse.rs:92`, `product_validate.rs:321`); shortcut normalize does not canonicalize modifier order/aliases, so duplicates slip through (`shortcuts.rs:570-601`); no keysym validation.
