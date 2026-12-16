@@ -362,3 +362,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 36 (no source change; queue only)
 - remote-fs `trust_host_key` (`client.rs:1091`): compares only the first known_hosts token, so hashed `|1|` entries, `[host]:port`, comma lists, `@cert-authority`/`@revoked` markers and multi-key hosts are mishandled. Scout patch (s123 `mxqpcfvj-d7de67`) needs an `ssh-keygen -F` subprocess: product call, not applied.
 - render-x11 (s124 `mxqpcgc9-6877ea`): `protocol_error_ignore` swallows BadAlloc; raw `XCreatePixmap`/`XCreateGC`/`XRenderCreatePicture` sites bypass the checked allocator (`backend_mask.rs:87`, `live_backdrop.rs:874`); Xft color cache has no eviction bound.
+
+### Cohort 37
+- session-env registry skips control-char values (`349ceee4e`); screenshot `new_file` retries after `create_dir_all` on NotFound.
+- Queue: screenshot writes the final path directly (no temp+rename), dirs get umask mode, one-shot window crop not revalidated after resize; shell-core `CalendarGrid::build` uses the UTC date (no production caller); session registry `.tmp` files never cleaned, default modes.
