@@ -610,7 +610,12 @@ fn spawn_child(launch: &Launch, slave: &File) -> io::Result<Child> {
         command
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", "FlameWM");
+            .env("TERM_PROGRAM", "FlameWM")
+            // Session-supervisor bookkeeping belongs to the desktop child only; a user shell and
+            // everything it launches must not inherit logout ownership (the WM strips these too).
+            .env_remove("FLAMEWM_SESSION_SUPERVISOR_PID")
+            .env_remove("FLAMEWM_SESSION_LOGOUT_OWNER")
+            .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
         if let Some(cwd) = &launch.cwd {
             command.current_dir(cwd);
         }
