@@ -17,6 +17,19 @@ pub fn is_temporary_convert_name(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|text| text.starts_with(TEMP_CONVERT_PREFIX))
 }
 
+/// Private scratch prefixes of `paste.rs` (`scratch_beside`): the in-progress copy and the parked
+/// source of a cross-device move. Exact prefixes, so user dotfiles stay visible.
+const TEMP_PASTE_PREFIXES: [&str; 2] = [".flamewm-paste-", ".flamewm-moving-"];
+
+/// Any private in-progress file this crate or its callers publish by rename: converter output,
+/// paste copy, parked move source. Never a desktop icon.
+fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+    is_temporary_convert_name(name)
+        || name
+            .to_str()
+            .is_some_and(|text| TEMP_PASTE_PREFIXES.iter().any(|prefix| text.starts_with(prefix)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopItemKind {
     Directory,
@@ -93,9 +106,9 @@ impl DesktopModel {
             .map_err(|error| io_error("read desktop directory", error))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| io_error("read desktop entry", error))?;
-        // The converter publishes atomically; suppress only its private
+        // Converter and paste publish atomically; suppress only their private
         // in-progress files, not user-created dotfiles in general.
-        entries.retain(|entry| !is_temporary_convert_name(&entry.file_name()));
+        entries.retain(|entry| !is_temporary_name(&entry.file_name()));
         // Placement depends on name order, so sort. Skip the sort when the listing is already in
         // order, and compute each name key once instead of once per comparison.
         if !entries
