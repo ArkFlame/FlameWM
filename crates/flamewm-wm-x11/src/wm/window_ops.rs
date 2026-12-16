@@ -492,6 +492,28 @@ impl<C: Connection> Wm<'_, C> {
         // later publish failure: it is the last published state, and the early
         // return in `restore_minimized` must not strand a mapped window whose
         // `_NET_WM_STATE`/`WM_STATE` still advertise Iconic/Hidden.
+        // `reconcile_work_area` skips minimized clients, so a restore after an output or strut
+        // change would map at its stale saved frame. Rehome a non-tiled restore to the current
+        // outputs before the map, with the same helper and arguments the publish path uses.
+        let rehome = self.clients.get(&client).and_then(|state| {
+            (!state.is_maximized() && !state.is_fullscreen())
+                .then_some((state.placement.mode, state.outer))
+        });
+        if let Some((mode, outer)) = rehome {
+            let next = rehome_outer(
+                mode,
+                outer,
+                &self.output_work_areas,
+                self.work_area(),
+                crate::live_settings::window_margin(),
+            );
+            if next != outer {
+                if let Some(state) = self.clients.get_mut(&client) {
+                    state.set_outer(next);
+                }
+                self.apply_frame_geometry(client)?;
+            }
+        }
         if visible {
             self.conn.map_window(frame)?;
             if let Some(state) = self.clients.get_mut(&client) {
@@ -722,21 +744,45 @@ impl<C: Connection> Wm<'_, C> {
         let Some(client) = self.active else {
             return Ok(());
         };
-        let Some(state) = self.clients.get_mut(&client) else {
+        // Snapshot before borrowing the outputs: the planner is the same one the pointer drag
+        // uses, so the keyboard step keeps the window on the outputs and its titlebar reachable.
+        let Some((start, hints)) = self
+            .clients
+            .get(&client)
+            .filter(|state| state.is_floating())
+            .map(|state| {
+                (
+                    PlacementSnapshot {
+                        mode: state.placement.mode,
+                        rect: state.placement.current,
+                    },
+                    state.hints,
+                )
+            })
+        else {
             return Ok(());
         };
-        if !state.is_floating() {
-            return Ok(());
-        }
-        let mut rect = state.outer;
         let (dx, dy) = match direction {
             GridDirection::Left => (-STEP, 0),
             GridDirection::Right => (STEP, 0),
             GridDirection::Up => (0, -STEP),
             GridDirection::Down => (0, STEP),
         };
-        rect.x = rect.x.saturating_add(dx);
-        rect.y = rect.y.saturating_add(dy);
+        let outputs = self.output_root_rects();
+        let req = GeometryRequest {
+            reason: GeometryReason::InteractiveMove,
+            start,
+            pointer_delta: (dx, dy),
+            edges: ResizeEdges::none(),
+            work_area: to_root_rect(self.work_area_for_rect(start.rect.to_legacy())),
+            outputs: &outputs,
+            hints,
+            frame_extents: self.extents_for(client),
+        };
+        let rect = from_root_rect(crate::frame::geometry::plan_move(&req).frame);
+        let Some(state) = self.clients.get_mut(&client) else {
+            return Ok(());
+        };
         state.set_outer(rect);
         state.placement.current = RootRect::from_legacy(rect);
         state.placement.floating_restore = state.placement.current;
@@ -753,23 +799,51 @@ impl<C: Connection> Wm<'_, C> {
         let Some(client) = self.active else {
             return Ok(());
         };
-        let Some(state) = self.clients.get_mut(&client) else {
+        let Some((start, hints)) = self
+            .clients
+            .get(&client)
+            .filter(|state| state.is_floating())
+            .map(|state| {
+                (
+                    PlacementSnapshot {
+                        mode: state.placement.mode,
+                        rect: state.placement.current,
+                    },
+                    state.hints,
+                )
+            })
+        else {
             return Ok(());
         };
-        if !state.is_floating() {
-            return Ok(());
-        }
-        let mut rect = state.outer;
-        rect.width = if grow {
-            rect.width.saturating_add(STEP_W as u32)
+        // The keyboard step keeps its 160x96 floor; the delta it produces is then routed through
+        // the pointer resize planner, which owns the quarter-visible rule, the work-area growth
+        // cap and the client size hints.
+        let width = if grow {
+            start.rect.w.saturating_add(STEP_W)
         } else {
-            rect.width.saturating_sub(STEP_W as u32).max(160)
+            start.rect.w.saturating_sub(STEP_W).max(160)
         };
-        rect.height = if grow {
-            rect.height.saturating_add(STEP_H as u32)
+        let height = if grow {
+            start.rect.h.saturating_add(STEP_H)
         } else {
-            rect.height.saturating_sub(STEP_H as u32).max(96)
+            start.rect.h.saturating_sub(STEP_H).max(96)
         };
+        let (dx, dy) = (
+            width.saturating_sub(start.rect.w),
+            height.saturating_sub(start.rect.h),
+        );
+        let outputs = self.output_root_rects();
+        let req = GeometryRequest {
+            reason: GeometryReason::InteractiveResize,
+            start,
+            pointer_delta: (dx, dy),
+            edges: ResizeEdges::bottom_right(),
+            work_area: to_root_rect(self.work_area_for_rect(start.rect.to_legacy())),
+            outputs: &outputs,
+            hints,
+            frame_extents: self.extents_for(client),
+        };
+        let rect = from_root_rect(crate::frame::geometry::plan_resize(&req).frame);
         self.apply_floating_rect(client, rect)
     }
 
