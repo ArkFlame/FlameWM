@@ -15,9 +15,13 @@ use crate::visit::{Entry, Kind, Listing, under_any, visit, visit_with_password, 
 /// Most entries one archive may list before extraction refuses it.
 const MAX_ENTRIES: usize = 1_000_000;
 /// Free space kept untouched on the destination filesystem while an archive expands.
-const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+pub(crate) const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
 /// Names tried for a temporary file beside one target before giving up.
 const TEMP_ATTEMPTS: u32 = 64;
+/// Longest file name Linux filesystems accept, in bytes.
+const NAME_MAX: usize = 255;
+/// Tail of the private temporary file written beside a target before the rename.
+const TEMP_TAIL: &str = ".flamepart";
 
 /// Extracts `archive` into `dest`. Encrypted zip entries need `extract_with_password`.
 ///
@@ -450,12 +454,12 @@ fn headroom(written: u64, available: u64, reserve: u64) -> u64 {
     available.saturating_sub(reserve).saturating_sub(written)
 }
 
-fn available_bytes(dest: &Path) -> io::Result<u64> {
+pub(crate) fn available_bytes(dest: &Path) -> io::Result<u64> {
     let stat = rustix::fs::statvfs(dest)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-fn no_space() -> io::Error {
+pub(crate) fn no_space() -> io::Error {
     io::Error::new(
         io::ErrorKind::StorageFull,
         "archive needs more space than the destination has free",
@@ -496,8 +500,19 @@ fn extract_one(
 ) -> Result<()> {
     match entry.kind {
         Kind::Dir => {
+            let path = dest.join(rel);
             safe_path::reject_symlinks(dest, rel)?;
-            fs::create_dir_all(dest.join(rel))?;
+            fs::create_dir_all(&path)?;
+            // Archive directories keep their permission bits instead of the umask default.
+            // Owner rwx is forced so later entries can be written inside; setuid/setgid/sticky
+            // are never restored, matching files, and group/other write is dropped like the
+            // default umask would, so an archive cannot make a directory world-writable. The
+            // destination root itself (an empty relative path, e.g. a `./` entry) is the user's
+            // choice and is never re-moded. Errors propagate like a file's mode error.
+            if let Some(bits) = entry.mode.filter(|_| !rel.as_os_str().is_empty()) {
+                let mode = fs::Permissions::from_mode((bits & 0o755) | 0o700);
+                fs::set_permissions(&path, mode)?;
+            }
             // Entries that follow usually live in this freshly checked directory.
             state.ready_parent = Some(rel.to_path_buf());
             summary.dirs += 1;
@@ -528,17 +543,33 @@ fn prepare_parent(dest: &Path, rel: &Path, ready_parent: &mut Option<PathBuf>) -
 
 /// Creates a brand-new temporary file beside `target` (`.<name>.flamepart`). `create_new` never
 /// opens an existing name, so a stale or planted temporary is never written through.
+///
+/// The temporary keeps the readable entry name only while the whole file name fits `NAME_MAX`
+/// with room for the longest retry suffix; a name at the limit would otherwise fail with
+/// `ENAMETOOLONG`, which is not retried, and abort the extraction. A long name gets a short
+/// stem instead. The rename target stays the real name either way.
 fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
-    let name = target
+    // `.` + name + longest suffix (`.63`) + `.flamepart` must fit in one file name.
+    let margin = 1 + format!(".{}", TEMP_ATTEMPTS - 1).len() + TEMP_TAIL.len();
+    // Non-UTF-8 names fall back to the short stem: the temp name is cosmetic, the rename target
+    // is the real path.
+    let readable = target
         .file_name()
-        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        .and_then(|name| name.to_str())
+        .filter(|name| name.len() + margin <= NAME_MAX);
     for attempt in 0..TEMP_ATTEMPTS {
         let suffix = if attempt == 0 {
             String::new()
         } else {
             format!(".{attempt}")
         };
-        let temp = target.with_file_name(format!(".{name}{suffix}.flamepart"));
+        let temp = match readable {
+            Some(name) => target.with_file_name(format!(".{name}{suffix}{TEMP_TAIL}")),
+            None => target.with_file_name(format!(
+                ".flamewm-extract-{}-{attempt}{TEMP_TAIL}",
+                std::process::id()
+            )),
+        };
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}

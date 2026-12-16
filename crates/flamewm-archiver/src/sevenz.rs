@@ -930,6 +930,15 @@ pub(crate) fn extract_with(
     let created = !dest.exists();
     safe_path::reject_symlinks(dest, Path::new(""))?;
     fs::create_dir_all(dest)?;
+    // The external tool expands the whole archive into the stage, so zip and tar's free-space
+    // rule applies up front here too: refuse before it fills the disk instead of after. A
+    // listing that reported no sizes (`bytes == 0`) cannot be checked.
+    if progress.bytes != 0 {
+        let free = crate::extract::available_bytes(dest)?;
+        if progress.bytes > free.saturating_sub(crate::extract::SPACE_RESERVE) {
+            return Err(ArchiveError::Io(crate::extract::no_space()));
+        }
+    }
     // The guard is armed inside `allocate_stage` immediately on `create_dir`
     // success, so no created stage is ever unguarded: a panic there cannot
     // orphan it in `dest`, and a panic unwinding through `stage_and_move`
