@@ -28,4 +28,5 @@ Models: all workers `commandcode/deepseek/deepseek-v4.1-flash` (CommandCode); no
 - Lock subscribes to the whole control interface set; add per-interface match rules.
 - Task Manager cold-PID cache never refreshes UID/command (needs product call).
 - X11 root extent queried on every backdrop recapture.
-- Terminal Run clone in row rebuild; scout 02 (Wayland) still pending.
+- Terminal Run clone in row rebuild.
+- Wayland DRM scoped paints (drm/mod.rs:3385, drm/events.rs:1017-1086): `pending_callback_frames` walks every surface tree on cursor-rate paints and allocates a Vec; low-risk option is an out-param scratch buffer. Also per-paint `Vec<String>` output-name clones (events.rs:611-633). Medium risk, claim DRM files before editing.
