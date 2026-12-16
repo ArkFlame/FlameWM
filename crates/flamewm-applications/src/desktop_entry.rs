@@ -80,7 +80,7 @@ pub(crate) fn desktop_entry_labels(
 }
 
 /// Locale preference list in XDG/gettext order: `LANGUAGE` (colon-separated),
-/// then `LC_MESSAGES`, then `LANG`. Empty, `C` and `POSIX` entries are skipped.
+/// then `LC_ALL`, `LC_MESSAGES`, `LANG`. Empty, `C` and `POSIX` entries are skipped.
 /// The first set variable wins for the non-LANGUAGE tiers, matching gettext.
 #[must_use]
 pub fn locale_preference_from_env(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
@@ -88,8 +88,9 @@ pub fn locale_preference_from_env(env: &dyn Fn(&str) -> Option<String>) -> Vec<S
     if let Some(language) = env("LANGUAGE").filter(|value| !value.is_empty()) {
         raw.extend(language.split(':').map(str::to_owned));
     }
-    let base = env("LC_MESSAGES")
+    let base = env("LC_ALL")
         .filter(|value| !value.is_empty())
+        .or_else(|| env("LC_MESSAGES").filter(|value| !value.is_empty()))
         .or_else(|| env("LANG").filter(|value| !value.is_empty()));
     raw.extend(base);
     let mut locales = Vec::new();
