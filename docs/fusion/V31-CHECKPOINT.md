@@ -382,3 +382,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 41
 - conversion-core `tools.rs`/`conversion.rs` (s138 `mxqr8ip6-496b91`): VideoCompress/VideoFirst10 add `-sn` and an even-size scale filter; ICO conversion adds `-resize 256x256>`; `.tif` sources keep all pages (no `[0]`).
 - Queue: Settings `keyboardLayout` is applied once at seat creation and never live (needs a SetKeyboardLayout control command + modifier re-latch, s139 `mxqr8uun-3917d6`); taskbar drag marker/target uses the whole listed count, not the 9 drawn cells (s137 `mxqr21du-f77fe1`).
+
+### Cohort 42
+- `2ea61362d` safe_config `atomic_write_text` rewrites a group/world-readable config even when unchanged (API-key file stayed 0644); remote-fs shell templates prefix `LC_ALL=C` (stderr classification on localized hosts; the one exact-string assertion on `cat` updated to match).
+- Queue (s140 `mxqriyc7-1729b9`, s141 `mxqriylq-ae8e28`): udisksctl "not mounted"/"busy" matching is English-only (`explorer/places.rs:688,695`; fix: classify by exit code or `LC_ALL=C` env on the child); settings writer has no quarantine of a file changed by another writer (last writer wins, `persist.rs:107`), line-boundary truncation accepted silently, `settings_persist.rs:72` `unwrap_or_default` persists defaults on a parse failure.
