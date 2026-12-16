@@ -22,6 +22,9 @@ pub struct Query {
     pub types: Vec<String>,
     /// Folder from an `in:` filter, with `~` expanded.
     pub scope: Option<String>,
+    /// Lowercase copy of `scope`, so the `in:` check compares against [`Entry::lower`] without
+    /// lowercasing the scope for every entry.
+    scope_lower: Option<String>,
 }
 
 impl Query {
@@ -46,6 +49,7 @@ impl Query {
                     folder.trim_end_matches('/').to_owned()
                 };
                 if !folder.is_empty() {
+                    query.scope_lower = Some(folder.to_lowercase());
                     query.scope = Some(folder);
                 }
             } else {
@@ -162,11 +166,12 @@ fn passes_filters(entry: &Entry, query: &Query) -> bool {
             _ => return false,
         }
     }
-    if let Some(scope) = &query.scope {
+    if let Some(scope) = &query.scope_lower {
         let inside = if scope == "/" {
-            entry.path.starts_with('/')
+            entry.lower.starts_with('/')
         } else {
-            entry.path.starts_with(scope.as_str()) && entry.path[scope.len()..].starts_with('/')
+            entry.lower.starts_with(scope.as_str())
+                && entry.lower.as_bytes().get(scope.len()) == Some(&b'/')
         };
         if !inside {
             return false;
