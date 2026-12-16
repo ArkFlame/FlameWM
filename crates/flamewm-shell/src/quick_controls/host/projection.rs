@@ -138,6 +138,7 @@ pub(crate) fn project_snapshot(
     runtime: &mut SurfaceRuntime,
     surface: SurfaceHandle,
     snapshot: &QuickControlSnapshot,
+    icons: &mut crate::projection::AudioIcons,
     kind: QuickControlKind,
 ) -> Result<(), String> {
     let shell = shell_snapshot(std::rc::Rc::clone(&snapshot.system));
@@ -146,6 +147,7 @@ pub(crate) fn project_snapshot(
             let root = match kind {
                 QuickControlKind::Audio => "audio-popup",
                 QuickControlKind::Network => "wifi-popup",
+                QuickControlKind::Bluetooth => "bluetooth-popup",
                 QuickControlKind::Calendar => "clock-popup",
                 QuickControlKind::Battery => "battery-popup",
                 QuickControlKind::Weather => "weather-popup",
@@ -168,10 +170,22 @@ pub(crate) fn project_snapshot(
                     crate::projection::project_audio_full(
                         document,
                         optimistic_shell.as_ref().unwrap_or(&shell),
+                        &snapshot.applications,
                         snapshot.audio_tab,
                         snapshot.audio_settings,
                         snapshot.audio_scroll_offset,
                     )
+                    .and_then(|()| {
+                        crate::projection::project_audio_icons(
+                            document,
+                            &shell.system.audio,
+                            &snapshot.applications,
+                            snapshot.audio_tab,
+                            snapshot.audio_scroll_offset,
+                            icons,
+                            PACKAGED_ROOT.get().map(std::path::PathBuf::as_path),
+                        )
+                    })
                     .and_then(|()| {
                         crate::projection::project_audio_focus(
                             document,
@@ -182,70 +196,6 @@ pub(crate) fn project_snapshot(
                 }
                 QuickControlKind::Network => {
                     let query = &snapshot.network_query;
-                    document.visible(
-                        "network-wifi-content",
-                        snapshot.network_tab == NetworkTab::Wifi,
-                    )?;
-                    document.visible(
-                        "network-bluetooth-content",
-                        snapshot.network_tab == NetworkTab::Bluetooth,
-                    )?;
-                    document.visible(
-                        "network-tab-wifi-selected",
-                        snapshot.network_tab == NetworkTab::Wifi,
-                    )?;
-                    document.visible(
-                        "network-tab-bluetooth-selected",
-                        snapshot.network_tab == NetworkTab::Bluetooth,
-                    )?;
-                    // APG tab semantics the visual indicator alone cannot convey: the
-                    // selected tab carries aria-selected and the roving tabindex, and
-                    // each pane is labelled by its tab (UI reference, tablist lines).
-                    let wifi_selected = snapshot.network_tab == NetworkTab::Wifi;
-                    document.attribute("network-tab-wifi", "role", "tab")?;
-                    document.attribute(
-                        "network-tab-wifi",
-                        "aria-selected",
-                        if wifi_selected { "true" } else { "false" },
-                    )?;
-                    document.attribute(
-                        "network-tab-wifi",
-                        "aria-controls",
-                        "network-wifi-content",
-                    )?;
-                    document.attribute(
-                        "network-tab-wifi",
-                        "tabindex",
-                        if wifi_selected { "0" } else { "-1" },
-                    )?;
-                    document.attribute("network-tab-bluetooth", "role", "tab")?;
-                    document.attribute(
-                        "network-tab-bluetooth",
-                        "aria-selected",
-                        if wifi_selected { "false" } else { "true" },
-                    )?;
-                    document.attribute(
-                        "network-tab-bluetooth",
-                        "aria-controls",
-                        "network-bluetooth-content",
-                    )?;
-                    document.attribute(
-                        "network-tab-bluetooth",
-                        "tabindex",
-                        if wifi_selected { "-1" } else { "0" },
-                    )?;
-                    document.attribute("network-wifi-content", "role", "tabpanel")?;
-                    document.attribute(
-                        "network-wifi-content",
-                        "aria-labelledby",
-                        "network-tab-wifi",
-                    )?;
-                    document.attribute("network-bluetooth-content", "role", "tabpanel")?;
-                    document.attribute(
-                        "network-bluetooth-content",
-                        "aria-labelledby",
-                        "network-tab-bluetooth",
-                    )?;
                     crate::projection::project_network_full(
                         document,
                         &shell,
@@ -253,15 +203,6 @@ pub(crate) fn project_snapshot(
                         snapshot.network_scroll_offset,
                         snapshot.network_forget_confirmation.as_ref(),
                     )?;
-                    // The header scan action is a Wi-Fi scan; Bluetooth discovery
-                    // starts automatically with the tab instead, so the Wi-Fi scan
-                    // button must not stay visible on the Bluetooth pane.
-                    // The password prompt is Wi-Fi-only too: it sits outside the Wi-Fi
-                    // pane in the template, so hide it with the pane it belongs to.
-                    if snapshot.network_tab == NetworkTab::Bluetooth {
-                        document.visible("network-scan", false)?;
-                        document.visible("network-secret", false)?;
-                    }
                     crate::projection::project_network_details(
                         document,
                         &shell,
@@ -270,28 +211,6 @@ pub(crate) fn project_snapshot(
                         snapshot.network_details_path.as_deref(),
                     )?;
                     crate::projection::project_network_focus(document, snapshot.network_focus)?;
-                    crate::projection::project_bluetooth_power(
-                        document,
-                        &snapshot.system.bluetooth,
-                    )?;
-                    crate::projection::project_bluetooth_row(document, &snapshot.system.bluetooth)?;
-                    // Discovery state comes only from the confirmed snapshot: while the
-                    // adapter is searching, the status line says so instead of the
-                    // no-paired-devices fallback. A connected device still leads.
-                    let bluetooth = &snapshot.system.bluetooth;
-                    if bluetooth.discovering
-                        && bluetooth.available
-                        && !bluetooth.devices.iter().any(|device| device.connected)
-                    {
-                        document.visible("network-bluetooth-row", true)?;
-                        document.text_ref("network-bluetooth-status", "Searching for devices…")?;
-                    }
-                    crate::projection::project_bluetooth_devices(
-                        document,
-                        &snapshot.system.bluetooth,
-                        snapshot.bluetooth_forget_confirmation.as_ref(),
-                        snapshot.system.revision,
-                    )?;
                     crate::projection::project_vpn_rows(document, &snapshot.system.network)?;
                     crate::projection::project_network_status(
                         document,
@@ -327,6 +246,12 @@ pub(crate) fn project_snapshot(
                         },
                     )
                 }
+                QuickControlKind::Bluetooth => crate::projection::project_bluetooth_popup(
+                    document,
+                    &snapshot.system.bluetooth,
+                    snapshot.bluetooth_forget_confirmation.as_ref(),
+                    snapshot.system.revision,
+                ),
                 QuickControlKind::Calendar => crate::projection::project_calendar(
                     document,
                     &snapshot.calendar,
@@ -346,7 +271,6 @@ pub(crate) fn project_snapshot(
                         document,
                         &snapshot.system.brightness,
                     )?;
-                    crate::projection::project_input_row(document, &snapshot.system.audio)?;
                     project_power_focus(document, snapshot.power_focus)
                 }
                 QuickControlKind::Weather => project_weather_popup(
@@ -373,23 +297,6 @@ pub(crate) fn select_audio_tab(snapshot: &mut QuickControlSnapshot, action: &str
     let changed = snapshot.audio_tab != tab || snapshot.audio_scroll_offset != 0;
     snapshot.audio_tab = tab;
     snapshot.audio_scroll_offset = 0;
-    changed
-}
-
-pub(crate) fn select_network_tab(snapshot: &mut QuickControlSnapshot, action: &str) -> bool {
-    let tab = match action {
-        "network.tab.wifi" => NetworkTab::Wifi,
-        "network.tab.bluetooth" => NetworkTab::Bluetooth,
-        _ => return false,
-    };
-    let changed = snapshot.network_tab != tab;
-    snapshot.network_tab = tab;
-    snapshot.network_focus = None;
-    // The filter field and the password prompt live in the Wi-Fi pane: leaving
-    // that pane must end their focus, or keystrokes keep editing an invisible
-    // field on the Bluetooth tab.
-    snapshot.network_filter_focused = false;
-    snapshot.network_secret_focused = false;
     changed
 }
 

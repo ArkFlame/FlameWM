@@ -375,15 +375,8 @@ impl ShellLoop {
                             | "battery"
                             | "weather"
                     ) {
-                        // Network and Bluetooth share one popup session. Replacing
-                        // it for either explicit tray route lets its initial tab apply
-                        // instead of treating the route as Keep.
-                        if matches!(name.as_str(), "network" | "bluetooth")
-                            && self.quick_kind_open
-                                == Some(flamewm_shell::quick_controls::QuickControlKind::Network)
-                        {
-                            self.close_quick_control_nonfatal();
-                        }
+                        // Network and Bluetooth are independent cards, so each tray
+                        // route replaces the other through its own session kind.
                         self.open_quick_control(runtime, &name, target);
                         self.end_start_session();
                         continue;
@@ -494,7 +487,13 @@ impl ShellLoop {
                         crate::entry::settings_projection::surface_backdrop_percents(settings)
                     };
                     self.context_menu = Some(state.clone());
-                    self.overflow_row = None;
+                    // A destructive confirmation starts on Cancel, so Enter changes
+                    // nothing; the other menus start with no row highlighted.
+                    self.overflow_row = matches!(
+                        &state.kind,
+                        crate::ContextMenuKind::StatusDisableConfirm { .. }
+                    )
+                    .then_some(0);
                     self.set_overflow_expanded(runtime, true)?;
                     let _measure = shell_stage!("shell.context.open.measure");
                     let _place = shell_stage!("shell.context.open.place");
@@ -651,6 +650,7 @@ impl ShellLoop {
             // This branch mirrors the offset-0 `project_audio` window.
             flamewm_shell::taskbar::status::audio::visible_rows(
                 &snapshot.system.audio,
+                &snapshot.applications,
                 self.audio_tab,
                 0,
             )

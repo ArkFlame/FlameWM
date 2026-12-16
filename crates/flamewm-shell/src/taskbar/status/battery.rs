@@ -104,14 +104,6 @@ pub const fn state_text(state: PowerState) -> &'static str {
     }
 }
 
-#[must_use]
-pub fn cpu_text(cpu_percent: Option<u8>) -> String {
-    match cpu_percent {
-        Some(percent) => format!("CPU usage: {}%", percent.min(100)),
-        None => "CPU usage: --%".to_owned(),
-    }
-}
-
 /// Progress fill width in px for a track of `track_width` px.
 #[must_use]
 pub fn progress_width(percent: u8, track_width: f32) -> f32 {
@@ -265,13 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn state_and_cpu_text_match_menu_copy() {
+    fn state_text_matches_menu_copy() {
         assert_eq!(state_text(PowerState::Charging), "Charging");
         assert_eq!(state_text(PowerState::Discharging), "Discharging");
         assert_eq!(state_text(PowerState::Full), "Fully charged");
         assert_eq!(state_text(PowerState::Empty), "Not charging");
-        assert_eq!(cpu_text(Some(7)), "CPU usage: 7%");
-        assert_eq!(cpu_text(None), "CPU usage: --%");
     }
 
     #[test]

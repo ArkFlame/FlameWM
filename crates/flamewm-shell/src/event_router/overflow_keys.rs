@@ -45,6 +45,13 @@ pub(crate) fn menu_row_actions(
             .iter()
             .map(|row| taskbar_row_action(row.id))
             .collect(),
+        ContextMenuKind::StatusIndicator { .. } => {
+            vec![crate::taskbar::status::DISABLE_MENU_ACTION.to_owned()]
+        }
+        ContextMenuKind::StatusDisableConfirm { .. } => vec![
+            crate::taskbar::status::CONFIRM_CANCEL_ACTION.to_owned(),
+            crate::taskbar::status::CONFIRM_OK_ACTION.to_owned(),
+        ],
         // Favorite toggle ("Add" or "Remove" for the current state), then Properties.
         ContextMenuKind::StartApp(_) => vec![
             START_MENU_FAVORITE_ACTION.to_owned(),
@@ -176,6 +183,38 @@ mod tests {
         assert_eq!(
             action_ids("task.menu.", rows),
             ["task.menu.pin", "task.menu.close"]
+        );
+    }
+
+    fn status_menu(kind: ContextMenuKind) -> ContextMenuState {
+        ContextMenuState {
+            kind,
+            revision: 1,
+            output: None,
+            interaction: None,
+            anchor: None,
+        }
+    }
+
+    #[test]
+    fn status_menu_rows_are_disable_then_confirm_cancel_and_ok() {
+        let snapshot = ShellSnapshot::default();
+        let indicator = status_menu(ContextMenuKind::StatusIndicator {
+            indicator: "weather".to_owned(),
+        });
+        assert_eq!(
+            menu_row_actions(Some(&indicator), &snapshot),
+            vec![crate::taskbar::status::DISABLE_MENU_ACTION.to_owned()]
+        );
+        let confirm = status_menu(ContextMenuKind::StatusDisableConfirm {
+            indicator: "weather".to_owned(),
+        });
+        assert_eq!(
+            menu_row_actions(Some(&confirm), &snapshot),
+            vec![
+                crate::taskbar::status::CONFIRM_CANCEL_ACTION.to_owned(),
+                crate::taskbar::status::CONFIRM_OK_ACTION.to_owned()
+            ]
         );
     }
 

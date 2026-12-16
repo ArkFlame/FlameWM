@@ -53,6 +53,11 @@ fn system_reprojection_only_for_the_open_popup_domains() {
         &battery_only
     ));
     assert!(!system_reprojection_needed(
+        QuickControlKind::Bluetooth,
+        &before,
+        &battery_only
+    ));
+    assert!(!system_reprojection_needed(
         QuickControlKind::Calendar,
         &before,
         &battery_only
@@ -85,6 +90,22 @@ fn system_reprojection_only_for_the_open_popup_domains() {
         QuickControlKind::Battery,
         &before,
         &network_only
+    ));
+
+    // The Bluetooth card reads only the Bluetooth domain; a Wi-Fi-only change must
+    // not redraw it, and a Bluetooth-only change must not redraw the Wi-Fi card.
+    let mut bluetooth_only = before.clone();
+    bluetooth_only.bluetooth.powered = true;
+    bluetooth_only.bluetooth.discovering = true;
+    assert!(system_reprojection_needed(
+        QuickControlKind::Bluetooth,
+        &before,
+        &bluetooth_only
+    ));
+    assert!(!system_reprojection_needed(
+        QuickControlKind::Network,
+        &before,
+        &bluetooth_only
     ));
 }
 
@@ -253,7 +274,6 @@ fn open_cmd(kind: QuickControlKind) -> Command {
         work_area: flamewm_api::Rect::new(0, 0, 100, 100),
         panel_edge: flamewm_api::PanelEdge::Bottom,
         dock: None,
-        initial_tab: None,
         scope: None,
     })
 }
@@ -440,6 +460,7 @@ fn helper_surfaces_start_without_handles_and_close_nothing() {
     for kind in [
         QuickControlKind::Audio,
         QuickControlKind::Network,
+        QuickControlKind::Bluetooth,
         QuickControlKind::Calendar,
         QuickControlKind::Battery,
         QuickControlKind::Weather,

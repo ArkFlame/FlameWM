@@ -22,6 +22,7 @@ pub fn role_for_kind(kind: QuickControlKind) -> PopupRole {
     match kind {
         QuickControlKind::Audio => PopupRole::Audio,
         QuickControlKind::Network => PopupRole::Network,
+        QuickControlKind::Bluetooth => PopupRole::Bluetooth,
         QuickControlKind::Calendar => PopupRole::Calendar,
         QuickControlKind::Battery => PopupRole::Battery,
         QuickControlKind::Weather => PopupRole::Weather,
@@ -145,7 +146,6 @@ mod tests {
             work_area: output,
             panel_edge: edge,
             dock: None,
-            initial_tab: None,
             scope: None,
         }
     }
@@ -158,6 +158,7 @@ mod tests {
         for kind in [
             QuickControlKind::Audio,
             QuickControlKind::Network,
+            QuickControlKind::Bluetooth,
             QuickControlKind::Calendar,
             QuickControlKind::Battery,
             QuickControlKind::Weather,

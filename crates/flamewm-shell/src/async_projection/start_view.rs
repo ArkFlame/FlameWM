@@ -580,6 +580,12 @@ pub fn project_start_flyout_at(
     if !searching {
         project_app_window(document, &rows, scroll_rows, loader, icon_device_px)?;
     }
+    // The Power / Session block belongs to THIS projection, so its visibility must land before
+    // the row pitch is measured below. The live flyout document is reused across categories and
+    // the previous projection hid these rows; measuring first finds no laid-out row, resolves a
+    // zero pitch, and sizes the flyout to its padding only, leaving the first hover on Power
+    // empty until the next projection (the click) measures the now-visible rows.
+    project_start_power(document, model, category, query, *session)?;
     // The flyout is its own popup document: size its root to exactly its rows. The popup
     // measure clamps it to the work area and the list scrolls inside when capped.
     let app_rows = rows.len().min(START_APP_SLOT_COUNT);
@@ -601,7 +607,6 @@ pub fn project_start_flyout_at(
         };
     document.position(START_FLYOUT_ROOT, 0.0, 0.0)?;
     document.size(START_FLYOUT_ROOT, START_COLUMN_WIDTH, flyout_height)?;
-    project_start_power(document, model, category, query, *session)?;
     bump_start_projection_epoch();
     Ok(())
 }
@@ -1384,6 +1389,77 @@ mod tests {
         assert_eq!(doc.visible.get("start-group-power"), Some(&true));
         assert_eq!(doc.visible.get("start-session-hibernate"), Some(&true));
         assert_eq!(doc.visible.get("start-session-suspend"), Some(&false));
+    }
+
+    #[test]
+    fn first_power_hover_from_another_category_projects_the_same_flyout_as_the_click() {
+        let _guard = icon_test_lock().lock();
+        let model = StartModel::new(vec![start_test_app("org.example.chess", "Chess", "Game")]);
+        let session = SessionCapabilities {
+            lock: true,
+            logout: true,
+            shutdown: true,
+            ..SessionCapabilities::default()
+        };
+        // One live flyout document is reused across categories: a hover reprojects into the
+        // document the previous category left (its Power / Session rows still hidden), it is
+        // never a freshly loaded document.
+        let mut doc = FakeDoc::default();
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Games,
+            "",
+            &session,
+            None,
+            0,
+            false,
+        )
+        .expect("the previous category projects");
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Power,
+            "",
+            &session,
+            None,
+            0,
+            false,
+        )
+        .expect("the first Power hover projects");
+        let flyout = |doc: &FakeDoc| {
+            let mut visible: Vec<(String, bool)> =
+                doc.visible.iter().map(|(id, v)| (id.clone(), *v)).collect();
+            visible.sort();
+            (visible, doc.sizes.get(START_FLYOUT_ROOT).copied())
+        };
+        let hover = flyout(&doc);
+        // Clicking the same category reprojects the same state.
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Power,
+            "",
+            &session,
+            None,
+            0,
+            false,
+        )
+        .expect("the click reprojects");
+        assert_eq!(
+            hover,
+            flyout(&doc),
+            "a hover and a click on Power / Session must produce the same flyout nodes"
+        );
+        let empty_height = START_PANEL_BORDER * 2.0 + START_PANEL_PADDING * 2.0;
+        let height = hover.1.expect("the flyout root is sized").1;
+        assert!(
+            height > empty_height,
+            "Power / Session must not be sized to an empty column"
+        );
+        assert_eq!(doc.visible.get("start-group-power"), Some(&true));
+        assert_eq!(doc.visible.get("start-session-lock"), Some(&true));
+        assert_eq!(doc.visible.get("start-session-shutdown"), Some(&true));
     }
 
     #[test]

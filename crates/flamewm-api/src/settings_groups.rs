@@ -157,11 +157,12 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
     SwitchGroup {
         name: "items",
         switch: "itemsCustom",
+        // Per-indicator visibility (`taskbarShowWeather`/`Volume`/`Network`/`Battery`/
+        // `Media`/`Bluetooth`/`Notifications`/`Usage`) is deliberately NOT a group
+        // member: the taskbar's own "Disable indicator" action must take effect
+        // without first turning the "Custom items" switch on, and Settings must be
+        // able to re-enable one indicator without resetting the others.
         members: &[
-            ("taskbarShowWeather", B(true)),
-            ("taskbarShowVolume", B(true)),
-            ("taskbarShowNetwork", B(true)),
-            ("taskbarShowBattery", B(true)),
             ("taskbarBatteryOnlyWhenRelevant", B(false)),
             ("taskbarShowClock", B(true)),
             ("taskbarShowWorkspaces", B(true)),

@@ -15,6 +15,8 @@ pub(crate) struct HostState {
     pub(crate) shutdown: bool,
     /// Applied live cursor theme for this thread's helper windows.
     pub(crate) cursor_theme: crate::cursor_theme::CursorThemeSync,
+    /// Lazily built icon resolver for playback-stream app icons in the audio popup.
+    pub(crate) audio_icons: crate::projection::AudioIcons,
     pub(crate) latest_sequence: u64,
     pub(crate) active_sequence: Option<u64>,
     /// Local date the open calendar was last armed for. `None` while the popup is closed or

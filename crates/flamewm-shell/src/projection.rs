@@ -77,7 +77,10 @@ mod task_menu;
 mod usage;
 mod weather;
 
-pub use audio::{project_audio_focus, project_audio_full, reset_audio_projection_cache};
+pub use audio::{
+    project_audio_focus, project_audio_full, project_audio_icons, reset_audio_projection_cache,
+    AudioIcons,
+};
 pub use bluetooth::project_bluetooth;
 pub use calendar::project_calendar;
 use clock::month_name;
@@ -89,9 +92,10 @@ pub use context_menu::project_context_menu;
 pub use media::{project_media, project_media_focus, MEDIA_STOP_IDS};
 pub use network::{
     airplane_active, bluetooth_row_action, bluetooth_row_status, bluetooth_trust_action,
-    project_bluetooth_devices, project_bluetooth_power, project_bluetooth_row, project_network,
-    project_network_details, project_network_focus, project_network_full, project_network_secret,
-    project_network_status, project_vpn_rows, vpn_toggle_action,
+    project_bluetooth_devices, project_bluetooth_popup, project_bluetooth_power,
+    project_bluetooth_row, project_network, project_network_details, project_network_focus,
+    project_network_full, project_network_secret, project_network_status, project_vpn_rows,
+    vpn_toggle_action,
 };
 pub(crate) use panel::pager_active_fill;
 #[cfg(test)]
@@ -100,10 +104,10 @@ pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
     brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
-    project_battery_menu, project_battery_tray, project_brightness_row, project_input_row,
-    project_power_profile_row, reapply_element_backgrounds, set_task_accent, set_taskbar_surface,
-    task_icon_device_px, task_icon_px, taskbar_css_height, taskbar_css_width, PanelView,
-    TaskbarItems, BATTERY_PROGRESS_HEIGHT,
+    project_battery_menu, project_battery_tray, project_brightness_row, project_power_profile_row,
+    reapply_element_backgrounds, set_task_accent, set_taskbar_surface, task_icon_device_px,
+    task_icon_px, taskbar_css_height, taskbar_css_width, PanelView, TaskbarItems,
+    BATTERY_PROGRESS_HEIGHT,
 };
 pub(crate) use panel::{
     panel_usage_fits, project_element_backgrounds, project_pager, project_pager_visibility,

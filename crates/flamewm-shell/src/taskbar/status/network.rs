@@ -26,14 +26,14 @@ pub const NETWORK_ROW_GAP: u32 = 2;
 /// Effective row pitch. `VirtualListModel::row_height` is a pitch, so the
 /// gap is folded in here rather than modeled separately.
 pub const NETWORK_ROW_PITCH: u32 = NETWORK_ROW_HEIGHT + NETWORK_ROW_GAP;
-/// Scrollable list height from `ui/shell/network.html`:
-/// `.network-slots { max-height:140px; overflow-y:auto; }`. This inline rule
-/// later overrides `.network-slots { max-height:180px }` in `ui/shell/flamewm.css`.
-pub const NETWORK_VIEWPORT_HEIGHT: u32 = 140;
+/// Scrollable list height from `.network-slots { max-height:180px; overflow-y:auto; }`
+/// in `ui/shell/flamewm.css`. `ui/shell/network.html` keeps the class rule and only
+/// makes the list flex-grow inside the Wi-Fi card, so saved rows share this viewport.
+pub const NETWORK_VIEWPORT_HEIGHT: u32 = 180;
 /// Rows the viewport covers: `ceil(viewport / pitch)`. The ceiling is the
 /// bounded overscan policy shared with `VirtualListModel` (and the audio
 /// popover): the partially visible bottom row is included, then the window is
-/// capped at [`NETWORK_SLOT_COUNT`]. With 140 / 50 this is 3.
+/// capped at [`NETWORK_SLOT_COUNT`]. With 180 / 50 this is 4.
 pub const NETWORK_VISIBLE_ROWS: usize = {
     let rows = NETWORK_VIEWPORT_HEIGHT.div_ceil(NETWORK_ROW_PITCH) as usize;
     if rows < NETWORK_SLOT_COUNT {

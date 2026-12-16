@@ -56,7 +56,7 @@ pub(crate) fn opener_group(action: &str) -> Option<&'static str> {
         "start.toggle" => Some("start"),
         TRAY_VOLUME_ACTION => Some("audio"),
         "network.open" => Some("network"),
-        "bluetooth.open" => Some("network"),
+        "bluetooth.open" => Some("bluetooth"),
         "battery.open" => Some("battery"),
         "weather.open" => Some("weather"),
         "clock.open" => Some("calendar"),
@@ -71,6 +71,7 @@ pub(crate) fn quick_popup_group(kind: QuickControlKind) -> &'static str {
     match kind {
         QuickControlKind::Audio => "audio",
         QuickControlKind::Network => "network",
+        QuickControlKind::Bluetooth => "bluetooth",
         QuickControlKind::Calendar => "calendar",
         QuickControlKind::Battery => "battery",
         QuickControlKind::Weather => "weather",

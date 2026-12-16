@@ -30,6 +30,8 @@ pub enum PopupRole {
     Media,
     Audio,
     Network,
+    /// Independent Bluetooth card, opened from `tray-bluetooth`.
+    Bluetooth,
     Calendar,
     Battery,
     Weather,
@@ -52,6 +54,7 @@ impl PopupRole {
             Self::Media => "media-popup",
             Self::Audio => "audio-popup",
             Self::Network => "wifi-popup",
+            Self::Bluetooth => "bluetooth-popup",
             Self::Calendar => "clock-popup",
             Self::Battery => "battery-popup",
             Self::Weather => "weather-popup",
@@ -69,6 +72,7 @@ impl PopupRole {
             Self::Media => "tray-media",
             Self::Audio => "tray-volume",
             Self::Network => "tray-network",
+            Self::Bluetooth => "tray-bluetooth",
             Self::Calendar => "clock-button",
             Self::Battery => "tray-battery",
             Self::Weather => "tray-weather",
@@ -88,6 +92,7 @@ impl PopupRole {
             Self::Media => "media",
             Self::Audio => "audio",
             Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
             Self::Calendar => "calendar",
             Self::Battery => "battery",
             Self::Weather => "weather",
@@ -106,6 +111,7 @@ impl PopupRole {
             Self::Start | Self::Media | Self::Usage | Self::Launcher | Self::Clipboard => None,
             Self::Audio => Some(QuickControlKind::Audio),
             Self::Network => Some(QuickControlKind::Network),
+            Self::Bluetooth => Some(QuickControlKind::Bluetooth),
             Self::Calendar => Some(QuickControlKind::Calendar),
             Self::Battery => Some(QuickControlKind::Battery),
             Self::Weather => Some(QuickControlKind::Weather),
@@ -129,6 +135,9 @@ mod popup_contract_tests {
             PopupRole::Audio => include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-audio.rwr")),
             PopupRole::Network => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-network.rwr"))
+            }
+            PopupRole::Bluetooth => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-bluetooth-popup.rwr"))
             }
             PopupRole::Calendar => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-calendar.rwr"))
@@ -157,8 +166,10 @@ mod popup_contract_tests {
             PopupRole::Media => flamewm_shell_core::MEDIA_POPOVER_SIZE,
             // ui/shell/audio.html:10 `.audio-popup` width:459px height:460px.
             PopupRole::Audio => flamewm_shell_core::AUDIO_POPOVER_SIZE,
-            // ui/shell/network.html:9 `#wifi-popup` width:461px height:453px.
+            // ui/shell/network.html:9 `#wifi-popup` width:461px height:430px.
             PopupRole::Network => flamewm_shell_core::NETWORK_POPOVER_SIZE,
+            // ui/shell/bluetooth-popup.html:9 `#bluetooth-popup` width:461px height:420px.
+            PopupRole::Bluetooth => flamewm_shell_core::BLUETOOTH_POPOVER_SIZE,
             // ui/shell/calendar.html:9 `#clock-popup` width:580px height:476px.
             PopupRole::Calendar => Size::new(580, 476),
             // ui/shell/battery.html:10 `.battery-popup` width:300px height:184px.
@@ -183,6 +194,7 @@ mod popup_contract_tests {
             PopupRole::Media,
             PopupRole::Audio,
             PopupRole::Network,
+            PopupRole::Bluetooth,
             PopupRole::Calendar,
             PopupRole::Battery,
             PopupRole::Weather,
@@ -292,6 +304,7 @@ mod tests {
         assert_eq!(PopupRole::Media.intrinsic_node_id(), "media-popup");
         assert_eq!(PopupRole::Audio.intrinsic_node_id(), "audio-popup");
         assert_eq!(PopupRole::Network.intrinsic_node_id(), "wifi-popup");
+        assert_eq!(PopupRole::Bluetooth.intrinsic_node_id(), "bluetooth-popup");
         assert_eq!(PopupRole::Calendar.intrinsic_node_id(), "clock-popup");
         assert_eq!(PopupRole::Battery.intrinsic_node_id(), "battery-popup");
         assert_eq!(PopupRole::Weather.intrinsic_node_id(), "weather-popup");
@@ -320,6 +333,7 @@ mod tests {
         assert_eq!(PopupRole::Media.source_node_id(), "tray-media");
         assert_eq!(PopupRole::Audio.source_node_id(), "tray-volume");
         assert_eq!(PopupRole::Network.source_node_id(), "tray-network");
+        assert_eq!(PopupRole::Bluetooth.source_node_id(), "tray-bluetooth");
         assert_eq!(PopupRole::Calendar.source_node_id(), "clock-button");
         assert_eq!(PopupRole::Battery.source_node_id(), "tray-battery");
     }
@@ -330,6 +344,7 @@ mod tests {
         assert_eq!(PopupRole::Media.semantic_name(), "media");
         assert_eq!(PopupRole::Audio.semantic_name(), "audio");
         assert_eq!(PopupRole::Network.semantic_name(), "network");
+        assert_eq!(PopupRole::Bluetooth.semantic_name(), "bluetooth");
         assert_eq!(PopupRole::Calendar.semantic_name(), "calendar");
         assert_eq!(PopupRole::Battery.semantic_name(), "battery");
     }
@@ -345,6 +360,10 @@ mod tests {
         assert_eq!(
             PopupRole::Network.quick_control_kind(),
             Some(QuickControlKind::Network)
+        );
+        assert_eq!(
+            PopupRole::Bluetooth.quick_control_kind(),
+            Some(QuickControlKind::Bluetooth)
         );
         assert_eq!(
             PopupRole::Calendar.quick_control_kind(),

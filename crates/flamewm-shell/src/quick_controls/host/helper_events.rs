@@ -110,14 +110,13 @@ fn set_bluetooth_discovery(
     }
 }
 
-/// Ends a Bluetooth-tab visibility episode with a discovery stop.
+/// Ends a Bluetooth discovery episode. Idempotent: a session with nothing
+/// outstanding returns without a request, so every close path can call it.
 pub(crate) fn stop_bluetooth_discovery(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
 ) {
-    if snapshot.network_tab == NetworkTab::Bluetooth {
-        set_bluetooth_discovery(snapshot, dispatcher, false);
-    }
+    set_bluetooth_discovery(snapshot, dispatcher, false);
 }
 
 /// Audio drag write gate: sends the pointer value when the last write is at least
@@ -185,12 +184,8 @@ pub fn route_helper_event(
     if surfaces.open != Some(QuickControlKind::Network) {
         snapshot.network_focus = None;
     }
-    // The Bluetooth tab is visible: discovery runs for this visibility episode.
-    // A popup opened straight onto the tab reaches this sync on its first event;
-    // tab switches below start it on the switch event itself.
-    if surfaces.open == Some(QuickControlKind::Network)
-        && snapshot.network_tab == NetworkTab::Bluetooth
-    {
+    // The Bluetooth card is visible: discovery runs for this visibility episode.
+    if surfaces.open == Some(QuickControlKind::Bluetooth) {
         set_bluetooth_discovery(snapshot, dispatcher, true);
     }
     let action = event.action.action.as_str();
@@ -233,12 +228,8 @@ pub fn route_helper_event(
                 return true;
             }
             let network_typing = snapshot.network_secret_focused || snapshot.network_filter_focused;
-            // The row ring addresses the visible Wi-Fi list only: on the Bluetooth tab those
-            // rows are hidden, so Enter would otherwise act on an invisible target.
-            if surfaces.open == Some(QuickControlKind::Network)
-                && snapshot.network_tab == NetworkTab::Wifi
-                && !network_typing
-            {
+            // The row ring addresses the visible Wi-Fi list only.
+            if surfaces.open == Some(QuickControlKind::Network) && !network_typing {
                 let rows = network_row_count(snapshot);
                 if let Some(index) =
                     network_row_activation(Some(text), snapshot.network_focus, rows)
@@ -363,29 +354,11 @@ pub fn route_helper_event(
         && !snapshot.network_filter_focused
     {
         if let Some(payload) = event.action.text.as_deref() {
-            if let Some((_, key)) = flamewm_shell::launcher::parse_typed_key(payload) {
-                let next = match (snapshot.network_tab, key) {
-                    (NetworkTab::Wifi, "Right") => Some(NetworkTab::Bluetooth),
-                    (NetworkTab::Bluetooth, "Left") => Some(NetworkTab::Wifi),
-                    _ => None,
-                };
-                if let Some(next) = next {
-                    cancel_network_secret(snapshot, dispatcher);
-                    snapshot.network_tab = next;
-                    snapshot.network_focus = None;
-                    set_bluetooth_discovery(snapshot, dispatcher, next == NetworkTab::Bluetooth);
-                    *reprojection = true;
-                    return true;
-                }
-            }
-            // The row ring exists only on the Wi-Fi tab; Left/Right above switch tabs.
-            if snapshot.network_tab == NetworkTab::Wifi {
-                let rows = network_row_count(snapshot);
-                if let Some(next) = network_focus_after_key(payload, snapshot.network_focus, rows) {
-                    snapshot.network_focus = Some(next);
-                    *reprojection = true;
-                    return true;
-                }
+            let rows = network_row_count(snapshot);
+            if let Some(next) = network_focus_after_key(payload, snapshot.network_focus, rows) {
+                snapshot.network_focus = Some(next);
+                *reprojection = true;
+                return true;
             }
         }
     }
@@ -447,16 +420,6 @@ pub fn route_helper_event(
     }
     if event.action.phase == ActionPhase::Release && event.action.inside {
         match action {
-            "network.tab.wifi" | "network.tab.bluetooth" => {
-                if select_network_tab(snapshot, action) {
-                    set_bluetooth_discovery(
-                        snapshot,
-                        dispatcher,
-                        snapshot.network_tab == NetworkTab::Bluetooth,
-                    );
-                    *reprojection = true;
-                }
-            }
             "audio.back" => {
                 reset_audio_drag_projection();
                 cancel_network_secret(snapshot, dispatcher);
@@ -615,7 +578,7 @@ pub fn route_helper_event(
 /// presentation-only actions (filter, details, secret entry).
 fn network_action_label(action: &str) -> Option<&'static str> {
     if action == "network.scan" {
-        Some("Scan")
+        Some("Refresh")
     } else if action == "network.disconnect" {
         Some("Disconnect")
     } else if action == "network.wifi.toggle" {

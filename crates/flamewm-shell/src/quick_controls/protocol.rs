@@ -15,6 +15,8 @@ pub const MAX_LINE_LEN: usize = 4096;
 pub enum QuickControlKind {
     Audio,
     Network,
+    /// Bluetooth card, independent of the Wi-Fi card: its own document and openers.
+    Bluetooth,
     Calendar,
     Battery,
     Weather,
@@ -26,6 +28,7 @@ impl QuickControlKind {
         match self {
             Self::Audio => "audio",
             Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
             Self::Calendar => "calendar",
             Self::Battery => "battery",
             Self::Weather => "weather",
@@ -36,6 +39,7 @@ impl QuickControlKind {
         match s {
             "audio" => Ok(Self::Audio),
             "network" => Ok(Self::Network),
+            "bluetooth" => Ok(Self::Bluetooth),
             "calendar" => Ok(Self::Calendar),
             "battery" => Ok(Self::Battery),
             "weather" => Ok(Self::Weather),
@@ -52,17 +56,8 @@ pub struct OpenRequest {
     pub panel_edge: PanelEdge,
     /// Root rect of the parent's panel dock, so the helper can clip slide transit frames.
     pub dock: Option<Rect>,
-    /// Initial Connections tab; `None` preserves the host's last selected tab.
-    pub initial_tab: Option<NetworkTab>,
     /// Optional provenance fence. Legacy OPEN remains decodable for mixed versions.
     pub scope: Option<OpenScope>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NetworkTab {
-    #[default]
-    Wifi,
-    Bluetooth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,13 +227,8 @@ pub fn encode_command(cmd: &Command) -> String {
             }
             let _ = write!(
                 line,
-                "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                "{} {} {} {} {} {} {} {} {} {} {} {} {} {}",
                 req.kind.as_str(),
-                match req.initial_tab {
-                    Some(NetworkTab::Wifi) => "wifi",
-                    Some(NetworkTab::Bluetooth) => "bluetooth",
-                    None => "last",
-                },
                 req.anchor.x,
                 req.anchor.y,
                 req.anchor.width,
@@ -282,7 +272,7 @@ pub fn decode_line(line: &str) -> Result<Command, ProtocolError> {
             let (scope, fields) = if parts[0] == "OPEN2" {
                 if parts.len() != 18 && parts.len() != 19 {
                     return Err(ProtocolError::BadArity {
-                        expected: 19,
+                        expected: 18,
                         got: parts.len(),
                     });
                 }
@@ -294,45 +284,27 @@ pub fn decode_line(line: &str) -> Result<Command, ProtocolError> {
                 if sequence == 0 {
                     return Err(ProtocolError::BadInt(parts[3].to_owned()));
                 }
-                let legacy_fields = &parts[4..];
-                let fields = if legacy_fields.len() == 14 {
-                    legacy_fields
-                } else if legacy_fields.len() == 15 {
-                    &parts[4..]
-                } else {
-                    return Err(ProtocolError::BadArity {
-                        expected: 19,
-                        got: parts.len(),
-                    });
-                };
                 (
                     Some(OpenScope {
                         output,
                         topology_generation: parse_u64(parts[2])?,
                         sequence,
                     }),
-                    fields,
+                    parts[4..].to_vec(),
                 )
             } else {
-                (None, &parts[1..])
+                (None, parts[1..].to_vec())
             };
-            // Legacy OPEN frames have 14 fields; current frames include a tab token.
-            let (initial_tab, fields) = if fields.len() == 14 {
-                (Some(NetworkTab::Wifi), fields.to_vec())
-            } else if fields.len() == 15 {
-                let tab = match fields[1] {
-                    "wifi" => Some(NetworkTab::Wifi),
-                    "bluetooth" => Some(NetworkTab::Bluetooth),
-                    "last" => None,
+            // Current OPEN frames carry 14 fields. Legacy frames carried a tab token
+            // after the kind; the tabbed Connections card is retired, so the token is
+            // validated and dropped instead of becoming shared popup state.
+            let fields = if fields.len() == 15 {
+                match fields[1] {
+                    "wifi" | "bluetooth" | "last" => [&fields[..1], &fields[2..]].concat(),
                     other => return Err(ProtocolError::UnknownKind(other.to_owned())),
-                };
-                let fields = [&fields[..1], &fields[2..]].concat();
-                (tab, fields)
+                }
             } else {
-                return Err(ProtocolError::BadArity {
-                    expected: 15,
-                    got: fields.len(),
-                });
+                fields
             };
             if fields.len() != 14 {
                 return Err(ProtocolError::BadArity {
@@ -351,7 +323,6 @@ pub fn decode_line(line: &str) -> Result<Command, ProtocolError> {
                 work_area,
                 panel_edge,
                 dock: (dock.width > 0 && dock.height > 0).then_some(dock),
-                initial_tab,
                 scope,
             }))
         }
@@ -377,7 +348,6 @@ mod tests {
             work_area: Rect::new(0, 0, 1920, 1040),
             panel_edge: PanelEdge::Bottom,
             dock: None,
-            initial_tab: None,
             scope: None,
         })
     }
@@ -398,7 +368,6 @@ mod tests {
                 work_area: Rect::new(0, 0, 800, 600),
                 panel_edge: PanelEdge::Top,
                 dock: Some(Rect::new(0, 1040, 1920, 40)),
-                initial_tab: None,
                 scope: None,
             }),
         ] {
@@ -412,7 +381,6 @@ mod tests {
             work_area: Rect::new(0, 0, 1920, 1040),
             panel_edge: PanelEdge::Bottom,
             dock: None,
-            initial_tab: None,
             scope: Some(OpenScope {
                 output: OutputId::new("HDMI-1"),
                 topology_generation: 12,

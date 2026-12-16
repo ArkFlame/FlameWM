@@ -48,6 +48,8 @@ fn audio_projection_digest(
     for row in rows {
         row.id.hash(&mut hasher);
         row.label.hash(&mut hasher);
+        row.subtitle.hash(&mut hasher);
+        row.icon_name.hash(&mut hasher);
         row.volume_percent.hash(&mut hasher);
         row.muted.hash(&mut hasher);
         row.selected.hash(&mut hasher);
@@ -77,6 +79,7 @@ pub fn reset_audio_projection_cache() {
 pub fn project_audio_full(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
+    applications: &[DesktopApplication],
     tab: flamewm_shell_core::status::AudioTab,
     settings: flamewm_shell_core::status::AudioSettings,
     scroll_offset: u32,
@@ -85,8 +88,12 @@ pub fn project_audio_full(
 
     let devices = tab == flamewm_shell_core::status::AudioTab::Devices;
     // Rows come from the tab-filtered, scroll-windowed list shared with host routing.
-    let rows =
-        crate::taskbar::status::audio::visible_rows(&snapshot.system.audio, tab, scroll_offset);
+    let rows = crate::taskbar::status::audio::visible_rows(
+        &snapshot.system.audio,
+        applications,
+        tab,
+        scroll_offset,
+    );
     let digest = audio_projection_digest(devices, settings, &rows);
     if LAST_AUDIO_PROJECTION.with(|last| *last.borrow() == Some(digest)) {
         return Ok(());
@@ -133,6 +140,11 @@ pub fn project_audio_full(
             label.push_str(" · Default");
         }
         document.text_ref(&slot_id, &label)?;
+        // Stream title under the application name; endpoint rows leave it empty and hidden.
+        slot_id.truncate(base);
+        slot_id.push_str("-subtitle");
+        document.visible(&slot_id, !row.subtitle.is_empty())?;
+        document.text_ref(&slot_id, &row.subtitle)?;
         slot_id.truncate(base);
         slot_id.push_str("-default");
         document.visible(
@@ -256,6 +268,74 @@ fn paint_audio_focus_target(
         } else {
             document.border_clear("audio-raise-track")?;
         }
+    }
+    Ok(())
+}
+
+/// App icon pixels for the audio popup, resolved through the shell's existing synchronous icon
+/// path. The resolver is built on first use from the packaged asset root and keeps the existing
+/// raster cache, so a repeat projection only re-applies cached rasters.
+#[derive(Default)]
+pub struct AudioIcons {
+    resolver: Option<IconResolver>,
+}
+
+impl AudioIcons {
+    /// Binds the packaged assets. A missing root or a failed raster leaves the compiled
+    /// template glyph in place.
+    pub fn ensure(&mut self, packaged_root: Option<&std::path::Path>) {
+        if self.resolver.is_none() {
+            if let Some(root) = packaged_root {
+                self.resolver = Some(IconResolver::from_environment(root.to_path_buf(), 0));
+            }
+        }
+    }
+
+    fn resolve(&mut self, icon_name: &str, px: u32) -> Option<RuntimeImage> {
+        let resolver = self.resolver.as_mut()?;
+        let size = IconSize::new(px, px);
+        if let Ok(image) = resolve_icon(resolver, icon_name, size) {
+            return Some(image);
+        }
+        resolver
+            .prepare_generic_application(size)
+            .ok()
+            .map(RuntimeImage::from)
+    }
+}
+
+/// Size of `.audio-row-icon` in `ui/shell/audio.html`.
+const AUDIO_APP_ICON_PX: u32 = 20;
+
+/// Paints the resolved desktop-entry icon for each visible playback stream. Endpoint rows keep
+/// the static output/input glyphs projected by [`project_audio_full`].
+pub fn project_audio_icons(
+    document: &mut impl UiDocumentAccess,
+    audio: &flamewm_api::system::AudioSnapshot,
+    applications: &[DesktopApplication],
+    tab: flamewm_shell_core::status::AudioTab,
+    scroll_offset: u32,
+    icons: &mut AudioIcons,
+    packaged_root: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    if tab != flamewm_shell_core::status::AudioTab::Applications {
+        return Ok(());
+    }
+    icons.ensure(packaged_root);
+    let rows = crate::taskbar::status::audio::visible_rows(audio, applications, tab, scroll_offset);
+    let mut icon_id = String::with_capacity(24);
+    for (slot, row) in rows.iter().enumerate() {
+        if row.kind != crate::taskbar::status::audio::AudioRowKind::Stream {
+            continue;
+        }
+        let Some(image) = icons.resolve(&row.icon_name, AUDIO_APP_ICON_PX) else {
+            continue;
+        };
+        icon_id.clear();
+        let _ = write!(icon_id, "audio-slot-{}-icon-app", slot + 1);
+        document.image_rgba8(&icon_id, image)?;
     }
     Ok(())
 }
@@ -418,6 +498,7 @@ mod audio_template_tests {
                 id: 10,
                 endpoint_id: 1,
                 name: "Firefox".to_owned(),
+                media_name: Some("Track A".to_owned()),
                 volume_percent: 80,
                 muted: false,
                 ..Default::default()
@@ -442,8 +523,15 @@ mod audio_template_tests {
         let mut document =
             flamewm_ui_x11::decode_document(AUDIO_ARTIFACT).expect("audio artifact must decode");
         let mut recorder = AudioRecorder::new(&mut document);
-        project_audio_full(&mut recorder, snapshot, tab, settings, 0)
-            .expect("every projected audio id must be a valid target");
+        project_audio_full(
+            &mut recorder,
+            snapshot,
+            &snapshot.applications,
+            tab,
+            settings,
+            0,
+        )
+        .expect("every projected audio id must be a valid target");
         recorder.recorded
     }
 
@@ -457,8 +545,15 @@ mod audio_template_tests {
         let mut document =
             flamewm_ui_x11::decode_document(AUDIO_ARTIFACT).expect("audio artifact must decode");
         let mut recorder = AudioRecorder::new_keeping_cache(&mut document);
-        project_audio_full(&mut recorder, snapshot, tab, settings, 0)
-            .expect("every projected audio id must be a valid target");
+        project_audio_full(
+            &mut recorder,
+            snapshot,
+            &snapshot.applications,
+            tab,
+            settings,
+            0,
+        )
+        .expect("every projected audio id must be a valid target");
         recorder.recorded
     }
 
@@ -586,6 +681,13 @@ mod audio_template_tests {
     }
 
     #[test]
+    fn audio_icons_without_a_packaged_root_leave_the_template_glyph() {
+        let mut icons = AudioIcons::default();
+        icons.ensure(None);
+        assert!(icons.resolve("firefox", AUDIO_APP_ICON_PX).is_none());
+    }
+
+    #[test]
     fn applications_tab_projects_playback_streams_with_app_icons() {
         let recorded = fixture(AudioTab::Applications, false);
         assert_eq!(text(&recorded, "audio-slot-1-label"), "Firefox");
@@ -600,6 +702,13 @@ mod audio_template_tests {
         );
         assert_eq!(recorded.visible.get("audio-slot-1-icon-app"), Some(&true));
         assert_eq!(recorded.visible.get("audio-slot-1-icon-out"), Some(&false));
+        // The stream's own title is the secondary line, so it never replaces the app name.
+        assert_eq!(text(&recorded, "audio-slot-1-subtitle"), "Track A");
+        assert_eq!(recorded.visible.get("audio-slot-1-subtitle"), Some(&true));
+        assert_eq!(recorded.visible.get("audio-slot-2-subtitle"), Some(&false));
+        // Endpoint rows never carry a stream subtitle.
+        let devices = fixture(AudioTab::Devices, false);
+        assert_eq!(devices.visible.get("audio-slot-1-subtitle"), Some(&false));
         assert_eq!(recorded.visible.get("audio-slot-3"), Some(&false));
         assert_eq!(
             recorded.backgrounds.get("audio-tab-apps"),
@@ -635,6 +744,8 @@ mod audio_template_tests {
             kind: crate::taskbar::status::audio::AudioRowKind::Endpoint,
             id: "endpoint:sink:1".to_owned(),
             label: "Speakers".to_owned(),
+            subtitle: String::new(),
+            icon_name: String::new(),
             volume_percent,
             muted,
             selected: false,
@@ -763,6 +874,7 @@ mod audio_template_tests {
             project_audio_full(
                 &mut recorder,
                 snapshot,
+                &snapshot.applications,
                 tab,
                 AudioSettings {
                     raise_maximum: true,
@@ -975,6 +1087,7 @@ mod audio_render_tests {
         project_audio_full(
             &mut document,
             &output_snapshot(percent),
+            &[],
             AudioTab::Devices,
             AudioSettings {
                 raise_maximum: false,

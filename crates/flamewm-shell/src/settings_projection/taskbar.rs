@@ -34,14 +34,19 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let Some(snapshot) = snapshot else {
         return TaskbarItems { usage, ..defaults };
     };
+    let visible =
+        |indicator: &str| crate::taskbar::status::indicator_visible(&snapshot.values, indicator);
     TaskbarItems {
-        usage,
-        weather: bool_setting(snapshot, "taskbarShowWeather", defaults.weather),
-        volume: bool_setting(snapshot, "taskbarShowVolume", defaults.volume),
-        network: bool_setting(snapshot, "taskbarShowNetwork", defaults.network),
+        usage: usage && visible("usage"),
+        weather: visible("weather"),
+        volume: visible("volume"),
+        network: visible("network"),
+        bluetooth: visible("bluetooth"),
+        media: visible("media"),
+        notifications: visible("notifications"),
         assistant: bool_setting(snapshot, "assistant.enabled", defaults.assistant)
-            && bool_setting(snapshot, "assistant.taskbarIcon", defaults.assistant),
-        battery: bool_setting(snapshot, "taskbarShowBattery", defaults.battery),
+            && visible("assistant"),
+        battery: visible("battery"),
         battery_only_when_relevant: bool_setting(
             snapshot,
             "taskbarBatteryOnlyWhenRelevant",

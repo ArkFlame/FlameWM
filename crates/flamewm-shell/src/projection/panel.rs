@@ -305,7 +305,8 @@ pub(crate) fn tray_any_visible(
     items: TaskbarItems,
 ) -> bool {
     let status = crate::taskbar::status::views(system);
-    let media = status.media.visible
+    let media = items.media
+        && status.media.visible
         && matches!(
             system.media.playback,
             flamewm_api::system::PlaybackState::Playing
@@ -314,7 +315,7 @@ pub(crate) fn tray_any_visible(
     media
         || (status.audio.visible && items.volume)
         || (status.network.visible && items.network)
-        || crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth)
+        || (crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth) && items.bluetooth)
         || crate::taskbar::status::battery::tray_visible(
             &system.power,
             items.battery,
@@ -322,6 +323,7 @@ pub(crate) fn tray_any_visible(
         )
         // Weather is projected by its own provider; the setting is the only signal here.
         || items.weather
+        || items.notifications
         || crate::tray_host::sni_shown()
 }
 
@@ -730,6 +732,12 @@ pub struct TaskbarItems {
     pub weather: bool,
     pub volume: bool,
     pub network: bool,
+    /// Bluetooth tray button: advertised and enabled (`tray_visible`), gated by the setting.
+    pub bluetooth: bool,
+    /// Media indicator; the entry also needs a player in a playable state.
+    pub media: bool,
+    /// Notification-centre indicator.
+    pub notifications: bool,
     /// Brain button: `assistant.enabled` and `assistant.taskbarIcon` both on.
     pub assistant: bool,
     pub battery: bool,
@@ -756,6 +764,9 @@ impl Default for TaskbarItems {
             weather: true,
             volume: true,
             network: true,
+            bluetooth: true,
+            media: true,
+            notifications: true,
             assistant: true,
             battery: true,
             battery_only_when_relevant: false,
@@ -1353,6 +1364,7 @@ pub(crate) struct TrayState {
     /// a tier/state change redraws the tray glyph without a restart.
     wifi_icon: flamewm_ui_core::IconRole,
     bluetooth: bool,
+    notifications: bool,
     battery: BatteryTrayState,
     clock: bool,
     desktop: bool,
@@ -1380,7 +1392,8 @@ pub(crate) fn tray_state(
         device_scale_bits,
         // The widget needs a login (`items.usage`) and a bar wide enough for it.
         usage: usage_fits.map(|fits| fits && items.usage),
-        media: status.media.visible
+        media: items.media
+            && status.media.visible
             && matches!(
                 system.media.playback,
                 flamewm_api::system::PlaybackState::Playing
@@ -1399,7 +1412,10 @@ pub(crate) fn tray_state(
         muted: status.audio.muted,
         network: status.network.visible && items.network,
         wifi_icon: status.network.icon,
-        bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth),
+        bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth)
+            && items.bluetooth,
+        // The notification centre always exists, so only the per-indicator setting gates it.
+        notifications: items.notifications,
         battery: battery_tray_state(&system.power, items),
         clock: items.clock,
         desktop: items.desktop_button,
@@ -1620,6 +1636,8 @@ pub(crate) fn apply_tray_state(
     )?;
     document.visible("tray-bluetooth", state.bluetooth)?;
     project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
+    document.visible("tray-notifications", state.notifications)?;
+    project_tray_button(document, "tray-notifications", state.notifications)?;
     apply_battery_tray(document, state.battery)?;
     document.visible("clock-button", state.clock)?;
     document.visible("show-desktop", state.desktop)?;
@@ -1719,7 +1737,7 @@ fn apply_battery_tray(
     Ok(())
 }
 
-/// Battery menu body: percent, state and CPU text, progress fill, and the
+/// Battery menu body: percent, state and rate/time text, progress fill, and the
 /// charging glyph variant. Uses the full 0..=100 range (menu is not hidden).
 /// `track_width` must equal `.battery-track`'s width (260 px) in
 /// `ui/shell/battery.html`; the fill spans it at 100%.
@@ -1729,7 +1747,7 @@ pub fn project_battery_menu(
     track_width: f32,
 ) -> Result<(), String> {
     use crate::taskbar::status::battery::{
-        cpu_text, glyph_for_percent, progress_width, rate_text, state_text, time_text,
+        glyph_for_percent, progress_width, rate_text, state_text, time_text,
     };
     use flamewm_api::system::PowerState;
     let charging = power.state == PowerState::Charging;
@@ -1753,7 +1771,6 @@ pub fn project_battery_menu(
                 .flatten(),
         ),
     )?;
-    document.text("battery-cpu", cpu_text(power.cpu_percent))?;
     document.size(
         "battery-progress-fill",
         progress_width(power.percent, track_width),
@@ -1842,25 +1859,6 @@ pub fn project_brightness_row(
         "--".to_owned()
     };
     document.text("battery-brightness-value", label)
-}
-
-/// Battery menu microphone row: default input level and the mute label. `--` and `Mute`
-/// when no default input exists; the row's actions then resolve to no request.
-pub fn project_input_row(
-    document: &mut impl UiDocumentAccess,
-    audio: &flamewm_api::system::AudioSnapshot,
-) -> Result<(), String> {
-    let row = crate::taskbar::status::audio::default_source_row(audio);
-    let value = row
-        .as_ref()
-        .map_or_else(|| "--".to_owned(), |row| format!("{}%", row.volume_percent));
-    let mute = if row.is_some_and(|row| row.muted) {
-        "Unmute"
-    } else {
-        "Mute"
-    };
-    document.text("battery-input-value", value)?;
-    document.text("battery-input-mute", mute.to_owned())
 }
 
 /// Click target of a battery brightness step: 10 percent down or up, clamped to `0..=100`.

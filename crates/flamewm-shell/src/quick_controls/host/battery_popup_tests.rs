@@ -1,26 +1,22 @@
 use super::*;
-use flamewm_api::system::{
-    AudioEndpointKind, AudioEndpointSnapshot, AudioSnapshot, PowerSnapshot, PowerState,
-    ServiceAvailability,
-};
+use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
 use flamewm_ui_x11::test_support::RecordingUiDoc;
 
-fn power(cpu_percent: Option<u8>) -> PowerSnapshot {
+fn power() -> PowerSnapshot {
     PowerSnapshot {
         available: ServiceAvailability::Available,
         present: true,
         percent: 80,
         state: PowerState::Discharging,
-        cpu_percent,
+        cpu_percent: None,
         power_rate_mw: None,
         time_to_empty_secs: None,
         time_to_full_secs: None,
     }
 }
 
-fn project_battery(doc: &mut RecordingUiDoc, cpu_percent: Option<u8>) {
-    crate::projection::project_battery_menu(doc, &power(cpu_percent), 260.0)
-        .expect("battery menu projects");
+fn project_battery(doc: &mut RecordingUiDoc) {
+    crate::projection::project_battery_menu(doc, &power(), 260.0).expect("battery menu projects");
 }
 
 fn text_of<'a>(doc: &'a RecordingUiDoc, id: &str) -> Option<&'a str> {
@@ -101,62 +97,63 @@ fn battery_popup_brightness_row_fits_the_popup_and_is_wired() {
     assert!(html.contains("data-action=\"brightness.down\""));
     assert!(html.contains("data-action=\"brightness.up\""));
     assert!(html.contains("id=\"battery-brightness-value\""));
+    // Root height stays 184px, matching `popup_role`'s native battery size.
     assert!(
         html.contains("height:184px"),
-        "popup must grow to hold the microphone row"
+        "popup root keeps its native size"
     );
-    // Row spans top 136..154, inside the 160px popup.
+    // Brightness row spans top 136..154, inside the 184px popup.
     assert!(html.contains("top:136px; width:260px; height:18px"));
 }
 
+// REGRESSION: the battery card carries no microphone control and no CPU readout; only the
+// battery status, power profile and brightness rows stay.
+// MUTATION: re-adding a microphone or CPU node, a data-action for it, or dropping the brightness
+// and status nodes fails here.
 #[test]
-fn battery_popup_microphone_row_fits_the_popup_and_is_wired() {
+fn battery_popup_has_no_microphone_or_cpu_node() {
     let html = include_str!("../../../../../ui/shell/battery.html");
-    for action in ["input.mute", "input.down", "input.up"] {
+    for absent in [
+        "battery-input",
+        "battery-cpu",
+        "Microphone",
+        "CPU usage",
+        "data-action=\"input.",
+        "aria-label=",
+    ] {
         assert!(
-            html.contains(&format!("data-action=\"{action}\"")),
-            "{action}"
+            !html.contains(absent),
+            "{absent} must not be in the battery card"
         );
     }
-    assert!(html.contains("id=\"battery-input-value\""));
-    assert!(html.contains("id=\"battery-input-mute\""));
-    // Each control names itself for assistive tech.
-    assert_eq!(html.matches("aria-label=\"").count(), 3);
-    // Row spans top 160..178, inside the 184px popup.
-    assert!(html.contains("top:160px; width:260px; height:18px"));
-}
-
-fn input_source(volume_percent: u8, muted: bool) -> AudioSnapshot {
-    let mut audio = AudioSnapshot::default();
-    audio.endpoints.push(AudioEndpointSnapshot {
-        id: 7,
-        kind: AudioEndpointKind::Source,
-        name: "mic".to_owned(),
-        description: "Microphone".to_owned(),
-        volume_percent,
-        muted,
-        is_default: true,
-    });
-    audio
-}
-
-#[test]
-fn input_row_shows_default_source_level_and_mute_label() {
-    let mut doc = RecordingUiDoc::default();
-    crate::projection::project_input_row(&mut doc, &input_source(40, false)).expect("row projects");
-    assert_eq!(text_of(&doc, "battery-input-value"), Some("40%"));
-    assert_eq!(text_of(&doc, "battery-input-mute"), Some("Mute"));
-    let mut doc = RecordingUiDoc::default();
-    crate::projection::project_input_row(&mut doc, &input_source(40, true)).expect("row projects");
-    assert_eq!(text_of(&doc, "battery-input-mute"), Some("Unmute"));
+    for present in [
+        "id=\"battery-popup\"",
+        "id=\"battery-percent\"",
+        "id=\"battery-state\"",
+        "id=\"battery-rate\"",
+        "id=\"battery-time-to-empty\"",
+        "id=\"battery-time-to-full\"",
+        "id=\"battery-profile\"",
+        "id=\"battery-brightness-value\"",
+        "data-action=\"power.profile.cycle\"",
+        "data-action=\"brightness.down\"",
+        "data-action=\"brightness.up\"",
+    ] {
+        assert!(
+            html.contains(present),
+            "{present} must stay in the battery card"
+        );
+    }
 }
 
 #[test]
-fn input_row_shows_dashes_without_a_default_source() {
+fn battery_projection_writes_no_microphone_or_cpu_id() {
     let mut doc = RecordingUiDoc::default();
-    crate::projection::project_input_row(&mut doc, &AudioSnapshot::default())
-        .expect("row projects");
-    assert_eq!(text_of(&doc, "battery-input-value"), Some("--"));
+    project_battery(&mut doc);
+    assert_eq!(text_of(&doc, "battery-percent"), Some("80%"));
+    for absent in ["battery-input-value", "battery-input-mute", "battery-cpu"] {
+        assert_eq!(text_of(&doc, absent), None, "{absent} must not be written");
+    }
 }
 
 fn profiles(
@@ -206,24 +203,11 @@ fn battery_kind_wire_name_and_popup_root_are_battery() {
 }
 
 #[test]
-fn battery_menu_projects_cpu_text_and_refreshes_when_cpu_changes() {
-    let mut doc = RecordingUiDoc::default();
-    project_battery(&mut doc, Some(37));
-    assert_eq!(text_of(&doc, "battery-cpu"), Some("CPU usage: 37%"));
-    assert_eq!(text_of(&doc, "battery-percent"), Some("80%"));
-    // A later snapshot with a new CPU sample must change the projected text.
-    project_battery(&mut doc, Some(64));
-    assert_eq!(text_of(&doc, "battery-cpu"), Some("CPU usage: 64%"));
-    project_battery(&mut doc, None);
-    assert_eq!(text_of(&doc, "battery-cpu"), Some("CPU usage: --%"));
-}
-
-#[test]
 fn battery_artifact_decodes_and_projects_on_the_real_document() {
     let mut document = decode_document(BATTERY_ARTIFACT).expect("battery artifact must decode");
     document
         .visible("battery-popup", true)
         .expect("battery root must resolve");
-    crate::projection::project_battery_menu(&mut document, &power(Some(12)), 260.0)
+    crate::projection::project_battery_menu(&mut document, &power(), 260.0)
         .expect("battery menu projects on the compiled document");
 }

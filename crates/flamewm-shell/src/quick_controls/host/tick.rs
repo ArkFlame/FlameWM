@@ -82,23 +82,9 @@ pub(crate) fn tick_host(
                 flush_audio_drag(state);
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
-                let keep_bluetooth_discovery = request.kind == QuickControlKind::Network
-                    && guard.surfaces.open == Some(QuickControlKind::Network)
-                    && guard.snapshot.network_tab == NetworkTab::Bluetooth
-                    && request.initial_tab != Some(super::super::protocol::NetworkTab::Wifi);
-                if request.kind == QuickControlKind::Network {
-                    if let Some(tab) = request.initial_tab {
-                        guard.snapshot.network_tab = match tab {
-                            super::super::protocol::NetworkTab::Wifi => NetworkTab::Wifi,
-                            super::super::protocol::NetworkTab::Bluetooth => NetworkTab::Bluetooth,
-                        };
-                    }
-                }
                 // One helper popup at a time: close the current one first,
                 // timing the real close turn for the slow-open line.
-                if !keep_bluetooth_discovery {
-                    stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
-                }
+                stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
                 let close_start = std::time::Instant::now();
                 guard.surfaces.close(runtime);
                 let close_elapsed = close_start.elapsed();
@@ -106,6 +92,7 @@ pub(crate) fn tick_host(
                     runtime,
                     &mut guard.surfaces,
                     &guard.snapshot,
+                    &mut guard.audio_icons,
                     &request,
                     close_elapsed,
                     settings_refresh,
@@ -168,9 +155,16 @@ pub(crate) fn tick_host(
         // Project from the live snapshot: a reprojection needs no copy of the whole
         // quick-control state, and the borrow ends before the redraw.
         {
-            let guard = state.borrow();
-            project_snapshot(runtime, surface, &guard.snapshot, kind)
-                .map_err(UiBackendError::Document)?;
+            let mut guard = state.borrow_mut();
+            let guard = &mut *guard;
+            project_snapshot(
+                runtime,
+                surface,
+                &guard.snapshot,
+                &mut guard.audio_icons,
+                kind,
+            )
+            .map_err(UiBackendError::Document)?;
         }
         let projected = probe_start.elapsed();
         runtime.redraw(surface)?;
@@ -217,16 +211,14 @@ pub(crate) fn system_reprojection_needed(
 ) -> bool {
     match kind {
         QuickControlKind::Audio => before.audio != after.audio,
-        QuickControlKind::Network => {
-            before.network != after.network || before.bluetooth != after.bluetooth
-        }
-        // The battery menu embeds the power-profile, brightness and audio-input rows, so all
-        // four domains are projected there.
+        QuickControlKind::Network => before.network != after.network,
+        QuickControlKind::Bluetooth => before.bluetooth != after.bluetooth,
+        // The battery menu embeds the power-profile and brightness rows, so all three
+        // domains are projected there.
         QuickControlKind::Battery => {
             before.power != after.power
                 || before.power_profiles != after.power_profiles
                 || before.brightness != after.brightness
-                || before.audio != after.audio
         }
         QuickControlKind::Calendar | QuickControlKind::Weather => false,
     }

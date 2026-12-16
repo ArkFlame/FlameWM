@@ -89,8 +89,11 @@ impl UiDocumentAccess for FakeDoc {
     }
     fn layout_box(&self, id: &str, _viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
         // Synthetic layout for the Start rows measured from the stylesheet's 36px row height.
-        (id.starts_with("start-app-slot-") || id.starts_with("start-session-"))
-            .then_some((0.0, 0.0, 255.0, 36.0))
+        // A row the projection hid collapses exactly as it does in the live document, so a
+        // measurement taken before a projection made its rows visible resolves no pitch.
+        let row = id.starts_with("start-app-slot-") || id.starts_with("start-session-");
+        let laid_out = self.visible.get(id).copied().unwrap_or(true);
+        (row && laid_out).then_some((0.0, 0.0, 255.0, 36.0))
     }
 }
 

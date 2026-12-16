@@ -422,7 +422,6 @@ mod tests {
             work_area: Rect::new(0, 0, 100, 100),
             panel_edge: PanelEdge::Bottom,
             dock: None,
-            initial_tab: None,
             scope: None,
         }
     }

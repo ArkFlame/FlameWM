@@ -1,7 +1,8 @@
+use flamewm_api::applications::DesktopApplication;
 use flamewm_api::system::{AudioDefaultOutputAction, MAX_VOLUME_PERCENT};
 use flamewm_api::system::{
-    AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioTarget,
-    AudioVolumeAction, ServiceAvailability, SystemAction, SystemSnapshot,
+    AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
+    AudioTarget, AudioVolumeAction, ServiceAvailability, SystemAction, SystemSnapshot,
 };
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::status::AudioSettings;
@@ -20,7 +21,7 @@ pub const AUDIO_BOOST_STEP: u8 = 10;
 /// Rows materialized by the Audio Volume popup template (`audio-slot-1..4`).
 pub const AUDIO_POPUP_ROWS: usize = 4;
 /// Vertical pitch of one popup row group, including its 8px CSS bottom margin.
-pub const AUDIO_ROW_HEIGHT: u32 = 92;
+pub const AUDIO_ROW_HEIGHT: u32 = 104;
 /// Pixel height of `#audio-list` in `ui/shell/audio.html`.
 pub const AUDIO_LIST_VIEWPORT: u32 = 336;
 /// Slider track left edge and width in popup coordinates (see audio.html).
@@ -50,7 +51,11 @@ struct VisibleRowsKey {
 }
 
 impl VisibleRowsKey {
-    fn of(snapshot: &AudioSnapshot, tab: flamewm_shell_core::status::AudioTab) -> Self {
+    fn of(
+        snapshot: &AudioSnapshot,
+        applications: &[DesktopApplication],
+        tab: flamewm_shell_core::status::AudioTab,
+    ) -> Self {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // Exhaustive matches, not `matches!`: a future variant must not collide
@@ -72,11 +77,22 @@ impl VisibleRowsKey {
             endpoint.muted.hash(&mut hasher);
             endpoint.is_default.hash(&mut hasher);
         }
+        // Rows resolve desktop-entry names/icons from this list, so a catalog change
+        // must invalidate the memo even when the audio model is unchanged.
+        applications.len().hash(&mut hasher);
+        for application in applications {
+            application.id.as_str().hash(&mut hasher);
+            application.name.hash(&mut hasher);
+            application.icon_name.hash(&mut hasher);
+            application.startup_wm_class.hash(&mut hasher);
+            application.argv.first().hash(&mut hasher);
+        }
         for stream in snapshot.streams() {
             stream.id.hash(&mut hasher);
             stream.app_name.hash(&mut hasher);
             stream.app_id.hash(&mut hasher);
             stream.process_binary.hash(&mut hasher);
+            stream.icon_name.hash(&mut hasher);
             stream.media_name.hash(&mut hasher);
             stream.name.hash(&mut hasher);
             stream.volume_percent.hash(&mut hasher);
@@ -108,6 +124,10 @@ pub struct AudioRowView {
     pub id: String,
     pub kind: AudioRowKind,
     pub label: String,
+    /// Stream title (`media.name`) shown under the application name; empty for endpoints.
+    pub subtitle: String,
+    /// Resolved desktop-entry/application icon name; empty for endpoints.
+    pub icon_name: String,
     pub volume_percent: u8,
     pub muted: bool,
     pub selected: bool,
@@ -308,10 +328,11 @@ pub fn tab_row_count(snapshot: &AudioSnapshot, tab: flamewm_shell_core::status::
 #[must_use]
 pub fn visible_rows(
     snapshot: &AudioSnapshot,
+    applications: &[DesktopApplication],
     tab: flamewm_shell_core::status::AudioTab,
     scroll_offset: u32,
 ) -> Vec<RowSource> {
-    let key = VisibleRowsKey::of(snapshot, tab);
+    let key = VisibleRowsKey::of(snapshot, applications, tab);
     if let Some(rows) = VISIBLE_ROWS_CACHE.with(|cache| {
         cache
             .borrow()
@@ -338,7 +359,7 @@ pub fn visible_rows(
             .iter()
             .skip(first)
             .take(shown)
-            .map(RowSource::from_stream)
+            .map(|stream| RowSource::from_stream_with(stream, applications))
             .collect(),
         // Popup order: default output, other outputs, then inputs.
         AudioTab::Devices => ordered_endpoints(snapshot)
@@ -608,11 +629,126 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+/// Stream text a `PulseAudio`/`PipeWire` producer substitutes when a client never named its
+/// stream ("Playback Stream", "Record Stream", ...). It carries no application identity, so it
+/// must never become a row label or subtitle.
+fn is_placeholder_stream_text(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "playback stream"
+            | "playback"
+            | "record stream"
+            | "record"
+            | "output stream"
+            | "input stream"
+            | "stream"
+    )
+}
+
+/// Trimmed identity text, or `None` when absent, blank, or a provider placeholder.
+fn identity_text(value: Option<&str>) -> Option<&str> {
+    non_blank(value).filter(|value| !is_placeholder_stream_text(value))
+}
+
+/// Basename of an executable path (`firefox` from `/usr/lib/firefox/firefox`).
+fn executable_basename(value: &str) -> &str {
+    value.rsplit('/').next().unwrap_or(value).trim()
+}
+
+/// Desktop entry whose identity matches this stream. The candidate order is the same one the
+/// taskbar icon resolver uses (raw, lowercase, class segment after the last dot), matched
+/// against each entry's desktop-file id stem and `StartupWMClass`, then its `Exec` basename.
+fn desktop_entry_for_stream<'a>(
+    stream: &AudioStreamSnapshot,
+    applications: &'a [DesktopApplication],
+) -> Option<&'a DesktopApplication> {
+    let match_candidate = |candidate: &str| {
+        applications.iter().find(|application| {
+            let stem = application
+                .id
+                .as_str()
+                .strip_suffix(".desktop")
+                .unwrap_or(application.id.as_str());
+            candidate.eq_ignore_ascii_case(stem)
+                || candidate.eq_ignore_ascii_case(&application.startup_wm_class)
+        })
+    };
+    let app_id = identity_text(stream.app_id.as_deref());
+    let binary = identity_text(stream.process_binary.as_deref())
+        .map(executable_basename)
+        .filter(|value| !value.is_empty());
+    for value in [app_id, binary].into_iter().flatten() {
+        for candidate in crate::icon_loader::candidate_names(value) {
+            if let Some(application) = match_candidate(candidate.as_ref()) {
+                return Some(application);
+            }
+        }
+    }
+    let binary = binary?;
+    applications.iter().find(|application| {
+        application
+            .argv
+            .first()
+            .is_some_and(|exec| executable_basename(exec).eq_ignore_ascii_case(binary))
+    })
+}
+
+/// One stream's presentation identity, decoded from its application properties and the shared
+/// desktop-entry catalog. Naming and icon lookup reuse the same `DesktopApplication` data and
+/// candidate order as the taskbar, so audio rows never invent a second resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamIdentity {
+    pub display_name: String,
+    /// Stream title (`media.name`) that keeps two streams of one application distinguishable.
+    pub subtitle: String,
+    /// Resolved icon name; the generic application glyph only when nothing resolves.
+    pub icon_name: String,
+}
+
+#[must_use]
+pub fn stream_identity(
+    stream: &AudioStreamSnapshot,
+    applications: &[DesktopApplication],
+) -> StreamIdentity {
+    let desktop = desktop_entry_for_stream(stream, applications);
+    let desktop_name =
+        desktop.and_then(|application| identity_text(Some(application.name.as_str())));
+    let app_name = identity_text(stream.app_name.as_deref());
+    let binary = identity_text(stream.process_binary.as_deref())
+        .map(executable_basename)
+        .filter(|value| !value.is_empty());
+    let app_id = identity_text(stream.app_id.as_deref());
+    let node_name = identity_text(Some(stream.name.as_str()));
+    let display_name = desktop_name
+        .or(app_name)
+        .or(binary)
+        .or(app_id)
+        .or(node_name)
+        .map_or_else(|| format!("Stream {}", stream.id), |value| value.to_owned());
+    let media_name = identity_text(stream.media_name.as_deref());
+    let subtitle = media_name
+        .filter(|value| !value.eq_ignore_ascii_case(&display_name))
+        .or_else(|| node_name.filter(|value| !value.eq_ignore_ascii_case(&display_name)))
+        .map_or_else(String::new, |value| value.to_owned());
+    let icon_name = desktop
+        .and_then(|application| identity_text(Some(application.icon_name.as_str())))
+        .or_else(|| identity_text(stream.icon_name.as_deref()))
+        .unwrap_or(crate::icon_loader::GENERIC_APP_ICON)
+        .to_owned();
+    StreamIdentity {
+        display_name,
+        subtitle,
+        icon_name,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowSource {
     pub kind: AudioRowKind,
     pub id: String,
     pub label: String,
+    pub subtitle: String,
+    pub icon_name: String,
     pub volume_percent: u8,
     pub muted: bool,
     pub selected: bool,
@@ -643,28 +779,33 @@ impl RowSource {
                 endpoint.id
             ),
             label,
+            subtitle: String::new(),
+            icon_name: String::new(),
             volume_percent: endpoint.volume_percent,
             muted: endpoint.muted,
             selected: endpoint.is_default,
         }
     }
 
+    /// Stream row without a desktop catalog: application properties and node name only.
     #[must_use]
-    pub fn from_stream(stream: &flamewm_api::system::AudioStreamSnapshot) -> Self {
+    pub fn from_stream(stream: &AudioStreamSnapshot) -> Self {
+        Self::from_stream_with(stream, &[])
+    }
+
+    /// Stream row resolved against the shared desktop-entry catalog.
+    #[must_use]
+    pub fn from_stream_with(
+        stream: &AudioStreamSnapshot,
+        applications: &[DesktopApplication],
+    ) -> Self {
+        let identity = stream_identity(stream, applications);
         Self {
             kind: AudioRowKind::Stream,
             id: format!("stream:{}", stream.id),
-            label: [
-                stream.app_name.as_deref(),
-                stream.app_id.as_deref(),
-                stream.process_binary.as_deref(),
-                stream.media_name.as_deref(),
-                Some(stream.name.as_str()),
-            ]
-            .into_iter()
-            .find_map(non_blank)
-            .unwrap_or("Unknown application")
-            .to_owned(),
+            label: identity.display_name,
+            subtitle: identity.subtitle,
+            icon_name: identity.icon_name,
             volume_percent: stream.volume_percent,
             muted: stream.muted,
             selected: false,
@@ -683,6 +824,8 @@ impl RowSource {
             id: self.id,
             kind: self.kind,
             label: self.label,
+            subtitle: self.subtitle,
+            icon_name: self.icon_name,
             volume_percent: self.volume_percent,
             muted: self.muted,
             selected: self.selected,
@@ -747,7 +890,8 @@ pub fn intent(snapshot: &SystemSnapshot) -> Option<StatusIntent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flamewm_api::system::{AudioEndpointKind, AudioEndpointSnapshot, AudioStreamSnapshot};
+    use flamewm_api::system::{AudioEndpointKind, AudioEndpointSnapshot};
+    use flamewm_api::DesktopAppId;
 
     #[test]
     fn default_endpoint_row_is_the_default_sink_even_when_a_default_source_is_listed_first() {
@@ -914,7 +1058,7 @@ mod tests {
                 is_default,
             });
         }
-        let ids: Vec<String> = visible_rows(&snapshot, AudioTab::Devices, 0)
+        let ids: Vec<String> = visible_rows(&snapshot, &[], AudioTab::Devices, 0)
             .into_iter()
             .map(|row| row.id)
             .collect();
@@ -922,7 +1066,10 @@ mod tests {
             ids,
             ["endpoint:sink:1", "endpoint:sink:2", "endpoint:source:3"]
         );
-        assert_eq!(visible_rows(&snapshot, AudioTab::Applications, 0).len(), 0);
+        assert_eq!(
+            visible_rows(&snapshot, &[], AudioTab::Applications, 0).len(),
+            0
+        );
     }
 
     #[test]
@@ -940,10 +1087,10 @@ mod tests {
             });
         }
         assert_eq!(
-            visible_rows(&snapshot, AudioTab::Applications, 0).len(),
+            visible_rows(&snapshot, &[], AudioTab::Applications, 0).len(),
             AUDIO_POPUP_ROWS
         );
-        let scrolled = visible_rows(&snapshot, AudioTab::Applications, AUDIO_ROW_HEIGHT);
+        let scrolled = visible_rows(&snapshot, &[], AudioTab::Applications, AUDIO_ROW_HEIGHT);
         assert_eq!(scrolled[0].id, "stream:2");
     }
 
@@ -1043,57 +1190,180 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_label_prefers_app_name_then_app_id_then_binary_then_media_then_name() {
-        let base = AudioStreamSnapshot {
-            id: 9,
+    fn desktop_application(
+        id: &str,
+        name: &str,
+        icon_name: &str,
+        startup_wm_class: &str,
+        exec: &str,
+    ) -> DesktopApplication {
+        DesktopApplication {
+            id: DesktopAppId::new(id),
+            name: name.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            startup_wm_class: startup_wm_class.to_owned(),
+            argv: vec![exec.to_owned()],
+            keywords: Vec::new(),
+            icon_name: icon_name.to_owned(),
+            categories: Vec::new(),
+        }
+    }
+
+    fn firefox_entry() -> DesktopApplication {
+        desktop_application(
+            "org.mozilla.firefox.desktop",
+            "Firefox",
+            "firefox",
+            "firefox",
+            "/usr/lib/firefox/firefox",
+        )
+    }
+
+    fn stream(id: u32) -> AudioStreamSnapshot {
+        AudioStreamSnapshot {
+            id,
             endpoint_id: 1,
-            name: "  stream name  ".to_owned(),
+            name: "playback stream".to_owned(),
             volume_percent: 50,
             muted: false,
             ..Default::default()
-        };
-        let label = |stream: &AudioStreamSnapshot| RowSource::from_stream(stream).label;
-        assert_eq!(label(&base), "stream name");
-        let media = AudioStreamSnapshot {
-            media_name: Some("Track".to_owned()),
-            ..base.clone()
-        };
-        assert_eq!(label(&media), "Track");
-        let binary = AudioStreamSnapshot {
-            process_binary: Some("firefox".to_owned()),
-            media_name: Some("Track".to_owned()),
-            ..base.clone()
-        };
-        assert_eq!(label(&binary), "firefox");
-        let app_id = AudioStreamSnapshot {
-            app_id: Some("org.mozilla.firefox".to_owned()),
-            process_binary: Some("firefox".to_owned()),
-            ..base.clone()
-        };
-        assert_eq!(label(&app_id), "org.mozilla.firefox");
-        let app_name = AudioStreamSnapshot {
-            app_name: Some("Firefox".to_owned()),
-            app_id: Some("org.mozilla.firefox".to_owned()),
-            ..base.clone()
-        };
-        assert_eq!(label(&app_name), "Firefox");
+        }
     }
 
     #[test]
-    fn stream_label_skips_blank_candidates_and_falls_back_to_unknown_application() {
-        let blank = AudioStreamSnapshot {
-            id: 3,
-            endpoint_id: 1,
-            name: " ".to_owned(),
-            app_name: Some("   ".to_owned()),
-            app_id: Some(String::new()),
-            process_binary: None,
-            media_name: Some("\t".to_owned()),
-            ..Default::default()
+    fn stream_display_name_prefers_desktop_entry_then_application_then_binary_then_node() {
+        let apps = [firefox_entry()];
+        let by_id = AudioStreamSnapshot {
+            app_id: Some("org.mozilla.firefox".to_owned()),
+            app_name: Some("Mozilla Firefox".to_owned()),
+            process_binary: Some("firefox".to_owned()),
+            name: "rendered node".to_owned(),
+            ..stream(9)
         };
-        let row = RowSource::from_stream(&blank);
-        assert_eq!(row.label, "Unknown application");
-        assert_eq!(row.id, "stream:3");
+        assert_eq!(stream_identity(&by_id, &apps).display_name, "Firefox");
+
+        let by_binary = AudioStreamSnapshot {
+            process_binary: Some("/usr/lib/firefox/firefox".to_owned()),
+            app_name: Some("Mozilla Firefox".to_owned()),
+            name: "rendered node".to_owned(),
+            ..stream(9)
+        };
+        assert_eq!(stream_identity(&by_binary, &apps).display_name, "Firefox");
+
+        let application_name = AudioStreamSnapshot {
+            app_name: Some("Mozilla Firefox".to_owned()),
+            name: "rendered node".to_owned(),
+            ..stream(9)
+        };
+        assert_eq!(
+            stream_identity(&application_name, &[]).display_name,
+            "Mozilla Firefox"
+        );
+
+        let binary = AudioStreamSnapshot {
+            process_binary: Some("/usr/lib/firefox/firefox".to_owned()),
+            name: "rendered node".to_owned(),
+            ..stream(9)
+        };
+        assert_eq!(stream_identity(&binary, &[]).display_name, "firefox");
+
+        let app_id = AudioStreamSnapshot {
+            app_id: Some("com.example.Player".to_owned()),
+            name: "rendered node".to_owned(),
+            ..stream(9)
+        };
+        assert_eq!(
+            stream_identity(&app_id, &[]).display_name,
+            "com.example.Player"
+        );
+
+        let node = AudioStreamSnapshot {
+            name: "Podcast player".to_owned(),
+            ..stream(9)
+        };
+        assert_eq!(stream_identity(&node, &[]).display_name, "Podcast player");
+    }
+
+    #[test]
+    fn stream_subtitle_keeps_media_title_and_distinguishes_two_streams_of_one_app() {
+        let apps = [firefox_entry()];
+        let first = AudioStreamSnapshot {
+            app_id: Some("org.mozilla.firefox".to_owned()),
+            media_name: Some("Track A".to_owned()),
+            ..stream(9)
+        };
+        let second = AudioStreamSnapshot {
+            app_id: Some("org.mozilla.firefox".to_owned()),
+            media_name: Some("Track B".to_owned()),
+            ..stream(10)
+        };
+        let first = stream_identity(&first, &apps);
+        let second = stream_identity(&second, &apps);
+        assert_eq!(first.display_name, "Firefox");
+        assert_eq!(second.display_name, "Firefox");
+        assert_eq!(first.subtitle, "Track A");
+        assert_eq!(second.subtitle, "Track B");
+        assert_ne!(first.subtitle, second.subtitle);
+
+        let placeholder = AudioStreamSnapshot {
+            app_id: Some("org.mozilla.firefox".to_owned()),
+            media_name: Some("Playback Stream".to_owned()),
+            ..stream(9)
+        };
+        assert_eq!(stream_identity(&placeholder, &apps).subtitle, "");
+    }
+
+    #[test]
+    fn stream_identity_never_shows_the_playback_stream_placeholder() {
+        let placeholder = AudioStreamSnapshot {
+            app_name: Some("Playback Stream".to_owned()),
+            media_name: Some("playback stream".to_owned()),
+            name: "Playback Stream".to_owned(),
+            ..stream(42)
+        };
+        let identity = stream_identity(&placeholder, &[]);
+        assert_eq!(identity.display_name, "Stream 42");
+        assert_eq!(identity.subtitle, "");
+        assert_ne!(
+            identity.display_name.to_ascii_lowercase(),
+            "playback stream"
+        );
+
+        let row = RowSource::from_stream(&placeholder);
+        assert_eq!(row.id, "stream:42");
+        assert_ne!(row.label.to_ascii_lowercase(), "playback stream");
+    }
+
+    #[test]
+    fn stream_icon_prefers_desktop_entry_then_application_icon_then_generic() {
+        let desktop = AudioStreamSnapshot {
+            app_id: Some("org.mozilla.firefox".to_owned()),
+            icon_name: Some("application-icon-from-proplist".to_owned()),
+            ..stream(9)
+        };
+        assert_eq!(
+            stream_identity(&desktop, &[firefox_entry()]).icon_name,
+            "firefox"
+        );
+
+        let application = AudioStreamSnapshot {
+            app_name: Some("Spotify".to_owned()),
+            icon_name: Some("spotify-client".to_owned()),
+            ..stream(9)
+        };
+        assert_eq!(
+            stream_identity(&application, &[]).icon_name,
+            "spotify-client"
+        );
+
+        let generic = AudioStreamSnapshot {
+            name: "Podcast player".to_owned(),
+            ..stream(9)
+        };
+        assert_eq!(
+            stream_identity(&generic, &[]).icon_name,
+            crate::icon_loader::GENERIC_APP_ICON
+        );
     }
 }

@@ -577,6 +577,7 @@ fn every_popup_root_gets_the_one_glass_fill_and_blur() {
         "battery-popup",
         "weather-popup",
         "bluetooth",
+        "bluetooth-popup",
         "clipboard-popup",
         "dock-menu",
         "notification-card",

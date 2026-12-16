@@ -45,6 +45,7 @@ pub(crate) fn slider_key_value(key: &str, spec: flamewm_ui_core::range::RangeSpe
 pub(crate) fn audio_row_count(snapshot: &QuickControlSnapshot) -> usize {
     crate::taskbar::status::audio::visible_rows(
         &snapshot.system.audio,
+        &snapshot.applications,
         snapshot.audio_tab,
         snapshot.audio_scroll_offset,
     )
@@ -84,6 +85,7 @@ pub(crate) fn audio_key_request(
     let (modifiers, key) = flamewm_shell::launcher::parse_typed_key(payload)?;
     let rows = crate::taskbar::status::audio::visible_rows(
         &snapshot.system.audio,
+        &snapshot.applications,
         snapshot.audio_tab,
         snapshot.audio_scroll_offset,
     );
@@ -152,6 +154,7 @@ pub(crate) fn audio_pointer_request(
     use crate::taskbar::status::audio::{AUDIO_THUMB_SIZE, AUDIO_TRACK_WIDTH, AUDIO_TRACK_X};
     let row = crate::taskbar::status::audio::visible_rows(
         &snapshot.system.audio,
+        &snapshot.applications,
         snapshot.audio_tab,
         snapshot.audio_scroll_offset,
     )
@@ -358,6 +361,7 @@ pub(crate) fn helper_control_request(
         let slot = slot.parse::<usize>().ok()?.checked_sub(1)?;
         crate::taskbar::status::audio::visible_rows(
             &system.audio,
+            &snapshot.applications,
             snapshot.audio_tab,
             snapshot.audio_scroll_offset,
         )

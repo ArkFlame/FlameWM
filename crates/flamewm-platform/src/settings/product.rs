@@ -140,6 +140,14 @@ pub struct ProductSettings {
     pub taskbar_show_volume: bool,
     pub taskbar_show_network: bool,
     pub taskbar_show_battery: bool,
+    /// Media playback indicator; the entry also needs an available player in a playable state.
+    pub taskbar_show_media: bool,
+    /// Bluetooth indicator; the entry also needs an authoritative adapter.
+    pub taskbar_show_bluetooth: bool,
+    /// Notification-centre indicator.
+    pub taskbar_show_notifications: bool,
+    /// AI usage indicator; the widget also needs at least one provider login on disk.
+    pub taskbar_show_usage: bool,
     /// Whole date/time cluster; `taskbar_show_date` and `taskbar_show_seconds` apply inside it.
     pub taskbar_show_clock: bool,
     pub taskbar_show_workspaces: bool,
@@ -417,6 +425,10 @@ impl Default for ProductSettings {
             taskbar_show_volume: true,
             taskbar_show_network: true,
             taskbar_show_battery: true,
+            taskbar_show_media: true,
+            taskbar_show_bluetooth: true,
+            taskbar_show_notifications: true,
+            taskbar_show_usage: true,
             taskbar_show_clock: true,
             taskbar_show_workspaces: true,
             taskbar_show_desktop_button: true,

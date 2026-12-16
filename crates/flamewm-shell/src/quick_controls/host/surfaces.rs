@@ -11,7 +11,7 @@ pub struct HelperSurfaces {
     /// One lazily created surface per kind (see [`Self::slot`]). A surface is
     /// created on its first open and kept until shutdown: close only unmaps,
     /// and destroying a live display surface defers native library unloads.
-    pub(crate) handles: [Option<SurfaceHandle>; 5],
+    pub(crate) handles: [Option<SurfaceHandle>; 6],
     pub open: Option<QuickControlKind>,
 }
 
@@ -25,7 +25,7 @@ impl HelperSurfaces {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            handles: [None; 5],
+            handles: [None; 6],
             open: None,
         }
     }
@@ -34,9 +34,10 @@ impl HelperSurfaces {
         match kind {
             QuickControlKind::Audio => 0,
             QuickControlKind::Network => 1,
-            QuickControlKind::Calendar => 2,
-            QuickControlKind::Battery => 3,
-            QuickControlKind::Weather => 4,
+            QuickControlKind::Bluetooth => 2,
+            QuickControlKind::Calendar => 3,
+            QuickControlKind::Battery => 4,
+            QuickControlKind::Weather => 5,
         }
     }
 
@@ -58,6 +59,7 @@ impl HelperSurfaces {
         let (bytes, title) = match kind {
             QuickControlKind::Audio => (AUDIO_ARTIFACT, AUDIO_POPUP_TITLE),
             QuickControlKind::Network => (NETWORK_ARTIFACT, NETWORK_POPUP_TITLE),
+            QuickControlKind::Bluetooth => (BLUETOOTH_ARTIFACT, BLUETOOTH_POPUP_TITLE),
             QuickControlKind::Calendar => (CALENDAR_ARTIFACT, CALENDAR_POPUP_TITLE),
             QuickControlKind::Battery => (BATTERY_ARTIFACT, BATTERY_POPUP_TITLE),
             QuickControlKind::Weather => (WEATHER_ARTIFACT, WEATHER_POPUP_TITLE),
@@ -175,7 +177,6 @@ pub fn open_via_supervisor_nonfatal(
         work_area,
         panel_edge,
         dock,
-        initial_tab: None,
         scope: None,
     }) {
         eprintln!("flamewm-shell: quick-control open failed (nonfatal): {error}");

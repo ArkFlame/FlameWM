@@ -10,6 +10,9 @@ pub(crate) const AUDIO_ARTIFACT: &[u8] =
 pub(crate) const NETWORK_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-network.rwr"));
 
+pub(crate) const BLUETOOTH_ARTIFACT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-bluetooth-popup.rwr"));
+
 pub(crate) const CALENDAR_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-calendar.rwr"));
 

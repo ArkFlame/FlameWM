@@ -214,6 +214,15 @@ pub enum ContextMenuKind {
     },
     /// Taskbar background (Secondary on `taskbar.surface`); one settings row.
     Taskbar,
+    /// Status indicator (Secondary on a tray button); one "Disable indicator" row.
+    /// `indicator` is the stable id from `taskbar::status::indicator_for_action`.
+    StatusIndicator {
+        indicator: String,
+    },
+    /// Confirmation for disabling one indicator: the prompt plus Cancel and Ok.
+    StatusDisableConfirm {
+        indicator: String,
+    },
     /// Start application row (Secondary on `start.app.N`); one favorite toggle row.
     StartApp(flamewm_api::DesktopAppId),
     /// Overflow popup: taskbar windows past the rendered slots; row N is action `task.overflow.N`.

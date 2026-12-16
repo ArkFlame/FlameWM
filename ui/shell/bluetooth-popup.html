@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>FlameWM bluetooth</title>
+  <link rel="stylesheet" href="../base/tokens.css">
+  <link rel="stylesheet" href="flamewm.css">
+  <style>
+    #bluetooth-popup.network-popup { width:461px; height:420px; box-sizing:border-box; padding:14px; gap:var(--sp-3); background:transparent; border:1px solid #ffffff1f; border-radius:24px; overflow:hidden; }
+    #bluetooth-popup-content { width:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-3); overflow:hidden; }
+    .network-header { width:100%; height:32px; display:flex; align-items:center; justify-content:space-between; }
+    .network-title { font-size:17px; font-weight:700; color:#f1f2f3; }
+    .network-controls { width:100%; height:30px; display:flex; align-items:center; gap:var(--sp-3); }
+    .network-toggle { height:30px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0px 6px; background:transparent; border:0px solid #00000000; color:#f1f2f3; }
+    .network-row { width:100%; height:40px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:transparent; border:1px solid transparent; color:#f1f2f3; border-radius:16px; cursor:default; }
+    .network-row:hover { background:#ffffff14; }
+    .network-text { flex-grow:1; display:flex; flex-direction:column; justify-content:center; }
+    .network-name { font-size:14px; font-weight:500; color:#f1f2f3; }
+    .network-status { font-size:var(--fs-xs); color:#aeb4bb; }
+    .network-action { height:24px; padding:0px 10px; border:0px solid #00000000; border-radius:var(--r-pill); color:#f1f2f3; background:#ffffff24; }
+    .network-group-title { width:100%; height:22px; color:#aeb4bb; font-size:var(--fs-md); font-weight:600; }
+    #bluetooth-devices { width:100%; display:flex; flex-direction:column; gap:var(--sp-1); }
+    #network-bluetooth-overflow { height:16px; }
+    .bluetooth-track { position:relative; width:44px; height:24px; border-radius:var(--r-pill); background:#42474b; }
+    .bluetooth-knob { position:absolute; left:3px; top:3px; width:18px; height:18px; border-radius:var(--r-pill); background:#ffffff; }
+  </style>
+</head>
+<body class="popup-body">
+  <section id="bluetooth-popup" class="tray-popup network-popup" data-action="popup.surface">
+    <div class="network-header"><div class="network-title">Bluetooth</div></div>
+    <div id="bluetooth-popup-content">
+    <div class="network-controls"><button id="network-bluetooth-power" class="network-toggle" data-action="bluetooth.power.toggle" aria-label="Bluetooth power"><img class="symbolic-icon" src="assets/breeze/bluetooth.svg"><div id="network-bluetooth-track" class="bluetooth-track"><div id="network-bluetooth-knob" class="bluetooth-knob"></div></div></button></div>
+    <div id="network-bluetooth-row" class="network-row" role="status"><div class="network-text"><div id="network-bluetooth-name" class="network-name">Bluetooth</div><div id="network-bluetooth-status" class="network-status">&#8203;</div></div></div>
+    <div class="network-group-title">Paired devices</div>
+    <div id="bluetooth-devices">
+      <div id="network-bluetooth-device-1" class="network-row"><div class="network-text"><div id="network-bluetooth-device-1-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-1-status" class="network-status">&#8203;</div></div><button id="network-bluetooth-device-1-trust" class="network-action" data-action="bluetooth.device.trust.1">Trust</button><button id="network-bluetooth-device-1-forget" class="network-action" data-action="bluetooth.device.forget.1">Forget</button></div>
+      <div id="network-bluetooth-device-2" class="network-row"><div class="network-text"><div id="network-bluetooth-device-2-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-2-status" class="network-status">&#8203;</div></div><button id="network-bluetooth-device-2-trust" class="network-action" data-action="bluetooth.device.trust.2">Trust</button><button id="network-bluetooth-device-2-forget" class="network-action" data-action="bluetooth.device.forget.2">Forget</button></div>
+      <div id="network-bluetooth-device-3" class="network-row"><div class="network-text"><div id="network-bluetooth-device-3-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-3-status" class="network-status">&#8203;</div></div><button id="network-bluetooth-device-3-trust" class="network-action" data-action="bluetooth.device.trust.3">Trust</button><button id="network-bluetooth-device-3-forget" class="network-action" data-action="bluetooth.device.forget.3">Forget</button></div>
+      <div id="network-bluetooth-device-4" class="network-row"><div class="network-text"><div id="network-bluetooth-device-4-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-4-status" class="network-status">&#8203;</div></div><button id="network-bluetooth-device-4-trust" class="network-action" data-action="bluetooth.device.trust.4">Trust</button><button id="network-bluetooth-device-4-forget" class="network-action" data-action="bluetooth.device.forget.4">Forget</button></div>
+      <div id="network-bluetooth-device-5" class="network-row"><div class="network-text"><div id="network-bluetooth-device-5-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-5-status" class="network-status">&#8203;</div></div><button id="network-bluetooth-device-5-trust" class="network-action" data-action="bluetooth.device.trust.5">Trust</button><button id="network-bluetooth-device-5-forget" class="network-action" data-action="bluetooth.device.forget.5">Forget</button></div>
+    </div>
+    <div id="network-bluetooth-overflow" class="network-status">&#8203;</div>
+    </div>
+  </section>
+</body>
+</html>

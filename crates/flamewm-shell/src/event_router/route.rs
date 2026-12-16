@@ -262,6 +262,20 @@ impl ShellLoop {
         let overflow_rows = menu_rows.len();
         if key_press {
             let payload = event.action.text.as_deref().unwrap_or_default();
+            // The confirmation is a dialog, not a menu: Tab walks Cancel and Ok
+            // instead of leaving (and closing) the popup.
+            let confirming = matches!(
+                self.context_menu.as_ref().map(|menu| &menu.kind),
+                Some(crate::ContextMenuKind::StatusDisableConfirm { .. })
+            );
+            if confirming {
+                if let Some(next) =
+                    crate::focus_keys::tab_focus_after(payload, self.overflow_row, overflow_rows)
+                {
+                    self.overflow_row = Some(next);
+                    return self.project_overflow_menu(runtime);
+                }
+            }
             if overflow_menu_closes_on(payload, overflow_rows) {
                 return self.close_transients(runtime);
             }
@@ -800,6 +814,47 @@ impl ShellLoop {
                 return Ok(true);
             }
         }
+        if action == crate::taskbar::status::DISABLE_MENU_ACTION {
+            // Replace the open status menu in place; the confirmation keeps the
+            // same anchor, output and interaction context.
+            let confirming = self.context_menu.as_ref().is_some_and(|menu| {
+                matches!(&menu.kind, crate::ContextMenuKind::StatusIndicator { .. })
+            });
+            if confirming {
+                let state = self.context_menu.clone().expect("checked above");
+                self.shell.open_status_disable_confirm(&state);
+            }
+            return Ok(true);
+        }
+        if action == crate::taskbar::status::CONFIRM_CANCEL_ACTION {
+            // Cancel changes nothing: no settings write is submitted.
+            self.shell.dispatch("context.menu.close");
+            return Ok(true);
+        }
+        if action == crate::taskbar::status::CONFIRM_OK_ACTION {
+            let indicator = self
+                .context_menu
+                .as_ref()
+                .and_then(|menu| match &menu.kind {
+                    crate::ContextMenuKind::StatusDisableConfirm { indicator } => {
+                        Some(indicator.clone())
+                    }
+                    _ => None,
+                });
+            if let Some(indicator) = indicator {
+                if let Some(request) = crate::taskbar::context_menu::disable_request(
+                    &indicator,
+                    self.settings_revision,
+                ) {
+                    // A rejected write is answered with the unchanged snapshot; re-arm
+                    // the one-shot duplicate reprojection so that echo reprojects it.
+                    self.settings_duplicate_reprojected.set(false);
+                    self.submit(request);
+                }
+            }
+            self.shell.dispatch("context.menu.close");
+            return Ok(true);
+        }
         if let Some(request) = self
             .shell
             .context_menu_request_for_action(action, self.context_menu.as_ref())
@@ -867,6 +922,25 @@ impl ShellLoop {
         }
         if action == "start.search" {
             return Ok(());
+        }
+        if let Some(indicator) = crate::taskbar::status::indicator_for_action(action) {
+            // Status indicator: Secondary opens the one-row "Disable indicator" menu
+            // at the pointer, like every other panel right-click.
+            let Some(pointer) = self.surfaces.root_pointer_for_output(
+                runtime,
+                &interaction.output,
+                event.action.x,
+                event.action.y,
+            ) else {
+                return Ok(());
+            };
+            self.shell.open_status_context_at_scoped(
+                indicator.to_owned(),
+                Some(pointer),
+                interaction.clone(),
+            );
+            self.close_quick_control_nonfatal();
+            return self.apply_controls(runtime);
         }
         if let Some(slot) = slot_of(action, "task.slot.") {
             let Some(pointer) = self.surfaces.root_pointer_for_output(

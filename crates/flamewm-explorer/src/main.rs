@@ -1497,6 +1497,10 @@ mod internal_drag_tests;
 mod window_frame_tests;
 
 #[cfg(test)]
+#[path = "tests/explorer_resize_tests.rs"]
+mod explorer_resize_tests;
+
+#[cfg(test)]
 #[path = "tests/open_status_tests.rs"]
 mod open_status_tests;
 

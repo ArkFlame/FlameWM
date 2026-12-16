@@ -381,3 +381,7 @@ input { cursor:text; }
 .start-view-chevron { font-size:var(--fs-lg); }
 /* Scroll indicator for the projected All Programs / category list (slot rows, no native scrollbar). */
 .start-scroll-thumb { position:absolute; left:248px; top:5px; width:3px; height:24px; background:var(--rim); border-radius:var(--radius-sm); }
+
+/* Status-indicator disable confirmation. The prompt spans two menu-row heights
+   (the surface is sized for four rows) and wraps inside the card. */
+.context-confirm-text { box-sizing:border-box; height:62px; padding-right:9px; white-space:normal; }

@@ -44,6 +44,7 @@ fn main() {
         "switcher.html",
         "polkit.html",
         "bluetooth.html",
+        "bluetooth-popup.html",
     ];
     let artifacts = [
         ("flamewm-panel.rwr", "panel.html"),
@@ -73,6 +74,7 @@ fn main() {
         ("flamewm-switcher.rwr", "switcher.html"),
         ("flamewm-polkit.rwr", "polkit.html"),
         ("flamewm-bluetooth.rwr", "bluetooth.html"),
+        ("flamewm-bluetooth-popup.rwr", "bluetooth-popup.html"),
     ];
 
     println!("cargo:rerun-if-changed={}", css.display());

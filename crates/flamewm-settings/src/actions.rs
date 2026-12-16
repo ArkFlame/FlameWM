@@ -320,7 +320,7 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 81] = [
+pub(crate) const TOGGLE_KEYS: [&str; 85] = [
     "adaptivePriorityEnabled",
     "gameModeQuotasEnabled",
     "fullscreenGameModeEnabled",
@@ -358,6 +358,10 @@ pub(crate) const TOGGLE_KEYS: [&str; 81] = [
     "taskbarShowVolume",
     "taskbarShowNetwork",
     "taskbarShowBattery",
+    "taskbarShowMedia",
+    "taskbarShowBluetooth",
+    "taskbarShowNotifications",
+    "taskbarShowUsage",
     "taskbarBatteryOnlyWhenRelevant",
     "taskbarShowClock",
     "taskbarShowWorkspaces",

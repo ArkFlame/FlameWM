@@ -44,21 +44,6 @@ impl ShellLoop {
         name: &str,
         target: flamewm_shell_core::popup_session::PopupTarget,
     ) {
-        let initial_tab = match name {
-            "network" => Some(flamewm_shell::quick_controls::protocol::NetworkTab::Wifi),
-            "bluetooth" => Some(flamewm_shell::quick_controls::protocol::NetworkTab::Bluetooth),
-            _ => None,
-        };
-        self.open_quick_control_tab(runtime, name, target, initial_tab);
-    }
-
-    pub(crate) fn open_quick_control_tab(
-        &mut self,
-        runtime: &mut SurfaceRuntime,
-        name: &str,
-        target: flamewm_shell_core::popup_session::PopupTarget,
-        initial_tab: Option<flamewm_shell::quick_controls::protocol::NetworkTab>,
-    ) {
         use flamewm_shell::quick_controls::QuickControlKind;
         self.note_popup_generation("quick");
         if self.refuse_popup_on_inconsistent_geometry().is_some() {
@@ -66,7 +51,8 @@ impl ShellLoop {
         }
         let kind = match name {
             "volume" | "audio" => QuickControlKind::Audio,
-            "network" | "bluetooth" => QuickControlKind::Network,
+            "network" => QuickControlKind::Network,
+            "bluetooth" => QuickControlKind::Bluetooth,
             "clock" => QuickControlKind::Calendar,
             "battery" => QuickControlKind::Battery,
             "weather" => QuickControlKind::Weather,
@@ -97,16 +83,13 @@ impl ShellLoop {
             flamewm_shell_core::popup_session::PopupTransition::Keep => return,
             flamewm_shell_core::popup_session::PopupTransition::Close(_) => return,
         };
-        let source_id = match (kind, initial_tab) {
-            (
-                QuickControlKind::Network,
-                Some(flamewm_shell::quick_controls::protocol::NetworkTab::Bluetooth),
-            ) => "tray-bluetooth",
-            (QuickControlKind::Network, _) => "tray-network",
-            (QuickControlKind::Audio, _) => "tray-volume",
-            (QuickControlKind::Calendar, _) => "clock-button",
-            (QuickControlKind::Battery, _) => "tray-battery",
-            (QuickControlKind::Weather, _) => "tray-weather",
+        let source_id = match kind {
+            QuickControlKind::Network => "tray-network",
+            QuickControlKind::Bluetooth => "tray-bluetooth",
+            QuickControlKind::Audio => "tray-volume",
+            QuickControlKind::Calendar => "clock-button",
+            QuickControlKind::Battery => "tray-battery",
+            QuickControlKind::Weather => "tray-weather",
         };
         // Retained anchor preferred; snapshot geometry is the sole
         // pre-map fallback (same contract as the in-process path).
@@ -147,7 +130,6 @@ impl ShellLoop {
                 work_area,
                 panel_edge,
                 dock,
-                initial_tab,
                 scope: None,
             },
             flamewm_shell::quick_controls::protocol::OpenScope {
@@ -239,6 +221,7 @@ pub(super) fn quick_kind_shown(
     match kind {
         QuickControlKind::Audio => items.volume,
         QuickControlKind::Network => items.network,
+        QuickControlKind::Bluetooth => items.bluetooth,
         QuickControlKind::Battery => items.battery,
         QuickControlKind::Weather => items.weather,
         QuickControlKind::Calendar => items.clock,

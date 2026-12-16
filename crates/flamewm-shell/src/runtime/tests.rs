@@ -97,6 +97,34 @@ fn context_menu_size_shrinks_to_visible_rows() {
 }
 
 #[test]
+fn status_menu_replaces_with_confirmation_at_the_same_anchor() {
+    let mut runtime = ShellRuntime::default();
+    let anchor = Some(flamewm_api::Point::new(10, 20));
+    let state = ContextMenuState {
+        kind: ContextMenuKind::StatusIndicator {
+            indicator: "weather".to_owned(),
+        },
+        revision: 0,
+        output: None,
+        interaction: None,
+        anchor,
+    };
+    runtime.open_status_disable_confirm(&state);
+    match runtime.controls.pop_back() {
+        Some(ShellControl::OpenContextMenu(next)) => {
+            assert_eq!(
+                next.kind,
+                ContextMenuKind::StatusDisableConfirm {
+                    indicator: "weather".to_owned()
+                }
+            );
+            assert_eq!(next.anchor, anchor, "prompt stays at the click point");
+        }
+        other => panic!("expected an open-menu control, got {other:?}"),
+    }
+}
+
+#[test]
 fn start_app_context_menu_preserves_start_but_other_menus_close_transients() {
     use super::start_status::should_close_transients_for_context_menu;
 

@@ -1,18 +1,14 @@
 use super::*;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NetworkTab {
-    #[default]
-    Wifi,
-    Bluetooth,
-}
-
-/// Snapshot projection for the helper: one [`ControlClient`] fetch round
-/// over the System domain only. No secret is ever carried: secrets travel
-/// via the `SecretAgent` snapshot, never in this struct or the protocol.
+/// Snapshot projection for the helper: one [`ControlClient`] fetch round over the System domain
+/// plus the read-only desktop-entry catalog that resolves audio stream identity. No secret is
+/// ever carried: secrets travel via the `SecretAgent` snapshot, never in this struct or the
+/// protocol.
 #[derive(Debug, Clone)]
 pub struct QuickControlSnapshot {
     pub system: std::rc::Rc<flamewm_api::system::SystemSnapshot>,
+    /// Desktop-entry catalog used to give each playback stream its real app name and icon.
+    pub applications: Vec<flamewm_api::applications::DesktopApplication>,
     pub audio_tab: AudioTab,
     pub audio_settings: AudioSettings,
     /// Audio row whose slider holds the pointer (press..release).
@@ -29,7 +25,6 @@ pub struct QuickControlSnapshot {
     pub power_focus: Option<usize>,
     /// Wi-Fi row holding keyboard focus (Tab, Up/Down); cleared when the network card closes.
     pub network_focus: Option<usize>,
-    pub network_tab: NetworkTab,
     /// Row id and percent of the last key-driven slider request; cleared with the focus.
     pub audio_key_base: Option<(String, u8)>,
     pub network_query: NetworkQuery,
@@ -77,6 +72,7 @@ impl QuickControlSnapshot {
     pub fn new(system: flamewm_api::system::SystemSnapshot) -> Self {
         Self {
             system: std::rc::Rc::new(system),
+            applications: Vec::new(),
             audio_tab: AudioTab::default(),
             audio_settings: AudioSettings::default(),
             audio_drag_slot: None,
@@ -86,7 +82,6 @@ impl QuickControlSnapshot {
             audio_focus_slot: None,
             power_focus: None,
             network_focus: None,
-            network_tab: NetworkTab::default(),
             audio_key_base: None,
             network_query: NetworkQuery::default(),
             network_scroll_offset: 0,
@@ -139,19 +134,36 @@ impl QuickControlSnapshot {
     /// Startup fetch on the drawing thread: a stuck control service must not stall the host for
     /// the default 10 s, so the call is bounded to 250 ms.
     pub fn load(client: &ControlClient) -> Result<Self, HostError> {
-        match client.call_with_timeout(
+        let system = match client.call_with_timeout(
             &ControlRequest::GetSystem,
             std::time::Duration::from_millis(250),
         ) {
-            Ok(flamewm_control_core::ControlResponse::System(system)) => Ok(Self::new(system)),
-            Ok(response) => Err(HostError::Control(format!(
-                "GetSystem returned {response:?}"
-            ))),
-            Err(error) => Err(HostError::Control(format!(
-                "GetSystem failed: {}",
-                error.message
-            ))),
+            Ok(flamewm_control_core::ControlResponse::System(system)) => system,
+            Ok(response) => {
+                return Err(HostError::Control(format!(
+                    "GetSystem returned {response:?}"
+                )));
+            }
+            Err(error) => {
+                return Err(HostError::Control(format!(
+                    "GetSystem failed: {}",
+                    error.message
+                )));
+            }
+        };
+        let mut snapshot = Self::new(system);
+        // Audio rows resolve app display names and icons from the desktop-entry catalog. This
+        // is additive to the system fetch: a slow or unavailable catalog only degrades audio
+        // labels to their proplist identity, never blocks the popup on the default 10 s call.
+        if let Ok(flamewm_control_core::ControlResponse::Applications(applications)) = client
+            .call_with_timeout(
+                &ControlRequest::GetApplications,
+                std::time::Duration::from_millis(250),
+            )
+        {
+            snapshot.applications = applications;
         }
+        Ok(snapshot)
     }
 
     pub fn refresh_settings(&mut self, client: &ControlClient) {

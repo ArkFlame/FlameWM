@@ -4,6 +4,7 @@ pub(crate) fn open_request(
     runtime: &mut SurfaceRuntime,
     surfaces: &mut HelperSurfaces,
     snapshot: &QuickControlSnapshot,
+    icons: &mut crate::projection::AudioIcons,
     request: &OpenRequest,
     close_elapsed: Duration,
     settings_refresh: Duration,
@@ -23,7 +24,8 @@ pub(crate) fn open_request(
     let ensure_elapsed = ensure_start.elapsed();
     let project_start = std::time::Instant::now();
     let _project = crate::runtime::shell_span("shell.quick.project").start();
-    project_snapshot(runtime, surface, snapshot, request.kind).map_err(OpenFailure::refused)?;
+    project_snapshot(runtime, surface, snapshot, icons, request.kind)
+        .map_err(OpenFailure::refused)?;
     let project_elapsed = project_start.elapsed();
     drop(_project);
     let (rect, measure_elapsed, place_elapsed) =

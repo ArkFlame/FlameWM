@@ -188,4 +188,36 @@ impl ShellRuntime {
             Some(interaction),
         );
     }
+
+    /// Secondary on one tray status button: the one-row "Disable indicator" menu.
+    pub fn open_status_context_at_scoped(
+        &mut self,
+        indicator: String,
+        pointer: Option<flamewm_api::Point>,
+        interaction: InteractionContext,
+    ) {
+        self.push_context_menu(
+            ContextMenuKind::StatusIndicator { indicator },
+            self.snapshot.panels.revision,
+            pointer,
+            Some(interaction),
+        );
+    }
+
+    /// Replaces the open status menu with its confirmation at the same anchor.
+    /// The anchor and output come from the menu being replaced, so the prompt
+    /// stays where the user right-clicked.
+    pub fn open_status_disable_confirm(&mut self, state: &ContextMenuState) {
+        let ContextMenuKind::StatusIndicator { indicator } = &state.kind else {
+            return;
+        };
+        self.push_context_menu(
+            ContextMenuKind::StatusDisableConfirm {
+                indicator: indicator.clone(),
+            },
+            self.snapshot.panels.revision,
+            state.anchor,
+            state.interaction.clone(),
+        );
+    }
 }

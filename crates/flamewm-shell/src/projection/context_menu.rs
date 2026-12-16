@@ -32,6 +32,14 @@ pub fn project_context_menu(
     ] {
         document.visible(id, false)?;
     }
+    for id in [
+        "context-status-disable",
+        crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID,
+        crate::taskbar::context_menu::STATUS_CONFIRM_CANCEL_ID,
+        crate::taskbar::context_menu::STATUS_CONFIRM_OK_ID,
+    ] {
+        document.visible(id, false)?;
+    }
     for index in 0..crate::tray_host::TRAY_MENU_ROWS {
         document.visible(&format!("context-tray-{index}"), false)?;
     }
@@ -69,6 +77,43 @@ pub fn project_context_menu(
                 document.visible(&element, true)?;
                 mark_menu_row(document, &element, overflow_highlight == Some(row))?;
             }
+        }
+        crate::ContextMenuKind::StatusIndicator { .. } => {
+            for (row, menu_row) in crate::taskbar::context_menu::status_indicator_menu()
+                .iter()
+                .enumerate()
+            {
+                let element = format!("context-{}", menu_row.id);
+                document.visible(&element, true)?;
+                mark_menu_row(document, &element, overflow_highlight == Some(row))?;
+            }
+        }
+        crate::ContextMenuKind::StatusDisableConfirm { .. } => {
+            // The prompt spans two row heights of the menu; the surface is sized
+            // for four rows (the prompt plus Cancel and Ok), so the text wraps
+            // inside the card instead of clipping.
+            document.text(
+                crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID,
+                crate::taskbar::status::DISABLE_CONFIRM_TEXT.to_owned(),
+            )?;
+            document.size(
+                crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID,
+                flamewm_ui_core::context_menu::MIN_ROW_WIDTH as f32,
+                62.0,
+            )?;
+            document.visible(crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID, true)?;
+            document.visible(crate::taskbar::context_menu::STATUS_CONFIRM_CANCEL_ID, true)?;
+            document.visible(crate::taskbar::context_menu::STATUS_CONFIRM_OK_ID, true)?;
+            mark_menu_row(
+                document,
+                crate::taskbar::context_menu::STATUS_CONFIRM_CANCEL_ID,
+                overflow_highlight == Some(0),
+            )?;
+            mark_menu_row(
+                document,
+                crate::taskbar::context_menu::STATUS_CONFIRM_OK_ID,
+                overflow_highlight == Some(1),
+            )?;
         }
         crate::ContextMenuKind::TaskOverflow { entries } => {
             for (index, state) in entries.iter().take(TASK_OVERFLOW_MENU_ROWS).enumerate() {

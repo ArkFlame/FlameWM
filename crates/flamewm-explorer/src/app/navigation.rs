@@ -177,10 +177,12 @@ impl ExplorerApp {
     }
 
     /// Rows that fit between the column header and the status strip. Paint, hit-testing and keys all use this.
+    /// At most `ROW_SLOTS - 1`: DOM slot 0 is the glide buffer above the window (`row_slot_index`), so a
+    /// `ROW_SLOTS`-row window would leave its last row with no node to paint or hit.
     pub(crate) fn visible_rows(&self) -> usize {
         let bottom = self.window.1 - STATUS_STRIP_HEIGHT;
         let fit = ((bottom - list_top(self.model.tabs.len() > 1)) / ROW_HEIGHT).floor();
-        fit.clamp(1.0, ROW_SLOTS as f32) as usize
+        fit.clamp(1.0, (ROW_SLOTS - 1) as f32) as usize
     }
 
     pub(crate) fn sort_by(&mut self, column: Column) {

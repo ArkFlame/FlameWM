@@ -471,6 +471,161 @@ mod network_template_tests {
         }
     }
 
+    const NETWORK_HTML: &str = include_str!("../../../../ui/shell/network.html");
+    const BLUETOOTH_POPUP_HTML: &str = include_str!("../../../../ui/shell/bluetooth-popup.html");
+    const BLUETOOTH_POPUP_ARTIFACT: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-bluetooth-popup.rwr"));
+
+    /// Bytes of the element that owns `id`, from its opening tag to the first
+    /// `</button>` or `</div>` (enough to assert what the control renders).
+    fn element<'a>(html: &'a str, id: &str) -> &'a str {
+        let needle = format!("id=\"{id}\"");
+        let start = html
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{id} missing from template"));
+        let end = html[start..]
+            .find("</button>")
+            .or_else(|| html[start..].find("</div>"))
+            .map(|offset| start + offset)
+            .unwrap_or(html.len());
+        &html[start..end]
+    }
+
+    // REGRESSION (requirement 1): the dedicated Saved section is gone. The saved
+    // rows are plain rows of the one Wi-Fi list, so the list keeps their space.
+    // MUTATION: re-adding `network-saved-list` or a "Saved" group title flips this.
+    #[test]
+    fn wifi_document_has_no_saved_section_and_saved_rows_live_in_the_network_list() {
+        assert!(!NETWORK_HTML.contains("network-saved-list"));
+        assert!(!NETWORK_HTML.contains(">Saved<"));
+        let list = NETWORK_HTML
+            .find("id=\"network-slots\"")
+            .expect("network list");
+        let last_slot = NETWORK_HTML
+            .find("id=\"network-slot-8\"")
+            .expect("last AP row");
+        let first_saved = NETWORK_HTML
+            .find("id=\"network-saved-row-1\"")
+            .expect("first saved row");
+        let error_line = NETWORK_HTML
+            .find("id=\"network-action-error\"")
+            .expect("action error");
+        assert!(
+            list < last_slot && last_slot < first_saved && first_saved < error_line,
+            "saved rows must sit inside the Wi-Fi list, after the AP rows"
+        );
+    }
+
+    // REGRESSION (requirements 2, 3, 5, 6): the controls are icon affordances.
+    // No "Wi-Fi", "Airplane", "Scan" or "Filter" label text remains; the airplane
+    // indicator precedes the Wi-Fi toggle in the same control row.
+    // MUTATION: restoring any removed label, or moving the airplane after the
+    // toggle, flips one assertion below.
+    #[test]
+    fn wifi_controls_are_icon_only_and_airplane_precedes_the_toggle() {
+        let wifi = element(NETWORK_HTML, "network-wifi-toggle");
+        assert!(wifi.contains("network-wireless.svg"), "{wifi}");
+        assert!(
+            !wifi.contains(">Wi-Fi<"),
+            "Wi-Fi label must be gone: {wifi}"
+        );
+
+        let airplane = element(NETWORK_HTML, "network-airplane-toggle");
+        assert!(airplane.contains("airplane-mode.svg"), "{airplane}");
+        assert!(
+            !airplane.contains(">Airplane<"),
+            "Airplane label: {airplane}"
+        );
+
+        let scan = element(NETWORK_HTML, "network-scan");
+        assert!(scan.contains("view-refresh.svg"), "refresh icon: {scan}");
+        assert!(!scan.contains(">Scan<"), "Scan label: {scan}");
+
+        assert!(!NETWORK_HTML.contains("network-filter-label"));
+        assert!(!NETWORK_HTML.contains(">Filter<"));
+        assert!(NETWORK_HTML.contains(">Search</div>"));
+
+        let airplane_at = NETWORK_HTML
+            .find("id=\"network-airplane-toggle\"")
+            .expect("airplane");
+        let wifi_at = NETWORK_HTML
+            .find("id=\"network-wifi-toggle\"")
+            .expect("wifi");
+        assert!(
+            airplane_at < wifi_at,
+            "airplane indicator must sit left of the toggle"
+        );
+    }
+
+    // REGRESSION (requirements 7, 8): the Wi-Fi card has no tabs, no shared
+    // Bluetooth pane and no tab-dependent power control; the Bluetooth card has
+    // no Wi-Fi node. Each popup is its own document.
+    #[test]
+    fn wifi_and_bluetooth_popups_are_independent_documents() {
+        assert!(!NETWORK_HTML.contains("network-tab"));
+        assert!(!NETWORK_HTML.contains("network-bluetooth-content"));
+        assert!(!NETWORK_HTML.contains("network-bluetooth-power"));
+        assert!(
+            !NETWORK_HTML.to_ascii_lowercase().contains("bluetooth"),
+            "the Wi-Fi document must not carry Bluetooth content"
+        );
+
+        assert!(BLUETOOTH_POPUP_HTML.contains("id=\"bluetooth-popup\""));
+        assert!(BLUETOOTH_POPUP_HTML.contains("network-bluetooth-power"));
+        let lower = BLUETOOTH_POPUP_HTML.to_ascii_lowercase();
+        for wifi_only in [
+            "network-wifi",
+            "network-slot-",
+            "network-saved-",
+            "network-filter",
+            "network-tab",
+            "network-wireless",
+        ] {
+            assert!(
+                !lower.contains(wifi_only),
+                "Bluetooth document carries Wi-Fi content: {wifi_only}"
+            );
+        }
+    }
+
+    // CONTRACT-REGRESSION: the Bluetooth popup projects only Bluetooth targets and
+    // every one resolves in the real compiled Bluetooth artifact.
+    #[test]
+    fn bluetooth_popup_projects_its_own_targets() {
+        let mut document = flamewm_ui_x11::decode_document(BLUETOOTH_POPUP_ARTIFACT)
+            .expect("bluetooth popup artifact must decode");
+        let bluetooth = flamewm_api::system::BluetoothSnapshot {
+            available: true,
+            powered: true,
+            devices: vec![flamewm_api::system::BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA".to_owned(),
+                adapter: "hci0".to_owned(),
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                name: "Headset".to_owned(),
+                paired: true,
+                trusted: false,
+                connected: true,
+            }],
+            ..flamewm_api::system::BluetoothSnapshot::default()
+        };
+        let mut recorder = NetworkRecorder::new(&mut document);
+        project_bluetooth_popup(&mut recorder, &bluetooth, None, 7)
+            .expect("bluetooth popup projects");
+        assert_eq!(recorder.texts["network-bluetooth-device-1-name"], "Headset");
+        assert_eq!(
+            recorder.texts["network-bluetooth-device-1-forget"],
+            "Forget"
+        );
+        assert!(
+            recorder
+                .texts
+                .keys()
+                .all(|id| !id.starts_with("network-slot") && !id.starts_with("network-wifi")),
+            "Bluetooth card wrote a Wi-Fi target: {:?}",
+            recorder.texts.keys().collect::<Vec<_>>()
+        );
+    }
+
     // Forwards every write to the real decoded template while recording the
     // text and visibility the projection assigned to each id.
     struct NetworkRecorder<'a> {
@@ -1222,7 +1377,7 @@ pub fn project_vpn_rows(
     Ok(())
 }
 
-/// Adapter power switch for the Connections Bluetooth tab. Hidden without an adapter;
+/// Adapter power switch for the independent Bluetooth card. Hidden without an adapter;
 /// the knob follows the confirmed `BlueZ` Powered property, never a click target.
 pub fn project_bluetooth_power(
     document: &mut impl UiDocumentAccess,
@@ -1360,6 +1515,30 @@ pub fn project_bluetooth_devices(
         },
     )?;
     Ok(())
+}
+
+/// Projects the independent Bluetooth card (`ui/shell/bluetooth-popup.html`): the adapter
+/// power switch, the adapter/connected status row and the paired-device list. No Wi-Fi node
+/// is touched: the document carries only Bluetooth nodes.
+pub fn project_bluetooth_popup(
+    document: &mut impl UiDocumentAccess,
+    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+    forget_confirmation: Option<&(String, u64)>,
+    revision: u64,
+) -> Result<(), String> {
+    project_bluetooth_power(document, bluetooth)?;
+    project_bluetooth_row(document, bluetooth)?;
+    // Discovery state comes only from the confirmed snapshot: while the adapter is
+    // searching, the status line says so instead of the no-paired-devices fallback.
+    // A connected device still leads.
+    if bluetooth.discovering
+        && bluetooth.available
+        && !bluetooth.devices.iter().any(|device| device.connected)
+    {
+        document.visible("network-bluetooth-row", true)?;
+        document.text_ref("network-bluetooth-status", "Searching for devices…")?;
+    }
+    project_bluetooth_devices(document, bluetooth, forget_confirmation, revision)
 }
 
 #[cfg(test)]

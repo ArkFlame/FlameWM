@@ -1443,6 +1443,44 @@ fn taskbar_widget_keys_reject_invalid_and_keep_unknown_keys() {
 }
 
 #[test]
+fn taskbar_indicator_keys_default_on_and_round_trip_off() {
+    let defaults = ProductSettings::default();
+    assert!(defaults.taskbar_show_media);
+    assert!(defaults.taskbar_show_bluetooth);
+    assert!(defaults.taskbar_show_notifications);
+    assert!(defaults.taskbar_show_usage);
+    let text = ConfigStore::serialize(&defaults);
+    for key in [
+        "taskbarShowMedia",
+        "taskbarShowBluetooth",
+        "taskbarShowNotifications",
+        "taskbarShowUsage",
+    ] {
+        assert!(!text.contains(key), "{key} must not be written at default");
+    }
+
+    let off = load(
+        "revision=2\ntaskbarShowMedia=false\ntaskbarShowBluetooth=false\n\
+             taskbarShowNotifications=false\ntaskbarShowUsage=false\n",
+    )
+    .expect("valid indicator settings");
+    assert!(!off.taskbar_show_media);
+    assert!(!off.taskbar_show_bluetooth);
+    assert!(!off.taskbar_show_notifications);
+    assert!(!off.taskbar_show_usage);
+    let off_text = assert_round_trip(&off);
+    assert!(off_text.contains("taskbarShowMedia=false\n"));
+    assert!(off_text.contains("taskbarShowUsage=false\n"));
+
+    let on = load("revision=2\ntaskbarShowMedia=true\ntaskbarShowUsage=true\n")
+        .expect("explicit defaults");
+    assert!(on.taskbar_show_media && on.taskbar_show_usage);
+    let on_text = ConfigStore::serialize(&on);
+    assert!(!on_text.contains("taskbarShowMedia"));
+    assert!(!on_text.contains("taskbarShowUsage"));
+}
+
+#[test]
 fn legacy_file_without_taskbar_widget_keys_loads_defaults() {
     let parsed =
         load("revision=1\naccent=#EF4048\ntaskbarHeight=44\n").expect("legacy taskbar file");

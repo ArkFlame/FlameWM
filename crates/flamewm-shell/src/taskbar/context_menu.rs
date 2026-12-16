@@ -1,4 +1,5 @@
 use flamewm_api::panels::PanelsSnapshot;
+use flamewm_api::settings::{SettingValue, SettingsTransaction};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::WorkspaceSnapshot;
 use flamewm_ui_core::context_menu::{settings_row, MenuRow, MenuRowKind};
@@ -142,6 +143,48 @@ pub const TASK_OVERFLOW_MENU_ROWS: usize = 16;
 pub const TASKBAR_ROW_SETTINGS: &str = "taskbar-settings";
 pub const TASKBAR_ROW_TASK_MANAGER: &str = "taskbar-task-manager";
 
+/// One-row status-indicator menu. The row id is the element id suffix
+/// (`context-status-disable`); the action comes from `taskbar::status`.
+pub const STATUS_ROW_DISABLE: &str = "status-disable";
+/// Confirmation nodes in `ui/shell/task-menu.html`. The text node is sized to
+/// two menu rows by the projection so the prompt wraps instead of clipping.
+pub const STATUS_CONFIRM_TEXT_ID: &str = "context-confirm-text";
+pub const STATUS_CONFIRM_CANCEL_ID: &str = "context-confirm-cancel";
+pub const STATUS_CONFIRM_OK_ID: &str = "context-confirm-ok";
+
+/// The single destructive row a status indicator's context menu shows.
+#[must_use]
+pub fn status_indicator_menu() -> Vec<MenuRow> {
+    vec![MenuRow {
+        id: STATUS_ROW_DISABLE,
+        label: "Disable indicator",
+        icon: Some("edit-delete"),
+        enabled: true,
+        visible: true,
+        kind: MenuRowKind::Action,
+    }]
+}
+
+/// The one settings write a confirmed "Disable indicator" makes: exactly one
+/// change, the indicator's own key, set off. Unknown indicator ids have no key
+/// and produce no request, so they can never be hidden.
+#[must_use]
+pub fn disable_request(
+    indicator: &str,
+    expected_revision: u64,
+) -> Option<flamewm_control_core::ControlRequest> {
+    use flamewm_control_core::ControlRequest;
+    let key = crate::taskbar::status::indicator_setting_key(indicator)?;
+    Some(ControlRequest::ApplySettings(SettingsTransaction {
+        expected_revision,
+        changes: vec![flamewm_api::settings::SettingsChange {
+            key: key.to_owned(),
+            value: Some(SettingValue::Boolean(false)),
+        }],
+        reset_section: None,
+    }))
+}
+
 #[must_use]
 pub fn taskbar_menu() -> Vec<MenuRow> {
     vec![
@@ -176,6 +219,9 @@ pub fn visible_row_count_for_kind(
             workspaces.map_or(0, |snapshot| workspace_menu(snapshot, *index).len())
         }
         crate::ContextMenuKind::Taskbar => taskbar_menu().len(),
+        crate::ContextMenuKind::StatusIndicator { .. } => status_indicator_menu().len(),
+        // Two header rows (the wrapped prompt) plus Cancel and Ok.
+        crate::ContextMenuKind::StatusDisableConfirm { .. } => 4,
         // Two rows: the favorite toggle ("Add to favorites" or "Remove from favorites") and
         // "Properties".
         crate::ContextMenuKind::StartApp(_) => 2,
@@ -339,6 +385,28 @@ mod taskbar_menu_tests {
         assert_eq!(rows[0].kind, MenuRowKind::Action);
         assert_eq!(rows[0].label, "FlameWM Settings");
         assert_eq!(rows[0].icon, Some("preferences-desktop"));
+    }
+
+    #[test]
+    fn status_menu_is_one_disable_row_and_confirms_one_write() {
+        let rows = status_indicator_menu();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Disable indicator");
+        assert_eq!(rows[0].id, STATUS_ROW_DISABLE);
+        assert_eq!(format!("context-{}", rows[0].id), "context-status-disable");
+
+        let request = disable_request("weather", 7).expect("weather is settings-backed");
+        let flamewm_control_core::ControlRequest::ApplySettings(transaction) = request else {
+            panic!("expected a settings write");
+        };
+        assert_eq!(transaction.expected_revision, 7);
+        assert_eq!(transaction.changes.len(), 1);
+        assert_eq!(transaction.changes[0].key, "taskbarShowWeather");
+        assert_eq!(
+            transaction.changes[0].value,
+            Some(SettingValue::Boolean(false))
+        );
+        assert!(disable_request("future", 7).is_none());
     }
 
     #[test]

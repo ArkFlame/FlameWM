@@ -12,6 +12,7 @@ pub enum PopupKind {
     Usage,
     Audio,
     Network,
+    Bluetooth,
     Calendar,
     Battery,
     Weather,

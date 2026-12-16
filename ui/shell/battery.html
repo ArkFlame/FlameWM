@@ -16,17 +16,11 @@
     .battery-state { width:100px; height:18px; font-size:14px; color:var(--text); }
     .battery-rate { width:90px; height:18px; font-size:14px; color:var(--muted); justify-content:flex-end; }
     .battery-time { width:64px; height:18px; font-size:14px; color:var(--muted); justify-content:flex-end; }
-    .battery-cpu { position:absolute; left:20px; top:112px; width:160px; height:16px; font-size:var(--fs-sm); color:var(--muted); }
     .battery-profile { position:absolute; left:180px; top:112px; width:100px; height:16px; font-size:var(--fs-sm); color:var(--muted); display:flex; justify-content:flex-end; }
     .battery-brightness { position:absolute; left:20px; top:136px; width:260px; height:18px; display:flex; font-size:14px; color:var(--text); }
     .battery-brightness-label { width:110px; height:18px; color:var(--muted); }
     .battery-brightness-step { width:24px; height:18px; display:flex; justify-content:center; color:var(--text); }
     .battery-brightness-value { width:76px; height:18px; display:flex; justify-content:center; color:var(--text); }
-    .battery-input { position:absolute; left:20px; top:160px; width:260px; height:18px; display:flex; font-size:14px; color:var(--text); }
-    .battery-input-label { width:90px; height:18px; color:var(--muted); }
-    .battery-input-mute { width:60px; height:18px; display:flex; justify-content:center; color:var(--text); }
-    .battery-input-step { width:24px; height:18px; display:flex; justify-content:center; color:var(--text); }
-    .battery-input-value { width:62px; height:18px; display:flex; justify-content:center; color:var(--text); }
     .power-stop { border:1px solid transparent; box-sizing:border-box; }
   </style>
 </head>
@@ -62,20 +56,12 @@
       <div id="battery-time-to-empty" class="battery-time">&#8203;</div>
       <div id="battery-time-to-full" class="battery-time">&#8203;</div>
     </div>
-    <div id="battery-cpu" class="battery-cpu">&#8203;</div>
     <div id="battery-profile" class="power-stop battery-profile" data-action="power.profile.cycle" title="Power profile">&#8203;</div>
     <div id="battery-brightness" class="battery-brightness">
       <span class="battery-brightness-label">Brightness</span>
       <span id="battery-brightness-down" class="power-stop battery-brightness-step" data-action="brightness.down" title="Dim">&#8722;</span>
       <span id="battery-brightness-value" class="battery-brightness-value">&#8203;</span>
       <span id="battery-brightness-up" class="power-stop battery-brightness-step" data-action="brightness.up" title="Brighten">+</span>
-    </div>
-    <div id="battery-input" class="battery-input">
-      <span class="battery-input-label">Microphone</span>
-      <span id="battery-input-mute" class="power-stop battery-input-mute" data-action="input.mute" role="button" aria-label="Microphone mute" title="Microphone mute">Mute</span>
-      <span id="battery-input-down" class="power-stop battery-input-step" data-action="input.down" role="button" aria-label="Decrease microphone volume" title="Quieter">&#8722;</span>
-      <span id="battery-input-value" class="battery-input-value">&#8203;</span>
-      <span id="battery-input-up" class="power-stop battery-input-step" data-action="input.up" role="button" aria-label="Increase microphone volume" title="Louder">+</span>
     </div>
   </section>
 </body>

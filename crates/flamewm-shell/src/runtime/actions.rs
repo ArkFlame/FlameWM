@@ -87,6 +87,8 @@ impl ShellRuntime {
                     .map(ControlRequest::ActivateWindow)
             }
             ContextMenuKind::Taskbar
+            | ContextMenuKind::StatusIndicator { .. }
+            | ContextMenuKind::StatusDisableConfirm { .. }
             | ContextMenuKind::StartApp(_)
             | ContextMenuKind::TrayItem { .. } => None,
             ContextMenuKind::Workspace { index } => {

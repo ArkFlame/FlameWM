@@ -297,6 +297,7 @@ fn opener_release_after_its_own_dismiss_is_consumed_for_every_popup_group() {
         ("start", "start.toggle"),
         ("audio", TRAY_VOLUME_ACTION),
         ("network", "network.open"),
+        ("bluetooth", "bluetooth.open"),
         ("battery", "battery.open"),
         ("calendar", "clock.open"),
     ] {
@@ -358,6 +359,7 @@ fn replayed_opener_after_outside_dismiss_leaves_popup_closed() {
         ("start", "start.toggle"),
         ("audio", TRAY_VOLUME_ACTION),
         ("network", "network.open"),
+        ("bluetooth", "bluetooth.open"),
         ("battery", "battery.open"),
         ("calendar", "clock.open"),
         ("media", "media.open"),
@@ -385,6 +387,7 @@ fn observed_outside_press_latches_each_quick_group_and_its_opener_is_consumed_on
     for (kind, opener) in [
         (QuickControlKind::Audio, TRAY_VOLUME_ACTION),
         (QuickControlKind::Network, "network.open"),
+        (QuickControlKind::Bluetooth, "bluetooth.open"),
         (QuickControlKind::Calendar, "clock.open"),
         (QuickControlKind::Battery, "battery.open"),
         (QuickControlKind::Weather, "weather.open"),

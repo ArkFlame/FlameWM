@@ -211,6 +211,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         queue: VecDeque::new(),
         shutdown: false,
         cursor_theme,
+        audio_icons: crate::projection::AudioIcons::default(),
         latest_sequence: 0,
         active_sequence: None,
         calendar_day: None,

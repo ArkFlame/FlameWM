@@ -42,6 +42,7 @@ pub(super) fn quick_popup_kind(
     match kind {
         Quick::Audio => Popup::Audio,
         Quick::Network => Popup::Network,
+        Quick::Bluetooth => Popup::Bluetooth,
         Quick::Calendar => Popup::Calendar,
         Quick::Battery => Popup::Battery,
         Quick::Weather => Popup::Weather,
@@ -54,6 +55,7 @@ pub(super) fn is_quick_popup_kind(kind: &flamewm_shell_core::popup_session::Popu
         kind,
         PopupKind::Audio
             | PopupKind::Network
+            | PopupKind::Bluetooth
             | PopupKind::Calendar
             | PopupKind::Battery
             | PopupKind::Weather
