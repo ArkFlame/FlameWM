@@ -349,7 +349,23 @@ fn decode_file_bounded(
             MAX_SOURCE_BYTES >> 20
         ));
     }
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    // The metadata length can be stale by the time the file is read: bound the read itself so a
+    // file that grows after the check cannot exceed the cap.
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(
+            fs::File::open(path).map_err(|error| error.to_string())?,
+            MAX_SOURCE_BYTES + 1,
+        ),
+        &mut bytes,
+    )
+    .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "file is larger than {} MiB",
+            MAX_SOURCE_BYTES >> 20
+        ));
+    }
     check_not_cancelled(cancelled)?;
     let format = ImageSourceFormat::from_magic(&bytes)
         .or_else(|| ImageSourceFormat::from_extension(path))
