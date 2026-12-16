@@ -644,6 +644,13 @@ fn write_file(
     let finished = copied.and_then(|n| -> Result<u64> {
         // A cancel that arrived after the last read must not publish the target.
         rep.check()?;
+        // A forged or corrupt header must not pass: the pre-flight space check and the progress
+        // totals trust `declared`, so an entry that expands to another length is refused.
+        if n != declared {
+            return Err(ArchiveError::Unsupported(format!(
+                "entry declares {declared} bytes but expanded to {n}"
+            )));
+        }
         // Permission bits only: setuid/setgid/sticky are never restored from an archive.
         if let Some(bits) = mode {
             out.set_permissions(fs::Permissions::from_mode(bits & 0o777))?;
