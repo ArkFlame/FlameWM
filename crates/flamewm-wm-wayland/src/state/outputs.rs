@@ -166,6 +166,15 @@ impl State {
             let key = smithay::reexports::wayland_server::Resource::id(xdg.wl_surface());
             self.surface_outputs.remove(&key);
         }
+        // Re-home the layer surfaces first so the primary work area already reserves their
+        // exclusive zones when the windows below are fitted to it.
+        let primary = self.output.clone();
+        let primary_name = self.primary_name.clone();
+        for layer in layers {
+            layer_map_for_output(out).unmap_layer(&layer);
+            let _ = layer_map_for_output(&primary).map_layer(&layer);
+            self.set_surface_output(layer.wl_surface(), primary_name.clone());
+        }
         // Windows homed on the removed output move onto the primary work area, keeping their offset
         // from the removed output.
         let removed = self.output_rect_on(&name);
@@ -193,13 +202,6 @@ impl State {
                 self.grab = None;
             }
             self.clear_keyboard_grab_for(*id);
-        }
-        let primary = self.output.clone();
-        let primary_name = self.primary_name.clone();
-        for layer in layers {
-            layer_map_for_output(out).unmap_layer(&layer);
-            let _ = layer_map_for_output(&primary).map_layer(&layer);
-            self.set_surface_output(layer.wl_surface(), primary_name.clone());
         }
         // The layer maps changed owner; the next work-area read arranges them once.
         self.mark_layer_layout_dirty();
