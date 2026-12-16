@@ -280,3 +280,9 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Queue add (cohort 24; logs `mxqmco76-14b32e`, `mxqmcizx-c897f9`)
 - XWayland: X-owned selection proxied to Wayland has no byte cap (smithay requests up to 0x1fffffff units, `handlers.rs:1804`); no deadline for a stalled Wayland source during an X11 paste (fd+source retained per retry).
 - Start: catalog never refreshed after open (`replace_applications` only from launcher open, `launcher_session.rs:48`; fix: refresh in `open_start_surface` or on dock revision); non-empty query projects via full-list copy though `slot_view` windows exist (`start_view.rs:477-491`).
+
+### Cohort 25
+- archiver `extract.rs` `write_file`: expanded length must equal declared size (forged sizes defeated the space pre-flight and progress totals).
+### Queue add (cohort 25; logs `mxqmclwx-02fec0`, `mxqmine8-0def54`)
+- render-core `text_layout.rs:558-585`: greedy wrap measures the whole growing line per word (W^2; 1700 words ~10 M char advances); char-split path measures growing prefixes (`:676-692`); zero avail width makes one line per char (`:520`, test pinned).
+- archiver: no expansion-ratio or total-uncompressed cap, partial tree left on failure (`remove_created_dest` uses `remove_dir`); duplicate names and pre-existing files replaced silently with no overwrite policy (`extract.rs:601-660`).
