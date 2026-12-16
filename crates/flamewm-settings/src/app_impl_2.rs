@@ -574,11 +574,39 @@ impl<T: ControlTransport> SettingsApplication<T> {
         thread::Builder::new()
             .name("flamewm-settings-open-uri".to_owned())
             .spawn(move || {
-                let outcome = match Command::new("xdg-open").arg(uri).status() {
-                    Ok(status) if status.success() => Ok(()),
-                    Ok(status) => Err(format!(
-                        "could not open {uri}: xdg-open exited with {status}"
-                    )),
+                // A broken handler (portal or D-Bus activation that never answers) must not pin
+                // `pending_open` forever: bound the wait and kill the opener at the deadline.
+                const OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+                let outcome = match Command::new("xdg-open")
+                    .arg(uri)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        let deadline = std::time::Instant::now() + OPEN_DEADLINE;
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(status)) if status.success() => break Ok(()),
+                                Ok(Some(status)) => {
+                                    break Err(format!(
+                                        "could not open {uri}: xdg-open exited with {status}"
+                                    ));
+                                }
+                                Ok(None) if std::time::Instant::now() < deadline => {
+                                    thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                                Ok(None) => {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break Err(format!("could not open {uri}: xdg-open timed out"));
+                                }
+                                Err(error) => {
+                                    break Err(format!("could not open {uri}: {error}"));
+                                }
+                            }
+                        }
+                    }
                     Err(error) => Err(format!("could not open {uri}: {error}")),
                 };
                 file_chooser::publish_background_completion(&sender, outcome);

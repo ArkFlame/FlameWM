@@ -1747,9 +1747,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.apply_text("assistant.apiKey", String::new())?;
             }
             SettingsAction::AssistantOpen => {
-                std::process::Command::new("flamewm-assistant")
+                let mut child = std::process::Command::new("flamewm-assistant")
                     .spawn()
                     .map_err(|error| format!("Could not open ARK AI: {error}"))?;
+                // Dropping a `Child` does not reap it: a waiter thread keeps repeated clicks from
+                // leaving one zombie per press (same rule as `actions::start_voice_setup`).
+                let _ = std::thread::Builder::new()
+                    .name("flamewm-settings-assistant-reaper".to_owned())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
             }
             SettingsAction::ColorPickerOpen(key) => {
                 self.color_picker = Some(ColorPicker {
