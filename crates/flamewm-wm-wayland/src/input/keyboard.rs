@@ -275,9 +275,12 @@ fn forget_swallowed(swallowed: &mut Vec<u32>) {
 }
 
 impl State {
-    /// Clears pending swallows when the session pauses or deactivates (VT switch).
+    /// Clears pending swallows when the session pauses or deactivates (VT switch) and when the
+    /// focus moves. A bare Super press is armed as a tap and decided on release, so a release lost
+    /// to a pause or landing on a window focused after the press must not still open the launcher.
     pub(crate) fn forget_swallowed_keys(&mut self) {
         forget_swallowed(&mut self.swallowed_keys);
+        self.super_tap = false;
     }
 
     /// Whether the key's active-layout keysyms include an XF86 media or backlight key. Read before the

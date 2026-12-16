@@ -264,7 +264,8 @@ impl State {
         let previous = self.focused;
         self.focused = id;
         if previous != id {
-            // A release the old focus never delivered must not swallow the next Alt+Enter.
+            // A release the old focus never delivered must not swallow the next Alt+Enter, and a
+            // bare Super pressed before the change must not open the launcher when it is released.
             self.forget_swallowed_keys();
         }
         // Focus leaving a window that holds a temporary-mode lease restores the desktop mode (G19).
