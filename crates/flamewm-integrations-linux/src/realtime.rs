@@ -234,19 +234,76 @@ pub fn spawn_user_program(command: &mut std::process::Command) -> io::Result<std
     Ok(child)
 }
 
+/// Upper bound on children parked for a later reaper to sweep.
+const PENDING_REAP_LIMIT: usize = 64;
+/// How long a child is sampled when no reaper thread could be started.
+const REAP_FALLBACK_GRACE: Duration = Duration::from_millis(250);
+/// Step between samples of a child that may have exited.
+const REAP_FALLBACK_POLL: Duration = Duration::from_millis(5);
+
+/// Children whose reaper thread could not be started, swept by the next successful launch.
+static PENDING_REAP: std::sync::Mutex<Vec<std::process::Child>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Reaps parked children that have exited, keeping the ones still running.
+fn sweep_pending_reaps() {
+    let mut pending = PENDING_REAP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+/// Parks a still-running child for the next successful launch to sweep.
+fn park_pending_reap(child: std::process::Child) {
+    let mut pending = PENDING_REAP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while pending.len() >= PENDING_REAP_LIMIT {
+        pending.remove(0);
+    }
+    pending.push(child);
+}
+
 /// Spawns a user-facing program whose `Child` the caller discards, reaping it when it exits.
 /// Dropping a `Child` does not reap it, so a caller that keeps no handle must hand it to a waiter;
 /// otherwise every launched program stays a zombie until the shell exits. Returns the child pid.
 pub fn spawn_user_program_reaped(command: &mut std::process::Command) -> io::Result<u32> {
-    let mut child = spawn_user_program(command)?;
+    let child = spawn_user_program(command)?;
     let pid = child.id();
-    // If the OS refuses the thread, the closure (and the child handle) is dropped and this child
-    // stays unreaped; the program itself did launch.
-    let _ = std::thread::Builder::new()
+    sweep_pending_reaps();
+    // The child sits behind an `Arc<Mutex<_>>` so a failed spawn hands it back instead of
+    // dropping it unreaped; the program itself did launch either way.
+    let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let thread_child = std::sync::Arc::clone(&child);
+    let spawned = std::thread::Builder::new()
         .name(format!("flamewm-reap-{pid}"))
         .spawn(move || {
-            let _ = child.wait();
+            let taken = thread_child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut child) = taken {
+                let _ = child.wait();
+            }
         });
+    if spawned.is_err() {
+        // No thread could be started: sample briefly so a just-exited program is usually
+        // reaped, then park the handle for the next successful launch to sweep.
+        let taken = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = taken {
+            let deadline = std::time::Instant::now() + REAP_FALLBACK_GRACE;
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(None) => std::thread::sleep(REAP_FALLBACK_POLL),
+                    _ => return Ok(pid),
+                }
+            }
+            park_pending_reap(child);
+        }
+    }
     Ok(pid)
 }
 
