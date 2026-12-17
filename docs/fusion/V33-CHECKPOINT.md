@@ -59,3 +59,6 @@ CORRECTION to the previous decision: the desktop DOES have the signal. `widgets/
 - F3 claimed stale `current_desktop_published`: NOT a bug. `wm/events.rs:886-897` reads an external `_NET_CURRENT_DESKTOP` PropertyNotify, and when it differs from `current_workspace` calls `switch_workspace(target)` which republishes (the cache differs from the new index). Same-value writes are ignored by design.
 - F4 duplicate of F1.
 - Open: `focus()` body and the external-root observer for `_NET_NUMBER_OF_DESKTOPS` were not read.
+
+## Deferred: Start category-rail hover partial projection (parent read)
+Not implemented. The hover/open path (`app/control.rs:325-352`, `start_view.rs` delta-painted caches `painted_start_category`, `start_session_painted`, `invalidate_start_paint_after_err`) is a stateful paint-skip protocol; a source-only change cannot be validated and a wrong guess leaves stale flyout pixels. Revisit in the first test-enabled phase with a golden or live frame check, using `project_open_category_fill` as the owner.
