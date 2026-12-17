@@ -465,14 +465,25 @@ pub(crate) fn refresh_if_changed(
     }
     inotify_rescan_counter().increment();
     let _span = rescan_point().start();
-    let listing_changed = rescan_desktop_changed(state)?;
+    // A failed rescan or sync keeps the burst pending: the flag is restored so the next turn
+    // retries instead of showing the pre-event listing until an unrelated event arrives.
+    let listing_changed = match rescan_desktop_changed(state) {
+        Ok(changed) => changed,
+        Err(error) => {
+            state.dirty.store(true, Ordering::Release);
+            return Err(error);
+        }
+    };
     let launchers_changed = refresh_launchers(state);
     // A burst that leaves the listing and every launcher's projected fields equal (an attribute
     // touch, a write to a plain file, a rewrite of an identical .desktop file) has nothing to
     // project or repaint. The model and caches are already current, so skip the sync.
     if listing_changed || launchers_changed || state.listing_projection_stale {
         state.listing_projection_stale = true;
-        sync_document(document, state)?;
+        if let Err(error) = sync_document(document, state) {
+            state.dirty.store(true, Ordering::Release);
+            return Err(error);
+        }
         state.listing_projection_stale = false;
     }
     update_gauges(state);

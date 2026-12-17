@@ -461,3 +461,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 58
 - archiver `safe_path::sanitize` rejects NUL and >255-byte components at planning (previously mid-extract abort with files left behind); s168 cap.1(a).
 - Queue s168: failure cleanup only `remove_dir`s an empty destination (partial tree stays; `window.rs:496` comment overstates; explorer `discard_in_place_output` rollback is the precedent); file-prefix conflicts (`x` then `x/y`) fail mid-way; no collision policy (zip/tar replace silently, 7z refuses; duplicates and case-folded names collapse; `free_destination` check-then-create race).
+
+### Cohort 59
+- desktop `refresh_if_changed` restores the dirty flag when the rescan or document sync fails, so the next turn retries instead of losing the burst; s170 cap.3(a) (no backoff added: the retry runs only on turns that already happen).
+- Queue s170: the desktop inotify watch is added once and never re-armed after `IN_DELETE_SELF`/`IN_IGNORED` (recreated `~/Desktop` is never watched again; `main.rs:277-289,1049`); 128 projection slots vs unbounded grid cells and `first_free`/`reflow` fall back to cell (0,0) so extra files stack on file 1 (`model.rs:230,290-299`, `state.rs:8`).
