@@ -412,3 +412,6 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - `5ea73d2fe` terminal `open_tab_here` uses `split_cwd` (deleted/unreadable cwd falls back to home; `split_cwd` now `pub(super)`).
 - `4c67628bc` + `4596707c9` bluetooth: power-off and adapter removal drop in-flight discovery replies (stale `discovering=true` blocked a corrective start).
 - Queue (s153 `mxqsrzjp-2c5b58`, s154 `mxqss2t4-df21f5`): closing a tab whose shell exits within the 250 ms grace never signals background job groups (`pty.rs:435-472` gated on `!exited`); `keyboard.rs:260` discards the open_tab_here error.
+
+### Cohort 49 (scout only)
+- s156 layout `mxqsx84l-83e892`: (1) flex grow ignores max/min clamps and does not redistribute (`layout/engine.rs:442-466,511-529`): a clamped item leaves a hole, CSS 9.7 freeze loop proposed; (2) `hit_test_action` (`layout.rs:129-156`) ignores ancestor clipping, so clipped rows still take clicks. NOT implemented: it needs the exact child-clip contract in paint (the `PushClip` seen in `emit_scroll_chrome` only wraps scrollbar chrome) and `Position::Absolute` children must keep escaping ancestor clips; layout snapshots would change.
