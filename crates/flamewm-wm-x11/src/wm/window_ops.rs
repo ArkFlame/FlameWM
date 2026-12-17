@@ -200,8 +200,18 @@ impl<C: Connection> Wm<'_, C> {
         if delivery.send_take_focus {
             self.send_protocol(client, self.atoms.wm_take_focus)?;
         }
-        let was_active = self.active == Some(client);
+        let previous_active = self.active;
+        let was_active = previous_active == Some(client);
         self.active = Some(client);
+        // The frames of the window losing and the window gaining focus switch between the active
+        // and inactive look (`ChromeState.active`); nothing else repaints them on a focus change.
+        // Queued for the batch boundary, where title/icon notifies already paint once per client.
+        if !was_active {
+            if let Some(left) = previous_active {
+                self.defer_chrome_paint(left);
+            }
+            self.defer_chrome_paint(client);
+        }
         self.mru.touch(client);
         self.mark_windows();
         self.publish_active()?;

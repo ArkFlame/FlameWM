@@ -560,7 +560,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Schedules the frame repaint for a title/icon change at the batch boundary.
     /// First-notify order is kept; a client already scheduled is not queued again.
-    fn defer_chrome_paint(&self, client: Window) {
+    pub(super) fn defer_chrome_paint(&self, client: Window) {
         CHROME_PAINT_PENDING.with(|pending| {
             let mut pending = pending.borrow_mut();
             if !pending.contains(&client) {
