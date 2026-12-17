@@ -194,6 +194,11 @@ impl SessionLockHandler for State {
                 }
             },
         );
+        // A key held across the lock would keep its modifier latched for the lock client (a Super
+        // whose release is lost to the lock), and a bare-Super tap armed before it would open the
+        // launcher on a release after unlock. Release what the seat holds while the previous
+        // window is still focused, so the lock client's first `enter` carries clean state.
+        self.release_all_pressed_keys();
         // Lock cancels an open switcher (`cancel_switcher`, which does not repaint by itself): the
         // covered frame must be recomposed so no switcher overlay or stale scanout survives (G28).
         self.request_redraw();
@@ -214,6 +219,8 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        // A tap armed or a key swallowed during the lock must not act on a release after unlock.
+        self.forget_swallowed_keys();
         self.foreign_toplevel_lock_changed();
         if let Some(service) = &self.control {
             service.unlock_switcher_thumbs();
