@@ -341,6 +341,10 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                     }
                     return;
                 }
+                // Scanout pause = VT switch away: the chord is consumed, so the releases of held modifiers
+                // and buttons never arrive. Release them to clients now so nothing stays latched on return.
+                state.release_all_pressed_keys();
+                State::clear_forwarded_buttons();
                 d.quiesce();
                 // The reply is owed only for `pause`: logind waits for it to finish a VT switch,
                 // so it has to leave this callback after scanout stopped. `force` and `gone` are

@@ -448,3 +448,12 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - s165 capsule 1 (unbounded recursive `read_value`/`read_array` in `control-dbus/src/lib.rs:1164-1229`, no depth guard) NOT changed: libdbus/dbus-daemon reject over-nested messages (nesting depth cap 64, `DBUS_INVALID_NESTED_TOO_DEEPLY`) before the decoder runs, so a 120 KB nested variant should never arrive. UNVERIFIED in this checkout; adding `depth: u8` (reject at 32) stays an option if a libdbus-less transport appears.
 - Queue (s165): control calls run inline on the reactor thread with a 32-message-per-turn bound and no time budget (`GetShellBootstrap` is expensive; options: wall-clock budget per `on_ready`, revision-memoized snapshot reply); no `GetVersion` handshake call site; unknown member returns `NotFound` instead of `UnknownMethod`.
 - Queue (s160 `mxqt8vf3-fc964a`): display scale change has no keep/revert transaction (immediate `SetShellScale`; Revert of a pending resolution leaves the new scale); group default-app change writes `mimeapps.list` once per MIME (partial apply on failure; needs a batch API with per-MIME `default_write_path`).
+
+### Cohort 57
+- `b0b49d6bc` switching to system appearance removes all owned files (kdeglobals + both GTK settings.ini), s167.
+- `f31784514` icon `theme_dir` refuses empty/`.`/`..`/slash/backslash names (an absolute name made `join` escape the icon root); s167 cap.1.
+- `4f4d1729b` MPRIS `PropertiesChanged` rule no longer has `sender='org.mpris.MediaPlayer2'` (an exact name nobody owns, so no player update ever arrived); the unique-owner allowlist still filters. s166 cap.1.
+- VT-switch scanout pause now releases held keys and forwarded buttons to clients (`drm/events.rs`, scanout branch only; input-device pauses are untouched since they fire during libinput probing). s164 cap.1.
+- Queue s164: pointer lock/confine on a non-managed surface (popup/layer/override-redirect) survives destroy (`forget_x11`, `popup_destroyed`, `layer_destroyed` lack `release_constraint`); a buffer-detached toplevel can receive keyboard focus on refocus.
+- Queue s166: media widget registers the MPRIS pump fd once and never refreshes it after a bus reconnect (`flamewm-desktop/src/main.rs:815`); an owner owning 2+ MPRIS names updates only the first (`mpris.rs:726` `find_map`).
+- Queue s167: raster/SVG source bytes are read with no size cap before parse (only retention is capped).
