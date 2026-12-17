@@ -398,3 +398,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 45
 - lock `run/input.rs`: PAM worker wraps `authenticate` in `catch_unwind` (X11 lock never learned about a dead worker; the sender lives in the loop so `Disconnected` cannot fire).
 - Queue (s146 `mxqs7ynu-60fe75`, s147 `mxqs7znx-645c52`): X11 lock has no authentication deadline and no cancel while Authenticating; lock cover appears up to ~1 s after the grab (two 500 ms service waits before the fallback cover) and 0.5-5 s gap after a locker crash; non-US layouts/AltGr/compose not honoured by the lock entry (see log head); tray menu click is sent for an id the app may have reassigned, no LayoutUpdated subscription; tray rejected registrations log per message and reply `Unhandled` (25 s caller timeout).
+
+### Cohort 46 (scouts only, no source change)
+- s148 drm `mxqsftbn-d6ae4e`: a persistent render error loops at ~60 Hz (3 retries, RespendBudget) with no `loop_signal.stop()`, because the renderer is only rebuilt on logind resume; opt-in `FLAMEWM_GAMMA_LUT` blue-light LUT is never cleared in `quiesce()`/exit.
+- s149 portal `mxqsfto1-f783c3`: options dict values are cloned ~5x per call with no size bound (single-threaded daemon); session identity trust and request pruning verified clean; Screenshot capture path is unreachable (refused), latent only.
+- s150 viewer `mxqsfxa9-bd6909`: zoom set during load is lost at first frame; the folder listing is snapshotted once, so a deleted file stays in the cycle and shows a raw OS error with a stale `n/N`.
