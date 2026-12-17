@@ -771,10 +771,13 @@ impl LiveScene {
         if covers_allowed(locked) {
             unsafe { self.frames_behind(display, window, frames.as_ref(), rect, &mut behind) };
         }
+        // Arm before reading: a paint landing during the read is then reported by the next event
+        // (a subtract after the read would clear it, and a damage object created after it never
+        // saw it). The cost is at most one extra refresh, bounded by the 50 ms deadline.
+        unsafe { self.track_damage(display, &behind) };
         for frame in &behind {
             unsafe { self.compose_frame(display, target, *frame, rect, factor, size) };
         }
-        unsafe { self.track_damage(display, &behind) };
         self.behind = behind;
         self.frames = frames;
         if locked {
