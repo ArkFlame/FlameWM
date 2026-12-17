@@ -95,7 +95,7 @@ pub struct Atoms {
 impl Atoms {
     pub fn new<C: Connection>(conn: &C) -> Result<Self, AnyError> {
         // Send every InternAtom before reading any reply: one round trip for all names.
-        let names: [&str; 66] = [
+        let names: [&str; 67] = [
             "UTF8_STRING",
             "WM_PROTOCOLS",
             "WM_DELETE_WINDOW",
