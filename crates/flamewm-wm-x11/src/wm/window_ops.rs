@@ -968,11 +968,14 @@ impl<C: Connection> Wm<'_, C> {
             self.clear_frame_shape(frame, outer, floating)?;
         }
         let titlebar = u32::try_from(extents.titlebar_h).unwrap_or(0);
+        // The X wire carries 16-bit geometry: a client asking for a 65520 px height plus the
+        // titlebar would wrap to a 10 px frame (65536 to a swallowed BadValue) while `outer` kept
+        // the large value. Clamp here, the same way the create path does.
         let frame_payload = (
-            outer.x,
-            outer.y,
-            outer.width.max(1),
-            outer.height.max(titlebar + 1),
+            outer.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
+            outer.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
+            outer.width.clamp(1, u32::from(u16::MAX)),
+            outer.height.clamp(titlebar + 1, u32::from(u16::MAX).max(titlebar + 1)),
             u32::from(self.effective_frame_border(client)),
         );
         let (x, y, width, height) =
