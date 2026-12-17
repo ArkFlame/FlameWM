@@ -778,14 +778,30 @@ impl NotificationHost {
                 }
             }
             Command::DismissItem { group, item } => {
-                let seq = self
+                let target = self
                     .center_view
                     .groups
                     .get(group)
                     .and_then(|group| group.items.get(item))
-                    .map(|item| item.seq);
-                if let Some(seq) = seq {
+                    .map(|item| (item.seq, item.notification_id));
+                if let Some((seq, id)) = target {
+                    // Dismissing the row also closes its live toast (a critical or timeout-0 toast
+                    // would otherwise stay up, unreachable from the centre, and keep counting
+                    // against the sender's admission cap). `Ok(false)`: no live toast, row only.
+                    let closed = match self.provider.dismiss(id) {
+                        Ok(closed) => closed,
+                        Err(error) => {
+                            eprintln!(
+                                "flamewm-shell: dismiss notification {id} from the centre failed: {}",
+                                error.message
+                            );
+                            false
+                        }
+                    };
                     self.provider.remove_history_entry(seq);
+                    if closed && let Err(error) = self.tick(runtime, None) {
+                        eprintln!("flamewm-shell: notification update failed: {error}");
+                    }
                 }
             }
             Command::InvokeItemAction {
