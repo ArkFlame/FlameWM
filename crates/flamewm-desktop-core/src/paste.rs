@@ -141,8 +141,9 @@ fn scratch_beside(path: &Path, tag: &str) -> PathBuf {
     }
 }
 
-/// Copies `source` (file, symlink or directory tree) to `destination`, which must not exist.
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
+/// Copies `source` (file, symlink or directory tree) to `destination`, which must not exist. With `sync`, every
+/// copied file is fsynced (the cross-device move deletes its source after this returns).
+fn copy_tree(source: &Path, destination: &Path, sync: bool) -> Result<(), String> {
     let meta =
         fs::symlink_metadata(source).map_err(|error| format!("{}: {error}", source.display()))?;
     if meta.file_type().is_symlink() {
@@ -158,13 +159,18 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
             fs::read_dir(source).map_err(|error| format!("{}: {error}", source.display()))?;
         for entry in entries {
             let entry = entry.map_err(|error| format!("{}: {error}", source.display()))?;
-            copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &destination.join(entry.file_name()), sync)?;
         }
         return Ok(());
     }
-    fs::copy(source, destination)
-        .map(|_| ())
-        .map_err(|error| format!("{}: {error}", source.display()))
+    fs::copy(source, destination).map_err(|error| format!("{}: {error}", source.display()))?;
+    // A cross-device move unlinks the source next: the copy must be on disk before that.
+    if sync {
+        fs::File::open(destination)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| format!("{}: {error}", destination.display()))?;
+    }
+    Ok(())
 }
 
 /// Removes a tree that this move created or parked. Symlinks are unlinked, never followed.
@@ -270,7 +276,7 @@ fn paste_one_with(
 /// half-written is ever left under the final name.
 fn copy_then_publish(source: &Path, destination: &Path) -> Result<(), String> {
     let scratch = scratch_beside(destination, "paste");
-    if let Err(error) = copy_tree(source, &scratch) {
+    if let Err(error) = copy_tree(source, &scratch, false) {
         discard(&scratch);
         return Err(error);
     }
@@ -294,7 +300,7 @@ fn move_across_devices(
     check_removable(source)?;
 
     let copy = scratch_beside(destination, "paste");
-    if let Err(error) = copy_tree(source, &copy) {
+    if let Err(error) = copy_tree(source, &copy, true) {
         discard(&copy);
         return Err(error);
     }
