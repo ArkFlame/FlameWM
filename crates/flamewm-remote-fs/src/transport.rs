@@ -578,11 +578,42 @@ impl Transport {
 }
 
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(dir)
+        .create(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "control dir {} is not a directory (symlink or special file)",
+                dir.display()
+            ),
+        ));
+    }
+    let uid = current_uid()?;
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "control dir {} is owned by uid {}, not effective uid {uid}",
+                dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Effective uid of the current process, read from `/proc/self` without libc.
+pub(crate) fn current_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata("/proc/self")?.uid())
 }
 
 /// Map an ssh/remote failure to a typed error. ssh uses status 255 for its own failures; any other
@@ -1011,6 +1042,53 @@ mod tests {
         );
         assert_eq!(r, Err(WriteFail::Broken));
         p.kill();
+    }
+
+    fn unique_test_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "flamewm-rfs-test-{}-{name}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_fresh_dir_0700() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = unique_test_dir("fresh");
+        ensure_private_dir(&dir).expect("fresh dir created");
+        let meta = std::fs::symlink_metadata(&dir).expect("metadata");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_owned_permissive_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = unique_test_dir("permissive");
+        std::fs::create_dir(&dir).expect("create");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+        ensure_private_dir(&dir).expect("tightened");
+        let meta = std::fs::symlink_metadata(&dir).expect("metadata");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_symlink_to_dir() {
+        use std::os::unix::fs::symlink;
+        let base = unique_test_dir("symlink");
+        let target = base.join("target");
+        let link = base.join("link");
+        std::fs::create_dir_all(&target).expect("target");
+        symlink(&target, &link).expect("symlink");
+        let err = ensure_private_dir(&link).expect_err("symlink rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]

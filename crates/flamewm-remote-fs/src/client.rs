@@ -70,10 +70,9 @@ impl Default for Config {
     fn default() -> Self {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(
             || {
-                std::env::temp_dir().join(format!(
-                    "flamewm-rfs-{}",
-                    std::env::var("USER").unwrap_or_default()
-                ))
+                let uid = crate::transport::current_uid()
+                    .map_or_else(|_| "unknown".to_string(), |u| u.to_string());
+                std::env::temp_dir().join(format!("flamewm-rfs-{uid}"))
             },
             PathBuf::from,
         );
