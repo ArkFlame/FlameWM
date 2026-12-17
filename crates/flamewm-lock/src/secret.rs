@@ -97,7 +97,7 @@ fn wipe_bytes(bytes: &mut [u8]) {
 pub(crate) fn wipe(text: &mut String) {
     // Overwrite the bytes in place before releasing the allocation.
     let mut bytes = std::mem::take(text).into_bytes();
-    bytes.fill(0);
+    wipe_bytes(&mut bytes);
     std::hint::black_box(&bytes);
 }
 

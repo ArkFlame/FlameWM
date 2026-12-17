@@ -125,6 +125,12 @@ impl LockState {
             }
             Outcome::Unavailable => {
                 self.status = Status::Unavailable;
+                // A backend that keeps answering with a non-auth error (PAM_MAXTRIES, a flaky
+                // module) must not be retryable at keystroke speed, so it walks the same
+                // capped schedule as `Denied`; the first few attempts stay free.
+                self.failures = self.failures.saturating_add(1);
+                let delay = delay_after_failures(self.failures);
+                self.locked_until = (!delay.is_zero()).then(|| now + delay);
                 // Same reprobe-on-next-attempt rule as `Denied`: an unavailable backend
                 // may become available (or the reverse) before the user retries.
                 flamewm_session_core::invalidate_session_probes();
@@ -216,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_sets_status_without_backoff() {
+    fn first_unavailable_sets_status_without_delay() {
         let now = Instant::now();
         let mut state = LockState::default();
         type_text(&mut state, "x", now);
@@ -224,6 +230,21 @@ mod tests {
         assert!(!state.finish(Outcome::Unavailable, now));
         assert_eq!(state.status().text(), "Authentication unavailable");
         assert!(state.accepts_input(now));
+    }
+
+    #[test]
+    fn repeated_unavailable_outcomes_back_off_like_denials() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        for _ in 0..5 {
+            type_text(&mut state, "x", now);
+            state.begin_authentication();
+            assert!(!state.finish(Outcome::Unavailable, now));
+        }
+        assert!(
+            !state.accepts_input(now),
+            "the fifth unavailable answer must wait"
+        );
     }
 
     #[test]

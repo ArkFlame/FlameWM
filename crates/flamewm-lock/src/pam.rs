@@ -67,15 +67,22 @@ pub fn build_replies(
     password: &str,
     username: &str,
 ) -> Result<Vec<Option<String>>, c_int> {
-    styles
-        .iter()
-        .map(|&style| match style {
-            PAM_PROMPT_ECHO_OFF => Ok(Some(password.to_string())),
-            PAM_PROMPT_ECHO_ON => Ok(Some(username.to_string())),
-            PAM_ERROR_MSG | PAM_TEXT_INFO => Ok(None),
-            _ => Err(PAM_CONV_ERR),
-        })
-        .collect()
+    let mut replies: Vec<Option<String>> = Vec::with_capacity(styles.len());
+    for &style in styles {
+        match style {
+            PAM_PROMPT_ECHO_OFF => replies.push(Some(password.to_string())),
+            PAM_PROMPT_ECHO_ON => replies.push(Some(username.to_string())),
+            PAM_ERROR_MSG | PAM_TEXT_INFO => replies.push(None),
+            _ => {
+                // A half-built vector would otherwise free its password copies unwiped.
+                for reply in replies.iter_mut().flatten() {
+                    crate::secret::wipe(reply);
+                }
+                return Err(PAM_CONV_ERR);
+            }
+        }
+    }
+    Ok(replies)
 }
 
 /// Operations a PAM transaction needs; the real libpam and test doubles both implement it.
