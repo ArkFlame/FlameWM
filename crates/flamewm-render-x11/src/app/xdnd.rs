@@ -31,8 +31,10 @@ const QUEUED_AFTER_FLUSH: c_int = 2;
 const GRAB_SUCCESS: c_int = 0;
 const FINISH_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_WINDOW_DEPTH: usize = 64;
-/// Upper bound for one property read (32-bit units) and for one served `text/uri-list`.
-const MAX_PROPERTY_UNITS: c_long = 1 << 22;
+/// Upper bound for one served `text/uri-list`, and (in 32-bit units, plus one so an oversized value
+/// still trips the 256 KiB payload check) for one property read: a foreign client controls both
+/// the type list and the dropped data, so a read must never materialise tens of MiB.
+const MAX_PROPERTY_UNITS: c_long = (MAX_SERVED_BYTES / 4 + 1) as c_long;
 const MAX_SERVED_BYTES: usize = 256 * 1024;
 const DATA_PROPERTY: &str = "FLAMEWM_XDND_DATA";
 
