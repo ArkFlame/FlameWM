@@ -38,3 +38,7 @@ SOURCE_REVIEWED: yes. COMPILED: pending. TESTS_PASSED: pending. NESTED_VISUAL_PA
 5. Dedup: percent-encode path in 5 places (`desktop-core/trash.rs:305`, `applications/app_catalog.rs:855`, `explorer/mime.rs:805`, `explorer/places/bookmarks.rs:39`, `explorer/lib.rs:1159`) -> `flamewm-api::uri`; decode wrappers (6 sites).
 6. Start hover epoch: `START_PROJECTION_EPOCH` process-global static (`start_view.rs:222`) makes `cancelled_hover_forces_a_fresh_projection_on_reentry` flaky under load and can suppress one legitimate hover retry; fix = per-note epoch.
 7. Wakes: occluded toplevels answered at 1 Hz (`drm/events.rs:551`), icon loader 5 s timer (`icon_loader.rs:137`). Rejected: watchdog `limit/4` period (tested design, one atomic load per 2 s).
+
+## Nested X11 smoke (isolated Xephyr 1280x800, private D-Bus, debug binaries, `FLAMEWM_XEPHYR_BUILD=0`)
+- HEAD `8a0f7faad`: run 1 T06 move PASS, T07 resize FAIL (geom_changed=3, client shape lagged the frame: first run on a cold machine); runs 2 and 3 T06+T07 PASS (geom_changed=2, final 508x329, client/frame/shape consistent). Baseline `v0.2.50` (worktree `/run/media/linsaftw/SDD/work/tools/flamewm-v0250`, target `.../target-v0250`): T06+T07 PASS. Verdict: one timing flake in the first run, no reproducible regression; shape-lag-on-first-run kept as a watch item. Screenshots not captured (script produced none under canary); NESTED_VISUAL_PASSED NOT claimed.
+- Logs: `.performance/20261217T153605Z-1691989/` (ignored) and the scratchpad `xe*/`.
