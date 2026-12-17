@@ -226,7 +226,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.nav_search_focused {
             self.nav_search_text(event.text.as_deref().unwrap_or_default())?;
-            return self.settle(document);
+            // Typing edits only the sidebar filter (rows, empty marker, search text) and, on Enter, the
+            // page, exactly what the page-change path projects; no snapshot input moved, so the full
+            // settle sweep over every section would rewrite nothing new.
+            return self.sync_page(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.font_search_focused {
             self.font_search_text(event.text.as_deref().unwrap_or_default());
