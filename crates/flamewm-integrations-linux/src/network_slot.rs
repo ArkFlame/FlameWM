@@ -174,7 +174,8 @@ impl NetworkManagerSlot {
             let Self::Connected(provider) = self else {
                 unreachable!("checked connected above")
             };
-            return provider.on_ready();
+            let result = provider.on_ready();
+            return self.degrade_on_failure(result, 0);
         }
         // The dormant fd never fires, so this rides other sources' turns plus
         // the wake `next_retry_in` arms; a due retry may swap in a Connected
@@ -187,10 +188,38 @@ impl NetworkManagerSlot {
         if !matches!(self, Self::Connected(_)) {
             self.retry_if_due(Instant::now());
         }
-        match self {
+        let result = match self {
             Self::Connected(provider) => provider.reconcile(),
-            Self::Unavailable(_) => Ok(false),
-        }
+            Self::Unavailable(_) => return Ok(false),
+        };
+        // A demotion changes the published snapshot, so it reports a change.
+        self.degrade_on_failure(result, true)
+    }
+
+    /// A bus failure on a connected provider (system-bus restart, EOF) must not end the WM turn:
+    /// the dead fd would stay readable forever and an `Err` is session-fatal upstream. The provider
+    /// is dropped, `watch()` falls back to the dormant fd, the slot publishes `Unavailable`, and the
+    /// bounded retry reconnects it. Only a failure to build the dormant fd is still an error.
+    fn degrade_on_failure<T>(&mut self, result: FlameResult<T>, fallback: T) -> FlameResult<T> {
+        let error = match result {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let Ok(dormant) = DormantWatch::new() else {
+            return Err(error);
+        };
+        eprintln!(
+            "flamewm: NetworkManager bus failed, reconnecting in {} s: {error}",
+            RETRY_DELAY.as_secs()
+        );
+        *self = Self::Unavailable(Unavailable {
+            reason: error.to_string(),
+            dormant,
+            connect: Box::new(NetworkManagerProvider::connect),
+            wanted: true,
+            retry_at: Some(Instant::now() + RETRY_DELAY),
+        });
+        Ok(fallback)
     }
 
     pub fn perform_action(

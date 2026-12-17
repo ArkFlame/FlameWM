@@ -498,11 +498,15 @@ impl MprisProvider {
                 return Ok(0);
             }
         };
+        // A malformed message from a third-party player is that player's fault: an `Err` here is
+        // session-fatal upstream, so it is logged and dropped and the other events still apply.
         if let Some(error) = parse_error {
-            return Err(error);
+            eprintln!("flamewm: MPRIS message failed to parse; dropped: {error}");
         }
         for event in incoming {
-            self.apply(event)?;
+            if let Err(error) = self.apply(event) {
+                eprintln!("flamewm: MPRIS event dropped: {error}");
+            }
         }
         self.poll_subscription();
         let reconciled = self.reconcile_controller();
