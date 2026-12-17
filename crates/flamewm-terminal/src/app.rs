@@ -459,10 +459,10 @@ impl App {
                 let shown = self.shows_pane(id);
                 if let Some(pane) = self.pane_mut(id) {
                     pane.session.feed(&bytes);
-                    // Hidden panes defer the find rescan until their find bar is drawn or used.
-                    if shown && let Some(search) = pane.search.as_mut() {
-                        search.refresh(&pane.session.screen);
-                    }
+                    // No find rescan here: a batch is one of up to 32 events per dispatch, and every reader of
+                    // the matches (`draw_find`, find navigation, tab and focus changes) calls
+                    // `refresh_focused_search` first, which rescans once per frame at most. Its cache is keyed
+                    // by screen generation, line count and query, so skipping the eager call loses nothing.
                     pane.session.consumed(bytes.len());
                     // Hand the buffer back so the reader's next batch reuses it instead of allocating again.
                     pane.session.recycle(bytes);
