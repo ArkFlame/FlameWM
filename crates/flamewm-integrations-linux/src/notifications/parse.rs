@@ -141,6 +141,13 @@ pub(super) fn action_advertised(view: &NotificationView, key: &str) -> bool {
     }
 }
 
+/// Maximum bytes scanned from a `<` for a closing `>`. A tag longer than this window is emitted
+/// as literal text, the same as an unterminated tag.
+const TAG_LOOKAHEAD: usize = 256;
+/// Maximum byte offset from `&` at which a closing `;` is still considered. The longest
+/// supported reference (`&#x10FFFF;`) is 10 bytes and its `;` sits at offset 9.
+const ENTITY_LOOKAHEAD: usize = 10;
+
 /// Plain text for a body or summary: spec markup tags are removed, entities are decoded, and
 /// the result is only ever shown as text nodes, so it cannot inject markup or links.
 #[must_use]
@@ -154,7 +161,11 @@ pub fn sanitize_markup(input: &str) -> String {
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
-        match tag.find('>') {
+        let end = tag
+            .as_bytes()
+            .get(..tag.len().min(TAG_LOOKAHEAD))
+            .and_then(|window| window.iter().position(|&b| b == b'>'));
+        match end {
             Some(end) if is_tag => {
                 if tag[1..end].trim().eq_ignore_ascii_case("br")
                     || tag[1..end].trim().eq_ignore_ascii_case("br/")
@@ -164,7 +175,7 @@ pub fn sanitize_markup(input: &str) -> String {
                 rest = &tag[end + 1..];
             }
             _ => {
-                // A lone `<` or an unterminated tag is text.
+                // A lone `<`, an unterminated tag, or a tag longer than the lookahead is text.
                 out.push('<');
                 rest = &tag[1..];
             }
@@ -195,7 +206,12 @@ pub(super) fn push_decoded(out: &mut String, text: &str) {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp..];
-        let Some(semi) = after.find(';').filter(|&semi| semi <= 10) else {
+        let semi = after
+            .as_bytes()
+            .get(1..after.len().min(ENTITY_LOOKAHEAD + 1))
+            .and_then(|window| window.iter().position(|&b| b == b';'))
+            .map(|offset| offset + 1);
+        let Some(semi) = semi else {
             out.push('&');
             rest = &after[1..];
             continue;
@@ -244,4 +260,27 @@ pub(super) fn expiration(timeout_ms: i32, urgency: NotificationUrgency) -> Optio
         Duration::from_millis(u64::from(timeout_ms.unsigned_abs()))
     };
     Some(duration.min(MAX_TIMEOUT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_markup;
+
+    #[test]
+    fn long_run_of_open_angles_stays_literal() {
+        let input = "<".repeat(8192);
+        assert_eq!(sanitize_markup(&input), input);
+    }
+
+    #[test]
+    fn long_run_of_ampersands_stays_literal() {
+        let input = "&".repeat(8192);
+        assert_eq!(sanitize_markup(&input), input);
+    }
+
+    #[test]
+    fn well_formed_tag_and_entity_still_decode() {
+        assert_eq!(sanitize_markup("<b>x</b>"), "x");
+        assert_eq!(sanitize_markup("&amp;"), "&");
+    }
 }

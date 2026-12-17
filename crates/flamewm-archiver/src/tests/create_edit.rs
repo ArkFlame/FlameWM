@@ -268,6 +268,68 @@ fn remove_and_add_rewrite_compressed_tars() {
     }
 }
 
+#[test]
+fn create_skips_preplanted_partial_symlink_without_truncating_victim() {
+    let dir = Scratch::new("create-partial-symlink");
+    let src = dir.path().join("input.txt");
+    std::fs::write(&src, b"payload").unwrap();
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, b"original").unwrap();
+    let out = dir.path().join("out.zip");
+    let collided = crate::writer::unique_partial_path(&out);
+    let next = crate::writer::unique_partial_path(&out);
+    std::os::unix::fs::symlink(&victim, &collided).unwrap();
+    let summary = crate::create::create_with_partial_candidates(
+        &out,
+        &[src],
+        vec![collided.clone(), next.clone()].into_iter(),
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .expect("creation retries with a different suffix");
+    assert_eq!(summary.files, 1);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+    assert!(
+        std::fs::symlink_metadata(&collided)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(out.exists());
+    assert!(!next.exists(), "retried partial was renamed");
+}
+
+#[test]
+fn create_does_not_truncate_existing_spool_file() {
+    let dir = Scratch::new("create-spool-exists");
+    let src = dir.path().join("input.txt");
+    std::fs::write(&src, b"payload").unwrap();
+    let out = dir.path().join("out.zip");
+    let partial = crate::writer::unique_partial_path(&out);
+    let mut spool = partial.as_os_str().to_owned();
+    spool.push(".sources");
+    let spool = PathBuf::from(spool);
+    std::fs::write(&spool, b"keep me").unwrap();
+    let err = crate::create::create_with_partial_candidates(
+        &out,
+        &[src],
+        vec![partial.clone()].into_iter(),
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ArchiveError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "got {err}"
+    );
+    assert_eq!(std::fs::read(&spool).unwrap(), b"keep me");
+    assert!(
+        !partial.exists(),
+        "fresh partial removed after spool failure"
+    );
+    assert!(!out.exists());
+}
+
 /// Names the archive stores must reach the extractor as a real xz/bzip2 stream: a plain tar with a
 /// `.tar.xz` name must fail to decode rather than silently succeed.
 #[test]

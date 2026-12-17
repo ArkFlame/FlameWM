@@ -1,6 +1,6 @@
 //! Archive creation from files and directory trees.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
@@ -54,6 +54,22 @@ fn create_inner(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
+    create_inner_with(out, inputs, password, cancel, sink, || {
+        unique_partial_path(out)
+    })
+}
+
+fn create_inner_with<F>(
+    out: &Path,
+    inputs: &[PathBuf],
+    password: Option<&str>,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+    mut next_partial: F,
+) -> Result<Summary>
+where
+    F: FnMut() -> PathBuf,
+{
     let format = Format::detect(out)?;
     if format == Format::SevenZ && password.is_none() {
         return crate::sevenz::create(out, inputs, cancel, sink);
@@ -71,35 +87,39 @@ fn create_inner(
     // directory): the spool lives on disk next to the `.partial` archive. Totals can
     // no longer drift from the written entries under concurrent mutation; a file
     // deleted after pass 1 still fails at `File::open` in the write pass.
-    let partial = unique_partial_path(out);
-    // Unique per invocation: removal only clears a pid/sequence collision with a leftover
-    // from a dead process, never a live peer's partial (mirrors `sevenz`).
-    let _ = fs::remove_file(&partial);
+    // Bounded retry on an existing/symlinked candidate (stale leftover or pre-planted path):
+    // each attempt refuses to reuse or follow anything at the path, and never unlinks it.
+    let (partial, partial_file) = create_partial_file(&mut next_partial)?;
+    // Armed before the spool is created: a failure in `count_and_spool` or a panic
+    // leaves only this call's freshly created partial to remove.
+    let mut partial_guard = PartialGuard {
+        path: partial.clone(),
+        armed: true,
+    };
     let spool = spool_path_for(&partial);
-    // Removes the spool on every exit (success, error, and panic unwinding
-    // through `count_and_spool`/`write_walk`, e.g. a writer panic in
-    // `write_one`); the explicit removals below handle the normal paths.
-    let _spool_guard = SpoolGuard(spool.clone());
-    let totals = count_and_spool(inputs, &spool, &[out, &partial, &spool])?;
+    let (totals, _spool_guard) = count_and_spool(inputs, &spool, &[out, &partial, &spool])?;
     let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let mut summary = Summary {
         skipped: totals.skipped,
         ..Summary::default()
     };
-    // Armed before the writer creates `.partial`; a panic in `write_walk`
-    // (e.g. `writer.write` in `write_one`, or the progress sink) unwinds past
-    // the manual removal in the `Err` arm below, so the guard removes the
-    // orphaned partial on drop instead. Disarmed only after a successful
-    // rename, when the partial path no longer belongs to this call.
-    // Drop order on unwinding: `writer` is a local of `write_walk`, so it
-    // (and the spool reader) drop before this caller-frame guard runs;
-    // any inner flush-on-drop reaches the still-named `.partial`, which
-    // the guard then unlinks. `Writer` itself has no `Drop` impl.
-    let mut partial_guard = PartialGuard {
-        path: partial.clone(),
-        armed: true,
-    };
-    match write_walk(format, &partial, &spool, password, &mut rep, &mut summary) {
+    // Armed before `write_walk`; a panic in `write_walk` (e.g. `writer.write`
+    // in `write_one`, or the progress sink) unwinds past the manual removal in
+    // the `Err` arm below, so the guard removes the orphaned partial on drop
+    // instead. Disarmed only after a successful rename, when the partial path
+    // no longer belongs to this call. Drop order on unwinding: `writer` is a
+    // local of `write_walk`, so it (and the spool reader) drop before this
+    // caller-frame guard runs; any inner flush-on-drop reaches the still-named
+    // `.partial`, which the guard then unlinks. `Writer` itself has no `Drop`
+    // impl.
+    match write_walk(
+        format,
+        partial_file,
+        &spool,
+        password,
+        &mut rep,
+        &mut summary,
+    ) {
         Ok(()) => {
             let _ = fs::remove_file(&spool);
             // Last cancel point after the trailer: `finish` completed, but a cancel during
@@ -127,6 +147,43 @@ fn create_inner(
             Err(err)
         }
     }
+}
+
+/// Opens a fresh partial file, retrying a bounded number of times when a candidate
+/// already exists. `create_new` never truncates or follows an existing path (including
+/// a symlink), so pre-planted or stale candidates are skipped without deleting them.
+fn create_partial_file(next_partial: &mut dyn FnMut() -> PathBuf) -> Result<(PathBuf, File)> {
+    let mut last_exists = None;
+    for _ in 0..8 {
+        let partial = next_partial();
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(file) => return Ok((partial, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_exists = Some(err);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(last_exists.expect("at least one attempt ran").into())
+}
+
+#[cfg(test)]
+pub(crate) fn create_with_partial_candidates(
+    out: &Path,
+    inputs: &[PathBuf],
+    mut candidates: impl Iterator<Item = PathBuf>,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> Result<Summary> {
+    create_inner_with(out, inputs, None, cancel, sink, || {
+        candidates
+            .next()
+            .unwrap_or_else(|| unique_partial_path(out))
+    })
 }
 
 /// Walks `inputs` without following symlinks. Returns the sources and the skipped-entry count.
@@ -227,22 +284,25 @@ fn count_and_spool(
     inputs: &[PathBuf],
     spool_path: &Path,
     outputs: &[&Path],
-) -> Result<InputTotals> {
-    let result = count_and_spool_inner(inputs, spool_path, outputs);
-    if result.is_err() {
-        let _ = fs::remove_file(spool_path);
-    }
-    result
+) -> Result<(InputTotals, SpoolGuard)> {
+    // `create_new` refuses an existing path (including a symlink), so a foreign
+    // file at the spool name is never truncated; the guard exists only once this
+    // call owns the created spool, so a failed open never unlinks it either.
+    let spool_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(spool_path)?;
+    let guard = SpoolGuard(spool_path.to_path_buf());
+    let totals = count_and_spool_inner(inputs, spool_file, outputs)?;
+    Ok((totals, guard))
 }
 
 fn count_and_spool_inner(
     inputs: &[PathBuf],
-    spool_path: &Path,
+    spool_file: File,
     outputs: &[&Path],
 ) -> Result<InputTotals> {
-    // `File::create` truncates any leftover spool from a killed/panicked run,
-    // so a stale spool never blocks a retry to the same destination.
-    let mut spool = BufWriter::new(File::create(spool_path)?);
+    let mut spool = BufWriter::new(spool_file);
     let mut walk = Walk::new(inputs)?;
     let mut totals = InputTotals {
         bytes: 0,
@@ -394,13 +454,13 @@ impl Iterator for Walk {
 
 fn write_walk(
     format: Format,
-    partial: &Path,
+    partial_file: File,
     spool_path: &Path,
     password: Option<&str>,
     rep: &mut Reporter<'_>,
     summary: &mut Summary,
 ) -> Result<()> {
-    let mut writer = Writer::create(format, partial, password)?;
+    let mut writer = Writer::from_file(format, partial_file, password)?;
     let mut spool = BufReader::new(File::open(spool_path)?);
     while let Some(source) = spool_read_source(&mut spool)? {
         write_one(&mut writer, &source, rep, summary)?;

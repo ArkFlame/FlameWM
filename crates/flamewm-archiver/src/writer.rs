@@ -1,6 +1,6 @@
 //! Format-agnostic writer used by create, add and remove.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,12 @@ pub enum Writer {
 
 impl Writer {
     pub fn create(format: Format, path: &Path, password: Option<&str>) -> Result<Self> {
-        let file = File::create(path)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Self::from_file(format, file, password)
+    }
+
+    /// Wraps an already-created archive file (newly created, never reused or followed).
+    pub(crate) fn from_file(format: Format, file: File, password: Option<&str>) -> Result<Self> {
         Ok(match format {
             Format::Zip => Self::Zip(zip::ZipWriter::new(file), password.map(str::to_owned)),
             other => Self::Tar(
