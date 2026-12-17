@@ -161,7 +161,23 @@ pub fn sanitize_markup(input: &str) -> String {
         }
     }
     push_decoded(&mut out, rest);
+    // Raw control and bidi override characters must not reach a text node: a spoofed file name
+    // ("invoice\u{202E}fdp.exe") or a terminal escape would otherwise render as sent.
+    out.retain(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !is_bidi_spoof(c));
     out
+}
+
+/// Invisible or reordering format characters. U+200C and U+200D stay: emoji and several scripts
+/// need the joiners.
+fn is_bidi_spoof(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 pub(super) fn push_decoded(out: &mut String, text: &str) {
