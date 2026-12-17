@@ -626,6 +626,16 @@ impl NotificationProvider {
             .collect()
     }
 
+    /// The newest active toast alone (highest server-assigned id): the one view the toast surface
+    /// shows, without copying every other active view and its icon pixels.
+    #[must_use]
+    pub fn newest_active(&self) -> Option<NotificationView> {
+        self.notifications
+            .values()
+            .next_back()
+            .map(|notification| notification.view.clone())
+    }
+
     fn push_update(&mut self, update: NotificationUiUpdate) {
         if self.updates.len() >= MAX_UI_UPDATES {
             self.updates.clear();

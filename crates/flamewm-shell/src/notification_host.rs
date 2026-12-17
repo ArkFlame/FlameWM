@@ -1250,13 +1250,18 @@ impl NotificationHost {
             return expiry_error.map_or(Ok(()), Err);
         }
         self.active_dirty = false;
-        let active = self.provider.active();
-        self.refresh_center(runtime, Some(&active))?;
         // `active()` yields the BTreeMap values in ascending server-assigned id order, and ids
         // increase per allocation, so the last entry is the newest toast. A replacement or a
         // coalesced repeat keeps its id and place by design, and the centre lists history
-        // newest-first, so both surfaces agree on newest-first ordering.
-        let next = active.into_iter().last();
+        // newest-first, so both surfaces agree on newest-first ordering. Only an open centre
+        // needs the whole active set; otherwise just the newest view is copied.
+        let next = if self.center_open {
+            let active = self.provider.active();
+            self.refresh_center(runtime, Some(&active))?;
+            active.into_iter().last()
+        } else {
+            self.provider.newest_active()
+        };
         if self.visible == next {
             return expiry_error.map_or(Ok(()), Err);
         }
