@@ -14,6 +14,9 @@ use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
 use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply};
 
+/// Longest window title kept from a client, in bytes.
+const MAX_TITLE_BYTES: usize = 1024;
+
 /// A window-snapshot stage failure. `Skip` is an X request that raced a window the
 /// client destroyed (`BadWindow` and friends); `Fatal` is everything else, including a
 /// dead connection, and must reach the caller.
@@ -255,7 +258,16 @@ impl X11Desktop {
                     .value
             }
         };
-        let title = shared::text_from_bytes(&title_bytes);
+        let mut title = shared::text_from_bytes(&title_bytes);
+        // A client picks its own title length; every row ellipsizes it on each layout, so bound the
+        // work at the source. 1 KiB is far past any visible title.
+        if title.len() > MAX_TITLE_BYTES {
+            let mut end = MAX_TITLE_BYTES;
+            while !title.is_char_boundary(end) {
+                end -= 1;
+            }
+            title.truncate(end);
+        }
         let wm_class_bytes = class_cookie.reply().map_err(classify_reply_error)?.value;
         let (wm_instance, wm_class) = parse_wm_class(&wm_class_bytes);
         let geometry = geometry_cookie.reply().map_err(classify_reply_error)?;

@@ -473,3 +473,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 61
 - UPower `PowerProvider::on_ready` drops its pump, resets the request and publishes `Unavailable` when the bus read fails (system bus restart left a permanently readable fd = spin in the WM loop and a frozen "Available" battery); the watch then falls back to the dormant fd via the existing `refresh_provider` swap. s171 cap.1 fix 2, power provider only. NM/MPRIS already drop their pump internally.
 - Queue s171: no retry for UPower after the drop (provider never reconnects until restart); PowerProfiles `retry_if_due`/`next_retry_in` are never driven (`lib.rs:226-271`); a provider callback that keeps `FdAction::Continue` on hangup is still a spin hazard for any provider that does not self-drop (fix 1: Remove on error/hangup needs a re-register path first, since `refresh_provider` removes a token that would already be gone).
+
+### Cohort 62
+- X11 window title is capped at 1 KiB (char boundary) in `wm-x11/src/ports.rs`: an unbounded `_NET_WM_NAME` made `push_ellipsized` O(title) on every relayout (64 KiB title ≈ 512 KiB `cuts` + ~1.6 M char steps per layout). s172 cap.1 fix 3.
+- Queue s172: ellipsis `cuts` vector spans the whole string regardless of box width (`render-core/text_layout.rs:606-631`; bounded-by-min-advance or geometric-probe fix); zero-width/format/C0 chars are measured and painted as `.notdef`.
+- Queue s173: shell tray, notification and polkit D-Bus sources return `FdAction::Remove` on the first pump error and never re-attach (`startup.rs:629-680`; the control-signal source re-arms via `arm_or_spawn_bus_retry_fallback`, `startup.rs:1711-1736`). Needs a design (same-Rc swap, tray paint-key invalidation); a design scout is running.
