@@ -353,6 +353,9 @@ pub(crate) struct X11App {
     /// bounding shape, input shape and pointer routing then follow the bar band (see
     /// `panel_band`). `None` for every other window.
     pub(crate) dock_band: Option<(crate::config::DockEdge, u32)>,
+    /// Last `_FLAMEWM_DOCK_BAND` value sent for this window (window px); `None` = unknown. Kept
+    /// only while the window is mapped: a deletion, an unmap/remap or a failed request clears it.
+    pub(crate) dock_band_published: std::cell::Cell<Option<(u32, u32, u32, u32)>>,
     /// Opt-in (shell only): a wheel tick also reaches the node under the pointer.
     pub(crate) node_wheel_targets: bool,
     /// Per-pixel alpha silhouette for an XShape-backed overlay without an ARGB compositor.
@@ -935,6 +938,7 @@ impl X11App {
             xshape,
             dock_corner_radius: 0,
             dock_band: None,
+            dock_band_published: std::cell::Cell::new(None),
             node_wheel_targets: false,
             shape_override: None,
             visual,

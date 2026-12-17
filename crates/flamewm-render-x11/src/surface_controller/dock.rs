@@ -103,7 +103,7 @@ fn apply_panel_shape(
         return;
     };
     let band = band_rect(edge, w, h, thickness);
-    publish_dock_band(instance.app.display, instance.app.window, Some(band));
+    publish_dock_band(&instance.app, instance.shown, Some(band));
     let bounding = bounding_spans(band, radius, crate::xshape::rounded_mask_spans);
     let entries = entry_rects(instance.app.layout.as_ref(), &instance.document);
     let input = input_spans(edge, w, h, band, &entries);
@@ -126,17 +126,29 @@ fn full_window_input_spans(w: u32, h: u32) -> Vec<(u32, u32, u32)> {
 /// Publishes the floating taskbar band (window px `x, y, w, h`) as `_FLAMEWM_DOCK_BAND`. The Wayland
 /// compositor clips the dock surface and its backdrop to this rect: an XShape bounding mask does not
 /// reach its output. `None` removes the property, which restores a whole-window dock.
-pub(super) fn publish_dock_band(
-    display: *mut Display,
-    window: Window,
-    band: Option<(u32, u32, u32, u32)>,
-) {
+///
+/// The last value sent is retained in `dock_band_published` and an identical band sends no request:
+/// a corner-radius or resize change that leaves the bar rect alone is free. The latch is trusted
+/// and recorded only while `mapped`, so the first publish after an unmap/remap always sends; a
+/// deletion or a failed request clears it too. No other process writes this property (the WM only
+/// reads it), so the client's own last value is authoritative while mapped.
+pub(super) fn publish_dock_band(app: &crate::app::X11App, mapped: bool, band: Option<(u32, u32, u32, u32)>) {
+    if mapped
+        && let Some(value) = band
+        && app.dock_band_published.get() == Some(value)
+    {
+        return;
+    }
     // SAFETY: the value buffer holds four 32-bit units, matching format 32 with four items.
     unsafe {
-        let atom = XInternAtom(display, c"_FLAMEWM_DOCK_BAND".as_ptr(), 0);
+        let atom = XInternAtom(app.display, c"_FLAMEWM_DOCK_BAND".as_ptr(), 0);
         match band {
             None => {
-                crate::xlib::XDeleteProperty(display, window, atom);
+                let status = crate::xlib::XDeleteProperty(app.display, app.window, atom);
+                app.dock_band_published.set(None);
+                if status == 0 {
+                    crate::xlib::mark_x_error_seen();
+                }
             }
             Some((x, y, w, h)) => {
                 let value: [std::os::raw::c_long; 4] = [
@@ -145,9 +157,9 @@ pub(super) fn publish_dock_band(
                     w as std::os::raw::c_long,
                     h as std::os::raw::c_long,
                 ];
-                XChangeProperty(
-                    display,
-                    window,
+                let status = XChangeProperty(
+                    app.display,
+                    app.window,
                     atom,
                     XA_CARDINAL,
                     32,
@@ -155,6 +167,16 @@ pub(super) fn publish_dock_band(
                     value.as_ptr().cast(),
                     4,
                 );
+                if status == 0 {
+                    crate::xlib::mark_x_error_seen();
+                    app.dock_band_published.set(None);
+                } else if mapped {
+                    app.dock_band_published.set(Some((x, y, w, h)));
+                } else {
+                    // An unmapped window is never trusted: the next publish after the remap
+                    // must send unconditionally.
+                    app.dock_band_published.set(None);
+                }
             }
         }
     }
@@ -278,7 +300,7 @@ impl SurfaceController {
             apply_dock_mask(instance, w, h, mask);
         } else if was_banded {
             // Back to a whole-window panel: restore the full input region, then the full bounds.
-            publish_dock_band(display, instance.app.window, None);
+            publish_dock_band(&instance.app, instance.shown, None);
             if let Some(bridge) = instance.app.xshape.as_ref() {
                 let spans = full_window_input_spans(w, h);
                 if let Err(error) = unsafe { bridge.apply_input_mask(instance.app.window, &spans) }
