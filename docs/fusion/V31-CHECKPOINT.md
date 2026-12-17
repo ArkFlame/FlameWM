@@ -432,3 +432,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - `90579199a` explorer copy/cross-device move keep source mtime for files and directories (best effort, no fchown).
 - shell `runtime/state.rs` `mark_signal`: `ControlSignal::SessionLocked` queues `ShellControl::CloseStart` (same close_transients transaction), so Start/context menus/popups no longer stay mapped over an externally locked session. Source: s159 `mxqt30md-8304aa` capsule 3.
 - Queue (s159): a context menu for a task/window that vanished stays open (needs identity check against `snapshot.panels.tasks`); `wheel_start_list` clears the keyboard highlight when the list cannot scroll (minor); Start search first-char focus path and focus restore on Start close are outside the shell crate and unverified.
+
+### Cohort 54
+- `88d525bc0` notification summary/body drop raw control chars (keeping `\n`, `\t`) and bidi/zero-width format chars (200B, 200E-200F, 202A-202E, 2066-2069, FEFF; ZWJ/ZWNJ kept for emoji).
+- `6e37d3d2f` an exact repeat that coalesces into a live toast no longer records a history row (a loop could evict all 200 history rows).
+- Queue (s161 `mxqt8x5y-52f1b1`): `replaces_id=0` returns an existing toast's id (spec wants a fresh id; coalesced hits bypass the per-sender and total caps and each still queues a UI Upsert, 256 -> Reset); `close_all_toasts` on name handover/stop sends no `NotificationClosed` (reason 4 never reaches clients, `stop()` could still emit before ReleaseName); `app_name` is not control-filtered (also the mute key).
