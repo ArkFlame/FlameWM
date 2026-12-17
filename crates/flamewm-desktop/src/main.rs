@@ -985,6 +985,17 @@ fn register_workspace_signals(
                     if let Some(line) = settings_sync_failure_line(&ready) {
                         log_limit::emit("desktop.settings_sync", format_args!("{line}"));
                     }
+                    if ready.is_err() {
+                        // The signal source is gone, so the WM verdict can no longer be refreshed:
+                        // drop it and fall back to the window scan, or a latched `Some(true)`
+                        // keeps every widget suspended for the rest of the session.
+                        let mut facts_now = facts.get();
+                        if facts_now.scheduler.take().is_some() {
+                            facts.set(facts_now);
+                            let mut state = state_cell.borrow_mut();
+                            widgets::set_game_mode_flag(&mut state, facts_now.verdict());
+                        }
+                    }
                     FdAction::Continue
                 }
             });
