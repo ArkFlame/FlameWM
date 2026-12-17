@@ -1286,6 +1286,7 @@ fn run() -> Result<(), String> {
             match event {
                 UiControllerEvent::Action(action) => {
                     let rubber_before = app.rubber;
+                    let scroll_origin_before = app.scroll_origin;
                     let band_before = app.model.tab().band_epoch;
                     // Selection flags of the painted rows as they stand before a rubber step (see `project_rubber_step`).
                     // Only a Motion that changes the band's window rows can flip a selection, so only it takes the
@@ -1326,6 +1327,23 @@ fn run() -> Result<(), String> {
                         || app.col_drag.is_some()
                         || app.scroll_drag.is_some();
                     if hover_skips_projection(action.phase, app.list_dirty, pointer_drag) {
+                        return Ok(());
+                    }
+                    // A thumb drag step that clamps to the origin already shown moves nothing: `set_origin`
+                    // stores the new origin at once, so an equal origin means rows, thumb and glide are
+                    // already right. A real step (origin differs) falls through to the full projection.
+                    if action.phase == UiActionPhase::Motion
+                        && app.scroll_drag.is_some()
+                        // The chooser thumb drag shares `scroll_drag` but pages through `chooser_set_page`
+                        // and never touches `scroll_origin`, so it must always project.
+                        && app.chooser.is_none()
+                        && app.row_drag.is_none()
+                        && app.rubber.is_none()
+                        && app.col_drag.is_none()
+                        && !app.list_dirty
+                        && app.scroll_origin == scroll_origin_before
+                        && !app.glide.is_animating(Instant::now())
+                    {
                         return Ok(());
                     }
                     // A rubber drag changes only the overlay and the rows it crosses (selection is live).
