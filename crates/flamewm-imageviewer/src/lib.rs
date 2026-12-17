@@ -426,7 +426,10 @@ impl App {
         match (event.action.as_str(), event.phase) {
             // Drag bookkeeping and pans change only the viewport request, never a label or colour,
             // so a mouse move does not repaint the document.
-            ("iv.pan", UiActionPhase::Press) => self.drag = Some((event.x, event.y)),
+            ("iv.pan", UiActionPhase::Press) => {
+                self.drag = Some((event.x, event.y));
+                return Ok(());
+            }
             ("iv.pan", UiActionPhase::Motion) => {
                 if let Some((last_x, last_y)) = self.drag {
                     let dx = (event.x - last_x).round();
