@@ -637,6 +637,9 @@ fn list_stream(
             ReadEvent::Idle => {
                 if last.elapsed() > sh.idle {
                     proc.kill();
+                    // Match `on_err`: the killed listing leaves the master unproven, so the retry
+                    // must re-handshake instead of multiplexing onto a possibly hung master.
+                    sh.pool.drop_key(&key);
                     return Err(Error::Timeout(url.host.clone()));
                 }
             }
