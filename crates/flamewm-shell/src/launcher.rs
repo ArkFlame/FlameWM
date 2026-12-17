@@ -20,6 +20,8 @@ use crate::icon_loader::{IconLoader, IconTarget};
 
 /// Visible result rows. The list scrolls once the selection leaves this window.
 pub const LAUNCHER_ROWS: usize = 8;
+/// Longest Start/launcher query kept; the same bound as the Finder and Explorer search boxes.
+const LAUNCHER_QUERY_MAX_CHARS: usize = 256;
 /// Logical row height. Must match `.launcher-row` and `.launcher-highlight` in `flamewm.css`.
 pub const LAUNCHER_ROW_HEIGHT: i32 = 40;
 /// Launch history kept for the empty-query view.
@@ -382,10 +384,16 @@ impl LauncherState {
     /// Appends typed text. Returns false (no re-filter) for empty input.
     pub fn type_text(&mut self, model: &StartModel, text: &str) -> bool {
         self.assign_query(model, |query| {
-            if text.is_empty() {
+            // The query is re-filtered and drawn on every key, so a pasted megabyte is cut at the
+            // cap (on a character boundary); a full query ignores further input without a re-filter.
+            let room = LAUNCHER_QUERY_MAX_CHARS.saturating_sub(query.chars().count());
+            if text.is_empty() || room == 0 {
                 return false;
             }
-            query.push_str(text);
+            match text.char_indices().nth(room) {
+                Some((end, _)) => query.push_str(&text[..end]),
+                None => query.push_str(text),
+            }
             true
         })
     }
