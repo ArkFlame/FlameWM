@@ -347,13 +347,23 @@ impl PowerProvider {
             self.request = RequestState::Ready;
         }
         let mut events = Vec::new();
-        let count = pump.on_ready(|message| {
+        let count = match pump.on_ready(|message| {
             if let Some(event) = parse_message(message) {
                 events.push(event);
                 return MessageDisposition::Handled;
             }
             MessageDisposition::Unhandled
-        })?;
+        }) {
+            Ok(count) => count,
+            Err(error) => {
+                // A dead bus (restart, EOF) stays readable forever: drop the pump so the watch
+                // swaps to the silent dormant fd, and stop reporting the last battery reading.
+                self.pump = None;
+                self.request = RequestState::Idle;
+                self.mark_unavailable();
+                return Err(error);
+            }
+        };
         for event in events {
             match event {
                 Event::Reply {

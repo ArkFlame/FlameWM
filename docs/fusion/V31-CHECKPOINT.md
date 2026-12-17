@@ -469,3 +469,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 60
 - XWayland `disconnected` forgets override-redirect/dock entries as well as managed windows, so their struts and scene entries do not outlive the server; s169 cap.1 (`xwayland.rs`).
 - Queue s169: override-redirect stacking ignores client raise (`configure_notify` drops `above`, `configure_request` drops reorder; `sync_xwayland_stacking` reverts the raise on the X server).
+
+### Cohort 61
+- UPower `PowerProvider::on_ready` drops its pump, resets the request and publishes `Unavailable` when the bus read fails (system bus restart left a permanently readable fd = spin in the WM loop and a frozen "Available" battery); the watch then falls back to the dormant fd via the existing `refresh_provider` swap. s171 cap.1 fix 2, power provider only. NM/MPRIS already drop their pump internally.
+- Queue s171: no retry for UPower after the drop (provider never reconnects until restart); PowerProfiles `retry_if_due`/`next_retry_in` are never driven (`lib.rs:226-271`); a provider callback that keeps `FdAction::Continue` on hangup is still a spin hazard for any provider that does not self-drop (fix 1: Remove on error/hangup needs a re-register path first, since `refresh_provider` removes a token that would already be gone).
