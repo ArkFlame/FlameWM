@@ -1190,7 +1190,9 @@ fn stream_snapshot_from_proplist(
     AudioStreamSnapshot {
         id,
         endpoint_id,
-        name,
+        // Same bound as the proplist text: a 10 KiB (or 70 KiB, past the 64 KiB line limit that
+        // breaks the audio event reader) client-chosen stream name must not reach the UI or wire.
+        name: sanitize_stream_text(Some(name)).unwrap_or_default(),
         volume_percent,
         muted,
         app_name: sanitize_stream_text(lookup("application.name")),
