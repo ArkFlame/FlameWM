@@ -80,6 +80,10 @@ pub const MAX_LISTED_ENTRIES: usize = 100_000;
 /// past the cap so a long browsing session retains only a few tens of KiB of paths per tab.
 pub const MAX_HISTORY: usize = 256;
 
+/// Longest text a `TextField` keeps when typing or pasting: `PATH_MAX`, the longest path the system
+/// accepts, so rename, new folder, path and search entries lose nothing a real use needs.
+const FIELD_MAX_CHARS: usize = 4096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy { Name, Size, Modified }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1487,6 +1491,13 @@ impl TextField {
     pub fn insert(&mut self, text: &str) {
         self.remove_selection();
         self.caret = self.caret.min(self.len());
+        // Every edit walks the text by character and the path/search label is rebuilt from it, so a
+        // pasted megabyte is cut at the longest path the system accepts (on a character boundary).
+        let room = FIELD_MAX_CHARS.saturating_sub(self.len());
+        let text = match text.char_indices().nth(room) {
+            Some((end, _)) => &text[..end],
+            None => text,
+        };
         let at = self.byte_at(self.caret);
         self.text.insert_str(at, text);
         self.caret += text.chars().count();
