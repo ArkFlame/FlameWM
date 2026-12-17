@@ -233,7 +233,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.font_search_focused {
             self.font_search_text(event.text.as_deref().unwrap_or_default());
-            return self.settle(document);
+            // The font filter only narrows the picker rows and its paging (`sync_font_picker`, run by
+            // `sync_page` on the Fonts page, where this field lives); no snapshot input moved.
+            return self.sync_page(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.api_key_draft.is_some() {
             self.api_key_text(event.text.as_deref().unwrap_or_default());
