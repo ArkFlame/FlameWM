@@ -262,6 +262,32 @@ fn scrollback_is_capped() {
 }
 
 #[test]
+fn byte_budget_evicts_wide_lines_before_the_line_limit() {
+    // A retained line covers a whole row, so the line limit alone cannot bound RAM. Two lines that both fit the
+    // limit still exceed the byte budget together, so the oldest one is dropped and the newest is kept.
+    const MIB: usize = 1024 * 1024;
+    let mut screen = Screen::new(4, 1, 10);
+    let wide = |bytes: usize| History::Uniform {
+        text: "x".repeat(bytes),
+        fg: Color::Default,
+        bg: Color::Default,
+        attrs: 0,
+    };
+    screen.push_history(wide(34 * MIB));
+    screen.push_history(wide(35 * MIB));
+    assert_eq!(
+        screen.scrollback_len(),
+        1,
+        "the byte budget evicts while the line limit still has room"
+    );
+    assert_eq!(screen.scrollback_drops(), 1);
+    assert!(
+        (34 * MIB..=SCROLLBACK_BYTE_BUDGET).contains(&screen.scrollback_bytes),
+        "the newest line is retained and the total stays inside the budget"
+    );
+}
+
+#[test]
 fn shrinking_grid_obeys_scrollback_cap() {
     for limit in [0, 1, 2] {
         let mut screen = Screen::new(2, 4, limit);

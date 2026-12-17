@@ -32,8 +32,8 @@ pub(super) enum History {
 }
 
 /// Bytes charged by a packed form: UTF-8 text plus one `StyleRun` per style stretch. Both admission
-/// checks in `pack` use this one model, so a future RAM budget cannot make the decision and the
-/// ledger drift apart.
+/// checks in `pack` use this one model, so the scrollback byte budget cannot make a decision that the
+/// ledger then reports differently.
 fn packed_cost(text_len: usize, runs: usize) -> usize {
     text_len + runs * size_of::<StyleRun>()
 }
@@ -186,8 +186,7 @@ impl History {
     }
 
     /// Exact bytes this retained line charges to scrollback RAM, by stored form. Shares `packed_cost` with `pack`
-    /// so what admission compares is what the account reports.
-    #[cfg(test)]
+    /// so what admission compares is what the account reports, and the byte budget evicts what this counts.
     pub(super) fn charged_bytes(&self) -> usize {
         match self {
             Self::Plain(line) => std::mem::size_of_val(line.as_slice()),

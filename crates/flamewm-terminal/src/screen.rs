@@ -23,6 +23,11 @@ use self::sgr::extended_color;
 /// Longest window title kept from OSC 0/2; longer titles are cut on a character boundary.
 const MAX_TITLE_CHARS: usize = 256;
 
+/// Upper bound on retained scrollback RAM. The line limit alone cannot bound it: a retained line covers a whole
+/// row, so a large line limit on a wide pane would hold gigabytes per pane. The oldest lines are dropped once the
+/// budget is exceeded, even while the line limit still has room.
+const SCROLLBACK_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Saved {
     row: usize,
@@ -52,6 +57,9 @@ pub struct Screen {
     /// Buffers of evicted scrollback lines, reused by the next capture.
     history_free: history::FreeList,
     scrollback_limit: usize,
+    /// Bytes the retained `scrollback` lines charge, kept in step by `push_history_into` and the paths that pull or
+    /// clear lines.
+    scrollback_bytes: usize,
     row: usize,
     col: usize,
     wrap_next: bool,
@@ -113,6 +121,7 @@ impl Screen {
             scrollback: VecDeque::new(),
             history_free: history::FreeList::default(),
             scrollback_limit,
+            scrollback_bytes: 0,
             row: 0,
             col: 0,
             wrap_next: false,
@@ -276,6 +285,7 @@ impl Screen {
         while let Some(line) = self.scrollback.pop_front() {
             self.history_free.reclaim(line);
         }
+        self.scrollback_bytes = 0;
         self.mark_all();
     }
 
@@ -294,6 +304,7 @@ impl Screen {
         Self::push_history_into(
             &mut self.scrollback,
             self.scrollback_limit,
+            &mut self.scrollback_bytes,
             &mut self.scrollback_drops,
             &mut self.history_free,
             history,
@@ -301,21 +312,31 @@ impl Screen {
     }
 
     /// Field-wise scrollback push, so a caller holding a borrow of a grid can still record history. An evicted line
-    /// returns its buffers to `free` for the next capture.
+    /// returns its buffers to `free` for the next capture. The ring is bounded by both the configured line limit and
+    /// `SCROLLBACK_BYTE_BUDGET`, so wide lines cannot retain gigabytes; the newest line is always kept even when it
+    /// alone exceeds the budget.
     fn push_history_into(
         scrollback: &mut std::collections::VecDeque<History>,
         limit: usize,
+        bytes: &mut usize,
         drops: &mut u64,
         free: &mut history::FreeList,
         history: History,
     ) {
+        *bytes = bytes.saturating_add(history.charged_bytes());
         scrollback.push_back(history);
-        // Enforce the whole bound here, not one line per push: the ring must satisfy the configured limit
-        // after every append even if it was already over it, counting each evicted line as a drop.
-        while scrollback.len() > limit {
+        // Enforce the whole bound here, not one line per push: the ring must satisfy both bounds after every append
+        // even if it was already over one of them, counting each evicted line as a drop.
+        loop {
+            let over_limit = scrollback.len() > limit;
+            let over_budget = *bytes > SCROLLBACK_BYTE_BUDGET && scrollback.len() > 1;
+            if !over_limit && !over_budget {
+                break;
+            }
             let Some(evicted) = scrollback.pop_front() else {
                 break;
             };
+            *bytes = bytes.saturating_sub(evicted.charged_bytes());
             free.reclaim(evicted);
             *drops = drops.saturating_add(1);
         }
@@ -416,6 +437,7 @@ impl Screen {
                         Self::push_history_into(
                             &mut self.scrollback,
                             self.scrollback_limit,
+                            &mut self.scrollback_bytes,
                             &mut self.scrollback_drops,
                             &mut self.history_free,
                             packed,
@@ -435,6 +457,9 @@ impl Screen {
                         let Some(history) = self.scrollback.pop_back() else {
                             break;
                         };
+                        self.scrollback_bytes = self
+                            .scrollback_bytes
+                            .saturating_sub(history.charged_bytes());
                         let mut line = history.cells().into_owned();
                         line.resize(cols, Cell::blank(Color::Default));
                         repair_wide_at(&mut line, cols);
@@ -525,6 +550,7 @@ impl Screen {
                 Self::push_history_into(
                     &mut self.scrollback,
                     self.scrollback_limit,
+                    &mut self.scrollback_bytes,
                     &mut self.scrollback_drops,
                     &mut self.history_free,
                     history,
@@ -1069,6 +1095,7 @@ impl Perform for Screen {
                         while let Some(history) = self.scrollback.pop_front() {
                             self.history_free.reclaim(history);
                         }
+                        self.scrollback_bytes = 0;
                         // Erasing the saved lines renumbers every absolute line, exactly like a capped drop.
                         self.scrollback_drops = self.scrollback_drops.saturating_add(1);
                         self.mark_all();
