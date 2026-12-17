@@ -240,21 +240,31 @@ pub(super) fn spawn_reaped_with_id(
     let pid = child.id();
     // If the OS refuses the thread, the closure (and the child handle) is dropped
     // and this child stays unreaped. The application itself did launch.
+    let started = std::time::Instant::now();
     let _ = std::thread::Builder::new()
         .name(format!("flamewm-reap-{pid}"))
         .spawn(move || {
             if let Ok(status) = child.wait()
                 && !status.success()
-                && let Some(id) = startup_id
             {
-                let _ = launch_feedback::broadcast(
-                    launch_feedback::MessageKind::Remove,
-                    &id,
-                    "",
-                    "",
-                    "",
-                );
+                // An application that dies within seconds of launch (missing library, broken
+                // script) otherwise vanishes without a trace when it has no startup id.
+                if started.elapsed() < EARLY_EXIT_WINDOW {
+                    eprintln!("flamewm: launched application {pid} exited early: {status}");
+                }
+                if let Some(id) = startup_id {
+                    let _ = launch_feedback::broadcast(
+                        launch_feedback::MessageKind::Remove,
+                        &id,
+                        "",
+                        "",
+                        "",
+                    );
+                }
             }
         });
     Ok(pid)
 }
+
+/// An application that exits non-zero within this long of its launch is logged as a failed start.
+const EARLY_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
