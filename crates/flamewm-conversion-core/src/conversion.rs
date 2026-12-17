@@ -17,6 +17,8 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CONVERSIONS: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONCURRENT_CONVERSIONS: usize = 2;
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(90);
+/// Largest document (DOCX, PDF, Markdown, text) handed to pandoc or pdftotext, which have no memory rlimit.
+const MAX_DOCUMENT_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 /// Audio and video transcodes take minutes for long sources; the stalled-child
 /// guard still stops a hung ffmpeg, and the timeout kills its process group.
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -368,12 +370,17 @@ pub fn convert_file(source: &Path, format: &str) -> Result<PathBuf, String> {
             source.display()
         ));
     }
-    if !fs::symlink_metadata(source)
-        .map_err(|e| format!("source metadata: {e}"))?
-        .file_type()
-        .is_file()
-    {
+    let metadata = fs::symlink_metadata(source).map_err(|e| format!("source metadata: {e}"))?;
+    if !metadata.file_type().is_file() {
         return Err("conversion source must be a regular file".to_owned());
+    }
+    // pandoc and pdftotext run without a memory rlimit (unsafe pre_exec is forbidden here), so a
+    // zip-bomb DOCX balloons their RSS 8-20x; bound the input instead.
+    if metadata.len() > MAX_DOCUMENT_SOURCE_BYTES {
+        return Err(format!(
+            "document is larger than the {} MiB conversion limit",
+            MAX_DOCUMENT_SOURCE_BYTES >> 20
+        ));
     }
     let _slot = ConversionSlot::acquire()?;
     let source_ext = source
