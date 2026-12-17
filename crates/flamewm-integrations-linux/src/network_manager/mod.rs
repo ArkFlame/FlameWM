@@ -593,8 +593,11 @@ impl NetworkManagerProvider {
                 PendingRequest::Scan { generation } => {
                     let _ = self.controller.complete_scan(generation);
                 }
-                PendingRequest::SetWifiEnabled { generation, .. } => {
-                    if generation == self.controller.generation() {
+                PendingRequest::SetWifiEnabled { target, generation } => {
+                    // An expired older request must not clear the marker of a newer toggle in flight.
+                    if generation == self.controller.generation()
+                        && self.wifi_pending == Some(target)
+                    {
                         self.settle_wifi_pending();
                         self.publish_status();
                     }

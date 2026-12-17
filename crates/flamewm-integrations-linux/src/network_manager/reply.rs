@@ -908,8 +908,11 @@ impl NetworkManagerProvider {
                 | PendingRequest::ForgetProfile { .. }
                 | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
                 PendingRequest::ReadAutoconnect { .. } => return Ok(()),
-                PendingRequest::SetWifiEnabled { generation, .. } => {
-                    if generation == self.controller.generation() {
+                PendingRequest::SetWifiEnabled { target, generation } => {
+                    // A failed older request must not clear the marker of a newer toggle in flight.
+                    if generation == self.controller.generation()
+                        && self.wifi_pending == Some(target)
+                    {
                         self.settle_wifi_pending();
                         // The failed write must leave the controller snapshot too, or the UI
                         // keeps showing a pending toggle that no property change will settle.
