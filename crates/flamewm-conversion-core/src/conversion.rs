@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -112,10 +113,26 @@ pub fn active_conversions() -> usize {
     ACTIVE_CONVERSIONS.load(Ordering::Acquire)
 }
 
+/// Kills a converter and every descendant in its process group. External
+/// delegates (ImageMagick -> gs, ffmpeg) survive a direct child kill, so the
+/// group is signalled through the external `kill` binary without libc/unsafe.
+fn terminate_converter(child: &mut std::process::Child) {
+    let pgid = child.id();
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = child.kill();
+}
+
 fn wait_for_converter_with_timeout(
     mut command: Command,
     timeout: Duration,
 ) -> Result<ExitStatus, String> {
+    // Each converter leads its own process group so a timeout kills delegates too.
+    command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|err| format!("run ImageMagick: {err}"))?;
@@ -128,12 +145,12 @@ fn wait_for_converter_with_timeout(
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if CANCEL_EPOCH.load(Ordering::Acquire) != epoch => {
-                let _ = child.kill();
+                terminate_converter(&mut child);
                 let _ = child.wait();
                 return Err("conversion cancelled".to_owned());
             }
             Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
+                terminate_converter(&mut child);
                 let _ = child.wait();
                 return Err("image conversion timed out".to_owned());
             }
@@ -142,7 +159,7 @@ fn wait_for_converter_with_timeout(
                 wait = (wait * 2).min(CONVERTER_POLL_MAX);
             }
             Err(err) => {
-                let _ = child.kill();
+                terminate_converter(&mut child);
                 let _ = child.wait();
                 return Err(format!("wait for ImageMagick: {err}"));
             }

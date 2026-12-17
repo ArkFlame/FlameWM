@@ -1,5 +1,7 @@
 //! Audio and video conversion through bounded ffmpeg calls.
 
+use std::os::unix::process::CommandExt;
+
 use super::*;
 
 pub(super) const AUDIO_SOURCES: [&str; 7] = ["mp3", "m4a", "wav", "flac", "ogg", "opus", "aiff"];
@@ -158,6 +160,33 @@ pub(super) fn convert_media(source: &Path, format: &str) -> Result<PathBuf, Stri
 /// thread, so a hung ffmpeg must not block menu construction indefinitely.
 const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Run `read_to_end` through a hard cap so a talkative or malformed probe
+/// cannot grow memory without bound.
+fn read_probe_output(mut stdout: impl std::io::Read) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let mut limited = std::io::Read::take(&mut stdout, FFMPEG_PROBE_MAX_BYTES);
+    let _ = std::io::Read::read_to_end(&mut limited, &mut buffer);
+    buffer
+}
+
+/// Waits briefly for the probe reader, then detaches it if a pipe-holding
+/// descendant keeps it blocked, rather than pinning the calling thread.
+fn join_reader_bounded(reader: thread::JoinHandle<Vec<u8>>, timeout: Duration) -> Option<Vec<u8>> {
+    let started = Instant::now();
+    let mut wait = CONVERTER_POLL_FIRST;
+    while !reader.is_finished() {
+        if started.elapsed() >= timeout {
+            return None;
+        }
+        thread::sleep(wait);
+        wait = (wait * 2).min(CONVERTER_POLL_MAX);
+    }
+    reader.join().ok()
+}
+
+const FFMPEG_PROBE_MAX_BYTES: u64 = 64 * 1024;
+const FFMPEG_READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Encoder names ffmpeg reports, probed once. `None` when ffmpeg cannot be queried.
 pub(super) static FFMPEG_ENCODERS: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
@@ -166,28 +195,23 @@ pub(super) fn ffmpeg_encoders() -> Option<&'static std::collections::HashSet<Str
     FFMPEG_ENCODERS
         .get_or_init(|| {
             let executable = available_program("ffmpeg")?;
-            let mut child = Command::new(executable)
+            let mut command = Command::new(executable);
+            command
                 .args(["-hide_banner", "-encoders"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
+                .process_group(0);
+            let mut child = command.spawn().ok()?;
             let stdout = child.stdout.take();
-            let reader = thread::spawn(move || {
-                let mut buffer = Vec::new();
-                if let Some(mut stdout) = stdout {
-                    let _ = std::io::Read::read_to_end(&mut stdout, &mut buffer);
-                }
-                buffer
-            });
+            let reader = thread::spawn(move || stdout.map_or_else(Vec::new, read_probe_output));
             let started = Instant::now();
             let mut wait = CONVERTER_POLL_FIRST;
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break Some(status),
                     Ok(None) if started.elapsed() >= FFMPEG_PROBE_TIMEOUT => {
-                        let _ = child.kill();
+                        terminate_converter(&mut child);
                         let _ = child.wait();
                         break None;
                     }
@@ -196,13 +220,14 @@ pub(super) fn ffmpeg_encoders() -> Option<&'static std::collections::HashSet<Str
                         wait = (wait * 2).min(CONVERTER_POLL_MAX);
                     }
                     Err(_) => {
-                        let _ = child.kill();
+                        terminate_converter(&mut child);
                         let _ = child.wait();
                         break None;
                     }
                 }
             };
-            let output = reader.join().unwrap_or_default();
+            let output =
+                join_reader_bounded(reader, FFMPEG_READER_JOIN_TIMEOUT).unwrap_or_default();
             let _ = status?;
             let text = String::from_utf8_lossy(&output);
             Some(
@@ -240,4 +265,27 @@ pub(super) fn ffmpeg_file(path: &Path) -> OsString {
     let mut argument = OsString::from("file:");
     argument.push(path);
     argument
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_output_read_is_bounded() {
+        let oversized = vec![b'x'; (FFMPEG_PROBE_MAX_BYTES as usize) * 2];
+        let output = read_probe_output(std::io::Cursor::new(oversized));
+        assert_eq!(output.len(), FFMPEG_PROBE_MAX_BYTES as usize);
+    }
+
+    #[test]
+    fn blocked_probe_reader_is_detached_after_bounded_wait() {
+        let reader = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(200));
+            Vec::new()
+        });
+        let started = Instant::now();
+        assert!(join_reader_bounded(reader, Duration::from_millis(10)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
