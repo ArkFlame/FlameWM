@@ -502,6 +502,16 @@ impl ShellLoop {
                 cursor == 0
             };
             if at_edge && self.scroll_start_list(runtime, step, None)? {
+                // The scroll rebinds the slots and clears the highlight (a keyboard highlight
+                // must not follow its slot onto another app). The step itself asked for the next
+                // row, which is now the edge slot, so keep the keyboard there: otherwise the next
+                // Down restarts at the opposite end of the window.
+                let (_, count) = self.start_selectable_window();
+                if count > 0 {
+                    let edge = if delta > 0 { count - 1 } else { 0 };
+                    self.start_selection.jump(edge, count);
+                    self.project_start_selection_inner(runtime, false, false)?;
+                }
                 return Ok(());
             }
         }
