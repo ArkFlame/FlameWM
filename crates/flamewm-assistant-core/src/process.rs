@@ -140,7 +140,8 @@ fn wait_or_cancel(
 /// A microphone capture in progress. Raw signed 16-bit little-endian PCM from the command's stdout.
 pub struct Recording {
     child: Child,
-    reader: JoinHandle<Vec<u8>>,
+    /// Taken by `finish`; `Drop` cannot move it out, so it is an `Option`.
+    reader: Option<JoinHandle<Vec<u8>>>,
 }
 
 /// Starts a capture command. Stop it with [`Recording::finish`].
@@ -149,7 +150,21 @@ pub fn start_recording(argv: &[String]) -> Result<Recording, AssistantError> {
     drop(child.stdin.take());
     let mut out = child.stdout.take();
     let reader = thread::spawn(move || read_all(out.take()));
-    Ok(Recording { child, reader })
+    Ok(Recording {
+        child,
+        reader: Some(reader),
+    })
+}
+
+/// A recording dropped without `finish` (the window closed mid-capture) must not leave the capture
+/// command running and unreaped: `Child` neither kills nor waits on drop. After `finish` the child is
+/// already reaped, so both calls are harmless. The reader thread ends when the killed child's stdout
+/// closes.
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Recording {
@@ -158,7 +173,11 @@ impl Recording {
     pub fn finish(mut self) -> Vec<i16> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let bytes = self.reader.join().unwrap_or_default();
+        let bytes = self
+            .reader
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
         bytes
             .as_chunks::<2>()
             .0
