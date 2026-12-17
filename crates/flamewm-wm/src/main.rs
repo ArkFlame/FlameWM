@@ -265,13 +265,17 @@ impl AppearanceSync {
         };
         let plan = plan_appearance(&self.paths, &self.inherited, mode, probe);
         if plan.owned_files.is_empty() {
-            // No owned scheme for this mode (system): drop the stale one so new Qt apps
-            // do not inherit the previous mode.
-            let stale = owned_appearance_root(&self.paths).join("kdeglobals");
-            match std::fs::remove_file(&stale) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("flamewm: stale owned kdeglobals not removed: {error}"),
+            // No owned scheme for this mode (system): drop every stale owned file (the Qt scheme and
+            // both GTK settings.ini) so new apps do not inherit the previous mode.
+            let root = owned_appearance_root(&self.paths);
+            for relative in ["kdeglobals", "gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+                match std::fs::remove_file(root.join(relative)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!("flamewm: stale owned {relative} not removed: {error}");
+                    }
+                }
             }
         } else if let Err(error) = materialize_owned_files(&plan) {
             eprintln!("flamewm: appearance files not written: {error}");
