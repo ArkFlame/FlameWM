@@ -858,8 +858,9 @@ fn notify(
         id
     };
     view.id = id;
-    // Transient notifications never enter history; a replacement is not a new history entry.
-    if !replacing && !parsed.transient {
+    // Transient notifications never enter history; a replacement is not a new history entry, and
+    // neither is an exact repeat folded into a live toast (a loop must not evict real history).
+    if !replacing && coalesce_id.is_none() && !parsed.transient {
         history.record(view.clone(), epoch_millis());
     }
     if decision == PopupDecision::Show {
