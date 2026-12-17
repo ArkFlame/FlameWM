@@ -132,6 +132,7 @@ impl ExplorerApp {
             remote_download_gen: 0,
             host_key_probe_gen: 0,
             size_gen: 0,
+            properties_request: 0,
             remote_recent: prefs::load_recent(&prefs::config_dir()),
             deferred_transfer: None,
         };

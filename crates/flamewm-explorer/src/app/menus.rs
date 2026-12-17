@@ -553,13 +553,16 @@ impl ExplorerApp {
         // Metadata and the symlink target are syscalls that can block on a stale network mount.
         // When the event channel exists the read runs on a worker and the dialog opens on arrival;
         // before that (startup, tests) it reads synchronously.
+        // A newer request supersedes every read still in flight, including a sync one below.
+        self.properties_request = self.properties_request.wrapping_add(1);
+        let request = self.properties_request;
         if let Some((tx, wake)) = self.events.as_ref()
             && let Ok(mut wake) = wake.try_clone()
         {
             let tx = tx.clone();
             aux_pool().submit(move || {
                 let result = properties::read(&path).map_err(|e| e.to_string());
-                if tx.send(WorkerResult::Properties(result)).is_ok() {
+                if tx.send(WorkerResult::Properties(request, result)).is_ok() {
                     let _ = wake.write_all(&[1]);
                 }
             });

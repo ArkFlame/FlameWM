@@ -1891,7 +1891,9 @@ impl ExplorerApp {
             // drop that dialog's pending action or prompt. Drop the stale
             // Ok like `transfer_checked` drops its stale answer; the Err
             // arm only sets the status line and cannot clobber anything.
-            WorkerResult::Properties(result) => match result {
+            // A read of a superseded request is dropped first: the newest request owns the dialog.
+            WorkerResult::Properties(request, _) if request != self.properties_request => {}
+            WorkerResult::Properties(_, result) => match result {
                 Ok(_) if self.dialog.is_some() => {
                     self.model.status =
                         "Properties cancelled: another operation started first".into();

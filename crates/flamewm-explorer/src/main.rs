@@ -589,7 +589,8 @@ enum WorkerResult {
         list: Vec<Place>,
     },
     /// Metadata read for the Properties dialog on a worker (`stat/read_link` off the UI thread).
-    Properties(Result<properties::Properties, String>),
+    /// The first field is the `properties_request` of the read; a result of an older request is dropped.
+    Properties(u64, Result<properties::Properties, String>),
     /// Bounded Quick Look text for the preview panel; `generation` rejects a superseded read.
     PreviewReady {
         generation: u64,
@@ -990,6 +991,9 @@ struct ExplorerApp {
     /// cancels further walking, but a result may already be queued) cannot
     /// fill a reopened dialog.
     size_gen: u64,
+    /// Bumped by every `open_properties`. A metadata read that lands after a newer request (slow
+    /// mount first, fast file second) is dropped by this value; the newest request opens the dialog.
+    properties_request: u64,
     /// Recently visited remote URLs (no secrets), newest first, persisted in explorer.toml.
     remote_recent: Vec<String>,
 }
