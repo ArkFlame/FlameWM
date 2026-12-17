@@ -34,3 +34,6 @@ Residual risks: settings adopt relies on `adopt_settings` refusing older revisio
 
 ## STATE: PAUSED on providers (not complete)
 All free tiers unavailable at the time of writing: tier 1 weekly quota until 2026-12-22T12:03Z, tier 2 and tier 3 availability probes fail. HEAD is this docs commit's successor; 16 V33 commits are local and unpushed (push blocked by the fmt + Python guard hook). Resume: `git log --oneline -n 20`, re-probe tier 2 and 3 with a trivial delegate_task, then launch writers for the queue: Explorer F1 option A (`lib.rs`, `app/input.rs`, `workers.rs`), GPU text family + mask cache (`app/render/gpu.rs`, `xft/backend_mask.rs`), widget tick gating, wm-wayland move paint scoping and strut cache, wm-x11 workspace-switch re-scout.
+
+## Decision: Explorer F1 option A -> NO_CHANGE
+Parent re-read `app/input.rs:1608-1621` and `lib.rs:399-413`: the unchanged-listing fast path already pays one `is_sorted_by` plus `listing_unchanged` and returns; the second sort check in `apply_refresh` runs only when the listing changed, where the merge and the eager fact fill dominate. A worker-tagged sort would add a field across `workers.rs`/`input.rs`/`lib.rs` for one saved adjacent-pair pass. Removed from the queue.
