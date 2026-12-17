@@ -112,7 +112,10 @@ impl ApplicationSettings {
             return Err(invalid("command has no program name"));
         }
         let id = format!("{slug}.desktop");
-        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={command}\n");
+        // The user may quote words themselves (`sh -c "echo hi"`), so the text is kept as typed;
+        // only a literal `%` is doubled, because the launcher reads a lone one as a field code.
+        let exec = command.replace('%', "%%");
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
         self.add_startup(&id, &text)?;
         Ok(id)
     }
@@ -345,6 +348,26 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::AlreadyExists
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn literal_percent_in_a_command_is_doubled_and_user_quoting_is_kept() {
+        let (root, settings) = roots("exec-percent");
+        let id = settings.add_command_startup("echo 50%").unwrap();
+        let text = fs::read_to_string(settings.config_dirs[0].join("autostart").join(&id)).unwrap();
+        let exec = value(&text, "Desktop Entry", "Exec").unwrap();
+        assert_eq!(exec, "echo 50%%");
+        assert_eq!(
+            flamewm_applications::tokenize_exec(exec).unwrap(),
+            vec!["echo".to_owned(), "50%%".to_owned()]
+        );
+        let id = settings.add_command_startup("sh -c \"echo hi\"").unwrap();
+        let text = fs::read_to_string(settings.config_dirs[0].join("autostart").join(&id)).unwrap();
+        let exec = value(&text, "Desktop Entry", "Exec").unwrap();
+        assert_eq!(
+            flamewm_applications::tokenize_exec(exec).unwrap(),
+            vec!["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()]
         );
         fs::remove_dir_all(root).unwrap();
     }
