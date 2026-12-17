@@ -113,6 +113,11 @@ pub(crate) fn unique_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
 pub(super) fn theme_dir(root: &Path, theme: &str) -> Option<PathBuf> {
     #[cfg(test)]
     THEME_DIR_CALLS.with(|c| c.set(c.get() + 1));
+    // A theme is one directory name. An absolute or parent-relative name would make `join` escape the
+    // icon root (`/` discards it) and turn the index walk into a scan of an arbitrary tree.
+    if theme.is_empty() || theme.contains(['/', '\\']) || matches!(theme, "." | "..") {
+        return None;
+    }
     let exact = root.join(theme);
     if exact.is_dir() {
         return Some(exact);
