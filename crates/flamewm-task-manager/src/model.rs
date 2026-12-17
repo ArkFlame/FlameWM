@@ -650,17 +650,25 @@ impl Sampler {
         assign_depths(&mut result.processes);
         hot_pids_into(&mut self.hot, &mut self.ranked, &result.processes);
         result.tasks = result.processes.len();
-        if let Some((prev_rx, prev_tx, at)) = self.prev_net {
-            let seconds = sampled.duration_since(at).as_secs_f64();
-            if seconds > 0.0 {
-                result.net_rx = rx.saturating_sub(prev_rx) as f64 / seconds;
-                result.net_tx = tx.saturating_sub(prev_tx) as f64 / seconds;
+        // A failed or non-UTF-8 read yields (0, 0), and a counter that restarts from zero would be
+        // diffed against the old sum: both would write a false baseline and make the next good
+        // sample a spike of the whole accumulated total. Keep the old baseline instead; the same
+        // goes for the CPU counters, whose failed read has `total == 0`.
+        if rx != 0 || tx != 0 {
+            if let Some((prev_rx, prev_tx, at)) = self.prev_net {
+                let seconds = sampled.duration_since(at).as_secs_f64();
+                if seconds > 0.0 {
+                    result.net_rx = rx.saturating_sub(prev_rx) as f64 / seconds;
+                    result.net_tx = tx.saturating_sub(prev_tx) as f64 / seconds;
+                }
             }
+            self.prev_net = Some((rx, tx, sampled));
         }
-        self.prev_net = Some((rx, tx, sampled));
-        self.prev_global = Some(now);
-        // Hand the fresh counters to `prev_cores` and keep the old buffer as next sample's scratch.
-        std::mem::swap(&mut self.prev_cores, &mut self.cores);
+        if now.total != 0 {
+            self.prev_global = Some(now);
+            // Hand the fresh counters to `prev_cores` and keep the old buffer as next sample's scratch.
+            std::mem::swap(&mut self.prev_cores, &mut self.cores);
+        }
         result
     }
 
