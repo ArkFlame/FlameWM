@@ -541,7 +541,7 @@ impl NodeKey {
             && self.rect == node_rect(layout, index)
             && self.content == layout.content_extent(index)
             && self.text == document.text_for(index)
-            && self.family == document.text_family_for(index).cloned()
+            && self.family.as_ref() == document.text_family_for(index)
             && self.text_shadow == document.ui_text_shadow()
             && self.progress == document.progress_fill(index)
     }
