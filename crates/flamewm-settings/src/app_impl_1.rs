@@ -709,6 +709,23 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
+    /// Adopts the complete settings snapshot a bus signal carried. `adopt_settings` refuses a
+    /// snapshot older than the cache, so a live drag preview is never regressed; an equal
+    /// snapshot still settles when the document has not projected it yet.
+    pub(crate) fn adopt_settings_signal(
+        &mut self,
+        snapshot: flamewm_api::settings::SettingsSnapshot,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        let unchanged = self.client.settings().is_some_and(|current| {
+            *current == snapshot && self.settled_settings.as_ref() == Some(current)
+        });
+        if self.client.adopt_settings(snapshot) && !unchanged && !self.is_obscured() {
+            self.settle(document)?;
+        }
+        Ok(())
+    }
+
     /// Stops the writer and applies every unacknowledged value synchronously, in arrival order.
     /// The authoritative revision is read first, because the writer may have landed writes the
     /// cache has not seen.

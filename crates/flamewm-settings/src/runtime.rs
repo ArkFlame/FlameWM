@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use flamewm_control_wire::ControlSignal;
 use flamewm_settings_core::ControlTransport;
 use flamewm_ui_x11::{
     UiControllerEvent, UiDocumentAccess, UiWakeDrain, UiWindowRole,
@@ -167,6 +168,14 @@ fn apply_wake<T: ControlTransport>(
                     defer_scope(deferred, scope);
                     Ok(())
                 }
+                // The settings signal carries the complete snapshot, so adopt it and settle
+                // once instead of spending a GetSettings round trip to read the same data back.
+                Some(SettingsScope::Settings) => match signal {
+                    ControlSignal::SettingsSnapshotChanged { snapshot } => {
+                        application.adopt_settings_signal(snapshot, document)
+                    }
+                    _ => application.reproject(SettingsScope::Settings, document),
+                },
                 Some(scope) => application.reproject(scope, document),
                 None => Ok(()),
             }
