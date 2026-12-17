@@ -361,7 +361,8 @@ impl PowerProvider {
                 self.pump = None;
                 self.request = RequestState::Idle;
                 self.mark_unavailable();
-                return Err(error);
+                eprintln!("flamewm: UPower bus read failed, power data unavailable: {error}");
+                return Ok(0);
             }
         };
         for event in events {

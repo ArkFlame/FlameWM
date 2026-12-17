@@ -234,20 +234,20 @@ impl LinuxIntegrationRuntime {
         }
     }
 
-    /// Time until the next lazy reconnect attempt (MPRIS or `NetworkManager`);
-    /// `None` while both are connected. The WM arms this as a reactor wake so
+    /// Time until the next lazy reconnect attempt (MPRIS, `NetworkManager` or `PowerProfiles`);
+    /// `None` while all are connected. The WM arms this as a reactor wake so
     /// an idle session picks up a bus that appears later -- including a
     /// `NetworkManager` slot whose dormant fd never fires on its own.
     #[must_use]
     pub fn next_retry_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
-        match (
+        [
             self.mpris.next_retry_in(now),
             self.network_manager.next_retry_in(now),
-        ) {
-            (Some(mpris), Some(network)) => Some(mpris.min(network)),
-            (Some(delay), None) | (None, Some(delay)) => Some(delay),
-            (None, None) => None,
-        }
+            self.power_profiles.next_retry_in(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Runs the MPRIS reconnect when its armed deadline has passed. Returns `true` when a session
@@ -268,7 +268,9 @@ impl LinuxIntegrationRuntime {
         let network_recovered = !network_was_connected && self.network_manager.provider().is_some();
         let network_changed = self.network_manager.reconcile()?;
         let media_changed = self.mpris.reconcile();
-        Ok(network_changed || network_recovered || media_changed)
+        // A dropped system-bus connection is retried here: the dormant fd never wakes the loop.
+        let profiles_recovered = self.power_profiles.retry_if_due(std::time::Instant::now());
+        Ok(network_changed || network_recovered || media_changed || profiles_recovered)
     }
 
     #[must_use]

@@ -566,13 +566,24 @@ impl PowerProfilesProvider {
             return Ok(0);
         };
         let mut events = Vec::new();
-        let count = pump.on_ready(|message| {
+        let count = match pump.on_ready(|message| {
             if let Some(event) = parse_message(message) {
                 events.push(event);
                 return MessageDisposition::Handled;
             }
             MessageDisposition::Unhandled
-        })?;
+        }) {
+            Ok(count) => count,
+            Err(error) => {
+                // A dead bus stays readable forever and an Err would end the WM turn: drop the pump
+                // (the watch falls back to the dormant fd), publish unavailable and retry with backoff.
+                self.pump = None;
+                self.mark_unavailable();
+                self.schedule_retry(Instant::now());
+                eprintln!("flamewm: PowerProfiles bus read failed, retrying later: {error}");
+                return Ok(0);
+            }
+        };
         for event in events {
             match event {
                 Event::Reply {

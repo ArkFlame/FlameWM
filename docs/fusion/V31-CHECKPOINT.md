@@ -482,3 +482,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 63
 - X11 `read_net_wm_state` reads at most 64 atoms instead of `u32::MAX` longs (the property is re-read on every `_NET_WM_STATE` notify and cached per window); s174 cap.2 fix 1. The line at `events.rs:1099` (`u32::MAX`) is a different property and was not touched.
 - Queue s174: closing the active X11 window leaves `active=None`, root `_NET_ACTIVE_WINDOW=0` and X focus at `PointerRoot`, with no MRU fallback unless focus-follows-mouse is on (`manage.rs:931-933`; predicate exists at `monitor_actions.rs:74-84`). Behavioral change, needs a product call; a batch-boundary `refocus_pending` is the cheaper shape.
+
+### Cohort 64
+- CORRECTION to cohort 61: a provider `Err` becomes `provider_error`, which `runtime/mod.rs:585` turns into a hard turn error that ends the session, so my UPower fix returned `Err` after dropping the pump and would have terminated the WM on a bus restart. `PowerProvider::on_ready` now logs once and returns `Ok(0)` after dropping the pump. s175 found this.
+- `PowerProfilesProvider::on_ready` had the same `?` shape; it now drops the pump, marks unavailable, `schedule_retry`s and returns `Ok(0)`; `LinuxIntegrationRuntime::next_retry_in` and `reconcile` now drive the PowerProfiles retry (the x11 wake slot at `runtime/mod.rs:806-812` is source-agnostic, so no WM change).
+- Queue s175: UPower has no retry/backoff at all after the drop (design in `mxqu2d5u-4964dc`: `failures`/`retry_at` fields, `retry_delay` from `mpris.rs:46-48`, retry in `reconcile`); other providers (NM, MPRIS, Bluetooth) should be audited for the same `?`-on-pump-error session-fatal shape.
