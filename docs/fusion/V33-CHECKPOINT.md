@@ -62,3 +62,13 @@ CORRECTION to the previous decision: the desktop DOES have the signal. `widgets/
 
 ## Deferred: Start category-rail hover partial projection (parent read)
 Not implemented. The hover/open path (`app/control.rs:325-352`, `start_view.rs` delta-painted caches `painted_start_category`, `start_session_painted`, `invalidate_start_paint_after_err`) is a stateful paint-skip protocol; a source-only change cannot be validated and a wrong guess leaves stale flyout pixels. Revisit in the first test-enabled phase with a golden or live frame check, using `project_open_category_fill` as the owner.
+
+## Cohort 4 (tier 4 native Explore scouts, read-only; parent implemented and reviewed)
+Landed (local, unpushed, SOURCE-REVIEWED, UNBUILT, UNTESTED): `c43350305` terminal: `apply_session_event` no longer calls `search.refresh` per Output event (up to 32 per 256 KiB dispatch, each a full scrollback scan with the find bar open; V31:218). Audit: every production reader of `search.matches` (`draw_find` via `refresh_focused_search` at `overlay.rs:247`, find navigation `keyboard.rs:353/368/385`, tab changes `tabs.rs:347/386/652/688`) refreshes first, and the cache keys on generation, line count, query and case, so the scan now runs at most once per drawn frame. No test depends on the eager rescan.
+Residual: the per-frame scan during a flood is still O(scrollback); an incremental scan (appended lines adjusted by `scrollback_drops`) stays queued.
+
+Queued, test-phase work (need a build and/or live frame to validate safely):
+- terminal F1: `view.rs:516` `Row::from(runs[..n].to_vec())` deep-clones each rebuilt row's run Strings (comments at view.rs:170,287 claim otherwise); measure the bench `run_text_strings` counter first. F2: split-pane `compose_row`/`place_runs` clone neighbour panes' runs (`app/grid.rs:92-140,324`).
+- notification host F1: a same-id update re-projects the whole toast incl. icon re-upload (`notification_host.rs:1260-1303`); F2: no decode cache for repeated `image-data`/`image-path` (`notifications/image.rs:235-241`); F3: history change rebuilds the whole centre (`:1041`); F4: RGBA clones on click/dirty wake (`:614,:1253`). All bounded by 64 toasts, 48 px icons, 1 MiB decodes; no idle redraw found.
+- Explorer UI-thread I/O: `apply_mode` chmod+stat (`app/menus.rs:624`), Trash `restore` `create_dir_all` (`trash.rs:162`), convert format probe (`app/convert.rs:17-30`), per-name 250 ms probes in `app/transfers.rs:420-447` and `app/address_bar.rs:19-21`. Each needs a worker-result variant with ordering/in-flight guards; the 250 ms `open()` probe stays where it is.
+- Unverified raw `std::fs` reachability: `mime.rs:670/918`, `jobs.rs:292/326`, `access.rs:243`.
