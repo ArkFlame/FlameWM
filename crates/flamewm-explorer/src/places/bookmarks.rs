@@ -37,18 +37,11 @@ pub fn sanitize_label(raw: &str) -> String {
 /// Encodes an absolute path as a `file://` URI, percent-encoding everything outside the unreserved set.
 #[must_use]
 pub fn file_uri(path: &Path) -> String {
-    let escaped: String = path
-        .to_string_lossy()
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    format!("file://{escaped}")
+    use std::os::unix::ffi::OsStrExt;
+    format!(
+        "file://{}",
+        flamewm_api::uri::percent_encode_path(path.as_os_str().as_bytes())
+    )
 }
 
 fn decode_file_uri(raw: &str) -> Option<PathBuf> {

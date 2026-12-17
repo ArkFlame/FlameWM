@@ -1,4 +1,4 @@
-//! Percent-decoding shared by `file://` URI and URI-list parsers.
+//! Percent codec shared by `file://` URI and URI-list parsers.
 
 /// Decodes `%XX` escapes byte by byte.
 ///
@@ -21,6 +21,26 @@ pub fn percent_decode_bytes(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(decoded)
+}
+
+/// Encodes `bytes` as a `file://` URI path.
+///
+/// ASCII alphanumerics and `/ - _ . ~` stay literal; every other byte becomes `%XX` with uppercase
+/// hex. The result is byte-preserving, so non-UTF-8 paths survive the round trip.
+#[must_use]
+pub fn percent_encode_path(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
 }
 
 fn hex_value(byte: u8) -> Option<u8> {

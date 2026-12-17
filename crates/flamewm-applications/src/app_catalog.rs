@@ -851,22 +851,6 @@ fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     flamewm_api::uri::percent_decode_bytes(bytes)
 }
 
-/// URI-encodes a path: unreserved bytes and `/` stay literal, everything else is `%XX`.
-fn percent_encode_path(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push('%');
-            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-    }
-    encoded
-}
-
 /// The local path named by `uri`, only for an unambiguous empty-host `file://` URI whose decoded
 /// bytes re-encode to exactly `uri`. Anything else returns `None` and keeps the URI verbatim.
 fn decode_file_uri(uri: &str) -> Option<PathBuf> {
@@ -874,7 +858,7 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     let path = uri.strip_prefix("file://")?.strip_prefix('/')?;
     let encoded = format!("/{path}");
     let bytes = percent_decode(encoded.as_bytes())?;
-    if bytes.contains(&0) || percent_encode_path(&bytes) != encoded {
+    if bytes.contains(&0) || flamewm_api::uri::percent_encode_path(&bytes) != encoded {
         return None;
     }
     Some(PathBuf::from(OsString::from_vec(bytes)))

@@ -303,17 +303,7 @@ fn info_path_for(path: &Path, location: &TrashLocation) -> FlameResult<PathBuf> 
 
 #[must_use]
 pub fn percent_encode_path(path: &Path) -> String {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    for byte in bytes {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(*byte));
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        }
-    }
-    out
+    flamewm_api::uri::percent_encode_path(path.as_os_str().as_encoded_bytes())
 }
 
 #[must_use]

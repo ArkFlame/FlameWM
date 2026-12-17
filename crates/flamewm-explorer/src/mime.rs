@@ -804,16 +804,10 @@ pub fn discover(
 /// The normal %f/%F case continues to receive the literal path.
 pub fn local_file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    let mut encoded = String::from("file://");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(&mut encoded, "%{byte:02X}");
-        }
-    }
-    encoded
+    format!(
+        "file://{}",
+        flamewm_api::uri::percent_encode_path(path.as_os_str().as_bytes())
+    )
 }
 
 /// Reports whether an Exec line has a real file field code, and whether any such code needs a URI.

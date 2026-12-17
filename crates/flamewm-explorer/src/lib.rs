@@ -1156,7 +1156,7 @@ pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let base=config_base(home).ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"no home directory or absolute XDG_CONFIG_HOME"))?;
     let dest=base.join("gtk-3.0/bookmarks");
-    let escaped=path.as_os_str().as_bytes().iter().copied().map(|b|if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();
+    let escaped=flamewm_api::uri::percent_encode_path(path.as_os_str().as_bytes());
     let uri=format!("file://{escaped}");
     let current=fs::read_to_string(&dest).unwrap_or_default();
     if current.lines().any(|line|line.split_whitespace().next()==Some(uri.as_str())) {return Ok(());}
