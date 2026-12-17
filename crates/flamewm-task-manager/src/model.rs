@@ -718,14 +718,20 @@ impl Sampler {
         // Same PID and start time as the previous sample: the delta is meaningful. PID reuse
         // changes the start time, so a recycled PID never inherits the old CPU counter.
         let known = cached.seen != 0 && cached.start == task.start;
-        if known {
+        // An unreadable or non-advancing `/proc/stat` total (an open error reads as 0) must not
+        // become the baseline: the next sample would divide by the whole uptime and read ~0 %.
+        // The old baseline stays, so the next good sample spans both intervals.
+        let advanced = total > cached.read_total;
+        if known && advanced {
             task.cpu = cpu_percent(
                 task.ticks.saturating_sub(cached.ticks),
                 total.saturating_sub(cached.read_total),
                 cpu_count,
             );
         }
-        cached.read_total = total;
+        if advanced || !known {
+            cached.read_total = total;
+        }
         // `start` is the kernel starttime and the stat inode mtime is stamped at task creation:
         // together they say whether a pid is still the same process. Probe the mtime on first
         // sight or at the hard deadline only: one `stat` replaces the `status` + `cmdline`
@@ -808,7 +814,9 @@ impl Sampler {
             cached.name.clone_from(&task.name);
         }
         cached.start = task.start;
-        cached.ticks = task.ticks;
+        if advanced || !known {
+            cached.ticks = task.ticks;
+        }
         cached.seen = tick;
         task.user.clone_from(&cached.user);
         task.command.clone_from(&cached.command);
