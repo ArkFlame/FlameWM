@@ -197,7 +197,15 @@ impl SessionRegistry {
     }
 
     pub(super) fn publish(&self, assignments: &[String]) -> std::io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        // Private to the user even when `XDG_RUNTIME_DIR` is looser than the spec's 0700: activation
+        // values carry DISPLAY, XAUTHORITY and bus addresses.
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.dir)?;
+        }
         let temporary = self.dir.join(format!("{}.tmp", self.pid));
         // The start time lets a later session tell this process from a later reuse of its pid.
         let mut text = proc_starttime(self.pid)
@@ -207,7 +215,20 @@ impl SessionRegistry {
             text.push_str(assignment);
             text.push('\n');
         }
-        fs::write(&temporary, text)?;
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            // O_NOFOLLOW: a symlink planted at the predictable temporary name is refused, not
+            // written through.
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&temporary)?;
+            file.write_all(text.as_bytes())?;
+        }
         fs::rename(&temporary, self.own_file())
     }
 
