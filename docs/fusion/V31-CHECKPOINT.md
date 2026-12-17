@@ -427,3 +427,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 52
 - `desktop-core/paste.rs` `copy_tree(.., sync)`: the cross-device move fsyncs every copied file before parking and unlinking the source (explorer `jobs.rs` already did); plain copy unchanged. Directory fsync and the hidden `.flamewm-moving-*` orphan (kill between park and publish) remain.
 - Queue (s157 `mxqt08q8-ee5137`): per-mount Trash writes a mount-relative `Path=` (spec-correct) but the explorer lists only `$XDG_DATA_HOME/Trash`, restore rejects relative paths and Empty Trash only handles home: trashing on another drive is unrecoverable from the UI (feature-sized: list per-mount trash, resolve relative `Path` against the mount top, empty per mount); copies and cross-device moves do not preserve mtime (`jobs.rs:411-414`, `paste.rs`), no fchown.
+
+### Cohort 53
+- `90579199a` explorer copy/cross-device move keep source mtime for files and directories (best effort, no fchown).
+- shell `runtime/state.rs` `mark_signal`: `ControlSignal::SessionLocked` queues `ShellControl::CloseStart` (same close_transients transaction), so Start/context menus/popups no longer stay mapped over an externally locked session. Source: s159 `mxqt30md-8304aa` capsule 3.
+- Queue (s159): a context menu for a task/window that vanished stays open (needs identity check against `snapshot.panels.tasks`); `wheel_start_list` clears the keyboard highlight when the list cannot scroll (minor); Start search first-char focus path and focus restore on Start close are outside the shell crate and unverified.
