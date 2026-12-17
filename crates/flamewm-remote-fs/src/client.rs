@@ -860,6 +860,11 @@ fn download_job(
     drop(file);
     match result {
         Ok(()) => {
+            // The part file was created with the default mode; a download over an existing file
+            // must not widen it (a 0600 file would come back 0644).
+            if let Ok(existing) = std::fs::metadata(local) {
+                let _ = std::fs::set_permissions(&part, existing.permissions());
+            }
             std::fs::rename(&part, local)?;
             Ok(done)
         }
@@ -1097,7 +1102,14 @@ fn trust_host_key(prompt: &HostKeyPrompt) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
         ensure_private_dir(dir)?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    // A missing file is an empty list; any other read failure (non-UTF-8 bytes, permissions) must
+    // not read as "no entries", or the changed-key guard below would be skipped and a conflicting
+    // key appended.
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
     if existing
         .lines()
         .any(|l| l.trim() == prompt.known_hosts_line.trim())

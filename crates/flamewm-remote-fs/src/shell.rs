@@ -89,17 +89,22 @@ pub fn cat(path: &str) -> String {
 }
 
 /// Stream stdin into `tmp`. The move over `dst` is a separate command ([`commit_atomic`]) so a
-/// cancel between the two phases can never commit a partial file.
+/// cancel between the two phases can never commit a partial file. `umask 077` keeps the partial
+/// file private while it is being written.
 #[must_use]
 pub fn stream_to(tmp: &str) -> String {
-    format!("LC_ALL=C cat > {}", path_arg(tmp))
+    format!("umask 077; LC_ALL=C cat > {}", path_arg(tmp))
 }
 
-/// Move a fully streamed `tmp` over `dst`.
+/// Move a fully streamed `tmp` over `dst`. The temporary file is created private, so before the
+/// move it takes the mode of the file it replaces (a `0600` key stays `0600`), or the normal
+/// umask-filtered default for a new file (`chmod +rw` honours the umask).
 #[must_use]
 pub fn commit_atomic(tmp: &str, dst: &str) -> String {
     let (t, d) = (path_arg(tmp), path_arg(dst));
-    format!("LC_ALL=C mv -f -- {t} {d}")
+    format!(
+        "if [ -e {d} ]; then chmod --reference {d} -- {t}; else chmod +rw -- {t}; fi 2>/dev/null; LC_ALL=C mv -f -- {t} {d}"
+    )
 }
 
 #[cfg(test)]
