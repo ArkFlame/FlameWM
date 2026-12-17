@@ -507,6 +507,10 @@ pub fn render_thumbnail_while(key: &ThumbKey, wanted: &mut impl FnMut() -> bool)
         };
         return thumbnail_from_file(file, icon_format, wanted);
     }
+    // Checked before the open and header read too: a row scrolled away while queued costs nothing.
+    if !wanted() {
+        return ThumbRender::Cancelled;
+    }
     let Some(file) = open_source(&key.path) else {
         return ThumbRender::None;
     };
