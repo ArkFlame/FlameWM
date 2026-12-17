@@ -36,6 +36,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 }
 
+/// Retained stdout ceiling for the GPU probe. The reader keeps draining past it (discarding),
+/// so only retention is bounded and the child never blocks on a full pipe.
+const MAX_PROBE_BYTES: usize = 64 * 1024;
+
 /// Runs `flamewm-render-x11 --gpu-probe` next to this binary (PATH as fallback) and returns
 /// the note line. The child owns every GL load; a hung driver is killed after 10 seconds.
 pub(crate) fn run_probe_child() -> String {
@@ -57,6 +61,27 @@ pub(crate) fn run_probe_child() -> String {
     let Ok(mut child) = spawned else {
         return "GPU check: flamewm-render-x11 could not be started".to_owned();
     };
+    // Drain the pipe on a reader thread while waiting: polling for exit first can deadlock
+    // once the probe writes more than the pipe buffer.
+    let mut reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        // Keep reading past the ceiling (discarding) so the child can
+                        // exit promptly; only retention is bounded.
+                        let keep = read.min(MAX_PROBE_BYTES - bytes.len());
+                        bytes.extend_from_slice(&chunk[..keep]);
+                    }
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8(bytes).unwrap_or_default()
+        })
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     // Exponential backoff from 5 ms to 50 ms: a fast probe exits quickly, a slow one is polled cheaply.
     let mut pause = Duration::from_millis(5);
@@ -70,14 +95,14 @@ pub(crate) fn run_probe_child() -> String {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(reader) = reader.take() {
+                    let _ = reader.join();
+                }
                 return "GPU check: timed out after 10 s".to_owned();
             }
         }
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
-    }
+    let out = reader.map_or_else(String::new, |reader| reader.join().unwrap_or_default());
     format!("GPU check: {}", out.trim())
 }
 
