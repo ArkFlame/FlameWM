@@ -7,6 +7,9 @@ use crate::keys::Shortcut;
 use flamewm_ui_x11::UiKeyEvent;
 use flamewm_ui_x11::UiKeyPhase;
 
+/// Longest find-bar query kept; the same bound as the Finder and Explorer search boxes.
+const FIND_QUERY_MAX_CHARS: usize = 256;
+
 impl App {
     pub(super) fn app_cursor(&self) -> bool {
         self.focused_pane()
@@ -318,7 +321,15 @@ impl App {
             }),
             _ => {
                 if let Some(text) = text {
-                    self.find_edit(|query| query.push_str(text));
+                    // Every key re-collects the needle and redraws the whole query, so a pasted
+                    // megabyte is cut at the cap on a character boundary.
+                    self.find_edit(|query| {
+                        let room = FIND_QUERY_MAX_CHARS.saturating_sub(query.chars().count());
+                        match text.char_indices().nth(room) {
+                            Some((end, _)) => query.push_str(&text[..end]),
+                            None => query.push_str(text),
+                        }
+                    });
                 }
             }
         }
