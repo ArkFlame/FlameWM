@@ -550,3 +550,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 
 ### Cohort 80
 - No source change. s193 (`mxqup9h7-9d52ec`) queue, both latent (no shipped stylesheet triggers them; `rg` of `ui/` finds `%` sizes only in `ui/lock/lock.css:4-15`, outside any scroller): (1) `%` sizes inside an `overflow` container resolve against the `f32::MAX/1024` scroll probe (`render-core/layout/engine.rs:205-212`, `layout.rs:449-464`), so content extent becomes ~1.7e35 and thumb dragging dies; fix 1 = carry definiteness (`Length::resolve(Option<f32>)`), fix 2 = probe with 0.0. (2) `parse_px` accepts negative padding/gap/border widths (`compile/values.rs:30-63`, `declarations.rs:92-106`) and inverts the layout math (`engine.rs:142-144`). Layout snapshot tests would change either way.
+
+### Cohort 81
+- Explorer Trash: `parse_trashinfo` decodes `Path=` byte-faithfully into an `OsString` instead of through `String::from_utf8`. A file with a non-UTF-8 name (legacy Latin-1 archive) was trashed with a raw-byte percent-encoded `Path=` (`desktop-core/trash.rs:305-317`), then dropped by `list` as unparseable: invisible, unrestorable, and skipped by Empty Trash. s195 cap.1 fix 1. `percent_decode` (String) is kept for the bookmarks caller (`places/bookmarks.rs:55`). Display of such an entry still goes through `to_string_lossy` where it already did.
+- Queue s195 cap.2: replace-paste/move records an undo entry that cannot restore what it replaced, and undo empties the destination (read `mxqur7jt-52d8e6`).

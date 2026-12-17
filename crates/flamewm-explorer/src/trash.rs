@@ -2,6 +2,7 @@
 //! Emptying reuses `flamewm_desktop_core::trash::Trash::empty`; this module owns listing and restore.
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 pub const MAX_TRASH_ENTRIES: usize = 10_000;
@@ -57,7 +58,9 @@ pub fn parse_trashinfo(text: &str) -> Option<(PathBuf, String)> {
             continue;
         }
         if let Some(value) = line.strip_prefix("Path=") {
-            path = percent_decode(value.trim());
+            // Byte-faithful: a name that is not UTF-8 (legacy Latin-1 archive) must stay listed and
+            // restorable instead of vanishing from the Trash view.
+            path = flamewm_api::uri::percent_decode_bytes(value.trim().as_bytes());
         } else if let Some(value) = line.strip_prefix("DeletionDate=") {
             date = value
                 .trim()
@@ -67,8 +70,8 @@ pub fn parse_trashinfo(text: &str) -> Option<(PathBuf, String)> {
                 .collect();
         }
     }
-    let path = path.filter(|p| !p.is_empty() && p.contains('/') && !p.contains('\0'))?;
-    Some((PathBuf::from(path), date))
+    let path = path.filter(|p| !p.is_empty() && p.contains(&b'/') && !p.contains(&0))?;
+    Some((PathBuf::from(std::ffi::OsString::from_vec(path)), date))
 }
 
 /// Lists trash entries for a trash base directory (the one containing `files/` and `info/`).
