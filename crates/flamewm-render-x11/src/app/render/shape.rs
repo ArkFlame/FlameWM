@@ -225,8 +225,13 @@ impl X11App {
         let band = crate::panel_band::band_rect(edge, self.width, self.height, thickness);
         let entries = crate::panel_band::entry_rects(self.layout.as_ref(), document);
         let spans = crate::panel_band::input_spans(edge, self.width, self.height, band, &entries);
+        // Identical spans leave the server-side input region unchanged; skip the XShape request.
+        if !shape_needs_apply(&self.input_applied, self.window, &spans) {
+            return;
+        }
         // SAFETY: the window is live on the bridge's display for the app's lifetime.
         if let Err(error) = unsafe { bridge.apply_input_mask(self.window, &spans) } {
+            self.input_applied.set(None);
             eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
         }
     }

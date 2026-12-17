@@ -113,6 +113,8 @@ fn apply_panel_shape(
     if let Err(error) = unsafe { bridge.apply_input_mask(instance.app.window, &input) } {
         eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
     }
+    // This is a separate writer of the input shape: invalidate the skip latch.
+    instance.app.input_applied.set(None);
 }
 
 /// Input spans covering the whole `w` x `h` window: the input shape of a window that is no longer
@@ -284,6 +286,8 @@ impl SurfaceController {
                     eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
                 }
             }
+            // This is a separate writer of the input shape: invalidate the skip latch.
+            instance.app.input_applied.set(None);
             apply_dock_mask(instance, w, h, dock_resize_mask_plan(instance.dock_radius));
         }
         unsafe { XFlush(display) };

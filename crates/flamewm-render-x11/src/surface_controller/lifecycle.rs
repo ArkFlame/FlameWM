@@ -117,7 +117,10 @@ impl SurfaceController {
         if input == SurfaceInputMode::PassThrough {
             if let Some(bridge) = instance.app.xshape.as_ref() {
                 // Empty input region: pointer falls through the surface.
-                if let Err(error) = unsafe { bridge.apply_input_mask(window, &[]) } {
+                let applied = unsafe { bridge.apply_input_mask(window, &[]) };
+                // This is a separate writer of the input shape: invalidate the skip latch.
+                instance.app.input_applied.set(None);
+                if let Err(error) = applied {
                     mark_x_error_seen();
                     return Err(error);
                 }
@@ -174,6 +177,7 @@ impl SurfaceController {
         let instance = self.instance_mut(id)?;
         instance.app.shape_override = spans;
         instance.app.shape_applied.set(None);
+        instance.app.input_applied.set(None);
         instance.app.mark_full();
         instance.document.mark_dirty(SurfaceDamage::Full);
         Ok(())

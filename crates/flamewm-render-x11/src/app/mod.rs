@@ -394,6 +394,9 @@ pub(crate) struct X11App {
     pub(crate) cached_layout_active: Option<u32>,
     /// Hash of the bounding-shape spans last applied to `window` (None = unknown/clipped).
     pub(crate) shape_applied: std::cell::Cell<Option<u64>>,
+    /// Hash of the input-shape spans last applied to `window` (None = unknown). Any other writer
+    /// of the window's input shape resets it so a stale hash can never skip a required apply.
+    pub(crate) input_applied: std::cell::Cell<Option<u64>>,
     /// Fixed dock/ring shape applied to this window. A paint does not change its geometry;
     /// avoid rebuilding and sorting thousands of coverage spans on every unrelated repaint.
     pub(crate) static_shape_applied: std::cell::Cell<Option<render::StaticShapeKey>>,
@@ -956,6 +959,7 @@ impl X11App {
             cached_layout_focus: None,
             cached_layout_active: None,
             shape_applied: std::cell::Cell::new(None),
+            input_applied: std::cell::Cell::new(None),
             static_shape_applied: std::cell::Cell::new(None),
             coverage_mask: RefCell::new(CoverageMaskCache::default()),
             pending_damage: SurfaceDamage::Full,
