@@ -1,18 +1,25 @@
 //! Parent-facing supervisor for the standalone quick-control host.
 //!
 //! Owns a [`std::process::Child`], polls with `try_wait` only (never blocks),
-//! bounds restarts, reaps on poll (no zombies), and shuts down idempotently.
+//! bounds restarts, reaps on poll (no zombies), and shuts down idempotently
+//! without waiting on the host from the caller's thread.
 
 use std::{
     collections::{BTreeSet, VecDeque},
     io::Read,
     process::Child,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use super::protocol::{encode_command, Command, OpenRequest, OpenResult, OpenScope};
 use flamewm_weather::weather::{WeatherFeed, WeatherLocation};
 
 pub const DEFAULT_MAX_RESTARTS: u32 = 3;
+
+/// How long the no-thread fallback samples a killed host before dropping it.
+const REAP_FALLBACK_GRACE: Duration = Duration::from_millis(250);
+const REAP_FALLBACK_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Debug)]
 pub enum SupervisorError {
@@ -97,6 +104,45 @@ fn spawn_host(program: &str) -> Result<Child, SupervisorError> {
     set_stdin_nonblocking(&mut child)?;
     set_stdout_nonblocking(&mut child)?;
     Ok(child)
+}
+
+/// Reaps a killed host off the caller's thread.
+///
+/// `Child::wait` on the UI/teardown thread blocks forever for a host stuck in
+/// uninterruptible I/O, so the child moves to a detached thread instead. The
+/// child sits behind an `Arc<Mutex<_>>` so a failed spawn hands it back; then a
+/// short `try_wait` loop runs instead of the unbounded wait this path exists to
+/// avoid, and the handle is dropped unreaped if the host stays.
+fn reap_host(child: Child) {
+    let child = Arc::new(Mutex::new(Some(child)));
+    let thread_child = Arc::clone(&child);
+    // `Builder::spawn` reports OS thread failure as `Err` rather than panicking
+    // (unlike `thread::spawn`), so this stays safe inside `Drop` during unwind.
+    let spawned = std::thread::Builder::new()
+        .name("flamewm-quick-control-reap".into())
+        .spawn(move || {
+            let taken = thread_child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(mut child) = taken {
+                let _ = child.wait();
+            }
+        });
+    if spawned.is_err() {
+        // No thread could be started: sample briefly so a just-killed host is
+        // usually reaped, then drop the handle rather than block the caller.
+        let taken = child.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(mut child) = taken {
+            let deadline = Instant::now() + REAP_FALLBACK_GRACE;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(None) => std::thread::sleep(REAP_FALLBACK_POLL),
+                    _ => break,
+                }
+            }
+        }
+    }
 }
 
 /// Last weather location the shell published, preserving the three states an
@@ -365,14 +411,15 @@ impl QuickControlSupervisor {
         Ok(Some(status))
     }
 
-    /// Idempotent shutdown: best-effort Shutdown line + kill, then reap.
+    /// Idempotent shutdown: best-effort Shutdown line + kill, then reap on a
+    /// detached thread so the caller never waits on the host.
     /// Safe to call repeatedly or when never started.
     pub fn shutdown(&mut self) -> Result<(), SupervisorError> {
         self.shut_down = true;
         if let Some(mut child) = self.child.take() {
             let _ = self.send_to(&mut child, &Command::Shutdown);
             let _ = child.kill();
-            let _ = child.wait();
+            reap_host(child);
         }
         Ok(())
     }
