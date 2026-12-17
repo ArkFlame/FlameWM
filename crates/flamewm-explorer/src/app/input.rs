@@ -401,7 +401,10 @@ impl ExplorerApp {
 
     pub(crate) fn event(&mut self, e: &UiActionEvent) {
         self.event_action(e);
-        self.sync_preview();
+        // Hover never changes the selection, so it cannot move the preview target.
+        if e.phase != UiActionPhase::Hover {
+            self.sync_preview();
+        }
     }
 
     fn event_action(&mut self, e: &UiActionEvent) {
