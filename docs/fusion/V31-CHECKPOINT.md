@@ -418,3 +418,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 
 ### Cohort 50 (scout only)
 - s155 clipboard `mxqsx754-7590d4`: C1 (highest, queued) X11 keeper history (20 entries / 256 KiB) is never cleared on lock and has no clear API (`wm-x11/wm/event_loop.rs:80` spawns it and never talks to it; `ClipboardRequest::Clear` only has a Wayland consumer; Reserve can re-publish a pre-lock secret). Needs a keeper control channel (e.g. an atomic generation/clear flag passed to `spawn_keeper`) plus a lock hook in wm-x11. C2: history re-offers only the single captured mime plus aliases (promise vs bytes mismatch for non-text mimes). C3: a Delete before the in-flight list reply lands is overwritten by the stale reply (no generation check in `control_actions.rs:282-300`).
+
+### Cohort 51
+- `0f02a98c4` + `65851ed3e` X11 lock clears the keeper history: WM rewrites root `_FLAMEWM_CLIPBOARD_CLEAR` on the lock edge (`wm/events.rs`, `atoms.rs` 66 -> 67 atoms in the name array, destructure and literal), keeper selects PropertyChange on its own connection and `Keeper::clear()` drops history/live/kept/own (`flamewm-clipboard/src/keeper.rs`). Design from s158 `mxqt2v6q-6c0617`.
+- Known residual (s158 failure modes): after `Action::Reserve` the separate owner thread still serves the pre-lock text as the live CLIPBOARD (clearing history does not revoke it; revoking = product call); clear latency up to GET_TIMEOUT 500 ms; external lockers that do not write `_FLAMEWM_SESSION_LOCKED` produce no clear; confirm `start_lock_screen()` publishes the property.
+- C2/C3 of s155 remain queued.
