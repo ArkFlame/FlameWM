@@ -621,6 +621,9 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         move |doc| {
             let mut app = wake_window.borrow_mut();
             let mut changed = false;
+            // A watcher burst queues one `Changed` per commit; each rerank scans the whole index, so
+            // the drain applies them once after the loop.
+            let mut index_changed = false;
             while let Ok(message) = wake_incoming.borrow().try_recv() {
                 match message {
                     Loaded::Settings(snapshot) => {
@@ -636,7 +639,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                         if obscured.get() {
                             wake_pending.set(true);
                         } else {
-                            app.accept_changes();
+                            index_changed = true;
                         }
                     }
                     Loaded::Preview(generation, entry, content) => {
@@ -644,6 +647,9 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     }
                 }
                 changed = true;
+            }
+            if index_changed {
+                app.accept_changes();
             }
             if let Some(due) = wake_due_at.get()
                 && let Some(next) = placeholder_due(Instant::now(), due)
