@@ -375,12 +375,22 @@ pub(crate) fn apply_search_keys(query: &mut String, focused: &mut bool, text: &s
             '\u{8}' => {
                 query.pop();
             }
-            ch if !ch.is_control() => query.push(ch),
+            // Characters past the cap are dropped: every later key re-scans the page names or the
+            // font list against the whole query, so a pasted megabyte must not grow it.
+            ch if !ch.is_control() => {
+                if query.chars().count() < SEARCH_QUERY_MAX_CHARS {
+                    query.push(ch);
+                }
+            }
             _ => {}
         }
     }
     false
 }
+
+/// Longest search query either search field keeps: far longer than a page name or a family name
+/// anyone types in full.
+const SEARCH_QUERY_MAX_CHARS: usize = 64;
 
 #[cfg(test)]
 mod tests {
