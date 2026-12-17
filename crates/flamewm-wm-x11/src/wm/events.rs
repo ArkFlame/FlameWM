@@ -1099,7 +1099,9 @@ impl<C: Connection> Wm<'_, C> {
                 self.atoms.net_desktop_names,
                 AtomEnum::ANY,
                 0,
-                u32::MAX,
+                // 4096 32-bit units = 16 KiB: a client-owned property must not be materialised whole.
+                // A longer value reads as a truncated, mismatching list, which only refreshes.
+                4096,
             )
             .ok();
         let count = count_cookie
