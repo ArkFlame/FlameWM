@@ -390,7 +390,11 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
         // Every file is `sync_all`ed, but its directory entry is only durable once the directory
         // is: a cross-device move deletes the source right after, so a power loss must not leave
         // entries that exist on neither side. Best effort, like the parent sync in `publish`.
-        let _ = File::open(to).and_then(|dir| dir.sync_all());
+        let _ = File::open(to).and_then(|dir| {
+            dir.sync_all()?;
+            // Children are written, so the directory mtime is final; restore the source one.
+            meta.modified().and_then(|modified| dir.set_modified(modified))
+        });
         return fs::set_permissions(to, meta.permissions());
     }
     if !meta.is_file() {
@@ -407,6 +411,10 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
         output.write_all(&buffer[..len])?;
         sink.bytes(len as u64);
         written += len as u64;
+    }
+    // Best effort: a copy keeps the source modification time like `cp -p` (sorting, backups, builds).
+    if let Ok(modified) = meta.modified() {
+        let _ = output.set_modified(modified);
     }
     output.sync_all()?;
     drop(output);
