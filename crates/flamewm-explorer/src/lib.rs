@@ -419,7 +419,9 @@ impl Tab {
         if !self.selected_paths.is_empty() {
             let mut stale: Vec<PathBuf> = Vec::new();
             for path in &self.selected_paths {
-                if self.entry_row_of(path).is_none() { stale.push(path.clone()); }
+                // Only a direct child can be proven gone: a recursive-search hit lives outside the
+                // listed folder, so its absence from `entries` says nothing and a refresh must keep it.
+                if path.parent() == Some(self.path()) && self.entry_row_of(path).is_none() { stale.push(path.clone()); }
             }
             for path in stale { self.selected_paths.remove(&path); }
         }
