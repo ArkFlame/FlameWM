@@ -30,7 +30,7 @@ pub const THUMB_SIZE: u32 = 18;
 pub const MAX_SOURCE_BYTES: u64 = 25 * 1024 * 1024;
 /// Images above this many pixels are skipped before decoding, bounding the RGBA decode buffer to about 100 MB.
 pub const MAX_SOURCE_PIXELS: u64 = 25_000_000;
-/// Decoded thumbnails kept in memory (about 330 KB at 18 px).
+/// Decoded thumbnails kept in memory (256 x 1296 B is about 330 KB at 18 px, but `CACHE_BYTES` binds first, at about 200 entries).
 pub const CACHE_CAPACITY: usize = 256;
 /// Pixel bytes kept across all cached thumbnails (LRU evicts past this, so large edges can never grow the cache).
 pub const CACHE_BYTES: usize = 256 * 1024;
