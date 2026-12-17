@@ -415,3 +415,6 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 
 ### Cohort 49 (scout only)
 - s156 layout `mxqsx84l-83e892`: (1) flex grow ignores max/min clamps and does not redistribute (`layout/engine.rs:442-466,511-529`): a clamped item leaves a hole, CSS 9.7 freeze loop proposed; (2) `hit_test_action` (`layout.rs:129-156`) ignores ancestor clipping, so clipped rows still take clicks. NOT implemented: it needs the exact child-clip contract in paint (the `PushClip` seen in `emit_scroll_chrome` only wraps scrollbar chrome) and `Position::Absolute` children must keep escaping ancestor clips; layout snapshots would change.
+
+### Cohort 50 (scout only)
+- s155 clipboard `mxqsx754-7590d4`: C1 (highest, queued) X11 keeper history (20 entries / 256 KiB) is never cleared on lock and has no clear API (`wm-x11/wm/event_loop.rs:80` spawns it and never talks to it; `ClipboardRequest::Clear` only has a Wayland consumer; Reserve can re-publish a pre-lock secret). Needs a keeper control channel (e.g. an atomic generation/clear flag passed to `spawn_keeper`) plus a lock hook in wm-x11. C2: history re-offers only the single captured mime plus aliases (promise vs bytes mismatch for non-text mimes). C3: a Delete before the in-flight list reply lands is overwritten by the stale reply (no generation check in `control_actions.rs:282-300`).
