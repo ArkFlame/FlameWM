@@ -46,3 +46,5 @@ Parent re-read `app/input.rs:1608-1621` and `lib.rs:399-413`: the unchanged-list
 
 ## Decision: desktop widget 1 Hz tick gating -> NO_CHANGE (needs a new signal)
 `flamewm-desktop/src/widgets/sampling.rs:107-131` arms a Second tick only when a displayed template carries seconds (else Minute/Day/none), recomputed from the wall clock each arm, one `WakeDeadline` in the calloop. Gating it while the desktop is covered needs an occlusion/fullscreen signal into the desktop process; the widget code has no such input and inventing a protocol is out of scope. Product-visible seconds are the feature. Removed from the queue; revisit only with an existing occlusion source.
+
+CORRECTION to the previous decision: the desktop DOES have the signal. `widgets/lifecycle.rs:26-47` `set_covered` (X11 VisibilityNotify verdict, `main.rs:580`) and `set_game_mode_flag` fold into `apply_suspend_sources`/`set_obscured`, which drops the wake deadline, sampling and document sync while covered or in game mode. The Second tick is already gated. Verdict stays NO_CHANGE, reason: already landed in an earlier slice, not "no signal". Scout finding F4 (idlewake) was therefore a non-issue.
