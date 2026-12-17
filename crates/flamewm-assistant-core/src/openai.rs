@@ -23,6 +23,10 @@ pub const HISTORY_TURNS: usize = 12;
 
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
+/// Bytes of a streamed reply accepted in total; a server that never ends the stream is cut off.
+const MAX_SSE_TOTAL: usize = 16 * 1024 * 1024;
+/// Bytes buffered while waiting for the response head.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_MESSAGE_CHARS: usize = 160;
 
 /// Where to reach one OpenAI-compatible server. `label` names it in user-facing messages.
@@ -299,6 +303,7 @@ fn consume_stream(
         frames: Vec::new(),
     };
     let mut pending = Vec::new();
+    let mut sse_total = 0usize;
     loop {
         if cancel.is_cancelled() {
             state.cancelled = true;
@@ -308,6 +313,9 @@ fn consume_stream(
         let part = if state.head.is_some() {
             chunk
         } else {
+            if pending.len() + chunk.len() > MAX_HEAD_BYTES {
+                return Err(AssistantError::Protocol("reply head too large".into()));
+            }
             pending.extend_from_slice(&chunk);
             match split_head(&mut pending) {
                 Some(parsed) => {
@@ -335,6 +343,10 @@ fn consume_stream(
             }
             state.json_body.extend_from_slice(&part);
             continue;
+        }
+        sse_total += part.len();
+        if sse_total > MAX_SSE_TOTAL {
+            return Err(AssistantError::Protocol("reply too large".into()));
         }
         state.sse.feed(&part, &mut state.frames);
         if drain(&mut state.frames, on_event)? {
