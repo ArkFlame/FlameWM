@@ -93,6 +93,24 @@ struct HistoryItem {
     preview: String,
 }
 
+impl Drop for HistoryItem {
+    /// Overwrites the kept text and its preview when the entry is evicted, cleared or the history
+    /// goes away, as the X11 keeper's history does, so a copied secret does not stay readable in
+    /// freed memory. The payload is shared with the selection slot: it is wiped here only when
+    /// this entry holds the last reference; a payload the selection slot still holds is only freed
+    /// by its last holder, as before.
+    fn drop(&mut self) {
+        if let Some(bytes) = Arc::get_mut(&mut self.bytes) {
+            bytes.fill(0);
+            // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
+            let _ = std::hint::black_box(&*bytes);
+        }
+        let mut preview = std::mem::take(&mut self.preview).into_bytes();
+        preview.fill(0);
+        let _ = std::hint::black_box(&preview);
+    }
+}
+
 impl TextHistory {
     /// Adds `bytes` at the front, moving an equal entry there with a fresh id. Returns false for
     /// empty text, non-UTF-8 bytes, or text above `MAX_TEXT_BYTES`. The caller passes the slot's
