@@ -298,6 +298,12 @@ pub fn resolve(
         return Ok(Vec::new());
     }
     let keycodes = lookup.keycodes_for(chord.keysym);
+    // An optional XF86 media key that this keyboard map lacks (VM, minimal keymap) is skipped on
+    // its own: failing here would abort the whole grab set and leave the session with no shortcuts.
+    if keycodes.is_empty() && is_optional_keysym(chord.keysym) {
+        eprintln!("flamewm: shortcut {action} is not mapped on this keyboard; skipped");
+        return Ok(Vec::new());
+    }
     if keycodes.is_empty() {
         return Err(FlameError::new(
             ErrorCode::NotFound,
