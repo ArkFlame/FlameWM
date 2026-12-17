@@ -281,3 +281,34 @@ fn read_only_home_loads_valid_file_without_notice() {
     assert_eq!(fs::read(&path).expect("original kept"), valid.to_vec());
     assert_eq!(scratch.entries(), vec![path], "no quarantine file");
 }
+
+/// Case 11: one out-of-range scalar is clamped in place; structural damage still quarantines.
+#[test]
+fn out_of_range_scalar_is_clamped_without_quarantine() {
+    let scratch = ScratchDir::new("clamped-scalar");
+    let path = scratch.file("settings.conf");
+    let mixed = b"revision=9\naccent=#112233\nfontSizeOffset=5\nglassOpacityPercent=0\n";
+    fs::write(&path, mixed).expect("clamped fixture");
+
+    let outcome = load_settings(&path, EPOCH);
+
+    assert!(outcome.notice.is_none(), "{:?}", outcome.notice);
+    let settings = outcome.settings;
+    assert_eq!(settings.revision, 9);
+    assert_eq!(settings.accent, "#112233", "other keys survive");
+    assert_eq!(settings.font_size_offset, 4, "clamped to the upper bound");
+    assert_eq!(
+        settings.glass_opacity_percent, 4,
+        "clamped to the lower bound"
+    );
+    assert_eq!(fs::read(&path).expect("original kept"), mixed.to_vec());
+    assert_eq!(scratch.entries(), vec![path], "no quarantine file");
+
+    let broken = scratch.file("broken.conf");
+    fs::write(&broken, "revision=9\nfontSizeOffset=5\ngarbage line").expect("broken fixture");
+    let broken_outcome = load_settings(&broken, EPOCH);
+    assert_eq!(broken_outcome.settings, ProductSettings::default());
+    let notice = broken_outcome.notice.expect("one notice for damage");
+    assert!(notice.contains("unparsable"), "{notice}");
+    assert!(!broken.exists(), "structural damage is quarantined");
+}

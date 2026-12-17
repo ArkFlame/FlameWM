@@ -6,11 +6,12 @@
 //! not answer TARGETS, are never kept. When the owner window or client closes, it serves the
 //! newest kept text again through [`Clipboard::set_text`]. An explicit clear (`SetSelectionOwner`
 //! with no owner) empties the history, and so does a root-property write by the window manager
-//! when the session locks. Without `XFixes` the keeper reports once and ends.
+//! when the session locks; such a lock clear also relinquishes the keeper's own re-served
+//! selection, so its serve thread exits instead of answering with pre-lock text. Without
+//! `XFixes` the keeper reports once and ends.
 
 use std::time::Instant;
 
-use x11rb::NONE;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{
@@ -19,6 +20,8 @@ use x11rb::protocol::xfixes::{
 use x11rb::protocol::xproto::{
     Atom, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window,
 };
+use x11rb::rust_connection::RustConnection;
+use x11rb::{CURRENT_TIME, NONE};
 
 use crate::history::{ClipHistory, MAX_BYTES};
 use crate::{Clipboard, GET_TIMEOUT, codec, err, intern, owner};
@@ -116,7 +119,9 @@ impl Keeper {
     fn advance(&mut self, note: &SelectionNotifyEvent) -> Action {
         let pending = action(note, self.kept, self.live);
         match pending {
-            Action::Forget => self.clear(),
+            Action::Forget => {
+                self.clear();
+            }
             // The owner is gone, so the keeper's own window can no longer be the owner either.
             Action::Reserve => {
                 self.kept = None;
@@ -128,12 +133,13 @@ impl Keeper {
     }
 
     /// Forgets every kept text and the generation it belongs to. The session locked, or the
-    /// owner cleared the selection: neither may re-serve or keep pre-lock text.
-    fn clear(&mut self) {
+    /// owner cleared the selection: neither may re-serve or keep pre-lock text. Returns the
+    /// keeper's own re-serve window, whose ownership the caller must give up.
+    fn clear(&mut self) -> Option<Window> {
         self.history.clear();
         self.live = false;
         self.kept = None;
-        self.own = None;
+        self.own.take()
     }
 }
 
@@ -164,6 +170,30 @@ fn advertised(clipboard: &Clipboard, targets: Atom) -> Option<Vec<Atom>> {
             .map(|c| u32::from_ne_bytes(*c))
             .collect(),
     )
+}
+
+/// Whether the keeper's own re-serve window still owns the selection. A selection owned by
+/// another client must never be relinquished.
+fn keeper_owns(owner: Window, own: Option<Window>) -> bool {
+    own.is_some_and(|own| owner == own)
+}
+
+/// Gives up the keeper's own `selection` ownership after a clear, so its serve thread receives
+/// `SelectionClear` and exits through its normal path.
+fn relinquish(conn: &RustConnection, selection: Atom, own: Option<Window>) -> Result<(), String> {
+    let owner = conn
+        .get_selection_owner(selection)
+        .map_err(err)?
+        .reply()
+        .map_err(err)?
+        .owner;
+    if !keeper_owns(owner, own) {
+        return Ok(());
+    }
+    conn.set_selection_owner(NONE, selection, CURRENT_TIME)
+        .map_err(err)?
+        .check()
+        .map_err(err)
 }
 
 fn run(display: Option<&str>) -> Result<(), String> {
@@ -203,7 +233,10 @@ fn run(display: Option<&str>) -> Result<(), String> {
             Event::XfixesSelectionNotify(note) => note,
             // The WM wrote the lock property: drop every pre-lock text and stop re-serving it.
             Event::PropertyNotify(event) if event.window == root && event.atom == clear => {
-                state.clear();
+                let own = state.clear();
+                if let Err(error) = relinquish(&conn, selection, own) {
+                    eprintln!("flamewm: clipboard keeper could not relinquish: {error}");
+                }
                 continue;
             }
             _ => continue,
@@ -344,6 +377,23 @@ mod tests {
         assert_eq!(state.own, None);
         assert!(!state.live);
         assert_eq!(state.history.iter().count(), 0);
+    }
+
+    #[test]
+    fn explicit_clear_hands_out_the_own_window_once() {
+        let mut state = live_state(42, 7);
+        state.own = Some(9);
+        assert_eq!(state.clear(), Some(9));
+        assert_eq!(state.own, None);
+        assert_eq!(state.clear(), None);
+    }
+
+    #[test]
+    fn another_clients_selection_is_never_relinquished() {
+        assert!(keeper_owns(9, Some(9)));
+        assert!(!keeper_owns(7, Some(9)));
+        assert!(!keeper_owns(NONE, Some(9)));
+        assert!(!keeper_owns(9, None));
     }
 
     #[test]

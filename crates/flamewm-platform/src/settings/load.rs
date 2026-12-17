@@ -56,13 +56,23 @@ fn report(notice: &str) -> String {
 /// A missing file is a normal fresh install and is silent. An unreadable, oversized,
 /// non-UTF-8 or unparsable
 /// file is quarantined to `settings.corrupt-<epoch>` and reported once; defaults are used instead.
+/// Out-of-range scalars are clamped in place, so the rest of the file survives; that emits the
+/// same clamped line the settings writer prints and produces no notice.
 /// This function never returns an `Err`, so a bad file or a read-only home cannot abort startup.
 #[must_use]
 pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
     let defaults = ProductSettings::default();
     match decode_read(read_bounded(path)) {
-        Ok(text) => match ConfigStore::default().parse_snapshot(&text) {
-            Ok(parsed) => {
+        // Clamped parse: one out-of-range scalar must not quarantine the user's other keys.
+        // Structural damage still fails here and takes the quarantine path below.
+        Ok(text) => match ConfigStore::default().parse_snapshot_clamped(&text) {
+            Ok((parsed, clamped)) => {
+                if clamped {
+                    eprintln!(
+                        "flamewm: out-of-range settings values clamped to supported ranges; \
+                         unknown keys preserved"
+                    );
+                }
                 let mut settings = parsed;
                 if settings.revision <= defaults.revision {
                     settings.revision = defaults.revision.saturating_add(1);
