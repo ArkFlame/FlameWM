@@ -229,7 +229,7 @@ impl MprisProvider {
                 "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
             )?,
             pump.add_match(
-                "type='signal',sender='org.mpris.MediaPlayer2',interface='org.freedesktop.DBus.Properties',path='/org/mpris/MediaPlayer2',member='PropertiesChanged'",
+                "type='signal',interface='org.freedesktop.DBus.Properties',path='/org/mpris/MediaPlayer2',member='PropertiesChanged'",
             )?,
         ];
         self.matches = matches;
