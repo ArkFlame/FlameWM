@@ -157,11 +157,19 @@ impl ShellLoop {
         if key == "Return" || key == "KP_Enter" {
             self.launch_launcher_slot(runtime, self.launcher.selected())?;
         } else if let Some(movement) = launcher_move(modifiers, key) {
+            let before = self.launcher.view_marker();
             match movement {
                 LauncherMove::By(delta) => self.launcher.move_by(delta),
                 LauncherMove::To(index) => self.launcher.move_to(index),
             }
-            self.project_launcher(runtime, None)?;
+            // A move inside the visible window rewrites two rows, not all eight.
+            let launcher = &self.launcher;
+            let narrow = runtime.with_document(self.surfaces.launcher, |document| {
+                launcher.project_move(document, before)
+            })?;
+            if !narrow {
+                self.project_launcher(runtime, None)?;
+            }
         }
         Ok(true)
     }

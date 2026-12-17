@@ -597,6 +597,38 @@ impl LauncherState {
         document.position("launcher-highlight", 0.0, self.highlight_y())
     }
 
+    /// Window start and highlighted index, captured before a keyboard move so
+    /// [`Self::project_move`] can tell whether the visible rows scrolled.
+    #[must_use]
+    pub fn view_marker(&self) -> (usize, Option<usize>) {
+        (self.first, self.selection.highlighted())
+    }
+
+    /// Projects a keyboard move that did not scroll the window: only the highlight node and the
+    /// `aria-selected` of the row that lost and the row that gained the selection change.
+    /// Returns false when the window scrolled, so the caller falls back to the full projection.
+    pub fn project_move(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        before: (usize, Option<usize>),
+    ) -> Result<bool, String> {
+        if before.0 != self.first {
+            return Ok(false);
+        }
+        let window = self.window();
+        let mut row_id = String::new();
+        for (index, selected) in [(before.1, "false"), (self.selection.highlighted(), "true")] {
+            let Some(index) = index.filter(|index| window.contains(index)) else {
+                continue;
+            };
+            row_id.clear();
+            let _ = write!(row_id, "launcher-row-{}", index - self.first + 1);
+            document.attribute(&row_id, "aria-selected", selected)?;
+        }
+        self.project_highlight(document)?;
+        Ok(true)
+    }
+
     /// Projects the pointer-only highlight without mutating keyboard selection.
     pub fn project_hover(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         document.visible("launcher-hover", self.hovered_slot.is_some())?;
