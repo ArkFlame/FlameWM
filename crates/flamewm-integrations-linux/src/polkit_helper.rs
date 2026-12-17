@@ -35,6 +35,10 @@ pub const HELPER_PATHS: [&str; 2] = [
 /// Socket of the socket-activated root helper (polkit >= 0.121).
 pub const AGENT_SOCKET: &str = "/run/polkit/agent-helper.socket";
 
+/// Longest unterminated line the helper conversation buffers. PAM prompt and error lines are
+/// about 1 KiB; a peer that never sends a newline would otherwise grow the shell process unbounded.
+pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
+
 /// How long connecting to the helper socket may take. A healthy socket accepts at once; this only
 /// bounds a full listen backlog so the shell's event loop cannot stall on it.
 pub const CONNECT_DEADLINE: Duration = Duration::from_millis(250);
@@ -80,6 +84,12 @@ pub struct LineBuffer {
 }
 
 impl LineBuffer {
+    /// Bytes held for a line that has not ended yet.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.partial.len()
+    }
+
     /// Appends `bytes` and returns every line completed by them, without newlines.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         self.partial.extend_from_slice(bytes);
@@ -258,6 +268,12 @@ impl HelperConversation {
             if matches!(self.step, HelperStep::Done(_)) {
                 break;
             }
+        }
+        if !matches!(self.step, HelperStep::Done(_))
+            && self.lines.pending_len() > MAX_HELPER_LINE_BYTES
+        {
+            self.last_error = Some("helper line too long".to_owned());
+            self.step = HelperStep::Done(AuthOutcome::Failed);
         }
         self.step
     }
