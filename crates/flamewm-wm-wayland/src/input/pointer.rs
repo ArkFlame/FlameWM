@@ -1184,26 +1184,46 @@ impl State {
         let Some(rect) = self.model.get(id).map(|window| window.rect) else {
             return PointerTarget::default();
         };
-        let Some(origin) = self.client_origin(id).map(|(x, y)| Point::from((x, y))) else {
-            return PointerTarget::default();
-        };
+        let managed_hit = resize.then_some(Hit::Resize(id));
+        // A point outside the frame cannot focus: the focus condition below starts with the same
+        // `rect.contains`, so reject the miss here, before any placement lookup.
+        if !rect.contains(location.x, location.y) {
+            return PointerTarget {
+                managed_hit,
+                scene_hit: true,
+                ..PointerTarget::default()
+            };
+        }
+        // One placement read serves the origin, the stretch and the client-area check. Computing
+        // it separately in `client_origin`, `window_placement` and `on_client_area` recomputed the
+        // same fit, toplevel scan and drawn surface size three times per motion.
+        let placement = self.window_placement(id);
+        let origin = placement.map_or_else(
+            || Point::from((f64::from(rect.x), f64::from(rect.y))),
+            |placement| {
+                let origin = placement.origin();
+                Point::from((origin.x, origin.y))
+            },
+        );
         let (_, client) = client_mapping(
             (origin.x, origin.y),
             (0.0, 0.0),
             (location.x, location.y),
-            self.window_placement(id).map(|p| p.stretch()),
+            placement.map(|placement| placement.stretch()),
         );
         let client = Point::from(client);
         // A point in a letterbox bar is the desktop's, not the client's: no focus there.
-        let focus = (rect.contains(location.x, location.y)
-            && self.on_client_area(id, (location.x, location.y)))
-        .then(|| self.window_wl_surface(id))
-        .flatten()
-        .and_then(|surface| tree_focus_at(&surface, client, origin));
+        let focus = placement
+            .is_none_or(|placement| {
+                placement.contains_global(crate::presentation::Point::new(location.x, location.y))
+            })
+            .then(|| self.window_wl_surface(id))
+            .flatten()
+            .and_then(|surface| tree_focus_at(&surface, client, origin));
         PointerTarget {
             client_point: focus.as_ref().map(|_| client),
             focus,
-            managed_hit: resize.then_some(Hit::Resize(id)),
+            managed_hit,
             scene_hit: true,
         }
     }
