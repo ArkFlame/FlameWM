@@ -51,3 +51,11 @@ CORRECTION to the previous decision: the desktop DOES have the signal. `widgets/
 
 ## Ranking update: GPU text findings demoted
 `flamewm-render-core/src/pixels.rs:40-47`: `RenderAcceleration::Cpu` is the default, `Gpu` is opt-in (setting or `FLAMEWM_GPU=1`). The GPU text path's ignored node family (`app/render/gpu.rs:216-235`) and per-frame mask re-upload therefore affect only opted-in sessions. Keep as a correctness item (family-aware mask key) at low priority; not an interaction-path win for the default config.
+
+## wm-x11 workspace switch / minimize re-scout (tier 4 read-only; parent verified F3)
+- Clean: `wm/workspace.rs:184-207` one pipelined map/unmap per frame under `grab_server`, no replies; `_NET_CURRENT_DESKTOP` (`publish.rs:120-135`) and `_NET_ACTIVE_WINDOW` (`publish.rs:303-316`) are change-gated; minimize/restore state is one ClientMessage with a HashMap atom lookup.
+- F1 restore root QueryTree before the `client_list_needs_publish` check (`publish.rs:210-214`): one round trip per restore, a user action. NO_CHANGE (reusing the stacking owner's tree needs a validity story across map/unmap/reparent).
+- F2 `activate_workspace` GetProperty for `_NET_NUMBER_OF_DESKTOPS` (`ports.rs:592-613`): one round trip per switch request, bound check only. NO_CHANGE (a count cache would need invalidation by `set_workspace_count` and external plans).
+- F3 claimed stale `current_desktop_published`: NOT a bug. `wm/events.rs:886-897` reads an external `_NET_CURRENT_DESKTOP` PropertyNotify, and when it differs from `current_workspace` calls `switch_workspace(target)` which republishes (the cache differs from the new index). Same-value writes are ignored by design.
+- F4 duplicate of F1.
+- Open: `focus()` body and the external-root observer for `_NET_NUMBER_OF_DESKTOPS` were not read.
