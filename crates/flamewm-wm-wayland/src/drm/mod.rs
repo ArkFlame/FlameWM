@@ -5113,7 +5113,7 @@ impl Drm {
             }
         }
         self.arm_cursor_refresh(drm, index);
-        // Prepaint answer (on by default; `FLAMEWM_PREPAINT_CALLBACK=0` disables it): send this output's
+        // Prepaint answer (off by default; `FLAMEWM_PREPAINT_CALLBACK=1` enables it): send this output's
         // owed frame callbacks at the vblank, before the paint, so a callback-driven client can commit in
         // time for the next one. Same output/visibility filtering as the paint path.
         let prepaint_sequence = vblank.map(|m| m.sequence);

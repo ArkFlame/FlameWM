@@ -446,7 +446,7 @@ impl OutputFrames {
         self.sync_waited_ms = 0;
     }
 
-    /// Prepaint answer (on by default; `FLAMEWM_PREPAINT_CALLBACK=0` disables it): whether this vblank
+    /// Prepaint answer (off by default; `FLAMEWM_PREPAINT_CALLBACK=1` enables it): whether this vblank
     /// should answer the output's owed frame callbacks before the paint, so a callback-driven client
     /// can commit in time for the next vblank. At most one answer per vblank: the sequence that was
     /// answered is remembered.
