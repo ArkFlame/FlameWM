@@ -400,6 +400,11 @@ impl ExplorerApp {
     }
 
     pub(crate) fn event(&mut self, e: &UiActionEvent) {
+        self.event_action(e);
+        self.sync_preview();
+    }
+
+    fn event_action(&mut self, e: &UiActionEvent) {
         let action = e.action.as_str();
         // A wheel notch or a scrollbar drag moves only the row window and the thumb. Everything else
         // can change chrome, so it advances the projection revision and forces the next full pass.
@@ -966,8 +971,13 @@ impl ExplorerApp {
         );
     }
 
-    #[allow(clippy::suspicious_else_formatting)]
     pub(crate) fn key_inner(&mut self, key: &UiKeyEvent) {
+        self.key_inner_action(key);
+        self.sync_preview();
+    }
+
+    #[allow(clippy::suspicious_else_formatting)]
+    fn key_inner_action(&mut self, key: &UiKeyEvent) {
         if key.phase != UiKeyPhase::Press {
             return;
         }
@@ -1138,6 +1148,21 @@ impl ExplorerApp {
             }
             return;
         }
+        // Space toggles the non-modal Quick Look preview before the generic single-character
+        // type-ahead path. Edit fields and modal dialogs returned above, so only the file list
+        // reaches here. Modifiers keep their list meanings (Ctrl+Space toggles selection), and an
+        // active type-ahead prefix keeps receiving the space as before.
+        let typeahead_active = self
+            .typed_at
+            .is_some_and(|at| at.elapsed() <= TYPEAHEAD_RESET);
+        let plain_space = (name == "space" || name == " " || key.text.as_deref() == Some(" "))
+            && !ctrl
+            && !alt
+            && !shift;
+        if plain_space && !typeahead_active {
+            self.toggle_preview();
+            return;
+        }
         if name == "menu" || name == "keysym(0xff67)" || (name == "f10" && shift) {
             let Some(path) = self.selected() else { return };
             let Some(slot) = (1..=self.visible_rows())
@@ -1172,6 +1197,10 @@ impl ExplorerApp {
             }
             "backspace" => self.history_navigation(flamewm_explorer::Tab::up),
             "escape" => {
+                if self.model.preview.open {
+                    self.model.preview.close();
+                    return;
+                }
                 if self.busy {
                     self.cancel_job();
                     return;
@@ -1291,6 +1320,39 @@ impl ExplorerApp {
         self.dialog_focus = visible[next];
     }
 
+    /// The listed entry when exactly one row is selected, used by Quick Look and selection sync.
+    fn single_selected_entry(&self) -> Option<Entry> {
+        let tab = self.model.tab();
+        if tab.selected_paths.len() != 1 {
+            return None;
+        }
+        let path = tab.selected_paths.iter().next()?;
+        if let Some(rows) = self.search_rows.as_ref()
+            && let Some(entry) = rows.iter().find(|entry| &entry.path == path)
+        {
+            return Some(entry.clone());
+        }
+        tab.entry_for_path(path).cloned()
+    }
+
+    /// Space: opens or closes the non-modal Quick Look preview for one selected row.
+    pub(crate) fn toggle_preview(&mut self) {
+        if self.model.preview.open {
+            self.model.preview.close();
+        } else if let Some(entry) = self.single_selected_entry() {
+            self.model.preview.show(entry);
+        }
+    }
+
+    /// Keeps an open preview synchronized with selection changes made by keys, clicks or workers.
+    pub(crate) fn sync_preview(&mut self) {
+        if !self.model.preview.open {
+            return;
+        }
+        let selected = self.single_selected_entry();
+        self.model.preview.sync(selected);
+    }
+
     pub(crate) fn step_selection(&mut self, delta: isize, extend: bool) {
         let tab = self.model.tab();
         let count = tab.filtered_count();
@@ -1320,9 +1382,15 @@ impl ExplorerApp {
             tab.select_one(path);
         }
         tab.reveal(index, rows);
+        self.sync_preview();
     }
 
     pub(crate) fn wake(&mut self, event: WorkerResult) {
+        self.wake_event(event);
+        self.sync_preview();
+    }
+
+    fn wake_event(&mut self, event: WorkerResult) {
         // A glide tick repaints only the rows; every other worker message can change chrome or the
         // listing and advances the projection revision.
         if !matches!(&event, WorkerResult::ScrollTick) {
@@ -1827,6 +1895,11 @@ impl ExplorerApp {
                 }
                 other => self.show_properties(other),
             },
+            WorkerResult::PreviewReady {
+                generation,
+                entry,
+                content,
+            } => self.model.preview.accept(generation, entry, content),
             // Both guards apply: the path keeps a different folder's walk out,
             // and the generation drops a result queued by a previous walk for
             // this same path (dismissal cancels further walking, but a result

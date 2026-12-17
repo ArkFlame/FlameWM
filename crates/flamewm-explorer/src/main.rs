@@ -25,6 +25,7 @@ use flamewm_explorer::columns::{Divider, Widths};
 use flamewm_explorer::jobs::{
     self, CancellationToken, Conflict, JobId, JobState, TransferSink, Undo,
 };
+use flamewm_explorer::preview::{self, Preview};
 use flamewm_explorer::progress::{self, Snapshot};
 use flamewm_explorer::remote::{self, CopyEvent, RemoteOps};
 use flamewm_explorer::scroll::{self, Resize, ResizeGate, RowGlide};
@@ -589,6 +590,12 @@ enum WorkerResult {
     },
     /// Metadata read for the Properties dialog on a worker (`stat/read_link` off the UI thread).
     Properties(Result<properties::Properties, String>),
+    /// Bounded Quick Look text for the preview panel; `generation` rejects a superseded read.
+    PreviewReady {
+        generation: u64,
+        entry: Entry,
+        content: Preview,
+    },
     /// Unmounted filesystems from lsblk.
     Devices(Vec<bookmarks::BlockDevice>),
     /// Free/total bytes of the filesystem behind `path`, sampled on a worker; `None` when statvfs failed.
@@ -1103,6 +1110,13 @@ fn run() -> Result<(), String> {
         .name("flamewm-explorer-mime".into())
         .spawn(move || chooser_worker(chooser_jobs, chooser_results, chooser_wake))
         .map_err(|e| e.to_string())?;
+    let (preview_loader, preview_job) = preview::channel();
+    let preview_results = result_tx.clone();
+    let preview_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("flamewm-explorer-preview".into())
+        .spawn(move || preview_worker(preview_job, preview_results, preview_wake))
+        .map_err(|e| e.to_string())?;
     let scan_results = result_tx.clone();
     std::thread::Builder::new()
         .name("flamewm-explorer-scan".into())
@@ -1167,6 +1181,7 @@ fn run() -> Result<(), String> {
         let mut app = app.borrow_mut();
         app.window = (window_w as f32, window_h as f32);
         app.events = Some(app_events);
+        app.model.preview.loader = preview_loader;
         app.thumb_queue = Some(thumb_queue);
         app.search = Some(search);
         // The first frame shows the quick sidebar; the full one (mount table, GVFS shares) follows as WorkerResult::Places.
@@ -1508,6 +1523,10 @@ mod open_status_tests;
 #[cfg(test)]
 #[path = "tests/input_focus_tests.rs"]
 mod input_focus_tests;
+
+#[cfg(test)]
+#[path = "tests/preview_key_tests.rs"]
+mod preview_key_tests;
 
 #[cfg(test)]
 #[path = "tests/navigation_worker_tests.rs"]

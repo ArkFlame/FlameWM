@@ -146,6 +146,7 @@ struct IdTables {
     crumb_seps: Vec<String>,
     dialog_lines: [String; DIALOG_LINE_SLOTS],
     dialog_buttons: [String; 4],
+    preview_lines: [String; flamewm_explorer::preview::PREVIEW_LINES],
     chooser: Vec<ChooserIds>,
 }
 thread_local! {
@@ -205,6 +206,7 @@ impl IdTables {
                 .collect(),
             dialog_lines: std::array::from_fn(|i| format!("dialog-line-{i}")),
             dialog_buttons: std::array::from_fn(|i| format!("dialog-b{}", i + 1)),
+            preview_lines: std::array::from_fn(|i| format!("preview-line-{i}")),
             chooser: (0..CHOICE_ROWS)
                 .map(|slot| ChooserIds {
                     choice: format!("openwith-choice-{slot}"),
@@ -1180,6 +1182,7 @@ impl ExplorerApp {
         self.project_chooser(doc)?;
         self.project_convert_picker(doc)?;
         self.project_dialog(doc)?;
+        self.project_preview(doc)?;
         // A closed menu's rows are invisible behind a hidden popup. Skipping the offer pass and its
         // `MENU_ITEMS` visibility writes keeps scrolling away from probing/formatting menu state; an
         // opening menu changes the revision, so this pass always runs before its rows are shown.
@@ -1909,6 +1912,57 @@ impl ExplorerApp {
         let focused = super::input::dialog_focus_slot(&buttons, self.dialog_focus)
             .map(|i| ids.dialog_buttons[i].as_str());
         doc.set_focus_node(focused)?;
+        Ok(())
+    }
+
+    /// Non-modal Quick Look panel: fixed line slots, metadata line and an empty-state message.
+    pub(crate) fn project_preview(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let preview = &self.model.preview;
+        doc.visible("preview", preview.open)?;
+        if !preview.open {
+            return Ok(());
+        }
+        doc.background("preview", self.theme.menu())?;
+        let Some(target) = preview.target.as_ref() else {
+            return Ok(());
+        };
+        let w = 520f32.min(self.window.0 - 16.0).max(1.0);
+        let h = 480f32.min(self.window.1 - 16.0).max(120.0);
+        doc.size("preview", w, h)?;
+        doc.position(
+            "preview",
+            ((self.window.0 - w) / 2.0).max(0.0),
+            64f32.min((self.window.1 - h).max(8.0)),
+        )?;
+        doc.text("preview-name", target.name.clone())?;
+        doc.text(
+            "preview-meta",
+            format!(
+                "{} · {} · {}",
+                target.name,
+                target.size_label(),
+                target.modified_label()
+            ),
+        )?;
+        let ids = IdTables::get();
+        let content = preview
+            .content
+            .as_ref()
+            .filter(|(cached, _)| cached.path == target.path)
+            .map(|(_, content)| content);
+        let (lines, empty): (&[String], &str) = match content {
+            Some(Preview::Text(lines)) if !lines.is_empty() => (lines.as_slice(), ""),
+            Some(Preview::Text(_)) => (&[], "Empty file"),
+            Some(Preview::Binary) => (&[], "binary file"),
+            Some(Preview::Unavailable) if target.directory => (&[], "Folder"),
+            Some(Preview::Unavailable) => (&[], "No preview"),
+            None => (&[], "Loading…"),
+        };
+        doc.visible("preview-empty", !empty.is_empty())?;
+        doc.text("preview-empty", empty.to_owned())?;
+        for (slot, id) in ids.preview_lines.iter().enumerate() {
+            doc.text_ref(id, lines.get(slot).map_or("", String::as_str))?;
+        }
         Ok(())
     }
 

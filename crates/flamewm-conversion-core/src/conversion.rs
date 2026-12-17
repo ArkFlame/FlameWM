@@ -114,7 +114,7 @@ pub fn active_conversions() -> usize {
 }
 
 /// Kills a converter and every descendant in its process group. External
-/// delegates (ImageMagick -> gs, ffmpeg) survive a direct child kill, so the
+/// delegates (`ImageMagick` -> `gs`, ffmpeg) survive a direct child kill, so the
 /// group is signalled through the external `kill` binary without libc/unsafe.
 fn terminate_converter(child: &mut std::process::Child) {
     let pgid = child.id();

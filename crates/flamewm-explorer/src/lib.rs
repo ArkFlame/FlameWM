@@ -22,6 +22,7 @@ pub mod columns;
 pub mod ops;
 pub mod places;
 pub mod prefs;
+pub mod preview;
 pub mod probe;
 pub mod remote;
 pub mod properties;
@@ -32,6 +33,8 @@ pub mod search;
 pub mod thumbs;
 pub mod trash;
 pub mod view;
+
+pub use preview::Preview;
 
 #[rustfmt::skip]
 pub mod jobs;
@@ -972,9 +975,10 @@ fn merge_refresh(rows: &mut Vec<Entry>, items: Vec<Entry>, sort: view::ColumnSor
 pub struct Explorer {
     pub tabs: Vec<Tab>, pub active: usize, pub generation: u64,
     pub hidden: bool, pub status: String, pub clipboard: Option<(Vec<PathBuf>, bool)>,
+    pub preview: preview::PreviewState,
 }
 impl Explorer {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { tabs: vec![Tab::new(path)], active:0, generation:1, hidden:false, status:"Loading…".into(), clipboard:None } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { tabs: vec![Tab::new(path)], active:0, generation:1, hidden:false, status:"Loading…".into(), clipboard:None, preview:preview::PreviewState::default() } }
     #[must_use] pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     /// Activates `index`. The tab left behind drops its listing (the caller rescans the new active tab);

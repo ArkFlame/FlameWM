@@ -96,6 +96,27 @@ pub(crate) fn remote_pool() -> &'static JobPool {
     POOL.get_or_init(|| JobPool::start("flamewm-explorer-remote", 2))
 }
 
+/// Serves bounded Quick Look reads until the window drops its loader. Superseded generations are
+/// abandoned before opening, between read chunks and before the answer is delivered.
+pub(crate) fn preview_worker(
+    job: flamewm_explorer::preview::Job,
+    result: Sender<WorkerResult>,
+    wake: UnixStream,
+) {
+    job.run(|(generation, entry, content)| {
+        if result
+            .send(WorkerResult::PreviewReady {
+                generation,
+                entry,
+                content,
+            })
+            .is_ok()
+        {
+            wake_byte(&wake);
+        }
+    });
+}
+
 /// Decodes queued image keys one at a time, oldest first; the UI reads results from the cache, never waits on this thread.
 /// A decode whose row scrolled away is abandoned at the next stage check and its result is never cached.
 pub(crate) fn thumb_worker(
