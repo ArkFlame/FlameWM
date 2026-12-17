@@ -403,3 +403,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - s148 drm `mxqsftbn-d6ae4e`: a persistent render error loops at ~60 Hz (3 retries, RespendBudget) with no `loop_signal.stop()`, because the renderer is only rebuilt on logind resume; opt-in `FLAMEWM_GAMMA_LUT` blue-light LUT is never cleared in `quiesce()`/exit.
 - s149 portal `mxqsfto1-f783c3`: options dict values are cloned ~5x per call with no size bound (single-threaded daemon); session identity trust and request pruning verified clean; Screenshot capture path is unreachable (refused), latent only.
 - s150 viewer `mxqsfxa9-bd6909`: zoom set during load is lost at first frame; the folder listing is snapshotted once, so a deleted file stays in the cycle and shows a raw OS error with a stale `n/N`.
+
+### Cohort 47
+- `651f8bc26` NM global state 10 -> Disconnected, 50/60 -> connected kind (captive portal no longer stuck on "Connecting").
+- Queue (s151 `mxqspb09-772bfa`, s152 `mxqspbzi-38f504`): task manager renice to the same nice value is enqueued and reports success; `comm`/cmdline sanitizer keeps Unicode format chars (RTL override, zero width); NM has no DeviceRemoved/DeviceAdded subscription (dead SSIDs stay clickable); non-credential device FAILED reason is discarded (no user-visible failure). PID-reuse, protected targets, sort totality verified clean.
