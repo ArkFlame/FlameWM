@@ -520,3 +520,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 72
 - Terminal paste: `sanitize_paste` now keeps only `\n` (sent as CR) and `\t` besides printable text, dropping every other C0, DEL and C1 (was ESC + C1 only). ^C/^D/^Z/CR in a middle-click PRIMARY paste no longer act as keystrokes (ISIG/EOF are not protected by bracketed paste). s183 cap.1 fix (a). Existing hostile-paste test expectations updated for the dropped BEL (`app/tests.rs:1148,1168`). A pasted `\r\n` now sends one CR instead of two.
 - Queue s183: OSC 0/2 title keeps bidi/format chars (U+200B-200F, 202A-202E, 2066-2069) (`screen.rs:1214`); DCS/APC/PM/SOS ignore state has no byte bound (`parser.rs:371`, availability only).
+
+### Cohort 73
+- Applications catalog: `collect_desktop_files_at` skips an unreadable directory (log + `Ok(())`) instead of returning `IoFailure`, which `CatalogInputs::scan` propagated with `?`, abandoning every remaining root and leaving the session with an empty catalog (`app_catalog.rs:1155,1164` swallow it). s187 cap.1 fix 1. Known gap: directory stamps drop ctime, so a later `chmod +rx` alone does not trigger a rescan until another change lands. `collect_desktop_files_at` keeps its `FlameResult` signature (recursion still uses `?`); clippy `unnecessary_wraps` could flag it.
+- Queue s187 cap.2: no size bound on a `.desktop` file or entry count (`desktop_entry.rs:575` `read_to_string`, `:465`, `:39`); needs a size cap choice (e.g. 256 KiB) before landing.
+- s186 (Wayland handler panics): clean, 0 defects. Note: queue entry `dnd_grab.rs:187 unwrap on create_object` has no referent in this checkout (stale).

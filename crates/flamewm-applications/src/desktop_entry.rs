@@ -244,12 +244,19 @@ fn collect_desktop_files_at(
     depth: usize,
 ) -> FlameResult<()> {
     visit(dir);
-    for item in fs::read_dir(dir).map_err(|error| {
-        FlameError::new(
-            ErrorCode::IoFailure,
-            format!("read applications directory: {error}"),
-        )
-    })? {
+    // An unreadable directory (EACCES from a root-owned subtree, a dead mount) is skipped on its
+    // own: failing here would abandon every remaining root and leave the session with no apps.
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "skip unreadable applications directory {}: {error}",
+                dir.display()
+            );
+            return Ok(());
+        }
+    };
+    for item in entries {
         let item = match item {
             Ok(item) => item,
             Err(error) => {
