@@ -559,6 +559,16 @@ thread_local! {
 }
 
 impl ExplorerApp {
+    /// A row drag that stays over the same drop target, scroll origin and list only moves the drag
+    /// ghost; everything else `project` writes derives from state that did not change. Same position
+    /// formula as `project`, so the next full projection agrees.
+    pub(crate) fn project_drag_ghost(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        if let Some(drag) = self.row_drag.as_ref().filter(|drag| drag.dragging) {
+            doc.position("drag-ghost", drag.pointer.0 - 12.0, drag.pointer.1 + 16.0)?;
+        }
+        Ok(())
+    }
+
     /// The rubber-band overlay is the only thing a rubber drag changes before release. It is four
     /// 2px edge strips (no fill) rather than one bordered box: the render layer damages the old and
     /// new box of every node that moved, so a single box repaints its whole area on each motion,

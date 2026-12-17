@@ -1307,6 +1307,15 @@ fn run() -> Result<(), String> {
                     {
                         app.refresh_drop_zones(&*document);
                     }
+                    // A row drag already past the threshold: remember the drop target so a motion that only
+                    // moves the ghost can skip the whole-window projection below.
+                    let ghost_drag_before = action.phase == UiActionPhase::Motion
+                        && app.row_drag.as_ref().is_some_and(|drag| drag.dragging);
+                    let drop_before = if ghost_drag_before {
+                        app.drop_folder.clone()
+                    } else {
+                        None
+                    };
                     app.event(action);
                     // Before the early returns below: the drag must start while the button is still down.
                     if let Some(paths) = app.file_drag_out.take()
@@ -1319,6 +1328,21 @@ fn run() -> Result<(), String> {
                     // N notches cost one relayout per frame instead of N.
                     if action.action == "scroll" && app.glide.is_animating(Instant::now()) {
                         return Ok(());
+                    }
+                    // Motion of a running row drag over the same drop target, origin and list moves only the
+                    // ghost (`project_drag_ghost`); a target, origin, list or drag-state change projects in full.
+                    if ghost_drag_before
+                        && !app.list_dirty
+                        && app.scroll_origin == scroll_origin_before
+                        && app.drop_folder == drop_before
+                        && app.row_drag.as_ref().is_some_and(|drag| drag.dragging)
+                        && app.chooser.is_none()
+                        && app.rubber.is_none()
+                        && app.col_drag.is_none()
+                        && app.scroll_drag.is_none()
+                        && !app.glide.is_animating(Instant::now())
+                    {
+                        return app.project_drag_ghost(document);
                     }
                     // A hover is a pointer position, not a state change: the Explorer paints no hover
                     // state, so every pointer move over a row would otherwise re-project the whole window.
