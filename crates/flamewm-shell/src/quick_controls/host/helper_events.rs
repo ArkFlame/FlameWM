@@ -342,7 +342,7 @@ pub fn route_helper_event(
         if let Some(payload) = event.action.text.as_deref() {
             if let Some(next) = power_key_action(payload, snapshot.power_focus) {
                 snapshot.power_focus = Some(next);
-                *reprojection = true;
+                *focus_pending = true;
             }
         }
         return true;

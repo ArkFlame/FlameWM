@@ -208,7 +208,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         snapshot,
         dispatcher,
         system_reprojection_pending: false,
-        network_focus_pending: false,
+        focus_pending_flag: false,
         queue: VecDeque::new(),
         shutdown: false,
         cursor_theme,
@@ -394,7 +394,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 &mut state.snapshot,
                 state.dispatcher.as_ref(),
                 &mut state.system_reprojection_pending,
-                &mut state.network_focus_pending,
+                &mut state.focus_pending_flag,
             );
             if r2_probe && state.system_reprojection_pending {
                 eprintln!("r2 flag t_us={} audio_tab={:?}", r2_now_us(), state.snapshot.audio_tab);

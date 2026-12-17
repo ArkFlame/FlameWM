@@ -138,26 +138,34 @@ pub(crate) fn tick_host(
             state.borrow_mut().system_reprojection_pending = true;
         }
     }
-    // Tab, Up and Down in the Wi-Fi list move only the focus ring: repaint the eight row outlines.
-    // A pending full reprojection below already draws the ring, so it takes the flag with it.
+    // Wi-Fi Tab/Up/Down and power Tab move only a focus ring: repaint those outlines. A pending
+    // full reprojection below already draws the ring, so it takes the flag with it.
     let focus_only = {
         let mut guard = state.borrow_mut();
-        let pending = std::mem::take(&mut guard.network_focus_pending);
-        if pending
-            && !guard.system_reprojection_pending
-            && guard.surfaces.open == Some(QuickControlKind::Network)
-        {
-            guard
-                .surfaces
-                .handle(QuickControlKind::Network)
-                .map(|surface| (surface, guard.snapshot.network_focus))
-        } else {
-            None
+        let pending = std::mem::take(&mut guard.focus_pending_flag);
+        match guard.surfaces.open {
+            Some(kind @ (QuickControlKind::Network | QuickControlKind::Battery))
+                if pending && !guard.system_reprojection_pending =>
+            {
+                guard.surfaces.handle(kind).map(|surface| {
+                    let focus = if kind == QuickControlKind::Network {
+                        guard.snapshot.network_focus
+                    } else {
+                        guard.snapshot.power_focus
+                    };
+                    (surface, kind, focus)
+                })
+            }
+            _ => None,
         }
     };
-    if let Some((surface, focus)) = focus_only {
+    if let Some((surface, kind, focus)) = focus_only {
         runtime.with_document(surface, |document| {
-            crate::projection::project_network_focus(document, focus)
+            if kind == QuickControlKind::Network {
+                crate::projection::project_network_focus(document, focus)
+            } else {
+                project_power_focus(document, focus)
+            }
         })?;
         runtime.redraw(surface)?;
     }
