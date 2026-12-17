@@ -267,11 +267,27 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.startup_command.is_some() {
-            self.startup_command_text(event.text.as_deref().unwrap_or_default());
+            let text = event.text.as_deref().unwrap_or_default();
+            self.startup_command_text(text);
+            if draft_text_is_plain(text) && self.client.ui().page == SettingsPage::Startup {
+                // Typing edits only the command field and its message; the memoized rows and
+                // candidates are re-projected unchanged, no snapshot input moved.
+                self.error = None;
+                self.sync_error(document);
+                return self.sync_startup(document);
+            }
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.color_picker.is_some() {
-            self.color_picker_text(event.text.as_deref().unwrap_or_default())?;
+            let text = event.text.as_deref().unwrap_or_default();
+            self.color_picker_text(text)?;
+            if draft_text_is_plain(text) {
+                // Hex digits and Backspace edit only the picker buffer; Enter writes the colour
+                // and Escape closes the picker, so those keep the full settle.
+                self.error = None;
+                self.sync_error(document);
+                return self.sync_color_picker(document);
+            }
             return self.settle(document);
         }
         let action = parse_action(event.action.as_str())?;

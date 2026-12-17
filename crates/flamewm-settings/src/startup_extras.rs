@@ -64,8 +64,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Feeds typed text into the command draft, submitting through the startup-page facade.
     pub(crate) fn startup_command_text(&mut self, text: &str) {
         type_command(&mut self.startup_command, text, startup_page::add_command);
-        // A submitted command may have added an autostart entry; the next repaint re-reads.
-        self.xdg_cache.borrow_mut().clear();
+        // Only Enter submits (and may add an autostart entry), so plain typing keeps the memoized
+        // rows and candidates; the next repaint after a submit re-reads.
+        if text.contains(['\n', '\r']) {
+            self.xdg_cache.borrow_mut().clear();
+        }
     }
 
     /// Projects the picker's current candidate and the command field from the candidates the
