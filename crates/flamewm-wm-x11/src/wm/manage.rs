@@ -508,10 +508,14 @@ impl<C: Connection> Wm<'_, C> {
             )
         });
         let frame_rect = if let Some(rect) = remembered {
-            crate::frame::coords::RootRect::from_legacy(crate::window_config::fit_to(
-                rect,
-                work_root.to_legacy(),
-            ))
+            // A remembered rect restores like every other restore (`fit_restore_rect`): sized and
+            // slid fully into the output it belongs to. The quarter-visible drag rule against the
+            // whole-screen box left a rect parked in a gap between outputs on no output at all.
+            let work = self.work_area_for_rect(rect);
+            crate::frame::geometry::fit_restore_rect(
+                crate::frame::coords::RootRect::from_legacy(rect),
+                crate::frame::coords::RootRect::from_legacy(work),
+            )
         } else if let Some(parent) = centre_over {
             let base = crate::frame::geometry::plan_initial_map(&initial_req, origin, size).frame;
             let (cx, cy) = (

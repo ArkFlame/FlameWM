@@ -112,14 +112,6 @@ impl WindowConfig {
     }
 }
 
-/// Keeps a remembered frame rect inside `bounds` (the work area), so a monitor change cannot strand it.
-pub fn fit_to(rect: Rect, bounds: Rect) -> Rect {
-    to_rect(flamewm_window_core::keep_visible(
-        from_rect(rect),
-        from_rect(bounds),
-    ))
-}
-
 fn to_rect(rect: flamewm_api::Rect) -> Rect {
     Rect::new(
         rect.x,
