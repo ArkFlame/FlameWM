@@ -207,7 +207,12 @@ impl<C: Connection> Wm<'_, C> {
         // and inactive look (`ChromeState.active`); nothing else repaints them on a focus change.
         // Queued for the batch boundary, where title/icon notifies already paint once per client.
         if !was_active {
-            if let Some(left) = previous_active {
+            // A previous active that is minimized or on another desktop has no visible frame.
+            if let Some(left) = previous_active.filter(|left| {
+                self.clients
+                    .get(left)
+                    .is_some_and(|state| state.visible_on(self.current_workspace))
+            }) {
                 self.defer_chrome_paint(left);
             }
             self.defer_chrome_paint(client);
