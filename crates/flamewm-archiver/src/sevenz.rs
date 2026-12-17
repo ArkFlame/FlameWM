@@ -1147,14 +1147,28 @@ fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>) {
     }
 }
 
-/// Removes symlinks and special nodes from the staging tree. Regular files and directories stay.
+/// Removes symlinks and special nodes from the staging tree. Regular files and directories stay,
+/// minus setuid/setgid/sticky (and, for directories, group/other write) exactly like the zip and
+/// tar paths (`extract.rs`), which never restore them from an archive. Best effort: a failed
+/// chmod never fails an otherwise complete extraction.
 fn prune(dir: &Path, skipped: &mut usize) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        let file_type = fs::symlink_metadata(&path)?.file_type();
+        let meta = fs::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+        let mode = meta.permissions().mode() & 0o7777;
         if file_type.is_dir() {
+            let safe = (mode & 0o755) | 0o700;
+            if mode != safe {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(safe));
+            }
             prune(&path, skipped)?;
-        } else if !file_type.is_file() {
+        } else if file_type.is_file() {
+            if mode & 0o7000 != 0 {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777));
+            }
+        } else {
             fs::remove_file(&path)?;
             *skipped += 1;
         }
