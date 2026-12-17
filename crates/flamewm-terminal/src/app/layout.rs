@@ -444,7 +444,7 @@ impl App {
     }
 
     /// Directory a new pane starts in: the focused shell's when it is a readable directory, else home.
-    fn split_cwd(&self) -> Option<PathBuf> {
+    pub(super) fn split_cwd(&self) -> Option<PathBuf> {
         self.focused_pane()
             .and_then(|pane| pane.session.working_directory())
             .filter(|dir| usable_dir(dir))

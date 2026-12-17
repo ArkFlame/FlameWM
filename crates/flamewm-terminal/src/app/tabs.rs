@@ -351,9 +351,8 @@ impl App {
 
     /// Opens a tab in the focused pane's working directory (the shell when the directory is unknown).
     pub fn open_tab_here(&mut self) -> Result<(), String> {
-        let cwd = self
-            .focused_pane()
-            .and_then(|pane| pane.session.working_directory());
+        // Same fallback as a split: a deleted or unreadable cwd falls back to home.
+        let cwd = self.split_cwd();
         self.open_tab(Launch::shell(cwd))
     }
 
