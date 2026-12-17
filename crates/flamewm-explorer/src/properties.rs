@@ -55,27 +55,56 @@ pub fn read(path: &Path) -> io::Result<Properties> {
 }
 
 /// Total bytes under `path` without following symlinks. Unreadable children are skipped.
-/// Parks between directories while the gate is paused (window covered); `total` and `pending` are
-/// kept across the park, so a resumed walk finishes with the same sum. Returns
-/// `ErrorKind::Interrupted` when the gate is cancelled.
+/// Parks between entries while the gate is paused (window covered); `total` is kept across the
+/// park, so a resumed walk finishes with the same sum. Directory iterators stay open on a stack,
+/// so a huge directory is walked lazily instead of materialising every child path first.
+/// Returns `ErrorKind::Interrupted` when the gate is cancelled.
 pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
+    // A closed dialog cancels the gate: never start reading directories in that case.
+    if gate.park() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
     let mut total = 0u64;
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(total);
+    };
+    total += meta.len();
+    if !meta.is_dir() {
+        return Ok(total);
+    }
+    let Ok(children) = fs::read_dir(path) else {
+        return Ok(total);
+    };
+    let mut stack = vec![children];
+    loop {
+        // Take the next entry without holding a borrow of `stack`, so a sub-directory
+        // iterator can be pushed while the parent stays open.
+        let next = match stack.last_mut() {
+            Some(iter) => iter.next(),
+            None => break,
+        };
+        let Some(child) = next else {
+            stack.pop();
+            continue;
+        };
         if gate.park() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
+        let Ok(child) = child else {
+            continue;
+        };
+        let child_path = child.path();
+        let Ok(meta) = fs::symlink_metadata(&child_path) else {
             continue;
         };
         total += meta.len();
         if !meta.is_dir() {
             continue;
         }
-        let Ok(children) = fs::read_dir(&dir) else {
+        let Ok(grandchildren) = fs::read_dir(&child_path) else {
             continue;
         };
-        pending.extend(children.flatten().map(|c| c.path()));
+        stack.push(grandchildren);
     }
     Ok(total)
 }
