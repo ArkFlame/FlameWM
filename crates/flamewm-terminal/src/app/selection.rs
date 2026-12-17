@@ -320,11 +320,12 @@ impl App {
     }
 }
 
-/// Pasted text without ESC or C1 controls, which can introduce terminal control sequences.
+/// Pasted text without C0/C1 controls (ESC, ^C, ^D, ^Z, BEL, CR, DEL...) that would act as keystrokes or
+/// introduce terminal sequences. Only newline (sent as CR) and tab survive.
 #[must_use]
 pub fn sanitize_paste(text: &str) -> String {
     text.chars()
-        .filter(|&c| c != '\x1b' && !('\u{80}'..='\u{9f}').contains(&c))
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect()
 }
 

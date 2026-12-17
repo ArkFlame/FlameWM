@@ -516,3 +516,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 
 ### Cohort 71
 - No source change. s184 (`mxqudpso-aebadf`) designed the Bluetooth degrade+retry (`degrade()` + `mark_unavailable()` in `bluetooth.rs`, `on_ready(&mut self)`, `lib.rs` `next_retry_in`/`reconcile`, x11 `runtime/mod.rs:196` registration kept as `mut` and refreshed like the other providers). NOT landed, reasons found while verifying: `BluetoothDeviceControl` also has a Wayland consumer (`wm-wayland/control/media.rs:190` calls `bluetooth.borrow().on_ready()`, would need `borrow_mut`) whose reactor registration is never refreshed, so dropping the pump there leaves a stale closed fd registered (possible bogus wakes after fd reuse); the Wayland side needs its own re-register path first. The shell's Bluetooth source (`startup.rs:692`) is a different type and already removes itself on error.
+
+### Cohort 72
+- Terminal paste: `sanitize_paste` now keeps only `\n` (sent as CR) and `\t` besides printable text, dropping every other C0, DEL and C1 (was ESC + C1 only). ^C/^D/^Z/CR in a middle-click PRIMARY paste no longer act as keystrokes (ISIG/EOF are not protected by bracketed paste). s183 cap.1 fix (a). Existing hostile-paste test expectations updated for the dropped BEL (`app/tests.rs:1148,1168`). A pasted `\r\n` now sends one CR instead of two.
+- Queue s183: OSC 0/2 title keeps bidi/format chars (U+200B-200F, 202A-202E, 2066-2069) (`screen.rs:1214`); DCS/APC/PM/SOS ignore state has no byte bound (`parser.rs:371`, availability only).

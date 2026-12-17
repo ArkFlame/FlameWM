@@ -1145,7 +1145,7 @@ fn link_under_the_pointer_resolves_from_the_visible_line() {
 fn paste_strips_escape_introducers_and_brackets_only_when_enabled() {
     use super::selection::{paste_bytes, sanitize_paste};
     let hostile = "ls\x1b[201~; rm -rf ~\n\x1b]0;x\x07\u{9b}31m";
-    assert_eq!(sanitize_paste(hostile), "ls[201~; rm -rf ~\n]0;x\x0731m");
+    assert_eq!(sanitize_paste(hostile), "ls[201~; rm -rf ~\n]0;x31m");
     let bracketed = paste_bytes(hostile, true);
     assert!(bracketed.starts_with(b"\x1b[200~"));
     assert!(bracketed.ends_with(b"\x1b[201~"));
@@ -1165,7 +1165,7 @@ fn paste_strips_escape_introducers_and_brackets_only_when_enabled() {
         !plain.contains(&0x1b),
         "no ESC reaches a shell that did not ask for bracketed paste"
     );
-    assert_eq!(plain, b"ls[201~; rm -rf ~\r]0;x\x0731m".to_vec());
+    assert_eq!(plain, b"ls[201~; rm -rf ~\r]0;x31m".to_vec());
 }
 
 /// Alt+C inside the find bar flips case sensitivity without editing the query. The bar shows the state.
