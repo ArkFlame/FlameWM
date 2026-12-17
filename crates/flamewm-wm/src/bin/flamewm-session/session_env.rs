@@ -282,7 +282,7 @@ impl SessionRegistry {
         let mut alive = Vec::new();
         let mut dead = Vec::new();
         for (pid, path) in self.env_entries() {
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Some(text) = read_env_file(&path) else {
                 continue;
             };
             if entry_alive(pid, &text, &live, &starttime) {
@@ -317,6 +317,29 @@ impl SessionRegistry {
             })
             .collect()
     }
+}
+
+/// Registry entries are a few hundred bytes of `KEY=value` lines; anything larger is not ours.
+const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+
+/// Reads one registry entry without ever blocking startup: `O_NONBLOCK` so a FIFO planted at
+/// `<pid>.env` cannot park `open(2)` before the WM starts, `O_NOFOLLOW`, regular files only, and a
+/// size bound on the read.
+fn read_env_file(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_ENV_FILE_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_ENV_FILE_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 const STARTTIME_PREFIX: &str = "#starttime=";
