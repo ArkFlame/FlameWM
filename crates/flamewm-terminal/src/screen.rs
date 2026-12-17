@@ -1208,11 +1208,12 @@ impl Perform for Screen {
 
     fn osc(&mut self, segments: &[Vec<u8>]) {
         let Some(code) = segments.first() else { return };
-        if matches!(code.as_slice(), b"0" | b"2")
-            && let Some(title) = segments.get(1)
-        {
+        if matches!(code.as_slice(), b"0" | b"2") && segments.len() > 1 {
+            // The parser splits every `;`, but a title is the whole remainder: `2;/src;git status`
+            // is one title, not `/src`.
+            let raw = segments[1..].join(&b';');
             self.title = Some(
-                String::from_utf8_lossy(title)
+                String::from_utf8_lossy(&raw)
                     .chars()
                     .filter(|c| !c.is_control())
                     .take(MAX_TITLE_CHARS)

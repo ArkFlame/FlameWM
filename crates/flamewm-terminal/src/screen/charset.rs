@@ -4,7 +4,13 @@
 #[must_use]
 pub fn char_width(c: char) -> usize {
     let u = c as u32;
-    if matches!(u, 0x0300..=0x036f | 0x200b..=0x200f | 0xfe00..=0xfe0f | 0x20d0..=0x20ff) {
+    // Combining marks plus the invisible format (Cf) scalars: bidi controls, word joiner, BOM. A
+    // program must not spend a cell, or smuggle a reordering override into a copy, per scalar.
+    // (U+00AD stays width 1, as in glibc.)
+    if matches!(u,
+        0x0300..=0x036f | 0x061c | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064
+        | 0x2066..=0x2069 | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfeff | 0xfff9..=0xfffb)
+    {
         return 0;
     }
     let wide = matches!(u,
