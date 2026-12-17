@@ -1352,9 +1352,11 @@ impl NetworkManagerProvider {
         }
         if let Some(state) = properties.state {
             self.status.snapshot.kind = match state {
-                20 | 30 => NetworkKind::Disconnected,
+                10 | 20 | 30 => NetworkKind::Disconnected,
                 40 => NetworkKind::Connecting,
-                70 => {
+                // 50 (local) and 60 (site) are connected without full internet: a captive portal
+                // must not stay "Connecting".
+                50 | 60 | 70 => {
                     if self
                         .wifi_devices
                         .values()
