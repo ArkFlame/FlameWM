@@ -263,7 +263,8 @@ impl Cursors {
         let size = std::env::var("XCURSOR_SIZE")
             .ok()
             .and_then(|size| size.trim().parse::<u32>().ok())
-            .filter(|size| *size > 0)
+            // A huge value makes decode_frame keep a 4096x4096 image (67 MB) for each of 36 shapes.
+            .filter(|size| (8..=256).contains(size))
             .unwrap_or(DEFAULT_SIZE);
         let mut themes = vec![xcursor::CursorTheme::load(&name)];
         if name != "default" {

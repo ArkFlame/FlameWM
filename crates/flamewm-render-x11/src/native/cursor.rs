@@ -258,9 +258,18 @@ impl XcursorBackend {
             load,
             set_theme,
             static_api,
+            // 8..=256 on both the argument and XCURSOR_SIZE: 0 or a huge value would otherwise be
+            // handed to libXcursor, which materialises a 4096x4096 image (64 MB) per cursor kind.
             size: size
-                .filter(|size| *size > 0)
-                .or_else(|| std::env::var("XCURSOR_SIZE").ok()?.parse().ok())
+                .filter(|size| (8..=256).contains(size))
+                .or_else(|| {
+                    std::env::var("XCURSOR_SIZE")
+                        .ok()?
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|size| (8..=256).contains(size))
+                })
                 .unwrap_or(24),
             theme: theme.filter(|name| !name.is_empty()).map(str::to_owned),
             _library: loaded,
