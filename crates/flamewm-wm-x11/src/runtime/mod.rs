@@ -263,6 +263,9 @@ fn run_session(
                     Ok(0) => return FdAction::Remove,
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // A signal during the read is not a closed source; removing it would strand
+                    // every later audio snapshot (the producer only queues while a wake can follow).
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return FdAction::Remove,
                 }
             }
@@ -404,6 +407,9 @@ fn run_session(
                     Ok(0) => return FdAction::Remove,
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // A signal during the read is not a closed source; removing it would strand
+                    // every later audio snapshot (the producer only queues while a wake can follow).
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return FdAction::Remove,
                 }
             }
