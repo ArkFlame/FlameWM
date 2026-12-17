@@ -1,6 +1,4 @@
 //! Start menu projection: rail and flyout documents, flyout geometry, highlight and view notes.
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use super::*;
 use crate::projection::ProgramRow;
 
@@ -216,20 +214,6 @@ pub fn start_scroll_thumb_geometry(
     Some((top, height))
 }
 
-/// Completed flyout document rewrites. A hover on the same row is redundant only when a
-/// projection actually landed after that row was noted; a refused, failed or cancelled rewrite
-/// leaves the note stale and the next hover must retry instead of leaving the column closed.
-static START_PROJECTION_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-#[must_use]
-pub(crate) fn start_projection_epoch() -> u64 {
-    START_PROJECTION_EPOCH.load(Ordering::SeqCst)
-}
-
-fn bump_start_projection_epoch() -> u64 {
-    START_PROJECTION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
-}
-
 #[derive(Debug)]
 pub struct StartViewNote {
     last_view: Option<flamewm_shell_core::start_menu::StartView>,
@@ -240,7 +224,11 @@ pub struct StartViewNote {
     /// cannot take the one highlight back from the keyboard after an arrow moved it away.
     /// `None` while the pointer is outside the list (cleared by [`Self::cancel_hover`]).
     hovered_slot: Option<usize>,
-    noted_epoch: u64,
+    /// Completed flyout document rewrites owned by this note's Start view. A hover on the
+    /// same row is redundant only when this counter advanced after that row was noted; an
+    /// unrelated projection must not make the row look already presented.
+    projected: u64,
+    noted_projected: u64,
     noted_generation: u64,
     /// Device-pixel app-row icon edge recorded for the output the Start group
     /// last opened on; [`START_ICON_PX`] until `set_icon_device_px` is called.
@@ -255,7 +243,8 @@ impl Default for StartViewNote {
             last_query: None,
             hover: crate::start::StartHoverGate::default(),
             hovered_slot: None,
-            noted_epoch: 0,
+            projected: 0,
+            noted_projected: 0,
             noted_generation: 0,
             icon_device_px: START_ICON_PX,
         }
@@ -281,16 +270,24 @@ impl StartViewNote {
         let same_state = self.last_view == Some(view)
             && self.last_category == Some(category)
             && self.last_query.as_deref() == Some(query);
-        if same_state && self.noted_epoch != start_projection_epoch() {
+        if same_state && self.noted_projected != self.projected {
             redundant_hover_counter().increment();
             return false;
         }
         self.last_view = Some(view);
         self.last_category = Some(category);
         self.last_query = Some(query.to_owned());
-        self.noted_epoch = start_projection_epoch();
+        self.noted_projected = self.projected;
         self.noted_generation = generation;
         true
+    }
+
+    /// Records that the flyout document projection this note asked for has landed. Only the
+    /// owner of the quoted view may call this: an unrelated projection must not make a
+    /// pending hover look redundant. A failed rewrite never calls it, so the next hover
+    /// retries instead of leaving the column closed.
+    pub fn mark_projected(&mut self) {
+        self.projected = self.projected.wrapping_add(1);
     }
 
     /// Invalidates a pending hover (pointer left the rail or the popup closed). The next hover
@@ -607,7 +604,6 @@ pub fn project_start_flyout_at(
         };
     document.position(START_FLYOUT_ROOT, 0.0, 0.0)?;
     document.size(START_FLYOUT_ROOT, START_COLUMN_WIDTH, flyout_height)?;
-    bump_start_projection_epoch();
     Ok(())
 }
 
@@ -1640,10 +1636,10 @@ mod tests {
         assert!(note.note_start_view(StartView::Categories, StartCategory::All, ""));
         // No flyout document landed: the same row must be retried, not deduplicated away.
         assert!(note.note_start_view(StartView::Categories, StartCategory::All, ""));
-        bump_start_projection_epoch();
+        note.mark_projected();
         assert!(!note.note_start_view(StartView::Categories, StartCategory::All, ""));
         assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
-        bump_start_projection_epoch();
+        note.mark_projected();
         assert!(note.note_start_view(StartView::AllPrograms, StartCategory::Games, ""));
     }
 
@@ -1670,7 +1666,7 @@ mod tests {
             StartCategory::Games,
         ] {
             assert!(view_note.note_start_view(StartView::Categories, category, ""));
-            bump_start_projection_epoch();
+            view_note.mark_projected();
             flyout.mark_projected(StartFlyoutContent::new(&model, category, ""));
         }
         // A stale generation from an earlier row can never be presented.
@@ -1687,7 +1683,7 @@ mod tests {
         use flamewm_shell_core::start_menu::StartView;
         let mut note = StartViewNote::default();
         assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
-        bump_start_projection_epoch();
+        note.mark_projected();
         assert!(!note.note_start_view(StartView::Categories, StartCategory::Games, ""));
 
         let last = note.hover_generation();
@@ -1699,7 +1695,7 @@ mod tests {
         );
         // With no projection for the re-entry, a second motion still retries.
         assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
-        bump_start_projection_epoch();
+        note.mark_projected();
         assert!(!note.note_start_view(StartView::Categories, StartCategory::Games, ""));
     }
 

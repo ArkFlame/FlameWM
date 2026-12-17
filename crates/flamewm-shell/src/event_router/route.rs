@@ -752,6 +752,10 @@ impl ShellLoop {
             self.shell
                 .dispatch_with_context(action, interaction.clone());
             self.apply_controls(runtime)?;
+            // The category projection requested by the note above has landed: only now may
+            // the same hover be treated as redundant. A failed projection returns early,
+            // leaving the note stale so the next hover retries.
+            self.start_view.mark_projected();
             return Ok(());
         }
         if event.action.phase == ActionPhase::Release && event.action.inside {
