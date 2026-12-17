@@ -196,6 +196,23 @@ fn symlink_produced_by_the_tool_is_removed_not_moved() {
 }
 
 #[test]
+fn symlink_entries_and_descendants_are_excluded() {
+    let listed = [
+        (PathBuf::from("ok"), Kind::Dir),
+        (PathBuf::from("ok/a.txt"), Kind::File),
+        (PathBuf::from("link"), Kind::Symlink),
+        (PathBuf::from("link/tmp/x"), Kind::File),
+        (PathBuf::from("linkx"), Kind::File),
+        (PathBuf::from("other/link"), Kind::File),
+        (PathBuf::from("-dash"), Kind::File),
+    ];
+    assert_eq!(
+        sevenz::symlink_exclusions(&listed),
+        vec![PathBuf::from("link"), PathBuf::from("link/tmp/x")]
+    );
+}
+
+#[test]
 fn selection_moves_only_the_selected_top_level_item() {
     let dir = scratch("select");
     let listing = dir.path().join("listing.txt");

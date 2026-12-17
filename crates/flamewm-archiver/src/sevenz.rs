@@ -1,8 +1,9 @@
 //! 7z through the system `7zz` or `7z` binary. No 7z decoder is linked.
 //!
-//! Listing parses `-slt` output. Extraction validates every listed name first, then unpacks into a
-//! private staging directory inside the destination, removes symlinks and special nodes found there,
-//! and moves the wanted top-level items into place. Creation writes a `.partial` file and renames it
+//! Listing parses `-slt` output. Extraction validates every listed name first, tells the tool to
+//! skip symlink entries and their descendants, then unpacks into a private staging directory inside
+//! the destination, removes special nodes found there, and moves the wanted top-level items into
+//! place. Creation writes a `.partial` file and renames it
 //! on success. Cancel kills the child process through its handle.
 //!
 //! Kill granularity is deliberately the single child pid, and no process-group kill is used:
@@ -19,6 +20,7 @@
 //! descendant still writing to one dies by `SIGPIPE`. That bounds any pipe-inheriting descendant;
 //! work it might do elsewhere is outside a tree direct exec never spawns.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
@@ -884,6 +886,26 @@ fn unix_bits(text: &str) -> u32 {
         .fold(0u32, |bits, (i, _)| bits | (0o400 >> i))
 }
 
+/// Names the tool must not extract: every symlink entry and every entry whose path has one as a
+/// proper ancestor. `listed` holds the sanitised names in listing order. A link materialised
+/// before a later child could redirect that child outside the staging directory, so both are
+/// excluded up front instead of being pruned after the tool has written through the link.
+pub(crate) fn symlink_exclusions(listed: &[(PathBuf, Kind)]) -> Vec<PathBuf> {
+    let links = listed
+        .iter()
+        .filter(|(_, kind)| *kind == Kind::Symlink)
+        .map(|(path, _)| path.as_path())
+        .collect::<HashSet<_>>();
+    if links.is_empty() {
+        return Vec::new();
+    }
+    listed
+        .iter()
+        .filter(|(path, _)| path.ancestors().any(|ancestor| links.contains(ancestor)))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 /// Extracts a 7z archive. `selection` filters the top-level items moved into `dest`.
 pub fn extract(
     archive: &Path,
@@ -904,10 +926,15 @@ pub(crate) fn extract_with(
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
     let entries = list_with(tool, archive, cancel)?;
-    // Every listed name is checked before the tool runs, so a hostile name writes nothing.
+    // Every listed name is checked before the tool runs, so a hostile name writes nothing. The
+    // sanitised names also drive the link exclusions below and match what the move loop uses.
+    let mut listed = Vec::with_capacity(entries.len());
     for entry in &entries {
-        safe_path::sanitize(&entry.path)?;
+        if let Some(path) = safe_path::sanitize(&entry.path)? {
+            listed.push((path, entry.kind));
+        }
     }
+    let excluded = symlink_exclusions(&listed);
     let roots = selection
         .iter()
         .map(|root| safe_path::sanitize(root))
@@ -944,7 +971,9 @@ pub(crate) fn extract_with(
     // orphan it in `dest`, and a panic unwinding through `stage_and_move`
     // (e.g. the progress sink in its move loop) is likewise covered.
     let (stage, _stage_guard) = allocate_stage(dest, created)?;
-    let result = stage_and_move(tool, archive, dest, &stage, &roots, progress, cancel, sink);
+    let result = stage_and_move(
+        tool, archive, dest, &stage, &roots, &excluded, progress, cancel, sink,
+    );
     let _ = fs::remove_dir_all(&stage);
     match result {
         Ok(summary) => Ok(summary),
@@ -1022,6 +1051,7 @@ fn stage_and_move(
     dest: &Path,
     stage: &Path,
     roots: &[PathBuf],
+    excluded: &[PathBuf],
     totals: Totals,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
@@ -1030,16 +1060,27 @@ fn stage_and_move(
     // unique-allocation loop there); extracting into it must not recreate it.
     let mut out_flag = OsString::from("-o");
     out_flag.push(stage);
-    let args = [
+    let mut args = vec![
         OsString::from("x"),
         OsString::from("-y"),
         OsString::from("-bd"),
         OsString::from("-bso0"),
         OsString::from("-bsp0"),
         out_flag,
-        OsString::from("--"),
-        archive.as_os_str().to_owned(),
     ];
+    if !excluded.is_empty() {
+        // `-spd` makes every following `-x!` a literal name, so a listed name containing `*` or
+        // `?` cannot widen the exclusion. The name stays inside the switch's value, so one
+        // beginning with `-` is never parsed as another switch.
+        args.push(OsString::from("-spd"));
+        for name in excluded {
+            let mut arg = OsString::from("-x!");
+            arg.push(name);
+            args.push(arg);
+        }
+    }
+    args.push(OsString::from("--"));
+    args.push(archive.as_os_str().to_owned());
     run(tool, &args, None, cancel)?;
     // Last cancel point after the tool exits: `run` reports the child's success even when a
     // cancel arrived during its final phase, so without this check a cancelled call would
@@ -1050,7 +1091,10 @@ fn stage_and_move(
         return Err(ArchiveError::Cancelled);
     }
 
-    let mut skipped = 0usize;
+    // The excluded entries never reach the stage, so they are counted here exactly like the zip
+    // and tar paths count a link they refuse to materialise; `prune` adds any special node the
+    // tool still produced.
+    let mut skipped = excluded.len();
     prune(stage, &mut skipped)?;
     let items = if roots.is_empty() {
         fs::read_dir(stage)?
