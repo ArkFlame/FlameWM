@@ -45,6 +45,20 @@ pub(crate) fn argb_to_rgba(argb: &[u32]) -> Vec<u8> {
     rgba
 }
 
+/// The installed pixmap to re-upload into, when it already spans the new snapshot's size.
+///
+/// A refresh of the same surface keeps its size, so the retained pixmap is reused instead of
+/// allocating and freeing a XID per frame. A size change returns `None` and allocates.
+pub(crate) fn reusable_pixmap(
+    installed: Option<&SurfaceBackdrop>,
+    width: u32,
+    height: u32,
+) -> Option<Pixmap> {
+    installed
+        .filter(|installed| installed.width == width && installed.height == height)
+        .map(|installed| installed.pixmap)
+}
+
 /// Whether `installed` already holds exactly these pixels (`rgba`, from [`argb_to_rgba`]) at this size.
 pub(crate) fn snapshot_matches(
     installed: &SurfaceBackdrop,
@@ -97,8 +111,10 @@ fn backdrop_region_crop(
 impl X11App {
     /// Replaces the retained backdrop with `argb` (row-major 0xAARRGGBB, `width * height`
     /// words). The previous pixmap is freed only after the replacement is uploaded. Identical
-    /// pixels at the same size keep the retained pixmap and upload nothing. Returns whether the
-    /// retained backdrop changed.
+    /// pixels at the same size keep the retained pixmap and upload nothing. A changed snapshot of
+    /// the same size re-uploads into the retained pixmap, so a live refresh keeps its XID and the
+    /// source picture cached for it; only a size change allocates a new pixmap and frees the old
+    /// one after the upload. Returns whether the retained backdrop changed.
     ///
     /// # Safety
     ///
@@ -120,8 +136,20 @@ impl X11App {
         {
             return Ok(false);
         }
+        if let Some(pixmap) = reusable_pixmap(self.surface_backdrop.as_ref(), width, height) {
+            // A failed upload leaves the pixmap untouched, so the retained snapshot stays whole.
+            unsafe { self.upload_argb_into_pixmap(pixmap, argb, width, height)? };
+            if let Some(installed) = self.surface_backdrop.as_mut() {
+                installed.rgba = Some(rgba);
+            }
+            // The pixmap id is unchanged, so the paint latch cannot prove the backbuffer holds
+            // these pixels; clearing it makes the next frame repaint them.
+            self.surface_backdrop_painted = None;
+            return Ok(true);
+        }
         let pixmap = unsafe { self.upload_argb_pixmap(argb, width, height)? };
         self.clear_surface_backdrop();
+
         self.surface_backdrop = Some(SurfaceBackdrop {
             pixmap,
             width,
@@ -990,6 +1018,19 @@ mod tests {
     #[test]
     fn argb_to_rgba_keeps_channel_order_and_alpha() {
         assert_eq!(argb_to_rgba(&[0x80_11_22_33]), vec![0x11, 0x22, 0x33, 0x80]);
+    }
+
+    #[test]
+    fn same_size_snapshot_reuses_installed_pixmap() {
+        let argb = [0xff_10_20_30, 0x80_40_50_60, 0xff_00_00_00, 0x00_00_00_00];
+        let kept = installed(&argb, 2, 2);
+        assert_eq!(reusable_pixmap(Some(&kept), 2, 2), Some(1));
+        assert_eq!(
+            reusable_pixmap(Some(&kept), 1, 4),
+            None,
+            "a size change allocates"
+        );
+        assert_eq!(reusable_pixmap(None, 2, 2), None, "no install allocates");
     }
 
     #[test]
