@@ -764,7 +764,9 @@ impl LineInput {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if printable(text) {
+        // A line past the command cap is never recorded or suggested, so a huge paste only marks
+        // the line unknown instead of growing the tracked copy of what the shell already holds.
+        if printable(text) && self.text.len().saturating_add(text.len()) <= MAX_COMMAND_BYTES {
             self.insert_str(text);
         } else {
             self.unknown();
