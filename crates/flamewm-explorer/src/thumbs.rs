@@ -360,16 +360,25 @@ fn decode_canvas(
     }
 }
 
-/// Opens a source that is a regular file within the byte cap. The type and size check runs before the
-/// open so a FIFO or device in the listing can never block the worker on a read. The handle is
-/// capped at `MAX_SOURCE_BYTES` too: a file that grows after the metadata check cannot make the
-/// worker read (and hold) more than the documented cap.
+/// Opens a source that is a regular file within the byte cap. The file is opened first and
+/// non-blocking, then the type and size are checked on the opened handle: a FIFO or device swapped
+/// in after a path check can neither park the only worker in `open` (a FIFO without a writer fails
+/// with ENXIO) nor be read. The handle is capped at `MAX_SOURCE_BYTES` too: a file that grows later
+/// cannot make the worker read (and hold) more than the documented cap.
 fn open_source(path: &Path) -> Option<Take<fs::File>> {
-    let meta = fs::metadata(path).ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Linux O_NONBLOCK; the crate carries no libc dependency (same value the wallpaper loader uses).
+    const O_NONBLOCK: i32 = 0o4000;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    Some(fs::File::open(path).ok()?.take(MAX_SOURCE_BYTES))
+    Some(file.take(MAX_SOURCE_BYTES))
 }
 
 /// Reads at most `limit` bytes from the front of `file`, stopping early at end of file.

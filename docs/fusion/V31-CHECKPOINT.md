@@ -490,3 +490,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 
 ### Cohort 65
 - No source change. s176 (`mxqu4luc-2773b9`) produced a tray-only re-attach design: new `register_tray_source` + `arm_tray_retry` in `flamewm-shell/src/startup.rs` (reusing `bus_retry_link_delay`/`bus_retry_next_attempt`, 30 s base, cap 300 s), `TrayHost::reattach` (same `Rc`, `forget_panel_documents()`, dirty) and `watcher.rs` reconnect. Deferred, not landed: three files, two spots the designer flagged as compiler-dependent (`Message::new_method_call` chain in `release_names`, a double borrow in `arm_tray_retry`), and unbuilt code would be the only check. Known gap: items that ignore the watcher owner change stay invisible after re-attach. Notifications and polkit still stay `Remove`d for the session after a user-bus restart (polkit also needs in-flight prompts failed).
+
+### Cohort 66
+- Explorer thumbnail `open_source` opens non-blocking first and validates the opened handle (regular file, size cap), mirroring the wallpaper loader; a FIFO swapped in after the old path check can no longer park the single thumbnail worker in `open`. s178 cap.1 fix 1.
+- Queue s178: GIF frame decode gates the logical screen but not the image-descriptor size the `gif` crate allocates from (`image-core/gif_frame.rs:26-37`; UNVERIFIED whether gif 0.14 applies its own memory limit: check `DecodeOptions` memory-limit API in the vendored crate before deciding); the thumbnail worker has no read deadline for a hung mount.
