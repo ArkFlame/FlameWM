@@ -631,6 +631,15 @@ fn notify_call_with<'a>(
     call
 }
 
+/// A `Notify` call attributed to `sender`, as the bus would report it.
+fn sender_notify(sender: &str, summary: &str) -> Message {
+    let mut call = notify_call_with("mail", summary, 0, []);
+    call.set_sender(Some(
+        dbus::strings::BusName::new(sender).expect("valid sender name"),
+    ));
+    call
+}
+
 struct Inbox {
     notifications: BTreeMap<u32, Notification>,
     updates: VecDeque<NotificationUiUpdate>,
@@ -900,4 +909,80 @@ fn sender_quota_does_not_block_other_connections_or_same_sender_replacements() {
     assert_ne!(other, first);
     assert_eq!(send(&mut inbox, ":1.10", "replacement", first), Some(first));
     assert_eq!(inbox.notifications[&other].view.summary, "first");
+}
+
+#[test]
+fn removing_by_sender_drops_only_that_client_in_id_order() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let first = notify_id(inbox.call(&sender_notify(":1.20", "first"))).unwrap();
+    let other = notify_id(inbox.call(&sender_notify(":1.21", "other"))).unwrap();
+    let third = notify_id(inbox.call(&sender_notify(":1.20", "third"))).unwrap();
+
+    assert_eq!(
+        remove_for_sender(&mut inbox.notifications, ":1.20"),
+        vec![first, third]
+    );
+    assert_eq!(
+        inbox.notifications.keys().copied().collect::<Vec<_>>(),
+        vec![other]
+    );
+    // A name with no live toasts removes nothing.
+    assert_eq!(
+        remove_for_sender(&mut inbox.notifications, ":1.99"),
+        Vec::<u32>::new()
+    );
+    assert_eq!(inbox.notifications.len(), 1);
+}
+
+#[test]
+fn vanished_client_toasts_are_closed_and_reported() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let gone = notify_id(inbox.call(&sender_notify(":1.10", "first"))).unwrap();
+    let kept = notify_id(inbox.call(&sender_notify(":1.11", "second"))).unwrap();
+
+    let mut signal = Message::new_signal(DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
+        .expect("owner changed signal");
+    signal.set_sender(Some(
+        dbus::strings::BusName::new(DBUS_SERVICE).expect("valid bus name"),
+    ));
+    signal.append_items(&[
+        MessageItem::Str(":1.10".to_owned()),
+        MessageItem::Str(":1.10".to_owned()),
+        MessageItem::Str(String::new()),
+    ]);
+    let mut signals = Vec::new();
+    let disposition = handle_message(
+        &signal,
+        &mut ProviderState::Owned,
+        &mut inbox.notifications,
+        &mut inbox.updates,
+        &mut inbox.next_id,
+        &mut inbox.history,
+        &mut inbox.images,
+        &mut signals,
+        &mut false,
+        Instant::now(),
+    );
+
+    assert!(matches!(disposition, MessageDisposition::Handled));
+    assert_eq!(
+        inbox.notifications.keys().copied().collect::<Vec<_>>(),
+        vec![kept]
+    );
+    assert_eq!(
+        inbox.updates.back(),
+        Some(&NotificationUiUpdate::Close {
+            id: gone,
+            reason: NotificationCloseReason::Undefined,
+        })
+    );
+    assert_eq!(signals.len(), 1);
+    assert_eq!(
+        signals[0].member().expect("member").to_string(),
+        "NotificationClosed"
+    );
+    assert_eq!(
+        signals[0].get_items(),
+        vec![MessageItem::UInt32(gone), MessageItem::UInt32(4)]
+    );
 }

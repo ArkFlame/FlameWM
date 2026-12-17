@@ -402,7 +402,18 @@ impl NotificationProvider {
     }
 
     fn add_owner_match(&self) -> FlameResult<()> {
-        let rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'";
+        // The own-name rule drives ownership transitions. The `arg2=''` rule reports every name
+        // that leaves the bus, so toasts from a vanished client are dropped instead of holding a
+        // bounded slot forever.
+        self.add_match(
+            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'",
+        )?;
+        self.add_match(
+            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",
+        )
+    }
+
+    fn add_match(&self, rule: &str) -> FlameResult<()> {
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
             .append1(rule.to_owned());
@@ -662,18 +673,21 @@ fn handle_message(
             return MessageDisposition::Handled;
         }
         if message.member().is_some_and(|v| v == NAME_OWNER_CHANGED) {
-            if let Ok((name, old_owner, new_owner)) = message.read3::<&str, &str, &str>()
-                && name == NOTIFICATIONS_SERVICE
-            {
-                *state = name_state_after(
-                    *state,
-                    NameEvent::OwnerChanged {
-                        old: old_owner,
-                        new: new_owner,
-                    },
-                );
-                if new_owner.is_empty() {
-                    *name_freed = true;
+            if let Ok((name, old_owner, new_owner)) = message.read3::<&str, &str, &str>() {
+                if name == NOTIFICATIONS_SERVICE {
+                    *state = name_state_after(
+                        *state,
+                        NameEvent::OwnerChanged {
+                            old: old_owner,
+                            new: new_owner,
+                        },
+                    );
+                    if new_owner.is_empty() {
+                        *name_freed = true;
+                    }
+                } else if new_owner.is_empty() {
+                    // A client left the bus, so its toasts can never be closed or replaced by it.
+                    close_client_toasts(notifications, updates, signals, name);
                 }
             }
             return MessageDisposition::Handled;
@@ -938,6 +952,39 @@ fn close_notification(
         signals.push(closed_signal(id, NotificationCloseReason::Closed));
     }
     MessageDisposition::Reply(message.method_return())
+}
+
+/// Drops every active toast sent by `name` and returns their ids in ascending order.
+fn remove_for_sender(notifications: &mut BTreeMap<u32, Notification>, name: &str) -> Vec<u32> {
+    let ids: Vec<_> = notifications
+        .iter()
+        .filter_map(|(&id, active)| (active.sender.as_deref() == Some(name)).then_some(id))
+        .collect();
+    for id in &ids {
+        notifications.remove(id);
+    }
+    ids
+}
+
+/// Closes every toast sent by a vanished client, in the same way as a server-side closure.
+fn close_client_toasts(
+    notifications: &mut BTreeMap<u32, Notification>,
+    updates: &mut VecDeque<NotificationUiUpdate>,
+    signals: &mut Vec<Message>,
+    name: &str,
+) {
+    let ids = remove_for_sender(notifications, name);
+    for id in &ids {
+        push_update(
+            updates,
+            notifications,
+            NotificationUiUpdate::Close {
+                id: *id,
+                reason: NotificationCloseReason::Undefined,
+            },
+        );
+        signals.push(closed_signal(*id, NotificationCloseReason::Undefined));
+    }
 }
 
 fn push_update(
