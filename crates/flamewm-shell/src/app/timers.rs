@@ -812,7 +812,10 @@ impl ShellLoop {
                     self.settings_cache.as_ref(),
                 ))
                 .map(|at| at.max(now))
-                .filter(|_| !self.game_mode.active()),
+                // Locked: nothing shows the dock, so no wake (and stat pass). The unlock turn
+                // runs `sync_dock` with `catalog_checked` already past its interval, which
+                // revalidates before the dock is drawn again.
+                .filter(|_| !self.game_mode.active() && !self.shell.session_locked()),
             dock_bounce_deadline(
                 self.dock_bounce.map(|(_, bounce)| bounce),
                 self.dock_stage
