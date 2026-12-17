@@ -851,6 +851,10 @@ impl ExplorerApp {
         if !snapshot.is_determinate() || snapshot.is_finished() {
             return;
         }
+        if self.job_view.is_none() && !self.job_view_tried {
+            self.job_view_tried = true;
+            self.job_view = KioJobClient::connect().ok();
+        }
         let Some(client) = self.job_view.take() else {
             return;
         };

@@ -897,6 +897,8 @@ struct ExplorerApp {
     /// `None` when the session bus/provider is unavailable; progress still fills the explorer's
     /// own status strip in that case.
     job_view: Option<KioJobClient>,
+    /// The session-bus connect is deferred to the first determinate transfer (it blocks on D-Bus), once.
+    job_view_tried: bool,
     job_path: Option<String>,
     context_on_entry: bool,
     rubber: Option<((f32, f32), (f32, f32))>,
