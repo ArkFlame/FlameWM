@@ -957,7 +957,15 @@ fn signal_with(
             }
             match pidfd_send_signal(&pidfd, signal) {
                 Err(Errno::NOSYS) => {}
-                result => return result.map_err(|error| error.to_string()),
+                result => {
+                    // SIGTERM to a stopped (Ctrl-Z) process stays queued until SIGCONT, so the
+                    // confirmed Terminate would report success and change nothing. CONT is a no-op
+                    // for a running process.
+                    if result.is_ok() && signal == Signal::TERM {
+                        let _ = pidfd_send_signal(&pidfd, Signal::CONT);
+                    }
+                    return result.map_err(|error| error.to_string());
+                }
             }
         }
         Err(Errno::NOSYS) => {}
