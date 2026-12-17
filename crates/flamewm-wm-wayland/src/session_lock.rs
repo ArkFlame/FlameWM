@@ -165,17 +165,17 @@ impl SessionLockHandler for State {
         // A client drag owns the pointer through `DnDGrab` and would keep re-targeting motion at the
         // lock client, even offering it a drop; end the drag and drop its icon with the cover.
         self.dnd_icon = None;
-        if let Some(pointer) = self.seat.get_pointer() {
-            if pointer.is_grabbed() {
-                let time: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-                    .now()
-                    .into();
-                pointer.unset_grab(
-                    self,
-                    crate::state::next_serial(),
-                    u32::try_from(time.as_millis()).unwrap_or(0),
-                );
-            }
+        if let Some(pointer) = self.seat.get_pointer()
+            && pointer.is_grabbed()
+        {
+            let time: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+                .now()
+                .into();
+            pointer.unset_grab(
+                self,
+                crate::state::next_serial(),
+                u32::try_from(time.as_millis()).unwrap_or(0),
+            );
         }
         // History holds text copied before the lock; it must not be listable or re-selectable now.
         self.clear_clipboard_history();
