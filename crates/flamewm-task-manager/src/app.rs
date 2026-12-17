@@ -1263,8 +1263,14 @@ impl Application {
     /// Slot currently showing `identity`, if it is among the painted slots. Used to re-aim
     /// hover highlights after a re-sort or scroll moved the process to another slot.
     fn slot_of(&self, identity: (u32, u64)) -> Option<usize> {
-        let slot = self.row_position(identity)?.checked_sub(self.first)?;
-        (slot < self.rows.len()).then_some(slot)
+        // Only the painted window can hold a slot, so scan just it instead of every hit: the
+        // result is the same (`first <= position < first + rows.len()`), but a hover edge no
+        // longer walks the whole process list.
+        let window = self.hits.get(self.first..)?;
+        window.iter().take(self.rows.len()).position(|&index| {
+            let process = &self.snapshot.processes[index];
+            (process.pid, process.start) == identity
+        })
     }
     fn choose(&mut self, row: usize) {
         if let Some(identity) = self.slot_identity(row) {
