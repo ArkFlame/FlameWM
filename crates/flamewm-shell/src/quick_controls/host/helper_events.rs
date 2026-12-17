@@ -169,6 +169,7 @@ pub fn route_helper_event(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
     reprojection: &mut bool,
+    focus_pending: &mut bool,
 ) -> bool {
     sync_network_secret(snapshot);
     if surfaces.open != Some(QuickControlKind::Audio) {
@@ -357,7 +358,7 @@ pub fn route_helper_event(
             let rows = network_row_count(snapshot);
             if let Some(next) = network_focus_after_key(payload, snapshot.network_focus, rows) {
                 snapshot.network_focus = Some(next);
-                *reprojection = true;
+                *focus_pending = true;
                 return true;
             }
         }

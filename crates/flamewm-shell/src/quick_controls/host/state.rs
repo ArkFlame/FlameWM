@@ -9,6 +9,9 @@ pub(crate) struct HostState {
     pub(crate) dispatcher: Option<Arc<flamewm_control_dbus::MutationDispatcher>>,
     /// Coalesced live system update to project on the next UI turn.
     pub(crate) system_reprojection_pending: bool,
+    /// Only the Wi-Fi keyboard focus ring moved (Tab, Up, Down): the next UI turn repaints the eight
+    /// row outlines instead of the whole popup. A pending full reprojection already covers it.
+    pub(crate) network_focus_pending: bool,
     /// Parsed parent commands awaiting the tick drain.
     pub(crate) queue: VecDeque<Command>,
     /// Set on parent EOF or SHUTDOWN; the tick stops the loop cleanly.
