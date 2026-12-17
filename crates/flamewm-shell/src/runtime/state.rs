@@ -154,6 +154,12 @@ impl ShellRuntime {
                     });
                 }
             }
+            // An external lock (logind, a hotkey, another client) must not leave Start, a context menu or
+            // a quick-control popup mapped and interactive over the locked session. The same close
+            // transaction as `CloseStart`; it is idempotent when nothing is open.
+            ControlSignal::SessionLocked => {
+                self.controls.push_back(ShellControl::CloseStart);
+            }
             _ => {}
         }
     }
