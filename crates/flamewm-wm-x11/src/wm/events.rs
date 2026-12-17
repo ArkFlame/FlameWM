@@ -4,6 +4,9 @@ use super::window_state::DecorationHintChange;
 use super::*;
 use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
+/// Most `_NET_WM_STATE` atoms read back from a client (EWMH defines about 15).
+const MAX_WM_STATE_ATOMS: u32 = 64;
+
 thread_local! {
     /// A root desktop-metadata `PropertyNotify` was seen in this event-batch drain.
     /// One publish writes both `_NET_NUMBER_OF_DESKTOPS` and `_NET_DESKTOP_NAMES`,
@@ -1130,6 +1133,8 @@ impl<C: Connection> Wm<'_, C> {
 
     /// The `_NET_WM_STATE` atoms `client` currently carries.
     pub(super) fn read_net_wm_state(&self, client: Window) -> Result<Vec<Atom>, ReplyError> {
+        // EWMH defines about 15 states; a client can grow the property to tens of MiB and it is
+        // re-read on every notify, so only a bounded prefix is read.
         let reply = self
             .conn
             .get_property(
@@ -1138,7 +1143,7 @@ impl<C: Connection> Wm<'_, C> {
                 self.atoms.net_wm_state,
                 AtomEnum::ATOM,
                 0,
-                u32::MAX,
+                MAX_WM_STATE_ATOMS,
             )?
             .reply()?;
         Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
