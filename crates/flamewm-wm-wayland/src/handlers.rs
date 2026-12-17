@@ -1035,6 +1035,8 @@ impl XdgShellHandler for State {
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         self.popup_grab_on_destroy(surface.wl_surface());
+        // A destroyed popup no longer hides what is under the pointer: re-run the hover hit test.
+        self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
         self.forget_surface_output(surface.wl_surface());
     }
 
@@ -1520,6 +1522,8 @@ impl WlrLayerShellHandler for State {
         // Smithay drops the layer from its live list before this hook, so the fallback focus
         // never points at the dying surface.
         self.release_layer_keyboard(surface.wl_surface());
+        // Same as popups: pointer focus must not stay on a destroyed layer (OSD, notification).
+        self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
         let out = self.output_handle_of(surface.wl_surface());
         self.forget_surface_output(surface.wl_surface());
         let mut map = layer_map_for_output(&out);

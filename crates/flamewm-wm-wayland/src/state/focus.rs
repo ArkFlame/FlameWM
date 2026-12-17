@@ -171,6 +171,11 @@ impl State {
         let (interactivity, kind) = layer_keyboard_state(&layer);
         match layer_keyboard_on_commit(interactivity, kind, holds) {
             LayerKeyboard::Grant => {
+                // An exclusive layer takes the keys, so a popup keyboard grab must end first: smithay's
+                // grab would keep re-focusing the popup and sending every key to the menu's client.
+                if self.popup_grab.is_some() {
+                    self.dismiss_popup_grab();
+                }
                 // Through the release path: the window the keyboard left drops its lock or confine,
                 // and the capture re-syncs (`on_keyboard_focus_changed`).
                 self.set_keyboard_focus_released(
