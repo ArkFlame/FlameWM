@@ -43,3 +43,6 @@ Parent re-read `app/input.rs:1608-1621` and `lib.rs:399-413`: the unchanged-list
 
 ## Decision: wm-wayland per-output strut cache -> NO_CHANGE
 `state/mod.rs:1441` `struts_on` already returns an empty Vec before any allocation when no unmanaged surface has a strut, and the snap path now reaches the work area only for an activated edge-snap drag (`9b5972bb6`). With a dock strut the remaining cost is a few small Vecs per activated snap motion. A cache would need invalidation on unmanaged add/remove/geometry/strut change and layout change (the goal's rejected "opportunistic snap work-area caching without invalidation"). Removed from the queue.
+
+## Decision: desktop widget 1 Hz tick gating -> NO_CHANGE (needs a new signal)
+`flamewm-desktop/src/widgets/sampling.rs:107-131` arms a Second tick only when a displayed template carries seconds (else Minute/Day/none), recomputed from the wall clock each arm, one `WakeDeadline` in the calloop. Gating it while the desktop is covered needs an occlusion/fullscreen signal into the desktop process; the widget code has no such input and inventing a protocol is out of scope. Product-visible seconds are the feature. Removed from the queue; revisit only with an existing occlusion source.
