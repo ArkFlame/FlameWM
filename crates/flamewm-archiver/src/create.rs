@@ -80,7 +80,7 @@ fn create_inner(
     // through `count_and_spool`/`write_walk`, e.g. a writer panic in
     // `write_one`); the explicit removals below handle the normal paths.
     let _spool_guard = SpoolGuard(spool.clone());
-    let totals = count_and_spool(inputs, &spool)?;
+    let totals = count_and_spool(inputs, &spool, &[out, &partial, &spool])?;
     let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let mut summary = Summary {
         skipped: totals.skipped,
@@ -200,15 +200,46 @@ fn spool_path_for(partial: &Path) -> PathBuf {
 /// the metadata from this single stat per entry instead of re-walking. The spool
 /// record is disk/name byte lengths, `is_dir`, size and mode (all little-endian),
 /// then the disk and name path bytes. Any failure removes the spool.
-fn count_and_spool(inputs: &[PathBuf], spool_path: &Path) -> Result<InputTotals> {
-    let result = count_and_spool_inner(inputs, spool_path);
+/// True when `disk` is one of the files this run is writing (the destination archive, its
+/// `.partial`, or the spool). Archiving a folder into itself must not store the previous archive
+/// (the output would double each run) nor the empty spool and partial it is creating. Only an
+/// entry whose file name matches is canonicalised, so the common case costs nothing.
+fn is_own_output(disk: &Path, outputs: &[&Path]) -> bool {
+    let Some(name) = disk.file_name() else {
+        return false;
+    };
+    let parent_of = |path: &Path| {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::canonicalize(parent).ok()
+    };
+    outputs.iter().any(|output| {
+        output.file_name() == Some(name)
+            && parent_of(output).is_some_and(|dir| parent_of(disk).as_ref() == Some(&dir))
+    })
+}
+
+fn count_and_spool(
+    inputs: &[PathBuf],
+    spool_path: &Path,
+    outputs: &[&Path],
+) -> Result<InputTotals> {
+    let result = count_and_spool_inner(inputs, spool_path, outputs);
     if result.is_err() {
         let _ = fs::remove_file(spool_path);
     }
     result
 }
 
-fn count_and_spool_inner(inputs: &[PathBuf], spool_path: &Path) -> Result<InputTotals> {
+fn count_and_spool_inner(
+    inputs: &[PathBuf],
+    spool_path: &Path,
+    outputs: &[&Path],
+) -> Result<InputTotals> {
     // `File::create` truncates any leftover spool from a killed/panicked run,
     // so a stale spool never blocks a retry to the same destination.
     let mut spool = BufWriter::new(File::create(spool_path)?);
@@ -222,6 +253,9 @@ fn count_and_spool_inner(inputs: &[PathBuf], spool_path: &Path) -> Result<InputT
     };
     for source in walk.by_ref() {
         let source = source?;
+        if !source.is_dir && is_own_output(&source.disk, outputs) {
+            continue;
+        }
         totals.entries += 1;
         if source.is_dir {
             totals.dirs += 1;
