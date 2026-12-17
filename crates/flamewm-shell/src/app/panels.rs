@@ -94,7 +94,14 @@ impl ShellLoop {
         // Context menus belong to their opening workspace. A workspace change
         // invalidates the menu before any panel or popup projection can paint
         // stale rows on the destination workspace.
-        if changed.workspaces && self.context_menu.is_some() {
+        // A task menu is fenced to the panels revision it opened on (`runtime/actions.rs`), so once
+        // the revision moves (its window closed, a pin changed) every row is inert: close it
+        // instead of leaving a menu whose rows do nothing.
+        let task_menu_inert = self.context_menu.as_ref().is_some_and(|state| {
+            matches!(state.kind, flamewm_shell::ContextMenuKind::Task(_))
+                && state.revision != self.shell.snapshot().panels.revision
+        });
+        if (changed.workspaces && self.context_menu.is_some()) || task_menu_inert {
             if let Err(error) = self.close_transients(runtime) {
                 eprintln!("flamewm-shell: workspace context-menu dismissal failed: {error:?}");
             }
