@@ -4,7 +4,6 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::ptr;
 
 use flamewm_integrations_linux::polkit_agent::{
     BeginRequest, Identity, PolkitEvent, MAX_QUEUED_EVENTS,
@@ -103,17 +102,16 @@ impl fmt::Debug for PasswordField {
     }
 }
 
-/// Overwrites the whole allocation, live bytes and spare capacity, with zero via volatile writes,
+/// Overwrites the whole allocation, live bytes and spare capacity, with zero (safe writes, kept live by `black_box`),
 /// then empties the buffer. Spare capacity is wiped because bytes removed by `backspace` or left
 /// behind by a shortened buffer would otherwise linger there. No `zeroize` crate is a dependency of
 /// this crate, so this is the minimal overwrite.
 fn wipe(bytes: &mut Vec<u8>) {
     let capacity = bytes.capacity();
-    let base = bytes.as_mut_ptr();
-    for index in 0..capacity {
-        // SAFETY: `index` stays inside the allocation of `capacity` bytes, and `u8` has no drop.
-        unsafe { ptr::write_volatile(base.add(index), 0) };
-    }
+    bytes.fill(0);
+    // `resize` writes zero over the spare capacity too (no reallocation: len never exceeds it).
+    bytes.resize(capacity, 0);
+    std::hint::black_box(&*bytes);
     bytes.clear();
 }
 
@@ -124,12 +122,10 @@ pub(crate) fn wipe_string(text: &mut String) {
     wipe(&mut bytes);
 }
 
-/// Overwrites the given bytes with zero via volatile writes, so the optimiser cannot elide them.
+/// Overwrites the given bytes with zero; `black_box` keeps the optimiser from eliding the stores.
 fn wipe_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        // SAFETY: `byte` is a valid, exclusive, aligned reference to an initialised u8.
-        unsafe { ptr::write_volatile(byte, 0) };
-    }
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
 }
 
 /// The password leaving the dialog for one submit. The buffer is wiped on drop, so the

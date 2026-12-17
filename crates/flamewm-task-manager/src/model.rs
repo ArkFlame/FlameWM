@@ -470,7 +470,10 @@ fn memory(text: &str) -> (u64, u64, u64, u64) {
     // Kernels before 3.14, some containers and sandboxed procfs mounts omit `MemAvailable`.
     // Reporting 0 there made every sample look fully used; approximate it from the counters
     // every kernel has, and never exceed the total.
-    let fallback = free.saturating_add(buffers).saturating_add(cached).min(total);
+    let fallback = free
+        .saturating_add(buffers)
+        .saturating_add(cached)
+        .min(total);
     let available = available.unwrap_or(fallback);
     (
         total,

@@ -132,7 +132,10 @@ impl ChatStore {
 
     /// Opens or creates the store, recovering from a torn tail or a stale index.
     pub fn open_with_cache(dir: &Path, cache_cap: usize) -> Result<Self, AssistantError> {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         tighten_mode(dir, 0o700);
         let log_path = dir.join(HISTORY_FILE);
         let idx_path = dir.join(INDEX_FILE);

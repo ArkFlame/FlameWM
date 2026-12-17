@@ -134,7 +134,10 @@ fn ci_contains(text: &str, needle: &str) -> bool {
             continue;
         }
         let mut candidate = text_chars.clone();
-        if rest.clone().all(|expected| candidate.next() == Some(expected)) {
+        if rest
+            .clone()
+            .all(|expected| candidate.next() == Some(expected))
+        {
             return true;
         }
     }

@@ -564,9 +564,9 @@ pub(super) fn parse_access_point_properties(
                 properties.ssid_bytes = item_bytes(&value, &key)?;
                 // Display text only: control and bidi-override characters from a hostile AP are
                 // replaced. Identity and matching keep using the raw `ssid_bytes`.
-                properties.ssid = crate::bluetooth::sanitize_device_name(
-                    &String::from_utf8_lossy(&properties.ssid_bytes),
-                );
+                properties.ssid = crate::bluetooth::sanitize_device_name(&String::from_utf8_lossy(
+                    &properties.ssid_bytes,
+                ));
             }
             "Strength" => properties.strength_percent = item_byte(&value, &key)?,
             "Flags" => flags = item_u32(&value, &key)?,

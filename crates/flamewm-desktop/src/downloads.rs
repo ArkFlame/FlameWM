@@ -526,10 +526,9 @@ impl Organizer {
             };
             for name in self
                 .ignored
-                .range((start, std::ops::Bound::Unbounded))
+                .range::<str, _>((start, std::ops::Bound::Unbounded))
             {
-                if checked >= IGNORED_PRUNE_MAX_ENTRIES
-                    || started.elapsed() >= IGNORED_PRUNE_BUDGET
+                if checked >= IGNORED_PRUNE_MAX_ENTRIES || started.elapsed() >= IGNORED_PRUNE_BUDGET
                 {
                     complete = false;
                     break;

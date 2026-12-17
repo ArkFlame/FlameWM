@@ -104,8 +104,11 @@ pub(crate) fn decode_file_checked(
         ));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, MAX_WALLPAPER_BYTES), &mut bytes)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, MAX_WALLPAPER_BYTES),
+        &mut bytes,
+    )
+    .map_err(|error| format!("read {}: {error}", path.display()))?;
     check_cancelled(cancelled)?;
     let format = ImageSourceFormat::from_extension(path)
         .ok_or_else(|| format!("unsupported wallpaper format: {}", path.display()))?;

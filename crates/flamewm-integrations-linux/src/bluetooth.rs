@@ -495,7 +495,8 @@ impl BluetoothState {
                         let adapter = self.adapter_path.clone();
                         self.discovering.remove(&adapter);
                         // A start/stop reply still in flight must not re-insert a stale flag.
-                        self.discovery_pending.retain(|_, (path, _)| *path != adapter);
+                        self.discovery_pending
+                            .retain(|_, (path, _)| *path != adapter);
                     }
                 } else if let ("Discovering", MessageItem::Bool(on)) = (key, value) {
                     self.discovering.insert(self.adapter_path.clone(), *on);
@@ -552,7 +553,8 @@ impl BluetoothState {
                     self.available = false;
                     self.powered = false;
                     self.devices.clear();
-                    self.discovery_pending.retain(|_, (adapter, _)| adapter.as_str() != path);
+                    self.discovery_pending
+                        .retain(|_, (adapter, _)| adapter.as_str() != path);
                     if changed {
                         self.bump();
                     }

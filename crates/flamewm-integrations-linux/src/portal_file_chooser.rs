@@ -614,9 +614,8 @@ fn local_file_uri_to_path(uri: &str) -> FlameResult<PathBuf> {
 }
 
 fn percent_decode(value: &str) -> FlameResult<String> {
-    let decoded = flamewm_api::uri::percent_decode_bytes(value.as_bytes()).ok_or_else(|| {
-        FlameError::invalid("portal file URI has an invalid percent escape")
-    })?;
+    let decoded = flamewm_api::uri::percent_decode_bytes(value.as_bytes())
+        .ok_or_else(|| FlameError::invalid("portal file URI has an invalid percent escape"))?;
     String::from_utf8(decoded)
         .map_err(|_| FlameError::invalid("portal file URI is not valid UTF-8 after decoding"))
 }

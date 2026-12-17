@@ -1093,12 +1093,7 @@ fn run_until(
     }
 }
 
-fn send(
-    replies: &Sender<Reply>,
-    wake: &mut UnixStream,
-    frames: Option<&FrameSlot>,
-    reply: Reply,
-) {
+fn send(replies: &Sender<Reply>, wake: &mut UnixStream, frames: Option<&FrameSlot>, reply: Reply) {
     // Frames are the only large replies and are superseded by a newer view, so the UI coalesces
     // them through a latest-wins slot. Errors, loads and listings keep the ordered channel.
     if let Reply::Frame { .. } = &reply {

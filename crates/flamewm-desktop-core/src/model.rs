@@ -25,9 +25,11 @@ const TEMP_PASTE_PREFIXES: [&str; 2] = [".flamewm-paste-", ".flamewm-moving-"];
 /// paste copy, parked move source. Never a desktop icon.
 pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
     is_temporary_convert_name(name)
-        || name
-            .to_str()
-            .is_some_and(|text| TEMP_PASTE_PREFIXES.iter().any(|prefix| text.starts_with(prefix)))
+        || name.to_str().is_some_and(|text| {
+            TEMP_PASTE_PREFIXES
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -799,8 +799,10 @@ impl NotificationHost {
                         }
                     };
                     self.provider.remove_history_entry(seq);
-                    if closed && let Err(error) = self.tick(runtime, None) {
-                        eprintln!("flamewm-shell: notification update failed: {error}");
+                    if closed {
+                        if let Err(error) = self.tick(runtime, None) {
+                            eprintln!("flamewm-shell: notification update failed: {error}");
+                        }
                     }
                 }
             }

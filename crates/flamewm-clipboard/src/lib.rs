@@ -202,7 +202,11 @@ fn text_from_bytes(bytes: Vec<u8>) -> String {
 fn text_from_string_bytes(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(error) => error.as_bytes().iter().map(|&byte| char::from(byte)).collect(),
+        Err(error) => error
+            .as_bytes()
+            .iter()
+            .map(|&byte| char::from(byte))
+            .collect(),
     }
 }
 

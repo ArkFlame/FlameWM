@@ -158,7 +158,7 @@ pub fn payloads(paths: &[PathBuf], op: FileOp) -> Payloads {
     vec![
         (URI_LIST, Arc::new(uri_list(paths))),
         (GNOME_FILES, Arc::new(gnome_files(op, paths))),
-        (KDE_CUT, Arc::new(kde_cut(op))),
+        (KDE_CUT, Arc::new(kde_cut(op).to_vec())),
         (TEXT_PLAIN, Arc::new(text_plain(paths))),
     ]
 }

@@ -266,7 +266,7 @@ impl XcursorBackend {
                     std::env::var("XCURSOR_SIZE")
                         .ok()?
                         .trim()
-                        .parse::<u32>()
+                        .parse::<i32>()
                         .ok()
                         .filter(|size| (8..=256).contains(size))
                 })

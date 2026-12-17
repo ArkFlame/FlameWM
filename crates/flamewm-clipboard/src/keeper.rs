@@ -172,7 +172,10 @@ fn run(display: Option<&str>) -> Result<(), String> {
         .map_err(err)?
         .reply()
         .map_err(err)?;
-    let atoms = intern(&conn, &["CLIPBOARD", "TARGETS", PASSWORD_HINT, CLEAR_PROPERTY])?;
+    let atoms = intern(
+        &conn,
+        &["CLIPBOARD", "TARGETS", PASSWORD_HINT, CLEAR_PROPERTY],
+    )?;
     let (selection, targets, hint, clear) = (atoms[0], atoms[1], atoms[2], atoms[3]);
     let root = conn.setup().roots[screen].root;
     conn.xfixes_select_selection_input(

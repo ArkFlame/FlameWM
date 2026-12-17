@@ -338,7 +338,9 @@ fn read_env_file(path: &Path) -> Option<String> {
         return None;
     }
     let mut text = String::new();
-    file.take(MAX_ENV_FILE_BYTES).read_to_string(&mut text).ok()?;
+    file.take(MAX_ENV_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
     Some(text)
 }
 

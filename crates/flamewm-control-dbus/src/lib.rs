@@ -884,10 +884,7 @@ impl ControlSignalClient {
 
     /// Connects with one match rule per requested `(interface, member)` pair. The bus daemon
     /// delivers only those signals; all rules are removed together when the client drops.
-    pub fn connect_scoped_signals(
-        kind: BusKind,
-        signals: &[(&str, &str)],
-    ) -> FlameResult<Self> {
+    pub fn connect_scoped_signals(kind: BusKind, signals: &[(&str, &str)]) -> FlameResult<Self> {
         Self::connect_rules(
             kind,
             signals

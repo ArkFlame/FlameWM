@@ -975,7 +975,9 @@ impl<C: Connection> Wm<'_, C> {
             outer.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
             outer.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
             outer.width.clamp(1, u32::from(u16::MAX)),
-            outer.height.clamp(titlebar + 1, u32::from(u16::MAX).max(titlebar + 1)),
+            outer
+                .height
+                .clamp(titlebar + 1, u32::from(u16::MAX).max(titlebar + 1)),
             u32::from(self.effective_frame_border(client)),
         );
         let (x, y, width, height) =

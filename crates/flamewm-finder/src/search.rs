@@ -44,11 +44,12 @@ impl Query {
                     None => folder.to_owned(),
                 };
                 // A bare `in:` names no folder and is dropped, like a bare `type:`.
-                let folder = if !folder.is_empty() && folder.chars().all(|character| character == '/') {
-                    "/".to_owned()
-                } else {
-                    folder.trim_end_matches('/').to_owned()
-                };
+                let folder =
+                    if !folder.is_empty() && folder.chars().all(|character| character == '/') {
+                        "/".to_owned()
+                    } else {
+                        folder.trim_end_matches('/').to_owned()
+                    };
                 if !folder.is_empty() {
                     query.scope_lower = Some(folder.to_lowercase());
                     query.scope = Some(folder);
