@@ -9,6 +9,12 @@ const DEFAULTS_MIME_SLOTS: usize = 4;
 const DEFAULTS_CHOICE_SLOTS: usize = 6;
 const DEFAULTS_GROUP_SLOTS: usize = crate::default_apps_page::GROUPS.len();
 
+/// True when typed draft text only edits the draft: Enter saves (a settings write) and Escape
+/// discards the draft, so both still take the full settle.
+fn draft_text_is_plain(text: &str) -> bool {
+    !text.contains(['\n', '\r', '\u{1b}'])
+}
+
 /// Clamps a MIME row to `mime_count`, falling back to the primary row 0 when out of range.
 fn clamp_mime_row(row: usize, mime_count: usize) -> usize {
     if row < mime_count { row } else { 0 }
@@ -238,11 +244,26 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return self.sync_page(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.api_key_draft.is_some() {
-            self.api_key_text(event.text.as_deref().unwrap_or_default());
+            let text = event.text.as_deref().unwrap_or_default();
+            self.api_key_text(text);
+            if draft_text_is_plain(text) {
+                // Typing or Backspace edits only the draft text and its inline message: no snapshot
+                // input moved and nothing is written, so the full settle sweep would rewrite nothing.
+                self.error = None;
+                self.sync_error(document);
+                return self.sync_api_key(document);
+            }
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.exclusions_draft.is_some() {
-            self.exclusions_text(event.text.as_deref().unwrap_or_default());
+            let text = event.text.as_deref().unwrap_or_default();
+            self.exclusions_text(text);
+            if draft_text_is_plain(text) {
+                // Same as the API key draft: only the draft node and its message change.
+                self.error = None;
+                self.sync_error(document);
+                return self.sync_exclusions(document);
+            }
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.startup_command.is_some() {
