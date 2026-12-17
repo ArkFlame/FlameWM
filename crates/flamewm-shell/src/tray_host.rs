@@ -459,6 +459,12 @@ impl TrayHost {
         self.dirty
     }
 
+    /// True while the watcher still lists `key`; an open popup of a vanished item is closed on it.
+    #[must_use]
+    pub fn has_item(&self, key: &ItemKey) -> bool {
+        self.entries.iter().any(|(entry, _)| entry == key)
+    }
+
     /// Re-arms projection after a failed panel update.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;

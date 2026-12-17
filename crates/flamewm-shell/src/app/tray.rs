@@ -43,6 +43,19 @@ impl ShellLoop {
                 self.context_menu = None;
             }
         }
+        // An open popup whose item left the watcher list (the app exited) can no longer be
+        // answered: a row click would send to a dead service and the popup would linger.
+        let vanished = !stale_open
+            && matches!(
+                self.context_menu.as_ref().map(|state| &state.kind),
+                Some(flamewm_shell::ContextMenuKind::TrayItem { key, .. })
+                    if !tray.borrow().has_item(key)
+            );
+        if vanished {
+            if let Err(error) = self.close_transients(runtime) {
+                eprintln!("flamewm-shell: tray menu close for a vanished item failed: {error:?}");
+            }
+        }
         if let Some(menu) = opened {
             // A second right-click on the item whose popup is already open toggles it
             // closed instead of re-projecting the same rows over the stale hover state
