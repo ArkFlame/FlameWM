@@ -180,9 +180,7 @@ impl CompiledDocument {
         // cycle in a child list would hang layout. Reuse `depths` as a
         // safe-node stamp: a proven chain suffix is never walked again, which
         // keeps the bound work O(n) even when child lists share a suffix.
-        for stamp in &mut depths {
-            *stamp = 0;
-        }
+        depths.fill(0);
         for start in 0..self.nodes.len() {
             let Some(first) = self.nodes[start].first_child else {
                 continue;

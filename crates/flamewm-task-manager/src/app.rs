@@ -599,9 +599,8 @@ impl Application {
             let pgrp = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
             // `getsid(None)` reads our own session; on failure the process group is the closest
             // safe bound, and it is protected either way.
-            let sid = rustix::process::getsid(None)
-                .map(|pid| pid.as_raw_nonzero().get() as u32)
-                .unwrap_or(pgrp);
+            let sid =
+                rustix::process::getsid(None).map_or(pgrp, |pid| pid.as_raw_nonzero().get() as u32);
             [pgrp, sid]
         })
     }

@@ -309,7 +309,7 @@ pub(crate) fn device_name(items: &[MessageItem]) -> Option<String> {
             .and_then(|(_, value)| match value {
                 MessageItem::Str(text) => {
                     let sanitized = sanitize_device_name(text);
-                    (!sanitized.is_empty()).then(|| sanitized)
+                    (!sanitized.is_empty()).then_some(sanitized)
                 }
                 _ => None,
             })
@@ -338,11 +338,11 @@ impl DeviceEntry {
             // `Name` behind an empty `Alias` in snapshots.
             ("Alias", MessageItem::Str(text)) => {
                 let sanitized = sanitize_device_name(text);
-                self.alias = (!sanitized.is_empty()).then(|| sanitized);
+                self.alias = (!sanitized.is_empty()).then_some(sanitized);
             }
             ("Name", MessageItem::Str(text)) => {
                 let sanitized = sanitize_device_name(text);
-                self.name = (!sanitized.is_empty()).then(|| sanitized);
+                self.name = (!sanitized.is_empty()).then_some(sanitized);
             }
             ("Paired", MessageItem::Bool(on)) => self.paired = *on,
             ("Trusted", MessageItem::Bool(on)) => self.trusted = *on,

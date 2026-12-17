@@ -516,7 +516,6 @@ impl Organizer {
         // not an index, and vanished names are removed only after iteration ends.
         if self.next_prune.is_none_or(|due| now >= due) {
             let started = Instant::now();
-            let mut checked = 0usize;
             let mut gone = Vec::new();
             let mut cursor = self.prune_cursor.clone();
             let mut complete = true;
@@ -524,16 +523,16 @@ impl Organizer {
                 Some(last) => std::ops::Bound::Excluded(last),
                 None => std::ops::Bound::Unbounded,
             };
-            for name in self
+            for (checked, name) in self
                 .ignored
                 .range::<str, _>((start, std::ops::Bound::Unbounded))
+                .enumerate()
             {
                 if checked >= IGNORED_PRUNE_MAX_ENTRIES || started.elapsed() >= IGNORED_PRUNE_BUDGET
                 {
                     complete = false;
                     break;
                 }
-                checked += 1;
                 if fs::symlink_metadata(self.dir.join(name)).is_err() {
                     gone.push(name.clone());
                 }

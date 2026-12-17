@@ -1096,12 +1096,12 @@ fn run_until(
 fn send(replies: &Sender<Reply>, wake: &mut UnixStream, frames: Option<&FrameSlot>, reply: Reply) {
     // Frames are the only large replies and are superseded by a newer view, so the UI coalesces
     // them through a latest-wins slot. Errors, loads and listings keep the ordered channel.
-    if let Reply::Frame { .. } = &reply {
-        if let Some(frames) = frames {
-            *frames.lock().unwrap_or_else(PoisonError::into_inner) = Some(reply);
-            let _ = wake.write(&[1]);
-            return;
-        }
+    if let Reply::Frame { .. } = &reply
+        && let Some(frames) = frames
+    {
+        *frames.lock().unwrap_or_else(PoisonError::into_inner) = Some(reply);
+        let _ = wake.write(&[1]);
+        return;
     }
     if replies.send(reply).is_ok() {
         // A full wake pipe already holds unread bytes, so the UI wakes either way.

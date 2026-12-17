@@ -488,13 +488,12 @@ fn read_events(
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
-        let read = match reader
+        let Ok(read) = reader
             .by_ref()
             .take(MAX_LINE_BYTES as u64 + 1)
             .read_until(b'\n', &mut buffer)
-        {
-            Ok(read) => read,
-            Err(_) => break,
+        else {
+            break;
         };
         if read == 0 {
             break;
@@ -694,6 +693,9 @@ mod tests {
         helper.request_snapshot().expect("queue first request");
         let pid = wait_for_spawn_and_exit(&helper);
         assert_eq!(lock(&seen).len(), 1);
+        // `child_pid()` turns `None` when the session is taken, a kill+wait before the reap, so
+        // wait for the real condition (the pid gone) instead of sampling /proc once.
+        wait_for(|| !Path::new(&format!("/proc/{pid}")).exists());
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "exited helper left a zombie"

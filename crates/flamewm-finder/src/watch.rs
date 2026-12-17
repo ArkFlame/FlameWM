@@ -198,10 +198,10 @@ impl Watcher {
                     return true;
                 }
                 self.dirs.insert(wd, dir.to_path_buf());
-                if let Some(id) = id {
-                    if self.ids.insert(wd, id).is_none() {
-                        *self.ids_rev.entry(id).or_default() += 1;
-                    }
+                if let Some(id) = id
+                    && self.ids.insert(wd, id).is_none()
+                {
+                    *self.ids_rev.entry(id).or_default() += 1;
                 }
                 true
             }
