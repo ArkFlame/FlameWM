@@ -132,7 +132,11 @@ fn full_window_input_spans(w: u32, h: u32) -> Vec<(u32, u32, u32)> {
 /// and recorded only while `mapped`, so the first publish after an unmap/remap always sends; a
 /// deletion or a failed request clears it too. No other process writes this property (the WM only
 /// reads it), so the client's own last value is authoritative while mapped.
-pub(super) fn publish_dock_band(app: &crate::app::X11App, mapped: bool, band: Option<(u32, u32, u32, u32)>) {
+pub(super) fn publish_dock_band(
+    app: &crate::app::X11App,
+    mapped: bool,
+    band: Option<(u32, u32, u32, u32)>,
+) {
     if mapped
         && let Some(value) = band
         && app.dock_band_published.get() == Some(value)
