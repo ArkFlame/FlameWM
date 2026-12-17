@@ -457,3 +457,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 - Queue s164: pointer lock/confine on a non-managed surface (popup/layer/override-redirect) survives destroy (`forget_x11`, `popup_destroyed`, `layer_destroyed` lack `release_constraint`); a buffer-detached toplevel can receive keyboard focus on refocus.
 - Queue s166: media widget registers the MPRIS pump fd once and never refreshes it after a bus reconnect (`flamewm-desktop/src/main.rs:815`); an owner owning 2+ MPRIS names updates only the first (`mpris.rs:726` `find_map`).
 - Queue s167: raster/SVG source bytes are read with no size cap before parse (only retention is capped).
+
+### Cohort 58
+- archiver `safe_path::sanitize` rejects NUL and >255-byte components at planning (previously mid-extract abort with files left behind); s168 cap.1(a).
+- Queue s168: failure cleanup only `remove_dir`s an empty destination (partial tree stays; `window.rs:496` comment overstates; explorer `discard_in_place_output` rollback is the precedent); file-prefix conflicts (`x` then `x/y`) fail mid-way; no collision policy (zip/tar replace silently, 7z refuses; duplicates and case-folded names collapse; `free_destination` check-then-create race).

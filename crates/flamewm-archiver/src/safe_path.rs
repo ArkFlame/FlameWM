@@ -14,7 +14,15 @@ pub fn sanitize(entry: &Path) -> Result<Option<PathBuf>> {
     let mut out = PathBuf::new();
     for component in entry.components() {
         match component {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                // A NUL or an over-long component can never be created: refuse it while planning,
+                // not after earlier entries were already written.
+                let bytes = part.as_encoded_bytes();
+                if bytes.contains(&0) || bytes.len() > 255 {
+                    return Err(ArchiveError::UnsafePath(entry.to_path_buf()));
+                }
+                out.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(ArchiveError::UnsafePath(entry.to_path_buf()));
