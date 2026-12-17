@@ -546,21 +546,37 @@ impl BluetoothState {
                         self.bump();
                     }
                 } else if interface == ADAPTER_INTERFACE && path == self.adapter_path {
-                    let changed = self.available
-                        || self.powered
-                        || self.discovering.remove(path).is_some()
-                        || self.devices.values().any(device_visible);
-                    self.available = false;
-                    self.powered = false;
-                    self.devices.clear();
-                    self.discovery_pending
-                        .retain(|_, (adapter, _)| adapter.as_str() != path);
-                    if changed {
-                        self.bump();
-                    }
+                    self.forget_adapter(path);
                 }
             }
         }
+    }
+
+    /// Drops everything the snapshot advertises for `path`: the adapter is gone, so its powered
+    /// and discovery state and its devices must not outlive it.
+    fn forget_adapter(&mut self, path: &str) {
+        let changed = self.available
+            || self.powered
+            || self.discovering.remove(path).is_some()
+            || self.devices.values().any(device_visible);
+        self.available = false;
+        self.powered = false;
+        self.devices.clear();
+        self.discovery_pending
+            .retain(|_, (adapter, _)| adapter.as_str() != path);
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// The system bus is gone, so no reply or signal can arrive: drop the mirror and every
+    /// in-flight expectation instead of advertising a dead adapter until the next object list.
+    fn mark_unavailable(&mut self) {
+        self.pending = None;
+        self.discovery_pending.clear();
+        let adapter_path = self.adapter_path.clone();
+        self.forget_adapter(&adapter_path);
+        self.discovering.clear();
     }
 
     /// Applies `PropertiesChanged`, `InterfacesAdded` or `InterfacesRemoved`. Returns `false`
@@ -845,17 +861,24 @@ fn is_reply(message: &Message) -> bool {
     )
 }
 
-/// Fail-soft device-control facade. An unreachable system bus yields `unavailable` per request.
-pub struct BluetoothDeviceControl {
+/// Live system-bus connection plus its reconnect backoff. Interior-mutable because `on_ready`
+/// takes `&self` (the Wayland control shares the facade through a `RefCell`): a dead bus must be
+/// dropped from the drain path so the watch stops reporting its permanently readable fd.
+struct BusLink {
     pump: Option<BusPump>,
-    state: RefCell<BluetoothState>,
-    dormant: DormantWatch,
-    rfkill_blocked: bool,
     /// Failed system-bus connects since the last success; drives the backoff.
     failures: u32,
     /// Next reconnect attempt while the system bus is absent. Armed from construction because this
     /// facade has no `start()`: an absent bus is retried for the whole session, not just once.
     retry_at: Option<Instant>,
+}
+
+/// Fail-soft device-control facade. An unreachable system bus yields `unavailable` per request.
+pub struct BluetoothDeviceControl {
+    link: RefCell<BusLink>,
+    state: RefCell<BluetoothState>,
+    dormant: DormantWatch,
+    rfkill_blocked: bool,
 }
 
 impl BluetoothDeviceControl {
@@ -864,12 +887,14 @@ impl BluetoothDeviceControl {
         let pump = BusPump::connect(BusKind::System).ok();
         let absent = pump.is_none();
         let control = Self {
-            pump,
+            link: RefCell::new(BusLink {
+                pump,
+                failures: u32::from(absent),
+                retry_at: absent.then(|| Instant::now() + retry_delay(1)),
+            }),
             state: RefCell::new(BluetoothState::new(adapter_object(DEFAULT_ADAPTER))),
             dormant,
             rfkill_blocked: adapter_rfkill_blocked(DEFAULT_ADAPTER),
-            failures: u32::from(absent),
-            retry_at: absent.then(|| Instant::now() + retry_delay(1)),
         };
         if let Err(error) = control.subscribe() {
             eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
@@ -880,37 +905,53 @@ impl BluetoothDeviceControl {
     /// Reconnects when the armed retry is due and the bus is still absent. Returns `true` only when
     /// this call established a connection, so the caller re-registers the reactor watch on the new fd.
     pub fn retry_if_due(&mut self, now: Instant) -> bool {
-        let due = self.pump.is_none() && self.retry_at.is_some_and(|at| now >= at);
+        let mut link = self.link.borrow_mut();
+        let due = link.pump.is_none() && link.retry_at.is_some_and(|at| now >= at);
         if !due {
             return false;
         }
-        self.retry_at = None;
+        link.retry_at = None;
         if let Ok(pump) = BusPump::connect(BusKind::System) {
-            self.pump = Some(pump);
-            self.failures = 0;
+            link.pump = Some(pump);
+            link.failures = 0;
+            drop(link);
             if let Err(error) = self.subscribe() {
                 eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
             }
             true
         } else {
-            self.failures = self.failures.saturating_add(1);
-            self.retry_at = Some(Instant::now() + retry_delay(self.failures));
+            link.failures = link.failures.saturating_add(1);
+            link.retry_at = Some(Instant::now() + retry_delay(link.failures));
             false
         }
+    }
+
+    /// Drops a dead pump and arms the bounded reconnect: the watch swaps to the dormant fd, the
+    /// mirror stops advertising the lost adapter and the next attempt uses the shared backoff.
+    fn lose_bus(&self) {
+        {
+            let mut link = self.link.borrow_mut();
+            link.pump = None;
+            link.failures = link.failures.saturating_add(1);
+            link.retry_at = Some(Instant::now() + retry_delay(link.failures));
+        }
+        self.state.borrow_mut().mark_unavailable();
     }
 
     /// Time until the next reconnect attempt; `None` while the bus is connected.
     #[must_use]
     pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
-        if self.pump.is_some() {
+        let link = self.link.borrow();
+        if link.pump.is_some() {
             return None;
         }
-        self.retry_at.map(|at| at.saturating_duration_since(now))
+        link.retry_at.map(|at| at.saturating_duration_since(now))
     }
 
     /// Adds the signal rules and requests the object list. The replies arrive through `on_ready`.
     fn subscribe(&self) -> FlameResult<()> {
-        let Some(pump) = self.pump.as_ref() else {
+        let link = self.link.borrow();
+        let Some(pump) = link.pump.as_ref() else {
             return Ok(());
         };
         pump.send(add_match_message(MATCH_PROPERTIES)?)?;
@@ -921,7 +962,8 @@ impl BluetoothDeviceControl {
 
     /// Requests the object list and remembers its serial so only that reply replaces the state.
     fn request_objects(&self) -> FlameResult<()> {
-        let Some(pump) = self.pump.as_ref() else {
+        let link = self.link.borrow();
+        let Some(pump) = link.pump.as_ref() else {
             return Ok(());
         };
         let serial = pump.send(managed_objects_message()?)?;
@@ -932,7 +974,7 @@ impl BluetoothDeviceControl {
     /// Bus readiness; a dormant socket stands in while the system bus is absent.
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.dormant.watch(self.pump.as_ref())
+        self.dormant.watch(self.link.borrow().pump.as_ref())
     }
 
     /// Counter of snapshot-visible state changes. Equal values mean `snapshot()` would return the
@@ -957,27 +999,50 @@ impl BluetoothDeviceControl {
     /// Consumes every queued reply in one bounded turn so none stays queued on the connection.
     /// Error replies are logged once each; the `GetManagedObjects` reply and signals update the
     /// snapshot; other successful replies are dropped as expected.
+    ///
+    /// A dead system bus stays readable (EOF/hangup) forever, so a read failure or a closed peer
+    /// drops the pump here: the watch falls back to the dormant fd, the mirror is cleared and the
+    /// in-file reconnect is armed. Returning `Ok` keeps the reactor from re-reporting the dead fd.
     pub fn on_ready(&self) -> FlameResult<usize> {
-        let Some(pump) = self.pump.as_ref() else {
-            return Ok(0);
-        };
-        let count = pump.on_ready(|message| {
-            if let Some(line) = reply_log_line(message) {
-                eprintln!("flamewm-integrations-linux: {line}");
-            }
-            let consumed = match self.state.borrow_mut().absorb(message) {
-                Ok(consumed) => consumed,
-                Err(error) => {
-                    eprintln!("flamewm-integrations-linux: bluetooth state: {error}");
-                    true
-                }
+        let (drained, connected) = {
+            let link = self.link.borrow();
+            let Some(pump) = link.pump.as_ref() else {
+                return Ok(0);
             };
-            if consumed || is_reply(message) {
-                MessageDisposition::Handled
-            } else {
-                MessageDisposition::Unhandled
+            let drained = pump.on_ready(|message| {
+                if let Some(line) = reply_log_line(message) {
+                    eprintln!("flamewm-integrations-linux: {line}");
+                }
+                let consumed = match self.state.borrow_mut().absorb(message) {
+                    Ok(consumed) => consumed,
+                    Err(error) => {
+                        eprintln!("flamewm-integrations-linux: bluetooth state: {error}");
+                        true
+                    }
+                };
+                if consumed || is_reply(message) {
+                    MessageDisposition::Handled
+                } else {
+                    MessageDisposition::Unhandled
+                }
+            });
+            (drained, pump.is_connected())
+        };
+        let count = match drained {
+            Ok(count) => count,
+            Err(error) => {
+                self.lose_bus();
+                eprintln!(
+                    "flamewm-integrations-linux: bluetooth read failed, retrying later: {error}"
+                );
+                return Ok(0);
             }
-        })?;
+        };
+        if !connected {
+            self.lose_bus();
+            eprintln!("flamewm-integrations-linux: bluetooth bus closed, retrying later");
+            return Ok(0);
+        }
         let resubscribe = {
             let mut state = self.state.borrow_mut();
             std::mem::take(&mut state.owner_changed)
@@ -991,7 +1056,8 @@ impl BluetoothDeviceControl {
 
     /// Sends one operation and returns its serial. The reply is consumed by `on_ready`.
     pub fn request(&self, op: DeviceOp, adapter: &str, address: &str) -> FlameResult<u32> {
-        let pump = self
+        let link = self.link.borrow();
+        let pump = link
             .pump
             .as_ref()
             .ok_or_else(|| FlameError::unavailable("system bus unavailable"))?;
@@ -1063,7 +1129,8 @@ impl BluetoothDeviceControl {
             .next()
             .ok_or_else(|| FlameError::invalid("bluetooth adapter name"))?;
         let message = discovery_message(name, want)?;
-        let pump = self
+        let link = self.link.borrow();
+        let pump = link
             .pump
             .as_ref()
             .ok_or_else(|| FlameError::unavailable("system bus unavailable"))?;
@@ -1091,7 +1158,8 @@ impl BluetoothDeviceControl {
         if !state.available || self.rfkill_blocked || state.powered == powered {
             return Ok(());
         }
-        let Some(pump) = self.pump.as_ref() else {
+        let link = self.link.borrow();
+        let Some(pump) = link.pump.as_ref() else {
             return Err(FlameError::unavailable("system bus unavailable"));
         };
         let mut message = method_call(&state.adapter_path, PROPERTIES_INTERFACE, SET)?;
@@ -1431,16 +1499,23 @@ mod tests {
         assert!(state.devices.is_empty());
     }
 
+    /// Facade whose link has no pump, with the given backoff, so `on_ready`/`lose_bus` stay pure.
+    fn absent_link(failures: u32, retry_at: Option<Instant>) -> RefCell<BusLink> {
+        RefCell::new(BusLink {
+            pump: None,
+            failures,
+            retry_at,
+        })
+    }
+
     #[test]
     fn absent_bus_rejects_requests_without_panicking() {
         let dormant = DormantWatch::new().expect("pair");
         let control = BluetoothDeviceControl {
-            pump: None,
+            link: absent_link(1, None),
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
             rfkill_blocked: false,
-            failures: 1,
-            retry_at: None,
         };
         assert!(
             control
@@ -1455,12 +1530,10 @@ mod tests {
     fn shared_device_action_seam_fails_soft_without_bus() {
         let dormant = DormantWatch::new().expect("pair");
         let control = BluetoothDeviceControl {
-            pump: None,
+            link: absent_link(1, None),
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
             rfkill_blocked: false,
-            failures: 1,
-            retry_at: None,
         };
         let action = flamewm_api::system::BluetoothDeviceAction::new(DeviceOp::Pair, MAC)
             .expect("valid address");
@@ -1471,13 +1544,42 @@ mod tests {
     /// Absent-bus facade with its first reconnect armed `wait` from now, as `connect()` leaves it.
     fn absent_control_armed(wait: Duration) -> BluetoothDeviceControl {
         BluetoothDeviceControl {
-            pump: None,
+            link: absent_link(1, Some(Instant::now() + wait)),
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant: DormantWatch::new().expect("pair"),
             rfkill_blocked: false,
-            failures: 1,
-            retry_at: Some(Instant::now() + wait),
         }
+    }
+
+    // REGRESSION: a dead system bus stays readable (EOF/hangup), so the facade must drop the pump
+    // on a failed read and arm its own reconnect instead of letting the reactor re-report that fd.
+    // MUTATION: propagating the error with `pump` kept spins a core and loses Bluetooth until
+    // restart.
+    #[test]
+    fn lost_bus_drops_the_pump_and_arms_a_retry() {
+        let control = absent_control_armed(retry_delay(1));
+        {
+            let mut link = control.link.borrow_mut();
+            link.failures = 0;
+            link.retry_at = None;
+        }
+        {
+            let mut state = control.state.borrow_mut();
+            state.available = true;
+            state.powered = true;
+        }
+        control.lose_bus();
+        assert!(control.link.borrow().pump.is_none(), "dead pump dropped");
+        let snapshot = control.snapshot();
+        assert!(!snapshot.available, "mirror marks the adapter unavailable");
+        assert!(!snapshot.powered);
+        assert!(snapshot.devices.is_empty());
+        assert_eq!(control.revision(), 1, "the cleared view is visible once");
+        assert_eq!(control.link.borrow().failures, 1);
+        assert!(
+            control.next_retry_in(Instant::now()).is_some(),
+            "in-file reconnect armed"
+        );
     }
 
     #[test]
@@ -1487,7 +1589,10 @@ mod tests {
         let wait = control.next_retry_in(now).expect("armed while absent");
         assert!(wait <= retry_delay(1) && wait > Duration::ZERO);
         assert!(!control.retry_if_due(now), "not due yet");
-        assert!(control.pump.is_none(), "no connect before the deadline");
+        assert!(
+            control.link.borrow().pump.is_none(),
+            "no connect before the deadline"
+        );
     }
 
     #[test]
@@ -1495,9 +1600,13 @@ mod tests {
         let mut control = absent_control_armed(Duration::ZERO);
         let later = Instant::now() + retry_delay(u32::MAX);
         let connected = control.retry_if_due(later);
-        assert_eq!(connected, control.pump.is_some());
+        assert_eq!(connected, control.link.borrow().pump.is_some());
         if !connected {
-            assert_eq!(control.failures, 2, "one failed connect doubles the wait");
+            assert_eq!(
+                control.link.borrow().failures,
+                2,
+                "one failed connect doubles the wait"
+            );
             assert!(control.next_retry_in(later).is_some(), "still armed");
         }
     }
