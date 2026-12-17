@@ -305,19 +305,46 @@ impl App {
             return;
         }
         let Some(id) = self.focused_id() else { return };
-        let text = sanitize_paste(&text);
-        if text.is_empty() {
-            return;
-        }
         let bracketed = self
             .pane(id)
             .is_some_and(|pane| pane.session.screen.bracketed_paste);
+        // Clamped before sanitizing: a paste larger than the PTY write backlog is
+        // delivered truncated instead of being rejected whole, which would also
+        // lose the closing marker. The marker bytes count against the same cap.
+        let limit = if bracketed {
+            PASTE_MAX_BYTES - BRACKETED_PASTE_OVERHEAD
+        } else {
+            PASTE_MAX_BYTES
+        };
+        let text = sanitize_paste(clamp_paste(&text, limit));
+        if text.is_empty() {
+            return;
+        }
         if let Some(pane) = self.pane_mut(id) {
             pane.input.paste(&text);
             pane.view_offset = 0;
         }
         self.send_to(id, paste_bytes(&text, bracketed));
     }
+}
+
+/// Bytes the PTY write queue accepts in one chunk. Mirrors the private
+/// `pty::MAX_WRITE_BACKLOG_BYTES`; duplicated instead of widening the PTY API. Keep both in step.
+const PASTE_MAX_BYTES: usize = 1024 * 1024;
+/// Bytes the bracketed-paste start (`ESC [ 200 ~`) and end (`ESC [ 201 ~`) markers add to the body.
+const BRACKETED_PASTE_OVERHEAD: usize = 12;
+
+/// `text` shortened to at most `limit` bytes on a character boundary.
+#[must_use]
+fn clamp_paste(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Pasted text without C0/C1 controls (ESC, ^C, ^D, ^Z, BEL, CR, DEL...) that would act as keystrokes or
@@ -333,7 +360,7 @@ pub fn sanitize_paste(text: &str) -> String {
 #[must_use]
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let body = sanitize_paste(text).replace('\n', "\r");
-    let mut bytes = Vec::with_capacity(body.len() + 12);
+    let mut bytes = Vec::with_capacity(body.len() + BRACKETED_PASTE_OVERHEAD);
     if bracketed {
         bytes.extend_from_slice(b"\x1b[200~");
     }
@@ -342,4 +369,39 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
         bytes.extend_from_slice(b"\x1b[201~");
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BRACKETED_PASTE_OVERHEAD, PASTE_MAX_BYTES, clamp_paste, paste_bytes};
+
+    #[test]
+    fn clamp_paste_keeps_text_under_or_at_the_limit_untouched() {
+        assert_eq!(clamp_paste("", 8), "");
+        assert_eq!(clamp_paste("hello", 8), "hello");
+        assert_eq!(clamp_paste("hello", 5), "hello");
+        let exact = "x".repeat(PASTE_MAX_BYTES);
+        assert_eq!(clamp_paste(&exact, PASTE_MAX_BYTES), exact);
+    }
+
+    #[test]
+    fn clamp_paste_truncates_on_a_character_boundary() {
+        // The second 'é' starts at byte 3, so limits 2 and 3 must not split it.
+        assert_eq!(clamp_paste("aéé", 2), "a");
+        assert_eq!(clamp_paste("aéé", 3), "aé");
+        assert_eq!(clamp_paste("😀😀", 1), "");
+        assert_eq!(clamp_paste("😀😀", 4), "😀");
+        assert_eq!(clamp_paste("😀😀", 5), "😀");
+        assert_eq!(clamp_paste("😀😀", 0), "");
+    }
+
+    #[test]
+    fn a_clamped_bracketed_paste_stays_within_the_cap_and_keeps_both_markers() {
+        let huge = "x".repeat(PASTE_MAX_BYTES + 4096);
+        let clamped = clamp_paste(&huge, PASTE_MAX_BYTES - BRACKETED_PASTE_OVERHEAD);
+        let bytes = paste_bytes(clamped, true);
+        assert_eq!(bytes.len(), PASTE_MAX_BYTES);
+        assert!(bytes.starts_with(b"\x1b[200~"));
+        assert!(bytes.ends_with(b"\x1b[201~"));
+    }
 }
