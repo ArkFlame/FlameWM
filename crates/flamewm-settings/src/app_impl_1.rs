@@ -533,6 +533,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// that stays silent for `DRAG_FLUSH_TIMEOUT` is finished here. Refused writes land in
     /// `self.error`; they never abort the unrelated caller.
     pub(crate) fn flush_drag_writes(&mut self) -> Result<(), String> {
+        // `drag_pending` is filled before a write is sent and emptied on acknowledgement, so an
+        // empty queue means nothing is in flight. Without this a first click on an idle writer
+        // (which publishes nothing until a batch) waited the full timeout and then disabled it.
+        if self.drag_pending.is_empty() {
+            return Ok(());
+        }
         loop {
             let reply = {
                 let Some(writer) = self.drag_writer.as_ref() else {
