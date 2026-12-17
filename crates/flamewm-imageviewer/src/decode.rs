@@ -339,7 +339,20 @@ fn decode_file_bounded(
     edge: u32,
 ) -> Result<(RgbaImage, bool), String> {
     check_not_cancelled(cancelled)?;
-    let meta = fs::metadata(path).map_err(|error| error.to_string())?;
+    // Open first (non-blocking, so a FIFO or device swapped in after a path check cannot hang the
+    // window's only decode worker for good), then validate the opened handle: the check and the
+    // read see the same file.
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux O_NONBLOCK; the crate carries no libc dependency.
+        const O_NONBLOCK: i32 = 0o4000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .map_err(|error| error.to_string())?
+    };
+    let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
@@ -350,13 +363,11 @@ fn decode_file_bounded(
         ));
     }
     // The metadata length can be stale by the time the file is read: bound the read itself so a
-    // file that grows after the check cannot exceed the cap.
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    // file that grows after the check cannot exceed the cap. The reservation is capped too, so a
+    // doomed 500 MiB source only grows the buffer as bytes actually arrive.
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len().min(8 << 20)).unwrap_or(0));
     std::io::Read::read_to_end(
-        &mut std::io::Read::take(
-            fs::File::open(path).map_err(|error| error.to_string())?,
-            MAX_SOURCE_BYTES + 1,
-        ),
+        &mut std::io::Read::take(&mut file, MAX_SOURCE_BYTES + 1),
         &mut bytes,
     )
     .map_err(|error| error.to_string())?;
