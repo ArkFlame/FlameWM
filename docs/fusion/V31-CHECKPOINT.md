@@ -407,3 +407,8 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 47
 - `651f8bc26` NM global state 10 -> Disconnected, 50/60 -> connected kind (captive portal no longer stuck on "Connecting").
 - Queue (s151 `mxqspb09-772bfa`, s152 `mxqspbzi-38f504`): task manager renice to the same nice value is enqueued and reports success; `comm`/cmdline sanitizer keeps Unicode format chars (RTL override, zero width); NM has no DeviceRemoved/DeviceAdded subscription (dead SSIDs stay clickable); non-credential device FAILED reason is discarded (no user-visible failure). PID-reuse, protected targets, sort totality verified clean.
+
+### Cohort 48
+- `5ea73d2fe` terminal `open_tab_here` uses `split_cwd` (deleted/unreadable cwd falls back to home; `split_cwd` now `pub(super)`).
+- `4c67628bc` + `4596707c9` bluetooth: power-off and adapter removal drop in-flight discovery replies (stale `discovering=true` blocked a corrective start).
+- Queue (s153 `mxqsrzjp-2c5b58`, s154 `mxqss2t4-df21f5`): closing a tab whose shell exits within the 250 ms grace never signals background job groups (`pty.rs:435-472` gated on `!exited`); `keyboard.rs:260` discards the open_tab_here error.
