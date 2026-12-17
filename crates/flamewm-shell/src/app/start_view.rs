@@ -222,15 +222,27 @@ impl ShellLoop {
         let show_all_programs_button = self.start_show_all_programs_button;
         let show_search_box = self.start_show_search_box;
         let status_row = self.start_error.is_some();
+        // Search results replace the rail in the Start surface, so the flyout is hidden for
+        // the whole non-empty query (`sync_start_flyout`). Its document rewrite, size and
+        // projection note are dead work while hidden: an empty query re-projects it in full
+        // before the note is consulted again.
+        let searching = !self.start_query.trim().is_empty();
         // Never leave the previous category (or the default slot placeholders) mapped while
         // the flyout document is being rewritten for the new one: unmap first, project,
         // measure/position in `sync_start_flyout`, then show.
-        let flyout_content = async_projection::StartFlyoutContent::new(
-            &self.start_model,
-            category,
-            &self.start_query,
-        );
-        if self.start_flyout_note.is_stale(&flyout_content) {
+        let flyout_content = if searching {
+            None
+        } else {
+            Some(async_projection::StartFlyoutContent::new(
+                &self.start_model,
+                category,
+                &self.start_query,
+            ))
+        };
+        if flyout_content
+            .as_ref()
+            .is_some_and(|content| self.start_flyout_note.is_stale(content))
+        {
             self.surfaces
                 .hide_start_flyout(runtime)
                 .map_err(UiBackendError::Renderer)?;
@@ -244,7 +256,6 @@ impl ShellLoop {
         let loader = self.icon_loader.as_mut();
         // The loader belongs to the surface that lists rows: the rail in search mode, the
         // flyout otherwise. The other document is projected without it.
-        let searching = !self.start_query.trim().is_empty();
         let (rail_loader, flyout_loader) = if searching {
             (loader, None)
         } else {
@@ -274,27 +285,29 @@ impl ShellLoop {
             )
         })?;
         let error_message = self.start_error.as_deref();
-        runtime.with_document(self.surfaces.start_flyout, |document| {
-            async_projection::project_start_flyout_at(
-                document,
-                start_model,
-                category,
-                query,
-                &session,
-                flyout_loader,
-                scroll_rows,
-                status_row,
-                icon_device_px,
-            )?;
-            // The error line lives in this same document: writing it here keeps
-            // the flyout layout memo for one nonfatal text write instead of
-            // dropping it again with a second borrow.
-            if let Err(error) = projection::project_start_error(document, error_message) {
-                eprintln!("flamewm-shell: start error line projection failed: {error:?}");
-            }
-            Ok(())
-        })?;
-        self.start_flyout_note.mark_projected(flyout_content);
+        if let Some(flyout_content) = flyout_content {
+            runtime.with_document(self.surfaces.start_flyout, |document| {
+                async_projection::project_start_flyout_at(
+                    document,
+                    start_model,
+                    category,
+                    query,
+                    &session,
+                    flyout_loader,
+                    scroll_rows,
+                    status_row,
+                    icon_device_px,
+                )?;
+                // The error line lives in this same document: writing it here keeps
+                // the flyout layout memo for one nonfatal text write instead of
+                // dropping it again with a second borrow.
+                if let Err(error) = projection::project_start_error(document, error_message) {
+                    eprintln!("flamewm-shell: start error line projection failed: {error:?}");
+                }
+                Ok(())
+            })?;
+            self.start_flyout_note.mark_projected(flyout_content);
+        }
         self.refit_start_surface(runtime);
         // The rail borrow above already painted the open-category fill; the selection pass
         // must not reopen the rail for it.
