@@ -107,7 +107,10 @@ struct ImageJob {
     id: u32,
     ticket: Weak<()>,
     sender: Option<String>,
-    raw: Option<RawImage<Vec<u8>>>,
+    /// `image-data` already downscaled to icon size on the submitting thread: the nearest-neighbour
+    /// sample reads only about 48 x 48 source pixels, far less than copying the raw bytes (up to 1 MiB)
+    /// across the channel.
+    image: Option<NotificationImage>,
     path: Option<String>,
 }
 
@@ -235,8 +238,7 @@ impl ImageWorker {
                         let image = if job.ticket.strong_count() == 0 {
                             None
                         } else {
-                            job.raw
-                                .and_then(RawImage::decode)
+                            job.image
                                 .or_else(|| job.path.as_deref().and_then(image_path_hint))
                         };
                         if finished
@@ -263,6 +265,7 @@ impl ImageWorker {
         }
 
         let ticket = Arc::new(());
+        let image = raw.and_then(RawImage::decode);
         self.channels
             .as_ref()?
             .0
@@ -270,13 +273,7 @@ impl ImageWorker {
                 id,
                 ticket: Arc::downgrade(&ticket),
                 sender: sender.clone(),
-                raw: raw.map(|raw| RawImage {
-                    width: raw.width,
-                    height: raw.height,
-                    channels: raw.channels,
-                    stride: raw.stride,
-                    bytes: raw.bytes.to_vec(),
-                }),
+                image,
                 path: path.map(str::to_owned),
             })
             .ok()?;
