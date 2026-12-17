@@ -161,6 +161,17 @@ impl ShellLoop {
         if let flamewm_control_wire::ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
             self.apply_settings_snapshot(snapshot);
         }
+        // A lock edge changes whether the panel clock may run. Reuse the game-mode rearm:
+        // an invalidated settings key makes the next tick re-arm the clock once and
+        // repaint it, so locking drops the seconds-mode deadline and unlocking restores
+        // it with the current time instead of waiting for the next boundary.
+        if matches!(
+            signal,
+            flamewm_control_wire::ControlSignal::SessionLocked
+                | flamewm_control_wire::ControlSignal::SessionUnlocked
+        ) {
+            self.clock_settings_key = None;
+        }
         self.shell.mark_signal(signal);
     }
 

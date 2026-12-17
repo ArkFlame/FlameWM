@@ -658,10 +658,17 @@ impl ShellLoop {
         // no wakeup or panel repaint.
         // Game mode has no visible shell clock updates; entering and leaving it forces a
         // settings-key rearm, so exit immediately projects the current time.
-        let clock_active = shown && !self.game_mode.active();
-        let with_seconds = display.show_seconds;
-        self.clock_next_at =
-            clock_active.then(|| now + clock_boundary_delay(now_epoch_ms, with_seconds));
+        // A locked session hides the panel clock the same way: the lock edge also
+        // invalidates the settings key (`note_signal`), so unlock re-arms once and
+        // repaints the current time instead of ticking behind the lock screen.
+        self.clock_next_at = clock_deadline(
+            shown,
+            self.shell.session_locked(),
+            self.game_mode.active(),
+            now,
+            now_epoch_ms,
+            display.show_seconds,
+        );
     }
 
     /// Publishes one shared reactor deadline for every shell-owned wake. `attach_wake`, the
@@ -944,6 +951,21 @@ impl ShellLoop {
             eprintln!("flamewm-shell: window switcher failed (nonfatal): {error:?}");
         }
     }
+}
+
+/// Panel clock deadline for one tick. A hidden clock, an active game or a locked session
+/// arms nothing: no wakeup and no panel repaint. The lock edge invalidates the clock
+/// settings key, so unlock re-enters here once with the deadline restored.
+fn clock_deadline(
+    shown: bool,
+    locked: bool,
+    game_active: bool,
+    now: Instant,
+    now_epoch_ms: u64,
+    with_seconds: bool,
+) -> Option<Instant> {
+    let clock_active = shown && !locked && !game_active;
+    clock_active.then(|| now + clock_boundary_delay(now_epoch_ms, with_seconds))
 }
 
 /// Delay to the next wall-clock second or minute boundary, measured from `now_epoch_ms` so

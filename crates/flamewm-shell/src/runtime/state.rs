@@ -8,6 +8,7 @@ impl ShellRuntime {
             selected_panel_output: None,
             controls: VecDeque::new(),
             dirty: ShellDirty::default(),
+            session_locked: false,
             switcher: None,
             switcher_thumbs: Default::default(),
             switcher_applied: None,
@@ -158,7 +159,12 @@ impl ShellRuntime {
             // a quick-control popup mapped and interactive over the locked session. The same close
             // transaction as `CloseStart`; it is idempotent when nothing is open.
             ControlSignal::SessionLocked => {
+                self.session_locked = true;
                 self.controls.push_back(ShellControl::CloseStart);
+            }
+            // The mirror edge: the panel clock may arm again on the next tick.
+            ControlSignal::SessionUnlocked => {
+                self.session_locked = false;
             }
             _ => {}
         }
@@ -210,6 +216,12 @@ impl ShellRuntime {
     #[must_use]
     pub fn snapshot(&self) -> &ShellSnapshot {
         &self.snapshot
+    }
+
+    /// True while logind reports the session locked (`SessionLocked` until `SessionUnlocked`).
+    #[must_use]
+    pub fn session_locked(&self) -> bool {
+        self.session_locked
     }
 
     /// Cheap shared handle to the current snapshot (refcount bump, no copy).

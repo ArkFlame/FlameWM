@@ -265,6 +265,10 @@ pub struct ShellRuntime {
     selected_panel_output: Option<flamewm_api::OutputId>,
     controls: VecDeque<ShellControl>,
     dirty: ShellDirty,
+    /// Session lock fact from the last `SessionLocked`/`SessionUnlocked` signal. The panel
+    /// clock disarms while locked, so no seconds-mode wake or repaint runs behind the lock
+    /// screen; unlock re-arms it once.
+    session_locked: bool,
     /// Latest Alt+Tab switcher snapshot not yet taken by the shell loop.
     switcher: Option<crate::switcher::SwitcherFrame>,
     /// Alt+Tab preview pixels by WM generation; references in a snapshot resolve against it.
