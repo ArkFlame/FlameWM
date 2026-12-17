@@ -1,7 +1,9 @@
+use std::time::{Duration, Instant};
+
 use flamewm_api::system::{
-    AudioEndpointKind, AudioMuteAction, AudioSnapshot, AudioTarget, AudioVolumeAction,
-    BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkSnapshot, PowerSnapshot,
-    ServiceAvailability, SystemAction, SystemSnapshot,
+    AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioTarget,
+    AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkSnapshot,
+    PowerSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
 };
 pub use flamewm_api::system::{BASE_VOLUME_PERCENT, MAX_VOLUME_PERCENT, volume_cap_percent};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
@@ -10,6 +12,8 @@ pub type SystemActionHandler = Box<dyn FnMut(SystemAction, SystemSnapshot) -> Fl
 
 /// Volume change per media-key press, in percent.
 pub const MEDIA_VOLUME_STEP: u8 = 5;
+/// How long a sent audio target stays authoritative while the helper's snapshot is in flight.
+const MEDIA_AUDIO_PENDING_TTL: Duration = Duration::from_millis(500);
 /// Backlight change per brightness-key press, in percent.
 pub const MEDIA_BRIGHTNESS_STEP: u8 = 5;
 /// Highest backlight percent a brightness action may carry.
@@ -34,6 +38,57 @@ pub fn stepped_volume(current: u8, up: bool, cap: u8) -> u8 {
         current.saturating_add(MEDIA_VOLUME_STEP).min(cap)
     } else {
         current.saturating_sub(MEDIA_VOLUME_STEP).min(cap)
+    }
+}
+
+/// Latest absolute audio target sent for one endpoint while its snapshot is still in flight.
+/// The helper coalesces value requests to the newest absolute value per target, so a held key
+/// must step from this record instead of re-reading the stale published level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAudioTarget {
+    id: u32,
+    kind: AudioEndpointKind,
+    target_volume: Option<u8>,
+    target_muted: Option<bool>,
+    revision: u64,
+    set_at: Instant,
+}
+
+impl PendingAudioTarget {
+    /// A record older than the window may belong to a write that never landed.
+    fn is_fresh(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.set_at) <= MEDIA_AUDIO_PENDING_TTL
+    }
+
+    fn matches(self, id: u32, kind: AudioEndpointKind) -> bool {
+        self.id == id && self.kind == kind
+    }
+
+    /// Whether the published endpoint now shows every value this record predicted.
+    fn observed(self, endpoint: &AudioEndpointSnapshot) -> bool {
+        self.target_volume
+            .is_none_or(|volume| endpoint.volume_percent == volume)
+            && self
+                .target_muted
+                .is_none_or(|muted| endpoint.muted == muted)
+    }
+}
+
+/// Next volume/mute base for one media key: the pending target while it is fresh, otherwise the
+/// published endpoint snapshot.
+#[must_use]
+fn audio_key_base(
+    observed_volume: u8,
+    observed_muted: bool,
+    pending: Option<PendingAudioTarget>,
+    now: Instant,
+) -> (u8, bool) {
+    match pending.filter(|pending| pending.is_fresh(now)) {
+        Some(pending) => (
+            pending.target_volume.unwrap_or(observed_volume),
+            pending.target_muted.unwrap_or(observed_muted),
+        ),
+        None => (observed_volume, observed_muted),
     }
 }
 
@@ -96,6 +151,7 @@ pub struct SystemService {
     snapshot: SystemSnapshot,
     pulse_backoff: ReconnectBackoff,
     action_handler: Option<SystemActionHandler>,
+    pending_audio: Option<PendingAudioTarget>,
 }
 
 impl SystemService {
@@ -171,7 +227,9 @@ impl SystemService {
         } else {
             update
         };
-        self.apply(|s| &mut s.audio, update)
+        let changed = self.apply(|s| &mut s.audio, update);
+        self.reconcile_pending_audio();
+        changed
     }
 
     pub fn pulse_disconnected(&mut self) -> u64 {
@@ -333,7 +391,13 @@ impl SystemService {
     /// caller logs it instead of the key failing silently.
     /// `cap` is the live volume cap (`volume_cap_percent` of the shared setting).
     pub fn media_audio_key(&mut self, key: MediaAudioKey, cap: u8) -> FlameResult<()> {
+        self.media_audio_key_at(key, cap, Instant::now())
+    }
+
+    /// `media_audio_key` with an injected clock, so the pending-target window is deterministic.
+    fn media_audio_key_at(&mut self, key: MediaAudioKey, cap: u8, now: Instant) -> FlameResult<()> {
         let revision = self.snapshot.revision;
+        let audio_revision = self.snapshot.audio.revision;
         let generation = self.snapshot.audio.generation;
         let server_generation = self.snapshot.audio.server_generation;
         let Some(endpoint) = self
@@ -352,27 +416,91 @@ impl SystemService {
             id: endpoint.id,
             kind: endpoint.kind,
         };
-        let action = match key {
+        let pending = self
+            .pending_audio
+            .filter(|pending| pending.matches(endpoint.id, endpoint.kind));
+        let (volume, muted) =
+            audio_key_base(endpoint.volume_percent, endpoint.muted, pending, now);
+        let (target_volume, target_muted, action) = match key {
             MediaAudioKey::VolumeUp | MediaAudioKey::VolumeDown => {
-                SystemAction::SetVolume(AudioVolumeAction {
-                    target,
-                    percent: stepped_volume(
-                        endpoint.volume_percent,
-                        key == MediaAudioKey::VolumeUp,
-                        cap,
-                    ),
-                    generation,
-                    server_generation,
-                })
+                let percent = stepped_volume(volume, key == MediaAudioKey::VolumeUp, cap);
+                (
+                    Some(percent),
+                    None,
+                    SystemAction::SetVolume(AudioVolumeAction {
+                        target,
+                        percent,
+                        generation,
+                        server_generation,
+                    }),
+                )
             }
-            MediaAudioKey::VolumeMute => SystemAction::SetMute(AudioMuteAction {
-                target,
-                muted: !endpoint.muted,
-                generation,
-                server_generation,
-            }),
+            MediaAudioKey::VolumeMute => {
+                let muted = !muted;
+                (
+                    None,
+                    Some(muted),
+                    SystemAction::SetMute(AudioMuteAction {
+                        target,
+                        muted,
+                        generation,
+                        server_generation,
+                    }),
+                )
+            }
         };
-        self.perform_action(action, revision)
+        self.perform_action(action, revision)?;
+        self.record_pending_audio(
+            endpoint.id,
+            endpoint.kind,
+            target_volume,
+            target_muted,
+            audio_revision,
+            now,
+        );
+        Ok(())
+    }
+
+    /// Keeps the absolute target of the last key within the pending window so the next press
+    /// steps from it instead of the stale snapshot. The other field is carried over when the
+    /// target and window still match, so an interleaved mute and volume stay consistent.
+    fn record_pending_audio(
+        &mut self,
+        id: u32,
+        kind: AudioEndpointKind,
+        target_volume: Option<u8>,
+        target_muted: Option<bool>,
+        revision: u64,
+        now: Instant,
+    ) {
+        let carried = self
+            .pending_audio
+            .filter(|pending| pending.matches(id, kind) && pending.is_fresh(now));
+        self.pending_audio = Some(PendingAudioTarget {
+            id,
+            kind,
+            target_volume: target_volume.or(carried.and_then(|pending| pending.target_volume)),
+            target_muted: target_muted.or(carried.and_then(|pending| pending.target_muted)),
+            revision,
+            set_at: now,
+        });
+    }
+
+    /// Drops a pending target once the helper's snapshot confirms it, supersedes it with a new
+    /// revision, or it aged out, so a write that never landed cannot pin the UI.
+    fn reconcile_pending_audio(&mut self) {
+        let Some(pending) = self.pending_audio else {
+            return;
+        };
+        let audio = &self.snapshot.audio;
+        let confirmed = audio
+            .endpoints
+            .iter()
+            .find(|endpoint| pending.matches(endpoint.id, endpoint.kind))
+            .is_some_and(|endpoint| pending.observed(endpoint));
+        if confirmed || audio.revision != pending.revision || !pending.is_fresh(Instant::now()) {
+            self.pending_audio = None;
+        }
     }
 
     /// Applies a brightness key to the panel backlight through `perform_action`, the same
