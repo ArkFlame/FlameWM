@@ -629,9 +629,12 @@ impl Tab {
         } else {
             // The basis moved (scroll, query, listing or outside selection): rewrite the band from
             // the base, fetching only the band range instead of the whole window.
-            let mut selection = drag.base.clone();
-            if let Some(span) = wanted { selection.extend(marquee::visible_paths(self, start, span)); }
-            self.selected_paths = selection;
+            // `clone_from` reuses the live set's allocation instead of building a second set.
+            self.selected_paths.clone_from(&drag.base);
+            if let Some(span) = wanted {
+                let paths = marquee::visible_paths(self, start, span);
+                self.selected_paths.extend(paths);
+            }
             drag.applied = Some(BandApplied { rows: wanted, scroll: start, search: self.search.clone(), revision: self.revision, selected_len: self.selected_paths.len() });
         }
         self.band_epoch += 1;
