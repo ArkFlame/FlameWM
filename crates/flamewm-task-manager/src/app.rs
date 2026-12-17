@@ -396,17 +396,19 @@ impl Application {
             self.cpu_keys.reserve(processes.len());
         }
         for (index, process) in processes.iter().enumerate() {
-            let cpu = match self.cpu_sort_keys.get(&process.pid) {
-                Some(&(start, cpu))
-                    if start == process.start
-                        && (cpu - process.cpu).abs() < CPU_SORT_HYSTERESIS =>
-                {
-                    cpu
-                }
-                _ => process.cpu,
-            };
-            cpu_sort_keys.insert(process.pid, (process.start, cpu));
+            // Only the CPU comparator reads the hysteresis keys, so other sorts skip the per-process
+            // lookup and insert; the map is left empty and a later CPU sort starts from current values.
             if cpu_sort {
+                let cpu = match self.cpu_sort_keys.get(&process.pid) {
+                    Some(&(start, cpu))
+                        if start == process.start
+                            && (cpu - process.cpu).abs() < CPU_SORT_HYSTERESIS =>
+                    {
+                        cpu
+                    }
+                    _ => process.cpu,
+                };
+                cpu_sort_keys.insert(process.pid, (process.start, cpu));
                 self.cpu_keys.push(cpu);
             }
             if process_matches(process, query) {
