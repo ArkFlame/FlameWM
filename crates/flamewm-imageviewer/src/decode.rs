@@ -791,7 +791,17 @@ impl Worker {
         }
         // Captured before any decode: a file replaced while decoding gets the old stamp, so
         // the next lookup sees the mismatch and re-decodes instead of serving stale pixels.
-        let stamp = file_stamp(path);
+        self.image_stamped(path, file_stamp(path), cancelled)
+    }
+
+    /// [`Self::image_until`] with the file stamp already read by the caller, so a view that needs the
+    /// same stamp for its scaled-copy key does not stat the file a second time per frame.
+    fn image_stamped(
+        &mut self,
+        path: &Path,
+        stamp: Option<FileStamp>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<RgbaImage>, String> {
         let (state, ready) = &*self.shared;
         let mut state = lock(state);
         // The prefetch thread is decoding this image: wait for it instead of decoding it twice.
@@ -815,7 +825,7 @@ impl Worker {
 
     fn view(&mut self, path: &Path, display: (u32, u32), rect: Rect) -> Result<Vec<u8>, String> {
         let stamp = file_stamp(path);
-        let source = self.image(path)?;
+        let source = self.image_stamped(path, stamp, &|| false)?;
         if display.0 >= source.width && display.1 >= source.height {
             // At or above 100% the crop reads the source directly, so the scaled copies are no
             // longer used: release them on this scale change instead of keeping them resident.
