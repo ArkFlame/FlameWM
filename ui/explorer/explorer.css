@@ -104,6 +104,8 @@ button:active { background:var(--pressed-fill); }
 .preview-panel { position:absolute; left:300px; top:64px; width:520px; height:480px; padding:16px; display:flex; flex-direction:column; gap:2px; background:var(--menu); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
 .preview-name { font-size:16px; color:var(--text); }
 .preview-meta { font-size:12px; color:var(--muted); }
+/* Quick Look image: the worker decodes it bounded, the projection sizes this box to its aspect. */
+.preview-image { max-width:456px; max-height:456px; flex-grow:0; }
 .preview-empty { font-size:12px; color:var(--muted); }
 .preview-line { font-size:12px; color:var(--text); white-space:nowrap; overflow:hidden; }
 

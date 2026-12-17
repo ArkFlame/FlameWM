@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::Entry;
+use crate::thumbs::{self, ImageRender};
 
 /// Lines shown in the preview.
 pub const PREVIEW_LINES: usize = 60;
@@ -16,6 +17,8 @@ pub const PREVIEW_LINES: usize = 60;
 pub const PREVIEW_COLS: usize = 160;
 /// Bytes read from a file at most.
 pub const READ_LIMIT: u64 = 16 * 1024;
+/// Longest edge of a Quick Look image in pixels. A 512 square is 1 MiB of RGBA.
+const IMAGE_EDGE: u32 = 512;
 /// Bytes read between cancellation checks.
 const READ_CHUNK: usize = 4 * 1024;
 
@@ -23,6 +26,13 @@ const READ_CHUNK: usize = 4 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preview {
     Text(Vec<String>),
+    /// A decoded image, already fitted inside the Quick Look image edge, kept by shared handle
+    /// so the projection can rebind it without copying the pixels.
+    Image {
+        width: u32,
+        height: u32,
+        pixels: Arc<Vec<u8>>,
+    },
     /// The first chunk contained a NUL byte; the panel shows metadata and "binary file".
     Binary,
     /// Nothing readable to show (a folder, a special file or an unreadable path).
@@ -172,9 +182,21 @@ impl Job {
                 entry = next_entry;
             }
             let latest = &self.latest;
-            let superseded = || latest.load(Ordering::Acquire) != generation;
+            let mut superseded = || latest.load(Ordering::Acquire) != generation;
             let path = entry.path.clone();
-            let (preview, _) = load_with(&path, &superseded);
+            // An image entry gets a bounded, cancellable decode first; a non-image or a failed
+            // decode keeps the existing text/binary/metadata preview so the panel never blanks.
+            let image = thumbs::render_image_while(&path, IMAGE_EDGE, &mut superseded);
+            let preview = match image {
+                ImageRender::Ready(image) => Preview::Image {
+                    width: image.width,
+                    height: image.height,
+                    pixels: Arc::new(image.pixels),
+                },
+                // Closed or superseded while decoding: no text retry.
+                ImageRender::Cancelled => Preview::Unavailable,
+                ImageRender::None => load_with(&path, &superseded).0,
+            };
             if superseded() {
                 continue;
             }

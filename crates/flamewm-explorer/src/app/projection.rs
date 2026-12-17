@@ -123,6 +123,9 @@ struct ChooserIds {
 pub(crate) const DIALOG_LINE_SLOTS: usize = 16;
 /// Longest body line the dialog shows; longer values end with an ellipsis instead of overflowing.
 const DIALOG_LINE_CHARS: usize = 140;
+/// Longest edge of the Quick Look image, in logical pixels, so the picture fits the panel beside
+/// its name and metadata lines.
+const PREVIEW_IMAGE_EDGE: u32 = 456;
 
 fn clip_dialog_line(text: String) -> String {
     if text.chars().count() <= DIALOG_LINE_CHARS {
@@ -1950,9 +1953,38 @@ impl ExplorerApp {
             .as_ref()
             .filter(|(cached, _)| cached.path == target.path)
             .map(|(_, content)| content);
+        // The image node is bound only while an image is shown; every other content resets it, so
+        // stale pixels are never left behind and the text slots own the panel again.
+        if let Some(Preview::Image {
+            width,
+            height,
+            pixels,
+        }) = content
+        {
+            let bound = doc
+                .image_rgba8_shared(
+                    "preview-image",
+                    format!("explorer-preview-{width}x{height}"),
+                    *width,
+                    *height,
+                    Arc::clone(pixels),
+                )
+                .is_ok();
+            doc.visible("preview-image", bound)?;
+            if bound {
+                let (fit_w, fit_h) = thumbs::fit_dimensions(*width, *height, PREVIEW_IMAGE_EDGE);
+                doc.size("preview-image", fit_w as f32, fit_h as f32)?;
+            } else {
+                doc.image_reset("preview-image")?;
+            }
+        } else {
+            doc.visible("preview-image", false)?;
+            doc.image_reset("preview-image")?;
+        }
         let (lines, empty): (&[String], &str) = match content {
             Some(Preview::Text(lines)) if !lines.is_empty() => (lines.as_slice(), ""),
             Some(Preview::Text(_)) => (&[], "Empty file"),
+            Some(Preview::Image { .. }) => (&[], ""),
             Some(Preview::Binary) => (&[], "binary file"),
             Some(Preview::Unavailable) if target.directory => (&[], "Folder"),
             Some(Preview::Unavailable) => (&[], "No preview"),

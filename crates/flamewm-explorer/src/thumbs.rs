@@ -302,31 +302,46 @@ fn decode_canvas(
     height: u32,
     wanted: &mut impl FnMut() -> bool,
 ) -> ThumbRender {
+    match decode_image_at(bytes, format, width, height, THUMB_SIZE, wanted) {
+        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas(&image)),
+        ImageRender::None => ThumbRender::None,
+        ImageRender::Cancelled => ThumbRender::Cancelled,
+    }
+}
+
+/// Decodes bytes whose canvas size the caller already probed into an image fitted inside an `edge`
+/// square (aspect kept, never upscaled). Unlike a thumbnail, nothing is centred on a square canvas:
+/// the ready image keeps its own width and height.
+fn decode_image_at(
+    bytes: &[u8],
+    format: ThumbFormat,
+    width: u32,
+    height: u32,
+    edge: u32,
+    wanted: &mut impl FnMut() -> bool,
+) -> ImageRender {
     if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
-        return ThumbRender::None;
+        return ImageRender::None;
     }
     if !wanted() {
-        return ThumbRender::Cancelled;
+        return ImageRender::Cancelled;
     }
-    let canvas = match format {
+    let image = match format {
         ThumbFormat::Raster(format) => {
-            // The decoder fits the image to the thumbnail box itself: a JPEG is box-scaled from its RGB
+            // The decoder fits the image inside the box itself: a JPEG is box-scaled from its RGB
             // frame, so no natural-size RGBA copy (up to ~100 MB at the source cap) is ever built.
-            let Ok(image) =
-                decode_rgba_fit(bytes, format, THUMB_SIZE, THUMB_SIZE, MAX_SOURCE_PIXELS)
-            else {
-                return ThumbRender::None;
+            let Ok(image) = decode_rgba_fit(bytes, format, edge, edge, MAX_SOURCE_PIXELS) else {
+                return ImageRender::None;
             };
-            // The decode cannot be interrupted, but a canvas nobody shows is dropped here.
+            // The decode cannot be interrupted, but an image nobody shows is dropped here.
             if !wanted() {
-                return ThumbRender::Cancelled;
+                return ImageRender::Cancelled;
             }
-            // Already within the box, so this only centres it on the transparent canvas.
-            fit_canvas(&image)
+            image
         }
         // Vectors render straight at the fitted size: no full-size raster is ever allocated.
         ThumbFormat::Svg | ThumbFormat::Ico => {
-            let (fit_w, fit_h) = fit_dimensions(width, height, THUMB_SIZE);
+            let (fit_w, fit_h) = fit_dimensions(width, height, edge);
             let decoded = match format {
                 ThumbFormat::Svg => decode_bytes_at(
                     bytes,
@@ -344,19 +359,19 @@ fn decode_canvas(
                 ),
             };
             let Ok(decoded) = decoded else {
-                return ThumbRender::None;
+                return ImageRender::None;
             };
-            fit_canvas(&decoded)
+            decoded
         }
-        ThumbFormat::Desktop => return ThumbRender::None,
+        ThumbFormat::Desktop => return ImageRender::None,
     };
     if !wanted() {
-        return ThumbRender::Cancelled;
+        return ImageRender::Cancelled;
     }
-    if visible_canvas(&canvas) {
-        ThumbRender::Ready(canvas)
+    if visible_canvas(&image.pixels) {
+        ImageRender::Ready(image)
     } else {
-        ThumbRender::None
+        ImageRender::None
     }
 }
 
@@ -397,41 +412,59 @@ fn read_rest(file: &mut impl Read, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Decodes one opened source into a fitted canvas without reading a rejected source whole: the header
-/// alone proves an oversized canvas, and a source already fully in the prefix is decoded from it.
-/// `wanted` is re-checked before the rest of the file is read and before it is decoded.
+/// Decodes one opened source into a thumbnail canvas, centred on a `THUMB_SIZE` square.
 fn thumbnail_from_file(
-    mut file: Take<fs::File>,
+    file: Take<fs::File>,
     format: ThumbFormat,
     wanted: &mut impl FnMut() -> bool,
 ) -> ThumbRender {
+    match image_from_file(file, format, THUMB_SIZE, wanted) {
+        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas(&image)),
+        ImageRender::None => ThumbRender::None,
+        ImageRender::Cancelled => ThumbRender::Cancelled,
+    }
+}
+
+/// Decodes one opened source into an image fitted inside an `edge` square without reading a
+/// rejected source whole: the header probe alone proves an oversized canvas, and a source already
+/// fully in the prefix is decoded from it. `wanted` is re-checked before the rest of the file is
+/// read and before it is decoded.
+fn image_from_file(
+    mut file: Take<fs::File>,
+    format: ThumbFormat,
+    edge: u32,
+    wanted: &mut impl FnMut() -> bool,
+) -> ImageRender {
     let Some(mut header) = read_prefix(&mut file, HEADER_BYTES) else {
-        return ThumbRender::None;
+        return ImageRender::None;
     };
     if !wanted() {
-        return ThumbRender::Cancelled;
+        return ImageRender::Cancelled;
     }
     let whole = header.len() < HEADER_BYTES;
     if let Some((width, height)) = probe_dimensions(&header, format) {
         if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
-            return ThumbRender::None;
+            return ImageRender::None;
         }
         if whole {
-            return decode_canvas(&header, format, width, height, wanted);
+            return decode_image_at(&header, format, width, height, edge, wanted);
         }
     }
     // The header did not finish the probe (a JPEG whose frame header sits past the prefix) or the
     // source is longer than the prefix: read the rest and decode from the complete bytes.
     if !whole {
         if !wanted() {
-            return ThumbRender::Cancelled;
+            return ImageRender::Cancelled;
         }
         let Some(rest) = read_rest(&mut file, header) else {
-            return ThumbRender::None;
+            return ImageRender::None;
         };
         header = rest;
     }
-    thumbnail_from_bytes_while(&header, format, wanted)
+    let Some((width, height)) = probe_dimensions(&header, format) else {
+        return ImageRender::None;
+    };
+    decode_image_at(&header, format, width, height, edge, wanted)
 }
 
 /// Whole-file read used by the pipeline tests.
@@ -480,6 +513,28 @@ pub fn render_thumbnail_while(key: &ThumbKey, wanted: &mut impl FnMut() -> bool)
     thumbnail_from_file(file, format, wanted)
 }
 
+/// Decodes one image source for the Quick Look preview into an image fitted inside an `edge`
+/// square (aspect kept). A non-image, including `.desktop` whose bytes are launcher text, is left
+/// to the text preview. Runs on the preview worker; `wanted` is checked between the read and decode
+/// stages, so a superseded preview stops early instead of finishing into a panel nobody shows.
+#[must_use]
+pub fn render_image_while(
+    path: &Path,
+    edge: u32,
+    wanted: &mut impl FnMut() -> bool,
+) -> ImageRender {
+    let Some(format) = thumb_format(path).filter(|format| format.is_image()) else {
+        return ImageRender::None;
+    };
+    if !wanted() {
+        return ImageRender::Cancelled;
+    }
+    let Some(file) = open_source(path) else {
+        return ImageRender::None;
+    };
+    image_from_file(file, format, edge, wanted)
+}
+
 /// Outcome of one worker decode. `Cancelled` means the row left the view while the worker was
 /// running, so nothing is cached: the file is still decodable when it scrolls back.
 pub enum ThumbRender {
@@ -487,6 +542,16 @@ pub enum ThumbRender {
     /// No thumbnail to show; cached as a failure so the row keeps its type icon.
     None,
     /// The row was scrolled away between two read/decode stages.
+    Cancelled,
+}
+
+/// Outcome of one worker image decode for the Quick Look preview. Like [`ThumbRender`], but a
+/// ready image keeps its fitted (non-square) width, height and pixels.
+pub enum ImageRender {
+    Ready(RgbaImage),
+    /// No image to show; the preview falls back to its text/binary content.
+    None,
+    /// The preview was closed or the selection changed between two read/decode stages.
     Cancelled,
 }
 
