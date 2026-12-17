@@ -394,11 +394,22 @@ impl ShellLoop {
                 format_args!("flamewm-shell: panel projection failed (stage={stage}): {error:?}"),
             );
         }
+        // Explicit no-write signal: `skip_task_cells` means every panel's
+        // retained task-cell key matched, so the document walk above never
+        // ran. In a task-slots-only call that walk is the only writer of
+        // panel documents, so nothing was written -- certain, not guessed.
+        // A walk that does run cannot prove this from here:
+        // `project_panel_for_changed_reporting` reports `true` for any
+        // task-slot scope even when its sub-pass retained everything, so
+        // those calls keep counting and redrawing exactly as before.
+        let task_cells_wrote_nothing = skip_task_cells;
         if projected.is_ok() {
-            flamewm_shell::runtime::projection_counter(
-                flamewm_shell::runtime::ProjectionKind::Partial,
-            )
-            .increment();
+            if !task_cells_wrote_nothing {
+                flamewm_shell::runtime::projection_counter(
+                    flamewm_shell::runtime::ProjectionKind::Partial,
+                )
+                .increment();
+            }
             // Only a pass that actually projected task slots may record the
             // key, and only on success; a tray/pager/geometry-only pass must
             // not mark unprojected task inputs as painted. `icon_caches` was
@@ -423,7 +434,7 @@ impl ShellLoop {
             // including the pre-checked walk skip above) likewise repaints
             // nothing; a tray change still redraws every handle as before.
             let scope_none = scope == async_projection::PanelScope::none();
-            if !scope_none && (!tray_only || any_changed) {
+            if !task_cells_wrote_nothing && !scope_none && (!tray_only || any_changed) {
                 for handle in &redraw_handles {
                     let _ = runtime.redraw(*handle);
                 }
