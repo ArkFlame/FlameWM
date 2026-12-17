@@ -24,3 +24,13 @@ Residual risks: settings adopt relies on `adopt_settings` refusing older revisio
 - textpath (mxrwjdtw): GPU text path `app/render/gpu.rs:216-278` ignores the node font family (XRender honors it) and re-expands plus re-uploads every text mask each frame. Both queued; needs a family-aware mask key (`xft/backend_mask.rs`, `backend.rs`). First confirm the GPU path is reachable by default.
 - x11focus (mxrwjh93): failed on quota, not re-run.
 - Queue additions: widget tick gating, GPU text family + mask texture cache, wm-x11 workspace-switch round trips (re-scout), Explorer filter/selection/refresh (tier 4 scout in flight).
+
+## Cohort 3 addendum: Explorer scout (tier 4 native Explore, read-only)
+- F1 watcher refresh: `app/input.rs:1612` and `lib.rs:403` both run `is_sorted_by` on the item list, then `listing_unchanged`, then `merge_refresh`. Option A (queued, small): tag the worker listing with the `ColumnSort` it used (`workers.rs:392`) and skip the items-side sort check when it equals `column_sort`, dropping one duplicate check; `facts_pending` must still be compared. The eager fact fill for non-Name sorts (`workers.rs:398-399`) is the larger per-event cost. Delta merge via `refresh::changed_names` rejected for now (overflow/cap/non-UTF-8 returns None, rotating restat window).
+- F2 type-ahead: `visible_index_of` can rebuild the path index after a `structure_epoch` move; ASCII scan is allocation-free. Queued low (cache selected row index, invalidate on epoch).
+- F3 filter commit: `tab.search` is only written by tests, so the live filter is the recursive search path; keep-hits commit clones all hits (`navigation.rs:78-80`). Low.
+- F4 select-all/ordered_selection clones are inherent to path-keyed selection; NO_CHANGE. F5 band rebuild bounded; NO_CHANGE.
+- Caveat: the scout could not read the checkpoint lines, so F1-F3 are not cross-checked against V31/V32 landed items.
+
+## STATE: PAUSED on providers (not complete)
+All free tiers unavailable at the time of writing: tier 1 weekly quota until 2026-12-22T12:03Z, tier 2 and tier 3 availability probes fail. HEAD is this docs commit's successor; 16 V33 commits are local and unpushed (push blocked by the fmt + Python guard hook). Resume: `git log --oneline -n 20`, re-probe tier 2 and 3 with a trivial delegate_task, then launch writers for the queue: Explorer F1 option A (`lib.rs`, `app/input.rs`, `workers.rs`), GPU text family + mask cache (`app/render/gpu.rs`, `xft/backend_mask.rs`), widget tick gating, wm-wayland move paint scoping and strut cache, wm-x11 workspace-switch re-scout.
