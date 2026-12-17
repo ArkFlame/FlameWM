@@ -709,10 +709,16 @@ fn merge_entry(source: &Path, into: &Path, move_it: bool, conflict: Conflict,
     sink.entry(source);
     if move_it {
         move_publish(source, &dest, replace, cancel, sink)?;
-        report.undo.push(Undo::Moved { from: source.to_path_buf(), to: dest });
     } else {
         copy_publish(source, &dest, replace, cancel, sink)?;
-        report.undo.push(Undo::Copied { from: source.to_path_buf(), to: dest });
+    }
+    // A Replace destroyed the entry that was at `dest`; undoing would only empty the destination.
+    if !replace {
+        report.undo.push(if move_it {
+            Undo::Moved { from: source.to_path_buf(), to: dest }
+        } else {
+            Undo::Copied { from: source.to_path_buf(), to: dest }
+        });
     }
     report.completed += 1;
     sink.item_done();
@@ -784,11 +790,17 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
     sink.entry(source);
     if move_it {
         move_publish(source, &dest, replace, cancel, sink)?;
-        Ok(Step::Done(Some(Undo::Moved { from: source.to_path_buf(), to: dest })))
     } else {
         copy_publish(source, &dest, replace, cancel, sink)?;
-        Ok(Step::Done(Some(Undo::Copied { from: source.to_path_buf(), to: dest })))
     }
+    // A Replace destroyed the entry that was at `dest`, so reversing this step would only empty the
+    // destination; a replaced transfer is not journaled.
+    let undo = (!replace).then(|| if move_it {
+        Undo::Moved { from: source.to_path_buf(), to: dest }
+    } else {
+        Undo::Copied { from: source.to_path_buf(), to: dest }
+    });
+    Ok(Step::Done(undo))
 }
 
 /// Transfers every source, continuing past per-item errors. A cancelled batch
