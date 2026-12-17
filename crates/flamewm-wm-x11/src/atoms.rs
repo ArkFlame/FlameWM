@@ -8,6 +8,9 @@ pub type AnyError = Box<dyn Error + Send + Sync + 'static>;
 /// Root CARDINAL: `1` while the session is locked. Read-only, never advertised.
 pub(crate) const SESSION_LOCKED_PROPERTY: &str = "_FLAMEWM_SESSION_LOCKED";
 
+/// Root CARDINAL the WM rewrites on the lock edge so the clipboard keeper drops its history.
+pub(crate) const CLIPBOARD_CLEAR_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_CLEAR";
+
 #[derive(Debug, Clone)]
 pub struct Atoms {
     pub utf8_string: Atom,
@@ -79,6 +82,8 @@ pub struct Atoms {
     pub wallpaper_outputs: Atom,
     /// Session lock flag published by the lock supervisor; only an explicit `1` blocks captures.
     pub session_locked: Atom,
+    /// Root CARDINAL the WM rewrites when the session locks; the clipboard keeper clears on notify.
+    pub clipboard_clear: Atom,
     /// EWMH `_NET_REQUEST_FRAME_EXTENTS`: client asks for its frame extents before mapping.
     pub net_request_frame_extents: Atom,
     /// EWMH `_NET_WM_USER_TIME` (CARDINAL, client-set); read-only, not advertised.
@@ -154,6 +159,7 @@ impl Atoms {
             flamewm_render_x11::backdrop::REDIRECTED_FRAMES_PROPERTY,
             flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY,
             SESSION_LOCKED_PROPERTY,
+            CLIPBOARD_CLEAR_PROPERTY,
             "_NET_REQUEST_FRAME_EXTENTS",
             "_NET_WM_USER_TIME",
             "_NET_STARTUP_ID",
@@ -230,10 +236,11 @@ impl Atoms {
             redirected_frames,
             wallpaper_outputs,
             session_locked,
+            clipboard_clear,
             net_request_frame_extents,
             net_wm_user_time,
             net_startup_id,
-        ]: [Atom; 66] = replies.try_into().map_err(|_| "atom count mismatch")?;
+        ]: [Atom; 67] = replies.try_into().map_err(|_| "atom count mismatch")?;
         Ok(Self {
             utf8_string,
             wm_protocols,
@@ -298,6 +305,7 @@ impl Atoms {
             redirected_frames,
             wallpaper_outputs,
             session_locked,
+            clipboard_clear,
             net_request_frame_extents,
             net_wm_user_time,
             net_startup_id,

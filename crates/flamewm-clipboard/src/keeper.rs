@@ -5,7 +5,8 @@
 //! [`ClipHistory`]. Owners that advertise `x-kde-passwordManagerHint` in TARGETS, or that do
 //! not answer TARGETS, are never kept. When the owner window or client closes, it serves the
 //! newest kept text again through [`Clipboard::set_text`]. An explicit clear (`SetSelectionOwner`
-//! with no owner) empties the history. Without `XFixes` the keeper reports once and ends.
+//! with no owner) empties the history, and so does a root-property write by the window manager
+//! when the session locks. Without `XFixes` the keeper reports once and ends.
 
 use std::time::Instant;
 
@@ -15,13 +16,18 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{
     ConnectionExt as _, SelectionEvent, SelectionEventMask, SelectionNotifyEvent,
 };
-use x11rb::protocol::xproto::{Atom, Window};
+use x11rb::protocol::xproto::{
+    Atom, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window,
+};
 
 use crate::history::{ClipHistory, MAX_BYTES};
 use crate::{Clipboard, GET_TIMEOUT, codec, err, intern, owner};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+/// Root property the window manager writes when the session locks: any change clears the history.
+const CLEAR_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_CLEAR";
 
 /// Starts the keeper thread on `display` (or `$DISPLAY`). Returns once the thread is spawned.
 pub fn spawn(display: Option<String>) -> Result<(), String> {
@@ -110,12 +116,7 @@ impl Keeper {
     fn advance(&mut self, note: &SelectionNotifyEvent) -> Action {
         let pending = action(note, self.kept, self.live);
         match pending {
-            Action::Forget => {
-                self.history.clear();
-                self.live = false;
-                self.kept = None;
-                self.own = None;
-            }
+            Action::Forget => self.clear(),
             // The owner is gone, so the keeper's own window can no longer be the owner either.
             Action::Reserve => {
                 self.kept = None;
@@ -124,6 +125,15 @@ impl Keeper {
             Action::Skip | Action::Fetch => {}
         }
         pending
+    }
+
+    /// Forgets every kept text and the generation it belongs to. The session locked, or the
+    /// owner cleared the selection: neither may re-serve or keep pre-lock text.
+    fn clear(&mut self) {
+        self.history.clear();
+        self.live = false;
+        self.kept = None;
+        self.own = None;
     }
 }
 
@@ -162,8 +172,8 @@ fn run(display: Option<&str>) -> Result<(), String> {
         .map_err(err)?
         .reply()
         .map_err(err)?;
-    let atoms = intern(&conn, &["CLIPBOARD", "TARGETS", PASSWORD_HINT])?;
-    let (selection, targets, hint) = (atoms[0], atoms[1], atoms[2]);
+    let atoms = intern(&conn, &["CLIPBOARD", "TARGETS", PASSWORD_HINT, CLEAR_PROPERTY])?;
+    let (selection, targets, hint, clear) = (atoms[0], atoms[1], atoms[2], atoms[3]);
     let root = conn.setup().roots[screen].root;
     conn.xfixes_select_selection_input(
         root,
@@ -173,6 +183,12 @@ fn run(display: Option<&str>) -> Result<(), String> {
             | SelectionEventMask::SELECTION_CLIENT_CLOSE,
     )
     .map_err(err)?;
+    // Per-connection mask: the WM's lock-time write is the keeper's wake-up for a history clear.
+    conn.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .map_err(err)?;
     conn.flush().map_err(err)?;
     let clipboard = Clipboard::connect_display(display)?;
 
@@ -180,8 +196,14 @@ fn run(display: Option<&str>) -> Result<(), String> {
     // generation (owner window, selection timestamp) whose text it was.
     let mut state = Keeper::new();
     loop {
-        let Event::XfixesSelectionNotify(note) = conn.wait_for_event().map_err(err)? else {
-            continue;
+        let note = match conn.wait_for_event().map_err(err)? {
+            Event::XfixesSelectionNotify(note) => note,
+            // The WM wrote the lock property: drop every pre-lock text and stop re-serving it.
+            Event::PropertyNotify(event) if event.window == root && event.atom == clear => {
+                state.clear();
+                continue;
+            }
+            _ => continue,
         };
         if note.selection != selection {
             continue;

@@ -865,6 +865,19 @@ impl<C: Connection> Wm<'_, C> {
                     if locked_now && self.switcher.is_open() {
                         self.switcher_cancel()?;
                     }
+                    // Privacy: pre-lock text must not survive the lock screen. The write is the
+                    // keeper's wake-up; it clears on the notification, not on the value. A failed
+                    // write only logs: the lock itself must not be disturbed.
+                    if locked_now
+                        && let Err(error) = self.set_property32(
+                            self.screen().root,
+                            self.atoms.clipboard_clear,
+                            AtomEnum::CARDINAL,
+                            &[1u32],
+                        )
+                    {
+                        eprintln!("flamewm-wm-x11: clipboard clear signal failed: {error}");
+                    }
                 }
             }
             if atom == self.atoms.net_current_desktop {
