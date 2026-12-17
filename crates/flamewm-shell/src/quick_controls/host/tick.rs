@@ -138,34 +138,39 @@ pub(crate) fn tick_host(
             state.borrow_mut().system_reprojection_pending = true;
         }
     }
-    // Wi-Fi Tab/Up/Down and power Tab move only a focus ring: repaint those outlines. A pending
-    // full reprojection below already draws the ring, so it takes the flag with it.
+    // Wi-Fi Tab/Up/Down, power Tab and audio focus moves change only a focus ring: repaint those
+    // outlines. A pending full reprojection below already draws the ring, so it takes the flag.
     let focus_only = {
         let mut guard = state.borrow_mut();
         let pending = std::mem::take(&mut guard.focus_pending_flag);
         match guard.surfaces.open {
-            Some(kind @ (QuickControlKind::Network | QuickControlKind::Battery))
-                if pending && !guard.system_reprojection_pending =>
-            {
+            Some(
+                kind @ (QuickControlKind::Network
+                | QuickControlKind::Battery
+                | QuickControlKind::Audio),
+            ) if pending && !guard.system_reprojection_pending => {
                 guard.surfaces.handle(kind).map(|surface| {
-                    let focus = if kind == QuickControlKind::Network {
-                        guard.snapshot.network_focus
-                    } else {
-                        guard.snapshot.power_focus
+                    let focus = match kind {
+                        QuickControlKind::Network => guard.snapshot.network_focus,
+                        QuickControlKind::Battery => guard.snapshot.power_focus,
+                        _ => guard.snapshot.audio_focus_slot,
                     };
-                    (surface, kind, focus)
+                    let rows = if kind == QuickControlKind::Audio {
+                        audio_row_count(&guard.snapshot)
+                    } else {
+                        0
+                    };
+                    (surface, kind, focus, rows)
                 })
             }
             _ => None,
         }
     };
-    if let Some((surface, kind, focus)) = focus_only {
-        runtime.with_document(surface, |document| {
-            if kind == QuickControlKind::Network {
-                crate::projection::project_network_focus(document, focus)
-            } else {
-                project_power_focus(document, focus)
-            }
+    if let Some((surface, kind, focus, audio_rows)) = focus_only {
+        runtime.with_document(surface, |document| match kind {
+            QuickControlKind::Network => crate::projection::project_network_focus(document, focus),
+            QuickControlKind::Battery => project_power_focus(document, focus),
+            _ => crate::projection::project_audio_focus(document, focus, audio_rows),
         })?;
         runtime.redraw(surface)?;
     }

@@ -368,10 +368,15 @@ pub fn route_helper_event(
         && surfaces.open == Some(QuickControlKind::Audio)
     {
         if let Some(payload) = event.action.text.as_deref() {
+            let focus_before = snapshot.audio_focus_slot;
             if let Some(request) = audio_key_request(snapshot, payload) {
                 crate::control_actions::enqueue_action(dispatcher, request);
             }
-            *reprojection = true;
+            // Slider and mute keys change nothing projected until the backend ack (which sets
+            // the full flag); only a moved focus stop needs a repaint, and only of the ring.
+            if snapshot.audio_focus_slot != focus_before {
+                *focus_pending = true;
+            }
         }
         return true;
     }
