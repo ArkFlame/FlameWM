@@ -1573,7 +1573,7 @@ mod tests {
         let snapshot = control.snapshot();
         assert!(!snapshot.available, "mirror marks the adapter unavailable");
         assert!(!snapshot.powered);
-        assert!(snapshot.devices.is_empty());
+        assert_eq!(snapshot.devices, Vec::new());
         assert_eq!(control.revision(), 1, "the cleared view is visible once");
         assert_eq!(control.link.borrow().failures, 1);
         assert!(
