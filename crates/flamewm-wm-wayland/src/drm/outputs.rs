@@ -315,6 +315,11 @@ impl State {
             self.output_power.enqueue(woke);
             self.request_redraw();
         }
+        // A client killed while inhibiting never sends `destroy`, so smithay never calls
+        // `uninhibit`: re-check liveness on input, the only moment the screen could blank.
+        if self.output_power.idle_inhibited() {
+            self.publish_idle_inhibition();
+        }
         self.arm_idle_timer();
     }
 

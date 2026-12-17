@@ -228,7 +228,7 @@ delegate_pointer_gestures!(State);
 impl State {
     /// Publishes the inhibitor set to the power registry and to ext-idle-notify, so both idle
     /// timers see it. smithay ignores repeated identical values, so every publish may call it.
-    fn publish_idle_inhibition(&mut self) {
+    pub(crate) fn publish_idle_inhibition(&mut self) {
         let set = &mut self.compat.idle_inhibitors;
         let any = set.is_inhibited(Weak::is_alive);
         let was = self.output_power.idle_inhibited();
