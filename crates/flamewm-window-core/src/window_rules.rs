@@ -4,17 +4,21 @@
 //! rule in file order whose pattern matches wins, so specific rules go before catch-alls.
 //!
 //! File format, the same `key = value` line family as `settings.toml`: `#` starts a comment, each
-//! `app = <pattern>` line starts a rule, and `workspace`, `floating`, `size` (`WxH`) follow it.
+//! `app = <pattern>` line starts a rule, and `workspace`, `floating`, `maximized`, `size` (`WxH`),
+//! `position` (`x,y`) and `output` (a connector name) follow it.
 //! `workspace` is 1-based, as users see workspaces.
 
-use flamewm_api::Size;
+use flamewm_api::{Point, Size};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowRule {
     pub app_id: String,
     pub floating: Option<bool>,
+    pub maximized: Option<bool>,
     pub workspace: Option<u32>,
     pub size: Option<Size>,
+    pub position: Option<Point>,
+    pub output: Option<String>,
 }
 
 impl WindowRule {
@@ -23,8 +27,11 @@ impl WindowRule {
         Self {
             app_id: app_id.into(),
             floating: None,
+            maximized: None,
             workspace: None,
             size: None,
+            position: None,
+            output: None,
         }
     }
 }
@@ -70,10 +77,29 @@ pub fn parse_rules(text: &str) -> Result<Vec<WindowRule>, String> {
                     _ => return Err(format!("line {number}: floating must be true or false")),
                 });
             }
+            "maximized" => {
+                rule.maximized = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(format!("line {number}: maximized must be true or false")),
+                });
+            }
             "size" => {
                 rule.size = Some(
                     parse_size(value).ok_or_else(|| format!("line {number}: size must be WxH"))?,
                 );
+            }
+            "position" => {
+                rule.position = Some(
+                    parse_position(value)
+                        .ok_or_else(|| format!("line {number}: position must be x,y"))?,
+                );
+            }
+            "output" => {
+                if value.is_empty() {
+                    return Err(format!("line {number}: output must be a connector name"));
+                }
+                rule.output = Some(value.to_owned());
             }
             _ => return Err(format!("line {number}: unknown key '{key}'")),
         }
@@ -86,6 +112,16 @@ fn parse_size(value: &str) -> Option<Size> {
     let width = width.trim().parse::<i32>().ok().filter(|v| *v > 0)?;
     let height = height.trim().parse::<i32>().ok().filter(|v| *v > 0)?;
     Some(Size::new(width, height))
+}
+
+/// `x,y` in root coordinates. Negative offsets are valid: the backend clamps the placed rect into
+/// the chosen work area, so an offscreen pair lands on the nearest edge instead of being dropped.
+fn parse_position(value: &str) -> Option<Point> {
+    let (x, y) = value.split_once(',')?;
+    Some(Point::new(
+        x.trim().parse::<i32>().ok()?,
+        y.trim().parse::<i32>().ok()?,
+    ))
 }
 
 /// True when `pattern` matches `app_id`: exact, `prefix*`, or `*`. An empty pattern matches nothing.
@@ -162,6 +198,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_position_output_and_maximized_keys() {
+        let text = "app = org.gnome.Calculator\nmaximized = true\nposition = 100,-20\n\
+                    output = DP-2\n\napp = *\nmaximized = false\n";
+        let rules = parse_rules(text).expect("valid rules");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].maximized, Some(true));
+        assert_eq!(rules[0].position, Some(Point::new(100, -20)));
+        assert_eq!(rules[0].output.as_deref(), Some("DP-2"));
+        assert_eq!(rules[1].maximized, Some(false));
+        assert_eq!(rules[1].position, None);
+        assert_eq!(rules[1].output, None);
+
+        let matched = match_rule(&rules, "org.gnome.Calculator").expect("exact match");
+        assert_eq!(matched.position, Some(Point::new(100, -20)));
+        assert_eq!(matched.output.as_deref(), Some("DP-2"));
+        assert_eq!(matched.maximized, Some(true));
+    }
+
+    #[test]
     fn empty_file_means_no_rules() {
         assert_eq!(parse_rules("# only a comment\n"), Ok(Vec::new()));
     }
@@ -177,6 +232,13 @@ mod tests {
             ),
             ("app = a\nsize = 0x300\n", "size must be WxH"),
             ("app = a\nsize = 800\n", "size must be WxH"),
+            (
+                "app = a\nmaximized = yes\n",
+                "maximized must be true or false",
+            ),
+            ("app = a\nposition = 10\n", "position must be x,y"),
+            ("app = a\nposition = a,b\n", "position must be x,y"),
+            ("app = a\noutput =\n", "output must be a connector name"),
             ("app = a\ncolor = red\n", "unknown key 'color'"),
             ("app = a\nfloating true\n", "missing '='"),
             ("app =\n", "empty app pattern"),

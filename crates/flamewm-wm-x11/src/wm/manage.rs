@@ -499,15 +499,45 @@ impl<C: Connection> Wm<'_, C> {
             ),
             |size| (size.width.unsigned_abs(), size.height.unsigned_abs()),
         );
+        let rule_position = rule.as_ref().and_then(|rule| rule.position);
+        // `output` selects that connector's work area; a missing connector falls back to the
+        // primary output, then to the existing global work area, so manage never fails on a typo.
+        let rule_output_work = rule
+            .as_ref()
+            .and_then(|rule| rule.output.as_deref())
+            .map(|name| {
+                self.output_work_areas
+                    .iter()
+                    .find(|output| output.output.0.as_str() == name)
+                    .or_else(|| self.output_work_areas.iter().find(|output| output.primary))
+                    .map_or(work_root, |output| RootRect::from_legacy(output.work_area))
+            });
         let remembered = self.window_config.borrow().recall(&wm_class).filter(|_| {
             crate::frame::geometry::may_restore_remembered_frame(
                 adopt,
                 transient_for.is_some(),
-                rule_size.is_some(),
+                rule_size.is_some() || rule_position.is_some(),
                 hints,
             )
         });
-        let frame_rect = if let Some(rect) = remembered {
+        let frame_rect = if let Some(position) = rule_position {
+            // An explicit rule position is relative to the chosen output's work area origin,
+            // or absolute when no `output` key resolved one. `fit_restore_rect` caps and slides
+            // the rect fully into that work area, so a window is never placed offscreen.
+            let (x, y) = rule_output_work.map_or((position.x, position.y), |work| {
+                (
+                    work.x.saturating_add(position.x),
+                    work.y.saturating_add(position.y),
+                )
+            });
+            let width = i32::try_from(size.0).unwrap_or(i32::MAX).max(1);
+            let height = i32::try_from(size.1).unwrap_or(i32::MAX).max(1);
+            let work = rule_output_work.unwrap_or_else(|| {
+                let rect = Rect::new(x, y, size.0.max(1), size.1.max(1));
+                RootRect::from_legacy(self.work_area_for_rect(rect))
+            });
+            crate::frame::geometry::fit_restore_rect(RootRect::new(x, y, width, height), work)
+        } else if let Some(rect) = remembered {
             // A remembered rect restores like every other restore (`fit_restore_rect`): sized and
             // slid fully into the output it belongs to. The quarter-visible drag rule against the
             // whole-screen box left a rect parked in a gap between outputs on no output at all.
@@ -755,7 +785,10 @@ impl<C: Connection> Wm<'_, C> {
         }
         self.clients.insert(window, client);
         self.xres.request(window);
-        if rule.as_ref().and_then(|rule| rule.floating) == Some(false) {
+        if rule
+            .as_ref()
+            .is_some_and(|rule| rule.floating == Some(false) || rule.maximized == Some(true))
+        {
             self.toggle_maximize(window)?;
         }
         self.next_client_lifetime = self.next_client_lifetime.saturating_add(1);
