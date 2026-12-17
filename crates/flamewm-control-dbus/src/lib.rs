@@ -159,9 +159,16 @@ impl ControlServer {
             if marquee_owner.borrow().authorize_update(&sender).is_err() {
                 continue;
             }
-            dispatcher
-                .dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
-                .map_err(to_flame_error)?;
+            // A staged update can fail after a peer ended or sent a degenerate rect; that is that
+            // peer's problem and must not end the session through the drain's Err.
+            if let Err(error) =
+                dispatcher.dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
+            {
+                eprintln!(
+                    "flamewm: desktop marquee update dropped: {}",
+                    to_flame_error(error)
+                );
+            }
         }
         Ok(handled)
     }
