@@ -72,6 +72,10 @@ pub(super) fn parse_hints(mut hints: Iter<'_>) -> Hints<'_> {
     parsed
 }
 
+/// Action pairs inspected per notification. Only 3 are shown and `default` is conventionally first, so
+/// a window of 32 pairs never changes a real client's menu.
+const MAX_ACTION_SCAN_PAIRS: usize = 32;
+
 /// Parses the flat `(key, label, key, label, ...)` array. Returns at most
 /// `MAX_VISIBLE_ACTIONS` visible actions and whether a `default` action was present.
 pub(super) fn parse_actions<'a>(
@@ -79,7 +83,13 @@ pub(super) fn parse_actions<'a>(
 ) -> (Vec<NotificationAction>, bool) {
     let mut actions = Vec::new();
     let mut default_action = false;
-    while let Some(key) = items.next() {
+    // A client can send millions of pairs (D-Bus array ceiling 64 MiB); only the first few matter,
+    // so the scan stops at a fixed window instead of walking the whole array on the shell loop.
+    let mut pairs_left = MAX_ACTION_SCAN_PAIRS;
+    while pairs_left > 0
+        && let Some(key) = items.next()
+    {
+        pairs_left -= 1;
         let Some(label) = items.next() else {
             break;
         };
