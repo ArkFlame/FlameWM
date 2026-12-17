@@ -552,7 +552,7 @@ impl BluetoothState {
                     self.available = false;
                     self.powered = false;
                     self.devices.clear();
-                    self.discovery_pending.retain(|_, (adapter, _)| adapter != path);
+                    self.discovery_pending.retain(|_, (adapter, _)| adapter.as_str() != path);
                     if changed {
                         self.bump();
                     }
