@@ -447,6 +447,12 @@ fn touch(entry: &Path) {
 }
 
 fn write_entry(entry: &Path, image: &RgbaImage) {
+    // `prune` never removes the entry just written, so a raster above the whole budget would be
+    // written, synced and then kept, leaving the directory over `MAX_CACHE_BYTES` until another
+    // entry replaced it. Such an image is decoded again instead of cached.
+    if image.pixels.len() as u64 > MAX_CACHE_BYTES {
+        return;
+    }
     let Some(dir) = entry.parent() else { return };
     if fs::create_dir_all(dir).is_err() {
         return;
