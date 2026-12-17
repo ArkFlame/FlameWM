@@ -139,7 +139,16 @@ impl ShellLoop {
             // helper anchor. F10: when the pre-projection resync above did
             // not fire but panels changed, resync now.
             let resynced_now = changed.panels && self.resync_panel_geometry(runtime, &snapshot);
+            // The pre-projection resync already ran a partial pass over task slots and geometry
+            // from this same snapshot, which is the whole scope unless workspaces or the tray
+            // also changed; repeating it would rewrite and redraw every panel twice.
+            // A progress tick keeps its own retry flag below, which only this pass sets.
+            let covered_by_resync = resynced
+                && !progress_changed
+                && !projection_changed.workspaces
+                && !projection_changed.system;
             if !resynced_now
+                && !covered_by_resync
                 && !self.project_panels_partial(
                     runtime,
                     &snapshot,
