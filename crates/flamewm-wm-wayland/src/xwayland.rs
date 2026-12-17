@@ -2633,7 +2633,14 @@ impl XwmHandler for State {
         self.display_number = None;
         // Destroy/unmap events no longer arrive for the managed X11 clients, so forget each one the
         // same way `destroyed_window` would. Collect clones first: `forget_x11` mutates `self.x11`.
-        let dead: Vec<X11Surface> = self.x11.iter().map(|(_, window)| window.clone()).collect();
+        // Override-redirect and dock entries die with the server too: left behind they would keep
+        // their struts reserved and stay in the scene.
+        let dead: Vec<X11Surface> = self
+            .x11
+            .iter()
+            .map(|(_, window)| window.clone())
+            .chain(self.unmanaged.iter().map(|entry| entry.surface.clone()))
+            .collect();
         for window in &dead {
             self.forget_x11(window);
         }

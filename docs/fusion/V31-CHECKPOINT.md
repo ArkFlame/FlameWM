@@ -465,3 +465,7 @@ All workers `commandcode/deepseek/deepseek-v4.1-flash`, no fallback.
 ### Cohort 59
 - desktop `refresh_if_changed` restores the dirty flag when the rescan or document sync fails, so the next turn retries instead of losing the burst; s170 cap.3(a) (no backoff added: the retry runs only on turns that already happen).
 - Queue s170: the desktop inotify watch is added once and never re-armed after `IN_DELETE_SELF`/`IN_IGNORED` (recreated `~/Desktop` is never watched again; `main.rs:277-289,1049`); 128 projection slots vs unbounded grid cells and `first_free`/`reflow` fall back to cell (0,0) so extra files stack on file 1 (`model.rs:230,290-299`, `state.rs:8`).
+
+### Cohort 60
+- XWayland `disconnected` forgets override-redirect/dock entries as well as managed windows, so their struts and scene entries do not outlive the server; s169 cap.1 (`xwayland.rs`).
+- Queue s169: override-redirect stacking ignores client raise (`configure_notify` drops `above`, `configure_request` drops reorder; `sync_xwayland_stacking` reverts the raise on the X server).
