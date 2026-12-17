@@ -131,6 +131,7 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
             strength_percent: 50,
             secured: false,
             known: true,
+            ssid_bytes: b"ap".to_vec(),
             ..NetworkAccessPointSnapshot::default()
         })
         .collect();

@@ -476,6 +476,7 @@ mod tests {
                 strength_percent: 80,
                 secured: true,
                 known: true,
+                ssid_bytes: b"known".to_vec(),
                 ..NetworkAccessPointSnapshot::default()
             });
         assert_eq!(

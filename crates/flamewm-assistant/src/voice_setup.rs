@@ -745,7 +745,8 @@ mod tests {
             runner.calls
         );
         assert!(
-            runner.calls[1].starts_with("curl -fsSL --proto =https "),
+            runner.calls[1]
+                .starts_with("curl -fsSL --connect-timeout 15 --max-time 300 --proto =https "),
             "{:?}",
             runner.calls
         );
