@@ -789,7 +789,7 @@ impl<C: Connection> Wm<'_, C> {
         self.sessions.insert(window, controller);
 
         self.set_frame_extents(window)?;
-        self.set_client_workspace(window, self.current_workspace)?;
+        self.set_client_workspace(window, workspace)?;
         self.set_wm_state(window, WM_STATE_NORMAL)?;
         self.publish_allowed_actions(window)?;
 
