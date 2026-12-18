@@ -373,8 +373,12 @@ impl ApplicationSettings {
         let home = self.config_home()?;
         for name in self.mimeapps_names() {
             let path = home.join(&name);
-            let Ok(text) = read_capped(&path) else {
-                continue;
+            // A file that exists but cannot be read must not be skipped: the default would then land
+            // in a lower-precedence file and be shadowed by the unreadable one.
+            let text = match read_capped(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
             if value(&text, "Default Applications", mime).is_some() {
                 return Ok(path);
