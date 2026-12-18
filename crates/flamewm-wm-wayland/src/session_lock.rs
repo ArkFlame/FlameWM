@@ -108,6 +108,30 @@ impl State {
             .unwrap_or_else(|| self.lock_size())
     }
 
+    /// Re-sends the configure of every live lock surface whose output changed size (a mode or
+    /// scale change while locked), so the locker redraws at the real size. The pending state holds
+    /// the last size sent, so an unchanged surface gets no configure. The compositor cover stays
+    /// opaque meanwhile, so a stale size is never a privacy leak.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub fn resize_lock_surfaces(&mut self) {
+        let wanted: Vec<_> = self
+            .locked_outputs
+            .iter()
+            .filter(|locked| locked.surface.alive())
+            .map(|locked| (locked.surface.clone(), self.lock_size_for(&locked._output)))
+            .collect();
+        for (surface, size) in wanted {
+            let changed = surface.with_pending_state(|state| {
+                let changed = state.size != Some(size);
+                state.size = Some(size);
+                changed
+            });
+            if changed {
+                surface.send_configure();
+            }
+        }
+    }
+
     /// The live lock surface covering `output`, matched by connector name.
     #[must_use]
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]

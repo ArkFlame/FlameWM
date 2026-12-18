@@ -733,6 +733,8 @@ pub(super) fn apply_mode_geometry(d: &Drm, state: &mut State, index: usize, mode
     }
     // Rebuilds the layout/scales/pointer rows from the updated modes and bumps the stamp once.
     sync_pointer_layout(d, state);
+    // A lock surface keeps the size it was configured with; tell the locker about the new mode.
+    state.resize_lock_surfaces();
     // A secondary output's size is not part of the arrange gate, so its layer maps (panels and
     // their exclusive zones) would keep the old mode's geometry until a layer commit.
     state.mark_layer_layout_dirty();
