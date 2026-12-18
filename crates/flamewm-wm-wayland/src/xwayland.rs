@@ -929,6 +929,16 @@ fn same_geometry(current: Rectangle<i32, Logical>, requested: Rectangle<i32, Log
     current.loc == requested.loc && current.size == requested.size
 }
 
+/// A size asked for in an X11 `ConfigureRequest`, as a layout extent. X sizes are 16-bit and a
+/// zero extent is invalid, so anything outside `1..=65535` (a wrapped or hostile value) keeps the
+/// window's current size instead of a wrapped negative or huge extent (the fallback is not clamped).
+fn request_extent(asked: Option<u32>, current: i32) -> i32 {
+    asked
+        .and_then(|value| i32::try_from(value).ok())
+        .filter(|value| (1..=i32::from(u16::MAX)).contains(value))
+        .unwrap_or(current)
+}
+
 /// Whether a configure request repeats the rect the WM last sent for this XID. `geometry()` is the
 /// buffer bbox minus frame extents with a zero origin, not the configured rect; comparing it with
 /// the requested model rect never suppresses a repeat for a moved window. The cache is `FlameWM`'s
@@ -3273,14 +3283,4 @@ mod stack_compare_tests {
         assert!(!order_matches(&[], x11_stacking_order([5], [], [], [])));
         assert!(order_matches(&[], std::iter::empty::<u32>()));
     }
-}
-
-/// A size asked for in an X11 `ConfigureRequest`, as a layout extent. X sizes are 16-bit and a
-/// zero extent is invalid, so anything outside `1..=65535` (a wrapped or hostile value) keeps the
-/// window's current size instead of reaching the X server as a negative or huge extent.
-fn request_extent(asked: Option<u32>, current: i32) -> i32 {
-    asked
-        .and_then(|value| i32::try_from(value).ok())
-        .filter(|value| (1..=i32::from(u16::MAX)).contains(value))
-        .unwrap_or(current)
 }
