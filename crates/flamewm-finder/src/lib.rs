@@ -458,14 +458,16 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         {
             let _ = index_writer.write(&[1]);
         }
+        // A hung state mount must not keep the file index from ever starting: after the wait the
+        // defaults are used and a late result is dropped.
         let frecency = frecency_rx
-            .map(|rx| rx.recv().unwrap_or_default())
+            .map(|rx| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default())
             .unwrap_or_default();
         if sender.send(Loaded::Frecency(frecency)).is_ok() {
             let _ = index_writer.write(&[1]);
         }
         let docs = docs_rx
-            .map(|rx| rx.recv().unwrap_or_default())
+            .map(|rx| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default())
             .unwrap_or_default();
         // The cached index answers queries while the fresh walk runs; reading it here keeps the
         // window's first paint off the disk.
