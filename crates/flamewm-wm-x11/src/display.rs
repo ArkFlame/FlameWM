@@ -231,6 +231,10 @@ impl DisplayPort for X11Desktop {
         })
     }
     fn apply_mode(&mut self, output_name: &OutputId, mode: ModeId) -> FlameResult<TransactionId> {
+        // The platform service only calls this with no live transaction (it reverts a superseded one
+        // first and retires before it reverts). A record left here by a refused rollback or an unplugged
+        // output is stale and would make every later apply `Busy` until the WM restarts.
+        self.pending_mode = None;
         let transaction = shared::apply_mode(
             &self.conn,
             self.root,
