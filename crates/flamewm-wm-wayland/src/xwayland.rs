@@ -2426,8 +2426,8 @@ impl XwmHandler for State {
             let size = if managed.mode == crate::model::Mode::Fullscreen {
                 let current = window.geometry();
                 let asked = (
-                    w.map_or(current.size.w, |value| value as i32),
-                    h.map_or(current.size.h, |value| value as i32),
+                    request_extent(w, current.size.w),
+                    request_extent(h, current.size.h),
                 );
                 if asked.0 > 0 && asked.1 > 0 {
                     asked
@@ -2446,8 +2446,8 @@ impl XwmHandler for State {
             Rectangle::<i32, Logical>::new(
                 Point::from((x.unwrap_or(current.loc.x), y.unwrap_or(current.loc.y))),
                 Size::from((
-                    w.map_or(current.size.w, |value| value as i32),
-                    h.map_or(current.size.h, |value| value as i32),
+                    request_extent(w, current.size.w),
+                    request_extent(h, current.size.h),
                 )),
             )
         };
@@ -3273,4 +3273,14 @@ mod stack_compare_tests {
         assert!(!order_matches(&[], x11_stacking_order([5], [], [], [])));
         assert!(order_matches(&[], std::iter::empty::<u32>()));
     }
+}
+
+/// A size asked for in an X11 `ConfigureRequest`, as a layout extent. X sizes are 16-bit and a
+/// zero extent is invalid, so anything outside `1..=65535` (a wrapped or hostile value) keeps the
+/// window's current size instead of reaching the X server as a negative or huge extent.
+fn request_extent(asked: Option<u32>, current: i32) -> i32 {
+    asked
+        .and_then(|value| i32::try_from(value).ok())
+        .filter(|value| (1..=i32::from(u16::MAX)).contains(value))
+        .unwrap_or(current)
 }
