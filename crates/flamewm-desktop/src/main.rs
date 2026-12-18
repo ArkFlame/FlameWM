@@ -1071,6 +1071,11 @@ fn apply_watch_batch(
     dirty.store(true, Ordering::Release);
 }
 
+/// Reads per wakeup (each fills at most the 4 KiB buffer). The inotify fd is level-triggered, so events
+/// left in the kernel queue wake the next turn at once; the cap only stops a bulk copy into the
+/// desktop folder from holding the UI thread inside one drain.
+const MAX_READS_PER_WAKE: usize = 32;
+
 fn register_inotify(
     reactor: &mut Reactor,
     inotify: inotify::Inotify,
@@ -1082,7 +1087,7 @@ fn register_inotify(
             let mut buffer = [0u8; 4096];
             let mut events = Vec::new();
             inotify_wakeup_counter().increment();
-            loop {
+            for _ in 0..MAX_READS_PER_WAKE {
                 match source.read_events(&mut buffer) {
                     Ok(batch) => {
                         let mut read_any = false;
