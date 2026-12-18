@@ -196,6 +196,15 @@ fn relinquish(conn: &RustConnection, selection: Atom, own: Option<Window>) -> Re
         .map_err(err)
 }
 
+/// Takes `selection` away from whichever client owns it. The displaced owner receives
+/// `SelectionClear` and later requesters are refused. Used on lock only: no pre-lock text may be served.
+fn evict(conn: &RustConnection, selection: Atom) -> Result<(), String> {
+    conn.set_selection_owner(NONE, selection, CURRENT_TIME)
+        .map_err(err)?
+        .check()
+        .map_err(err)
+}
+
 fn run(display: Option<&str>) -> Result<(), String> {
     let (conn, screen) = x11rb::connect(display).map_err(err)?;
     conn.xfixes_query_version(5, 0)
@@ -204,9 +213,10 @@ fn run(display: Option<&str>) -> Result<(), String> {
         .map_err(err)?;
     let atoms = intern(
         &conn,
-        &["CLIPBOARD", "TARGETS", PASSWORD_HINT, CLEAR_PROPERTY],
+        &["CLIPBOARD", "TARGETS", PASSWORD_HINT, CLEAR_PROPERTY, "PRIMARY"],
     )?;
-    let (selection, targets, hint, clear) = (atoms[0], atoms[1], atoms[2], atoms[3]);
+    let (selection, targets, hint, clear, primary) =
+        (atoms[0], atoms[1], atoms[2], atoms[3], atoms[4]);
     let root = conn.setup().roots[screen].root;
     conn.xfixes_select_selection_input(
         root,
@@ -236,6 +246,13 @@ fn run(display: Option<&str>) -> Result<(), String> {
                 let own = state.clear();
                 if let Err(error) = relinquish(&conn, selection, own) {
                     eprintln!("flamewm: clipboard keeper could not relinquish: {error}");
+                }
+                // Whoever else owns CLIPBOARD or PRIMARY would keep serving pre-lock text to any client
+                // while locked (X has no selection access control), so take both selections away.
+                for target in [selection, primary] {
+                    if let Err(error) = evict(&conn, target) {
+                        eprintln!("flamewm: clipboard keeper could not evict the owner: {error}");
+                    }
                 }
                 continue;
             }
