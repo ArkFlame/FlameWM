@@ -429,6 +429,15 @@ impl Organizer {
         // Take the queue without dropping its capacity: the same Vec is handed back below, so a
         // busy download directory does not allocate a fresh note buffer on every settle tick.
         let mut notes = std::mem::take(&mut *self.queue.borrow_mut());
+        // A nameless note is the overflow/lost-watch sentinel from `read_events`: events were
+        // dropped or the watch is gone, so rebuild from a fresh baseline and re-arm the watch.
+        if notes.iter().any(|(name, _, _)| name.is_empty()) {
+            notes.clear();
+            *self.queue.borrow_mut() = notes;
+            self.stop();
+            self.start();
+            return;
+        }
         for (name, finished, gone) in notes.drain(..) {
             if gone {
                 self.tracked.remove(&name);
@@ -630,6 +639,16 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
         for event in events {
             any = true;
             handled += 1;
+            // Queue overflow drops events and DELETE_SELF/MOVE_SELF mean the watch is
+            // gone. IGNORED is skipped on purpose: our own `stop` unwatch emits one, which would loop.
+            if event.mask.intersects(
+                EventMask::Q_OVERFLOW
+                    | EventMask::DELETE_SELF
+                    | EventMask::MOVE_SELF,
+            ) {
+                queue.borrow_mut().push((String::new(), false, false));
+                continue;
+            }
             // Non-UTF-8 names are never downloads we can classify; skipping them is safe.
             let Some(name) = event.name.and_then(|name| name.to_str()) else {
                 continue;
