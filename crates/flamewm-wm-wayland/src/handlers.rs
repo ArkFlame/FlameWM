@@ -326,8 +326,8 @@ fn model_edges(
 
 /// Parent window id recorded on a child toplevel when the client calls `xdg_toplevel.set_parent`.
 /// Kept on the surface so the parent's destruction can close its transients deterministically.
-#[derive(Clone, Copy)]
-struct TransientParent(crate::model::WindowId);
+/// A `Cell`, so a later `set_parent` (including `set_parent(null)`) replaces the recorded parent.
+struct TransientParent(std::cell::Cell<Option<crate::model::WindowId>>);
 
 /// Window id named as this surface's xdg parent, if `set_parent` was used at map time.
 fn transient_parent_of(surface: &WlSurface) -> Option<crate::model::WindowId> {
@@ -335,7 +335,7 @@ fn transient_parent_of(surface: &WlSurface) -> Option<crate::model::WindowId> {
         states
             .data_map
             .get::<TransientParent>()
-            .map(|parent| parent.0)
+            .and_then(|parent| parent.0.get())
     })
 }
 
@@ -991,6 +991,12 @@ impl XdgShellHandler for State {
         // `new_toplevel` fires during `get_toplevel`, before the client can send `set_parent`, so
         // this callback is where an xdg parent becomes known. Both surfaces are already mapped.
         let Some(parent_surface) = surface.parent() else {
+            // `set_parent(null)`: the old parent must not close this window when it goes away.
+            with_states(surface.wl_surface(), |states| {
+                if let Some(parent) = states.data_map.get::<TransientParent>() {
+                    parent.0.set(None);
+                }
+            });
             return;
         };
         let Some(parent_id) = self.window_for_surface(&parent_surface) else {
@@ -1032,7 +1038,9 @@ impl XdgShellHandler for State {
         with_states(surface.wl_surface(), |states| {
             states
                 .data_map
-                .insert_if_missing(|| TransientParent(parent_id));
+                .get_or_insert(|| TransientParent(std::cell::Cell::new(None)))
+                .0
+                .set(Some(parent_id));
         });
         self.set_surface_output(surface.wl_surface(), output);
         self.set_focus(Some(child_id));
