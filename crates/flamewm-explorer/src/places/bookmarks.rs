@@ -138,17 +138,24 @@ pub fn save_bookmarks(file: &Path, items: &[Bookmark]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     // Entries this sidebar does not show (`sftp://`, `smb://`, ... added by other GTK apps) are kept
     // verbatim after ours, so editing the visible list never deletes them.
-    let foreign: String = flamewm_api::safe_config::read_text(file)
-        .map(|text| {
-            text.lines()
-                .filter(|line| {
-                    let line = line.trim_start();
-                    !line.is_empty() && !line.starts_with("file://")
-                })
-                .flat_map(|line| [line, "\n"])
-                .collect::<String>()
-        })
-        .unwrap_or_default();
+    let foreign: String = match flamewm_api::safe_config::read_text(file) {
+        Ok(text) => text
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                !line.is_empty() && !line.starts_with("file://")
+            })
+            .flat_map(|line| [line, "\n"])
+            .collect(),
+        Err(flamewm_api::safe_config::ReadFailure::NotFound) => String::new(),
+        // An unreadable, oversized or non-UTF-8 file may hold entries we cannot carry over: keep it.
+        Err(failure) => {
+            return Err(io::Error::other(format!(
+                "bookmarks not rewritten, existing file unusable: {}",
+                flamewm_api::safe_config::failure_reason(failure)
+            )));
+        }
+    };
     // Per-process name: two Explorer windows must not truncate each other's temp file.
     let temp = parent.join(format!(".bookmarks.flamewm-tmp{}", std::process::id()));
     let written = (|| -> io::Result<()> {
