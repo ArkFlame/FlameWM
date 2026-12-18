@@ -249,7 +249,13 @@ fn paste_one_with(
         .file_name()
         .ok_or_else(|| format!("{}: no file name", source.display()))?;
     // Symlinks are moved or copied as links, so only a real folder can contain its destination.
-    if fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) && directory.starts_with(source)
+    // A destination reached through a symlink (`~/Desktop/link -> ~/src/sub`) is inside the source
+    // tree although its path is not, so compare the resolved locations as well.
+    if fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir())
+        && (directory.starts_with(source)
+            || fs::canonicalize(directory).is_ok_and(|real| {
+                fs::canonicalize(source).is_ok_and(|real_source| real.starts_with(real_source))
+            }))
     {
         return Err(format!(
             "{}: cannot paste a folder into itself",
