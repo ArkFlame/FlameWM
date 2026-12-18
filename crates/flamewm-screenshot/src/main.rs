@@ -466,10 +466,12 @@ fn record_video(
             return Err(e);
         }
     };
+    // ffmpeg reads a relative path that starts with '-' as an option; an absolute path never is.
+    let output = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut encoder = match std::process::Command::new("ffmpeg")
         .args(args)
         .arg("-y")
-        .arg(path)
+        .arg(&output)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit())
