@@ -62,6 +62,7 @@ cleanup() {
     if ((rc == 0)); then log "finished"; else printf '[flame-install] aborted (rc=%d)\n' "$rc" >&2; fi
     exit "$rc"
 }
+SQ_MNT=/run/flame-squashfs
 trap cleanup EXIT
 
 # Preflight: root, device, tools, live medium, free disk.
@@ -69,7 +70,6 @@ trap cleanup EXIT
 [[ -n "$DISK" ]] || { usage >&2; die "--disk is required"; }
 [[ -b "$DISK" ]] || die "$DISK is not a block device"
 [[ "$(lsblk -dno TYPE "$DISK")" == disk ]] || die "$DISK is not a whole disk"
-SQ_MNT=/run/flame-squashfs
 for c in sgdisk partprobe udevadm mkfs.vfat mkfs.ext4 blkid chroot grub-install lsblk findmnt mountpoint cp; do
     command -v "$c" >/dev/null || die "missing command: $c"
 done
