@@ -782,9 +782,8 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         if on {
-            if save_cursor {
-                self.alt_saved = Some(self.save_state());
-            }
+            // Always replace: a record left by an earlier entry (1049, then 47) must not survive.
+            self.alt_saved = save_cursor.then(|| self.save_state());
             self.alt_active = true;
             // Blank the retained lines instead of reallocating the whole alternate grid on every switch.
             let blank = Cell::blank(Color::Default);
@@ -794,7 +793,8 @@ impl Screen {
             }
         } else {
             self.alt_active = false;
-            if save_cursor && let Some(saved) = self.alt_saved.take() {
+            let saved = self.alt_saved.take();
+            if save_cursor && let Some(saved) = saved {
                 self.restore_state(saved);
             }
         }
