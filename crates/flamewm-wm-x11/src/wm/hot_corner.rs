@@ -149,7 +149,10 @@ impl<C: Connection> Wm<'_, C> {
         if !self.hot_corner.corners {
             return Ok(());
         }
-        if !corner_sampling_allowed(self.fullscreen_active()) {
+        // A move or resize in progress owns the pointer: a corner action mid-drag would hide or
+        // lock under it and leave the frame half placed. Raw selection stays unchanged (no XI call).
+        let dragging = self.sessions.values().any(|state| !state.session.is_idle());
+        if dragging || !corner_sampling_allowed(self.fullscreen_active()) {
             return self.hot_corner_update(None);
         }
         let reply = self.conn.query_pointer(self.screen().root)?.reply()?;
