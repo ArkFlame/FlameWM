@@ -209,3 +209,6 @@ Native scout, parent-verified (`size_hints.rs:60-64,225-238`; callers `frame/geo
 
 ## Slice 17 note: `sanitize_strut` read, CLOSED NO_CHANGE
 `sanitize_strut` lives in `flamewm-window-core/src/strut.rs:10-45` (the scout's grep only covered `flamewm-wm-x11`). It rejects negative values, edges larger than the output and a remaining area under a quarter, using `i64` products, and rejects a backwards partial range; the X11 fold (`wm/outputs.rs:286-296`) converts with a saturating `try_from`. No overflow path. The unverified item in slice 17 is resolved.
+
+## Wayland surface-input scout 2 (native, read-only): CLOSED NO_CHANGE
+Strut values (`xwayland.rs:834-847`, `state/mod.rs:2093-2107`), subsurface positions (smithay f64 + `to_i32_round`), cursor image size (`XCURSOR_SIZE` 8..=256) and X11 CARD16 geometry casts are bounded. `set_window_geometry` is never read by the WM (CSD shadow inset offsets hit tests; a feature gap, needs frame check, held). Client cursor hotspot is unclamped (`cursor.rs:67-88,346-352`) but the f64 math saturates on `as i32` and smithay's rect intersection saturates; effect is an off-screen cursor only, no wrap. Held as low severity; clamp to ±2^16 if a build window opens.
