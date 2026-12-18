@@ -98,6 +98,12 @@ impl WindowConfig {
         self.persist.cap_wait(now, wait)
     }
 
+    /// Writes a pending change now, for shutdown: the debounce would otherwise drop the last
+    /// move made within `PERSIST_DELAY` of a logout.
+    pub fn flush_now(&mut self) {
+        self.flush_due(Instant::now() + flamewm_window_core::geometry_memory::PERSIST_DELAY);
+    }
+
     /// Writes the remembered geometry once the debounce quiet period has elapsed.
     pub fn flush_due(&mut self, now: Instant) {
         if !self.persist.take_due(now) {

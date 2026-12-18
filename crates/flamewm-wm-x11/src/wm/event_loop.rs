@@ -166,6 +166,7 @@ where
         // can stop and reap its managed dependents. request_session_logout()
         // already recorded the deliberate-logout marker for the session wrapper.
         if flamewm_x11_desktop::take_session_logout_request() {
+            wm.window_config.borrow_mut().flush_now();
             return Ok(());
         }
         wm.drain_catalog_icon_results();
