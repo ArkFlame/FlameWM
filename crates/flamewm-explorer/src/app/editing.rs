@@ -113,6 +113,8 @@ fn rename_name(content: &str) -> Result<String, String> {
             format!("\"{name}\" is not a file name")
         } else if name.contains('/') {
             "A file name cannot contain \"/\"".to_owned()
+        } else if name.len() > 255 {
+            "That file name is too long".to_owned()
         } else if name.contains('\0') {
             "A file name cannot contain a NUL character".to_owned()
         } else {

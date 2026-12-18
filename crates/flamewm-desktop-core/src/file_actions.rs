@@ -110,9 +110,12 @@ pub fn validate_rename_name(name: &str) -> FlameResult<String> {
     use std::path::Component;
     let trimmed = name.trim();
     // A name in the reserved scratch namespace would be hidden from the desktop after the rename.
+    // More than 255 bytes is NAME_MAX on every local filesystem here: refuse it with the same
+    // typed error instead of surfacing a raw ENAMETOOLONG after the attempt.
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
+        || trimmed.len() > 255
         || trimmed.contains(['/', '\0'])
         || crate::model::is_temporary_name(std::ffi::OsStr::new(trimmed))
     {
