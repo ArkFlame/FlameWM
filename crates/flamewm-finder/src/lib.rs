@@ -459,16 +459,34 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             let _ = index_writer.write(&[1]);
         }
         // A hung state mount must not keep the file index from ever starting, so both loads share
-        // one 5 s deadline. A timed-out frecency read sends nothing: the table stays "not ready"
-        // and `launch_app` will not save over a file that may still hold the real counts.
+        // one 5 s deadline. The table is only ever sent when it really loaded: until then it stays
+        // "not ready" and `launch_app` will not save over a file that may hold the real counts.
+        // A slow read is finished by its own thread and delivered late.
         let deadline = Instant::now() + Duration::from_secs(5);
-        let frecency = frecency_rx
-            .map(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())));
-        if !matches!(frecency, Some(Err(RecvTimeoutError::Timeout))) {
-            let frecency = frecency.and_then(Result::ok).unwrap_or_default();
-            if sender.send(Loaded::Frecency(frecency)).is_ok() {
-                let _ = index_writer.write(&[1]);
-            }
+        let frecency = match frecency_rx {
+            None => Some(quick::Frecency::default()),
+            Some(rx) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(table) => Some(table),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Ok(mut late_wake) = index_writer.try_clone() {
+                        let late_sender = sender.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(table) = rx.recv()
+                                && late_sender.send(Loaded::Frecency(table)).is_ok()
+                            {
+                                let _ = late_wake.write(&[1]);
+                            }
+                        });
+                    }
+                    None
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+        };
+        if let Some(frecency) = frecency
+            && sender.send(Loaded::Frecency(frecency)).is_ok()
+        {
+            let _ = index_writer.write(&[1]);
         }
         let docs = docs_rx
             .map(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())))
