@@ -10,9 +10,9 @@ assistant/osd.html 320x240 nodes=9 fnv=266c1a9a43b41ec9
 desktop/drop-confirm.html 1280x800 nodes=28 fnv=8f1860a6743d3c21
 desktop/drop-confirm.html 701x438 nodes=28 fnv=c7238e3d94003921
 desktop/drop-confirm.html 320x240 nodes=28 fnv=776277dece1c3f0d
-explorer/explorer.html 1280x800 nodes=1601 fnv=4267d0724a8234ea
-explorer/explorer.html 701x438 nodes=1601 fnv=6243b74eb9b3cd08
-explorer/explorer.html 320x240 nodes=1601 fnv=7b3f402aae9ef29d
+explorer/explorer.html 1280x800 nodes=1602 fnv=7082379370881314
+explorer/explorer.html 701x438 nodes=1602 fnv=03a35ce1be107d1a
+explorer/explorer.html 320x240 nodes=1602 fnv=f88dfdc2212d1c29
 finder/finder.html 1280x800 nodes=668 fnv=d2b7ec110d692c7d
 finder/finder.html 701x438 nodes=668 fnv=b1fabcdffd109b70
 finder/finder.html 320x240 nodes=668 fnv=c42e5e3855e14915

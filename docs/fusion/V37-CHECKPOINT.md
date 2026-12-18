@@ -23,7 +23,7 @@ Commits (local, unpushed): cab2f6c1a property cap; 483d365e2 atomic shortcut cop
 |---|---|
 | `cargo fmt --all -- --check` | exit 0 (after formatting 33 drifted diffs from unbuilt V36) |
 | `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | exit 0 (after fixing V36 lint debt, a real zombie-child lint, ref_option, etc.) |
-| `cargo test --locked --workspace --all-features --all-targets --no-fail-fast` | 10216 passed, 1 failed: `flamewm-render-core` `layout_matches_golden_for_every_ui_page` (25 UI pages skipped because staged image assets are absent in this checkout: `ui/shell/assets -> ../../assets` has no `breeze/`; `build.rs` stages from `assets/web/breeze`). Environmental, not weakened, root cause not yet proven against a baseline checkout. |
+| `cargo test --locked --workspace --all-features --all-targets --no-fail-fast` | 10216 passed, 1 failed: `layout_matches_golden_for_every_ui_page`. ROOT CAUSE FOUND AND FIXED: V36 commit a44127dba added one Explorer Quick Look preview node (`ui/explorer/explorer.html`), so `explorer/explorer.html` went 1601 to 1602 nodes while the golden stayed stale; the missing-asset skips were a red herring (skipped pages are absent from both sides). Golden lines updated for the 3 viewports; test now passes. |
 | `cargo test --locked --workspace --doc` | exit 0 |
 | `cargo build --locked --release --workspace` | exit 0 (32m57s) |
 | `cargo build --locked --release -p flamewm-wm-wayland --features drm` | exit 0 (9m22s) |
