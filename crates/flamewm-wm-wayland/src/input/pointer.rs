@@ -1615,6 +1615,30 @@ impl State {
         });
     }
 
+    /// Sends a release to the client for every button the forwarded-button mirror still holds, so a
+    /// press whose release is swallowed (a VT switch eats the chord) cannot keep a client's implicit
+    /// grab or drag latched. Smithay exposes no held-button list on `PointerHandle`, so this drains
+    /// the mirror, which `note_forwarded_button` keeps equal to smithay's pressed list.
+    pub(crate) fn release_all_pressed_buttons(&mut self) {
+        let held: Vec<u32> = PRESSED_BUTTONS.with(|held| std::mem::take(&mut *held.borrow_mut()));
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let time = monotonic_msec();
+        for &button in &held {
+            let event = ButtonEvent {
+                button,
+                state: ButtonState::Released,
+                serial: next_serial(),
+                time,
+            };
+            pointer.button(self, &event);
+        }
+        if !held.is_empty() {
+            pointer.frame(self);
+        }
+    }
+
     /// Forgets every held button. A lock or session pause can swallow the release that would clear
     /// the mirror; a stale entry would keep the implicit grab on one window after the session returns.
     /// Pending wake swallows are forgotten too, for the same reason: their releases never come.
