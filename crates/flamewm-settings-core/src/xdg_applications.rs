@@ -144,6 +144,11 @@ impl ApplicationSettings {
             if enabled { "true" } else { "false" },
         )
         .map_err(invalid)?;
+        let text = if enabled {
+            allow_flamewm_autostart(&text).map_err(invalid)?
+        } else {
+            text
+        };
         atomic_write(&self.config_home()?.join("autostart").join(id), &text)
     }
 
@@ -1013,6 +1018,32 @@ fn list_names_flamewm(names: &[&str]) -> bool {
     names
         .iter()
         .any(|name| name.eq_ignore_ascii_case(AUTOSTART_DESKTOP_NAME))
+}
+
+/// Makes `autostart_enabled` true for the show-in lists as well: an entry that names only other
+/// desktops gains `FlameWM`, and a `NotShowIn` that names `FlameWM` drops it. Without this the
+/// enable toggle writes `Hidden=false` and the entry still stays off.
+fn allow_flamewm_autostart(text: &str) -> Result<String, &'static str> {
+    let mut text = text.to_owned();
+    let only = desktop_list(&text, "OnlyShowIn");
+    if !only.is_empty() && !list_names_flamewm(&only) {
+        let joined = format!("{};{AUTOSTART_DESKTOP_NAME};", only.join(";"));
+        text = set_value(&text, "Desktop Entry", "OnlyShowIn", &joined)?;
+    }
+    let not = desktop_list(&text, "NotShowIn");
+    if list_names_flamewm(&not) {
+        let kept: Vec<&str> = not
+            .into_iter()
+            .filter(|name| !name.eq_ignore_ascii_case(AUTOSTART_DESKTOP_NAME))
+            .collect();
+        let joined = if kept.is_empty() {
+            String::new()
+        } else {
+            format!("{};", kept.join(";"))
+        };
+        text = set_value(&text, "Desktop Entry", "NotShowIn", &joined)?;
+    }
+    Ok(text)
 }
 
 /// Upper bound on `xdg-mime` stdout; a real MIME type is a few dozen bytes.
