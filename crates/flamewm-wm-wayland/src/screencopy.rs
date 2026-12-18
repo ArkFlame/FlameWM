@@ -195,12 +195,14 @@ impl DmabufExport {
             .unwrap_or_default()
     }
 
-    /// Called on lock (`true`) and unlock (`false`). Locking drops every current frame.
+    /// Called on lock (`true`) and unlock (`false`). Locking drops every current frame and the
+    /// producer's buffer behind it, so no pre-lock fd stays open for the whole lock.
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
         if locked {
             for export in self.outputs.values_mut() {
                 export.book.invalidate();
+                export.slots.iter_mut().for_each(|slot| *slot = None);
             }
         }
     }

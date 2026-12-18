@@ -425,7 +425,14 @@ fn capped_visible(
             .clone()
             .enumerate()
             .map(|(index, (_, entry))| {
-                (u8::from(!entry.connected) + u8::from(!entry.paired), index)
+                let rank = if entry.connected {
+                    0
+                } else if entry.paired {
+                    1
+                } else {
+                    2
+                };
+                (rank, index)
             })
             .collect();
         ranked.sort_unstable();
