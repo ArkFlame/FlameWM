@@ -26,6 +26,8 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APP_SLOTS: usize = 6;
 /// Frecency rows kept on disk; the least recently used are dropped.
 const FRECENCY_LIMIT: usize = 512;
+/// Longest id kept in the frecency table, so the saved file stays under the 256 KiB read bound.
+const MAX_FRECENCY_ID_BYTES: usize = 400;
 /// Longest input the calculator reads, which also bounds its recursion depth.
 const MAX_CALC_CHARS: usize = 128;
 const DAY: i64 = 86_400;
@@ -498,6 +500,11 @@ impl Frecency {
     }
 
     pub fn record(&mut self, id: &str, now: i64) {
+        // 512 rows of at most this id length plus counters stay under the 256 KiB read bound of
+        // `quarantine_before_save`; an id with a tab or newline could not round-trip a row anyway.
+        if id.len() > MAX_FRECENCY_ID_BYTES || id.contains(['\t', '\n']) {
+            return;
+        }
         let entry = self.uses.entry(id.to_owned()).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now;
