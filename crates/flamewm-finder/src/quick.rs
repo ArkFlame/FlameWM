@@ -647,10 +647,12 @@ pub fn run_action(action: &SystemAction) -> io::Result<()> {
             let (program, args) = argv
                 .split_first()
                 .ok_or_else(|| io::Error::other("system action has no program"))?;
-            std::process::Command::new(program)
-                .args(args)
-                .spawn()
+            // Reaped by a waiter thread: a dropped `Child` would stay a zombie until the finder exits.
+            let mut command = std::process::Command::new(program);
+            command.args(args);
+            flamewm_applications::spawn_reaped(&mut command)
                 .map(drop)
+                .map_err(io::Error::other)
         }
         Run::Logout => thread::Builder::new()
             .name("flamewm-finder-logout".to_owned())
