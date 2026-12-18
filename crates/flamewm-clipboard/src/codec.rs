@@ -47,6 +47,9 @@ pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
         return None;
     }
     let bytes = percent_decode(&rest.as_bytes()[slash..])?;
+    if bytes.contains(&0) {
+        return None;
+    }
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
@@ -82,7 +85,11 @@ pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
 
 /// Reads `text/uri-list`, skipping blanks and `#` comments and ignoring non-file URIs.
 pub fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
-    String::from_utf8_lossy(bytes)
+    // Lossy decoding would turn foreign raw bytes into U+FFFD and name a different file; refuse.
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -101,7 +108,7 @@ pub fn gnome_files(op: FileOp, paths: &[PathBuf]) -> Vec<u8> {
 }
 
 pub fn parse_gnome_files(bytes: &[u8]) -> Option<(FileOp, Vec<PathBuf>)> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines().map(|line| line.trim_end_matches('\0'));
     let op = match lines.next()?.trim() {
         "copy" => FileOp::Copy,
