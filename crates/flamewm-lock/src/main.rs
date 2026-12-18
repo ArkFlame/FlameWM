@@ -85,7 +85,12 @@ fn main() -> ExitCode {
     let pid_path = PathBuf::from(runtime_dir).join("flamewm-lock.pid");
     let _guard = match acquire(&pid_path) {
         Ok(Acquire::Acquired(guard)) => guard,
-        Ok(Acquire::AlreadyRunning) => return ExitCode::SUCCESS,
+        // Never success: the X11 supervisor reads exit 0 as "unlocked" and clears the lock flag, so a
+        // locker that did not take the lock must fail and be respawned instead.
+        Ok(Acquire::AlreadyRunning) => {
+            eprintln!("flamewm-lock: another lock screen already holds the instance lock");
+            return ExitCode::FAILURE;
+        }
         Err(error) => {
             eprintln!("flamewm-lock: cannot take single-instance lock: {error}");
             return ExitCode::FAILURE;
