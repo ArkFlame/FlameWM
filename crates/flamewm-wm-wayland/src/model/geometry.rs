@@ -200,6 +200,9 @@ pub struct ResizeEdge {
     pub bottom: bool,
 }
 
+/// Largest client-declared minimum honoured on one axis (far beyond any output).
+const MAX_CLIENT_EXTENT: i32 = 1 << 15;
+
 impl ResizeEdge {
     /// Edges under `(px, py)` inside the grip band of `rect`; right and bottom bands are
     /// [`RESIZE_EDGE_RB`] deep and also reach outside the rect.
@@ -268,12 +271,21 @@ impl ResizeEdge {
     pub fn limited(self, start: Rect, rect: Rect, min: (i32, i32), max: (i32, i32)) -> Rect {
         let axis = |size: i32, lo: i32, hi: i32, floor: i32| {
             let capped = if hi > 0 { size.min(hi) } else { size };
-            capped.max(lo.max(floor))
+            // A client minimum above any real screen would wrap the edge sums below.
+            capped.max(lo.min(MAX_CLIENT_EXTENT).max(floor))
         };
         let w = axis(rect.w, min.0, max.0, MIN_CLIENT_W);
         let h = axis(rect.h, min.1, max.1, MIN_CLIENT_H);
-        let x = if self.left { start.x + start.w - w } else { rect.x };
-        let y = if self.top { start.y + start.h - h } else { rect.y };
+        let x = if self.left {
+            start.x.saturating_add(start.w).saturating_sub(w)
+        } else {
+            rect.x
+        };
+        let y = if self.top {
+            start.y.saturating_add(start.h).saturating_sub(h)
+        } else {
+            rect.y
+        };
         Rect::new(x, y, w, h)
     }
 }
