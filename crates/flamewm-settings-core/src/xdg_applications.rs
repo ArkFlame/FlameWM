@@ -113,7 +113,7 @@ impl ApplicationSettings {
                 }
                 // One dangling symlink, directory named *.desktop or non-UTF-8 file must not
                 // hide every other autostart entry.
-                let Ok(text) = fs::read_to_string(file.path()) else {
+                let Ok(text) = read_capped(file.path()) else {
                     continue;
                 };
                 let enabled = autostart_enabled(&text);
@@ -295,7 +295,7 @@ impl ApplicationSettings {
             .enumerate()
         {
             for (name, desktop_specific) in self.mimeapps_files() {
-                match fs::read_to_string(root.join(name)) {
+                match read_capped(root.join(name)) {
                     Ok(text) => layers.push(MimeappsLayer {
                         text,
                         desktop_specific,
@@ -332,7 +332,7 @@ impl ApplicationSettings {
         refuse_symlink(&path)?;
         let expected = format!("{id};");
         for _ in 0..3 {
-            let text = match fs::read_to_string(&path) {
+            let text = match read_capped(&path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
                 Err(e) => return Err(e),
@@ -345,7 +345,7 @@ impl ApplicationSettings {
             atomic_write(&path, &updated)?;
             // Re-read the effective file: a competing writer between our read and rename is
             // merged by the next pass instead of being silently overwritten.
-            let after = fs::read_to_string(&path)?;
+            let after = read_capped(&path)?;
             if default_lists(&after, mime, id) {
                 return self.verify_default(mime, id);
             }
@@ -373,7 +373,7 @@ impl ApplicationSettings {
         let home = self.config_home()?;
         for name in self.mimeapps_names() {
             let path = home.join(&name);
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Ok(text) = read_capped(&path) else {
                 continue;
             };
             if value(&text, "Default Applications", mime).is_some() {
@@ -547,7 +547,7 @@ impl ApplicationSettings {
         let mut graph = MimeGraph::default();
         for root in &self.data_dirs {
             let mime = root.join("mime");
-            if let Ok(text) = fs::read_to_string(mime.join("aliases")) {
+            if let Ok(text) = read_capped(mime.join("aliases")) {
                 for line in text.lines().map(str::trim) {
                     if line.is_empty() || line.starts_with('#') {
                         continue;
@@ -564,7 +564,7 @@ impl ApplicationSettings {
                     }
                 }
             }
-            if let Ok(text) = fs::read_to_string(mime.join("subclasses")) {
+            if let Ok(text) = read_capped(mime.join("subclasses")) {
                 for line in text.lines().map(str::trim) {
                     if line.is_empty() || line.starts_with('#') {
                         continue;
@@ -603,7 +603,7 @@ impl ApplicationSettings {
                 if !valid_desktop_id(&id) || seen.contains(&id) {
                     continue;
                 }
-                let Ok(text) = fs::read_to_string(file.path()) else {
+                let Ok(text) = read_capped(file.path()) else {
                     continue;
                 };
                 // A readable higher-priority file decides the ID even when it is hidden:
@@ -865,6 +865,21 @@ fn default_lists(text: &str, mime: &str, id: &str) -> bool {
             .map(str::trim)
             .find(|entry| !entry.is_empty())
     }) == Some(id)
+}
+
+/// `fs::read_to_string` with the shared config cap (`safe_config::MAX_CONFIG_BYTES`), so a huge
+/// `.desktop`, `mimeapps.list` or mime database file is refused instead of read whole. A missing
+/// file keeps `NotFound`; an oversized or non-UTF-8 one is `InvalidData`, which the read-modify-write
+/// callers propagate, so a file this cannot read is never rewritten from an empty string.
+fn read_capped(path: &Path) -> io::Result<String> {
+    use flamewm_api::safe_config::{ReadFailure, failure_reason, read_text};
+    read_text(path).map_err(|failure| match failure {
+        ReadFailure::NotFound => io::Error::from(io::ErrorKind::NotFound),
+        ReadFailure::Unreadable => io::Error::other(failure_reason(failure)),
+        ReadFailure::NotUtf8 | ReadFailure::TooLarge => {
+            io::Error::new(io::ErrorKind::InvalidData, failure_reason(failure))
+        }
+    })
 }
 
 fn refuse_symlink(path: &Path) -> io::Result<()> {
