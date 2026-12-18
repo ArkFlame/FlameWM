@@ -965,7 +965,8 @@ impl<C: Connection> Wm<'_, C> {
             self.end_interaction_session(window, false);
         }
         self.sessions.remove(&window);
-        if self.active == Some(window) {
+        let was_active = self.active == Some(window);
+        if was_active {
             self.active = None;
         }
         // A dead window must not stay a workspace's remembered focus: its XID can be reused.
@@ -991,6 +992,21 @@ impl<C: Connection> Wm<'_, C> {
         self.mark_windows();
         self.request_client_list_publish();
         self.publish_active()?;
+        // Closing the focused window hands focus to the most recently used normal window that is
+        // still visible here, as `focus_monitor` does; otherwise input would stay on the root
+        // until the next click. Hover-focus modes are unaffected: this only runs on a close.
+        if was_active {
+            let next = self.mru.order().iter().copied().find(|&candidate| {
+                self.clients.get(&candidate).is_some_and(|state| {
+                    state.kind == WindowKind::Normal
+                        && !state.minimized
+                        && state.visible_on(self.current_workspace)
+                })
+            });
+            if let Some(next) = next {
+                self.focus(next)?;
+            }
+        }
         Ok(())
     }
 }
