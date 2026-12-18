@@ -1719,16 +1719,29 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.file_manager_probe.cancel();
             }
             SettingsAction::StartupToggle(slot) => {
-                startup_page::toggle(slot)?;
+                let id = self.xdg_cache.borrow().displayed_startup_id(slot);
+                let result = id
+                    .ok_or_else(|| "that startup row no longer exists".to_owned())
+                    .and_then(|id| startup_page::toggle_id(&id));
+                // A vanished row must repaint from the live list; the error line reports it.
                 self.xdg_cache.borrow_mut().clear();
+                result?;
             }
             SettingsAction::StartupRemove(slot) => {
-                startup_page::remove(slot)?;
+                let id = self.xdg_cache.borrow().displayed_startup_id(slot);
+                let result = id
+                    .ok_or_else(|| "that startup row no longer exists".to_owned())
+                    .and_then(|id| startup_page::remove_id(&id));
                 self.xdg_cache.borrow_mut().clear();
+                result?;
             }
             SettingsAction::StartupDelay(slot) => {
-                startup_page::cycle_delay(slot)?;
+                let id = self.xdg_cache.borrow().displayed_startup_id(slot);
+                let result = id
+                    .ok_or_else(|| "that startup row no longer exists".to_owned())
+                    .and_then(|id| startup_page::cycle_delay_id(&id));
                 self.xdg_cache.borrow_mut().clear();
+                result?;
             }
             SettingsAction::StartupPick => self.startup_pick = self.startup_pick.wrapping_add(1),
             SettingsAction::StartupAddPicked => {
