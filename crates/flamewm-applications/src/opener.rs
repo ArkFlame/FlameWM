@@ -122,7 +122,13 @@ pub fn open_target(target: &std::ffi::OsStr) -> FlameResult<()> {
     }
     let (program, prefix) = file_opener();
     let mut command = Command::new(program);
-    command.args(prefix).arg(target);
+    // A relative name starting with `-` would be read by the handler as an option.
+    let arg = if target.as_encoded_bytes().first() == Some(&b'-') {
+        Path::new(".").join(target).into_os_string()
+    } else {
+        target.to_os_string()
+    };
+    command.args(prefix).arg(arg);
     // The desktop provider still resolves and opens the target. MIME metadata
     // only labels our startup sequence; it never replaces the user's handler.
     let (name, icon, wm_class) = startup_identity_for_target(target)
