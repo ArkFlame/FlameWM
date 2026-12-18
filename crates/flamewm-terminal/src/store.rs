@@ -367,15 +367,16 @@ impl ThemeStore {
         }
         // Two names can share a file stem (`Dark+` and `dark`); a different theme already stored
         // under this stem would be overwritten and lost, so refuse instead.
-        if let Ok(text) = flamewm_api::safe_config::decode_read(
-            flamewm_api::safe_config::read_bounded(&self.path_for(&theme.name)),
-        ) {
-            if theme_from_toml(&text).is_ok_and(|existing| existing.name != theme.name) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "another theme already uses this file name",
-                ));
-            }
+        let stored = flamewm_api::safe_config::decode_read(flamewm_api::safe_config::read_bounded(
+            &self.path_for(&theme.name),
+        ))
+        .ok()
+        .and_then(|text| theme_from_toml(&text).ok());
+        if stored.is_some_and(|existing| existing.name != theme.name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another theme already uses this file name",
+            ));
         }
         self.write_theme(theme)
     }
