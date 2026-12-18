@@ -730,9 +730,9 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
             if name == "IconPixmap" {
                 // Walked on the wire: the pixel bytes are validated then borrowed, never
                 // materialised as one `MessageItem` per byte.
-                if let Some(pixmaps) = pixmaps_from_wire(&mut entry) {
-                    props.insert(name.to_owned(), PropValue::Pixmaps(pixmaps));
-                }
+                // A wrong-shaped value clears the icon, as the decoded path did.
+                let pixmaps = pixmaps_from_wire(&mut entry).unwrap_or_default();
+                props.insert(name.to_owned(), PropValue::Pixmaps(pixmaps));
             } else if let Some(value) = entry.get::<MessageItem>() {
                 props.insert(name.to_owned(), prop_value(name, &value));
             }
@@ -783,7 +783,7 @@ fn unwrap_variant(item: &MessageItem) -> &MessageItem {
 
 /// Decodes `a(iiay)`, dropping malformed entries (non-positive size, byte count mismatch, or
 /// over the per-entry bound) and capping the entry count. Entries are read through the decoded
-/// array (the test-only reference for [`pixmaps_from_wire`], which production uses so a hostile reply cannot make the
+/// array (the reference for [`pixmaps_from_wire`], which the live reply path uses so a hostile reply cannot make the
 /// decoder allocate more than [`MAX_PIXMAP_BYTES`] per entry).
 fn pixmaps(entries: &[MessageItem]) -> Vec<IconPixmap> {
     entries
