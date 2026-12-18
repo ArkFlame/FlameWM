@@ -686,6 +686,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 let mut report = BatchReport::default();
                 // `list` stops at `MAX_TRASH_ENTRIES`, so a larger trash needs further passes; a pass
                 // that removed nothing ends the loop so a stubborn entry cannot spin it.
+                let mut failed = std::collections::HashSet::new();
                 loop {
                     let listed = match trash::list(&base) {
                         Ok(entries) => entries,
@@ -704,6 +705,10 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                             .iter()
                             .try_for_each(|p| fs::remove_file(p).or_else(|_| fs::remove_dir_all(p)));
                         removed_any |= removed.is_ok();
+                        // An entry that keeps failing is listed again by the next pass: report it once.
+                        if removed.is_err() && !failed.insert(entry.stored.clone()) {
+                            continue;
+                        }
                         report.record(&entry.stored, removed);
                     }
                     if !(full_page && removed_any) {
