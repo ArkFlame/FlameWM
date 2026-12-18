@@ -111,8 +111,7 @@ fn present_x11(username: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let settings = session::load_settings();
-    let result = flamewm_lock::run::run(session, &settings, username);
+    let result = flamewm_lock::run::run(session, session::load_settings, username);
     // The X11 lock surfaces are gone on either outcome. Release the process-local decoded
     // wallpapers (built-in and custom) now instead of leaving them resident until process exit;
     // a later lock show re-reads the same bytes, so the pixels are unchanged.

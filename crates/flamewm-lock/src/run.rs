@@ -78,18 +78,28 @@ const BUTTON_PRIMARY: u32 = 1;
 
 /// Shows the lock screen until an authentication succeeds. The caller already holds the
 /// keyboard grab in `session` (see [`Session::open_grabbed`]), so no key is lost while
-/// the settings load and the surfaces are built.
-pub fn run(session: Session, settings: &LockSettings, username: &str) -> Result<(), String> {
+/// the settings load and the surfaces are built. `load_settings` runs beside the output
+/// query, so two slow services cost one budget before the surfaces map, not two.
+pub fn run(
+    session: Session,
+    load_settings: impl FnOnce() -> LockSettings + Send,
+    username: &str,
+) -> Result<(), String> {
     // Lock-screen probes must not reuse pre-lock backend decisions cached in this process.
     // The grab is already held by the caller, so this cannot weaken the lock boundary.
     flamewm_session_core::invalidate_session_probes();
-    let mut runtime =
-        SurfaceRuntime::new().map_err(|error| format!("create UI runtime: {error:?}"))?;
-    runtime.watch_root_changes();
-    let (width, height) = runtime.root_geometry();
-    let root = Rect::new(0, 0, width as i32, height as i32);
-    let outputs = crate::session::lock_output_rects(root);
-    lock_on(&mut runtime, settings, username, root, outputs, session)
+    std::thread::scope(|scope| {
+        let settings = scope.spawn(load_settings);
+        let mut runtime =
+            SurfaceRuntime::new().map_err(|error| format!("create UI runtime: {error:?}"))?;
+        runtime.watch_root_changes();
+        let (width, height) = runtime.root_geometry();
+        let root = Rect::new(0, 0, width as i32, height as i32);
+        let outputs = crate::session::lock_output_rects(root);
+        // A panicked loader falls back to the defaults, like a timed-out service.
+        let settings = settings.join().unwrap_or_default();
+        lock_on(&mut runtime, &settings, username, root, outputs, session)
+    })
 }
 
 /// Shows the lock UI as a settings preview: no keyboard or pointer grab, no PAM,
