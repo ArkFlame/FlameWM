@@ -178,13 +178,28 @@ pub struct Launch {
     pub cwd: Option<std::path::PathBuf>,
 }
 
+/// Whether `$SHELL` can start: a bare name is left to `PATH` lookup, a path must be an executable
+/// regular file. A dead value would otherwise make `setsid` exit at once and the tab close unseen.
+fn usable_shell(value: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if !value.contains('/') {
+        return true;
+    }
+    std::fs::metadata(value)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
 impl Launch {
     /// The user's shell (`$SHELL`, else `/bin/sh`), started in `cwd`.
     #[must_use]
     pub fn shell(cwd: Option<std::path::PathBuf>) -> Self {
         let program = std::env::var("SHELL")
             .ok()
-            .filter(|value| !value.trim().is_empty())
+            .filter(|value| usable_shell(value))
             .unwrap_or_else(|| "/bin/sh".into());
         // Interactive line editing, history, and completion belong to the selected shell.
         // Explicit `-i` also covers users who launch the terminal from a noninteractive session.
