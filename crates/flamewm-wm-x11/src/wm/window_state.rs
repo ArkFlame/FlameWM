@@ -279,6 +279,21 @@ impl<C: Connection> Wm<'_, C> {
         {
             return Ok(());
         }
+        // Honoured only while a button is physically held: the grab below ends on a release, and a
+        // client that asks with no button down would otherwise own the pointer until the next click.
+        let held = self.conn.query_pointer(self.screen().root)?.reply()?.mask;
+        if ![
+            KeyButMask::BUTTON1,
+            KeyButMask::BUTTON2,
+            KeyButMask::BUTTON3,
+            KeyButMask::BUTTON4,
+            KeyButMask::BUTTON5,
+        ]
+        .iter()
+        .any(|button| held.contains(*button))
+        {
+            return Ok(());
+        }
         let Some(resources) = self.registry.lookup_by_client(client) else {
             return Ok(());
         };
