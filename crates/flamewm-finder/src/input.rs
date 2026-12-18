@@ -168,7 +168,9 @@ impl Finder {
             Command::Insert(text) => {
                 self.navigating = false;
                 let mut query = self.query.clone();
-                query.extend(text.chars().filter(|c| !c.is_control()));
+                // Stop reading the paste once the query is full: a megabyte paste is not copied whole.
+                let room = QUERY_LIMIT.saturating_sub(query.chars().count());
+                query.extend(text.chars().filter(|c| !c.is_control()).take(room));
                 if query.chars().count() > QUERY_LIMIT {
                     query = query.chars().take(QUERY_LIMIT).collect();
                 }
