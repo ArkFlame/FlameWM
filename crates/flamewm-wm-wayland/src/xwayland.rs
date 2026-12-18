@@ -2604,6 +2604,12 @@ impl XwmHandler for State {
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        // An X11 owner picks its TARGETS list: bound what is offered to every Wayland client.
+        let mime_types: Vec<String> = mime_types
+            .into_iter()
+            .filter(|mime| mime.len() <= 256)
+            .take(64)
+            .collect();
         // X11 owns the selection now: any text kept from a Wayland owner is stale.
         self.compat.clipboard.slot_mut(selection).clear();
         match selection {
