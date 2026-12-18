@@ -1320,3 +1320,5 @@ Next ready briefs: reviewer pass on whatever the three produce; Settings off-thr
 - GIF scout aaac159c: NO_CHANGE. The viewer decodes a single frame (`gif_frame.rs:29-32`, no delay read, no animation timer; `imageviewer lib.rs:3` "idle means no timers"), allocation is one canvas gated by `check_size_limits` (`:28`), out-of-canvas frame rects produce zero rows (`:35-42`) with `.get()` bounds checks (`:50-53`). Unverified: palette index range inside the `gif` 0.14.2 crate. Product note: animated GIFs show only the first frame.
 
 - Recent/pinned stores scout a593d6c7: NO_CHANGE, partial. No `GeometryMemory` or recent-apps/pin store exists in non-test code; the save-vs-load audit of the remaining writers (notification history, window placement, terminal store) stays unverified.
+
+- Calculator scout aadbd0ea: NO_CHANGE. Input capped at 128 chars (`quick.rs:47`, about 640 frames worst case), all `f64` so no integer overflow, `/` and `%` by zero and non-finite results return `None` (`:102,162,422`), unit scales nonzero (`:420`), byte slicing from `find` offsets. `flamewm-conversion-core` is file conversion, not the calculator path.
