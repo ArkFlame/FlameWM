@@ -36,7 +36,7 @@ pub enum PodError {
     BadString,
     /// A choice has an element size of zero or a body that is not a whole number of elements.
     BadChoice,
-    /// Struct, object or choice pods nest deeper than [`MAX_POD_DEPTH`].
+    /// Struct, object or choice pods nest deeper than `MAX_POD_DEPTH`.
     TooDeep,
 }
 
