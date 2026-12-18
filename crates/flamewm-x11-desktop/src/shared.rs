@@ -6,7 +6,7 @@
 use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputSnapshot};
 use flamewm_api::input::PointerPosition;
 use flamewm_api::wm_features::{FeatureAction, WindowFeature, WindowFeatureSnapshot};
-use flamewm_api::workspace::WorkspaceSnapshot;
+use flamewm_api::workspace::{MAX_WORKSPACES, WorkspaceSnapshot};
 use flamewm_api::{
     ErrorCode, FlameError, FlameResult, ModeId, OutputId, Point, Rect, Size, TransactionId,
 };
@@ -88,7 +88,9 @@ pub fn workspace_snapshot(
     name_bytes: &[u8],
     revision: u64,
 ) -> WorkspaceSnapshot {
-    let count = count.max(1);
+    // The root atom is writable by any X client: cap it like the WM's own `set_workspace_count`, since
+    // the occupancy vector downstream is sized by this count.
+    let count = count.clamp(1, MAX_WORKSPACES);
     let names = name_bytes
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
