@@ -1082,13 +1082,13 @@ impl Perform for Screen {
             (None, [], b'd') => self.set_cursor(n1(0) - 1, col),
             (None, [], b'H' | b'f') => self.set_cursor(n1(0) - 1, n1(1) - 1),
             (None, [], b'I') => {
-                for _ in 0..n1(0) {
+                for _ in 0..n1(0).min(self.cols) {
                     self.col = self.next_tab(self.col);
                 }
                 self.wrap_next = false;
             }
             (None, [], b'Z') => {
-                for _ in 0..n1(0) {
+                for _ in 0..n1(0).min(self.cols) {
                     self.col = (0..self.col).rev().find(|c| self.tabs[*c]).unwrap_or(0);
                 }
                 self.wrap_next = false;
