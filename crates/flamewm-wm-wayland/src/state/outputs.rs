@@ -196,6 +196,21 @@ impl State {
             // A maximized or snapped window must take the surviving work area's size, not keep the
             // removed output's (migrate_rect preserves w and h and would overflow a smaller primary).
             let placed = self.model.get(*id).map(|w| (w.mode, w.rect));
+            // A floating restore rect is held in the removed output's coordinates: leaving
+            // fullscreen or maximize would land the window off every live output.
+            if let Some(window) = self.model.get_mut(*id) {
+                for (mode, rect) in [
+                    (window.fullscreen_restore_mode, &mut window.fullscreen_restore_rect),
+                    (window.maximize_restore_mode, &mut window.maximize_restore_rect),
+                    (window.cover_restore_mode, &mut window.cover_restore_rect),
+                ] {
+                    let centre_x = f64::from(rect.x) + f64::from(rect.w) / 2.0;
+                    let centre_y = f64::from(rect.y) + f64::from(rect.h) / 2.0;
+                    if mode == Mode::Normal && removed.contains(centre_x, centre_y) {
+                        *rect = crate::output_layout::migrate_rect(*rect, removed, work);
+                    }
+                }
+            }
             match placed {
                 Some((Mode::Maximized | Mode::Snapped(_), _)) => self.model.refit_output(*id, work),
                 Some((_, rect)) => self
