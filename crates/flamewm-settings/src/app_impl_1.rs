@@ -1218,6 +1218,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.display_canvas = None;
                 Ok(true)
             }
+            // With no canvas edit left to discard, Escape declines the pending Keep/Revert change,
+            // the same call as the Revert button.
+            "Escape" if self.client.ui().pending_display_transaction.is_some() => {
+                self.pending_arrangement = None;
+                self.client.revert_display_mode().map_err(control_error)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
