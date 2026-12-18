@@ -243,10 +243,27 @@ run_case() { # case-name
                 ;;
             nested-fail)
                 # A verified parent: a real listening socket named by WAYLAND_DISPLAY (bounded, 30 s).
+                # The fixture needs socat; without it, record why the nested branch cannot be
+                # exercised instead of letting a wrapper "nested skip" masquerade as a pass.
                 unset DISPLAY
                 export WAYLAND_DISPLAY=wayland-parent
-                timeout 30 socat UNIX-LISTEN:"$XDG_RUNTIME_DIR/wayland-parent",fork /dev/null >/dev/null 2>&1 &
-                for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [[ -S "$XDG_RUNTIME_DIR/wayland-parent" ]] && break; read -r -t 0.1 <> <(:) || :; done
+                PARENT_SOCKET="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+                if ! command -v socat >/dev/null 2>&1; then
+                    printf 'socat is required to create the verified parent socket\n' >"$CASE_DIR/prereq.missing"
+                else
+                    timeout 30 socat UNIX-LISTEN:"$PARENT_SOCKET",fork /dev/null >/dev/null 2>&1 &
+                    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                        [[ -S "$PARENT_SOCKET" ]] && break
+                        read -r -t 0.1 <> <(:) || :
+                    done
+                    # The node must accept a real connection, not merely exist as a socket file.
+                    if [[ -S "$PARENT_SOCKET" ]] \
+                        && timeout --foreground 2 socat -u /dev/null "UNIX-CONNECT:$PARENT_SOCKET" >/dev/null 2>&1; then
+                        : >"$CASE_DIR/nested-parent.ready"
+                    else
+                        printf 'verified parent socket did not accept a connection\n' >"$CASE_DIR/prereq.missing"
+                    fi
+                fi
                 ;;
             no-cache-home)
                 # Neither cache root exists: chain records and the durable failure report vanish.
@@ -283,7 +300,11 @@ assert_common() { # source-of-truth file
     check_true "drm record has stage/cause/blast radius (fail, or skip without logind)" \
         record_has "$record_source" drm "$(drm_expected_status)" "$(drm_expected_cause '[^[:space:]]+')"
     if [[ "$CASE_NAME" == nested-fail ]]; then
-        check_true "nested failure record has stage/cause/blast radius" record_has "$record_source" nested fail
+        if [[ -f "$CASE_DIR/nested-parent.ready" ]]; then
+            check_true "nested failure record has stage/cause/blast radius" record_has "$record_source" nested fail
+        else
+            bad "nested-fail prerequisite" "$(cat "$CASE_DIR/prereq.missing" 2>/dev/null || printf 'no verified parent socket')"
+        fi
     else
         check_true "nested skip record names the missing verified parent" \
             record_has "$record_source" nested skip no_verified_parent
@@ -338,10 +359,12 @@ for case_name in missing-runtime-dir drm-fail nested-fail unwritable-log-dir cra
                 record_has "$truth" nested skip no_verified_parent
             ;;
         nested-fail)
-            check_true "nested cause names the failing stage" \
-                record_has "$truth" nested fail 'stage_exit(\+[a-z_]+)*'
-            check_true "stub record shows nested backend run" \
-                file_has "$CASE_DIR/stub.log" 'backend=winit'
+            if [[ -f "$CASE_DIR/nested-parent.ready" ]]; then
+                check_true "nested cause names the failing stage" \
+                    record_has "$truth" nested fail 'stage_exit(\+[a-z_]+)*'
+                check_true "stub record shows nested backend run" \
+                    file_has "$CASE_DIR/stub.log" 'backend=winit'
+            fi
             ;;
         unwritable-log-dir)
             check_true "unwritable cache dir created no chain log" file_absent "$CHAIN_LOG"

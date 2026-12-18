@@ -10,6 +10,31 @@ pub(crate) fn next_wait_timeout(
     deadline_ms.map(|deadline| std::time::Duration::from_millis(deadline.saturating_sub(now_ms)))
 }
 
+/// Per-turn cap on pumped events. A sustained motion stream would otherwise keep the drain
+/// loop busy and starve the reactor's control sources and timers until the pointer stops.
+const DRAIN_BATCH_LIMIT: usize = 256;
+
+/// Whether a bounded drain must yield back to the reactor after `dispatched` events.
+///
+/// Cuts happen only at `PumpedEvent` boundaries, so ordering is preserved and the pump's
+/// stashed lookahead (the first event that broke the motion run, possibly a control message)
+/// stays queued for the next turn instead of being dropped or reordered. Pure so the bound is
+/// unit-testable without X.
+#[must_use]
+fn drain_batch_full(dispatched: usize, limit: usize) -> bool {
+    dispatched >= limit
+}
+
+/// Result of one bounded drain turn.
+pub(super) struct DrainOutcome {
+    /// Pumped events dispatched this turn.
+    pub dispatched: usize,
+    /// The batch hit [`DRAIN_BATCH_LIMIT`]: buffered events may remain, so the loop must
+    /// reschedule immediately. The reactor fd is not necessarily readable because x11rb
+    /// already buffered those events in userspace.
+    pub truncated: bool,
+}
+
 /// Drains buffered X events through the coalescing pump, dispatching each one,
 /// then records the batch size. Native resize commits are counted by the
 /// configure pacer in `effects.rs`, not by the number of dispatched events.
@@ -17,9 +42,12 @@ pub(super) fn drain_pumped_events(
     wm: &mut Wm<'_, RustConnection>,
     pump: &mut WmEventPump,
     conn: &RustConnection,
-) -> Result<usize, AnyError> {
+) -> Result<DrainOutcome, AnyError> {
     let mut batch: usize = 0;
-    while let Some(pumped) = pump.next(conn).map_err(any_conn_err)? {
+    while !drain_batch_full(batch, DRAIN_BATCH_LIMIT) {
+        let Some(pumped) = pump.next(conn).map_err(any_conn_err)? else {
+            break;
+        };
         resize_counters().record_received(pumped.received as u64);
         resize_counters().record_coalesced(pumped.coalesced as u64);
         batch += 1;
@@ -35,7 +63,10 @@ pub(super) fn drain_pumped_events(
     // One client-list publish per batch: manage/unmanage only mark it dirty, so a mass
     // teardown pays a single root QueryTree instead of one per destroyed window.
     wm.flush_client_list_publish()?;
-    Ok(batch)
+    Ok(DrainOutcome {
+        dispatched: batch,
+        truncated: batch >= DRAIN_BATCH_LIMIT,
+    })
 }
 
 pub(crate) fn run_with_hook<F>(
@@ -115,7 +146,7 @@ where
         // same event+child MotionNotify; order vs Button/Key/Configure/
         // Property/Enter/Leave/ClientMessage/Expose is preserved.
         let mut pump = WmEventPump::new();
-        drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
+        let _ = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         // Batch boundary: a bare-Super tap completes only after its autorepeat
         // partner (same timestamp) had the chance to cancel it.
         wm.commit_super_tap();
@@ -140,7 +171,7 @@ where
         let wait = hook(&mut wm, &conn, screen_num, changes)?;
         let drained = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         wm.commit_super_tap();
-        wm.tick_edge_drag(edge_sample, drained)?;
+        wm.tick_edge_drag(edge_sample, drained.dispatched)?;
         // After the drain: an effect begun by a drained event (e.g. try_start_open) must cap the wait.
         let wait = wm.transition_wait(wait);
         let wait = wm.deferred_chrome_wait(wait);
@@ -157,6 +188,14 @@ where
         // A deferred client-list publish requested after the last drain (edge-drag or workspace
         // ticks) must reach the root before this turn blocks, so nothing is stale across the wait.
         wm.flush_client_list_publish()?;
+        // A bounded drain that stopped at its cap leaves buffered X events that will not make the
+        // registered fd readable again (x11rb already read them into userspace). Reschedule at
+        // once so the next turn drains them instead of parking until an unrelated event.
+        let wait = if drained.truncated {
+            Some(std::time::Duration::ZERO)
+        } else {
+            wait
+        };
         // Flush once per reactor turn.
         conn.flush()?;
         // Blocking wait: woken by X, provider, audio, or profiler sources.
@@ -171,5 +210,29 @@ where
         }
         wm.drain_catalog_icon_results();
         wm.refresh_titlebar_backdrop()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_batch_full;
+
+    #[test]
+    fn bounded_drain_stops_only_at_its_cap() {
+        // Table: below the cap continue, at/over the cap yield, zero cap yields immediately.
+        let table = [
+            (0usize, 4usize, false),
+            (3, 4, false),
+            (4, 4, true),
+            (9, 4, true),
+            (0, 0, true),
+        ];
+        for (dispatched, limit, expected) in table {
+            assert_eq!(
+                drain_batch_full(dispatched, limit),
+                expected,
+                "dispatched={dispatched} limit={limit}"
+            );
+        }
     }
 }

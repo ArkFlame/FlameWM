@@ -884,6 +884,22 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Most recently used window that can take focus after `excluding` leaves or is minimized:
+    /// a normal, unminimized client visible on the current workspace.
+    pub(super) fn next_focus_candidate(&self, excluding: Window) -> Option<Window> {
+        pick_focus_candidate(
+            self.mru.order().iter().copied(),
+            excluding,
+            |window| {
+                self.clients.get(&window).map(|state| FocusCandidate {
+                    kind: state.kind,
+                    minimized: state.minimized,
+                    visible: state.visible_on(self.current_workspace),
+                })
+            },
+        )
+    }
+
     pub(super) fn unmanage(
         &mut self,
         window: Window,
@@ -995,20 +1011,36 @@ impl<C: Connection> Wm<'_, C> {
         // Closing the focused window hands focus to the most recently used normal window that is
         // still visible here, as `focus_monitor` does; otherwise input would stay on the root
         // until the next click. Hover-focus modes are unaffected: this only runs on a close.
-        if was_active {
-            let next = self.mru.order().iter().copied().find(|&candidate| {
-                self.clients.get(&candidate).is_some_and(|state| {
-                    state.kind == WindowKind::Normal
-                        && !state.minimized
-                        && state.visible_on(self.current_workspace)
-                })
-            });
-            if let Some(next) = next {
-                self.focus(next)?;
-            }
+        if was_active
+            && let Some(next) = self.next_focus_candidate(window)
+        {
+            self.focus(next)?;
         }
         Ok(())
     }
+}
+
+/// The managed-window properties that qualify a client as the next focus target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusCandidate {
+    kind: WindowKind,
+    minimized: bool,
+    visible: bool,
+}
+
+/// MRU walk shared by `unmanage` and `commit_minimize`: the first client that is normal,
+/// not minimized and visible on the current workspace, skipping `excluding`.
+fn pick_focus_candidate(
+    order: impl IntoIterator<Item = Window>,
+    excluding: Window,
+    candidate: impl Fn(Window) -> Option<FocusCandidate>,
+) -> Option<Window> {
+    order.into_iter().find(|&window| {
+        window != excluding
+            && candidate(window).is_some_and(|state| {
+                state.kind == WindowKind::Normal && !state.minimized && state.visible
+            })
+    })
 }
 
 /// Resolves a dock strut from the `_NET_WM_STRUT_PARTIAL` and legacy `_NET_WM_STRUT`
@@ -1052,7 +1084,46 @@ fn abandoned_frame_targets(frame: Window, children: &[u32]) -> Vec<Window> {
 
 #[cfg(test)]
 mod tests {
-    use super::{abandoned_frame_targets, resolve_strut};
+    use super::{
+        FocusCandidate, WindowKind, abandoned_frame_targets, pick_focus_candidate, resolve_strut,
+    };
+
+    #[test]
+    fn focus_candidate_walk_skips_ineligible_and_keeps_mru_order() {
+        let normal = |minimized, visible| FocusCandidate {
+            kind: WindowKind::Normal,
+            minimized,
+            visible,
+        };
+        // (window, candidate) table: minimized, other-workspace, non-Normal and absent entries
+        // must all be skipped while the first normal, visible, unminimized window wins.
+        let candidates: [(u32, Option<FocusCandidate>); 6] = [
+            (10, Some(normal(false, true))),
+            (20, Some(normal(true, true))),
+            (30, Some(normal(false, false))),
+            (40, Some(FocusCandidate {
+                kind: WindowKind::Dock,
+                minimized: false,
+                visible: true,
+            })),
+            (50, None),
+            (60, Some(normal(false, true))),
+        ];
+        let lookup = |window: u32| {
+            candidates
+                .iter()
+                .find(|(id, _)| *id == window)
+                .and_then(|(_, state)| *state)
+        };
+        let order: Vec<u32> = candidates.iter().map(|(id, _)| *id).collect();
+        assert_eq!(pick_focus_candidate(order.clone(), 0, lookup), Some(10));
+        assert_eq!(pick_focus_candidate(order.clone(), 10, lookup), Some(60));
+        assert_eq!(pick_focus_candidate(order, 60, lookup), Some(10));
+        assert_eq!(
+            pick_focus_candidate(vec![20u32, 30, 40, 50], 0, lookup),
+            None
+        );
+    }
 
     #[test]
     fn abandoned_frame_destroys_real_children_then_frame() {

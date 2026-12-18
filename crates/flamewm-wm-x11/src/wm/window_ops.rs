@@ -169,6 +169,22 @@ impl<C: Connection> Wm<'_, C> {
         if !state.visible_on(self.current_workspace) {
             return Ok(());
         }
+        // Focus-follows-mouse re-enters the already-active client whenever the pointer crosses
+        // between the frame's own input children (title bar, grips, controls). The full path
+        // below would rebuild the window snapshot and republish an active state that cannot have
+        // changed. A crossing can still need the reveal strips lifted and ICCCM input-focus /
+        // WM_TAKE_FOCUS delivery, so only that part runs again.
+        if !raise && self.active == Some(client) {
+            let delivery = self.focus_delivery_for(client)?;
+            if delivery.set_input_focus {
+                self.conn
+                    .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
+            } else if delivery.send_take_focus {
+                self.send_protocol(client, self.atoms.wm_take_focus)?;
+            }
+            self.raise_reveal_strips()?;
+            return Ok(());
+        }
         let delivery = self.focus_delivery_for(client)?;
         if delivery.set_input_focus {
             self.conn
@@ -437,6 +453,13 @@ impl<C: Connection> Wm<'_, C> {
                 self.active = Some(client);
             }
             return Err(error);
+        }
+        // The minimized window held focus: hand input to the same most-recently-used successor
+        // `unmanage` picks, so minimizing never strands focus on the root until the next click.
+        if was_active
+            && let Some(next) = self.next_focus_candidate(client)
+        {
+            self.focus(next)?;
         }
         Ok(())
     }
