@@ -11,6 +11,15 @@ use crate::services::settings_persist::SettingsWriter;
 use crate::services::shortcuts::effective_registry;
 use crate::settings::{ConfigStore, ProductSettings, STABLE_SETTINGS, stable_setting};
 
+/// Longest output id or action id taken from a dynamic `scale.<id>` / `hotkey.<id>` key.
+const MAX_DYNAMIC_KEY_BYTES: usize = 128;
+/// Most per-output scale entries kept (a real desk has a handful of monitors).
+const MAX_PER_OUTPUT_SCALES: usize = 64;
+/// Most hotkey overrides kept (the registry has well under 100 actions).
+const MAX_HOTKEY_ENTRIES: usize = 128;
+/// Longest binding text, matching `validate_binding`'s 64-byte limit.
+const MAX_HOTKEY_BINDING_BYTES: usize = 64;
+
 /// Derived keys: published by the owner of a runtime value (the desktop wallpaper), held in memory
 /// only, never persisted, and never part of the revision. A transaction may only carry derived keys.
 pub const DERIVED_SETTING_KEYS: [&str; 1] = ["wallpaperMeanRgb"];
@@ -334,6 +343,14 @@ fn apply_change(
                 let scale: u16 = (*scale)
                     .try_into()
                     .map_err(|_| FlameError::invalid("scale is out of range"))?;
+                // Per-output keys come over the control bus: bound the id and the table so a
+                // stream of distinct ids cannot grow the persisted file without limit.
+                if output.len() > MAX_DYNAMIC_KEY_BYTES
+                    || (settings.per_output_scale.len() >= MAX_PER_OUTPUT_SCALES
+                        && !settings.per_output_scale.contains_key(output))
+                {
+                    return Err(FlameError::invalid("too many per-output scale entries"));
+                }
                 settings.per_output_scale.insert(output.to_owned(), scale);
             }
             None => {
@@ -345,6 +362,13 @@ fn apply_change(
         let action = key.trim_start_matches("hotkey.");
         match value {
             Some(SettingValue::Text(binding)) => {
+                if action.len() > MAX_DYNAMIC_KEY_BYTES
+                    || binding.len() > MAX_HOTKEY_BINDING_BYTES
+                    || (settings.hotkeys.len() >= MAX_HOTKEY_ENTRIES
+                        && !settings.hotkeys.contains_key(action))
+                {
+                    return Err(FlameError::invalid("hotkey entry is too large or too many"));
+                }
                 settings.hotkeys.insert(action.to_owned(), binding.clone());
             }
             None => {
