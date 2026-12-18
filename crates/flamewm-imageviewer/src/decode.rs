@@ -273,8 +273,12 @@ fn declared_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u64, 
             let height = ppm_header_u32(ppm_header_token(bytes, &mut cursor)?)?;
             Some((u64::from(width), u64::from(height)))
         }
-        // SVG has no binary header; its natural size is read by the decoder itself.
-        ImageSourceFormat::Svg => None,
+        // SVG has no binary header; its intrinsic size comes from the parsed tree, with no raster
+        // allocated. The size then feeds the same pixel-bomb and prefetch gates as a raster header,
+        // and a reduced target renders directly at that size instead of at the natural one. A tree
+        // with no intrinsic size stays `None` and takes the natural path.
+        ImageSourceFormat::Svg => flamewm_image_core::header_dimensions(bytes, format)
+            .map(|(width, height)| (u64::from(width), u64::from(height))),
     }
 }
 
