@@ -460,6 +460,7 @@ impl ExplorerApp {
                         }
                     });
                     self.model.new_tab();
+                    self.clear_search(); // search hits belong to the tab that ran it
                     self.scan();
                     if let Some(path) = target {
                         self.navigate(path);

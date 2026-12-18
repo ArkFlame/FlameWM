@@ -202,7 +202,14 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
                     Err(_) => {
                         // No hard links (FAT, some FUSE): the plain rename is all that is left, and it
                         // replaces a file, so re-check right before it and pick a new name if one appeared.
-                        if destination.symlink_metadata().is_ok() && attempts < RESTORE_ATTEMPTS {
+                        // A file created between this check and the rename is still replaced (residual race).
+                        if destination.symlink_metadata().is_ok() {
+                            if attempts >= RESTORE_ATTEMPTS {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    "restore destination keeps appearing",
+                                ));
+                            }
                             attempts += 1;
                             destination = unique_destination(&entry.original);
                             continue;
