@@ -240,12 +240,20 @@ impl ShellLoop {
                             self.clear_network_secret(runtime)?;
                         }
                     }
-                    value if !value.is_empty() => self.network_secret.push_str(value),
+                    // A pasted newline or Tab must not reach the secret submitted to the helper.
+                    value if !value.is_empty() && !value.chars().any(char::is_control) => {
+                        self.network_secret.push_str(value);
+                    }
                     _ => {}
                 }
                 self.project_network_secret(runtime)?;
                 return Ok(());
             }
+        }
+        // While the password card is open, start-menu key presses (Enter launches the first app,
+        // Space fires a session row) must not act on what the user types into the card.
+        if action == "__flamewm.ui.key" && self.surfaces.is_polkit_open() {
+            return Ok(());
         }
         let typed = (is_keyboard && event.action.phase == ActionPhase::Release)
             .then_some(event.action.text.as_deref())
@@ -614,7 +622,7 @@ impl ShellLoop {
                 // Space already activated a highlighted session row on the ui.key Press
                 // path; its typed copy must not also land in the query.
                 " " if self.start_session_row().is_some() => {}
-                value if !value.is_empty() => {
+                value if !value.is_empty() && !value.chars().any(char::is_control) => {
                     self.start_query.push_str(value);
                     self.start_selection.reset();
                     self.start_scroll = 0;
