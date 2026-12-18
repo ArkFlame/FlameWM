@@ -116,6 +116,35 @@ pub fn command_at(filter: &str, position: usize) -> Option<&'static CommandSpec>
         .nth(position)
 }
 
+/// How long a folder-existence answer is reused. `@` mode asks on every paint and key; a stat per
+/// folder each time can block on a stalled mount, and a folder created while the box is open
+/// still shows up within this window.
+const SCOPE_FOLDER_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The entries of [`SCOPE_FOLDERS`] that are directories under `home`, checked at most once per
+/// [`SCOPE_FOLDER_TTL`] for the same `home`.
+fn existing_scope_folders(home: &str) -> Vec<&'static str> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(String, std::time::Instant, Vec<&'static str>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached_home, at, folders)) = cache.as_ref()
+            && cached_home == home
+            && at.elapsed() < SCOPE_FOLDER_TTL
+        {
+            return folders.clone();
+        }
+        let folders: Vec<&'static str> = SCOPE_FOLDERS
+            .into_iter()
+            .filter(|folder| Path::new(home).join(folder).is_dir())
+            .collect();
+        *cache = Some((home.to_owned(), std::time::Instant::now(), folders.clone()));
+        folders
+    })
+}
+
 /// Scope choices for `home` whose label contains every word of `filter`.
 #[must_use]
 pub fn scope_choices(home: &str, filter: &str) -> Vec<Choice> {
@@ -129,13 +158,11 @@ pub fn scope_choices(home: &str, filter: &str) -> Vec<Choice> {
             query: "in:~ ".to_owned(),
         },
     ];
-    for folder in SCOPE_FOLDERS {
-        if Path::new(home).join(folder).is_dir() {
-            all.push(Choice {
-                label: folder.to_owned(),
-                query: format!("in:~/{folder} "),
-            });
-        }
+    for folder in existing_scope_folders(home) {
+        all.push(Choice {
+            label: folder.to_owned(),
+            query: format!("in:~/{folder} "),
+        });
     }
     all.into_iter()
         .filter(|choice| matches_all(&choice.label, filter))
