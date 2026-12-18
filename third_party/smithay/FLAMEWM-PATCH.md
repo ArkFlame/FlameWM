@@ -54,3 +54,17 @@ cap. Unverified: not built or run (static edit). Not covered: the X-to-Wayland d
 (`read_selection_prop`, INCR accumulation) and any idle timer.
 
 Drop this patch when upstream smithay caps or times out outgoing selection transfers.
+
+## Sixth patch: layer-surface geometry bounds (`src/wayland/shell/wlr_layer/handlers.rs`)
+
+Why: `zwlr_layer_surface_v1.set_size`, `set_margin` and `set_exclusive_zone` stored the client's 32-bit values
+verbatim, and `desktop::LayerMap::arrange` (`src/desktop/wayland/layer.rs`, margin, zone and centring math) adds and
+subtracts them in plain `i32`. A margin near `i32::MIN`/`MAX`, or an exclusive zone near `i32::MAX` plus a positive
+margin, overflows: a panic in a debug build, a wrapped (huge or negative) work area in release (the workspace sets no
+`overflow-checks`). `set_size` also turned a `u32` above `i32::MAX` into a negative size that is echoed back
+as a huge configure. The three request handlers now clamp to `MAX_LAYER_EXTENT` (65536 logical px): size at most that,
+margins in `-65536..=65536`, exclusive zone at most that (the `Exclusive`/`Neutral`/`DontCare` split is unchanged).
+A real panel or lock surface is far below 64k px, so no legitimate client is affected. Unverified: not built or run
+(static edit); the flamewm side already clamps the resulting zone (`output_layout.rs:330-355`).
+
+Drop this patch when upstream smithay uses checked/saturating math in `LayerMap::arrange` or bounds the requests.

@@ -20,6 +20,11 @@ use super::{
 
 use super::LAYER_SURFACE_ROLE;
 
+/// FlameWM patch: bound on a client's layer-surface size, margin and exclusive zone. `arrange` adds and
+/// subtracts these in plain `i32`, so unbounded values overflow (a panic in debug builds, a wrapped
+/// work area in release).
+const MAX_LAYER_EXTENT: i32 = 1 << 16;
+
 /*
  * layer_shell
  */
@@ -229,7 +234,12 @@ where
         match request {
             zwlr_layer_surface_v1::Request::SetSize { width, height } => {
                 let _ = with_surface_pending_state(layer_surface, |data| {
-                    data.size = (width as i32, height as i32).into();
+                    // FlameWM patch: bound client geometry so `arrange` cannot overflow `i32`.
+                    data.size = (
+                        width.min(MAX_LAYER_EXTENT as u32) as i32,
+                        height.min(MAX_LAYER_EXTENT as u32) as i32,
+                    )
+                        .into();
                 });
             }
             zwlr_layer_surface_v1::Request::SetAnchor { anchor } => {
@@ -246,7 +256,8 @@ where
             }
             zwlr_layer_surface_v1::Request::SetExclusiveZone { zone } => {
                 let _ = with_surface_pending_state(layer_surface, |data| {
-                    data.exclusive_zone = zone.into();
+                    // FlameWM patch: bound the zone so `zone + margin` cannot overflow `i32`.
+                    data.exclusive_zone = zone.min(MAX_LAYER_EXTENT).into();
                 });
             }
             zwlr_layer_surface_v1::Request::SetMargin {
@@ -256,11 +267,13 @@ where
                 left,
             } => {
                 let _ = with_surface_pending_state(layer_surface, |data| {
+                    // FlameWM patch: bound margins so `arrange` cannot overflow `i32`.
+                    let bound = |value: i32| value.clamp(-MAX_LAYER_EXTENT, MAX_LAYER_EXTENT);
                     data.margin = Margins {
-                        top,
-                        right,
-                        bottom,
-                        left,
+                        top: bound(top),
+                        right: bound(right),
+                        bottom: bound(bottom),
+                        left: bound(left),
                     };
                 });
             }
