@@ -52,3 +52,7 @@ Single post-V37 build only; no pre-V37 binary was built, so there is NO before/a
 | pointer | wait 100.0 (the helper's pointer path did not wake the compositor; scenario not discriminating here) |
 | window-move | wmwayland.dispatch.render 98.4, dispatch.wayland 0.1, control 0.0, flush 0.0, timer 0.0 |
 Largest share is render during window move; PSS (`/proc/PID/smaps_rollup`) not measured this session.
+
+## Real X11 input session (parent, `scripts/x11-session-check`, release `flamewm`, private Xvfb :732, XTEST helper)
+Observed: click window one -> active 0x100000c; click window two -> 0x140000c; click one again -> 0x100000c (focus switches with real pointer clicks). During a 3 s XTEST motion storm (1349 motions) a third xterm was managed in 87 ms (clients 2 -> 3) and the WM stayed alive; no panic/abort in the WM log. This exercises the bounded event drain under load (no before/after, so it shows liveness, not improvement). Idle PSS of the X11 WM via `scripts/measure-idle-smaps` (8 s warmup, Xvfb :97): Pss 7202 kB, Rss 11184 kB, Private_Dirty 2304 kB (single post-V37 build; no baseline). Not exercised: minimize focus handoff (needs the titlebar button geometry), hover focus mode.
+Still open: Wayland client-driven checks (xdg move/resize serial, popups) need a bounded Wayland test client; DRM lock presentation needs a seat/VM.

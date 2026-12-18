@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Isolated real X11 session check: private Xvfb :732 + HOME/XDG, release flamewm, XTEST input (scripts/perf/build-input-helper).
+# Verifies click-to-focus switching and that a new window is managed during a pointer-motion storm. Usage: FLAMEWM_BIN=... scripts/x11-session-check
+set -u
+R=${X11_CHECK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/flamewm-x11-check.XXXXXX")}
+H=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)/perf/.build/xinject_drag
+export HOME=$R/home2 XDG_CONFIG_HOME=$R/home2/.config XDG_CACHE_HOME=$R/home2/.cache XDG_DATA_HOME=$R/home2/.local/share XDG_RUNTIME_DIR=$R/run2 FLAMEWM_CONFIG_DIR=$R/home2/.config/flamewm
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+Xvfb :732 -screen 0 1280x800x24 >$R/xvfb2.log 2>&1 & XV=$!
+export DISPLAY=:732
+for i in $(seq 1 50); do xdpyinfo >/dev/null 2>&1 && break; read -r -t 0.1 <> <(:) || :; done
+${FLAMEWM_BIN:?set FLAMEWM_BIN to the release flamewm} >$R/wm2.log 2>&1 & WM=$!
+w() { read -r -t "$1" <> <(:) || :; }
+w 2
+n() { xprop -root _NET_CLIENT_LIST | grep -o '0x[0-9a-f]*' | wc -l; }
+act() { xprop -root _NET_ACTIVE_WINDOW | grep -o '0x[0-9a-f]*' | head -n1; }
+xterm -geometry 40x10+50+100 -T one -e sleep 90 & T1=$!
+for i in $(seq 1 40); do [[ $(n) -ge 1 ]] && break; w 0.1; done
+xterm -geometry 40x10+700+100 -T two -e sleep 90 & T2=$!
+for i in $(seq 1 40); do [[ $(n) -ge 2 ]] && break; w 0.1; done
+w 0.5
+echo "A active(after 2nd map): $(act)"
+"$H" click 200 150 1 >/dev/null 2>&1; w 0.5; a1=$(act)
+"$H" click 850 150 1 >/dev/null 2>&1; w 0.5; a2=$(act)
+"$H" click 200 150 1 >/dev/null 2>&1; w 0.5; a3=$(act)
+echo "click window one -> $a1 ; click window two -> $a2 ; click one again -> $a3 ; focus-switches=$([[ $a1 != $a2 && $a1 == $a3 ]] && echo yes || echo NO)"
+# motion storm for 3 s while mapping a third window: must still be managed promptly
+"$H" marquee 0 0 1270 790 3000 2 >$R/storm.out 2>&1 & ST=$!
+w 0.5
+t0=$(date +%s%N); xterm -geometry 30x5+300+400 -T three -e sleep 90 & T3=$!
+for i in $(seq 1 100); do [[ $(n) -ge 3 ]] && break; w 0.05; done
+t1=$(date +%s%N); echo "third window managed during motion storm after $(( (t1-t0)/1000000 )) ms, clients=$(n)"
+wait $ST 2>/dev/null; tail -n2 $R/storm.out | cut -c1-120
+kill -0 $WM 2>/dev/null && echo "wm alive" || echo "wm DEAD"
+kill $T1 $T2 $T3 $WM $XV 2>/dev/null; wait 2>/dev/null
+command grep -i -E 'panic|abort|error' $R/wm2.log | head -n3 | cut -c1-140
