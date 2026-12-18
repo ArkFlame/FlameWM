@@ -68,6 +68,11 @@ pub const MAX_QUEUED_EVENTS: usize = 16;
 /// Most `BeginAuthentication` calls that may wait on a prompt at once. Calls past this are refused
 /// with `LimitsExceeded` before any prompt is shown.
 pub const MAX_PENDING_REQUESTS: usize = MAX_QUEUED_EVENTS;
+/// Display bounds for the prompt text: the message, and the detail rows a `CheckAuthorization`
+/// caller supplies. Real prompts carry a sentence and a handful of short rows.
+const MAX_MESSAGE_CHARS: usize = 1024;
+const MAX_DETAIL_PAIRS: usize = 32;
+const MAX_DETAIL_CHARS: usize = 512;
 
 /// Typed event the shell drains from `PolkitEventQueue` and turns into UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,7 +350,10 @@ pub fn parse_begin(items: &[MessageItem]) -> FlameResult<BeginRequest> {
     };
     Ok(BeginRequest {
         action_id: text(action).ok_or_else(|| invalid("action_id is not a string"))?,
-        message: text(message).ok_or_else(|| invalid("message is not a string"))?,
+        message: cap_chars(
+            text(message).ok_or_else(|| invalid("message is not a string"))?,
+            MAX_MESSAGE_CHARS,
+        ),
         icon_name: text(icon).ok_or_else(|| invalid("icon_name is not a string"))?,
         details: string_pairs(details)?,
         cookie,
@@ -441,13 +449,24 @@ fn string_pairs(item: &MessageItem) -> FlameResult<Vec<(String, String)>> {
     let MessageItem::Dict(dict) = item else {
         return Err(invalid("details is not a dict"));
     };
+    // The caller of `CheckAuthorization` fills `details`, so any process can make polkit forward
+    // its text here; the dialog shows every row, so bound the count and each row's length.
     dict.iter()
+        .take(MAX_DETAIL_PAIRS)
         .map(|(k, v)| {
             let key = text(k).ok_or_else(|| invalid("detail key is not a string"))?;
             let value = text(v).ok_or_else(|| invalid("detail value is not a string"))?;
-            Ok((key, value))
+            Ok((cap_chars(key, MAX_DETAIL_CHARS), cap_chars(value, MAX_DETAIL_CHARS)))
         })
         .collect()
+}
+
+/// Cuts `value` to at most `max` characters, on a character boundary.
+fn cap_chars(mut value: String, max: usize) -> String {
+    if let Some((end, _)) = value.char_indices().nth(max) {
+        value.truncate(end);
+    }
+    value
 }
 
 fn dict_value<'a>(dict: &'a MessageItemDict, key: &str) -> Option<&'a MessageItem> {
