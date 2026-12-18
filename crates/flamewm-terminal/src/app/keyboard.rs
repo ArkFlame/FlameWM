@@ -160,10 +160,14 @@ impl App {
     /// anything the frame shows changed; a focus change with no menu, rename or find bar open needs no repaint.
     pub fn focus_lost(&mut self) -> bool {
         let grid = (self.cols, self.grid_rows);
+        // A drag's release may go to another window: stop its 60/s edge auto-scroll now, keeping the
+        // selection anchor so a later release still ends the drag normally.
+        self.drag_scroll = None;
         let mut dropped = self.menu.take().is_some();
         dropped |= self.rename.take().is_some();
         for tab in &mut self.tabs {
             for pane in tab.root.leaves_mut() {
+                pane.drag_pointer = None;
                 dropped |= pane.search.take().is_some();
             }
         }
