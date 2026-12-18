@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -34,6 +34,12 @@ struct App {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     pending_serial: Option<u32>,
     drawn: bool,
+    seat: Option<wl_seat::WlSeat>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    /// `FLAMEWM_TEST_MOVE`: `press` sends `xdg_toplevel.move` with the real button serial on the
+    /// first press; `bogus` sends it with a serial that was never issued; `unprompted` sends it at
+    /// startup with no press behind it.
+    move_mode: Option<String>,
     closed: bool,
 }
 
@@ -57,6 +63,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
                 _ => {}
             }
@@ -202,6 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _registry = conn.display().get_registry(&qh, ());
     let mut app = App {
         configure_log: std::env::var_os("FLAMEWM_TEST_CONFIGURE_LOG").map(PathBuf::from),
+        move_mode: std::env::var("FLAMEWM_TEST_MOVE").ok(),
         ..App::default()
     };
     queue.roundtrip(&mut app)?;
@@ -212,6 +220,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let surface = compositor.create_surface(&qh, ());
     let xdg = base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
+    app.toplevel = Some(toplevel.clone());
+    if app.move_mode.as_deref() == Some("unprompted")
+        && let Some(seat) = app.seat.as_ref()
+    {
+        toplevel._move(seat, 1);
+        eprintln!("test-client: sent unprompted xdg_toplevel.move serial=1");
+    }
     toplevel.set_title(
         std::env::var("FLAMEWM_TEST_TITLE").unwrap_or_else(|_| "FlameWM test client".into()),
     );
@@ -297,4 +312,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("flame-test: done closed={}", app.closed);
     Ok(())
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for App {
+    fn event(
+        _: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: wayland_client::WEnum::Value(caps),
+        } = event
+            && caps.contains(wl_seat::Capability::Pointer)
+        {
+            seat.get_pointer(qh, ());
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            eprintln!("test-client: button press serial={serial}");
+            let sent = match state.move_mode.as_deref() {
+                Some("press") => Some(serial),
+                Some("bogus") => Some(serial.wrapping_add(1000)),
+                _ => None,
+            };
+            if let (Some(sent), Some(toplevel), Some(seat)) =
+                (sent, state.toplevel.as_ref(), state.seat.as_ref())
+            {
+                toplevel._move(seat, sent);
+                eprintln!(
+                    "test-client: sent xdg_toplevel.move serial={sent} mode={:?}",
+                    state.move_mode
+                );
+            }
+        }
+    }
 }

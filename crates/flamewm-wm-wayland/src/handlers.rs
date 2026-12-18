@@ -1094,6 +1094,7 @@ impl XdgShellHandler for State {
         // live button press behind the request must not start an interactive grab. Only the single
         // seat is used, so the `WlSeat` argument needs no lookup.
         if !self.client_grab_allowed(surface.wl_surface(), serial) {
+            eprintln!("flamewm-wayland: xdg move refused: no live press serial for this window");
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
@@ -1122,9 +1123,11 @@ impl XdgShellHandler for State {
         // and the drag is owned by one code path rather than a second implementation. The serial
         // must name the live press on this window, exactly as for `move_request`.
         if !self.client_grab_allowed(surface.wl_surface(), serial) {
+            eprintln!("flamewm-wayland: xdg resize refused: no live press serial for this window");
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
+            eprintln!("flamewm-wayland: xdg resize refused: no live press serial for this window");
             return;
         };
         let Some(edge) = model_edges(edges) else {

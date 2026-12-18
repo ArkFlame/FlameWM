@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Isolated nested-Wayland interaction check: private Xvfb, release flamewm-wayland (winit backend),
+# the repo's xdg test client and the XTEST helper (scripts/perf/build-input-helper). Never touches the
+# host display or profile. Verifies xdg_toplevel.move serial gating: an unprompted or bogus serial is
+# refused (compositor logs it, no grab), the real press serial is accepted (no refusal logged).
+# Usage: FLAMEWM_BIN_DIR=<release dir with flamewm-wayland> FLAMEWM_TEST_CLIENT=<test_client example> scripts/wayland-session-check
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+COMP="${FLAMEWM_BIN_DIR:?set FLAMEWM_BIN_DIR}/flamewm-wayland"
+CLIENT="${FLAMEWM_TEST_CLIENT:?set FLAMEWM_TEST_CLIENT}"
+H="$HERE/perf/.build/xinject_drag"
+R="$(mktemp -d "${TMPDIR:-/tmp}/fwl.XXXXXX")"
+w() { read -r -t "$1" <> <(:) || :; }
+fail=0
+run_mode() { # mode expect(refused|accepted|none)
+  local mode="$1" expect="$2" sock="wl-chk-$$-$1"
+  rm -rf "$R/rt" "$R/home"; mkdir -p "$R/rt" "$R/home"; chmod 700 "$R/rt"
+  Xvfb :733 -screen 0 1280x800x24 >"$R/xvfb.log" 2>&1 & local xv=$!
+  export DISPLAY=:733
+  for _ in $(seq 1 50); do xdpyinfo >/dev/null 2>&1 && break; w 0.1; done
+  env -u WAYLAND_DISPLAY HOME="$R/home" XDG_RUNTIME_DIR="$R/rt" XDG_CONFIG_HOME="$R/home/.config" \
+    XDG_CACHE_HOME="$R/home/.cache" XDG_DATA_HOME="$R/home/.local/share" FLAMEWM_CONFIG_DIR="$R/home/.config" \
+    FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET="$sock" FLAMEWM_WAYLAND_AUTOSTART='' \
+    timeout 40 "$COMP" >"$R/comp-$mode.log" 2>&1 & local cp=$!
+  for _ in $(seq 1 80); do [[ -S "$R/rt/$sock" ]] && break; w 0.1; done
+  env -u DISPLAY WAYLAND_DISPLAY="$sock" XDG_RUNTIME_DIR="$R/rt" FLAMEWM_TEST_MOVE="$mode" FLAMEWM_TEST_HOLD_MS=9000 \
+    "$CLIENT" >"$R/client-$mode.log" 2>&1 & local cl=$!
+  w 2
+  # Click across the nested output so a press lands on the client wherever it was placed.
+  for xy in "200 150" "300 200" "400 250" "250 300" "600 300"; do "$H" click $xy 1 >/dev/null 2>&1; w 0.3; done
+  w 1
+  local refused presses sent
+  refused=$(grep -c 'xdg move refused' "$R/comp-$mode.log")
+  presses=$(grep -c 'button press' "$R/client-$mode.log")
+  sent=$(grep -c 'sent .*xdg_toplevel.move' "$R/client-$mode.log")
+  echo "mode=$mode client_presses=$presses move_requests_sent=$sent compositor_refusals=$refused comp_alive=$(kill -0 $cp 2>/dev/null && echo yes || echo NO)"
+  case "$expect" in
+    refused) [[ $sent -ge 1 && $refused -ge 1 ]] || { echo "FAIL $mode: expected sent>=1 and refusals>=1"; fail=1; } ;;
+    accepted) [[ $sent -ge 1 && $refused -eq 0 ]] || { echo "FAIL $mode: expected sent>=1 and refusals==0"; fail=1; } ;;
+  esac
+  kill $cl $cp $xv 2>/dev/null; wait 2>/dev/null
+}
+run_mode unprompted refused
+run_mode bogus refused
+run_mode press accepted
+echo "artifacts: $R"
+exit $fail
