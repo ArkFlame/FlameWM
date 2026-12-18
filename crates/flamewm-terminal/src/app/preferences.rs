@@ -167,7 +167,9 @@ impl App {
         if let Some(parent) = self.config_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&self.config_path, self.config.to_toml());
+        // Temp file, fsync and rename: a crash or full disk keeps the previous settings.
+        let _ =
+            flamewm_api::safe_config::atomic_write_text(&self.config_path, &self.config.to_toml());
     }
 }
 

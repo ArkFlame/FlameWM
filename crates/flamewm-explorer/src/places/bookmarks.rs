@@ -136,11 +136,16 @@ pub fn save_bookmarks(file: &Path, items: &[Bookmark]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("bookmarks path has no parent"))?;
     fs::create_dir_all(parent)?;
-    let temp = parent.join(".bookmarks.flamewm-tmp");
-    {
+    // Per-process name: two Explorer windows must not truncate each other's temp file.
+    let temp = parent.join(format!(".bookmarks.flamewm-tmp{}", std::process::id()));
+    let written = (|| -> io::Result<()> {
         let mut out = fs::File::create(&temp)?;
         out.write_all(render_bookmarks(items).as_bytes())?;
         out.sync_all()?;
+        fs::rename(&temp, file)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(&temp, file)
+    written
 }
