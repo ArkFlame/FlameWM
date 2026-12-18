@@ -53,9 +53,11 @@ impl App {
             self.shortcut(shortcut);
             return;
         }
-        if self
-            .focused_pane()
-            .is_some_and(|pane| pane.search.is_some())
+        // The find bar is painted only in the terminal view; under Settings its keys must reach Settings.
+        if !matches!(self.view, View::Settings(_))
+            && self
+                .focused_pane()
+                .is_some_and(|pane| pane.search.is_some())
         {
             self.find_key(event);
             return;
