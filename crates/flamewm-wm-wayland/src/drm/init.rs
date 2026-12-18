@@ -27,7 +27,7 @@ pub(super) fn init_backend(
 ) -> Result<DrmHandle, Box<dyn Error>> {
     // 1. logind session: open, activate, wait for `Active`.
     let step = Instant::now();
-    let session = match LogindSession::new() {
+    let (session, seat_backend) = match LogindSession::open_seat() {
         Ok(session) => session,
         Err(error) => {
             stage_line(
@@ -42,7 +42,7 @@ pub(super) fn init_backend(
     stage_line(
         Stage::Seat,
         StageStatus::Ok,
-        &format!("logind_control elapsed_{}ms", timing.session_ms),
+        &format!("{seat_backend}_control elapsed_{}ms", timing.session_ms),
     );
     // Taking DRM master on an inactive session blanks a VT that belongs to the greeter, so no GPU is
     // opened until the session is active. The session is ours (`LogindSession::new` refuses foreign

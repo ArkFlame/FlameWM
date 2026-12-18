@@ -69,6 +69,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "drm")]
 use crate::drm::acquire;
 #[cfg(feature = "drm")]
+mod seatd;
+#[cfg(feature = "drm")]
 mod system;
 #[cfg(test)]
 mod tests;
@@ -256,6 +258,16 @@ impl LogindError {
 
     fn rejected(reason: &str, message: String) -> Self {
         Self::plain(format!("reason={reason}: {message}"))
+    }
+
+    /// Whether this failure means login1 could not be reached or has no session for us, as opposed
+    /// to logind answering and refusing the session.
+    #[cfg(feature = "drm")]
+    fn login1_unavailable(&self) -> bool {
+        match self.text.strip_prefix("reason=") {
+            None => true,
+            Some(rest) => rest.split(':').next().map(str::trim) == Some("no-session"),
+        }
     }
 
     /// The validated rejection reason (`greeter`, `inactive`, `wrong-seat`, `no-session`) when this
@@ -815,6 +827,38 @@ impl LogindSession {
             Ok(Rc::new(system::SystemBus::connect()?) as Rc<dyn Bus>)
         }));
         Ok(session)
+    }
+
+    /// Opens the seat over libseat (seatd), for systems without `org.freedesktop.login1`.
+    #[cfg(feature = "drm")]
+    pub fn new_seatd() -> Result<Self, LogindError> {
+        let bus: Rc<dyn Bus> = Rc::new(seatd::SeatdBus::connect()?);
+        Self::open_with_bus(bus, None, None)
+    }
+
+    /// Picks the seat backend: `FLAMEWM_SEAT=logind|seatd` forces one, otherwise logind first and
+    /// libseat only when login1 itself is unavailable. A session logind *rejected* (greeter, foreign
+    /// seat, still inactive) stays a failure: a second broker must not override a refusal.
+    /// Returns the session and the backend name for the startup line.
+    #[cfg(feature = "drm")]
+    pub fn open_seat() -> Result<(Self, &'static str), LogindError> {
+        match std::env::var("FLAMEWM_SEAT").ok().as_deref() {
+            Some("logind") => return Self::new().map(|session| (session, "logind")),
+            Some("seatd" | "libseat") => {
+                return Self::new_seatd().map(|session| (session, "seatd"));
+            }
+            _ => {}
+        }
+        match Self::new() {
+            Ok(session) => Ok((session, "logind")),
+            Err(error) if error.login1_unavailable() => {
+                eprintln!(
+                    "flamewm-wayland: logind unavailable ({error}); trying seatd detail=seat_fallback"
+                );
+                Self::new_seatd().map(|session| (session, "seatd"))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Session discovery, validation, `TakeControl`, activation and signal subscription over any

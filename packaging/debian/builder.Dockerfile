@@ -5,7 +5,7 @@ ARG DEBIAN_IMAGE=ubuntu:22.04
 FROM ${DEBIAN_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git python3 python3.11 python3-pip dpkg-dev fakeroot xz-utils zip tar gzip file binutils \
-    libinput-dev libgbm-dev libdrm-dev libudev-dev libx11-dev libdbus-1-dev libpulse-dev libxkbcommon-dev libxft-dev libfontconfig1-dev libegl1-mesa-dev libgles2-mesa-dev libpam0g-dev libxi-dev libssl-dev libwayland-dev xwayland \
+    libinput-dev libseat-dev libsystemd-dev libgbm-dev libdrm-dev libudev-dev libx11-dev libdbus-1-dev libpulse-dev libxkbcommon-dev libxft-dev libfontconfig1-dev libegl1-mesa-dev libgles2-mesa-dev libpam0g-dev libxi-dev libssl-dev libwayland-dev xwayland \
  && ln -sf /usr/bin/python3.11 /usr/bin/python3 \
  && rm -rf /var/lib/apt/lists/*
 # Must satisfy the workspace `rust-version` in Cargo.toml (1.89); cargo refuses to

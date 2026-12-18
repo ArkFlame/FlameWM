@@ -54,6 +54,9 @@ tracing = "0.1"
 xcursor = "0.3"
 rustix = { workspace = true, features = ["event", "process"] }
 dbus = { workspace = true, optional = true }
+# seatd/libseat seat backend for systems without systemd-logind (antiX, Alpine, Void). Links the
+# distribution's libseat1; the logind backend stays the first choice when login1 answers.
+libseat = { version = "0.2.3", default-features = false, optional = true }
 # Feature-minimal by audit: backend_winit (nested backend in main.rs), backend_egl +
 # renderer_glow (GlowRenderer in drm/mod.rs and clip.rs), wayland_frontend (reexported
 # wayland-server dispatch in lock_global.rs), desktop (PopupManager and layer_map_for_output in
@@ -76,7 +79,7 @@ fontdue.workspace = true
 [features]
 # Real-hardware tty backend (logind session over D-Bus, udev, DRM/KMS, GBM, libinput). Needs the libinput,
 # libgbm and libdrm development files at build time only; selected at runtime with FLAMEWM_WAYLAND_BACKEND=drm.
-# No libseat: the session comes from systemd-logind, so the binary links only desktop-stock libraries.
+# The seat comes from systemd-logind when login1 answers, otherwise from seatd through libseat (libseat1).
 multi-gpu = ["drm", "smithay/renderer_multi"]
 drm = [
     "dep:dbus",
@@ -85,6 +88,7 @@ drm = [
     "smithay/backend_libinput",
     "smithay/backend_session",
     "smithay/backend_udev",
+    "dep:libseat",
 ]
 
 [dev-dependencies]

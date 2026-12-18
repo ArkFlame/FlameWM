@@ -13,9 +13,9 @@ set -eu
 REPO=https://github.com/ArkFlame/FlameWM
 API=https://api.github.com/repos/ArkFlame/FlameWM
 OS_RELEASE=${FLAMEWM_OS_RELEASE:-/etc/os-release}
-ARCH_DEPS='base-devel git rustup pkgconf python libx11 libxi libxft libxrender libxext libxcursor libxcomposite fontconfig dbus libpulse pam libinput libdrm mesa libglvnd systemd-libs libxkbcommon wayland xorg-xwayland'
-APT_DEPS='build-essential pkg-config python3 git curl ca-certificates libx11-dev libxi-dev libxft-dev libxrender-dev libxext-dev libxcursor-dev libxcomposite-dev libfontconfig-dev libdbus-1-dev libpam0g-dev libpulse-dev libinput-dev libdrm-dev libgbm-dev libudev-dev libegl-dev libgles-dev libxkbcommon-dev libwayland-dev xwayland'
-DNF_DEPS='gcc gcc-c++ make pkgconf-pkg-config python3 git curl ca-certificates libX11-devel libXi-devel libXft-devel libXrender-devel libXext-devel libXcursor-devel libXcomposite-devel fontconfig-devel dbus-devel pam-devel pulseaudio-libs-devel libinput-devel libdrm-devel mesa-libgbm-devel systemd-devel mesa-libEGL-devel mesa-libGLES-devel libxkbcommon-devel wayland-devel xorg-x11-server-Xwayland'
+ARCH_DEPS='base-devel git rustup pkgconf python libx11 libxi libxft libxrender libxext libxcursor libxcomposite fontconfig dbus libpulse pam libinput seatd libdrm mesa libglvnd systemd-libs libxkbcommon wayland xorg-xwayland'
+APT_DEPS='build-essential pkg-config python3 git curl ca-certificates libseat-dev libsystemd-dev libx11-dev libxi-dev libxft-dev libxrender-dev libxext-dev libxcursor-dev libxcomposite-dev libfontconfig-dev libdbus-1-dev libpam0g-dev libpulse-dev libinput-dev libdrm-dev libgbm-dev libudev-dev libegl-dev libgles-dev libxkbcommon-dev libwayland-dev xwayland'
+DNF_DEPS='gcc gcc-c++ make pkgconf-pkg-config python3 git curl ca-certificates libseat-devel libX11-devel libXi-devel libXft-devel libXrender-devel libXext-devel libXcursor-devel libXcomposite-devel fontconfig-devel dbus-devel pam-devel pulseaudio-libs-devel libinput-devel libdrm-devel mesa-libgbm-devel systemd-devel mesa-libEGL-devel mesa-libGLES-devel libxkbcommon-devel wayland-devel xorg-x11-server-Xwayland'
 
 PREFIX=
 REF=
