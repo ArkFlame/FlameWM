@@ -308,6 +308,43 @@ pub fn set_background<V: UiDocumentAccess>(
     view.image_rgba8(BACKGROUND_ID, image)
 }
 
+/// A wallpaper a lock surface keeps to restore after the Ribbons screensaver. It is held by
+/// handle, so installing it in the document shares the one allocation instead of copying it.
+#[derive(Clone)]
+pub struct SharedBackground {
+    source: String,
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+}
+
+impl From<RuntimeImage> for SharedBackground {
+    /// Moves the pixels into the handle; no copy.
+    fn from(image: RuntimeImage) -> Self {
+        Self {
+            source: image.source,
+            width: image.width,
+            height: image.height,
+            pixels: Arc::new(image.pixels),
+        }
+    }
+}
+
+/// Installs a [`SharedBackground`] by handle, with no pixel copy. A wallpaper change always
+/// redraws, so the fresh variant's skipped pixel compare costs nothing.
+pub fn set_background_base<V: UiDocumentAccess>(
+    view: &mut V,
+    base: &SharedBackground,
+) -> Result<(), String> {
+    view.image_rgba8_fresh_shared(
+        BACKGROUND_ID,
+        base.source.clone(),
+        base.width,
+        base.height,
+        Arc::clone(&base.pixels),
+    )
+}
+
 /// Replaces the background with a Ribbons frame by shared handle: the document keeps the pooled
 /// allocation and makes no pixel copy (the trait's `image_rgba8_fresh_shared` is overridden by the
 /// document access macro). Each Ribbons frame is a fresh `Arc`, so the fresh variant treats it as a

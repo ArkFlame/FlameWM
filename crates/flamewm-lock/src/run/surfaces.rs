@@ -138,7 +138,7 @@ impl LockLoop {
             return false;
         }
         fallback.rect = root;
-        fallback.base_background = background;
+        fallback.base_background = background.into();
         self.root = root;
         self.shown = None;
         self.shown_power = None;

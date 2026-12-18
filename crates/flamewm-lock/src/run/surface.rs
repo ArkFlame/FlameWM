@@ -79,9 +79,11 @@ pub(super) fn restore_surface_backgrounds(
     fallback: Option<&LockSurface>,
 ) -> Result<(), String> {
     for surface in surfaces.iter().chain(fallback) {
-        let base = surface.base_background.clone();
+        let base = &surface.base_background;
         runtime
-            .with_document(surface.handle, |view| document::set_background(view, base))
+            .with_document(surface.handle, |view| {
+                document::set_background_base(view, base)
+            })
             .map_err(|error| format!("restore lock background: {error:?}"))?;
     }
     Ok(())
@@ -120,7 +122,7 @@ pub(super) fn create_lock_surface_cheap(
     Ok(LockSurface {
         handle,
         rect,
-        base_background: background,
+        base_background: background.into(),
     })
 }
 
@@ -150,6 +152,6 @@ pub(super) fn create_lock_surface(
     Ok(LockSurface {
         handle,
         rect,
-        base_background: background,
+        base_background: background.into(),
     })
 }

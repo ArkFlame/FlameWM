@@ -110,7 +110,7 @@ pub fn run_screensaver_preview(settings: &LockSettings, username: &str) -> Resul
 struct LockSurface {
     handle: SurfaceHandle,
     rect: Rect,
-    base_background: RuntimeImage,
+    base_background: document::SharedBackground,
 }
 
 fn lock_on(
