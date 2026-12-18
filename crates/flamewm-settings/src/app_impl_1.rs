@@ -1910,7 +1910,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.start_session_preview_async(SessionAction::ScreensaverPreview)?;
             }
             SettingsAction::IntegerSelect { key, value } => {
-                self.flush_drag_writes()?;
                 self.client
                     .apply_setting(key, SettingValue::Integer(value))
                     .map_err(control_error)?;

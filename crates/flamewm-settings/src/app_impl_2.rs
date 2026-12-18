@@ -664,7 +664,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         minimum: i64,
         maximum: i64,
     ) -> Result<(), String> {
-        self.flush_drag_writes()?;
         let current = self.integer_setting(key)?;
         let next = (current + delta).clamp(minimum, maximum);
         let value = stepped_setting(self.setting_value(key), next)?;
@@ -672,7 +671,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn set_taskbar_size(&mut self, direction: i8) -> Result<(), String> {
-        self.flush_drag_writes()?;
         let height = self.integer_setting("taskbarHeight")?;
         let sizes = [34_i64, 44, 52, 64, 72];
         self.client
