@@ -54,3 +54,19 @@ pub(crate) fn is_modifier_key(key: &str) -> bool {
             | "meta_r"
     )
 }
+
+impl<T: ControlTransport> SettingsApplication<T> {
+    /// Ends an armed hotkey capture when the window loses focus. The capture lease empties every
+    /// global shortcut grab, so a capture left armed after an alt-tab would keep them all dead.
+    pub(crate) fn abandon_hotkey_capture(
+        &mut self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if !self.hotkey_armed {
+            return Ok(());
+        }
+        self.client.cancel_hotkey_capture().map_err(control_error)?;
+        self.hotkey_armed = false;
+        self.settle(document)
+    }
+}
