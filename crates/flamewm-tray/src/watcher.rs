@@ -436,8 +436,8 @@ impl WatcherState {
                 }
             }
             Some(Pending::Layout(key)) => {
-                let items = message.get_items();
-                let reply = layout_reply(&items).map_or(LayoutReply::Failed, LayoutReply::Menu);
+                let reply = layout_from_wire(message)
+                    .map_or(LayoutReply::Failed, LayoutReply::Menu);
                 self.layouts.insert(key, reply);
             }
             None => {}
@@ -633,7 +633,61 @@ impl Pending {
     }
 }
 
-/// Decodes a `GetLayout` reply `(u revision, (ia{sv}av) root)`.
+/// Decodes a `GetLayout` reply `(u revision, (ia{sv}av) root)` straight from the wire. The depth
+/// and node limits apply while walking, so a hostile wide tree stops at the budget instead of being
+/// fully materialised as `MessageItem`s first. Returns `None` for any other reply shape.
+fn layout_from_wire(message: &Message) -> Option<MenuNode> {
+    let mut args = message.iter_init();
+    if !matches!(args.arg_type(), ArgType::UInt32) {
+        return None;
+    }
+    args.next();
+    if !matches!(args.arg_type(), ArgType::Struct | ArgType::Variant) {
+        return None;
+    }
+    let mut budget = MAX_LAYOUT_NODES;
+    let node = menu_node_from_wire(&mut args, 0, &mut budget)?;
+    // The reply is exactly the revision and one root.
+    args.next();
+    matches!(args.arg_type(), ArgType::Invalid).then_some(node)
+}
+
+/// Wire form of [`menu_node`]: `it` is positioned at one node (a struct, or a variant holding it).
+fn menu_node_from_wire(it: &mut Iter<'_>, depth: usize, budget: &mut usize) -> Option<MenuNode> {
+    if depth > MAX_LAYOUT_WIRE_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let mut fields = if matches!(it.arg_type(), ArgType::Variant) {
+        it.recurse(ArgType::Variant)?.recurse(ArgType::Struct)?
+    } else {
+        it.recurse(ArgType::Struct)?
+    };
+    let id = fields.read::<i32>().ok()?;
+    let props = fields.get::<MessageItem>()?;
+    fields.next();
+    let mut children = Vec::new();
+    let mut array = match fields.arg_type() {
+        ArgType::Array => fields.recurse(ArgType::Array),
+        ArgType::Variant => fields.recurse(ArgType::Variant)?.recurse(ArgType::Array),
+        _ => None,
+    };
+    if let Some(array) = array.as_mut() {
+        while !matches!(array.arg_type(), ArgType::Invalid) {
+            children.push(menu_node_from_wire(array, depth + 1, budget)?);
+            array.next();
+        }
+    }
+    Some(MenuNode {
+        id,
+        props: menu_props(&props),
+        children,
+    })
+}
+
+/// Entry-level reference for [`layout_from_wire`]: the same decode over already decoded items
+/// (tests build replies this way).
+#[cfg(test)]
 fn layout_reply(items: &[MessageItem]) -> Option<MenuNode> {
     let [MessageItem::UInt32(_), root] = items else {
         return None;
@@ -644,6 +698,7 @@ fn layout_reply(items: &[MessageItem]) -> Option<MenuNode> {
 
 /// Decodes one dbusmenu node. `budget` is the remaining node count for the whole reply, so a
 /// hostile wide tree is refused as a whole instead of allocating without limit.
+#[cfg(test)]
 fn menu_node(item: &MessageItem, depth: usize, budget: &mut usize) -> Option<MenuNode> {
     if depth > MAX_LAYOUT_WIRE_DEPTH {
         return None;
