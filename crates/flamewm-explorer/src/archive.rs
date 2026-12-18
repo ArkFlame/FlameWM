@@ -215,7 +215,10 @@ pub fn extract_here(
                 let dest = extract_here_destination(archive, &dir, top);
                 if dest == dir {
                     let stage = staging_folder(&dir);
-                    staging = Some(stage.clone());
+                    // Only a folder this job created is ever removed again; if the claim failed
+                    // the archiver reports the real error and nothing is cleaned up.
+                    let claimed = std::fs::create_dir(&stage).is_ok();
+                    staging = claimed.then(|| stage.clone());
                     stage
                 } else {
                     dest
@@ -264,7 +267,12 @@ fn publish_staged(stage: &Path, dir: &Path) -> std::io::Result<()> {
                 Ok(()) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
                 // No RENAME_NOREPLACE on this filesystem: publish only onto a free name.
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) =>
+                {
                     if to.symlink_metadata().is_err() {
                         std::fs::rename(&from, &to)?;
                         break;
