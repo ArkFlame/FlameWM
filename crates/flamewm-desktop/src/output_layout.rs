@@ -182,8 +182,8 @@ pub(super) fn pointer_on_output(state: &DesktopState, x: f32, y: f32) -> (Output
 pub(super) fn pointer_point_for_grid(point: Point, grid: GridConfig) -> Point {
     let bounds = grid.work_area;
     Point::new(
-        point.x.clamp(bounds.x, bounds.right().saturating_sub(1)),
-        point.y.clamp(bounds.y, bounds.bottom().saturating_sub(1)),
+        point.x.clamp(bounds.x, bounds.right().saturating_sub(1).max(bounds.x)),
+        point.y.clamp(bounds.y, bounds.bottom().saturating_sub(1).max(bounds.y)),
     )
 }
 

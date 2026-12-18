@@ -141,7 +141,10 @@ impl DesktopModel {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let id = path.to_string_lossy().into_owned();
-            let kind = classify(&entry)?;
+            // An entry that vanished between readdir and lstat must not abort the whole rescan.
+            let Ok(kind) = classify(&entry) else {
+                continue;
+            };
             let position = if let Some(mut position) = self.positions.get(&path).cloned() {
                 position.output = migrated_output(&position.output, default_output);
                 if let Some(grid) = grids.get(&position.output) {
