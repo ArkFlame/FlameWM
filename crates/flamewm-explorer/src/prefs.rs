@@ -101,6 +101,9 @@ pub fn render_with_recent(prefs: &Prefs, recent: &[String]) -> String {
 const BLAST_RADIUS: &str =
     "explorer view preferences and recent remote locations reset to defaults";
 
+/// Longest recent remote location written to `explorer.toml`.
+const MAX_RECENT_URL_BYTES: usize = 2048;
+
 fn prefs_path(dir: &Path) -> PathBuf {
     dir.join("explorer.toml")
 }
@@ -118,7 +121,15 @@ pub fn load_recent(dir: &Path) -> Vec<String> {
 pub fn save_recent(dir: &Path, recent: &[String]) -> io::Result<()> {
     quarantine_before_save(&prefs_path(dir), |_| true)?;
     let prefs = load(dir);
-    write_atomic(dir, &render_with_recent(&prefs, recent))
+    // The file is read back through a 256 KiB bound and quarantined above it, which would also
+    // reset the view preferences: keep at most `RECENT_LIMIT` locations of a sane length.
+    let kept: Vec<String> = recent
+        .iter()
+        .filter(|url| url.len() <= MAX_RECENT_URL_BYTES)
+        .take(crate::remote::RECENT_LIMIT)
+        .cloned()
+        .collect();
+    write_atomic(dir, &render_with_recent(&prefs, &kept))
 }
 
 #[must_use]
