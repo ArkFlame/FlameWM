@@ -102,6 +102,21 @@ pub(crate) mod wlr_output_power {
             }
         }
 
+        /// Output unplugged: tells every object bound to it that it failed and forgets them, so a
+        /// stale object cannot drive a different monitor that reuses the connector name. A later
+        /// `set_mode` on it finds no output and answers `failed`.
+        pub fn forget(&mut self, output: &str) {
+            self.live.retain(|(name, obj)| {
+                if name.as_str() != output {
+                    return obj.is_alive();
+                }
+                if obj.is_alive() {
+                    obj.failed();
+                }
+                false
+            });
+        }
+
         fn name_of(&self, resource: &ZwlrOutputPowerV1) -> Option<String> {
             self.live
                 .iter()
