@@ -163,7 +163,9 @@ pub(super) fn read_theme_inherits(roots: &[PathBuf], theme: &str) -> Option<Icon
         };
         #[cfg(test)]
         INDEX_THEME_READS.with(|c| c.set(c.get() + 1));
-        IconThemeIndex::parse_inherits(theme, std::io::BufReader::new(file))
+        // Same cap as `read_theme_index`: also bounds a single endless line.
+        let capped = std::io::Read::take(file, flamewm_api::safe_config::MAX_CONFIG_BYTES);
+        IconThemeIndex::parse_inherits(theme, std::io::BufReader::new(capped))
     })
 }
 
@@ -173,11 +175,12 @@ pub(super) fn read_theme_index(roots: &[PathBuf], theme: &str) -> Option<IconThe
         if !index_file.is_file() {
             return None;
         }
-        let text = match fs::read_to_string(&index_file) {
+        // Bounded (256 KiB) read: a planted multi-GB index.theme must not be pulled into memory.
+        let text = match flamewm_api::safe_config::read_text(&index_file) {
             Ok(text) => text,
             Err(error) => {
                 eprintln!(
-                    "flamewm: icon theme {theme} index {} unreadable: {error}; skipping theme index; blast_radius=works:other-themes,hicolor-fallback|degraded:icon-directories",
+                    "flamewm: icon theme {theme} index {} unreadable: {error:?}; skipping theme index; blast_radius=works:other-themes,hicolor-fallback|degraded:icon-directories",
                     index_file.display()
                 );
                 return None;
