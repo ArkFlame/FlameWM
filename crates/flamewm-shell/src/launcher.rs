@@ -24,7 +24,7 @@ pub const LAUNCHER_ROWS: usize = 8;
 const LAUNCHER_QUERY_MAX_CHARS: usize = 256;
 /// Logical row height. Must match `.launcher-row` and `.launcher-highlight` in `flamewm.css`.
 pub const LAUNCHER_ROW_HEIGHT: i32 = 40;
-/// Launch history kept for the empty-query view; one limit shared with the on-disk store.
+// Launch history kept for the empty-query view; one limit shared with the on-disk store.
 use crate::recents::RECENT_LIMIT;
 const ICON_SIZE: u32 = 20;
 
