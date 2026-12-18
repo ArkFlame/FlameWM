@@ -1,0 +1,57 @@
+# V38 checkpoint (antiX compatibility, concise docs, verified efficiency)
+
+V38 is a campaign ID; the application version stays as in `Cargo.toml`. Base: V37 end `364265b5b`.
+Nothing is pushed: `.githooks/pre-push` runs `python3 -I tools/architecture_guard.py` and agents may
+not run Python (see Push state).
+
+## Evidence so far (read this before trusting any claim below)
+
+| Fact | Evidence |
+|---|---|
+| antiX 26.1 x64 Full ISO and i386 Full ISO match the official SHA-256 | `sha256sum -c` on both files from the official mirror (`antiX-26.1_x64-full.iso`, `antiX-26.1_386-full.iso`), kept outside the repo in `/run/media/linsaftw/SDD/work/antix-lab` |
+| The x64 guest boots under QEMU/KVM, private unix sockets only (VNC + QMP, no host input) | screenshots taken with QMP `screendump` (`scripts/vm-qmp`) |
+| Guest PID 1 is `runit`, arch `amd64`, `/run/seatd.sock` present, `sshd`/`seatd` installed, `libseat1 0.9.3-1.0antix1`, no `loginctl`/`systemctl`, `turnstiled` running, system `dbus-daemon` running | read inside the guest through `scripts/vm-run` |
+| `sudo -n /sbin/poweroff`, `/sbin/reboot`, `/sbin/halt` are passwordless for the live user | `sudo -n -l` in the guest |
+| Before V38 the native Wayland backend could not start there: `LogindSession::new()` needs login1 | source (`drm/init.rs`), lane 1 scout |
+
+## Landed this campaign
+
+- `4d12362b6` installer: `ID_LIKE` and antiX detection (dry-run tested with fake os-release files).
+- `4df8a3a6b` README prose simplified; image, badge and link lines unchanged (14 before, 14 after);
+  Recommended distros lists Ubuntu, Kubuntu and Lubuntu only.
+- `658ce3d57` seatd/libseat seat backend (`logind/seatd.rs`): logind first, libseat only when login1 is
+  unreachable (`FLAMEWM_SEAT=logind|seatd` overrides). Compiled and unit-tested on the jammy
+  (glibc 2.35, rust 1.89) builder. Runtime on seatd NOT yet proven.
+- `7c6a02b48` power actions without systemd (`flamewm_api::session::plan_power`), unit-tested.
+- `b2278bc64` `scripts/vm-qmp`, `scripts/vm-run`: private QMP/guest-command helpers.
+
+## Claim ledger (agent runs)
+
+| Run | Lane | Owner paths | State |
+|---|---|---|---|
+| mxtiai6i-2cd33a | 1 seat acquisition scout | read-only | done |
+| mxtiaimj-2102e5 | 2 systemd/login1 audit | read-only | done |
+| mxtiakwv-6ead2f | 3+4 packaging and i686 scout | read-only | done |
+| mxtiaoxx-877014 | 10 README | `README.md` | done, reviewed, committed |
+| mxtjq2rc-45655d | 8a XDG autostart runner | `crates/flamewm-wm/src/bin/flamewm-session/**` | running |
+| mxtjq3mw-a2bdeb | 7 Explorer | `crates/flamewm-explorer/**` | running |
+| mxtjq5r4-0c31a2 | 8b Settings/launcher | settings, settings-core, finder | running |
+| mxtjq9w8-4584d5 | 5 X11 focus | `crates/flamewm-wm-x11/src/wm/**` | running |
+| mxtjqdh8-8b76b7 | 4 i686 fixes | `screencopy.rs`, `watchdog.rs`, `flamewm-render-core` | running |
+
+Worker model: the OpenCode route resolved to `openai/gpt-6-luna` (the V37 DeepSeek IDs were not
+re-probed). Workers do not build, test or commit; the parent reviews and commits.
+
+## Known gaps carried forward
+
+- Lock on native DRM, multi-output lock and the idle lock via logind remain unproven (no real seat).
+- Findings from lane 2 not yet fixed: `launch.rs` scope probe leaves a waiter blocked on timeout and a
+  failed scope loses the launch; `session_capabilities().lock` is gated on `/usr/bin/loginctl` although
+  the X11 lock screen does not use it; X11 idle watchdog can delay re-evaluation after resume by up to
+  five minutes.
+- antiX is NOT in the README recommendation: no X11 or native Wayland pass on an antiX guest yet.
+
+## Push state
+
+Blocked: the pre-push hook needs `python3 -I tools/architecture_guard.py`. A native replacement would be a
+port of a 1,167-line guard with parity tests; not done. The hook is not bypassed.
