@@ -702,7 +702,8 @@ pub(super) fn sync_custom(
     let size = if widest > inner_width {
         (configured * inner_width / widest)
             .floor()
-            .clamp(9.0, configured)
+            .min(configured)
+            .max(9.0)
     } else {
         configured
     };
