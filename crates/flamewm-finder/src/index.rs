@@ -644,7 +644,8 @@ pub fn load_cache(path: &Path) -> Option<Index> {
         }
         // Only the newline that `writeln!` appends is removed. Trimming a trailing `\r` too
         // would corrupt a path whose file name really ends with that byte.
-        let record = line.strip_suffix('\n').unwrap_or(&line);
+        // A record cut short by a crash has no newline: refuse the whole cache and rebuild.
+        let record = line.strip_suffix('\n')?;
         let mut fields = record.splitn(4, '\t');
         let is_dir = fields.next()? == "d";
         let modified = fields.next()?.parse().ok()?;
@@ -735,7 +736,8 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
                 entry.path
             )?;
         }
-        out.flush()?;
+        // Durable before the rename: a crash must not leave a renamed but empty cache.
+        out.into_inner().map_err(io::Error::from)?.sync_all()?;
     }
     fs::rename(temp, path)
 }
