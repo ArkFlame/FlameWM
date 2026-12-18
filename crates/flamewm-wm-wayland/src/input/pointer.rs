@@ -91,6 +91,9 @@ pub(super) fn prune_constraint_surfaces<T>(items: &mut Vec<T>, mut holds: impl F
 fn record_constraint_surface(surface: &WlSurface) {
     CONSTRAINT_SURFACES.with(|surfaces| {
         let mut surfaces = surfaces.borrow_mut();
+        // A destroyed surface can no longer hold a constraint; dropping it here bounds the list
+        // when a client cycles surfaces without any focus change to trigger the prune.
+        surfaces.retain(Resource::is_alive);
         if !surfaces.contains(surface) {
             surfaces.push(surface.clone());
         }
