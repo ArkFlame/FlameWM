@@ -91,7 +91,11 @@ impl ConfigStore {
                 }
                 _ if key.starts_with("hotkey.") => {
                     let action = key.trim_start_matches("hotkey.");
-                    snapshot.hotkeys.insert(action.to_owned(), value.to_owned());
+                    // An id this build does not know (a newer build's action) is skipped: keeping it
+                    // would fail `validate` and quarantine the whole file, resetting every setting.
+                    if KNOWN_HOTKEYS.contains(&action) {
+                        snapshot.hotkeys.insert(action.to_owned(), value.to_owned());
+                    }
                 }
                 _ => {
                     snapshot
