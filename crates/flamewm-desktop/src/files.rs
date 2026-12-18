@@ -55,13 +55,31 @@ fn create_shortcut_entry(source: &Path, directory: &Path) -> Result<(), String> 
         .ok_or_else(|| "shortcut source has no file name".to_owned())?;
     let destination = shortcut_destination(directory, &file_name);
     if source.extension().and_then(|value| value.to_str()) == Some("desktop") {
-        fs::copy(source, &destination)
-            .map(|_| ())
+        copy_new(source, &destination)
             .map_err(|error| format!("copy {}: {error}", destination.display()))
     } else {
         std::os::unix::fs::symlink(source, &destination)
             .map_err(|error| format!("symlink {}: {error}", destination.display()))
     }
+}
+
+/// Copies `source` to a path that must not exist yet (`create_new`), keeping the permission bits like
+/// `fs::copy`. A file that appeared since the name was picked is never truncated; a failed copy removes
+/// only the file this call created.
+fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut input = fs::File::open(source)?;
+    let mode = input.metadata()?.mode() & 0o777;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(destination)?;
+    if let Err(error) = std::io::copy(&mut input, &mut output) {
+        let _ = fs::remove_file(destination);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Freedesktop Trash replaces irreversible deletion. The user's home is
