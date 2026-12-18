@@ -439,9 +439,9 @@ pub fn copy_publish(from: &Path, to: &Path, replace: bool, cancel: &Cancellation
     copy_publish_counting(from, to, replace, cancel, sink).map(|_| ())
 }
 
-/// `copy_publish` that also returns what was written, for verification without a re-walk.
-fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
-    sink: &mut impl TransferSink) -> io::Result<Totals> {
+/// Refuses a directory copy or move whose destination lies inside the source, by path or through a
+/// symlink alias: the walk would otherwise keep copying its own staging output.
+fn reject_into_self(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
         if to.starts_with(from) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot copy a directory into itself"));
@@ -453,6 +453,13 @@ fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &Cancell
                     "cannot copy a directory into itself through a symlink"));
             }
     }
+    Ok(())
+}
+
+/// `copy_publish` that also returns what was written, for verification without a re-walk.
+fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
+    sink: &mut impl TransferSink) -> io::Result<Totals> {
+    reject_into_self(from, to)?;
     let staging = staging_path(to);
     register_staging(&staging);
     let result = copy_tree(from, &staging, cancel, sink)
@@ -483,6 +490,7 @@ pub fn move_publish(from: &Path, to: &Path, replace: bool, cancel: &Cancellation
 /// original. A failure or cancellation before the publish restores the source and discards the copy.
 pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<()> {
+    reject_into_self(from, to)?;
     let refused = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
     if let Some(parent) = to.parent() {
         check_writable_directory(parent).map_err(refused)?;
