@@ -356,6 +356,14 @@ impl State {
     /// Focuses the topmost visible window, or clears focus when the workspace is empty.
     pub fn refocus(&mut self) {
         self.dismiss_popup_grab_if_root_hidden();
+        // A pointer move or resize on a window that a shortcut just minimised or sent to another
+        // workspace must end, or the hidden window keeps following the pointer until release.
+        if self.grab.is_some_and(|grab| {
+            matches!(grab, Grab::Move { id, .. } | Grab::Resize { id, .. } if self.model.is_hidden(id))
+        }) {
+            self.grab = None;
+            self.snap_preview.hide();
+        }
         let next = self.model.visible_top_first_iter().next();
         self.set_focus(next);
     }
