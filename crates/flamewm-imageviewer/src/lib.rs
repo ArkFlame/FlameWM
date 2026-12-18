@@ -91,7 +91,7 @@ fn siblings(path: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|entry| entry.path())
         .filter(|candidate| {
-            candidate.is_file() && ImageSourceFormat::from_extension(candidate).is_some()
+            ImageSourceFormat::from_extension(candidate).is_some() && candidate.is_file()
         })
         .collect();
     images.sort_by_cached_key(|candidate| {
