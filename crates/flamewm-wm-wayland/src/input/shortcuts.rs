@@ -115,8 +115,8 @@ impl State {
             ACTION_WINDOW_FLOAT => {
                 if let Some(id) = self.focused {
                     self.refresh_dock_struts();
-                    let work = self.work_area();
-                    let output = self.output_rect();
+                    let work = self.work_area_of(id);
+                    let output = self.output_rect_of(id);
                     self.model.toggle_float(id, work, output);
                     self.apply_geometry(id);
                 }
@@ -280,7 +280,7 @@ impl State {
 
     pub(super) fn toggle_maximize(&mut self, id: WindowId) {
         self.refresh_dock_struts();
-        let work = self.work_area();
+        let work = self.work_area_of(id);
         self.model.toggle_maximize(id, work);
         self.apply_geometry(id);
     }
