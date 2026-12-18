@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::themes::{Theme, builtin_themes, format_hex, parse_hex};
 
+/// Most user theme files read from the themes folder.
+const MAX_USER_THEMES: usize = 512;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Text(String),
@@ -324,8 +327,14 @@ impl ThemeStore {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            // A themes folder is a few files; the cap keeps a planted directory bounded.
+            .take(MAX_USER_THEMES)
             .filter_map(|path| {
-                fs::read_to_string(path)
+                // Bounded, non-blocking and regular files only: a symlink to /dev/zero or a FIFO
+                // must not exhaust memory or block the UI thread that loads themes.
+                flamewm_api::safe_config::decode_read(
+                    flamewm_api::safe_config::read_bounded(&path),
+                )
                     .ok()
                     .and_then(|text| theme_from_toml(&text).ok())
             })
