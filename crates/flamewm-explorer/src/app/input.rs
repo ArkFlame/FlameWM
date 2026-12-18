@@ -1204,6 +1204,13 @@ impl ExplorerApp {
             }
             "backspace" => self.history_navigation(flamewm_explorer::Tab::up),
             "escape" => {
+                // The open menu is the topmost layer: this Escape closes only it, like the edit path.
+                if self.context.is_some() {
+                    self.context = None;
+                    self.menu_overflow = false;
+                    self.context_place = None;
+                    return;
+                }
                 if self.model.preview.open {
                     self.model.preview.close();
                     return;
