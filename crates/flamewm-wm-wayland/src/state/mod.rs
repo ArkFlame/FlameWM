@@ -599,7 +599,7 @@ impl Grab {
         let frame = managed.frame();
         let anchor_num = (pointer.0.round() as i32)
             .saturating_sub(frame.x)
-            .clamp(0, frame.w);
+            .clamp(0, frame.w.max(0));
         let anchor_y = (pointer.1.round() as i32)
             .saturating_sub(frame.y)
             .clamp(0, crate::model::TITLEBAR_HEIGHT);
