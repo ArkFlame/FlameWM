@@ -187,11 +187,19 @@ else
     printf 'UUID=%s / ext4 errors=remount-ro 0 1\nUUID=%s /boot/efi vfat umask=0077 0 1\n' \
         "$root_uuid" "$esp_uuid" >"$TARGET/etc/fstab"
 fi
-printf '%s\n' "$HOST_NEW" >"$TARGET/etc/hostname"
-printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$HOST_NEW" >"$TARGET/etc/hosts"
+if ((DRY)); then
+    log "[dry-run] would write /etc/hostname and /etc/hosts for $HOST_NEW"
+else
+    printf '%s\n' "$HOST_NEW" >"$TARGET/etc/hostname"
+    printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$HOST_NEW" >"$TARGET/etc/hosts"
+fi
 run ln -sfn "/usr/share/zoneinfo/$TZ_NEW" "$TARGET/etc/localtime"
 run sed -i "s/^# *\\(${LOCALE_NEW} UTF-8\\)/\\1/" "$TARGET/etc/locale.gen"
-printf 'LANG=%s\n' "$LOCALE_NEW" >"$TARGET/etc/default/locale"
+if ((DRY)); then
+    log "[dry-run] would write /etc/default/locale with LANG=$LOCALE_NEW"
+else
+    printf 'LANG=%s\n' "$LOCALE_NEW" >"$TARGET/etc/default/locale"
+fi
 run chroot "$TARGET" locale-gen
 run chroot "$TARGET" useradd -m -s /bin/bash -G sudo,adm "$USER_NEW"
 if ((DRY)); then
