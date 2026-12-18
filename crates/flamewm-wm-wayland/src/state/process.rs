@@ -201,6 +201,8 @@ impl State {
         let mut command = Command::new(program);
         command
             .args(args)
+            // A launched app never reads the compositor's own stdin.
+            .stdin(std::process::Stdio::null())
             // Only the compositor records a deliberate logout; a launched app must never be able
             // to consume or overwrite the session's marker.
             .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
