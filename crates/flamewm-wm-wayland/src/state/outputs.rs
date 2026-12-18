@@ -186,9 +186,15 @@ impl State {
             .map(|(id, top)| (*id, top.wl_surface().clone()))
             .collect();
         for (id, _) in &moved {
-            if let Some(rect) = self.model.get(*id).map(|w| w.rect) {
-                self.model
-                    .set_rect(*id, crate::output_layout::migrate_rect(rect, removed, work));
+            // A maximized or snapped window must take the surviving work area's size, not keep the
+            // removed output's (migrate_rect preserves w and h and would overflow a smaller primary).
+            let placed = self.model.get(*id).map(|w| (w.mode, w.rect));
+            match placed {
+                Some((Mode::Maximized | Mode::Snapped(_), _)) => self.model.refit_output(*id, work),
+                Some((_, rect)) => self
+                    .model
+                    .set_rect(*id, crate::output_layout::migrate_rect(rect, removed, work)),
+                None => {}
             }
             self.apply_geometry(*id);
             // A grab on a window being re-homed holds the pointer position and press-time geometry
