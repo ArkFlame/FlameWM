@@ -281,7 +281,8 @@ fn breeze_color_scheme_file_at(
             return value.clone();
         }
     }
-    let value = std::fs::read_to_string(&file).ok();
+    // A colour scheme is a few KB; the shared config cap refuses an oversized file as unreadable.
+    let value = flamewm_api::safe_config::read_text(&file).ok();
     crate::note_probe(
         &mut crate::lock_or_recover(crate::session_probe_cache()).breeze_scheme,
         file,
