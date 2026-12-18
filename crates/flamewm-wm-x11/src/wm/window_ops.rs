@@ -365,6 +365,19 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Ends a live pointer move or resize on `client` through the reducer (ungrab, snap preview,
+    /// outline), as `unmanage` does, before the window leaves the screen.
+    fn abort_interaction(&mut self, client: Window) -> Result<(), ReplyError> {
+        if let Some(controller) = self.controller_for(client)
+            && !controller.session.is_idle()
+        {
+            let (next, commit) = interaction::step(&controller, FrameEvent::Cancel);
+            self.store_controller(client, &next);
+            self.execute_effects(client, &commit)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn minimize(&mut self, client: Window) -> Result<(), ReplyError> {
         // With the running-window area hidden there is no taskbar entry to restore from,
         // so a minimized window would be unreachable. Keep it on screen instead.
@@ -377,6 +390,7 @@ impl<C: Connection> Wm<'_, C> {
         if state.minimized && self.animator.running(client).is_none() {
             return Ok(());
         }
+        self.abort_interaction(client)?;
         if self.begin_transition(client, Effect::Minimize)? {
             return Ok(());
         }
