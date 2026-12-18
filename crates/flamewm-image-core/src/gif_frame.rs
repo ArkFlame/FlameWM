@@ -33,7 +33,13 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let (left, top) = (usize::from(frame.left), usize::from(frame.top));
     let frame_width = usize::from(frame.width);
     let columns = frame_width.min(screen_width.saturating_sub(left));
-    let rows = usize::from(frame.height).min(screen_height.saturating_sub(top));
+    // A frame placed fully right of the canvas has no visible columns; counting its rows would
+    // start the copy past the buffer end and panic (abort in release).
+    let rows = if columns == 0 {
+        0
+    } else {
+        usize::from(frame.height).min(screen_height.saturating_sub(top))
+    };
     let mut pixels = vec![0; screen_width * screen_height * 4];
     let row_bytes = columns * 4;
     let source_stride = frame_width * 4;
