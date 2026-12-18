@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run a shell script inside the lab guest through the loop that scripts/vm-qmp typed once:
+#   while :; do nc -w2 10.0.2.2 9999 >/tmp/c && sh /tmp/c >/tmp/o 2>&1; nc -w2 10.0.2.2 9998 </tmp/o; sleep 1; done
+# usage: scripts/vm-run SCRIPT_FILE|-  (stdin with -). Prints the guest output. No host input devices involved.
+set -euo pipefail
+src=${1:--}
+tmp=$(mktemp "${TMPDIR:-/tmp}/vmrun.XXXXXX"); trap 'rm -f "$tmp" "$tmp.out"' EXIT
+if [ "$src" = - ]; then cat >"$tmp"; else cp "$src" "$tmp"; fi
+socat -u TCP-LISTEN:9998,bind=127.0.0.1,reuseaddr OPEN:"$tmp.out",creat,trunc &
+rx=$!
+timeout "${VM_RUN_TIMEOUT:-120}" socat -u FILE:"$tmp" TCP-LISTEN:9999,bind=127.0.0.1,reuseaddr
+wait $rx
+cat "$tmp.out"

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Minimal QMP client for a private lab VM (unix socket only, no host input devices).
+#   scripts/vm-qmp LAB shot FILE.ppm        screendump
+#   scripts/vm-qmp LAB keys KEY [KEY...]    send-key (qcodes: ret, tab, a, ctrl, alt, f1 ...)
+#   scripts/vm-qmp LAB text 'string'        type ASCII text, one send-key per char
+#   scripts/vm-qmp LAB cmd '{"execute":...}' raw command
+set -euo pipefail
+lab=${1:?lab dir}; verb=${2:?verb}; shift 2
+sock=$lab/qmp.sock
+qmp() { # stdin: command lines; prints replies
+    { printf '{"execute":"qmp_capabilities"}\n'; cat; printf '{"execute":"query-status"}\n'; } \
+        | socat -t1 - "UNIX-CONNECT:$sock" | sed -n '3,$p'
+}
+key_json() { # KEY... -> send-key JSON
+    local out='' k
+    for k in "$@"; do out="$out${out:+,}{\"type\":\"qcode\",\"data\":\"$k\"}"; done
+    printf '{"execute":"send-key","arguments":{"keys":[%s]}}\n' "$out"
+}
+case $verb in
+    shot) printf '{"execute":"screendump","arguments":{"filename":"%s"}}\n' "$(realpath -m "$1")" | qmp | head -n1 ;;
+    keys) key_json "$@" | qmp | head -n1 ;;
+    text)
+        s=$1; i=0
+        while [ $i -lt ${#s} ]; do
+            c=${s:$i:1}; i=$((i + 1))
+            case $c in
+                [a-z0-9]) k=$c ;; ' ') k=spc ;; '.') k=dot ;; '/') k=slash ;; '-') k=minus ;;
+                '=') k=equal ;; ',') k=comma ;; ';') k=semicolon ;; '_') key_json shift minus | qmp >/dev/null; continue ;;
+                ':') key_json shift semicolon | qmp >/dev/null; continue ;;
+                '>') key_json shift dot | qmp >/dev/null; continue ;;
+                '<') key_json shift comma | qmp >/dev/null; continue ;;
+                '|') key_json shift backslash | qmp >/dev/null; continue ;;
+                '"') key_json shift apostrophe | qmp >/dev/null; continue ;;
+                '&') key_json shift 7 | qmp >/dev/null; continue ;;
+                '(') key_json shift 9 | qmp >/dev/null; continue ;;
+                ')') key_json shift 0 | qmp >/dev/null; continue ;;
+                '$') key_json shift 4 | qmp >/dev/null; continue ;;
+                '#') key_json shift 3 | qmp >/dev/null; continue ;;
+                '*') key_json shift 8 | qmp >/dev/null; continue ;;
+                '?') key_json shift slash | qmp >/dev/null; continue ;;
+                "'") k=apostrophe ;;
+                '\') k=backslash ;;
+                [A-Z]) key_json shift "$(printf %s "$c" | tr A-Z a-z)" | qmp >/dev/null; continue ;;
+                $'\n') k=ret ;; *) echo "vm-qmp: unsupported char '$c'" >&2; exit 2 ;;
+            esac
+            key_json "$k" | qmp >/dev/null
+        done ;;
+    cmd) printf '%s\n' "$1" | qmp ;;
+    *) echo "unknown verb $verb" >&2; exit 2 ;;
+esac
