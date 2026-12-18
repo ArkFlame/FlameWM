@@ -52,7 +52,15 @@ impl ConfigStore {
             has_render_backend |= key == "renderBackend";
             seen_keys.insert(key);
             if let Some(row) = stable_setting(key) {
-                (row.parse)(&mut snapshot, value, key)?;
+                if let Err(error) = (row.parse)(&mut snapshot, value, key) {
+                    // A value this build does not know (a newer build's choice, a hand edit) must
+                    // not reset the whole file on load: `parse` assigns only on success, so the
+                    // field keeps its default. Strict callers still get the error.
+                    if !clamp_ranges {
+                        return Err(error);
+                    }
+                    eprintln!("flamewm: setting {key} has an unsupported value; using the default");
+                }
                 continue;
             }
             match key {
