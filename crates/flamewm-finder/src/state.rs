@@ -318,6 +318,10 @@ impl Finder {
             eprintln!("flamewm-finder: launch {} failed: {error}", app.id.as_str());
             return;
         }
+        // Until the on-disk table has loaded, recording and saving would replace it with one row.
+        if !self.frecency_ready {
+            return;
+        }
         self.frecency.record(app.id.as_str(), now_secs());
         self.frecency_revision += 1;
         if let Some(path) = &self.frecency_file

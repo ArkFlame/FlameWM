@@ -28,7 +28,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use calloop::Interest;
@@ -458,16 +458,21 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         {
             let _ = index_writer.write(&[1]);
         }
-        // A hung state mount must not keep the file index from ever starting: after the wait the
-        // defaults are used and a late result is dropped.
+        // A hung state mount must not keep the file index from ever starting, so both loads share
+        // one 5 s deadline. A timed-out frecency read sends nothing: the table stays "not ready"
+        // and `launch_app` will not save over a file that may still hold the real counts.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let frecency = frecency_rx
-            .map(|rx| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default())
-            .unwrap_or_default();
-        if sender.send(Loaded::Frecency(frecency)).is_ok() {
-            let _ = index_writer.write(&[1]);
+            .map(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())));
+        if !matches!(frecency, Some(Err(RecvTimeoutError::Timeout))) {
+            let frecency = frecency.and_then(Result::ok).unwrap_or_default();
+            if sender.send(Loaded::Frecency(frecency)).is_ok() {
+                let _ = index_writer.write(&[1]);
+            }
         }
         let docs = docs_rx
-            .map(|rx| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default())
+            .map(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())))
+            .and_then(Result::ok)
             .unwrap_or_default();
         // The cached index answers queries while the fresh walk runs; reading it here keeps the
         // window's first paint off the disk.
