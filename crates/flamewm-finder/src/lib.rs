@@ -468,16 +468,18 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             Some(rx) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(table) => Some(table),
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Ok(mut late_wake) = index_writer.try_clone() {
-                        let late_sender = sender.clone();
-                        std::thread::spawn(move || {
-                            if let Ok(table) = rx.recv()
-                                && late_sender.send(Loaded::Frecency(table)).is_ok()
-                            {
-                                let _ = late_wake.write(&[1]);
-                            }
-                        });
-                    }
+                    // Without a cloned wake pipe the table is still delivered; the window just
+                    // picks it up at its next wake.
+                    let mut late_wake = index_writer.try_clone().ok();
+                    let late_sender = sender.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(table) = rx.recv()
+                            && late_sender.send(Loaded::Frecency(table)).is_ok()
+                            && let Some(wake) = late_wake.as_mut()
+                        {
+                            let _ = wake.write(&[1]);
+                        }
+                    });
                     None
                 }
                 Err(RecvTimeoutError::Disconnected) => None,
