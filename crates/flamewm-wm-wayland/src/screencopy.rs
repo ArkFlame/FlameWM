@@ -326,6 +326,20 @@ fn live_pending<T>(mut pending: Vec<T>, is_alive: impl Fn(&T) -> bool) -> Vec<T>
     pending
 }
 
+fn checked_buffer_len(width: u64, height: u64, stride: u64) -> Option<usize> {
+    let minimum_stride = width.checked_mul(BPP as u64)?;
+    if stride < minimum_stride {
+        return None;
+    }
+    usize::try_from(stride.checked_mul(height)?).ok()
+}
+
+fn valid_capture_size(width: u32, height: u32) -> bool {
+    i32::try_from(width).is_ok()
+        && i32::try_from(height).is_ok()
+        && width.checked_mul(BPP as u32).is_some()
+}
+
 /// Drops queued copies whose frame died (client destroyed it or disconnected), keeping order. The
 /// render path calls this before any readback, so a group of dead frames costs no GPU work.
 pub fn live_copies(pending: Vec<PendingCopy>) -> Vec<PendingCopy> {
@@ -431,8 +445,15 @@ fn xrgb_rows_into(
     flip_rows: bool,
     out: &mut Vec<u8>,
 ) -> bool {
-    let row = width as usize * BPP;
-    if rgba.len() != row * height as usize {
+    let Some(total) =
+        checked_buffer_len(width.into(), height.into(), u64::from(width) * BPP as u64)
+    else {
+        return false;
+    };
+    let Some(row) = usize::try_from(u64::from(width) * BPP as u64).ok() else {
+        return false;
+    };
+    if rgba.len() != total {
         return false;
     }
     if row == 0 {
@@ -483,16 +504,18 @@ fn split_timestamp_nanos(nanos: u64) -> (u32, u32, u32) {
 /// copy can never run past the pool.
 #[allow(unsafe_code)]
 fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Result<(), String> {
-    let row = width as usize * BPP;
-    let total = row * height as usize;
+    let row_u64 = u64::from(width) * BPP as u64;
+    let row = usize::try_from(row_u64).map_err(|_| "buffer row is too large")?;
+    let total = checked_buffer_len(width.into(), height.into(), row_u64)
+        .ok_or("buffer size is too large")?;
     if xrgb.len() != total {
         return Err("readback size mismatch".into());
     }
     with_buffer_contents_mut(buffer, |ptr, pool_len, data| {
         if !matches!(data.format, Format::Xrgb8888 | Format::Argb8888)
-            || data.width != width as i32
-            || data.height != height as i32
-            || data.stride as usize != row
+            || i32::try_from(width).ok() != Some(data.width)
+            || i32::try_from(height).ok() != Some(data.height)
+            || usize::try_from(data.stride).ok() != Some(row)
         {
             return Err("buffer does not match the announced frame".to_owned());
         }
@@ -585,7 +608,12 @@ fn announce(frame: &ZwlrScreencopyFrameV1, size: (u32, u32), locked: bool) {
         return;
     }
     let (width, height) = size;
-    frame.buffer(Format::Xrgb8888, width, height, width * BPP as u32);
+    if !valid_capture_size(width, height) {
+        frame.failed();
+        return;
+    }
+    let stride = width * BPP as u32;
+    frame.buffer(Format::Xrgb8888, width, height, stride);
     if frame.version() >= 3 {
         frame.buffer_done();
     }
@@ -625,7 +653,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
                 let requested = smithay::output::Output::from_resource(&output).map(|o| o.name());
                 let target = capture_output_name(requested.as_deref(), &state.output.name());
                 // An unknown wl_output (or one that is not the exported output) is refused.
-                let refused = locked || target.is_none();
+                let refused = locked || target.is_none() || !valid_capture_size(size.0, size.1);
                 let data = FrameData::for_output(
                     size.0,
                     size.1,
@@ -720,6 +748,22 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_buffer_len_rejects_32_bit_overflow() {
+        assert_eq!(checked_buffer_len(1, 2, 4), Some(8));
+        assert_eq!(
+            checked_buffer_len(
+                u64::from(u32::MAX),
+                u64::from(u32::MAX),
+                u64::from(u32::MAX) * 4
+            ),
+            None
+        );
+        assert_eq!(checked_buffer_len(2, 2, 7), None);
+        assert!(!valid_capture_size(2_147_483_648, 1));
+        assert!(!valid_capture_size(u32::MAX, 1));
+    }
 
     /// Test wrapper: the conversion into a fresh buffer, `None` on a size mismatch.
     fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Option<Vec<u8>> {

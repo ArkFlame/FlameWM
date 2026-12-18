@@ -221,10 +221,12 @@ fn scratch(args: std::fmt::Arguments<'_>) -> Option<Scratch> {
 /// Formats a memory size into the reused buffer, returning whether the text moved; `text_ref`
 /// then skips unchanged cells. An equal rendering keeps the buffer (no clear/refill).
 pub(crate) fn memory_text_into(out: &mut String, kib: u64) -> bool {
+    let gb = kib as f64 / 1_048_576.0;
+    let mb = kib as f64 / 1024.0;
     let args = if kib >= 1024 * 1024 {
-        format_args!("{:.2} GB", kib as f64 / 1_048_576.0)
+        format_args!("{gb:.2} GB")
     } else {
-        format_args!("{:.1} MB", kib as f64 / 1024.0)
+        format_args!("{mb:.1} MB")
     };
     match scratch(args) {
         Some(text) if text.as_str() == out => false,

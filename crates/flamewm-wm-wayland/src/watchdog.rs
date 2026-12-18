@@ -225,7 +225,11 @@ fn syscall_state_of(tid: u64) -> SyscallState {
 /// True when this thread's syscall state can be read from `/proc`. Checked once at startup, on the
 /// loop thread: the parked path replaces the 1 Hz heartbeat timer only when this holds.
 pub fn parked_probe_available() -> bool {
-    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    if !cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64"
+    )) {
         return false;
     }
     syscall_state_of(current_tid()) != SyscallState::Unreadable
@@ -384,6 +388,19 @@ pub fn syscall_name(nr: i64) -> Option<&'static str> {
         (281, "epoll_pwait"),
         (441, "epoll_pwait2"),
     ];
+    #[cfg(target_arch = "x86")]
+    const TABLE: &[(i64, &str)] = &[
+        (3, "read"),
+        (4, "write"),
+        (7, "poll"),
+        (82, "select"),
+        (240, "futex"),
+        (256, "epoll_wait"),
+        (308, "pselect6"),
+        (309, "ppoll"),
+        (319, "epoll_pwait"),
+        (441, "epoll_pwait2"),
+    ];
     #[cfg(target_arch = "aarch64")]
     const TABLE: &[(i64, &'static str)] = &[
         (63, "read"),
@@ -394,7 +411,7 @@ pub fn syscall_name(nr: i64) -> Option<&'static str> {
         (98, "futex"),
         (441, "epoll_pwait2"),
     ];
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     const TABLE: &[(i64, &'static str)] = &[];
     TABLE
         .iter()
@@ -586,13 +603,17 @@ mod tests {
         SyscallState::Blocked { nr, args: [0; 3] }
     }
 
-    /// `poll` on x86_64, `ppoll` on aarch64 (the two architectures in the name table).
+    /// Architecture-specific poll syscall number.
     #[cfg(target_arch = "aarch64")]
     fn poll_nr() -> i64 {
         73
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    fn poll_nr() -> i64 {
+        7
+    }
+    #[cfg(target_arch = "x86")]
     fn poll_nr() -> i64 {
         7
     }

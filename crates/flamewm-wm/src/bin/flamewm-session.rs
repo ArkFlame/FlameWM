@@ -64,6 +64,8 @@ use signal_hook::consts::signal::{SIGCHLD, SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 use signal_hook::low_level::pipe;
 
+#[path = "flamewm-session/autostart.rs"]
+mod autostart;
 #[path = "flamewm-session/readiness.rs"]
 mod readiness;
 #[path = "flamewm-session/session_env.rs"]
@@ -545,6 +547,9 @@ fn execute() -> Result<(), String> {
             check_stop(&stop_requested)?;
             let started = start_optional(&mut role_plans[index], parent, &stop_requested)?;
             running.push(started);
+            if index == 2 {
+                autostart::run(&home);
+            }
         }
         write_ready_marker();
         supervise(&mut running, parent, &role_plans, &stop_requested)

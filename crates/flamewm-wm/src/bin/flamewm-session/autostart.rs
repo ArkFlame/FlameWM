@@ -1,0 +1,324 @@
+//! XDG autostart execution owned by the session wrapper.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+const DELAY_KEY: &str = "X-GNOME-Autostart-Delay";
+const FALLBACK_DELAY_KEY: &str = "X-FlameWM-Delay";
+
+#[derive(Debug, Default)]
+struct Entry {
+    exec: Option<String>,
+    name: Option<String>,
+    hidden: bool,
+    enabled: bool,
+    only_show_in: Vec<String>,
+    not_show_in: Vec<String>,
+    try_exec: Option<String>,
+    delay: u64,
+}
+
+fn parse_entry(text: &str) -> Option<Entry> {
+    let mut entry = Entry {
+        enabled: true,
+        ..Entry::default()
+    };
+    let mut desktop_group = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            desktop_group = line == "[Desktop Entry]";
+            continue;
+        }
+        if !desktop_group || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Exec" => entry.exec = Some(value.to_owned()),
+            "Name" => entry.name = Some(value.to_owned()),
+            "Hidden" => entry.hidden = value.eq_ignore_ascii_case("true"),
+            "X-GNOME-Autostart-enabled" => entry.enabled = !value.eq_ignore_ascii_case("false"),
+            "OnlyShowIn" => entry.only_show_in = list_value(value),
+            "NotShowIn" => entry.not_show_in = list_value(value),
+            "TryExec" => entry.try_exec = Some(value.to_owned()),
+            DELAY_KEY | FALLBACK_DELAY_KEY => entry.delay = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    entry.exec.as_ref()?;
+    Some(entry)
+}
+
+fn list_value(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn shell_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in input.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            started = true;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+        } else if matches!(ch, '\'' | '"') {
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(ch);
+            } else {
+                word.push(ch);
+            }
+            started = true;
+        } else if ch.is_whitespace() && quote.is_none() {
+            if started {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
+}
+
+fn command_words(exec: &str, entry: &Entry) -> Option<Vec<String>> {
+    let words = shell_words(exec)?;
+    let mut out = Vec::new();
+    for word in &words {
+        let mut value = String::new();
+        let mut chars = word.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '%' {
+                value.push(ch);
+                continue;
+            }
+            match chars.next()? {
+                '%' => value.push('%'),
+                'c' => value.push_str(entry.name.as_deref().unwrap_or("")),
+                'f' | 'u' | 'F' | 'U' | 'i' | 'k' => {}
+                _ => return None,
+            }
+        }
+        if !value.is_empty() || word.is_empty() {
+            out.push(value);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn executable_exists(program: &str) -> bool {
+    fn is_executable(path: &Path) -> bool {
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return is_executable(path);
+    }
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .any(|dir| is_executable(&dir.join(program)))
+}
+
+fn eligible(entry: &Entry, desktops: &[String]) -> bool {
+    !entry.hidden
+        && entry.enabled
+        && (entry.only_show_in.is_empty()
+            || entry.only_show_in.iter().any(|item| {
+                desktops
+                    .iter()
+                    .any(|desktop| item.eq_ignore_ascii_case(desktop))
+            }))
+        && !entry.not_show_in.iter().any(|item| {
+            desktops
+                .iter()
+                .any(|desktop| item.eq_ignore_ascii_case(desktop))
+        })
+        && entry.try_exec.as_deref().is_none_or(executable_exists)
+}
+
+fn entries(user: &Path) -> BTreeMap<String, (PathBuf, bool)> {
+    let mut result = BTreeMap::new();
+    for (dir, is_user) in [
+        (PathBuf::from("/etc/xdg/autostart"), false),
+        (user.to_path_buf(), true),
+    ] {
+        let Ok(files) = fs::read_dir(dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "desktop")
+            {
+                if let Some(id) = path.file_name() {
+                    result.insert(id.to_string_lossy().into_owned(), (path, is_user));
+                }
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+fn merged_entry(user: Option<&str>, system: Option<&str>) -> Option<Entry> {
+    let selected = user.or(system)?;
+    parse_entry(selected)
+}
+
+pub(crate) fn run(home: &Path) {
+    if env::var("FLAMEWM_NO_AUTOSTART").as_deref() == Ok("1") {
+        return;
+    }
+    let user_dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("autostart");
+    let desktops = env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_else(|_| "FlameWM".to_owned())
+        .split(':')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for (id, (path, _user)) in entries(&user_dir) {
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("autostart {id}: cannot read: {error}");
+                continue;
+            }
+        };
+        let Some(entry) = parse_entry(&text) else {
+            eprintln!("autostart {id}: missing or invalid Exec");
+            continue;
+        };
+        if !eligible(&entry, &desktops) {
+            eprintln!("autostart {id}: skipped by entry eligibility");
+            continue;
+        }
+        let delay = entry.delay;
+        let thread_id = id.clone();
+        let launch = move || {
+            if delay > 0 {
+                thread::sleep(Duration::from_secs(delay));
+            }
+            let Some(mut args) = command_words(entry.exec.as_deref().unwrap_or_default(), &entry)
+            else {
+                eprintln!("autostart {id}: invalid Exec");
+                return;
+            };
+            let program = args.remove(0);
+            match Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    // Reap on a detached thread: autostart apps run for the whole session.
+                    let _ = thread::Builder::new()
+                        .name("autostart-reaper".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                }
+                Err(error) => eprintln!("autostart {id}: launch failed: {error}"),
+            }
+        };
+        if delay > 0 {
+            if let Err(error) = thread::Builder::new()
+                .name(format!("autostart-{thread_id}"))
+                .spawn(launch)
+            {
+                eprintln!("autostart {thread_id}: could not schedule delayed launch: {error}");
+            }
+        } else {
+            launch();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_entry_flags_and_desktop_matching() {
+        let entry =
+            parse_entry("[Desktop Entry]\nExec=app\nHidden=true\nOnlyShowIn=FlameWM;\n").unwrap();
+        assert!(!eligible(&entry, &["FlameWM".into()]));
+        let entry = parse_entry("[Desktop Entry]\nExec=app\nOnlyShowIn=Other;\n").unwrap();
+        assert!(!eligible(&entry, &["FlameWM".into()]));
+        let entry = parse_entry("[Desktop Entry]\nExec=app\nNotShowIn=FlameWM;\n").unwrap();
+        assert!(!eligible(&entry, &["FlameWM".into()]));
+    }
+
+    #[test]
+    fn try_exec_requires_a_path_match() {
+        let entry =
+            parse_entry("[Desktop Entry]\nExec=app\nTryExec=definitely-no-flamewm-binary\n")
+                .unwrap();
+        assert!(!eligible(&entry, &["FlameWM".into()]));
+    }
+
+    #[test]
+    fn user_entry_overrides_system_and_hidden_masks_it() {
+        let system = "[Desktop Entry]\nExec=system\n";
+        let user = "[Desktop Entry]\nExec=user\n";
+        assert_eq!(
+            merged_entry(Some(user), Some(system))
+                .unwrap()
+                .exec
+                .as_deref(),
+            Some("user")
+        );
+        let hidden = "[Desktop Entry]\nExec=user\nHidden=true\n";
+        assert!(!eligible(
+            &merged_entry(Some(hidden), Some(system)).unwrap(),
+            &["FlameWM".into()]
+        ));
+    }
+
+    #[test]
+    fn field_codes_and_quoted_words() {
+        let entry = parse_entry(
+            "[Desktop Entry]\nExec=\"/path with spaces/app\" --name=%c %% %f\nName=Hello\n",
+        )
+        .unwrap();
+        assert_eq!(
+            command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
+            ["/path with spaces/app", "--name=Hello", "%"]
+        );
+    }
+}
