@@ -492,6 +492,8 @@ impl Frecency {
         for (id, (count, last)) in rows.into_iter().take(FRECENCY_LIMIT) {
             let _ = writeln!(text, "{id}\t{count}\t{last}");
         }
+        // An unreadable or non-UTF-8 file was loaded as empty; keep its bytes before replacing it.
+        flamewm_api::safe_config::quarantine_before_save(path, |_| true)?;
         flamewm_api::safe_config::atomic_write_text(path, &text)
     }
 
