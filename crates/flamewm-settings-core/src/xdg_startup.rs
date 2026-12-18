@@ -96,6 +96,10 @@ impl ApplicationSettings {
         let Some(program) = command.split_whitespace().next() else {
             return Err(invalid("command is empty"));
         };
+        // An unbalanced quote or trailing backslash would only fail later, at login; refuse it now.
+        if flamewm_applications::tokenize_exec(command).is_err() {
+            return Err(invalid("command has an unbalanced quote or trailing backslash"));
+        }
         let name = program.rsplit('/').next().unwrap_or(program);
         let slug: String = name
             .chars()
