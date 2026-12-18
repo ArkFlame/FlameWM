@@ -34,8 +34,9 @@ impl Slot for String {
 
     fn from_text(text: &str, key: &str) -> FlameResult<Self> {
         // The file is one `key=value` row per line: a line break inside a value would be written
-        // raw and read back as an extra injected row.
-        if text.contains(['\n', '\r', '\0']) {
+        // raw and read back as an extra injected row. A lone `\r` stays accepted so an older saved
+        // value never makes the whole file fail to load.
+        if text.contains(['\n', '\0']) {
             return invalid_owned(format!("{key} must be a single line of text"));
         }
         Ok(text.to_owned())
