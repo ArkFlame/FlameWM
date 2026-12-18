@@ -98,9 +98,9 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
         if stored.symlink_metadata().is_err() {
             continue;
         }
-        // `stat`, not the directory entry's lstat: a symlinked or FIFO `.trashinfo` must not be read
-        // (a link to `/dev/zero` never ends, a pipe blocks), so only a regular file within the cap passes.
-        let Ok(meta) = fs::metadata(&info) else { continue };
+        // lstat, like the directory entry, but via `symlink_metadata` so a symlink fails `is_file()`: a
+        // link to `/dev/zero` never ends and a pipe blocks, so only a regular file within the cap passes.
+        let Ok(meta) = fs::symlink_metadata(&info) else { continue };
         if !meta.is_file() || meta.len() > MAX_INFO_BYTES {
             continue;
         }

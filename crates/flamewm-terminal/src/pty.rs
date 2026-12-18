@@ -178,19 +178,26 @@ pub struct Launch {
     pub cwd: Option<std::path::PathBuf>,
 }
 
-/// Whether `$SHELL` can start: a bare name is left to `PATH` lookup, a path must be an executable
+/// A regular file with an execute bit (following symlinks, as `exec` does).
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether `$SHELL` can start: a bare name must be found on `PATH`, a path must be an executable
 /// regular file. A dead value would otherwise make `setsid` exit at once and the tab close unseen.
 fn usable_shell(value: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let value = value.trim();
     if value.is_empty() {
         return false;
     }
     if !value.contains('/') {
-        return true;
+        // A bare name is resolved through PATH by the spawn; check it would be found.
+        return std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(value)))
+        });
     }
-    std::fs::metadata(value)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    is_executable_file(std::path::Path::new(value))
 }
 
 impl Launch {
@@ -199,6 +206,7 @@ impl Launch {
     pub fn shell(cwd: Option<std::path::PathBuf>) -> Self {
         let program = std::env::var("SHELL")
             .ok()
+            .map(|value| value.trim().to_owned())
             .filter(|value| usable_shell(value))
             .unwrap_or_else(|| "/bin/sh".into());
         // Interactive line editing, history, and completion belong to the selected shell.
