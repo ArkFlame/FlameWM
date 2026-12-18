@@ -832,7 +832,9 @@ fn prop_value(name: &str, item: &MessageItem) -> PropValue {
         ("Title", MessageItem::Str(value)) => {
             PropValue::Str(truncate_on_boundary(value, MAX_ITEM_TEXT_BYTES).to_owned())
         }
-        (_, MessageItem::Str(value)) => PropValue::Str(value.clone()),
+        (_, MessageItem::Str(value)) => {
+            PropValue::Str(truncate_on_boundary(value, MAX_ITEM_TEXT_BYTES).to_owned())
+        }
         (_, MessageItem::ObjectPath(path)) => PropValue::Str(path.to_string()),
         (_, MessageItem::Bool(value)) => PropValue::Bool(*value),
         _ => PropValue::Other,
