@@ -125,7 +125,7 @@ pub fn bookmarks_file(config_home: &Path) -> PathBuf {
 
 #[must_use]
 pub fn load_bookmarks(file: &Path) -> Vec<Bookmark> {
-    fs::read_to_string(file)
+    flamewm_api::safe_config::read_text(file)
         .map(|text| parse_bookmarks(&text))
         .unwrap_or_default()
 }

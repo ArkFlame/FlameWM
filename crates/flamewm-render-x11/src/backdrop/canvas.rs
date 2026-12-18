@@ -343,8 +343,16 @@ pub(super) fn canvas_cache_path(
 }
 
 pub(super) fn load_canvas(file: &std::path::Path, root: (u32, u32)) -> Option<BlurredCanvas> {
-    let bytes = std::fs::read(file).ok()?;
     let header = CANVAS_CACHE_MAGIC.len() + 8;
+    // The cached canvas is a downscale of the root, so a valid file never exceeds the root's RGBA
+    // size plus the header. Reading one byte past that rejects a bloated cache file unread.
+    let limit = u64::from(root.0) * u64::from(root.1) * 4 + header as u64;
+    let mut bytes = Vec::new();
+    let mut reader = std::io::Read::take(std::fs::File::open(file).ok()?, limit + 1);
+    std::io::Read::read_to_end(&mut reader, &mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
     if bytes.len() < header || &bytes[..CANVAS_CACHE_MAGIC.len()] != CANVAS_CACHE_MAGIC {
         return None;
     }

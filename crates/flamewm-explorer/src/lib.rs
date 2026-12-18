@@ -1216,7 +1216,7 @@ fn base_places(home:&Path) -> Vec<Place> {
         }
     }
     places.push(Place{name:"Local Disk".into(),path:PathBuf::from("/"),removable:false,group:PlaceGroup::Devices,icon:"drive",device:None});
-    if let Some(config)=config && let Ok(source)=fs::read_to_string(config.join("gtk-3.0/bookmarks")) {
+    if let Some(config)=config && let Ok(source)=flamewm_api::safe_config::read_text(&config.join("gtk-3.0/bookmarks")) {
         for line in source.lines().take(128) {
             let mut words=line.splitn(2,' ');
             if let Some(path)=words.next().and_then(unescape_uri).filter(|p|probe::is_dir(p)) {
