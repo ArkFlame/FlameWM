@@ -31,6 +31,9 @@ const MAX_DECODE_EDGE: u32 = 4096;
 /// quickly and warms its header/file stamp; at 512x512x4 it is at most ~1 MiB resident, against
 /// ~64 MiB for a full 4096-edge decode the user may never ask for.
 const PREFETCH_EDGE: u32 = 512;
+/// Largest source (in pixels) a background neighbour preview will decode, since the decoders build
+/// the full raster before scaling down. Larger neighbours are decoded only when opened.
+const PREFETCH_MAX_PIXELS: u64 = 24_000_000;
 
 /// One RGBA pixel is four bytes.
 const RGBA_BYTES: usize = 4;
@@ -387,9 +390,17 @@ fn decode_file_bounded(
     if declared.is_some_and(|(width, height)| width.saturating_mul(height) > MAX_PIXELS) {
         return Err("image has too many pixels to show".into());
     }
+    // A neighbour preview of a large image would hold a full decode (about 3 to 4 bytes per source
+    // pixel) next to the active image's own; skip it, the image is decoded when it is opened.
+    if edge == PREFETCH_EDGE
+        && declared.is_some_and(|(width, height)| width.saturating_mul(height) > PREFETCH_MAX_PIXELS)
+    {
+        return Err("neighbour preview skipped: image too large".into());
+    }
     let reduced = declared.and_then(|(width, height)| decode_target_at(width, height, edge));
     check_not_cancelled(cancelled)?;
-    // Reduce at decode time: never build a full 100 MP RGBA just to scale it down afterwards.
+    // Reduce at decode time. The JPEG and PPM paths still build a full RGB raster before the area
+    // scale (PNG, WebP and GIF a full RGBA one), so the peak is the source size, not the target.
     let (image, full) = if let Some((width, height)) = reduced {
         (
             decode_bytes_at(&bytes, format, width, height, ScaleFilter::Area)?,
