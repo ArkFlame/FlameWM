@@ -511,9 +511,14 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         }
     };
     // A process that held the source open can still have written to it between the verification and
-    // the park. The copy is already published, so keep the parked original instead of deleting it
-    // (a re-walk that fails or is cancelled counts as a change: keeping is the safe side).
-    if !tree_fingerprint(&parked, cancel).is_ok_and(|after| after == before) {
+    // the park. The copy is already published, so keep the parked original instead of deleting it.
+    // A re-walk that fails counts as a change (keeping is the safe side); one cut short by a
+    // cancellation is not reported as a failed move, so it finishes as it did before this check.
+    let unchanged = match tree_fingerprint(&parked, cancel) {
+        Ok(after) => after == before,
+        Err(_) => cancel.is_cancelled(),
+    };
+    if !unchanged {
         return Err(io::Error::other(format!(
             "moved to {}, but the original changed or could not be re-checked; it is kept at {}",
             to.display(), parked.display())));
