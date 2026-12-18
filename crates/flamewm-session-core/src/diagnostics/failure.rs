@@ -109,7 +109,10 @@ pub fn append_record(path: &Path, record: &FailureRecord) -> io::Result<()> {
 /// fallback is shared between local users, so a planted symlink must never redirect the append.
 /// The pre-check gives a clear error everywhere; on Linux x86_64 and aarch64 `O_NOFOLLOW` also
 /// closes the check-then-open window. New files are created mode 0600.
-fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
+///
+/// # Errors
+/// Returns an error when the final component is a symlink or the open fails.
+pub fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

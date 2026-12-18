@@ -4,7 +4,7 @@
 //! formatting live in `flamewm_session_core::diagnostics`; this file only gathers facts.
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use flamewm_session_core::SessionPaths;
 use flamewm_session_core::diagnostics::{
     DirState, Finding, LOG_ROTATE_BYTES, Severity, X_EXTENSIONS, component_finding, config_dir_for,
-    dir_finding, display_finding, extension_finding, fallback_log_path, log_line, rotated_log_path,
+    dir_finding, display_finding, extension_finding, fallback_log_path, log_line,
+    open_log_no_follow, rotated_log_path,
     runtime_dir_finding, session_log_path,
 };
 use flamewm_wm_x11::dependencies::{INVENTORY, Impact, install_hint, log_missing_once};
@@ -78,7 +79,7 @@ fn open_log(path: &Path) -> std::io::Result<File> {
     if fs::metadata(path).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
         let _ = fs::rename(path, rotated_log_path(path));
     }
-    OpenOptions::new().create(true).append(true).open(path)
+    open_log_no_follow(path)
 }
 
 /// Writes one line to the session log and to stderr (which the display manager captures).
