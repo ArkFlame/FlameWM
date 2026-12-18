@@ -684,21 +684,31 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
             }
             WorkerJob::EmptyTrash { base } => {
                 let mut report = BatchReport::default();
-                let listed = match trash::list(&base) {
-                    Ok(entries) => entries,
-                    // A missing trash is empty; a refused one (symlinked info/files) is an error
-                    // the user must see, not a silent "Emptied Trash".
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(error) => {
-                        report.record(&base, Err(error));
-                        Vec::new()
+                // `list` stops at `MAX_TRASH_ENTRIES`, so a larger trash needs further passes; a pass
+                // that removed nothing ends the loop so a stubborn entry cannot spin it.
+                loop {
+                    let listed = match trash::list(&base) {
+                        Ok(entries) => entries,
+                        // A missing trash is empty; a refused one (symlinked info/files) is an error
+                        // the user must see, not a silent "Emptied Trash".
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                        Err(error) => {
+                            report.record(&base, Err(error));
+                            Vec::new()
+                        }
+                    };
+                    let full_page = listed.len() >= trash::MAX_TRASH_ENTRIES;
+                    let mut removed_any = false;
+                    for entry in listed {
+                        let removed = [&entry.stored, &entry.info]
+                            .iter()
+                            .try_for_each(|p| fs::remove_file(p).or_else(|_| fs::remove_dir_all(p)));
+                        removed_any |= removed.is_ok();
+                        report.record(&entry.stored, removed);
                     }
-                };
-                for entry in listed {
-                    let removed = [&entry.stored, &entry.info]
-                        .iter()
-                        .try_for_each(|p| fs::remove_file(p).or_else(|_| fs::remove_dir_all(p)));
-                    report.record(&entry.stored, removed);
+                    if !(full_page && removed_any) {
+                        break;
+                    }
                 }
                 send_wake(
                     &mut wake,
