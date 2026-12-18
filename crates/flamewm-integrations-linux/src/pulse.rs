@@ -721,10 +721,11 @@ fn start_full_pass(hub: &Hub, epoch: u64) {
         generation,
     };
     let _operation = introspector.get_server_info(move |server| {
-        let Some(sink_name) = server.default_sink_name.as_ref() else {
-            mark_disconnected(&pass.hub, pass.generation);
-            return;
-        };
+        // No default sink (no device loaded yet, or a headless server) is a valid, empty audio state,
+        // exactly like a missing default source below. Disconnecting here made `ready()` reset the
+        // reconnect counters on every pass, a tight connect/teardown loop that never reached the slow
+        // retry.
+        let sink_name = server.default_sink_name.as_deref().unwrap_or_default();
         request_audio_lists(
             &pass,
             sink_name.to_string(),
