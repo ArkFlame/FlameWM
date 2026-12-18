@@ -2,6 +2,9 @@ use flamewm_api::background::BackgroundState;
 use flamewm_api::ports::BackgroundPort;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
+/// Longest wallpaper path, in bytes, the service accepts (Linux `PATH_MAX`).
+const MAX_WALLPAPER_PATH_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackgroundService {
     current: Option<BackgroundState>,
@@ -28,6 +31,16 @@ impl BackgroundService {
             return Err(FlameError::new(
                 ErrorCode::InvalidArgument,
                 "wallpaper path is empty",
+            ));
+        }
+        // A real file path never exceeds PATH_MAX and never holds NUL; the value is projected into
+        // the persisted background state and re-read by the desktop on every reload.
+        if state.wallpaper_path.len() > MAX_WALLPAPER_PATH_BYTES
+            || state.wallpaper_path.contains('\0')
+        {
+            return Err(FlameError::new(
+                ErrorCode::InvalidArgument,
+                "wallpaper path is not a valid file path",
             ));
         }
         if self.current.as_ref() == Some(&state) {
