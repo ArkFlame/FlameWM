@@ -186,6 +186,17 @@ impl SessionLockHandler for State {
         }
         // History holds text copied before the lock; it must not be listable or re-selectable now.
         self.clear_clipboard_history();
+        // A selection owned by a live client is served straight to whichever client has focus, so the
+        // lock client could read text copied before the lock. Drop both selections and the kept text.
+        {
+            use smithay::wayland::selection::SelectionTarget;
+            use smithay::wayland::selection::data_device::clear_data_device_selection;
+            use smithay::wayland::selection::primary_selection::clear_primary_selection;
+            self.compat.clipboard.slot_mut(SelectionTarget::Clipboard).clear();
+            self.compat.clipboard.slot_mut(SelectionTarget::Primary).clear();
+            clear_data_device_selection(&self.display, &self.seat);
+            clear_primary_selection(&self.display, &self.seat);
+        }
         // A snap ring from a drag the lock just cancelled would otherwise ghost after unlock.
         self.snap_preview.hide();
         let control = self.control.clone();
