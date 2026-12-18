@@ -571,6 +571,10 @@ fn marquee_rect_from_args(args: &[WireValue]) -> Result<Rect, ControlError> {
     if rect.width <= 0 || rect.height <= 0 {
         return Err(invalid("marquee width and height must be positive"));
     }
+    // `right()`/`bottom()` add these unchecked; a rect that wraps would select the wrong icons.
+    if rect.x.checked_add(rect.width).is_none() || rect.y.checked_add(rect.height).is_none() {
+        return Err(invalid("marquee rect extends past the coordinate range"));
+    }
     Ok(rect)
 }
 
