@@ -3,6 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,7 +51,14 @@ pub fn load_with(path: &Path, cancelled: &dyn Fn() -> bool) -> (Preview, usize) 
     if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return (Preview::Unavailable, 0);
     }
-    let Ok(file) = OpenOptions::new().read(true).open(path) else {
+    // Non-blocking open (Linux O_NONBLOCK, same value as `thumbs::open_source`): a path swapped for a
+    // FIFO after the stat above must not park the single preview thread in `open`. The `is_file`
+    // check on the handle below then rejects it.
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(0o4000)
+        .open(path)
+    else {
         return (Preview::Unavailable, 0);
     };
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
