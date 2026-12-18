@@ -1401,9 +1401,16 @@ impl NetworkManagerProvider {
                         "NetworkManager secret request has no saved access point",
                     ));
                 };
-                let request = self
-                    .controller
-                    .request_secret_from_agent(access_point_path)?;
+                let request = match self.controller.request_secret_from_agent(access_point_path)
+                {
+                    Ok(request) => request,
+                    Err(error) => {
+                        // NetworkManager waits on this call until its own timeout unless it
+                        // is answered: a failed prompt must cancel it, not drop it.
+                        self.send_user_canceled(reply)?;
+                        return Err(error);
+                    }
+                };
                 self.secret_context = Some(SecretContext {
                     request_id: request.request_id,
                     sent_at: Instant::now(),
