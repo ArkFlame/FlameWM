@@ -40,3 +40,15 @@ Commits (local, unpushed): cab2f6c1a property cap; 483d365e2 atomic shortcut cop
 5. Scoped perf (`scripts/perf/scoped-scenarios`, `flamewm-profiler`) before/after for hover and drain; PSS from `/proc/PID/smaps_rollup`.
 6. Held V36 items (see `V36-CHECKPOINT.md`): idle lock via logind, autostart runner, Settings write wake, Explorer probe/prefs off the UI thread.
 7. Push is blocked: `.githooks/pre-push` runs `python3 -I tools/architecture_guard.py` (python forbidden for agents); never bypass.
+
+## Lock presentation analysis (parent, source-only; DRM not runnable on this host)
+`SessionLockHandler::lock` (`session_lock.rs`) confirms with `confirmation.lock()` before the cover is queued, so `locked` is sent up to one vblank before a covered frame reaches every output. Severity reassessed as protocol conformance, not a content leak: `session_locked` and the opaque `lock_cover` are set in the same handler call, no client input or content is reachable after it, and nothing the user did not already see is exposed before the first covered flip. A correct fix holds the `SessionLocker` until each output's first flip *queued after the lock* completes (DRM `frame_submitted` `Completed` in `drm/mod.rs` ~4963, plus the nested present), with a calloop `Timer` deadline fallback so a never-flipping output cannot leave the locker unconfirmed. The in-flight-flip ordering (a completion may belong to a pre-lock frame; `out.flips`/`generation` would have to tag it) is the part that cannot be validated without a DRM seat or VM, so it is deliberately NOT landed blind. Next owner: write the pure `LockConfirmation` state machine with tests, wire DRM + winit, prove on a VM.
+
+## Scoped perf (parent, `scripts/perf/scoped-scenarios`, release binaries via FLAMEWM_BIN_DIR, XTEST helper built by `scripts/perf/build-input-helper`)
+Single post-V37 build only; no pre-V37 binary was built, so there is NO before/after comparison yet.
+| Scenario | Top shares of the sampled profiler second |
+|---|---|
+| idle | wait 100.0, dispatch.flush 0.0 |
+| pointer | wait 100.0 (the helper's pointer path did not wake the compositor; scenario not discriminating here) |
+| window-move | wmwayland.dispatch.render 98.4, dispatch.wayland 0.1, control 0.0, flush 0.0, timer 0.0 |
+Largest share is render during window move; PSS (`/proc/PID/smaps_rollup`) not measured this session.
