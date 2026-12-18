@@ -512,8 +512,8 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
 }
 
 /// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source. The
-/// source's own modification time must also be unchanged, which catches a same-size rewrite of a
-/// file (or an entry added to or removed from the top directory) while the copy ran.
+/// source's own modification time must also be unchanged: that catches a same-size rewrite when the
+/// source is a file, or an entry added or removed at the top of a directory (not a nested rewrite).
 fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<()> {
     let stamp = || fs::symlink_metadata(from).and_then(|meta| meta.modified()).ok();
