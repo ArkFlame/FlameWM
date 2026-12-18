@@ -18,14 +18,27 @@ pub fn set_app_scopes(enabled: bool) {
 }
 
 /// `systemd-run --user --scope -- /bin/true` exits 0 only when a transient scope can be created.
+/// The caller is the compositor, so a user manager that never answers must not hang it: the wait is
+/// bounded and a timeout counts as "not usable" (scopes stay off for this process).
 fn probe_scopes() -> bool {
-    std::process::Command::new("systemd-run")
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let Ok(mut child) = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--", "/bin/true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .spawn()
+    else {
+        return false;
+    };
+    let (verdict, answer) = std::sync::mpsc::channel();
+    // The waiter owns and reaps the child; after a timeout it simply finishes whenever systemd-run does.
+    let waiter = std::thread::Builder::new()
+        .name("flamewm-scope-probe".into())
+        .spawn(move || {
+            let _ = verdict.send(child.wait().is_ok_and(|status| status.success()));
+        });
+    waiter.is_ok() && answer.recv_timeout(PROBE_TIMEOUT).unwrap_or(false)
 }
 
 /// Builds `systemd-run --user --scope` around `command`, so the application is exec'd inside a new
