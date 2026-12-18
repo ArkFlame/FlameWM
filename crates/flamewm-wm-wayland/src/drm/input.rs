@@ -209,14 +209,12 @@ pub(super) fn handle_input(
         }
         InputEvent::DeviceRemoved { device } => {
             let was_keyboard = device.has_capability(DeviceCapability::Keyboard);
-            let last_keyboard = {
-                let mut d = drm.borrow_mut();
-                d.keyboards.retain(|known| *known != device);
-                d.keyboards.is_empty()
-            };
-            if was_keyboard && last_keyboard {
-                // The unplugged keyboard never sent its releases: release them now so no modifier
-                // stays latched and no pending swallow outlives its key.
+            drm.borrow_mut().keyboards.retain(|known| *known != device);
+            if was_keyboard {
+                // Smithay's pressed-key set is seat-wide, not per device, so the unplugged board's
+                // held keys stay latched while another keyboard is attached. Release them all now,
+                // so no modifier stays latched and no pending swallow outlives its key; a key still
+                // held on a remaining board only loses its repeat.
                 state.release_all_pressed_keys();
             }
             state.process_input::<LibinputInputBackend>(InputEvent::DeviceRemoved { device });
