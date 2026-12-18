@@ -2499,6 +2499,10 @@ impl XwmHandler for State {
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        // Same gate as the xdg request: only a press already forwarded to the client and still held.
+        if !crate::input::pointer::client_button_held() {
+            return;
+        }
         let Some(id) = self.x11_id(&window) else {
             return;
         };
@@ -2514,6 +2518,9 @@ impl XwmHandler for State {
     }
 
     fn resize_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32, edge: ResizeEdge) {
+        if !crate::input::pointer::client_button_held() {
+            return;
+        }
         let Some(id) = self.x11_id(&window) else {
             return;
         };
