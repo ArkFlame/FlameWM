@@ -1209,8 +1209,8 @@ fn prune(dir: &Path, skipped: &mut usize) -> Result<()> {
             }
             prune(&path, skipped)?;
         } else if file_type.is_file() {
-            if mode & 0o7000 != 0 {
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777));
+            if mode & 0o7022 != 0 {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o755));
             }
         } else {
             fs::remove_file(&path)?;

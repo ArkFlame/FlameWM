@@ -651,9 +651,11 @@ fn write_file(
                 "entry declares {declared} bytes but expanded to {n}"
             )));
         }
-        // Permission bits only: setuid/setgid/sticky are never restored from an archive.
+        // Permission bits only: setuid/setgid/sticky are never restored from an archive, and group/other
+        // write is dropped like the default umask (and like directories above), so an archive cannot
+        // hand other local users write access to what it extracts.
         if let Some(bits) = mode {
-            out.set_permissions(fs::Permissions::from_mode(bits & 0o777))?;
+            out.set_permissions(fs::Permissions::from_mode(bits & 0o755))?;
         }
         fs::rename(&temp, &target)?;
         temp_guard.armed = false;
