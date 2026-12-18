@@ -9,11 +9,14 @@ pub fn tokenize_exec(exec: &str) -> FlameResult<Vec<String>> {
         match quote {
             Some('"') => match ch {
                 '"' => quote = None,
-                '\\' => token.push(
-                    chars
-                        .next()
-                        .ok_or_else(|| FlameError::invalid("unterminated Exec escape"))?,
-                ),
+                // GLib keeps the backslash unless it escapes one of these characters.
+                '\\' => match chars.peek().copied() {
+                    Some(next @ ('"' | '\\' | '`' | '$')) => {
+                        chars.next();
+                        token.push(next);
+                    }
+                    _ => token.push('\\'),
+                },
                 _ => token.push(ch),
             },
             Some('\'') => match ch {
