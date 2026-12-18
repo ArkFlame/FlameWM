@@ -103,13 +103,13 @@ fn request(url: &str, headers: &[(&str, String)]) -> Result<String, &'static str
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "curl is not available")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(config.as_bytes()).is_err() {
-            // A curl that exited before reading its config (EPIPE) must still be reaped.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("request could not be sent");
-        }
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(config.as_bytes()).is_err()
+    {
+        // A curl that exited before reading its config (EPIPE) must still be reaped.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("request could not be sent");
     }
     let mut buffer = Vec::new();
     let read = match child.stdout.take() {

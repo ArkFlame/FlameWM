@@ -76,13 +76,10 @@ pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
         return Ok(total);
     };
     let mut stack = vec![children];
-    loop {
-        // Take the next entry without holding a borrow of `stack`, so a sub-directory
-        // iterator can be pushed while the parent stays open.
-        let next = match stack.last_mut() {
-            Some(iter) => iter.next(),
-            None => break,
-        };
+    while let Some(iter) = stack.last_mut() {
+        // `iter` borrows `stack` only for this `next()`, so a sub-directory iterator can be pushed
+        // below while the parent stays open.
+        let next = iter.next();
         let Some(child) = next else {
             stack.pop();
             continue;

@@ -27,7 +27,7 @@ pub const MOD_SUPER: u16 = 1 << 6;
 /// Lock state bits that must not change which binding fires.
 const LOCK_BITS: u16 = MOD_LOCK | MOD_NUM_LOCK;
 
-/// XKB effective keyboard group, reported in bits 13-14 of a KeyPress state. It selects the layout,
+/// XKB effective keyboard group, reported in bits 13-14 of a `KeyPress` state. It selects the layout,
 /// not a modifier, so it must not change which binding fires (a second layout would silently kill
 /// every chord).
 const GROUP_BITS: u16 = 0x6000;
@@ -279,7 +279,7 @@ pub fn is_optional_keysym(keysym: u32) -> bool {
 }
 
 /// True for a chord whose key is one printable ASCII character, or one of the editing keys every
-/// text field needs (Return, KP_Enter, Tab, BackSpace, Delete, the arrows), held without Ctrl, Alt
+/// text field needs (Return, `KP_Enter`, Tab, `BackSpace`, Delete, the arrows), held without Ctrl, Alt
 /// or Super. A root grab on such a key fires on ordinary typing: a bare `d` grab would trigger its
 /// action on every `d` and would also shadow the real `Super+d` / `Ctrl+Alt+d` chords, and a bare
 /// Return grab would swallow Enter in every client. Keys with no typing role (Print, F-keys, XF86

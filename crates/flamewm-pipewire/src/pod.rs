@@ -40,7 +40,7 @@ pub enum PodError {
     TooDeep,
 }
 
-/// Deepest struct/object/choice nesting accepted. Real PipeWire pods nest a handful of levels; a
+/// Deepest struct/object/choice nesting accepted. Real `PipeWire` pods nest a handful of levels; a
 /// hostile chain of 8-byte struct headers would otherwise recurse once per header and overflow
 /// the stack (an abort) long before the 16 MiB frame limit.
 const MAX_POD_DEPTH: u8 = 32;

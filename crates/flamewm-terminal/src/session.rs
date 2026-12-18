@@ -261,8 +261,9 @@ impl Session {
     }
 
     /// Queues `bytes` for the child. Returns `false` when the chunk was refused: backpressure
-    /// (WouldBlock past the backlog cap) drops it, a dead child (BrokenPipe) ends input. Neither may
+    /// (`WouldBlock` past the backlog cap) drops it, a dead child (`BrokenPipe`) ends input. Neither may
     /// panic in the event loop.
+    #[allow(clippy::must_use_candidate)] // advisory result: most callers drop a refused chunk
     pub fn write(&self, bytes: Vec<u8>) -> bool {
         self.pty.write(bytes).is_ok()
     }

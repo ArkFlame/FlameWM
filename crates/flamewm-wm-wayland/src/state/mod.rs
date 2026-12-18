@@ -1239,7 +1239,7 @@ impl State {
     }
 
     /// The client's declared `xdg_toplevel` `(min, max)` sizes, `(0, 0)` per axis when it set none.
-    /// Windows without a toplevel (XWayland) report no limits.
+    /// Windows without a toplevel (`XWayland`) report no limits.
     pub(crate) fn client_size_limits(&self, id: WindowId) -> ((i32, i32), (i32, i32)) {
         self.toplevel(id).map_or(((0, 0), (0, 0)), |surface| {
             smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {

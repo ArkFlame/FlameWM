@@ -265,7 +265,7 @@ fn shortcut_stem(file_name: &str) -> (String, Option<String>) {
 }
 
 /// Shortcut path for `suffix`, keeping the source extension before the directory join.
-fn shortcut_path(desktop: &Path, extension: &Option<String>, suffix: &str) -> PathBuf {
+fn shortcut_path(desktop: &Path, extension: Option<&str>, suffix: &str) -> PathBuf {
     match extension {
         Some(extension) => desktop.join(format!("{suffix}.{extension}")),
         None => desktop.join(suffix),
@@ -279,17 +279,25 @@ fn shortcut_path(desktop: &Path, extension: &Option<String>, suffix: &str) -> Pa
 #[must_use]
 pub fn shortcut_destination(desktop: &Path, file_name: &str) -> PathBuf {
     let (stem, extension) = shortcut_stem(file_name);
-    let first = shortcut_path(desktop, &extension, &format!("{stem} link"));
+    let first = shortcut_path(desktop, extension.as_deref(), &format!("{stem} link"));
     if !path_entry_exists(&first) {
         return first;
     }
     for number in 2_u32..=u32::MAX {
-        let candidate = shortcut_path(desktop, &extension, &format!("{stem} link ({number})"));
+        let candidate = shortcut_path(
+            desktop,
+            extension.as_deref(),
+            &format!("{stem} link ({number})"),
+        );
         if !path_entry_exists(&candidate) {
             return candidate;
         }
     }
-    shortcut_path(desktop, &extension, &format!("{stem} link (overflow)"))
+    shortcut_path(
+        desktop,
+        extension.as_deref(),
+        &format!("{stem} link (overflow)"),
+    )
 }
 
 /// Candidate names tried before a shortcut copy gives up, keeping the retry bounded.
@@ -312,7 +320,7 @@ pub fn copy_shortcut_entry(desktop: &Path, file_name: &str, source: &Path) -> Fl
         } else {
             format!("{stem} link ({})", attempt + 1)
         };
-        let candidate = shortcut_path(desktop, &extension, &suffix);
+        let candidate = shortcut_path(desktop, extension.as_deref(), &suffix);
         let mut destination = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)

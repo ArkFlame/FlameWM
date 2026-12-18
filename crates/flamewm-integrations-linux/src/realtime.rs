@@ -258,7 +258,11 @@ fn park_pending_reap(child: std::process::Child) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while pending.len() >= PENDING_REAP_LIMIT {
-        pending.remove(0);
+        // Over the cap: a thread waits on the oldest so it never lingers as a zombie.
+        let mut oldest = pending.remove(0);
+        std::thread::spawn(move || {
+            let _ = oldest.wait();
+        });
     }
     pending.push(child);
 }

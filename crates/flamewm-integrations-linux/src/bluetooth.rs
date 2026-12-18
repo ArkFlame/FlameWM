@@ -408,7 +408,7 @@ fn device_visible(entry: &DeviceEntry) -> bool {
         || entry.connected
 }
 
-/// Most devices a snapshot carries: BlueZ lists every device it ever saw, so a crowded place would
+/// Most devices a snapshot carries: `BlueZ` lists every device it ever saw, so a crowded place would
 /// otherwise grow the snapshot, its wire encoding and the UI rows without bound.
 const SNAPSHOT_DEVICE_CAP: usize = 256;
 

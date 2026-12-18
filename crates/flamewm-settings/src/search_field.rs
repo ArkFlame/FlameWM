@@ -377,10 +377,8 @@ pub(crate) fn apply_search_keys(query: &mut String, focused: &mut bool, text: &s
             }
             // Characters past the cap are dropped: every later key re-scans the page names or the
             // font list against the whole query, so a pasted megabyte must not grow it.
-            ch if !ch.is_control() => {
-                if query.chars().count() < SEARCH_QUERY_MAX_CHARS {
-                    query.push(ch);
-                }
+            ch if !ch.is_control() && query.chars().count() < SEARCH_QUERY_MAX_CHARS => {
+                query.push(ch);
             }
             _ => {}
         }
