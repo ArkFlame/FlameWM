@@ -5,7 +5,7 @@
 
 **A window manager and desktop shell for Linux, written in Rust, with its UI in HTML and CSS compiled to native code.**
 
-Extremely efficient. Two sessions: X11 and Wayland.
+Two sessions are available: X11 and Wayland.
 
 [![License: LGPL-2.0-only](https://img.shields.io/badge/license-LGPL--2.0--only-blue)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-workspace-b7410e)
@@ -19,7 +19,7 @@ Extremely efficient. Two sessions: X11 and Wayland.
 
 <a href="https://discord.gg/EJpg3degr"><img src="https://img.shields.io/badge/Join%20the%20FlameWM%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the FlameWM Discord"></a>
 
-[Screenshots](#screenshots) · [Features](#features) · [Status](#status) · [Install](#install) · [Build](#build-from-source) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](#contributing)
+[Screenshots](#screenshots) · [Features](#features) · [Release](#release) · [Install](#install) · [Build](#build-from-source) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](#contributing)
 
 <img src="assets/screenshots/overview.webp" alt="FlameWM desktop with a Terminal running flamefetch, an Explorer window, desktop widgets (clock, CPU, memory, media) and the taskbar" width="100%">
 
@@ -29,14 +29,13 @@ Extremely efficient. Two sessions: X11 and Wayland.
 
 ## Why FlameWM
 
-- **Native and small.** The shell is HTML and CSS, compiled at build time. There is no embedded browser. Idle figures are in [Performance](#performance).
-- **One desktop, one owner per job.** The window manager, shell, settings, lock screen and apps are separate crates. The layering rules are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-- **Honest status.** Open work is tracked in [`docs/TODO.md`](docs/TODO.md). Known issues are listed below, not hidden.
+- The shell uses HTML and CSS compiled at build time; it does not embed a browser.
+- The window manager, shell, settings, lock screen and apps are separate crates. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- Open work is tracked in [`docs/TODO.md`](docs/TODO.md).
 
 ## Screenshots
 
-| Start menu | Categories, search, and an All Programs list (optional default in Taskbar settings) |
-| Explorer, Terminal and widgets | Start menu and Dock |
+| Explorer and Terminal | Start menu |
 | --- | --- |
 | ![Explorer and Terminal over a blurred wallpaper, with the Dock enabled at the bottom](assets/screenshots/desktop.webp) | ![Start menu over translucent windows](assets/screenshots/start-menu.webp) |
 
@@ -44,83 +43,31 @@ The screenshots come from an isolated FlameWM session on a private Xvfb display,
 
 ## Features
 
-Status key: **Shipped** is in the current source and used in the screenshots. **Partial** is present with stated gaps. **Planned** is not yet built.
-
-| Area | Feature | Status |
-| --- | --- | --- |
-| Window management (X11) | Reparenting, focus, minimize, maximize, fullscreen, move, resize | Shipped |
-| Window management (X11) | Snap previews | Shipped |
-| Window management (X11) | Keyboard-switched workspaces | Shipped |
-| Desktop | Icons, context menus, wallpapers | Shipped |
-| Panel | Taskbar, Start menu, status popovers, Dock (pill layout) | Shipped; Dock is partial, see [`docs/DOCK_DESIGN.md`](docs/DOCK_DESIGN.md) |
-| Widgets | Clock, CPU, memory, media | Shipped |
-| Notifications | `org.freedesktop.Notifications` server, history centre grouped by app, popup suppression | Shipped; Do Not Disturb works in the backend, its toggle is not yet in the centre UI |
-| Settings | Settings application | Shipped |
-| Lock screen | PAM authentication (X11) | Shipped on X11; not on Wayland |
-| Screenshots | Full screen, monitor, window, region, annotation, clipboard, optional `ffmpeg` recording | Shipped; see [`docs/SCREENSHOT.md`](docs/SCREENSHOT.md) |
-| Audio | Volume on-screen display for XF86 audio keys | Shipped |
-| Apps | Task manager, terminal, file explorer, finder | Shipped |
-| Weather | Open-Meteo popup | Shipped; off by default, needs network |
-| ARK AI | Optional ARK AI chat window | Shipped; off by default, see [ARK AI](#ark-ai) |
-| Wayland | Compositor on Smithay, runs native Wayland and XWayland clients | Shipped; see [Wayland known limitations](#wayland-known-limitations) |
-| Wayland | DRM/KMS backend | Shipped; owner-reported working on a real laptop, not re-verified in CI |
-| Wayland | Nested window backend, for testing inside another session | Shipped |
-| Displays | Per-output layout and scale | Partial; per-output scale is persisted under `wayland-{index}` and applied to the matching DRM output (static proof only; index 0 is the only output the platform snapshot reports today, so index > 0 is unproven at runtime); multi-output placement is not applied by the compositor; no runtime proof; see [`docs/backlog/displays.md`](docs/backlog/displays.md) |
+- X11 window management, workspaces, desktop icons, wallpapers and panels.
+- Settings, widgets, notifications, screenshots, audio controls and built-in apps.
+- Optional features include ARK AI and weather.
+- Wayland runs native Wayland and XWayland clients, with DRM/KMS and nested backends. See [`docs/WAYLAND_PLAN.md`](docs/WAYLAND_PLAN.md).
+- Some display features and the Dock are incomplete; see [`docs/WINDOW_MANAGEMENT.md`](docs/WINDOW_MANAGEMENT.md) and [`docs/DOCK_DESIGN.md`](docs/DOCK_DESIGN.md).
 
 Full comparison with another desktop is in [`docs/competitors/`](docs/competitors/README.md).
 
 ## Window management, workspaces and multiple displays
 
-Short summary. Every claim, its evidence and its runtime status is in [`docs/WINDOW_MANAGEMENT.md`](docs/WINDOW_MANAGEMENT.md).
+See [`docs/WINDOW_MANAGEMENT.md`](docs/WINDOW_MANAGEMENT.md) for window behavior, workspaces and display support.
 
-| Topic | X11 (default session) | Wayland (native DRM/nested) |
-| --- | --- | --- |
-| Window styles | Shipped: floating, edge and corner snap previews, halves, quarters, maximize, Super+arrow keyboard tiling | Partial: floating, snap preview and Super+arrow tiling in source; runtime unproven. xdg parent placement in source |
-| Workspaces | Shipped: one global set (up to 18), keyboard switching, move by key | Partial: same grid model in source, runtime unproven; not per-output |
-| Multiple displays | Partial: RandR topology tracked, windows rehomed when an output goes away; per-output scale not applied | Partial: per-output scale applied only to the output the compositor drives; multi-output placement not applied; hotplug rescans connectors |
+## Release
 
-- There are no automatic tiling layouts (no master/stack or column tiling); "tiling" means explicit Super+arrow placement into halves and quarters.
-- Workspaces are global, not per monitor: one current workspace for the whole session. The count comes from `workspaces.count`.
-- Ctrl+Super+arrows move through the workspace grid (two rows) and do not wrap. Super+1 to Super+9 activate and Super+Shift+1 to Super+Shift+9 move a window; workspaces 10 to 18 have no default key.
-- X11 dialogs with `WM_TRANSIENT_FOR` are centred over their parent and follow its workspace. Wayland now centres `xdg_toplevel.set_parent` children over their parent (runtime unproven).
-- Sticky (on all workspaces) exists in the X11 model; no default key binds it, so it is effectively unproven for users.
-- Hotplug, per-output scale and multi-output placement have no runtime proof on any backend; the README status table above is the authority.
-- Lock: the X11 PAM lock is Shipped, but its coverage of a second monitor is unproven. On Wayland the session lock covers only the driven output; second-output lock surfaces are not rendered yet.
+Release history is in [`CHANGELOG.md`](CHANGELOG.md). The current version is printed by `./scripts/version`.
 
-Source: `crates/flamewm-wm-x11/src/wm/workspace.rs`, `crates/flamewm-wm-wayland/src/model.rs`, `crates/flamewm-platform/src/shortcuts.rs`, `crates/flamewm-api/src/workspace.rs`.
+Choose X11 or Wayland from your display manager. Wayland runs native Wayland and XWayland clients; the shell, desktop and settings run through XWayland. Install from a working X11 session first. If Wayland fails, choose **FlameWM** at the login screen; its wrapper does not fall back to X11.
 
-## Status
-
-FlameWM is a source-level release. It does not claim parity with the historical IceWM or C implementations. Release history is in [`CHANGELOG.md`](CHANGELOG.md). The current version is printed by `./scripts/version`.
-
-Both sessions are supported. The Wayland session is owner-reported working on a real laptop; that report is not re-verified by CI or in the build sandbox. See [`docs/INSTALL.md`](docs/INSTALL.md) and [`docs/PACKAGING.md`](docs/PACKAGING.md).
-
-## Sessions
-
-| Session | Entry | Notes |
-| --- | --- | --- |
-| FlameWM (X11) | `/usr/share/xsessions/flamewm.desktop` | Default. |
-| FlameWM (Wayland) | `/usr/share/wayland-sessions/flamewm-wayland.desktop` | Native DRM/KMS. A nested window backend exists for testing inside another session. |
-
-The Wayland compositor is `crates/flamewm-wm-wayland`, built on Smithay. It runs native Wayland clients and XWayland. The shell, desktop and settings run as XWayland clients. Install from a working X11 session first. If the Wayland session fails, choose **FlameWM** at the login screen. The wrapper does not fall back to X11 by itself.
-
-Diagnostics:
+To diagnose Wayland:
 
 ```bash
 flamewm-wayland --capabilities                  # build facts only
 flamewm-wayland --probe                         # read-only report
 tail -n 200 ~/.cache/flamewm/wayland-session.log
 ```
-
-### Wayland known limitations
-
-- Native Wayland clients are shared-memory only: EGL/dmabuf clients fall back to software or SHM. X11 clients through XWayland are unaffected.
-- Session lock (`ext-session-lock`) is implemented in `crates/flamewm-wm-wayland/src/session_lock.rs`; runtime proof pending. The lock covers only the output the compositor drives; per-output lock coverage is tracked in `lock_cover.rs` but second-output lock surfaces are not yet rendered. No screenshot portal, per-output layout or per-output scale.
-- Shell, desktop and settings run as XWayland clients, not native Wayland clients.
-- At the default 80% terminal opacity the terminal body renders black. It renders correctly at `background_opacity = 100`.
-- At the default 80% terminal opacity the terminal body renders black. It renders correctly at `background_opacity = 100`.
-
-The full status is in [`docs/WAYLAND_PLAN.md`](docs/WAYLAND_PLAN.md).
 
 ## ARK AI
 
@@ -162,7 +109,11 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 
 ## Install
 
-Quick install (Debian, Ubuntu, Mint, Pop, Arch, Manjaro, EndeavourOS, Fedora):
+## Recommended distros
+
+Ubuntu, Kubuntu and Lubuntu.
+
+Quick install:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ArkFlame/FlameWM/main/install.sh | sh
