@@ -1059,7 +1059,7 @@ impl XdgShellHandler for State {
             self.set_surface_output(surface.wl_surface(), name);
         }
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
+            state.geometry = bounded_popup_geometry(positioner);
         });
         let _ = surface.send_configure();
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
@@ -1214,7 +1214,7 @@ impl XdgShellHandler for State {
         token: u32,
     ) {
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
+            state.geometry = bounded_popup_geometry(positioner);
         });
         surface.send_repositioned(token);
         let _ = surface.send_configure();
@@ -2348,4 +2348,28 @@ mod tests {
             (InvalidationKind::NoDamage, InvalidationReason::Hidden)
         );
     }
+}
+
+/// The popup rectangle for `positioner` after its client-supplied numbers are held to a range
+/// where smithay's unchecked `i32` sums (anchor point plus offset plus size) cannot overflow.
+fn bounded_popup_geometry(
+    mut positioner: PositionerState,
+) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    const LIMIT: i32 = 1 << 20;
+    let held = |value: i32| value.clamp(-LIMIT, LIMIT);
+    positioner.offset = (held(positioner.offset.x), held(positioner.offset.y)).into();
+    positioner.rect_size = (held(positioner.rect_size.w), held(positioner.rect_size.h)).into();
+    positioner.anchor_rect = smithay::utils::Rectangle::new(
+        (
+            held(positioner.anchor_rect.loc.x),
+            held(positioner.anchor_rect.loc.y),
+        )
+            .into(),
+        (
+            held(positioner.anchor_rect.size.w),
+            held(positioner.anchor_rect.size.h),
+        )
+            .into(),
+    );
+    positioner.get_geometry()
 }
