@@ -56,3 +56,12 @@ Largest share is render during window move; PSS (`/proc/PID/smaps_rollup`) not m
 ## Real X11 input session (parent, `scripts/x11-session-check`, release `flamewm`, private Xvfb :732, XTEST helper)
 Observed: click window one -> active 0x100000c; click window two -> 0x140000c; click one again -> 0x100000c (focus switches with real pointer clicks). During a 3 s XTEST motion storm (1349 motions) a third xterm was managed in 87 ms (clients 2 -> 3) and the WM stayed alive; no panic/abort in the WM log. This exercises the bounded event drain under load (no before/after, so it shows liveness, not improvement). Idle PSS of the X11 WM via `scripts/measure-idle-smaps` (8 s warmup, Xvfb :97): Pss 7202 kB, Rss 11184 kB, Private_Dirty 2304 kB (single post-V37 build; no baseline). Not exercised: minimize focus handoff (needs the titlebar button geometry), hover focus mode.
 Still open: Wayland client-driven checks (xdg move/resize serial, popups) need a bounded Wayland test client; DRM lock presentation needs a seat/VM.
+
+## Scoped perf before/after (parent, nested Wayland on private Xvfb, `scripts/perf/scoped-scenarios`, 3 samples x 3 runs per arm)
+Baseline = `c0ffd7378` (before the V37 Wayland/X11 edits, after the V36 compile fixes), release `flamewm-wayland` + `flamewm` built in a detached worktree (`CARGO_TARGET_DIR` outside the repo, worktree removed); other binaries shared. Current = HEAD release build. Top subsystem in every run is `wmwayland.dispatch.render`; its share of the sampled second:
+| Scenario | Baseline runs | Current runs |
+|---|---|---|
+| window-move | 8.2, 51.3, 11.2 | 10.2, 30.0, 2.3 |
+| marquee | 18.1, 6.5, 4.0 | 4.4, 3.9, 6.6 |
+Run-to-run spread (2.3 to 51.3) dwarfs any difference, so there is no detectable change and no regression; this harness does not exercise the V37-changed paths (X11 drain/hover run only under the X11 WM, Wayland serial gating only on client move/resize), so it is a no-regression check, not proof of improvement. Ordering of subsystems unchanged.
+`scripts/test-session-fallbacks`: 147/147 after shortening the temp prefix (`fwsf.XXXXXX`): the long prefix made the private-runtime socket path 123 bytes (limit 107) so the wrapper correctly refused with `path_too_long` before the stub ran. Assertions unchanged.
