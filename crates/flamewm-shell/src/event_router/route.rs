@@ -240,9 +240,11 @@ impl ShellLoop {
                             self.clear_network_secret(runtime)?;
                         }
                     }
-                    // A pasted newline or Tab must not reach the secret submitted to the helper.
-                    value if !value.is_empty() && !value.chars().any(char::is_control) => {
-                        self.network_secret.push_str(value);
+                    // A pasted newline or Tab must not reach the secret submitted to the helper; drop
+                    // control characters and keep the rest, like the polkit password field.
+                    value if !value.is_empty() => {
+                        let clean: String = value.chars().filter(|c| !c.is_control()).collect();
+                        self.network_secret.push_str(&clean);
                     }
                     _ => {}
                 }
@@ -622,8 +624,8 @@ impl ShellLoop {
                 // Space already activated a highlighted session row on the ui.key Press
                 // path; its typed copy must not also land in the query.
                 " " if self.start_session_row().is_some() => {}
-                value if !value.is_empty() && !value.chars().any(char::is_control) => {
-                    self.start_query.push_str(value);
+                value if !value.is_empty() => {
+                    self.start_query.extend(value.chars().filter(|c| !c.is_control()));
                     self.start_selection.reset();
                     self.start_scroll = 0;
                     self.project_start(runtime)?;
