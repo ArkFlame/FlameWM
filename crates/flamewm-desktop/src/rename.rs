@@ -107,6 +107,10 @@ pub(crate) fn sync_rename_editor(
     Ok(())
 }
 
+/// Longest file name (bytes) the rename editor accepts: the Linux `NAME_MAX`, so a pasted blob cannot
+/// grow the buffer (and its per-key redraw) past what any filesystem would take.
+const MAX_NAME_BYTES: usize = 255;
+
 pub(crate) fn handle_rename_input(
     action: &UiActionEvent,
     document: &mut impl UiDocumentAccess,
@@ -123,7 +127,7 @@ pub(crate) fn handle_rename_input(
         rename.buffer.pop();
     } else {
         for ch in text.chars() {
-            if !ch.is_control() {
+            if !ch.is_control() && rename.buffer.len() + ch.len_utf8() <= MAX_NAME_BYTES {
                 rename.buffer.push(ch);
             }
         }
