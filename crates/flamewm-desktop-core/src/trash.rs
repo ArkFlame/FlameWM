@@ -127,13 +127,16 @@ impl Trash {
         // `read_dir` follows a symlinked `files`/`info`, and the loops below would then delete the
         // link target's contents. Refuse, as `ensure_private_dir` does for every other operation.
         for dir in [location.files_dir(), location.info_dir()] {
-            if let Ok(metadata) = fs::symlink_metadata(&dir)
-                && (metadata.file_type().is_symlink() || !metadata.is_dir())
-            {
-                return Err(FlameError::new(
-                    ErrorCode::PermissionDenied,
-                    "Trash path is not a safe directory",
-                ));
+            match fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(FlameError::new(
+                        ErrorCode::PermissionDenied,
+                        "Trash path is not a safe directory",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error("stat Trash directory", error)),
             }
         }
         let mut removed = 0_usize;

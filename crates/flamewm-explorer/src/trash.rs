@@ -79,6 +79,19 @@ pub fn parse_trashinfo(text: &str) -> Option<(PathBuf, String)> {
 pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
     let info_dir = base.join("info");
     let files_dir = base.join("files");
+    // `read_dir` and the later removals follow a symlinked `info`/`files`, which would let Empty
+    // Trash or Restore act on the link target; the shared trash code refuses these too.
+    for dir in [&info_dir, &files_dir] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Trash path is not a safe directory",
+                ));
+            }
+            _ => {}
+        }
+    }
     let mut entries = Vec::new();
     for item in fs::read_dir(&info_dir)? {
         let item = item?;
