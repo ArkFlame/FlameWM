@@ -256,6 +256,22 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Whether a core pointer button is physically down. A client's `_NET_WM_MOVERESIZE` is honoured
+    /// only then: the grab it starts ends on a release, so a request with no button down would own
+    /// the pointer until the next click. A real press (the modifier drag) needs no such check.
+    pub(super) fn pointer_button_held(&self) -> Result<bool, ReplyError> {
+        let held = self.conn.query_pointer(self.screen().root)?.reply()?.mask;
+        Ok([
+            KeyButMask::BUTTON1,
+            KeyButMask::BUTTON2,
+            KeyButMask::BUTTON3,
+            KeyButMask::BUTTON4,
+            KeyButMask::BUTTON5,
+        ]
+        .iter()
+        .any(|button| held.contains(*button)))
+    }
+
     /// `_NET_WM_MOVERESIZE` from the client's own header bar or edges.
     /// Directions 0-7 are the edges/corners, 8 is move; keyboard (9-10) and
     /// cancel (11) are not honoured. Starts the same frame reducer press that
@@ -276,21 +292,6 @@ impl<C: Connection> Wm<'_, C> {
             .sessions
             .get(&client)
             .is_some_and(|session| !session.session.is_idle())
-        {
-            return Ok(());
-        }
-        // Honoured only while a button is physically held: the grab below ends on a release, and a
-        // client that asks with no button down would otherwise own the pointer until the next click.
-        let held = self.conn.query_pointer(self.screen().root)?.reply()?.mask;
-        if ![
-            KeyButMask::BUTTON1,
-            KeyButMask::BUTTON2,
-            KeyButMask::BUTTON3,
-            KeyButMask::BUTTON4,
-            KeyButMask::BUTTON5,
-        ]
-        .iter()
-        .any(|button| held.contains(*button))
         {
             return Ok(());
         }
