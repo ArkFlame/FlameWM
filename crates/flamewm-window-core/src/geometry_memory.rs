@@ -9,6 +9,9 @@ use flamewm_api::Rect;
 
 /// Most app ids remembered at once.
 pub const GEOMETRY_CAPACITY: usize = 256;
+/// Longest app id remembered: 256 rows of this plus the numbers stay far under the 256 KiB read
+/// bound, so a hostile `WM_CLASS` cannot make the saved file one the loader would quarantine.
+const MAX_APP_ID_BYTES: usize = 256;
 /// Quiet period after the last change before the memory is written.
 pub const PERSIST_DELAY: Duration = Duration::from_millis(500);
 
@@ -51,7 +54,12 @@ impl GeometryMemory {
 
     /// Stores `rect` for `app_id`. Returns true when the memory changed and needs a write.
     pub fn remember(&mut self, app_id: &str, rect: Rect) -> bool {
-        if app_id.is_empty() || rect.width <= 0 || rect.height <= 0 {
+        if app_id.is_empty()
+            || app_id.len() > MAX_APP_ID_BYTES
+            || app_id.contains(['\n', '\r', '='])
+            || rect.width <= 0
+            || rect.height <= 0
+        {
             return false;
         }
         match self.entries.iter().position(|(id, _)| id == app_id) {
