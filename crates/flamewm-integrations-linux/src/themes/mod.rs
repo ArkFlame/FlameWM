@@ -41,6 +41,27 @@ pub(crate) fn read_regular_capped(path: &Path, limit: u64) -> io::Result<Option<
     Ok(fits.then_some(buf))
 }
 
+/// Largest `index.theme` read during discovery. Real indexes are tens to a few hundred KB; a
+/// larger file is listed like an unreadable one instead of being read whole.
+const MAX_INDEX_THEME_BYTES: u64 = 1 << 20;
+
+/// Reads a theme `index.theme` as UTF-8 text, at most [`MAX_INDEX_THEME_BYTES`]. Unlike
+/// `read_regular_capped` it follows a final symlink, as `fs::read_to_string` did, so themes that
+/// link their index keep working.
+fn read_index_theme(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(MAX_INDEX_THEME_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_INDEX_THEME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "theme index too large",
+        ));
+    }
+    Ok(text)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThemeKind {
     Icon,
@@ -94,7 +115,7 @@ impl ThemeCatalog {
                 if !index.is_file() && !has_cursors {
                     continue;
                 }
-                let text = fs::read_to_string(&index);
+                let text = read_index_theme(&index);
                 let readable = text.is_ok();
                 if !readable && index.is_file() {
                     eprintln!(
