@@ -75,3 +75,12 @@ Evidence screenshots live outside Git in `/run/media/linsaftw/SDD/work/antix-lab
   without its `wayland` feature, so it refuses to lock a Wayland session (a safe failure).
 - Not done: 32-bit guest and i686 runtime, IceWM vs FlameWM measurements, the full workspace
   gate, and the push (the pre-push hook needs Python, which is forbidden here).
+
+### First FlameWM idle measurement (antiX x64 guest, X11 session, virtio-vga, KVM, one run)
+
+Two runs of the script overlapped through the command channel, so the sample lines are interleaved.
+System used memory (MemTotal - MemAvailable) stayed at about 1.04 GB across samples, which includes
+the antiX live system and the Conky desktop widget. Process PSS: `flamewm` 10.7 MB,
+`flamewm-shell` 18.0 MB, `flamewm-desktop` 14.8 MB (about 43.5 MB together). The audio helper
+was not measured (name over 15 characters for `pgrep -x`). CPU ticks are system-wide and noisy.
+There is no IceWM baseline yet, so this supports no comparison or ranking.
