@@ -320,6 +320,7 @@ impl ThemeStore {
 
     /// User themes sorted by name. Unreadable files are skipped rather than hiding every other theme.
     pub fn user_themes(&self) -> Vec<Theme> {
+        use flamewm_api::safe_config::{decode_read, read_bounded};
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -332,9 +333,7 @@ impl ThemeStore {
             .filter_map(|path| {
                 // Bounded, non-blocking and regular files only: a symlink to /dev/zero or a FIFO
                 // must not exhaust memory or block the UI thread that loads themes.
-                flamewm_api::safe_config::decode_read(
-                    flamewm_api::safe_config::read_bounded(&path),
-                )
+                decode_read(read_bounded(&path))
                     .ok()
                     .and_then(|text| theme_from_toml(&text).ok())
             })
