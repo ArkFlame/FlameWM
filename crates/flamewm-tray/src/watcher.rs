@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use flamewm_api::FlameResult;
 use flamewm_dbus_reactor::{
-    ArgType, BusKind, BusPump, BusWatch, Message, MessageDisposition, MessageItem,
+    ArgType, BusKind, BusPump, BusWatch, Iter, Message, MessageDisposition, MessageItem,
     MessageItemArray, MessageType, Signature,
 };
 
@@ -28,6 +28,8 @@ const MAX_PENDING: usize = 256;
 /// Bounds on one `IconPixmap` property: entries per item and bytes per entry.
 const MAX_PIXMAPS: usize = 8;
 const MAX_PIXMAP_BYTES: usize = 256 * 256 * 4;
+/// Entries inspected per `IconPixmap` reply, valid or not.
+const MAX_PIXMAP_SCAN: usize = 256;
 /// Byte cap on decoded item `Title`/`ToolTip` text, so repeated revisions stay cheap to clone.
 const MAX_ITEM_TEXT_BYTES: usize = 8192;
 /// `com.canonical.dbusmenu`, the interface an item's `Menu` object path serves.
@@ -724,10 +726,16 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
         let mut entry = dict.recurse(ArgType::DictEntry)?;
         let name = entry.get::<&str>();
         entry.next();
-        if let Some(name) = name.filter(|name| refresh.covers(name))
-            && let Some(value) = entry.get::<MessageItem>()
-        {
-            props.insert(name.to_owned(), prop_value(name, &value));
+        if let Some(name) = name.filter(|name| refresh.covers(name)) {
+            if name == "IconPixmap" {
+                // Walked on the wire: the pixel bytes are validated then borrowed, never
+                // materialised as one `MessageItem` per byte.
+                if let Some(pixmaps) = pixmaps_from_wire(&mut entry) {
+                    props.insert(name.to_owned(), PropValue::Pixmaps(pixmaps));
+                }
+            } else if let Some(value) = entry.get::<MessageItem>() {
+                props.insert(name.to_owned(), prop_value(name, &value));
+            }
         }
         dict.next();
     }
@@ -775,8 +783,8 @@ fn unwrap_variant(item: &MessageItem) -> &MessageItem {
 
 /// Decodes `a(iiay)`, dropping malformed entries (non-positive size, byte count mismatch, or
 /// over the per-entry bound) and capping the entry count. Entries are read through the decoded
-/// array, and the size is checked before the bytes are copied, so a hostile reply cannot make the
-/// decoder allocate more than [`MAX_PIXMAP_BYTES`] per entry.
+/// array (the test-only reference for [`pixmaps_from_wire`], which production uses so a hostile reply cannot make the
+/// decoder allocate more than [`MAX_PIXMAP_BYTES`] per entry).
 fn pixmaps(entries: &[MessageItem]) -> Vec<IconPixmap> {
     entries
         .iter()
@@ -814,6 +822,46 @@ fn pixmaps(entries: &[MessageItem]) -> Vec<IconPixmap> {
         })
         .take(MAX_PIXMAPS)
         .collect()
+}
+
+/// Walks `v a(iiay)` on the wire: the size is validated before anything is copied, and each byte
+/// array is borrowed from the message, so a hostile reply cannot make the decoder allocate more
+/// than [`MAX_PIXMAP_BYTES`] per entry. Same filtering as [`pixmaps`]; `None` for any other shape.
+fn pixmaps_from_wire(entry: &mut Iter<'_>) -> Option<Vec<IconPixmap>> {
+    let mut variant = entry.recurse(ArgType::Variant)?;
+    if variant.signature() != "a(iiay)" {
+        return None;
+    }
+    let mut array = variant.recurse(ArgType::Array)?;
+    let mut out = Vec::new();
+    let mut scanned = 0;
+    while matches!(array.arg_type(), ArgType::Struct) && scanned < MAX_PIXMAP_SCAN {
+        scanned += 1;
+        let mut fields = array.recurse(ArgType::Struct)?;
+        let width = fields.read::<i32>().ok()?;
+        let height = fields.read::<i32>().ok()?;
+        let bytes = fields.get::<&[u8]>()?;
+        if let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height))
+            && let Some(expected) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+            && width != 0
+            && height != 0
+            && expected <= MAX_PIXMAP_BYTES
+            && expected == bytes.len()
+        {
+            out.push(IconPixmap {
+                width,
+                height,
+                argb: bytes.to_vec(),
+            });
+            if out.len() == MAX_PIXMAPS {
+                break;
+            }
+        }
+        array.next();
+    }
+    Some(out)
 }
 
 fn watcher_property(registry: &Registry, name: &str) -> Option<MessageItem> {
