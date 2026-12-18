@@ -80,8 +80,8 @@ impl LockLoop {
         let spawned = thread::Builder::new()
             .name("flamewm-lock-pam".to_string())
             .spawn(move || {
-                // A panic inside PAM must still produce a verdict, or the screen would stay in
-                // "Authenticating" with input rejected (the sender lives as long as the loop).
+                // Only effective in unwinding builds (tests, debug). The release profile aborts on
+                // panic, which ends the locker; the session stays locked (it needs an exit 0 to unlock).
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pam::authenticate(&user, secret.as_str())
                 }))
