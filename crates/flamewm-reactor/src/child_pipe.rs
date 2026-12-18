@@ -272,7 +272,13 @@ impl ChildPipe {
                 let mut buf = [0u8; PIPE_LINE_MAX];
                 buf[..len].copy_from_slice(bytes);
                 buf[len] = b'\n';
-                let result = stdin.write(&buf[..=len]);
+                // One write of at most PIPE_BUF bytes is atomic; only an interrupted call is retried.
+                let result = loop {
+                    match stdin.write(&buf[..=len]) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        other => break other,
+                    }
+                };
                 wipe_bytes(&mut buf[..=len]);
                 match result? {
                     written if written == len + 1 => Ok(()),
