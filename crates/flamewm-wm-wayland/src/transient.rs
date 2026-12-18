@@ -13,10 +13,10 @@ use flamewm_api::Rect;
 /// This mirrors the X11 transient placement, so both backends agree on where a dialog lands.
 #[must_use]
 pub fn center_over_parent(parent: Rect, w: i32, h: i32, work: Rect) -> Rect {
-    let x = parent.x.saturating_add((parent.width - w) / 2);
-    let y = parent.y.saturating_add((parent.height - h) / 2);
-    let x = x.clamp(work.x, work.x.saturating_add((work.width - w).max(0)));
-    let y = y.clamp(work.y, work.y.saturating_add((work.height - h).max(0)));
+    let x = parent.x.saturating_add(parent.width.saturating_sub(w) / 2);
+    let y = parent.y.saturating_add(parent.height.saturating_sub(h) / 2);
+    let x = x.clamp(work.x, work.x.saturating_add(work.width.saturating_sub(w).max(0)));
+    let y = y.clamp(work.y, work.y.saturating_add(work.height.saturating_sub(h).max(0)));
     Rect::new(x, y, w, h)
 }
 
