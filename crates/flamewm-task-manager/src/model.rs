@@ -902,7 +902,9 @@ pub fn change_nice(pid: u32, start: u64, nice: i32) -> Result<(), String> {
     if !check_identity(pid, start) {
         return Err(changed());
     }
-    // Pin the identity across the numeric renice, like `signal_with` does for signals.
+    // The pidfd only proves the process still exists at the second identity check; `renice` takes a
+    // pid number, so a recycled pid inside its fork+exec window (a few ms) is not excluded. Signals
+    // use the pidfd itself (`signal_with`); a direct `setpriority` call would shrink this window.
     let pidfd = match pidfd_open(target, PidfdFlags::empty()) {
         Ok(pidfd) => Some(pidfd),
         Err(Errno::NOSYS) => None,
