@@ -141,6 +141,13 @@ impl Drop for LayoutWriter {
 }
 
 fn write_layout(path: &Path, text: &str) -> FlameResult<()> {
+    // The desktop loads this file through a 256 KiB bound and quarantines anything larger, which
+    // would reset every icon position at the next login: keep the last good file instead.
+    if text.len() as u64 > flamewm_api::safe_config::MAX_CONFIG_BYTES {
+        return Err(FlameError::invalid(
+            "desktop layout is too large to save; the previous file was kept",
+        ));
+    }
     super::atomic_file::write_text(path, "desktop layout", text)
 }
 
