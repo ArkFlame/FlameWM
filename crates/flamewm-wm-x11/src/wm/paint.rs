@@ -594,10 +594,16 @@ impl<C: Connection> Wm<'_, C> {
             self.extents().titlebar_h,
             ids,
         );
-        if state.input_layout == Some(placements) {
+        let previous = state.input_layout;
+        if previous == Some(placements) {
             return Ok(());
         }
-        for placement in &placements {
+        // Only children whose rect changed are re-sent: a resize moves the edge and right-anchored
+        // controls but leaves the rest alone. A child whose XID changed compares unequal too.
+        for (index, placement) in placements.iter().enumerate() {
+            if previous.is_some_and(|previous| previous[index] == *placement) {
+                continue;
+            }
             let result = self.conn.configure_window(
                 placement.xid,
                 &ConfigureWindowAux::new()
