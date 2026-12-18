@@ -2602,6 +2602,11 @@ fn render_into(
     let feedback = crate::presentation_scale::collect_feedback(state, &state.output);
     lap.mark(stage_timers::Stage::Draw);
     backend.submit(damage.as_deref())?;
+    // A held `ext-session-lock` answer waits for a covered frame: this swap presented one.
+    if state.session_locked {
+        let name = state.output.name();
+        state.lock_output_swapped(&name);
+    }
     // Only a successful submit is a presented/queued frame: a failed swap records no sample.
     crate::profile::phase_between("scene_flip", scene_ready, crate::profile::phase_start());
     lap.mark(stage_timers::Stage::Submit);

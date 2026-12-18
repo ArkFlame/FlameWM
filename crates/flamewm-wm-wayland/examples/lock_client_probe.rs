@@ -191,14 +191,20 @@ fn main() {
     connection.flush().expect("flush");
     println!("lock requested for {} output(s)", outputs.len());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while state.configure.is_none() && std::time::Instant::now() < deadline {
+    // `locked` follows the first presented cover frame, so it can trail the lock surface configure:
+    // wait for both, not for the configure alone.
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(10);
+    while !(state.configure.is_some() && state.locked) && std::time::Instant::now() < deadline {
         queue.blocking_dispatch(&mut state).expect("dispatch");
     }
 
     println!(
-        "locked={} configure={:?} finished={}",
-        state.locked, state.configure, state.finished
+        "locked={} after {} ms configure={:?} finished={}",
+        state.locked,
+        started.elapsed().as_millis(),
+        state.configure,
+        state.finished
     );
     let Some((width, height)) = state.configure else {
         eprintln!("NO_CONFIGURE");

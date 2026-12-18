@@ -176,9 +176,9 @@ impl SessionLockHandler for State {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        // Confirm at once: this compositor paints the lock surfaces itself and has no separate
-        // "frame ready" step. Dropping `confirmation` instead would refuse the request.
-        confirmation.lock();
+        // `locked` is held until the cover frame is presented on every output (see `PendingLock`);
+        // dropping the locker instead would refuse the request. Confirmation is requested at the end
+        // of this handler, once the cover and lock state exist.
         // Every output is opaque from the first locked frame: a placeholder until the client
         // supplies a surface for it. Windows stay unreachable throughout, covered or not.
         self.locked_outputs.clear();
@@ -278,6 +278,11 @@ impl SessionLockHandler for State {
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
         self.refresh_cursor_status();
         self.foreign_toplevel_lock_changed();
+        // Last: the cover and lock state are in place and a repaint is requested, so the frame that
+        // reaches each output is a covered one. Two flips per output cover a DRM pipeline whose first
+        // completion can belong to a frame queued before the lock; a swap-chain backend completes the
+        // output on its first submit.
+        self.begin_lock_confirmation(confirmation, 2);
     }
 
     fn unlock(&mut self) {
@@ -324,6 +329,156 @@ impl SessionLockHandler for State {
     }
 }
 
+/// How long a lock request may wait for its cover frame before the compositor answers `locked`
+/// anyway. A never-flipping output must not leave the locker unconfirmed forever; the cover is
+/// already opaque in the scene, so the answer is only ever a little early, never unsafe.
+pub const LOCK_CONFIRM_DEADLINE: Duration = Duration::from_millis(250);
+
+/// A held `ext_session_lock_v1.lock` confirmation. The protocol only lets the compositor send
+/// `locked` once a frame with the lock surfaces (here: the opaque cover) has been presented on every
+/// output. Dropping the locker without confirming would refuse the lock, so it is kept until the
+/// outputs report a presented frame or [`LOCK_CONFIRM_DEADLINE`] fires.
+pub struct PendingLock {
+    locker: SessionLocker,
+    awaiting: LockPresentation,
+}
+
+/// Which outputs still owe a presented frame, and how many. Pure, so the ordering rules are tested
+/// without a Wayland client.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LockPresentation {
+    /// `(output, flips still needed)`; an entry is removed when it reaches zero.
+    outputs: Vec<(String, u8)>,
+}
+
+impl LockPresentation {
+    /// Every output in `names` must present `flips` frames after the lock request.
+    #[must_use]
+    pub fn new(names: &[String], flips: u8) -> Self {
+        Self {
+            outputs: names.iter().map(|name| (name.clone(), flips)).collect(),
+        }
+    }
+
+    /// One presented frame on `output`. Returns whether every output is now done.
+    pub fn presented(&mut self, output: &str) -> bool {
+        if let Some(index) = self.outputs.iter().position(|(name, _)| name == output) {
+            let left = self.outputs[index].1.saturating_sub(1);
+            if left == 0 {
+                self.outputs.remove(index);
+            } else {
+                self.outputs[index].1 = left;
+            }
+        }
+        self.outputs.is_empty()
+    }
+
+    /// An output left the layout: it can no longer owe a frame. Returns whether all are done.
+    pub fn output_removed(&mut self, output: &str) -> bool {
+        self.outputs.retain(|(name, _)| name != output);
+        self.outputs.is_empty()
+    }
+}
+
+impl State {
+    /// Holds `locker` until the cover is presented on every layout output (`flips` frames each: one
+    /// on a swap-chain backend, two on DRM where the first completion may be a pre-lock flip), or
+    /// until [`LOCK_CONFIRM_DEADLINE`]. An empty layout confirms at once.
+    pub fn begin_lock_confirmation(&mut self, locker: SessionLocker, flips: u8) {
+        let names = seed_outputs(&self.layout_outputs, &self.output.name());
+        let awaiting = LockPresentation::new(&names, flips);
+        if names.is_empty() {
+            locker.lock();
+            return;
+        }
+        self.pending_lock = Some(PendingLock { locker, awaiting });
+        let inserted = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(LOCK_CONFIRM_DEADLINE),
+            |_, (), state| {
+                state.confirm_pending_lock();
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if inserted.is_err() {
+            // No timer, no deadline: answer now rather than risk an unconfirmed lock.
+            self.confirm_pending_lock();
+        }
+    }
+
+    /// A DRM flip completed on `output`; confirms the held lock once every output has presented.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub fn lock_output_presented(&mut self, output: &str) {
+        let done = match self.pending_lock.as_mut() {
+            Some(pending) => pending.awaiting.presented(output),
+            None => return,
+        };
+        if done {
+            self.confirm_pending_lock();
+        }
+    }
+
+    /// A swap-chain backend submitted a covered frame for `output`: that output is done at once.
+    pub fn lock_output_swapped(&mut self, output: &str) {
+        let done = match self.pending_lock.as_mut() {
+            Some(pending) => pending.awaiting.output_removed(output),
+            None => return,
+        };
+        if done {
+            self.confirm_pending_lock();
+        }
+    }
+
+    /// Sends `locked` for the held request, if any. Idempotent.
+    pub fn confirm_pending_lock(&mut self) {
+        if let Some(pending) = self.pending_lock.take() {
+            pending.locker.lock();
+        }
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::LockPresentation;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_output_must_present_before_the_lock_is_confirmed() {
+        let mut waiting = LockPresentation::new(&names(&["A", "B"]), 1);
+        assert!(!waiting.presented("A"));
+        assert!(waiting.presented("B"));
+    }
+
+    #[test]
+    fn two_flips_are_needed_when_the_first_may_predate_the_lock() {
+        let mut waiting = LockPresentation::new(&names(&["A"]), 2);
+        assert!(!waiting.presented("A"));
+        assert!(waiting.presented("A"));
+    }
+
+    #[test]
+    fn an_unknown_output_changes_nothing() {
+        let mut waiting = LockPresentation::new(&names(&["A"]), 1);
+        assert!(!waiting.presented("Z"));
+        assert!(waiting.presented("A"));
+    }
+
+    #[test]
+    fn a_removed_output_stops_owing_a_frame() {
+        let mut waiting = LockPresentation::new(&names(&["A", "B"]), 1);
+        assert!(!waiting.presented("A"));
+        assert!(waiting.output_removed("B"));
+    }
+
+    #[test]
+    fn extra_presents_never_underflow() {
+        let mut waiting = LockPresentation::new(&names(&["A"]), 1);
+        assert!(waiting.presented("A"));
+        assert!(waiting.presented("A"));
+    }
+}
 /// Clears the interaction state a pre-lock action left behind: a pointer move or resize grab, a
 /// decoration resize cursor, an armed keyboard move, and cached switcher thumbnails. Nothing else
 /// would end them while locked.

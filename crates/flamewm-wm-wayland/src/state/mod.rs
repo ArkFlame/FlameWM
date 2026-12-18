@@ -640,6 +640,9 @@ pub struct State {
     /// True from a lock request until unlock. It outlives the locker: a locker that dies leaves
     /// the output blank and the keyboard unfocused, never the desktop.
     pub session_locked: bool,
+    /// A lock request whose `locked` answer waits for the cover frame to reach every output. See
+    /// [`crate::session_lock::PendingLock`].
+    pub pending_lock: Option<crate::session_lock::PendingLock>,
     /// The pointer gesture that is open (swipe, pinch or hold), if any. Orphan updates and ends
     /// are dropped against it. Not a bool: `input/gestures.rs` calls `begin`, `updates` and `end`.
     pub(crate) gesture_open: crate::input::gestures::GestureOpen,
@@ -992,6 +995,7 @@ impl State {
             locked_outputs,
             lock_cover: crate::lock_cover::LockCover::default(),
             session_locked: false,
+            pending_lock: None,
             gesture_open: Default::default(),
             capture_resync_pending: None,
             switcher_active: false,

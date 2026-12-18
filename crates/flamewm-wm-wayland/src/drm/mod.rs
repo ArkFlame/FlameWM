@@ -5018,6 +5018,9 @@ impl Drm {
         match disposition {
             VblankDisposition::Presented => {
                 cadence_diag::on_presented(vblank.map(|m| m.sequence));
+                // A held ext-session-lock answer counts this completed flip toward its covered frames.
+                let presented_name = self.surfaces[index].output.name();
+                state.lock_output_presented(&presented_name);
                 // C7: kernel vblank stamp to this handler, the skew the handler adds to the flip clock.
                 cadence_diag::note_kernel_stamp(|| match vblank.map(|m| m.time) {
                     Some(DrmEventTime::Monotonic(time)) => Some(time),
