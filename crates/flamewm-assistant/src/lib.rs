@@ -686,9 +686,17 @@ impl Assistant {
         }
         match event.action.as_str() {
             "assistant.powered" => {
-                let _ = std::process::Command::new("xdg-open")
+                // A dropped `Child` stays a zombie until the assistant exits; a detached waiter reaps it.
+                if let Ok(mut child) = std::process::Command::new("xdg-open")
                     .arg("https://ai.arkflame.com")
-                    .spawn();
+                    .spawn()
+                {
+                    let _ = std::thread::Builder::new()
+                        .name("assistant-xdg-open-reap".to_owned())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                }
             }
             "assistant.send" => self.submit(),
             "assistant.model-toggle" => self.toggle_model_menu(),
