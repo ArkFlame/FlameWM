@@ -46,6 +46,22 @@ fn main() -> ExitCode {
             }
         };
     }
+    // The locker holds the typed password (and libpam keeps its own freed copies): refuse core
+    // dumps and same-uid ptrace/`/proc/PID/mem` reads. Best effort, a failure never blocks locking.
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        eprintln!("flamewm-lock: cannot mark the process undumpable: {error}");
+    }
+    if let Err(error) = rustix::process::setrlimit(
+        rustix::process::Resource::Core,
+        rustix::process::Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    ) {
+        eprintln!("flamewm-lock: cannot disable core dumps: {error}");
+    }
     // A dead WM must never leave an orphan holding the single-instance flock.
     // Set the parent-death signal first, then close the race where the parent
     // died before this call: neither path may claim the flock. SIGKILL cannot be
