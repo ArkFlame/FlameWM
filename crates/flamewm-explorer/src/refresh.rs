@@ -29,6 +29,11 @@ pub const QUIET: Duration = Duration::from_millis(200);
 /// live while still coalescing the hundreds of events behind it.
 pub const MAX_WAIT: Duration = Duration::from_secs(1);
 
+/// Reads per `poll` wakeup (each fills at most the 4 KiB buffer). The inotify fd is level-triggered,
+/// so events left in the kernel queue wake the next `poll` at once; the cap only stops a flood from
+/// holding the thread (and the stop check, and the quiet-window clock) inside one drain.
+const MAX_READS_PER_WAKE: usize = 16;
+
 const MASK: WatchMask = WatchMask::CREATE
     .union(WatchMask::DELETE)
     .union(WatchMask::MODIFY)
@@ -440,7 +445,7 @@ impl DirWatch {
                         // a burst larger than the buffer used to return to `poll` for each chunk,
                         // rebuilding the poll set and re-reading the clock every time.
                         let mut had_events = false;
-                        loop {
+                        for _ in 0..MAX_READS_PER_WAKE {
                             match inotify.read_events(&mut buffer) {
                                 Ok(events) => {
                                     if !drain_watch_chunk(&mut pending_events, events, watch_event)
