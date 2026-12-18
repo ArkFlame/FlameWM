@@ -74,6 +74,13 @@ fn constraints_possible() -> bool {
     CONSTRAINT_SURFACES.with(|surfaces| !surfaces.borrow().is_empty())
 }
 
+/// True while a pointer press that was handed to a client is still held. A client-driven move or
+/// resize is only honoured then: with no button down, nothing would end the grab but a later
+/// unrelated release, and the window would follow the cursor until then.
+pub(crate) fn client_button_held() -> bool {
+    PRESSED_BUTTONS.with(|held| !held.borrow().is_empty())
+}
+
 /// Keeps only the entries `holds` still confirms. Pure so the retention rule is testable without a
 /// Wayland fixture; the caller supplies the live constraint lookup.
 pub(super) fn prune_constraint_surfaces<T>(items: &mut Vec<T>, mut holds: impl FnMut(&T) -> bool) {

@@ -1081,6 +1081,10 @@ impl XdgShellHandler for State {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
+        // The serial is not tracked; the forwarded-button mirror says whether a press is still held.
+        if !crate::input::pointer::client_button_held() {
+            return;
+        }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
@@ -1105,6 +1109,9 @@ impl XdgShellHandler for State {
         // A client that draws its own decorations asks to be resized from an edge. Drive the same
         // `Grab::Resize` the compositor's grip uses, so the client sees ordinary configure changes
         // and the drag is owned by one code path rather than a second implementation.
+        if !crate::input::pointer::client_button_held() {
+            return;
+        }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
