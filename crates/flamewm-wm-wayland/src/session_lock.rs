@@ -196,6 +196,17 @@ impl SessionLockHandler for State {
             self.compat.clipboard.slot_mut(SelectionTarget::Primary).clear();
             clear_data_device_selection(&self.display, &self.seat);
             clear_primary_selection(&self.display, &self.seat);
+            // An X11 client may own either selection; the X server routes its reads directly between
+            // X clients, past the gated `send_selection`. Taking ownership with an empty target list
+            // makes the proxy window the owner, so the X client is told it lost it and reads reach
+            // the locked path instead.
+            if let Some(xwm) = self.xwm.as_mut() {
+                for target in [SelectionTarget::Clipboard, SelectionTarget::Primary] {
+                    if let Err(error) = xwm.new_selection(target, Some(Vec::new())) {
+                        eprintln!("flamewm-wayland: clearing the X11 selection for the lock failed: {error}");
+                    }
+                }
+            }
         }
         // A snap ring from a drag the lock just cancelled would otherwise ghost after unlock.
         self.snap_preview.hide();
