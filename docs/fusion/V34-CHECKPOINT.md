@@ -152,3 +152,6 @@ Escape-layering scout, parent-verified. `flamewm-terminal/src/app/keyboard.rs:55
 
 ## Settings sidebar-search Escape vs colour picker: CLOSED NO_CHANGE (unreachable by reading)
 `flamewm-settings/src/app_impl_1.rs:882-889` clears the sidebar search on Escape release when `nav_search_focused`. Both `nav_search_focused` and `color_picker` feed `keyboard_captured()` (`:829-837`), but a text field and the picker are not focused at once; opening the picker is a click that moves focus off the sidebar field (assumed, flag reset not traced). Without a verified way to hold both, no patch. The assistant Escape-vs-OSD lead (`flamewm-assistant/src/lib.rs:435-442`) stays unverified.
+
+## Assistant Escape order (`flamewm-assistant/src/lib.rs:434-452`): CLOSED NO_CHANGE
+`cancel` stops speech first, then the listening OSD, then recording, then the running request, one layer per Escape. Speech playback is the audible, most recent action, so stopping it first and leaving a recording for the next Escape is a consistent one-thing-per-press order, not a stuck state. No patch.
