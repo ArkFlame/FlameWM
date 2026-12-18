@@ -177,6 +177,13 @@ impl SessionLockHandler for State {
                 u32::try_from(time.as_millis()).unwrap_or(0),
             );
         }
+        // A drag started by touch holds the same `DnDGrab` on the touch handle; end it too, or its
+        // motion and drop would keep reaching the lock client.
+        if let Some(touch) = self.seat.get_touch()
+            && touch.is_grabbed()
+        {
+            touch.unset_grab(self);
+        }
         // History holds text copied before the lock; it must not be listable or re-selectable now.
         self.clear_clipboard_history();
         // A snap ring from a drag the lock just cancelled would otherwise ghost after unlock.
