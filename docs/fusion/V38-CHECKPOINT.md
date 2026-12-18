@@ -84,3 +84,20 @@ the antiX live system and the Conky desktop widget. Process PSS: `flamewm` 10.7 
 `flamewm-shell` 18.0 MB, `flamewm-desktop` 14.8 MB (about 43.5 MB together). The audio helper
 was not measured (name over 15 characters for `pgrep -x`). CPU ticks are system-wide and noisy.
 There is no IceWM baseline yet, so this supports no comparison or ranking.
+
+### Rebuilt x64 binaries on the guest (HEAD c21ae3ffe, jammy container, 18m54s)
+
+`flamewm-wayland --probe` on antiX now ends `result: PASS` with `[ok] seatd seat` and no false FAILs.
+
+### Next unit: Wayland session lock (blocks the antiX README entry)
+
+The pieces exist but are not joined:
+- `flamewm-lock` has a Wayland presenter behind its `wayland` feature, which no packaged build enables.
+- The compositor implements ext-session-lock (`session_lock.rs`, `lock_global.rs`).
+- The Lock shortcut (`input/shortcuts.rs`, `ACTION_SESSION_LOCK`) only logs, and `session_capabilities` reports `lock: false`.
+- X11 has a supervisor that respawns a dead locker (`flamewm-x11-desktop/src/lock.rs`); Wayland needs the equivalent rule:
+  a dead lock client must leave the session locked, and the compositor must respawn it or show a lock-only surface.
+
+Acceptance: build `flamewm-lock` with `wayland`, launch it from the shortcut and idle path, report `lock: true`
+only when the binary is present, then prove on the guest that a wrong password stays locked, the right one unlocks,
+and killing the locker leaves input to other clients blocked.
