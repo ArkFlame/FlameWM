@@ -35,13 +35,29 @@ run_mode() { # mode expect(refused|accepted|none)
   sent=$(grep -c 'sent .*xdg_toplevel.move' "$R/client-$mode.log")
   echo "mode=$mode client_presses=$presses move_requests_sent=$sent compositor_refusals=$refused comp_alive=$(kill -0 $cp 2>/dev/null && echo yes || echo NO)"
   case "$expect" in
-    refused) [[ $sent -ge 1 && $refused -ge 1 ]] || { echo "FAIL $mode: expected sent>=1 and refusals>=1"; fail=1; } ;;
-    accepted) [[ $sent -ge 1 && $refused -eq 0 ]] || { echo "FAIL $mode: expected sent>=1 and refusals==0"; fail=1; } ;;
+    refused) [[ $sent -ge 1 && $refused -eq $sent ]] || { echo "FAIL $mode: every move request must be refused (sent=$sent refused=$refused)"; fail=1; } ;;
+    accepted) # XTEST clicks press and release within microseconds; a request that reaches the compositor after the release is refused by design (the grab would never see an end), so require at least one accepted, not all.
+      [[ $sent -ge 1 && $refused -lt $sent ]] || { echo "FAIL $mode: expected at least one accepted move (sent=$sent refused=$refused)"; fail=1; } ;;
   esac
   kill $cl $cp $xv 2>/dev/null; wait 2>/dev/null
 }
 run_mode unprompted refused
 run_mode bogus refused
 run_mode press accepted
+run_lock() { # FLAMEWM_LOCK_PROBE=<lock_client_probe example>: lock handshake in the nested session
+  [[ -n "${FLAMEWM_LOCK_PROBE:-}" ]] || return 0
+  local sock="wl-chk-$$-lock"
+  rm -rf "$R/rt" "$R/home"; mkdir -p "$R/rt" "$R/home"; chmod 700 "$R/rt"
+  Xvfb :733 -screen 0 1280x800x24 >"$R/xvfb.log" 2>&1 & local xv=$!
+  export DISPLAY=:733
+  for _ in $(seq 1 50); do xdpyinfo >/dev/null 2>&1 && break; w 0.1; done
+  env -u WAYLAND_DISPLAY HOME="$R/home" XDG_RUNTIME_DIR="$R/rt" XDG_CONFIG_HOME="$R/home/.config" XDG_CACHE_HOME="$R/home/.cache" XDG_DATA_HOME="$R/home/.local/share" FLAMEWM_CONFIG_DIR="$R/home/.config" FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET="$sock" FLAMEWM_WAYLAND_AUTOSTART="" timeout 40 "$COMP" >"$R/comp-lock.log" 2>&1 & local cp=$!
+  for _ in $(seq 1 80); do [[ -S "$R/rt/$sock" ]] && break; w 0.1; done
+  env -u DISPLAY WAYLAND_DISPLAY="$sock" XDG_RUNTIME_DIR="$R/rt" timeout 15 "$FLAMEWM_LOCK_PROBE" >"$R/lock-probe.out" 2>&1; local rc=$?
+  echo "lock probe rc=$rc: $(tr "\n" " " <"$R/lock-probe.out" | cut -c1-160) comp_alive=$(kill -0 $cp 2>/dev/null && echo yes || echo NO)"
+  [[ $rc -eq 0 ]] || fail=1
+  kill $cp $xv 2>/dev/null; wait 2>/dev/null
+}
+run_lock
 echo "artifacts: $R"
 exit $fail
