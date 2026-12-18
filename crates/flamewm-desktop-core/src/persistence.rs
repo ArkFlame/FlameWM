@@ -44,7 +44,9 @@ struct LayoutWriter {
 
 impl LayoutWriter {
     fn open(path: PathBuf) -> Self {
-        let committed = fs::read_to_string(&path).ok();
+        // Bounded and regular-file only: a planted FIFO or a huge file is "no committed text" (the
+        // next layout write replaces it), never a blocked or oversized read.
+        let committed = flamewm_api::safe_config::read_text(&path).ok();
         Self {
             path,
             committed,
