@@ -1453,10 +1453,13 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
         })
         .cloned()
         .collect();
-    state.output_handles = handles;
     for out in &gone {
         state.retire_output(out);
     }
+    // After the retire loop: `retire_output` resolves handles through `cached_output_index`, which
+    // pairs `output_handles` with the still-old `layout_outputs` row; storing the shorter new row
+    // first shifted every index by the removed count and addressed the wrong output.
+    state.output_handles = handles;
     // One pass over the driven outputs fills the name list, the scale table and the pointer row;
     // three separate walks called `name()` twice and `current_scale()` twice per output.
     let mut layout_outputs: Vec<String> = Vec::with_capacity(d.surfaces.len());
