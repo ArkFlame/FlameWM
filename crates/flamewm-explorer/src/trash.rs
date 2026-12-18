@@ -176,9 +176,27 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
                 destination = unique_destination(&entry.original);
             }
             // Filesystems without RENAME_NOREPLACE: fall back to the check-then-rename used before.
+            // A hard link fails on an existing name instead of replacing it, so a file is
+            // published without the check-then-rename race; directories cannot be linked and keep
+            // the plain rename.
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
-                fs::rename(&entry.stored, &destination)?;
-                break;
+                match fs::hard_link(&entry.stored, &destination) {
+                    Ok(()) => {
+                        fs::remove_file(&entry.stored)?;
+                        break;
+                    }
+                    Err(link) if link.kind() == io::ErrorKind::AlreadyExists => {
+                        if attempts >= RESTORE_ATTEMPTS {
+                            return Err(link);
+                        }
+                        attempts += 1;
+                        destination = unique_destination(&entry.original);
+                    }
+                    Err(_) => {
+                        fs::rename(&entry.stored, &destination)?;
+                        break;
+                    }
+                }
             }
             Err(err) => return Err(err),
         }
