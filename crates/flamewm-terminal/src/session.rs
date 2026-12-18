@@ -230,6 +230,7 @@ impl Session {
     /// Feeds child output through the parser, then writes any replies (cursor reports, DA) back to the child.
     pub fn feed(&mut self, bytes: &[u8]) {
         let _parse = flamewm_profiler::start("terminal.parse");
+        self.screen.begin_batch();
         self.parser.advance(bytes, &mut self.screen);
         // A line editor toggles ICANON and ECHO around its prompt, always with output; sampling here keeps the cached
         // prompt check current without paying per frame. A flood batch skips the ioctl: a program emitting tens of KiB

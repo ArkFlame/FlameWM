@@ -23,6 +23,10 @@ use self::sgr::extended_color;
 /// Longest window title kept from OSC 0/2; longer titles are cut on a character boundary.
 const MAX_TITLE_CHARS: usize = 256;
 
+/// Cells all REP sequences together may print per fed batch. One screenful per sequence is not enough:
+/// a batch holds hundreds of them, and the dispatch budget only checks between batches.
+const REP_BATCH_BUDGET: usize = 65536;
+
 /// Upper bound on retained scrollback RAM. The line limit alone cannot bound it: a retained line covers a whole
 /// row, so a large line limit on a wide pane would hold gigabytes per pane. The oldest lines are dropped once the
 /// budget is exceeded, even while the line limit still has room.
@@ -98,6 +102,8 @@ pub struct Screen {
     scrollback_drops: u64,
     /// Last graphic character printed, the source for REP (`CSI b`).
     last_char: Option<char>,
+    /// Cells REP (`CSI b`) may still print in the current parser batch; refilled by `begin_batch`.
+    rep_budget: usize,
     /// Bumped by every change to cell content, scroll, resize or scrollback. Kept across `ESC c`, so it only grows.
     generation: u64,
 }
@@ -153,6 +159,7 @@ impl Screen {
             scroll_shift: 0,
             scrollback_drops: 0,
             last_char: None,
+            rep_budget: REP_BATCH_BUDGET,
             generation: 0,
         }
     }
@@ -387,6 +394,11 @@ impl Screen {
                 None => false,
             }
         }
+    }
+
+    /// Starts a parser batch: refills the REP budget.
+    pub fn begin_batch(&mut self) {
+        self.rep_budget = REP_BATCH_BUDGET;
     }
 
     /// Replies the host must write back to the child (cursor reports, device attributes).
@@ -1130,7 +1142,11 @@ impl Perform for Screen {
                     // One screenful is the most a repeat can visibly change; the parameter itself
                     // saturates at 65535, so an unclamped REP would scroll hundreds of lines
                     // (each pushing a history row) from ten input bytes.
-                    for _ in 0..n1(0).min(self.cols.saturating_mul(self.rows)) {
+                    let count = n1(0)
+                        .min(self.cols.saturating_mul(self.rows))
+                        .min(self.rep_budget);
+                    self.rep_budget -= count;
+                    for _ in 0..count {
                         self.put_char(c);
                     }
                 }
@@ -1226,10 +1242,12 @@ impl Perform for Screen {
                 let (cols, rows, limit) = (self.cols, self.rows, self.scrollback_limit);
                 let title = self.title.take();
                 let replies = std::mem::take(&mut self.replies);
+                let rep_budget = self.rep_budget;
                 let generation = self.generation;
                 let drops = self.scrollback_drops;
                 *self = Self::new(cols, rows, limit);
                 self.replies = replies;
+                self.rep_budget = rep_budget;
                 self.title = title;
                 // The fresh screen starts at zero; keep the counters running so no earlier key can match again.
                 self.generation = generation.wrapping_add(1);
