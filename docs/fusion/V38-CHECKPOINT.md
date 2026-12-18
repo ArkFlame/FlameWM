@@ -101,3 +101,13 @@ The pieces exist but are not joined:
 Acceptance: build `flamewm-lock` with `wayland`, launch it from the shortcut and idle path, report `lock: true`
 only when the binary is present, then prove on the guest that a wrong password stays locked, the right one unlocks,
 and killing the locker leaves input to other clients blocked.
+
+### IceWM idle baseline, same antiX x64 guest (X11, KVM, virtio-vga)
+
+Four 10-second samples after a 20 s settle: system used memory 1,121,068 to 1,121,880 kB, system-wide CPU
+busy 32 to 35 ticks against about 1,962 idle ticks (about 1.7 percent busy, 200 ticks per 10 s on 2 vCPUs).
+`icewm` PSS 10.5 MB (the other session processes were not all captured: results came back one call late).
+
+These two runs are NOT matched, so they support no ranking: the FlameWM run was taken with a Conky widget
+and a calculator window open and overlapped scripts; the IceWM run had its own panel apps. A matched run needs
+the same background processes, the same settle time, and the same sampling script in both sessions, repeated.
