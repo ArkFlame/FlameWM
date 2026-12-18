@@ -36,7 +36,14 @@ pub enum PodError {
     BadString,
     /// A choice has an element size of zero or a body that is not a whole number of elements.
     BadChoice,
+    /// Struct, object or choice pods nest deeper than [`MAX_POD_DEPTH`].
+    TooDeep,
 }
+
+/// Deepest struct/object/choice nesting accepted. Real PipeWire pods nest a handful of levels; a
+/// hostile chain of 8-byte struct headers would otherwise recurse once per header and overflow
+/// the stack (an abort) long before the 16 MiB frame limit.
+const MAX_POD_DEPTH: u8 = 32;
 
 impl std::fmt::Display for PodError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -45,6 +52,7 @@ impl std::fmt::Display for PodError {
             Self::BadBody { type_ } => write!(f, "pod type {type_:#x} has a malformed body"),
             Self::BadString => write!(f, "pod string is not NUL-terminated UTF-8"),
             Self::BadChoice => write!(f, "pod choice has malformed elements"),
+            Self::TooDeep => write!(f, "pod nesting is too deep"),
         }
     }
 }
@@ -296,6 +304,10 @@ fn u32_at(buf: &[u8], off: usize) -> Result<u32, PodError> {
 /// Parses one pod at the start of `buf`. Returns the value and the number of bytes it
 /// occupies including padding.
 pub fn parse(buf: &[u8]) -> Result<(Pod, usize), PodError> {
+    parse_at(buf, 0)
+}
+
+fn parse_at(buf: &[u8], depth: u8) -> Result<(Pod, usize), PodError> {
     let size = u32_at(buf, 0)? as usize;
     let type_ = u32_at(buf, 4)?;
     let end = 8usize.checked_add(size).ok_or(PodError::Truncated)?;
@@ -304,14 +316,18 @@ pub fn parse(buf: &[u8]) -> Result<(Pod, usize), PodError> {
     if buf.len() < consumed {
         return Err(PodError::Truncated);
     }
-    Ok((decode_body(type_, body)?, consumed))
+    Ok((decode_body(type_, body, depth)?, consumed))
 }
 
 /// Parses consecutive pods until `buf` is exhausted.
-pub fn parse_all(mut buf: &[u8]) -> Result<Vec<Pod>, PodError> {
+pub fn parse_all(buf: &[u8]) -> Result<Vec<Pod>, PodError> {
+    parse_all_at(buf, 0)
+}
+
+fn parse_all_at(mut buf: &[u8], depth: u8) -> Result<Vec<Pod>, PodError> {
     let mut out = Vec::new();
     while !buf.is_empty() {
-        let (pod, used) = parse(buf)?;
+        let (pod, used) = parse_at(buf, depth)?;
         out.push(pod);
         buf = &buf[used..];
     }
@@ -324,7 +340,12 @@ fn fixed<const N: usize>(type_: u32, body: &[u8]) -> Result<[u8; N], PodError> {
         .ok_or(PodError::BadBody { type_ })
 }
 
-fn decode_body(type_: u32, body: &[u8]) -> Result<Pod, PodError> {
+fn decode_body(type_: u32, body: &[u8], depth: u8) -> Result<Pod, PodError> {
+    // Only containers recurse; they, and only they, add a level.
+    let inner = depth + 1;
+    if matches!(type_, TYPE_STRUCT | TYPE_OBJECT | TYPE_CHOICE) && inner > MAX_POD_DEPTH {
+        return Err(PodError::TooDeep);
+    }
     Ok(match type_ {
         TYPE_NONE => Pod::None,
         TYPE_BOOL => Pod::Bool(i32::from_ne_bytes(fixed::<4>(type_, body)?) != 0),
@@ -354,7 +375,7 @@ fn decode_body(type_: u32, body: &[u8]) -> Result<Pod, PodError> {
             let s = std::str::from_utf8(&body[..nul]).map_err(|_| PodError::BadString)?;
             Pod::String(s.to_owned())
         }
-        TYPE_STRUCT => Pod::Struct(parse_all(body)?),
+        TYPE_STRUCT => Pod::Struct(parse_all_at(body, inner)?),
         TYPE_OBJECT => {
             let object_type = u32_at(body, 0)?;
             let object_id = u32_at(body, 4)?;
@@ -363,7 +384,7 @@ fn decode_body(type_: u32, body: &[u8]) -> Result<Pod, PodError> {
             while !rest.is_empty() {
                 let key = u32_at(rest, 0)?;
                 let flags = u32_at(rest, 4)?;
-                let (value, used) = parse(rest.get(8..).ok_or(PodError::Truncated)?)?;
+                let (value, used) = parse_at(rest.get(8..).ok_or(PodError::Truncated)?, inner)?;
                 properties.push(Property { key, flags, value });
                 rest = &rest[8 + used..];
             }
@@ -384,7 +405,7 @@ fn decode_body(type_: u32, body: &[u8]) -> Result<Pod, PodError> {
             }
             let values = elements
                 .chunks_exact(child_size)
-                .map(|chunk| decode_body(child_type, chunk))
+                .map(|chunk| decode_body(child_type, chunk, inner))
                 .collect::<Result<Vec<_>, _>>()?;
             Pod::Choice {
                 kind,
