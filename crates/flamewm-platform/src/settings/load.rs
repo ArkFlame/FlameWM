@@ -54,7 +54,7 @@ fn report(notice: &str) -> String {
 /// Load settings from `path`, degrading to defaults on every failure.
 ///
 /// A missing file is a normal fresh install and is silent. An unreadable, oversized,
-/// non-UTF-8 or unparsable
+/// non-UTF-8, blank or unparsable
 /// file is quarantined to `settings.corrupt-<epoch>` and reported once; defaults are used instead.
 /// Out-of-range scalars are clamped in place, so the rest of the file survives; that emits the
 /// same clamped line the settings writer prints and produces no notice.
@@ -63,6 +63,17 @@ fn report(notice: &str) -> String {
 pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
     let defaults = ProductSettings::default();
     match decode_read(read_bounded(path)) {
+        // A present but blank file is not a fresh install (that is `NotFound`): an editor or an old
+        // non-atomic write truncated it. It would parse as defaults and the next save would replace
+        // it with no notice, so it takes the same quarantine path as any other unusable file.
+        Ok(text) if text.trim().is_empty() => {
+            let backup = quarantine(path, epoch_secs).ok();
+            let notice = notice_text(path, backup.as_deref(), "empty");
+            LoadOutcome {
+                settings: defaults,
+                notice: Some(report(&notice)),
+            }
+        }
         // Clamped parse: one out-of-range scalar must not quarantine the user's other keys.
         // Structural damage still fails here and takes the quarantine path below.
         Ok(text) => match ConfigStore::default().parse_snapshot_clamped(&text) {
