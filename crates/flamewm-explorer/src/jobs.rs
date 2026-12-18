@@ -535,11 +535,12 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         "moved to {}, but the original could not be removed: {error}", to.display())))
 }
 
-/// Order-independent fingerprint of every entry under `root` (path, size, mtime, without following
+/// Order-independent fingerprint of every entry under `root` (path, size, mtime, inode, ctime, without following
 /// symlinks). Two walks differ when any file was rewritten, added, removed or touched in between,
 /// including nested ones that leave the root's own mtime alone. Unreadable entries are an error.
 fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> {
     use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
     let mut sum = 0u64;
     let mut items = 0u64;
     let mut pending = vec![root.to_path_buf()];
@@ -552,9 +553,16 @@ fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> 
         let meta = fs::symlink_metadata(&path)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // Relative to the root, so the same tree fingerprints equal before and after it is renamed.
-        path.strip_prefix(root).unwrap_or(path.as_path()).hash(&mut hasher);
+        let rel = path.strip_prefix(root).unwrap_or(path.as_path());
+        rel.hash(&mut hasher);
         meta.len().hash(&mut hasher);
         meta.modified().ok().hash(&mut hasher);
+        // ino and ctime catch a rewrite that restores size and mtime. A rename keeps the inode but
+        // bumps the renamed root's own ctime, so only entries below the root contribute it.
+        meta.ino().hash(&mut hasher);
+        if !rel.as_os_str().is_empty() {
+            (meta.ctime(), meta.ctime_nsec()).hash(&mut hasher);
+        }
         sum = sum.wrapping_add(hasher.finish());
         if meta.is_dir() {
             for child in fs::read_dir(&path)? {
@@ -567,8 +575,8 @@ fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> 
 
 /// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source. The
 /// source tree's fingerprint must also be unchanged, so a file rewritten, added or removed anywhere
-/// in it while the copy ran refuses the move (the source is kept). mtime is not content identity: a
-/// rewrite that restores the old mtime and size is not caught. Returns the verified fingerprint so
+/// in it while the copy ran refuses the move (the source is kept). Still not content identity: a
+/// rewrite that also resets ctime (clock change) is not caught. Returns the verified fingerprint so
 /// the caller can check the source again after parking it.
 fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<u64> {
