@@ -534,13 +534,16 @@ impl WatcherState {
             return;
         }
         for (key, refresh) in std::mem::take(&mut self.dirty) {
-            if self.registry.get(&key).is_some() {
-                self.request_props(pump, &key, refresh);
+            if self.registry.get(&key).is_some() && !self.request_props(pump, &key, refresh) {
+                // The pending table is full: keep the refresh for the next drain instead of
+                // losing it, so a stale icon or title is not left behind.
+                self.mark_dirty(key, refresh);
             }
         }
     }
 
-    fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) {
+    /// `false` when the pending table was full and nothing was sent.
+    fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) -> bool {
         // The outstanding request for this item is superseded below, so its refresh folds into
         // the new one: a title change must not be lost behind an icon change.
         let refresh = self
@@ -558,21 +561,27 @@ impl WatcherState {
                     .map(|call| call.append1(ITEM_INTERFACE.to_owned()))
             },
             key.service(),
-        );
+        )
     }
 
+    /// `false` only when the pending table is full and this request would add a new slot; a build
+    /// or send failure still counts as handled, as before.
     fn request(
         &mut self,
         pump: &BusPump,
         pending: Pending,
         build: impl FnOnce(&str) -> Result<Message, String>,
         service: &str,
-    ) {
-        if self.pending.len() >= MAX_PENDING {
-            return;
+    ) -> bool {
+        // A request that replaces its own slot does not grow the table, so a full table must not
+        // refuse the one item that already holds a slot.
+        if self.pending.len() >= MAX_PENDING
+            && !self.pending.values().any(|existing| existing.same_slot(&pending))
+        {
+            return false;
         }
         let Ok(call) = build(service) else {
-            return;
+            return true;
         };
         if let Ok(serial) = pump.send(call) {
             // One outstanding request per (kind, item): a chatty item that re-announces itself or
@@ -581,6 +590,7 @@ impl WatcherState {
                 .retain(|_, existing| !existing.same_slot(&pending));
             self.pending.insert(serial, pending);
         }
+        true
     }
 }
 
