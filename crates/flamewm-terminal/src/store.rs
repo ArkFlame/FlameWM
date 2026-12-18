@@ -350,7 +350,7 @@ impl ThemeStore {
             ));
         }
         fs::create_dir_all(&self.dir)?;
-        fs::write(self.path_for(&theme.name), theme_to_toml(theme))
+        flamewm_api::safe_config::atomic_write_text(&self.path_for(&theme.name), &theme_to_toml(theme))
     }
 
     /// Copies any theme into a new user theme with a unique name, e.g. `Dark+ copy` or `Dark+ copy 2`.
