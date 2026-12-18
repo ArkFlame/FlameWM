@@ -248,8 +248,8 @@ use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     BufferAssignment, CompositorHandler, CompositorState, RectangleKind, RegionAttributes,
-    SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_children, get_role,
-    with_states, with_surface_tree_upward,
+    SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_children,
+    get_parent, get_role, with_states, with_surface_tree_upward,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::foreign_toplevel_list::{
@@ -1081,16 +1081,19 @@ impl XdgShellHandler for State {
             let name = self.output_name_of(&parent);
             self.set_surface_output(surface.wl_surface(), name);
         }
+        let target = self.popup_target(&surface);
         surface.with_pending_state(|state| {
-            state.geometry = bounded_popup_geometry(positioner);
+            state.geometry = popup_geometry(positioner, target);
         });
         let _ = surface.send_configure();
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
-    fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
-        // The serial is not tracked; the forwarded-button mirror says whether a press is still held.
-        if !crate::input::pointer::client_button_held() {
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {
+        // The serial must name the newest press that was forwarded to this window: a client with no
+        // live button press behind the request must not start an interactive grab. Only the single
+        // seat is used, so the `WlSeat` argument needs no lookup.
+        if !self.client_grab_allowed(surface.wl_surface(), serial) {
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
@@ -1111,13 +1114,14 @@ impl XdgShellHandler for State {
         &mut self,
         surface: ToplevelSurface,
         _seat: WlSeat,
-        _serial: Serial,
+        serial: Serial,
         edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     ) {
         // A client that draws its own decorations asks to be resized from an edge. Drive the same
         // `Grab::Resize` the compositor's grip uses, so the client sees ordinary configure changes
-        // and the drag is owned by one code path rather than a second implementation.
-        if !crate::input::pointer::client_button_held() {
+        // and the drag is owned by one code path rather than a second implementation. The serial
+        // must name the live press on this window, exactly as for `move_request`.
+        if !self.client_grab_allowed(surface.wl_surface(), serial) {
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
@@ -1243,8 +1247,9 @@ impl XdgShellHandler for State {
         positioner: PositionerState,
         token: u32,
     ) {
+        let target = self.popup_target(&surface);
         surface.with_pending_state(|state| {
-            state.geometry = bounded_popup_geometry(positioner);
+            state.geometry = popup_geometry(positioner, target);
         });
         surface.send_repositioned(token);
         let _ = surface.send_configure();
@@ -2384,13 +2389,256 @@ mod tests {
             (InvalidationKind::NoDamage, InvalidationReason::Hidden)
         );
     }
+
+    use super::{popup_geometry, popup_target_bounds};
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
+        Anchor, ConstraintAdjustment, Gravity,
+    };
+    use smithay::utils::Rectangle;
+    use smithay::wayland::shell::xdg::PositionerState;
+
+    /// A menu anchored to the parent's bottom-right corner, flush with `anchor_rect`.
+    fn anchored_bottom_right(adjustment: ConstraintAdjustment) -> PositionerState {
+        PositionerState {
+            rect_size: (100, 100).into(),
+            anchor_rect: Rectangle::new((0, 0).into(), (1000, 1000).into()),
+            anchor_edges: Anchor::BottomRight,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: adjustment,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn popup_target_is_the_work_area_from_the_parent_origin() {
+        let target = popup_target_bounds(
+            crate::model::Rect::new(0, 0, 1920, 1080),
+            (100.0, 60.0),
+            (1.0, 1.0),
+        );
+        assert_eq!(
+            target,
+            Rectangle::new((-100, -60).into(), (1920, 1080).into())
+        );
+    }
+
+    #[test]
+    fn popup_target_follows_the_parent_stretch() {
+        let target = popup_target_bounds(
+            crate::model::Rect::new(0, 0, 2000, 1000),
+            (300.0, 100.0),
+            (2.0, 2.0),
+        );
+        assert_eq!(
+            target,
+            Rectangle::new((-150, -50).into(), (1000, 500).into())
+        );
+    }
+
+    #[test]
+    fn popup_flips_each_edge_when_the_positioner_allows_it() {
+        // The flipped popup fits: the target reaches 500px left/above the anchor rectangle.
+        let target = Rectangle::new((-500, -500).into(), (1550, 1550).into());
+        let geometry = popup_geometry(
+            anchored_bottom_right(ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY),
+            Some(target),
+        );
+        assert_eq!(
+            geometry,
+            Rectangle::new((-100, -100).into(), (100, 100).into())
+        );
+    }
+
+    #[test]
+    fn popup_slides_each_edge_when_flipping_is_forbidden() {
+        // No flip: the popup keeps its anchor and slides back inside the 1050px target.
+        let target = Rectangle::new((0, 0).into(), (1050, 1050).into());
+        let geometry = popup_geometry(
+            anchored_bottom_right(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY),
+            Some(target),
+        );
+        assert_eq!(
+            geometry,
+            Rectangle::new((950, 950).into(), (100, 100).into())
+        );
+    }
+
+    #[test]
+    fn an_unknown_parent_keeps_the_unconstrained_geometry() {
+        let geometry = popup_geometry(anchored_bottom_right(ConstraintAdjustment::empty()), None);
+        assert_eq!(
+            geometry,
+            Rectangle::new((1000, 1000).into(), (100, 100).into())
+        );
+    }
+}
+
+impl State {
+    /// Whether `serial` may start a client move or resize on `toplevel`: the newest forwarded press
+    /// must have carried this serial, focused this surface or a subsurface of it, and neither the
+    /// session lock nor the window state may forbid the grab.
+    fn client_grab_allowed(&self, toplevel: &WlSurface, serial: Serial) -> bool {
+        let press = crate::input::pointer::last_press();
+        let same_tree = press
+            .as_ref()
+            .is_some_and(|(_, pressed)| surface_in_tree(toplevel, pressed));
+        let window_allows = self
+            .window_for_surface(toplevel)
+            .is_some_and(|id| client_grab_window_allows(self, id));
+        crate::input::pointer::client_grab_allowed(
+            serial,
+            press.map(|(press_serial, _)| (press_serial, same_tree)),
+            crate::input::pointer::client_button_held(),
+            self.session_locked,
+            window_allows,
+        )
+    }
+
+    /// Constraint target for `surface`'s popup, in the coordinate space the returned geometry uses:
+    /// the parent surface's window geometry, in parent local units. `None` when the parent is not a
+    /// mapped managed window, in which case the unconstrained rectangle is the only safe answer.
+    fn popup_target(
+        &self,
+        surface: &PopupSurface,
+    ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+        let parent = surface.get_parent_surface()?;
+        let (id, origin) = self.surface_origin_and_window(&parent)?;
+        let stretch = self.window_stretch(id).unwrap_or((1.0, 1.0));
+        Some(popup_target_bounds(self.work_area_of(id), origin, stretch))
+    }
+
+    /// Layout-logical window-geometry origin of `surface` and the window whose work area bounds it.
+    /// The parent's own `set_window_geometry` offset is added, because xdg popup geometry is stated
+    /// relative to that rectangle. A popup parent resolves through the root window's popup tree, the
+    /// same offsets the scene draws with.
+    fn surface_origin_and_window(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(crate::model::WindowId, (f64, f64))> {
+        if !surface.is_alive() {
+            return None;
+        }
+        if let Some(id) = self.window_for_surface(surface) {
+            let (sx, sy) = self.window_stretch(id).unwrap_or((1.0, 1.0));
+            let (gx, gy) = xdg_window_geometry_offset(surface);
+            let origin = self.client_origin(id)?;
+            return Some((
+                id,
+                (origin.0 + f64::from(gx) * sx, origin.1 + f64::from(gy) * sy),
+            ));
+        }
+        for (id, top) in &self.toplevels {
+            let (sx, sy) = self.window_stretch(*id).unwrap_or((1.0, 1.0));
+            let (rx, ry) = xdg_window_geometry_offset(top.wl_surface());
+            for (popup, offset) in PopupManager::popups_for_surface(top.wl_surface()) {
+                if popup.wl_surface() == surface {
+                    let (gx, gy) = xdg_window_geometry_offset(surface);
+                    let origin = self.client_origin(*id)?;
+                    return Some((
+                        *id,
+                        (
+                            origin.0 + (f64::from(rx) + f64::from(offset.x) + f64::from(gx)) * sx,
+                            origin.1 + (f64::from(ry) + f64::from(offset.y) + f64::from(gy)) * sy,
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The surface-local origin of the window geometry the client declared, `(0, 0)` when it declared
+/// none. xdg popup positions and constraint targets are both relative to this rectangle.
+fn xdg_window_geometry_offset(surface: &WlSurface) -> (i32, i32) {
+    with_states(surface, |states| {
+        let mut cached = states
+            .cached_state
+            .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+        let current = cached.current();
+        current
+            .geometry
+            .map_or((0, 0), |geometry| (geometry.loc.x, geometry.loc.y))
+    })
+}
+
+/// True when `focus` is `toplevel` or a subsurface of it. Walking the surface parents proves the
+/// tree without a window lookup, so a titlebar drag from a subsurface is still the same client.
+fn surface_in_tree(toplevel: &WlSurface, focus: &WlSurface) -> bool {
+    let mut current = Some(focus.clone());
+    while let Some(surface) = current {
+        // A destroyed subsurface has lost its user data; walking it would panic instead of
+        // refusing a stale request.
+        if !surface.is_alive() {
+            return false;
+        }
+        if &surface == toplevel {
+            return true;
+        }
+        current = get_parent(&surface);
+    }
+    false
+}
+
+/// A minimized window cannot be dragged and a fullscreen one draws no band, so neither may start a
+/// client-driven grab. An already running grab owns the pointer until its release, so a second
+/// request must not replace it. Every other mode (including maximized and snapped) keeps the old
+/// behavior.
+fn client_grab_window_allows(state: &State, id: crate::model::WindowId) -> bool {
+    state.grab.is_none()
+        && state
+            .model
+            .get(id)
+            .is_some_and(|window| !window.minimized && !matches!(window.mode, Mode::Fullscreen))
+}
+
+/// The work area `work` as seen from a parent surface whose client origin is `origin`, divided by
+/// the parent's presentation stretch. `work_area_of` is already in logical layout pixels (the output
+/// scale is applied there); popup geometry is in parent-surface units, so only the stretch converts.
+fn popup_target_bounds(
+    work: crate::model::Rect,
+    origin: (f64, f64),
+    stretch: (f64, f64),
+) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    let sx = finite_scale(stretch.0);
+    let sy = finite_scale(stretch.1);
+    let left = ((f64::from(work.x) - origin.0) / sx).floor() as i32;
+    let top = ((f64::from(work.y) - origin.1) / sy).floor() as i32;
+    let right = ((f64::from(work.x + work.w) - origin.0) / sx).ceil() as i32;
+    let bottom = ((f64::from(work.y + work.h) - origin.1) / sy).ceil() as i32;
+    smithay::utils::Rectangle::new(
+        (left, top).into(),
+        (
+            right.saturating_sub(left).max(0),
+            bottom.saturating_sub(top).max(0),
+        )
+            .into(),
+    )
+}
+
+fn finite_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 /// The popup rectangle for `positioner` after its client-supplied numbers are held to a range
-/// where smithay's unchecked `i32` sums (anchor point plus offset plus size) cannot overflow.
-fn bounded_popup_geometry(
-    mut positioner: PositionerState,
+/// where smithay's unchecked `i32` sums (anchor point plus offset plus size) cannot overflow, then
+/// constrained to `target` when one is known.
+fn popup_geometry(
+    positioner: PositionerState,
+    target: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
 ) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    let positioner = bounded_positioner(positioner);
+    match target {
+        Some(target) => positioner.get_unconstrained_geometry(target),
+        None => positioner.get_geometry(),
+    }
+}
+
+fn bounded_positioner(mut positioner: PositionerState) -> PositionerState {
     const LIMIT: i32 = 1 << 20;
     let held = |value: i32| value.clamp(-LIMIT, LIMIT);
     positioner.offset = (held(positioner.offset.x), held(positioner.offset.y)).into();
@@ -2407,5 +2655,5 @@ fn bounded_popup_geometry(
         )
             .into(),
     );
-    positioner.get_geometry()
+    positioner
 }

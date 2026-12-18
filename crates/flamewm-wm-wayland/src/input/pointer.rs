@@ -57,6 +57,10 @@ thread_local! {
     /// forwarded press and removes a forwarded release). Smithay exposes it only inside a grab, so
     /// the implicit grab reads this mirror instead.
     static PRESSED_BUTTONS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// The newest press forwarded to a client, with the surface it focused. An xdg move/resize
+    /// request may cite only this serial: without it a client could start an interactive grab with
+    /// no live button press behind it.
+    static LAST_PRESS: RefCell<Option<PressGrant>> = const { RefCell::new(None) };
     static PENDING_SCROLL: RefCell<PendingScroll> = RefCell::new(PendingScroll::default());
     /// libinput microsecond time of the newest relative report. The batch keeps only the millisecond
     /// age, so the exact `utime` for `zwp_relative_pointer_v1` is read here when the batch is sent.
@@ -79,6 +83,60 @@ fn constraints_possible() -> bool {
 /// unrelated release, and the window would follow the cursor until then.
 pub(crate) fn client_button_held() -> bool {
     PRESSED_BUTTONS.with(|held| !held.borrow().is_empty())
+}
+
+/// The press a client-initiated move or resize may cite: the serial handed to the surface, and the
+/// surface itself so a request from another window is refused.
+pub(crate) struct PressGrant {
+    pub serial: Serial,
+    pub surface: WlSurface,
+}
+
+/// Remembers the serial and focus surface of a press that was just forwarded to a client. Called
+/// exactly where the press reaches the client, so the grant can never name a press it did not see.
+pub(crate) fn note_forwarded_press(serial: Serial, surface: &WlSurface) {
+    LAST_PRESS.with(|grant| {
+        *grant.borrow_mut() = Some(PressGrant {
+            serial,
+            surface: surface.clone(),
+        });
+    });
+}
+
+/// The serial and focus surface of the newest forwarded press, if one is recorded. The caller
+/// decides whether that surface belongs to its toplevel; this only reports what was recorded.
+pub(crate) fn last_press() -> Option<(Serial, WlSurface)> {
+    LAST_PRESS.with(|grant| {
+        grant
+            .borrow()
+            .as_ref()
+            .map(|grant| (grant.serial, grant.surface.clone()))
+    })
+}
+
+/// Drops the grant once no forwarded button remains down: a released press must never authorize a
+/// later move or resize.
+fn clear_press_grant_if_idle() {
+    let idle = PRESSED_BUTTONS.with(|held| held.borrow().is_empty());
+    if idle {
+        LAST_PRESS.with(|grant| *grant.borrow_mut() = None);
+    }
+}
+
+/// Whether a client-initiated move or resize may start. `press` carries the newest forwarded press
+/// serial and whether that press focused this toplevel's surface tree; `held` says a forwarded
+/// button is still down. All gates are explicit so the rule is testable without a seat or surface.
+pub(crate) fn client_grab_allowed(
+    request: Serial,
+    press: Option<(Serial, bool)>,
+    held: bool,
+    session_locked: bool,
+    window_allows: bool,
+) -> bool {
+    !session_locked
+        && window_allows
+        && held
+        && press.is_some_and(|(serial, same_tree)| same_tree && serial == request)
 }
 
 /// Keeps only the entries `holds` still confirms. Pure so the retention rule is testable without a
@@ -1616,6 +1674,9 @@ impl State {
                 held.retain(|b| *b != button);
             }
         });
+        if !pressed {
+            clear_press_grant_if_idle();
+        }
     }
 
     /// Sends a release to the client for every button the forwarded-button mirror still holds, so a
@@ -1624,6 +1685,7 @@ impl State {
     /// the mirror, which `note_forwarded_button` keeps equal to smithay's pressed list.
     pub(crate) fn release_all_pressed_buttons(&mut self) {
         let held: Vec<u32> = PRESSED_BUTTONS.with(|held| std::mem::take(&mut *held.borrow_mut()));
+        LAST_PRESS.with(|grant| *grant.borrow_mut() = None);
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -1647,6 +1709,7 @@ impl State {
     /// Pending wake swallows are forgotten too, for the same reason: their releases never come.
     pub(crate) fn clear_forwarded_buttons() {
         PRESSED_BUTTONS.with(|held| held.borrow_mut().clear());
+        LAST_PRESS.with(|grant| *grant.borrow_mut() = None);
         forget_swallowed_buttons();
     }
 
@@ -2582,6 +2645,57 @@ mod forwarded_button_tests {
         PRESSED_BUTTONS.with(|held| assert_eq!(*held.borrow(), vec![272]));
         State::clear_forwarded_buttons();
         PRESSED_BUTTONS.with(|held| assert!(held.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_client_grab_needs_the_live_press_serial_on_the_same_tree() {
+        let serial = Serial::from(7);
+        // The live press, its own surface tree, an unlocked session and a movable window.
+        assert!(client_grab_allowed(
+            serial,
+            Some((serial, true)),
+            true,
+            false,
+            true
+        ));
+        // A stale or foreign serial, no press at all, a released press, a locked session and a
+        // window that cannot move all refuse.
+        assert!(!client_grab_allowed(
+            Serial::from(8),
+            Some((serial, true)),
+            true,
+            false,
+            true
+        ));
+        assert!(!client_grab_allowed(serial, None, true, false, true));
+        assert!(!client_grab_allowed(
+            serial,
+            Some((serial, false)),
+            true,
+            false,
+            true
+        ));
+        assert!(!client_grab_allowed(
+            serial,
+            Some((serial, true)),
+            false,
+            false,
+            true
+        ));
+        assert!(!client_grab_allowed(
+            serial,
+            Some((serial, true)),
+            true,
+            true,
+            true
+        ));
+        assert!(!client_grab_allowed(
+            serial,
+            Some((serial, true)),
+            true,
+            false,
+            false
+        ));
     }
 }
 

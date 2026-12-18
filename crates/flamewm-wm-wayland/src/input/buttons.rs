@@ -279,6 +279,11 @@ impl State {
         if !consumed && pointer.current_focus().is_some() {
             if pressed {
                 Self::note_forwarded_button(true, button);
+                // The xdg move/resize requests may cite only this serial: a client whose press is
+                // still held can start the drag, and a stale or invented serial cannot.
+                if let Some(focus) = pointer.current_focus() {
+                    super::pointer::note_forwarded_press(serial, &focus);
+                }
             }
             pointer.button(
                 self,
