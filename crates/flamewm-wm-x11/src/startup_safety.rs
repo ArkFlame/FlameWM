@@ -22,6 +22,9 @@ pub const KILL_REAP_LIMIT: Duration = Duration::from_secs(2);
 /// Poll interval for bounded waits. Short enough that a fast child costs almost nothing.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Most bytes kept from one captured stream; the rest is read and dropped.
+const MAX_CAPTURE: usize = 1 << 20;
+
 /// `Command::output` with a deadline. The child is killed at `limit` and the call returns a
 /// `TimedOut` error. Output is drained on reader threads and collected for at most one extra
 /// second after the child exits, because a daemonizing child (gnome-keyring-daemon) can keep the
@@ -59,8 +62,8 @@ pub fn output_bounded(command: &mut Command, limit: Duration) -> io::Result<Outp
     let grace = Duration::from_secs(1);
     Ok(Output {
         status,
-        stdout: stdout.recv_timeout(grace).unwrap_or_default(),
-        stderr: stderr.recv_timeout(grace).unwrap_or_default(),
+        stdout: collect(&stdout, grace),
+        stderr: collect(&stderr, grace),
     })
 }
 
@@ -68,21 +71,46 @@ fn boxed_reader<R: Read + Send + 'static>(stream: R) -> Box<dyn Read + Send> {
     Box::new(stream)
 }
 
-/// Reads a stream to its end on a detached thread. A failed or interrupted read yields what was
-/// collected so far rather than an error, so the caller always gets a receiver to wait on.
+/// Reads a stream on a detached thread and sends each chunk as it arrives, so a caller that stops
+/// waiting while the pipe is still open (a daemonizing child) still has everything read so far. Bytes
+/// beyond [`MAX_CAPTURE`] are read and discarded so a chatty child never grows memory or blocks on a
+/// full pipe. A failed read ends the stream; the receiver disconnects at EOF.
 fn drain(stream: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     // If the thread cannot be created the receiver reports `Disconnected` and yields no bytes.
     let _ = thread::Builder::new()
         .name("flamewm-drain".to_owned())
         .spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut stream) = stream {
-                let _ = stream.read_to_end(&mut bytes);
+            let Some(mut stream) = stream else { return };
+            let mut buffer = [0u8; 8192];
+            let mut total = 0usize;
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => {
+                        let keep = read.min(MAX_CAPTURE.saturating_sub(total));
+                        total += read;
+                        if keep > 0 && sender.send(buffer[..keep].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
             }
-            let _ = sender.send(bytes);
         });
     receiver
+}
+
+/// Collects the chunks a [`drain`] thread sends until EOF or `grace` elapses, whichever is first.
+fn collect(receiver: &mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + grace;
+    let mut bytes = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match receiver.recv_timeout(left) {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+    bytes
 }
 
 /// Sends `SIGKILL` and waits at most `limit` for the child to be reaped. Returns `false` when the
