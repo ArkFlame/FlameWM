@@ -179,6 +179,8 @@ impl SessionLockHandler for State {
         }
         // History holds text copied before the lock; it must not be listable or re-selectable now.
         self.clear_clipboard_history();
+        // A snap ring from a drag the lock just cancelled would otherwise ghost after unlock.
+        self.snap_preview.hide();
         let control = self.control.clone();
         enter_lock(
             &mut self.session_locked,
