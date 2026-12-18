@@ -89,6 +89,11 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
         let Some(stem) = info.file_stem().map(PathBuf::from) else {
             continue;
         };
+        // `...trashinfo` has the stem `..`, which would point `stored` at the Trash base itself and
+        // let empty/restore act on the whole folder. A stored name is one plain component.
+        if stem.as_os_str() == "." || stem.as_os_str() == ".." {
+            continue;
+        }
         let stored = files_dir.join(&stem);
         if stored.symlink_metadata().is_err() {
             continue;
