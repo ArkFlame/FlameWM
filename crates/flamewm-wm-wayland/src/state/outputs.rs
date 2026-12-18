@@ -31,6 +31,12 @@ pub(crate) fn pointer_after_reflow(
 }
 
 impl State {
+    /// Bounds a dragged window may roam in: the whole output layout, so a move can cross onto a
+    /// secondary output. With no stored layout it is the primary output.
+    pub(crate) fn move_bounds(&self) -> Rect {
+        crate::output_layout::layout_bounds(&self.pointer_layout).unwrap_or_else(|| self.output_rect())
+    }
+
     pub fn output_rect(&self) -> Rect {
         Rect::new(0, 0, self.output_size.w, self.output_size.h)
     }

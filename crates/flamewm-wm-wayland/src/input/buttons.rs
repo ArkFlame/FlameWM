@@ -139,7 +139,7 @@ impl State {
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
                             anchor_y, true,
                         ),
-                        self.output_rect(),
+                        self.move_bounds(),
                         self.model.get(id).map_or_else(
                             || self.model.titlebars(),
                             crate::model::Managed::band_drawn,

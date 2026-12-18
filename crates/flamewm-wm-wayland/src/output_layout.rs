@@ -212,6 +212,22 @@ pub(crate) fn scale_for_output(
 }
 
 /// Index of the output whose area contains `(x, y)`, using the half-open rule of `Rect::contains`.
+/// Smallest rectangle covering every output, or `None` for an empty layout. Saturating, so a
+/// hostile mode size cannot wrap the edges.
+pub(crate) fn layout_bounds(outputs: &[Rect]) -> Option<Rect> {
+    let mut rects = outputs.iter();
+    let first = rects.next()?;
+    let (mut left, mut top) = (first.x, first.y);
+    let (mut right, mut bottom) = (first.x.saturating_add(first.w), first.y.saturating_add(first.h));
+    for rect in rects {
+        left = left.min(rect.x);
+        top = top.min(rect.y);
+        right = right.max(rect.x.saturating_add(rect.w));
+        bottom = bottom.max(rect.y.saturating_add(rect.h));
+    }
+    Some(Rect::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top)))
+}
+
 pub(crate) fn output_at(outputs: &[Rect], x: f64, y: f64) -> Option<usize> {
     outputs.iter().position(|rect| rect.contains(x, y))
 }

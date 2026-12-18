@@ -546,7 +546,7 @@ impl State {
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
                             anchor_y, activated,
                         ),
-                        self.output_rect(),
+                        self.move_bounds(),
                         titlebars,
                     );
                     let floating_frame = frame_for_client(floating, titlebars);
