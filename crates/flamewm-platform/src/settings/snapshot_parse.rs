@@ -38,6 +38,14 @@ impl ConfigStore {
             };
             let key = key.trim();
             let value = value.trim();
+            let flags_before = (
+                has_surface_key,
+                has_legacy_taskbar_surface_key,
+                has_wallpaper_mode,
+                has_lock_background_mode,
+                has_button_style,
+                has_render_backend,
+            );
             has_surface_key |= matches!(
                 key,
                 "surfaceColor" | "surfaceOpacity" | "surfaceBlurPercent"
@@ -50,7 +58,7 @@ impl ConfigStore {
             has_lock_background_mode |= key == "lockBackgroundMode";
             has_button_style |= key == "titlebarButtonStyle";
             has_render_backend |= key == "renderBackend";
-            seen_keys.insert(key);
+            let newly_seen = seen_keys.insert(key);
             if let Some(row) = stable_setting(key) {
                 if let Err(error) = (row.parse)(&mut snapshot, value, key) {
                     // A value this build does not know (a newer build's choice, a hand edit) must
@@ -59,7 +67,21 @@ impl ConfigStore {
                     if !clamp_ranges {
                         return Err(error);
                     }
-                    eprintln!("flamewm: setting {key} has an unsupported value; using the default");
+                    eprintln!("flamewm: setting {key} has an unsupported value; ignoring it");
+                    // An ignored row is not an explicit choice: migrations keyed on "was this key
+                    // present" (render backend, wallpaper mode, button style, surface colour) must
+                    // still run as if it were absent.
+                    (
+                        has_surface_key,
+                        has_legacy_taskbar_surface_key,
+                        has_wallpaper_mode,
+                        has_lock_background_mode,
+                        has_button_style,
+                        has_render_backend,
+                    ) = flags_before;
+                    if newly_seen {
+                        seen_keys.remove(key);
+                    }
                 }
                 continue;
             }
