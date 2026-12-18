@@ -40,6 +40,8 @@ pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// A reply lost in transit must not leave its pending entry wedged forever.
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most access points one snapshot carries.
+const MAX_VISIBLE_ACCESS_POINTS: usize = 256;
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
@@ -785,6 +787,19 @@ impl NetworkManagerProvider {
                 .then_with(|| left.device_path.cmp(&right.device_path))
                 .then_with(|| left.path.cmp(&right.path))
         });
+        // A crowded area lists hundreds of APs and every change re-sends them all: keep the
+        // strongest, but never drop the connected one.
+        if access_points.len() > MAX_VISIBLE_ACCESS_POINTS {
+            let active = self.status.snapshot.active_access_point_path.as_str();
+            if let Some(index) = access_points
+                .iter()
+                .position(|ap| !active.is_empty() && ap.path == active)
+                .filter(|&index| index >= MAX_VISIBLE_ACCESS_POINTS)
+            {
+                access_points.swap(index, MAX_VISIBLE_ACCESS_POINTS - 1);
+            }
+            access_points.truncate(MAX_VISIBLE_ACCESS_POINTS);
+        }
         self.status.visible_access_points = access_points;
         self.refresh_header_label();
         // `refresh_active_access_point` above already set `strength_percent` from the
