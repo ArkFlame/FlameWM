@@ -74,8 +74,8 @@ impl ProcessRunner for SystemRunner {
         }
         let mut out = child.stdout.take();
         let mut err = child.stderr.take();
-        let stdout = thread::spawn(move || read_all(out.take()));
-        let stderr = thread::spawn(move || read_all(err.take()));
+        let stdout = thread::spawn(move || read_capped(out.take(), MAX_STDOUT_BYTES));
+        let stderr = thread::spawn(move || read_capped(err.take(), MAX_STDERR_BYTES));
         let status = wait_or_cancel(&mut child, cancel)?;
         let bytes = stdout.join().unwrap_or_default();
         let message = String::from_utf8_lossy(&stderr.join().unwrap_or_default())
@@ -110,6 +110,21 @@ fn spawn(argv: &[String]) -> Result<Child, AssistantError> {
             )),
             _ => AssistantError::Io(format!("{program}: {error}")),
         })
+}
+
+/// Most output kept from a one-shot command (audio or text); a runaway command cannot exhaust RAM.
+const MAX_STDOUT_BYTES: u64 = 256 * 1024 * 1024;
+/// Most stderr kept; it only feeds a one-line error message.
+const MAX_STDERR_BYTES: u64 = 64 * 1024;
+
+/// Reads at most `cap` bytes, then discards the rest so the child never blocks on a full pipe.
+fn read_capped(pipe: Option<impl Read>, cap: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = (&mut pipe).take(cap).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    }
+    buf
 }
 
 fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
