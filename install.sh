@@ -72,14 +72,27 @@ need() {
 detect_distro() {
     [ -r "$OS_RELEASE" ] || die "cannot read $OS_RELEASE"
     id=$(sed -n 's/^ID=//p' "$OS_RELEASE" | tr -d "\"'" | head -n 1)
+    like=$(sed -n 's/^ID_LIKE=//p' "$OS_RELEASE" | tr -d "\"'" | head -n 1)
     case $id in
         arch|manjaro|endeavouros) PM=pacman ;;
-        debian|ubuntu|linuxmint|pop) PM=apt ;;
+        debian|ubuntu|linuxmint|pop|antix) PM=apt ;;
         fedora) PM=dnf ;;
         *)
-            printf 'flamewm-install: unsupported distribution "%s". Build and install by hand:\n' "$id" >&2
-            printf '  https://github.com/ArkFlame/FlameWM#build-from-source\n' >&2
-            exit 1 ;;
+            # Derivatives name their parent in ID_LIKE; the first known family wins.
+            PM=
+            for parent in $like; do
+                case $parent in
+                    arch) PM=pacman ;;
+                    debian|ubuntu) PM=apt ;;
+                    fedora) PM=dnf ;;
+                esac
+                [ -n "$PM" ] && break
+            done
+            if [ -z "$PM" ]; then
+                printf 'flamewm-install: unsupported distribution "%s". Build and install by hand:\n' "$id" >&2
+                printf '  https://github.com/ArkFlame/FlameWM#build-from-source\n' >&2
+                exit 1
+            fi ;;
     esac
     say "distribution $id -> $PM"
 }
