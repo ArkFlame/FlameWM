@@ -208,7 +208,7 @@ pub fn start_scroll_thumb_geometry(
     // `f32::clamp` panics when its minimum exceeds its maximum or either is NaN, and a track
     // shorter than the minimum thumb (row height not measured yet, so `track_px` is 0) would abort
     // the shell. No thumb is drawn for a track that cannot hold one.
-    if total == 0 || max == 0 || track_px.is_nan() || track_px < START_SCROLL_MIN_THUMB_PX {
+    if total == 0 || max == 0 || !track_px.is_finite() || track_px < START_SCROLL_MIN_THUMB_PX {
         return None;
     }
     let visible = START_APP_SLOT_COUNT.min(total) as f32;
