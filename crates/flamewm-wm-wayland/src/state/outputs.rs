@@ -200,6 +200,7 @@ impl State {
             // fullscreen or maximize would land the window off every live output.
             if let Some(window) = self.model.get_mut(*id) {
                 for (mode, rect) in [
+                    (Mode::Normal, &mut window.restore),
                     (window.fullscreen_restore_mode, &mut window.fullscreen_restore_rect),
                     (window.maximize_restore_mode, &mut window.maximize_restore_rect),
                     (window.cover_restore_mode, &mut window.cover_restore_rect),
