@@ -113,7 +113,7 @@ impl ApplicationSettings {
                 }
                 // One dangling symlink, directory named *.desktop or non-UTF-8 file must not
                 // hide every other autostart entry.
-                let Ok(text) = read_capped(file.path()) else {
+                let Ok(text) = read_capped(&file.path()) else {
                     continue;
                 };
                 let enabled = autostart_enabled(&text);
@@ -300,7 +300,7 @@ impl ApplicationSettings {
             .enumerate()
         {
             for (name, desktop_specific) in self.mimeapps_files() {
-                match read_capped(root.join(name)) {
+                match read_capped(&root.join(name)) {
                     Ok(text) => layers.push(MimeappsLayer {
                         text,
                         desktop_specific,
@@ -556,7 +556,7 @@ impl ApplicationSettings {
         let mut graph = MimeGraph::default();
         for root in &self.data_dirs {
             let mime = root.join("mime");
-            if let Ok(text) = read_capped(mime.join("aliases")) {
+            if let Ok(text) = read_capped(&mime.join("aliases")) {
                 for line in text.lines().map(str::trim) {
                     if line.is_empty() || line.starts_with('#') {
                         continue;
@@ -573,7 +573,7 @@ impl ApplicationSettings {
                     }
                 }
             }
-            if let Ok(text) = read_capped(mime.join("subclasses")) {
+            if let Ok(text) = read_capped(&mime.join("subclasses")) {
                 for line in text.lines().map(str::trim) {
                     if line.is_empty() || line.starts_with('#') {
                         continue;
@@ -612,7 +612,7 @@ impl ApplicationSettings {
                 if !valid_desktop_id(&id) || seen.contains(&id) {
                     continue;
                 }
-                let Ok(text) = read_capped(file.path()) else {
+                let Ok(text) = read_capped(&file.path()) else {
                     continue;
                 };
                 // A readable higher-priority file decides the ID even when it is hidden:

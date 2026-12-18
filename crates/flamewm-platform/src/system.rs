@@ -412,15 +412,18 @@ impl SystemService {
                 "no default audio output sink",
             ));
         };
+        // Copied out so the snapshot borrow ends before `perform_action` borrows `self` mutably.
+        let (endpoint_id, endpoint_kind) = (endpoint.id, endpoint.kind);
+        let (endpoint_volume, endpoint_muted) = (endpoint.volume_percent, endpoint.muted);
         let target = AudioTarget::Endpoint {
-            id: endpoint.id,
-            kind: endpoint.kind,
+            id: endpoint_id,
+            kind: endpoint_kind,
         };
         let pending = self
             .pending_audio
-            .filter(|pending| pending.matches(endpoint.id, endpoint.kind));
+            .filter(|pending| pending.matches(endpoint_id, endpoint_kind));
         let (volume, muted) =
-            audio_key_base(endpoint.volume_percent, endpoint.muted, pending, now);
+            audio_key_base(endpoint_volume, endpoint_muted, pending, now);
         let (target_volume, target_muted, action) = match key {
             MediaAudioKey::VolumeUp | MediaAudioKey::VolumeDown => {
                 let percent = stepped_volume(volume, key == MediaAudioKey::VolumeUp, cap);
@@ -451,8 +454,8 @@ impl SystemService {
         };
         self.perform_action(action, revision)?;
         self.record_pending_audio(
-            endpoint.id,
-            endpoint.kind,
+            endpoint_id,
+            endpoint_kind,
             target_volume,
             target_muted,
             audio_revision,
