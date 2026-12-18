@@ -278,13 +278,20 @@ pub fn is_optional_keysym(keysym: u32) -> bool {
     (0x1008_ff00..=0x1008_ffff).contains(&keysym)
 }
 
-/// True for a chord whose key is one printable ASCII character held without Ctrl, Alt or Super.
-/// A root grab on such a key fires on ordinary typing: a bare `d` grab would trigger its action
-/// on every `d` and would also shadow the real `Super+d` / `Ctrl+Alt+d` chords.
+/// True for a chord whose key is one printable ASCII character, or one of the editing keys every
+/// text field needs (Return, KP_Enter, Tab, BackSpace, Delete, the arrows), held without Ctrl, Alt
+/// or Super. A root grab on such a key fires on ordinary typing: a bare `d` grab would trigger its
+/// action on every `d` and would also shadow the real `Super+d` / `Ctrl+Alt+d` chords, and a bare
+/// Return grab would swallow Enter in every client. Keys with no typing role (Print, F-keys, XF86
+/// media keys) stay grabbable on their own.
 #[must_use]
 pub fn is_bare_typing_chord(chord: KeyChord) -> bool {
-    (0x20..=0x7e).contains(&chord.keysym)
-        && chord.modifiers & (MOD_CONTROL | MOD_ALT | MOD_SUPER) == 0
+    let typing_key = (0x20..=0x7e).contains(&chord.keysym)
+        || matches!(
+            chord.keysym,
+            0xff08 | 0xff09 | 0xff0d | 0xff51..=0xff54 | 0xff8d | 0xffff
+        );
+    typing_key && chord.modifiers & (MOD_CONTROL | MOD_ALT | MOD_SUPER) == 0
 }
 
 /// Resolves a chord to every keycode that produces its keysym, expanded over
