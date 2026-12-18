@@ -703,7 +703,7 @@ pub(super) fn sync_custom(
         (configured * inner_width / widest)
             .floor()
             .min(configured)
-            .max(9.0)
+            .max(9.0_f32.min(configured))
     } else {
         configured
     };

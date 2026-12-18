@@ -124,6 +124,18 @@ impl Trash {
     }
 
     pub fn empty(location: &TrashLocation) -> FlameResult<usize> {
+        // `read_dir` follows a symlinked `files`/`info`, and the loops below would then delete the
+        // link target's contents. Refuse, as `ensure_private_dir` does for every other operation.
+        for dir in [location.files_dir(), location.info_dir()] {
+            if let Ok(metadata) = fs::symlink_metadata(&dir)
+                && (metadata.file_type().is_symlink() || !metadata.is_dir())
+            {
+                return Err(FlameError::new(
+                    ErrorCode::PermissionDenied,
+                    "Trash path is not a safe directory",
+                ));
+            }
+        }
         let mut removed = 0_usize;
         if let Ok(entries) = fs::read_dir(location.files_dir()) {
             for entry in entries {
