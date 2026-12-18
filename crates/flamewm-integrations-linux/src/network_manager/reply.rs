@@ -1401,8 +1401,7 @@ impl NetworkManagerProvider {
                         "NetworkManager secret request has no saved access point",
                     ));
                 };
-                let request = match self.controller.request_secret_from_agent(access_point_path)
-                {
+                let request = match self.controller.request_secret_from_agent(access_point_path) {
                     Ok(request) => request,
                     Err(error) => {
                         // NetworkManager waits on this call until its own timeout unless it
