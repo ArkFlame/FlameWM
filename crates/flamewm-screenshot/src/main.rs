@@ -555,7 +555,12 @@ fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Re
             new_file(&temporary_path, |file| captured.write_png(file))?;
             &temporary_path
         };
-        clipboard::spawn_owner(path, temporary)?;
+        let owner = clipboard::spawn_owner(path, temporary);
+        if temporary && owner.is_err() {
+            // No helper will serve (and so remove) this file: do not leave the screenshot in the temp dir.
+            let _ = std::fs::remove_file(path);
+        }
+        owner?;
         eprintln!("FlameWM: image copied to clipboard");
     }
     // Encoding and the clipboard hand-off are done; free the full-size pixels before the
