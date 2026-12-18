@@ -516,8 +516,14 @@ impl SystemService {
                 "no backlight device",
             ));
         }
+        let percent = stepped_brightness(brightness.percent, key == MediaBrightnessKey::Up);
+        // A held key at the end of the range steps to the level already set: skip the backlight
+        // write (a blocking logind call on X11) since nothing would change.
+        if percent == brightness.percent.min(MAX_BRIGHTNESS_PERCENT) {
+            return Ok(());
+        }
         let action = SystemAction::SetBrightness(BrightnessAction {
-            percent: stepped_brightness(brightness.percent, key == MediaBrightnessKey::Up),
+            percent,
             generation: brightness.generation,
         });
         self.perform_action(action, revision)
