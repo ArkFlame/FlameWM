@@ -23,13 +23,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// append, Backspace deletes, Escape discards the draft, Enter saves. A rejected list stays
     /// in the field with its inline message and writes nothing.
     pub(crate) fn exclusions_text(&mut self, text: &str) {
+        // Enter submits only as its own key event. A line break inside pasted text is wrapped text:
+        // submitting there would save the truncated head and silently drop the rest.
+        let whole_key = text.chars().nth(1).is_none();
         for ch in text.chars() {
             match ch {
                 '\u{1b}' => {
                     self.exclusions_draft = None;
                     return;
                 }
-                '\n' | '\r' => {
+                '\n' | '\r' if whole_key => {
                     self.apply_exclusions_draft();
                     if self.exclusions_draft.is_none() {
                         return;

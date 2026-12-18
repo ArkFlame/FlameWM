@@ -274,13 +274,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// deletes, Escape discards the draft, Enter saves a valid value (an invalid one stays
     /// in the field with its inline message and writes nothing).
     pub(crate) fn api_key_text(&mut self, text: &str) {
+        // Enter submits only as its own key event. A line break inside pasted text is wrapped text:
+        // submitting there would save the truncated head and silently drop the rest.
+        let whole_key = text.chars().nth(1).is_none();
         for ch in text.chars() {
             match ch {
                 '\u{1b}' => {
                     self.api_key_draft = None;
                     return;
                 }
-                '\n' | '\r' => {
+                '\n' | '\r' if whole_key => {
                     if let Err(error) = self.apply_api_key_draft() {
                         self.error = Some(error);
                     }
