@@ -40,7 +40,7 @@ pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// A reply lost in transit must not leave its pending entry wedged forever.
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
-/// Most access points one snapshot carries.
+/// Most unsaved access points one snapshot carries (saved and connected ones are always kept).
 const MAX_VISIBLE_ACCESS_POINTS: usize = 256;
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
@@ -788,17 +788,18 @@ impl NetworkManagerProvider {
                 .then_with(|| left.path.cmp(&right.path))
         });
         // A crowded area lists hundreds of APs and every change re-sends them all: keep the
-        // strongest, but never drop the connected one.
+        // strongest unknown ones, but never drop the connected one or a saved network (the connect
+        // requests resolve their target in this list, and saved profiles are few).
         if access_points.len() > MAX_VISIBLE_ACCESS_POINTS {
             let active = self.status.snapshot.active_access_point_path.as_str();
-            if let Some(index) = access_points
-                .iter()
-                .position(|ap| !active.is_empty() && ap.path == active)
-                .filter(|&index| index >= MAX_VISIBLE_ACCESS_POINTS)
-            {
-                access_points.swap(index, MAX_VISIBLE_ACCESS_POINTS - 1);
-            }
-            access_points.truncate(MAX_VISIBLE_ACCESS_POINTS);
+            let mut unknown_kept = 0;
+            access_points.retain(|ap| {
+                if ap.known || (!active.is_empty() && ap.path == active) {
+                    return true;
+                }
+                unknown_kept += 1;
+                unknown_kept <= MAX_VISIBLE_ACCESS_POINTS
+            });
         }
         self.status.visible_access_points = access_points;
         self.refresh_header_label();
