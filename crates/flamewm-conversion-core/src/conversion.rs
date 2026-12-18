@@ -294,6 +294,11 @@ pub fn convert_image(source: &Path, format: &str) -> Result<PathBuf, String> {
     {
         return Err("conversion requires a regular file, not a symlink or directory".into());
     }
+    // ImageMagick reads a leading `-`, `@list` or a `coder:` prefix in its input argument as syntax;
+    // only an absolute path makes every one of those literal.
+    if !source.is_absolute() {
+        return Err("conversion source must be an absolute path".into());
+    }
     let executable =
         available_converter().ok_or("ImageMagick missing: install the 'imagemagick' package")?;
     let _slot = ConversionSlot::acquire()?;
