@@ -191,8 +191,8 @@ pub fn rotation_bit(rotation: Rotation) -> randr::Rotation {
 pub fn within_screen(x: i32, y: i32, width: u16, height: u16, screen: (u16, u16)) -> bool {
     x >= 0
         && y >= 0
-        && x + i32::from(width) <= i32::from(screen.0)
-        && y + i32::from(height) <= i32::from(screen.1)
+        && i64::from(x) + i64::from(width) <= i64::from(screen.0)
+        && i64::from(y) + i64::from(height) <= i64::from(screen.1)
 }
 
 fn resources(
