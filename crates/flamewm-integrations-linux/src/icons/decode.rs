@@ -65,11 +65,25 @@ pub(crate) fn rasterize_path_with_origin(
     decode(path, &bytes, size, origin)
 }
 
+/// Largest icon file read for decoding. Theme icons are KB to a few MB; a larger file is refused
+/// before it is read whole, ahead of the decoders' own pixel budgets.
+const MAX_ICON_FILE_BYTES: u64 = 32 << 20;
+
 fn read_raster_bytes(path: &Path) -> Result<Vec<u8>, RasterError> {
-    fs::read(path).map_err(|error| RasterError::Io {
+    use std::io::Read;
+    let io_error = |message: String| RasterError::Io {
         path: path.to_path_buf(),
-        message: error.to_string(),
-    })
+        message,
+    };
+    let file = fs::File::open(path).map_err(|error| io_error(error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ICON_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error(error.to_string()))?;
+    if bytes.len() as u64 > MAX_ICON_FILE_BYTES {
+        return Err(io_error("icon file too large".to_owned()));
+    }
+    Ok(bytes)
 }
 
 fn decode_webp(
