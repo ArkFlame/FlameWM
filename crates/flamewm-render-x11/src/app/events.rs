@@ -146,6 +146,12 @@ fn canonical_key_name(symbol: u64) -> Cow<'static, str> {
 fn printable_key_char(symbol: u64) -> Option<char> {
     match symbol {
         0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol as u32),
+        // The Euro sign has a legacy keysym of its own.
+        0x20ac => Some('\u{20ac}'),
+        // Direct Unicode keysyms (`0x0100_0000 | code point`), as keymaps for Latin Extended, Greek,
+        // Cyrillic and most other layouts report them. Dead keys, Compose and the legacy 0x6xx/0x7xx
+        // keysym tables still need an input method.
+        0x0100_0100..=0x0110_ffff => char::from_u32(symbol as u32 - 0x0100_0000),
         _ => None,
     }
 }
