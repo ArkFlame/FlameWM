@@ -511,16 +511,45 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         "moved to {}, but the original could not be removed: {error}", to.display())))
 }
 
+/// Order-independent fingerprint of every entry under `root` (path, size, mtime, without following
+/// symlinks). Two walks differ when any file was rewritten, added, removed or touched in between,
+/// including nested ones that leave the root's own mtime alone. Unreadable entries are an error.
+fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut sum = 0u64;
+    let mut items = 0u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if cancel.is_cancelled() { return Err(cancelled()); }
+        items += 1;
+        if items > MAX_COUNT_ITEMS {
+            return Err(io::Error::other("tree too large to verify"));
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        meta.len().hash(&mut hasher);
+        meta.modified().ok().hash(&mut hasher);
+        sum = sum.wrapping_add(hasher.finish());
+        if meta.is_dir() {
+            for child in fs::read_dir(&path)? {
+                pending.push(child?.path());
+            }
+        }
+    }
+    Ok(sum)
+}
+
 /// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source. The
-/// source's own modification time must also be unchanged: that catches a same-size rewrite when the
-/// source is a file, or an entry added or removed at the top of a directory (not a nested rewrite).
+/// source tree's fingerprint must also be unchanged, so a file rewritten, added or removed anywhere
+/// in it while the copy ran refuses the move (the source is kept). mtime is not content identity: a
+/// rewrite that restores the old mtime and size is not caught.
 fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<()> {
-    let stamp = || fs::symlink_metadata(from).and_then(|meta| meta.modified()).ok();
-    let before = stamp();
+    let before = tree_fingerprint(from, cancel)?;
     let copied = copy_tree(from, staging, cancel, sink)?;
     let want = count_tree(from, cancel)?;
-    if want.errors != 0 || want != copied || stamp() != before {
+    if want.errors != 0 || want != copied || tree_fingerprint(from, cancel)? != before {
         return Err(io::Error::other("copy verification failed; source kept"));
     }
     Ok(())

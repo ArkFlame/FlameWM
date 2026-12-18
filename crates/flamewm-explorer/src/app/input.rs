@@ -704,6 +704,7 @@ impl ExplorerApp {
                     self.navigate(path.clone());
                 } else if e.button == 2 && self.model.tabs.len() < 5 {
                     self.model.new_tab_at(path.clone());
+                    self.clear_search(); // search hits belong to the tab that ran it
                     self.scan();
                 }
             }
@@ -717,6 +718,7 @@ impl ExplorerApp {
                 let path = entry.path;
                 if e.button == 2 && entry.directory && self.model.tabs.len() < 5 {
                     self.model.new_tab_at(path);
+                    self.clear_search(); // search hits belong to the tab that ran it
                     self.scan();
                 } else if e.button == 1 && e.shift_down() {
                     // Shift selects a contiguous range using the existing anchor.
@@ -783,6 +785,7 @@ impl ExplorerApp {
             .and_then(|v| v.parse::<usize>().ok())
         {
             if self.model.switch_tab(slot) {
+                self.clear_search(); // search hits belong to the tab that ran it
                 self.scan();
             }
             return;
@@ -817,11 +820,13 @@ impl ExplorerApp {
             "explorer.tab.new" => {
                 if self.model.tabs.len() < 5 {
                     self.model.new_tab();
+                    self.clear_search(); // search hits belong to the tab that ran it
                     self.scan();
                 }
             }
             "explorer.tab.close" => {
                 self.model.close_tab();
+                self.clear_search(); // search hits belong to the tab that ran it
                 self.scan();
             }
             "explorer.sort.name" => self.sort_by(Column::Name),
@@ -1264,6 +1269,7 @@ impl ExplorerApp {
                         (self.model.active + 1) % count
                     };
                     if self.model.switch_tab(index) {
+                        self.clear_search(); // search hits belong to the tab that ran it
                         self.scan();
                     }
                 }
@@ -1274,6 +1280,7 @@ impl ExplorerApp {
                         self.model.tab_mut().band_cancel();
                     }
                     self.model.new_tab();
+                    self.clear_search(); // search hits belong to the tab that ran it
                     self.scan();
                 }
             }
@@ -1282,6 +1289,7 @@ impl ExplorerApp {
                     self.model.tab_mut().band_cancel();
                 }
                 self.model.close_tab();
+                self.clear_search(); // search hits belong to the tab that ran it
                 self.scan();
             }
             "h" if ctrl => self.toggle_hidden(),

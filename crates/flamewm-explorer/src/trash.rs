@@ -200,6 +200,13 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
                         destination = unique_destination(&entry.original);
                     }
                     Err(_) => {
+                        // No hard links (FAT, some FUSE): the plain rename is all that is left, and it
+                        // replaces a file, so re-check right before it and pick a new name if one appeared.
+                        if destination.symlink_metadata().is_ok() && attempts < RESTORE_ATTEMPTS {
+                            attempts += 1;
+                            destination = unique_destination(&entry.original);
+                            continue;
+                        }
                         fs::rename(&entry.stored, &destination)?;
                         break;
                     }
