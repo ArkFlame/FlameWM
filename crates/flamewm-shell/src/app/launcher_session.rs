@@ -131,8 +131,10 @@ impl ShellLoop {
                 }
             }
             "\n" => self.launch_launcher_slot(runtime, self.launcher.selected())?,
-            value if !value.is_empty() && !value.chars().any(char::is_control) => {
-                if self.launcher.type_text(&self.start_model, value) {
+            // A pasted line break or Tab is dropped from the query; the rest is kept.
+            value if !value.is_empty() => {
+                let clean: String = value.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() && self.launcher.type_text(&self.start_model, &clean) {
                     self.project_launcher(runtime, None)?;
                 }
             }
