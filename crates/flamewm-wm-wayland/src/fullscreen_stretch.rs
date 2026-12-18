@@ -115,10 +115,10 @@ pub fn letterbox_bars_into(
 ) {
     out.clear();
     let (tx, ty, tw, th) = target;
-    let x0 = (fitted.0.round() as i32).clamp(tx, tx + tw);
-    let y0 = (fitted.1.round() as i32).clamp(ty, ty + th);
-    let x1 = ((fitted.0 + fitted.2).round() as i32).clamp(tx, tx + tw);
-    let y1 = ((fitted.1 + fitted.3).round() as i32).clamp(ty, ty + th);
+    let x0 = (fitted.0.round() as i32).max(tx).min(tx + tw);
+    let y0 = (fitted.1.round() as i32).max(ty).min(ty + th);
+    let x1 = ((fitted.0 + fitted.2).round() as i32).max(tx).min(tx + tw);
+    let y1 = ((fitted.1 + fitted.3).round() as i32).max(ty).min(ty + th);
     let bars = out;
     if x0 > tx {
         bars.push((tx, ty, x0 - tx, th));

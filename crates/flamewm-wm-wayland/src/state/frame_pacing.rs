@@ -266,7 +266,9 @@ impl RenderTimeJournal {
         let cap = vblank.saturating_mul(2);
         let mut estimate = average
             .saturating_add(vblank / 4)
-            .clamp(MIN_RENDER_ESTIMATE, cap);
+            // `max` then `min` never panics when a caller passes a sub-millisecond vblank.
+            .max(MIN_RENDER_ESTIMATE)
+            .min(cap);
         if low_power && cap > Duration::from_micros(1) {
             estimate = estimate.max(cap.checked_sub(Duration::from_micros(1)).unwrap());
         }
