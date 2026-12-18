@@ -968,6 +968,13 @@ impl<C: Connection> Wm<'_, C> {
         if self.active == Some(window) {
             self.active = None;
         }
+        // A dead window must not stay a workspace's remembered focus: its XID can be reused.
+        for slot in &mut self.workspace_focus {
+            if *slot == Some(window) {
+                *slot = None;
+            }
+        }
+        self.rounded_clients.remove(&window);
         if restore_to_root {
             let _ = self.conn.grab_server();
             let _ = self.conn.change_save_set(SetMode::DELETE, window);

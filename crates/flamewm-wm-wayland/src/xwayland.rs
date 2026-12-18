@@ -2171,6 +2171,7 @@ impl State {
                 |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
             ) {
                 self.grab = None;
+                self.snap_preview.hide();
             }
             self.clear_keyboard_grab_for(id);
             if self.focused == Some(id) {
