@@ -55,3 +55,23 @@ re-probed). Workers do not build, test or commit; the parent reviews and commits
 
 Blocked: the pre-push hook needs `python3 -I tools/architecture_guard.py`. A native replacement would be a
 port of a 1,167-line guard with parity tests; not done. The hook is not bypassed.
+
+## Update: antiX 26.1 x64 guest results (QEMU/KVM, virtio-vga, runit + seatd, no logind)
+
+Evidence screenshots live outside Git in `/run/media/linsaftw/SDD/work/antix-lab/evidence/`.
+
+- X11 session: passes. FlameWM started as a real session through slimski and `desktop-session`.
+  The panel, Explorer and Settings were seen. XDG autostart ran once. The X11 lock covered the
+  screen, rejected a wrong password and unlocked on the right one.
+- Native Wayland on the seatd seat: passes startup, display and VT handling. `flamewm-wayland --backend=drm`
+  took the seat through libseat and presented frames on card0. With Xwayland installed (antiX
+  does not ship it by default) the shell, Explorer and Settings drew. Ctrl+Alt+F2 paused the
+  compositor (`render gate closed detail=session-paused`) and Ctrl+Alt+F7 resumed it
+  (`session_resumed`, `render gate open`) with the same windows visible.
+- Without Xwayland the compositor runs but the X11-only shell and apps cannot start, so the probe
+  keeps Xwayland required. The deb Depends and the install docs already say so.
+- Wayland lock safety: NOT proven, so antiX stays out of the README. The Wayland Lock shortcut
+  only logs "session lock is a later phase", and `flamewm-lock` in this build was compiled
+  without its `wayland` feature, so it refuses to lock a Wayland session (a safe failure).
+- Not done: 32-bit guest and i686 runtime, IceWM vs FlameWM measurements, the full workspace
+  gate, and the push (the pre-push hook needs Python, which is forbidden here).

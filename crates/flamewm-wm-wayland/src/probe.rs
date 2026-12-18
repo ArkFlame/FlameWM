@@ -162,7 +162,7 @@ pub fn run() -> i32 {
     libraries(&mut report, backend);
     let xwayland = find_in_path("Xwayland");
     report.check(
-        false,
+        true,
         xwayland.is_some(),
         "XWayland binary",
         &xwayland.map_or_else(
