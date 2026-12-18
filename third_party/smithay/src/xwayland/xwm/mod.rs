@@ -2545,8 +2545,21 @@ fn read_selection_callback(
     if transfer.pending().saturating_add(len) > MAX_OUTGOING_SELECTION_BYTES {
         debug!(
             requestor = transfer.request.requestor,
-            "Selection data exceeds the transfer cap, aborting transfer."
+            "Selection data exceeds the transfer cap, ending transfer."
         );
+        // Drop the buffered bytes now: the entry stays in `outgoing` until the requestor window dies.
+        transfer.source_data = Vec::new();
+        transfer.sent = 0;
+        if transfer.incr {
+            // The requestor already saw success plus INCR and is waiting for property deletes. End the
+            // stream the way a clean EOF does: the data already delivered stays, a final empty chunk
+            // follows, and no second SelectionNotify is sent.
+            if !transfer.property_set {
+                transfer.flush_data()?;
+            }
+            transfer.flush_property_on_delete = true;
+            return Ok(OutgoingAction::DoneReading);
+        }
         send_selection_notify_resp(conn, &transfer.request, false)?;
         return Ok(OutgoingAction::Done);
     }
