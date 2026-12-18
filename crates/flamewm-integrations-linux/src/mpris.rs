@@ -642,7 +642,14 @@ impl MprisProvider {
                 if self.owners.get(&player) != Some(&owner) {
                     return Ok(());
                 }
-                let changes = parse_property_changes(items.first(), interface)?;
+                let changes = match parse_property_changes(items.first(), interface) {
+                    Ok(changes) => changes,
+                    Err(error) => {
+                        // A malformed reply must not leave the slot counted against the player cap.
+                        self.pending_players.remove(&player);
+                        return Err(error);
+                    }
+                };
                 self.apply_property_reply(player, interface, changes)
             }
         }
