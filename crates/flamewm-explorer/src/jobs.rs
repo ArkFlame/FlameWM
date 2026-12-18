@@ -511,12 +511,16 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         "moved to {}, but the original could not be removed: {error}", to.display())))
 }
 
-/// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source.
+/// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source. The
+/// source's own modification time must also be unchanged, which catches a same-size rewrite of a
+/// file (or an entry added to or removed from the top directory) while the copy ran.
 fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<()> {
+    let stamp = || fs::symlink_metadata(from).and_then(|meta| meta.modified()).ok();
+    let before = stamp();
     let copied = copy_tree(from, staging, cancel, sink)?;
     let want = count_tree(from, cancel)?;
-    if want.errors != 0 || want != copied {
+    if want.errors != 0 || want != copied || stamp() != before {
         return Err(io::Error::other("copy verification failed; source kept"));
     }
     Ok(())
