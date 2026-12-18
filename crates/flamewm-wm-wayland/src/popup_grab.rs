@@ -90,6 +90,20 @@ impl State {
         self.restore_keyboard_focus();
     }
 
+    /// Dismisses a popup grab whose root window is no longer on screen (minimised or moved to
+    /// another workspace by a shortcut or control command), so keys do not stay on an invisible
+    /// menu until an outside click.
+    pub(crate) fn dismiss_popup_grab_if_root_hidden(&mut self) {
+        let Some(root) = self.popup_grab.as_ref().map(|grab| grab.root.clone()) else {
+            return;
+        };
+        if let Some(id) = self.window_for_surface(&root)
+            && self.model.is_hidden(id)
+        {
+            self.dismiss_popup_grab();
+        }
+    }
+
     /// Drops the grab without dismissing anything (every popup is already gone).
     pub(crate) fn release_popup_grab(&mut self) {
         if self.popup_grab.take().is_some() {
