@@ -65,7 +65,10 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
         if entry.len() < cpp_len {
             return Err("XPM color entry is too short".to_string());
         }
-        let (key, rest) = entry.split_at(cpp_len);
+        // `cpp_len` counts bytes; a multi-byte character straddling it must not panic (abort).
+        let Some((key, rest)) = entry.split_at_checked(cpp_len) else {
+            return Err("XPM color key is not character-aligned".to_string());
+        };
         let color = parse_color_entry(rest)?;
         if palette.insert(key.as_bytes(), color).is_some() {
             return Err("XPM has a duplicate color key".to_string());
