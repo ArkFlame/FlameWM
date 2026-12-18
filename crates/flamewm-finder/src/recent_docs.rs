@@ -36,12 +36,24 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
     value.filter(|value| !value.is_empty())
 }
 
-/// Local paths listed in `path`, newest use first. A missing or unreadable file lists nothing.
+/// Largest `recently-used.xbel` read. GTK keeps at most about 1000 entries, well under this; a
+/// larger file lists nothing, like an unreadable one, instead of being read whole.
+const MAX_XBEL_BYTES: u64 = 4 << 20;
+
+/// Local paths listed in `path`, newest use first. A missing, oversized or unreadable file lists
+/// nothing.
 #[must_use]
 pub fn load(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .map(|text| parse(&text))
-        .unwrap_or_default()
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    let read = file.take(MAX_XBEL_BYTES + 1).read_to_string(&mut text);
+    if read.is_err() || text.len() as u64 > MAX_XBEL_BYTES {
+        return Vec::new();
+    }
+    parse(&text)
 }
 
 /// Local paths from the bookmarks in `text`, newest use first, without duplicates.
