@@ -131,7 +131,8 @@ impl ShellLoop {
                 }
             }
             "\n" => self.launch_launcher_slot(runtime, self.launcher.selected())?,
-            // A pasted line break or Tab is dropped from the query; the rest is kept.
+            // An escape sequence or an embedded backspace is key traffic, not text: ignore it whole.
+            value if value.contains(['\u{1b}', '\u{8}']) => {}
             value if !value.is_empty() => {
                 let clean: String = value.chars().filter(|c| !c.is_control()).collect();
                 if !clean.is_empty() && self.launcher.type_text(&self.start_model, &clean) {
