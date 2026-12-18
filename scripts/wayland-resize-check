@@ -25,7 +25,7 @@ Xvfb "$DISPLAY_NAME" -screen 0 1600x900x24 -nolisten tcp -noreset >"$LOG/xvfb.lo
 timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" || fail 'Xvfb not ready'
 # Hermetic settings: never read the user config. WAYLAND_RESIZE_CONTENT=1 selects live-content resize.
 content="${WAYLAND_RESIZE_CONTENT:-0}"
-if [[ "$content" == 1 ]]; then printf "showContentWhileDragging = true\n" >"$LOG/settings.toml"; else : >"$LOG/settings.toml"; fi
+if [[ "$content" == 1 ]]; then printf "showContentWhileDragging = true\n" >"$LOG/settings.toml"; else printf "revision=2\n" >"$LOG/settings.toml"; fi
 env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_SETTINGS_PATH="$LOG/settings.toml" FLAMEWM_WAYLAND_SOCKET="$SOCKET" \
   FLAMEWM_WAYLAND_AUTOSTART='' ${WAYLAND_RESIZE_STRACE:+strace -f -ttt -o "$LOG/strace.txt"} "$COMP" >"$LOG/compositor.log" 2>&1 & pids+=($!)
 timeout 15s bash -c 'until [[ -S "$1/$2" ]]; do :; done' _ "$XDG_RUNTIME_DIR" "$SOCKET" || fail 'compositor socket did not appear'

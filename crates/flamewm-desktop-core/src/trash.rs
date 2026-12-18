@@ -140,7 +140,15 @@ impl Trash {
             }
         }
         let mut removed = 0_usize;
-        if let Ok(entries) = fs::read_dir(location.files_dir()) {
+        // An unreadable `files/` must stop here: the info records below are the only way to list or
+        // restore what it holds, so deleting them first would orphan every stored file. Only a
+        // missing directory means an empty Trash.
+        let files = match fs::read_dir(location.files_dir()) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io_error("read Trash files", error)),
+        };
+        if let Some(entries) = files {
             for entry in entries {
                 let entry = entry.map_err(|error| io_error("read Trash file", error))?;
                 let path = entry.path();

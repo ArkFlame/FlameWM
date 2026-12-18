@@ -17,7 +17,7 @@ if [[ "${1:-}" == --inner ]]; then
   export DISPLAY=":$XDISP" XDG_RUNTIME_DIR="$XDG" HOME="$RUN/home" XDG_CONFIG_HOME="$RUN/home/.config"
   for mode in none grayscale invert; do
     mkdir -p "$RUN/$mode"
-    if [[ "$mode" == none ]]; then : >"$RUN/$mode/settings.toml"; else
+    if [[ "$mode" == none ]]; then printf 'revision=2\n' >"$RUN/$mode/settings.toml"; else
       printf 'revision=2\ncolourFilter=%s\n' "$mode" >"$RUN/$mode/settings.toml"
     fi
     SOCK="wl-cf-$mode-$$"
