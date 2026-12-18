@@ -1334,9 +1334,18 @@ mod tests {
             declared_dimensions(&lossless, ImageSourceFormat::Webp),
             Some((16, 9))
         );
-        // SVG has no binary header; its natural size is read by the decoder itself.
+        // SVG has no binary header; its intrinsic size comes from the parsed tree, so a declared
+        // width and height feed the same gates as a raster header.
         assert_eq!(
-            declared_dimensions(b"<svg width=\"16\"/>", ImageSourceFormat::Svg),
+            declared_dimensions(
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"9\"/>",
+                ImageSourceFormat::Svg
+            ),
+            Some((16, 9))
+        );
+        // Bytes that are not an SVG tree have no intrinsic size.
+        assert_eq!(
+            declared_dimensions(b"not an svg", ImageSourceFormat::Svg),
             None
         );
         // An extension fallback must not turn unrelated bytes into a header.
