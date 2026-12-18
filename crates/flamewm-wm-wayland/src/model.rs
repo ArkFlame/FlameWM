@@ -985,6 +985,19 @@ impl WindowModel {
         self.bump_revision();
     }
 
+    /// Puts a floating window back at the rect and restore rect it had when a cancelled pointer
+    /// grab began, undoing a live move that may already have committed a snap.
+    pub fn restore_grab_start(&mut self, id: WindowId, rect: Rect, restore: Rect) {
+        if let Some(window) = self.get_mut(id) {
+            window.mode = Mode::Normal;
+            window.rect = rect;
+            window.restore = restore;
+            window.maximize_restore_mode = Mode::Normal;
+            window.maximize_restore_rect = rect;
+            self.bump_revision();
+        }
+    }
+
     /// Geometry for a snap preview. This uses the same frame-to-client conversion as commit.
     pub fn snap_client_geometry(
         &self,

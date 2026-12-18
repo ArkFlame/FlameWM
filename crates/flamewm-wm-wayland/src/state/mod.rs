@@ -1255,6 +1255,41 @@ impl State {
         })
     }
 
+    /// Escape during a pointer move or resize: puts the window back at its pre-grab rect and ends
+    /// the grab. Only a window that started floating is restored; a snapped, maximized or
+    /// fullscreen start (already detached by the first motion) is left to the normal release, and
+    /// `false` lets the key reach its usual consumers.
+    pub(crate) fn cancel_pointer_grab(&mut self) -> bool {
+        let (id, start, restore, moved) = match self.grab {
+            Some(Grab::Move {
+                id,
+                start,
+                start_mode: Mode::Normal,
+                restore,
+                ..
+            }) => (id, start, restore, true),
+            Some(Grab::Resize { id, start, .. }) => (id, start, start, false),
+            _ => return false,
+        };
+        self.grab = None;
+        self.snap_preview.hide();
+        self.last_title_click = None;
+        if moved {
+            self.model.restore_grab_start(id, start, restore);
+        } else {
+            self.model.set_rect(id, start);
+        }
+        self.apply_geometry(id);
+        if self.pending_configure == Some(id) {
+            self.pending_configure = None;
+        }
+        if moved {
+            self.refresh_window_outputs();
+        }
+        self.request_paint();
+        true
+    }
+
     /// An interactive resize rectangle held inside the client's declared size limits.
     pub(crate) fn limit_resize(
         &self,

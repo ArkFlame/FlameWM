@@ -588,6 +588,13 @@ impl State {
                         record_swallowed(&mut state.swallowed_keys, keycode.raw());
                         return FilterResult::Intercept(None);
                     }
+                    // Escape during a pointer move or resize puts the window back and ends the grab.
+                    if (raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE)
+                        && state.cancel_pointer_grab()
+                    {
+                        record_swallowed(&mut state.swallowed_keys, keycode.raw());
+                        return FilterResult::Intercept(None);
+                    }
                     // An open Alt+F7/F8 grab owns its arrow, Return and Escape presses.
                     if state.kbd_grab.is_some() && state.keyboard_grab_key(modified_code) {
                         record_swallowed(&mut state.swallowed_keys, keycode.raw());
