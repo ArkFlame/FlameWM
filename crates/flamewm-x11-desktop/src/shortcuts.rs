@@ -27,6 +27,11 @@ pub const MOD_SUPER: u16 = 1 << 6;
 /// Lock state bits that must not change which binding fires.
 const LOCK_BITS: u16 = MOD_LOCK | MOD_NUM_LOCK;
 
+/// XKB effective keyboard group, reported in bits 13-14 of a KeyPress state. It selects the layout,
+/// not a modifier, so it must not change which binding fires (a second layout would silently kill
+/// every chord).
+const GROUP_BITS: u16 = 0x6000;
+
 /// Keysym values from the X11 keysym definitions (keysymdef.h).
 const KEYSYM_NAMES: &[(&str, u32)] = &[
     ("space", 0x0020),
@@ -489,7 +494,7 @@ impl ShortcutGrabs {
     /// Returns the action bound to a key press, ignoring NumLock/CapsLock state.
     #[must_use]
     pub fn action_for_key(&self, keycode: u8, state: u16) -> Option<&str> {
-        let stripped = state & !LOCK_BITS;
+        let stripped = state & !(LOCK_BITS | GROUP_BITS);
         self.active
             .iter()
             .find(|entry| {
