@@ -89,6 +89,9 @@ pub(super) struct NotificationHost {
     game_active: bool,
     /// True when a suspended turn skipped work, so the exit edge owes one flush.
     game_deferred: bool,
+    /// Set while the session is locked. Toasts keep queuing in the provider (and the history) but
+    /// none is mapped, so an X11 lock never has notification text painted over or beside it.
+    locked: bool,
 }
 
 /// Template ids of the toast's action buttons, in client order. Fixed ids: a projection borrows
@@ -434,6 +437,7 @@ impl NotificationHost {
             icon_wait: None,
             game_active: false,
             game_deferred: false,
+            locked: false,
         }))
     }
 
@@ -452,6 +456,32 @@ impl NotificationHost {
             self.center_revision = None;
             if let Err(error) = self.tick(runtime, None) {
                 eprintln!("flamewm-shell: notification game-mode flush failed: {error}");
+            }
+        }
+    }
+
+    /// Feeds the session lock state. Locking closes the centre, unmaps the toast and stops
+    /// projection; unlocking runs one flush from the queued provider state, like a game-mode exit.
+    pub(super) fn set_session_locked(&mut self, runtime: &mut SurfaceRuntime, locked: bool) {
+        if self.locked == locked {
+            return;
+        }
+        self.locked = locked;
+        if locked {
+            if self.center_open {
+                self.toggle_center(runtime);
+            }
+            if let Err(error) = runtime.hide(self.surface) {
+                eprintln!("flamewm-shell: notification hide on lock failed: {error:?}");
+            }
+            self.visible = None;
+            self.game_deferred = true;
+        } else if self.game_deferred && !self.game_active {
+            self.game_deferred = false;
+            self.active_dirty = true;
+            self.center_revision = None;
+            if let Err(error) = self.tick(runtime, None) {
+                eprintln!("flamewm-shell: notification unlock flush failed: {error}");
             }
         }
     }
@@ -1209,7 +1239,7 @@ impl NotificationHost {
         runtime: &mut SurfaceRuntime,
         wake: Option<&flamewm_reactor::WakeDeadline>,
     ) -> Result<(), String> {
-        if self.game_active {
+        if self.game_active || self.locked {
             // Game mode: no expiry, icon poll, projection or deadline publish. The provider keeps
             // its queued updates; the exit flush applies them all at once.
             self.game_deferred = true;
