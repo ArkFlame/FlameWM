@@ -80,6 +80,9 @@ impl Fetcher for CurlFetcher {
                 _ => AssistantError::Io(format!("curl: {error}")),
             })?;
         let mut stderr = child.stderr.take();
+        // Report only when the byte count moved (the first poll always reports), so a stalled transfer
+        // does not wake the consumer ten times a second.
+        let mut last_reported = u64::MAX;
         loop {
             if let Some(status) = child.try_wait()? {
                 let mut message = String::new();
@@ -101,7 +104,11 @@ impl Fetcher for CurlFetcher {
                 let _ = child.wait();
                 return Err(AssistantError::Cancelled);
             }
-            progress(file_len(dest), expected);
+            let len = file_len(dest);
+            if len != last_reported {
+                last_reported = len;
+                progress(len, expected);
+            }
             thread::sleep(Duration::from_millis(100));
         }
     }
