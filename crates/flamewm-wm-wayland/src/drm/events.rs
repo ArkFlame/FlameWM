@@ -345,6 +345,9 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 // and buttons never arrive. Release them to clients now so nothing stays latched on return.
                 state.release_all_pressed_keys();
                 state.release_all_pressed_buttons();
+                // A compositor move or resize waits for a release that never comes, so it would follow the
+                // pointer after the switch back. Cancel it as Escape does (the window returns to its start).
+                let _ = state.cancel_pointer_grab();
                 State::clear_forwarded_buttons();
                 d.quiesce();
                 // The reply is owed only for `pause`: logind waits for it to finish a VT switch,
