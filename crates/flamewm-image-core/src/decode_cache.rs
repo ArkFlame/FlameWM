@@ -320,7 +320,11 @@ pub fn decode_file_composed_shared_until(
         fit,
         cancelled,
     )?);
-    if let Some(key) = key {
+    // A decode the caller has already superseded (a newer request, a solid switch) must not park
+    // its output-sized raster in the memo, where it would stay held with nothing showing it.
+    if let Some(key) = key
+        && !cancelled()
+    {
         composed_memo_put(key, Arc::clone(&image));
     }
     Ok(image)
