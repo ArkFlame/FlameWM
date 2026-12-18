@@ -492,9 +492,7 @@ impl Frecency {
         for (id, (count, last)) in rows.into_iter().take(FRECENCY_LIMIT) {
             let _ = writeln!(text, "{id}\t{count}\t{last}");
         }
-        let temporary = path.with_extension("tsv.tmp");
-        fs::write(&temporary, text)?;
-        fs::rename(temporary, path)
+        flamewm_api::safe_config::atomic_write_text(path, &text)
     }
 
     pub fn record(&mut self, id: &str, now: i64) {
