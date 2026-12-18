@@ -93,8 +93,10 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
         if stored.symlink_metadata().is_err() {
             continue;
         }
-        let Ok(meta) = item.metadata() else { continue };
-        if meta.len() > MAX_INFO_BYTES {
+        // `stat`, not the directory entry's lstat: a symlinked or FIFO `.trashinfo` must not be read
+        // (a link to `/dev/zero` never ends, a pipe blocks), so only a regular file within the cap passes.
+        let Ok(meta) = fs::metadata(&info) else { continue };
+        if !meta.is_file() || meta.len() > MAX_INFO_BYTES {
             continue;
         }
         let Ok(text) = fs::read_to_string(&info) else {
