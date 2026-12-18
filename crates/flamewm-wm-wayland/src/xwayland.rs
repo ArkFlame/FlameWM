@@ -2554,6 +2554,10 @@ impl XwmHandler for State {
         mime_type: String,
         fd: OwnedFd,
     ) {
+        // Locked: no client reads the selection. Dropping `fd` gives the reader EOF.
+        if !crate::clipboard::history_visible(self.session_locked) {
+            return;
+        }
         // Kept text (an owner that exited, or one re-published by the compositor) has no client
         // source to ask: serve it from the slot exactly like the Wayland-side handler does.
         if let Some(bytes) = self.compat.clipboard.slot(selection).bytes(&mime_type) {

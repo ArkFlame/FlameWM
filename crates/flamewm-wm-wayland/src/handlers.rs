@@ -1808,6 +1808,11 @@ impl SelectionHandler for State {
         _seat: Seat<Self>,
         _user_data: &(),
     ) {
+        // Locked: no client reads the selection (an X11 client can ask without focus). Dropping `fd`
+        // gives the reader EOF.
+        if !crate::clipboard::history_visible(self.session_locked) {
+            return;
+        }
         // Kept text (a Wayland owner that exited, or one re-published by the compositor) is served here.
         // The slot hands out shared bytes, so this path copies no payload on the compositor loop.
         if let Some(bytes) = self.compat.clipboard.slot(ty).bytes(&mime_type) {
