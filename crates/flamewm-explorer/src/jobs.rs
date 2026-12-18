@@ -492,10 +492,10 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
     let parked = staging_path(from);
     register_staging(&staging);
     let committed = copy_and_verify(from, &staging, cancel, sink)
-        .and_then(|()| rename_into(from, &parked, false).map_err(|error| {
+        .and_then(|before| rename_into(from, &parked, false).map(|()| before).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", from.display()))
         }))
-        .and_then(|()| publish(&staging, to, replace).map_err(|error| {
+        .and_then(|before| publish(&staging, to, replace).map(|()| before).map_err(|error| {
             match rename_into(&parked, from, false) {
                 Ok(()) => error,
                 Err(restore) => io::Error::new(error.kind(), format!(
@@ -503,9 +503,20 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
             }
         }));
     forget_staging(&staging);
-    if let Err(error) = committed {
-        let _ = remove_entry(&staging);
-        return Err(error);
+    let before = match committed {
+        Ok(before) => before,
+        Err(error) => {
+            let _ = remove_entry(&staging);
+            return Err(error);
+        }
+    };
+    // A process that held the source open can still have written to it between the verification and
+    // the park. The copy is already published, so keep the parked original instead of deleting it
+    // (a re-walk that fails or is cancelled counts as a change: keeping is the safe side).
+    if !tree_fingerprint(&parked, cancel).is_ok_and(|after| after == before) {
+        return Err(io::Error::other(format!(
+            "moved to {}, but the original changed or could not be re-checked; it is kept at {}",
+            to.display(), parked.display())));
     }
     remove_entry(&parked).map_err(|error| io::Error::other(format!(
         "moved to {}, but the original could not be removed: {error}", to.display())))
@@ -527,7 +538,8 @@ fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> 
         }
         let meta = fs::symlink_metadata(&path)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut hasher);
+        // Relative to the root, so the same tree fingerprints equal before and after it is renamed.
+        path.strip_prefix(root).unwrap_or(path.as_path()).hash(&mut hasher);
         meta.len().hash(&mut hasher);
         meta.modified().ok().hash(&mut hasher);
         sum = sum.wrapping_add(hasher.finish());
@@ -543,16 +555,17 @@ fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> 
 /// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source. The
 /// source tree's fingerprint must also be unchanged, so a file rewritten, added or removed anywhere
 /// in it while the copy ran refuses the move (the source is kept). mtime is not content identity: a
-/// rewrite that restores the old mtime and size is not caught.
+/// rewrite that restores the old mtime and size is not caught. Returns the verified fingerprint so
+/// the caller can check the source again after parking it.
 fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
-    sink: &mut impl TransferSink) -> io::Result<()> {
+    sink: &mut impl TransferSink) -> io::Result<u64> {
     let before = tree_fingerprint(from, cancel)?;
     let copied = copy_tree(from, staging, cancel, sink)?;
     let want = count_tree(from, cancel)?;
     if want.errors != 0 || want != copied || tree_fingerprint(from, cancel)? != before {
         return Err(io::Error::other("copy verification failed; source kept"));
     }
-    Ok(())
+    Ok(before)
 }
 
 /// Counts items and bytes without following symlinks. Unreadable entries are
