@@ -1238,6 +1238,35 @@ impl State {
             .map(|(_, surface)| surface)
     }
 
+    /// The client's declared `xdg_toplevel` `(min, max)` sizes, `(0, 0)` per axis when it set none.
+    /// Windows without a toplevel (XWayland) report no limits.
+    pub(crate) fn client_size_limits(&self, id: WindowId) -> ((i32, i32), (i32, i32)) {
+        self.toplevel(id).map_or(((0, 0), (0, 0)), |surface| {
+            smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
+                let mut cached = states
+                    .cached_state
+                    .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                let current = cached.current();
+                (
+                    (current.min_size.w, current.min_size.h),
+                    (current.max_size.w, current.max_size.h),
+                )
+            })
+        })
+    }
+
+    /// An interactive resize rectangle held inside the client's declared size limits.
+    pub(crate) fn limit_resize(
+        &self,
+        id: WindowId,
+        edge: ResizeEdge,
+        start: Rect,
+        rect: Rect,
+    ) -> Rect {
+        let (min, max) = self.client_size_limits(id);
+        edge.limited(start, rect, min, max)
+    }
+
     /// Announces a new window to `ext-foreign-toplevel-list` clients.
     pub fn foreign_toplevel_open(&mut self, id: WindowId, facts: ToplevelFacts) {
         let shown = foreign_facts_visible(self.session_locked, &facts).into_owned();

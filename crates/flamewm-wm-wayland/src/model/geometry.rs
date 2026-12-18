@@ -261,6 +261,21 @@ impl ResizeEdge {
         }
         Rect::new(x, y, w, h)
     }
+
+    /// `rect` (from [`Self::resized`]) held inside the client's declared size limits. A limit of 0
+    /// on an axis means unconstrained; the built-in minimum still applies, and it wins over a
+    /// client maximum below it. A left or top edge keeps the opposite side fixed, as in `resized`.
+    pub fn limited(self, start: Rect, rect: Rect, min: (i32, i32), max: (i32, i32)) -> Rect {
+        let axis = |size: i32, lo: i32, hi: i32, floor: i32| {
+            let capped = if hi > 0 { size.min(hi) } else { size };
+            capped.max(lo.max(floor))
+        };
+        let w = axis(rect.w, min.0, max.0, MIN_CLIENT_W);
+        let h = axis(rect.h, min.1, max.1, MIN_CLIENT_H);
+        let x = if self.left { start.x + start.w - w } else { rect.x };
+        let y = if self.top { start.y + start.h - h } else { rect.y };
+        Rect::new(x, y, w, h)
+    }
 }
 
 #[cfg(test)]

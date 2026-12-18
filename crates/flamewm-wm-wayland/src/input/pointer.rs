@@ -612,7 +612,7 @@ impl State {
                     edge,
                 } => {
                     let (dx, dy) = grab_delta(pointer, (location.x, location.y));
-                    let rect = edge.resized(start, dx, dy);
+                    let rect = self.limit_resize(id, edge, start, edge.resized(start, dx, dy));
                     if self.show_content_while_dragging {
                         // A runtime `showContentWhileDragging` toggle can leave an outline ring
                         // from the previous mode on screen; the live path never draws one.

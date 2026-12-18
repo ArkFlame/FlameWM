@@ -188,7 +188,8 @@ impl State {
                 self.last_title_click = None;
                 if !self.show_content_while_dragging {
                     let (dx, dy) = grab_delta(pointer, (self.pointer.x, self.pointer.y));
-                    self.model.set_rect(id, edge.resized(start, dx, dy));
+                    let rect = self.limit_resize(id, edge, start, edge.resized(start, dx, dy));
+                    self.model.set_rect(id, rect);
                     self.apply_geometry(id);
                     // The configure went out now; the paint-side flush must not repeat it.
                     if self.pending_configure == Some(id) {
