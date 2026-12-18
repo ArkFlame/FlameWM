@@ -203,27 +203,37 @@ pub fn extract_here(
             finished: &finished,
             changed: &changed,
         };
-        // Extracting in place writes straight into the archive's folder; a failed run must not
-        // leave a half-written tree there, so its top-level names are removed again (they were all
-        // absent before). The destination policy runs inside the archiver's planning pass, so the
-        // chosen destination and names are recorded here for that cleanup.
-        let mut chosen: Vec<OsString> = Vec::new();
-        let mut chosen_dest: Option<PathBuf> = None;
+        // Extracting in place never writes straight into the archive's folder: the archiver fills a
+        // private hidden staging folder created by this job, and the finished top-level items are
+        // then published with a no-replace rename. A failed or cancelled run removes only that
+        // staging folder, which this job owns, so a same-named folder the user made meanwhile is
+        // never touched. The destination policy runs inside the archiver's planning pass, so the
+        // staging path is recorded here for the cleanup.
+        let mut staging: Option<PathBuf> = None;
         let result = {
             let mut choose = |top: &[OsString]| {
                 let dest = extract_here_destination(archive, &dir, top);
-                chosen = top.to_vec();
-                chosen_dest = Some(dest.clone());
-                dest
+                if dest == dir {
+                    let stage = staging_folder(&dir);
+                    staging = Some(stage.clone());
+                    stage
+                } else {
+                    dest
+                }
             };
             flamewm_archiver::extract_once(archive, &[], &mut choose, &token, progress)
         };
         drop(stop);
         match result {
-            Ok((dest, _)) => Ok(dest),
+            Ok((dest, _)) => match staging {
+                Some(stage) => publish_staged(&stage, &dir)
+                    .map(|()| dir.clone())
+                    .map_err(|error| format!("Could not move the extracted files: {error}")),
+                None => Ok(dest),
+            },
             Err(error) => {
-                if chosen_dest.as_deref() == Some(dir.as_path()) {
-                    discard_in_place_output(&dir, &chosen);
+                if let Some(stage) = &staging {
+                    let _ = std::fs::remove_dir_all(stage);
                 }
                 Err(archive_text(&error))
             }
@@ -231,8 +241,55 @@ pub fn extract_here(
     })
 }
 
+/// A hidden, job-unique folder next to the archive that receives an in-place extraction.
+fn staging_folder(dir: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    dir.join(format!(".flamewm-extract-{}-{stamp}", std::process::id()))
+}
+
+/// Moves each top-level item of `stage` into `dir` without replacing anything: a name that exists by
+/// now (made after the destination was chosen) gets ` (2)`, ` (3)`, ... appended. Whatever could not
+/// be moved stays in `stage`, so nothing is deleted on an error.
+fn publish_staged(stage: &Path, dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(stage)? {
+        let entry = entry?;
+        let from = entry.path();
+        let name = entry.file_name();
+        let mut to = dir.join(&name);
+        let mut n = 1_u32;
+        loop {
+            let taken = match crate::jobs::rename_into(&from, &to, false) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+                // No RENAME_NOREPLACE on this filesystem: publish only onto a free name.
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    if to.symlink_metadata().is_err() {
+                        std::fs::rename(&from, &to)?;
+                        break;
+                    }
+                    true
+                }
+                Err(error) => return Err(error),
+            };
+            if taken && n < 10_000 {
+                n += 1;
+                let mut numbered = name.clone();
+                numbered.push(format!(" ({n})"));
+                to = dir.join(numbered);
+            } else {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(stage);
+    Ok(())
+}
+
 /// Removes what a failed in-place extraction wrote: each top-level name under `dir`, without following
-/// symlinks. Only called when every name was absent before the run (see `extract_here_destination`).
+/// symlinks. Superseded by the staging folder in `extract_here`; kept for its pinned tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn discard_in_place_output(dir: &Path, top_level: &[OsString]) {
     for name in top_level {
         let path = dir.join(name);
