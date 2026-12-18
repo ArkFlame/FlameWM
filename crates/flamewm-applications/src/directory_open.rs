@@ -310,7 +310,7 @@ fn read_mimeapps_file(path: &Path) -> Option<String> {
             }
             cache.remove(index);
         }
-        let value = std::fs::read_to_string(path).ok();
+        let value = flamewm_api::safe_config::read_text(path).ok();
         cache.push((path.to_path_buf(), stamp, value.clone()));
         if cache.len() > MIMEAPPS_CACHE_LIMIT {
             cache.remove(0);

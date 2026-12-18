@@ -22,7 +22,7 @@ pub(super) fn default_wallet_name() -> String {
     let Some(path) = config.map(|dir| dir.join("kwalletrc")) else {
         return "kdewallet".to_owned();
     };
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = flamewm_api::safe_config::read_text(&path) else {
         return "kdewallet".to_owned();
     };
     let mut in_wallet = false;

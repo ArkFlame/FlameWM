@@ -36,7 +36,7 @@ pub fn desktop_file_comment(path: &Path) -> Option<String> {
 /// Reads `[Desktop Entry]` and returns the value for `key`, preferring the
 /// `key[locale]` variant chosen from the process environment. Never executes anything.
 fn desktop_file_localized_value(path: &Path, key: &str) -> Option<String> {
-    let source = fs::read_to_string(path).ok()?;
+    let source = flamewm_api::safe_config::read_text(path).ok()?;
     let labels = desktop_entry_labels(&source, key);
     let env = |name: &str| std::env::var(name).ok();
     let locales = locale_preference_from_env(&env);
@@ -469,8 +469,14 @@ pub fn parse_desktop_details_with_locales(text: &str, locales: &[String]) -> Des
 
 /// Reads a `.desktop` file's fields for the Properties view.
 pub fn desktop_file_details(path: &Path) -> FlameResult<DesktopFileDetails> {
-    let text = fs::read_to_string(path).map_err(|error| {
-        FlameError::new(ErrorCode::IoFailure, format!("read desktop entry: {error}"))
+    let text = flamewm_api::safe_config::read_text(path).map_err(|failure| {
+        FlameError::new(
+            ErrorCode::IoFailure,
+            format!(
+                "read desktop entry: {}",
+                flamewm_api::safe_config::failure_reason(failure)
+            ),
+        )
     })?;
     Ok(parse_desktop_details(&text))
 }
@@ -579,8 +585,14 @@ pub(super) fn read_parsed_desktop_entry(
     path: &Path,
     id: DesktopAppId,
 ) -> FlameResult<Option<ParsedDesktopEntry>> {
-    let text = fs::read_to_string(path).map_err(|error| {
-        FlameError::new(ErrorCode::IoFailure, format!("read desktop entry: {error}"))
+    let text = flamewm_api::safe_config::read_text(path).map_err(|failure| {
+        FlameError::new(
+            ErrorCode::IoFailure,
+            format!(
+                "read desktop entry: {}",
+                flamewm_api::safe_config::failure_reason(failure)
+            ),
+        )
     })?;
     let mut values: BTreeMap<String, String> = desktop_entry_group(&text)
         .into_iter()
