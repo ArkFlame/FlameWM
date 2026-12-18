@@ -17,6 +17,10 @@ use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply
 /// Longest window title kept from a client, in bytes.
 const MAX_TITLE_BYTES: usize = 1024;
 
+/// Longest client-owned window property read, in 32-bit units (16 KiB). A client can store a
+/// property of hundreds of MiB; reading it whole per snapshot would allocate that much in the WM.
+const MAX_CLIENT_PROPERTY_LONGS: u32 = 4096;
+
 /// A window-snapshot stage failure. `Skip` is an X request that raced a window the
 /// client destroyed (`BadWindow` and friends); `Fatal` is everything else, including a
 /// dead connection, and must reach the caller.
@@ -118,7 +122,7 @@ impl X11Desktop {
                 self.atom("_NET_WM_STATE"),
                 AtomEnum::ANY,
                 0,
-                u32::MAX,
+                MAX_CLIENT_PROPERTY_LONGS,
             )
             .map_err(classify_reply_error)?;
         let types = self
@@ -129,7 +133,7 @@ impl X11Desktop {
                 self.atom("_NET_WM_WINDOW_TYPE"),
                 AtomEnum::ATOM,
                 0,
-                u32::MAX,
+                MAX_CLIENT_PROPERTY_LONGS,
             )
             .map_err(classify_reply_error)?;
         let desktop = self
@@ -140,7 +144,7 @@ impl X11Desktop {
                 self.atom("_NET_WM_DESKTOP"),
                 AtomEnum::ANY,
                 0,
-                u32::MAX,
+                MAX_CLIENT_PROPERTY_LONGS,
             )
             .map_err(classify_reply_error)?;
         let name = self
@@ -151,7 +155,7 @@ impl X11Desktop {
                 self.atom("_NET_WM_NAME"),
                 AtomEnum::ANY,
                 0,
-                u32::MAX,
+                MAX_CLIENT_PROPERTY_LONGS,
             )
             .ok();
         let legacy_name = self
@@ -162,7 +166,7 @@ impl X11Desktop {
                 AtomEnum::WM_NAME,
                 AtomEnum::STRING,
                 0,
-                u32::MAX,
+                MAX_CLIENT_PROPERTY_LONGS,
             )
             .map_err(classify_reply_error)?;
         let class = self
@@ -173,7 +177,7 @@ impl X11Desktop {
                 self.atom("WM_CLASS"),
                 AtomEnum::ANY,
                 0,
-                u32::MAX,
+                MAX_CLIENT_PROPERTY_LONGS,
             )
             .map_err(classify_reply_error)?;
         Ok(WindowPropRequests {
