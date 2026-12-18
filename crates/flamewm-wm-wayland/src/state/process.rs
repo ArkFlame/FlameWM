@@ -193,7 +193,9 @@ impl State {
         // bound of live children (every one costs a pidfd watch and an entry swept on each spawn).
         const MAX_LIVE_CHILDREN: usize = 512;
         if self.children.borrow().len() >= MAX_LIVE_CHILDREN {
-            eprintln!("flamewm-wayland: spawn {program} refused: {MAX_LIVE_CHILDREN} children are live");
+            eprintln!(
+                "flamewm-wayland: spawn {program} refused: {MAX_LIVE_CHILDREN} children are live"
+            );
             return;
         }
         let mut command = Command::new(program);

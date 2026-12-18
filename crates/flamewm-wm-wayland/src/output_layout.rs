@@ -218,7 +218,8 @@ pub(crate) fn layout_bounds(outputs: &[Rect]) -> Option<Rect> {
     let mut rects = outputs.iter();
     let first = rects.next()?;
     let (mut left, mut top) = (first.x, first.y);
-    let (mut right, mut bottom) = (first.x.saturating_add(first.w), first.y.saturating_add(first.h));
+    let mut right = first.x.saturating_add(first.w);
+    let mut bottom = first.y.saturating_add(first.h);
     for rect in rects {
         left = left.min(rect.x);
         top = top.min(rect.y);
