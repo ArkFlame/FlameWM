@@ -749,6 +749,11 @@ impl App {
             return Ok(());
         }
         match key.key.as_str() {
+            // Escape closes the password prompt first, so a mistyped extract never quits the app.
+            "escape" | "esc" if self.password.is_some() => {
+                self.password = None;
+                self.set_status("Password cancelled", false);
+            }
             "escape" | "esc" => {
                 self.shutdown();
                 std::process::exit(0);
