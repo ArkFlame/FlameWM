@@ -40,7 +40,19 @@ pub fn failure_reason(failure: ReadFailure) -> &'static str {
 
 /// Read at most one byte past the limit so an oversized file is detected without loading it whole.
 pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
+    // O_NONBLOCK so opening a FIFO that has no writer (a planted `*.desktop` or config name) cannot
+    // block this thread forever; a regular file ignores the flag. Only regular files are read.
+    const O_NONBLOCK: i32 = 0o4000;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(MAX_CONFIG_BYTES + 1)
