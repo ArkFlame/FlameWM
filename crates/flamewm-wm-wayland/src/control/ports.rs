@@ -333,8 +333,12 @@ impl SessionPort for WaylandDesktop {
                 // thread only leaves that zombie behind, which does not fail the action.
                 let _ = std::thread::Builder::new()
                     .name("flamewm-power-reaper".into())
-                    .spawn(move || {
-                        let _ = child.wait();
+                    .spawn(move || match child.wait() {
+                        Ok(status) if !status.success() => {
+                            eprintln!("flamewm: session action exited with {status}");
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("flamewm: session action wait failed: {error}"),
                     });
                 Ok(())
             }
