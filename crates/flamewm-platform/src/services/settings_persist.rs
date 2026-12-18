@@ -34,6 +34,9 @@ pub enum PersistPayload {
     Text(String),
 }
 
+/// Pause before a failed debounced write is retried.
+const WRITE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 type Sink = Box<dyn FnMut(PersistPayload) -> FlameResult<()> + Send>;
 
 enum Command {
@@ -195,10 +198,18 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(payload) = pending.take()
-                        && let Err(error) = sink(payload)
-                    {
-                        background_error = Some(error.message);
+                    if let Some(payload) = pending.take() {
+                        let retry = payload.clone();
+                        if let Err(error) = sink(payload) {
+                            background_error = Some(error.message);
+                            // Keep the unsaved state and try again after a pause (disk full,
+                            // read-only home): dropping it would leave the file stale until the
+                            // next edit. A newer `Schedule` replaces it and writes promptly.
+                            let later = Instant::now() + WRITE_RETRY_DELAY;
+                            first_pending = later;
+                            last_scheduled = later;
+                            pending = Some(retry);
+                        }
                     }
                     continue;
                 }
