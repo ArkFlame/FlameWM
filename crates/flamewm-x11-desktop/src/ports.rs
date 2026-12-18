@@ -335,14 +335,19 @@ impl SessionPort for X11Desktop {
         SessionCapabilities {
             lock: Path::new("/usr/bin/loginctl").exists(),
             logout: session_logout_supported(),
-            suspend: Path::new("/usr/bin/systemctl").exists(),
+            suspend: flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Suspend)
+                .is_some(),
             hibernate: hibernate_supported(),
-            reboot: Path::new("/usr/bin/systemctl").exists(),
-            shutdown: Path::new("/usr/bin/systemctl").exists(),
+            reboot: flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Reboot)
+                .is_some(),
+            shutdown: flamewm_api::session::power_command(
+                flamewm_api::session::PowerVerb::Poweroff,
+            )
+            .is_some(),
         }
     }
     fn perform_session_action(&mut self, action: SessionAction) -> FlameResult<()> {
-        let (program, args): (&str, &[&str]) = match action {
+        let verb = match action {
             SessionAction::Lock => return start_lock_screen(),
             SessionAction::LockPreview => return start_lock_preview(),
             SessionAction::ScreensaverPreview => return start_screensaver_preview(),
@@ -356,15 +361,21 @@ impl SessionPort for X11Desktop {
                 request_session_logout();
                 return Ok(());
             }
-            SessionAction::Suspend => ("systemctl", &["suspend"]),
-            SessionAction::Hibernate => ("systemctl", &["hibernate"]),
-            SessionAction::Reboot => ("systemctl", &["reboot"]),
-            SessionAction::Shutdown => ("systemctl", &["poweroff"]),
+            SessionAction::Suspend => flamewm_api::session::PowerVerb::Suspend,
+            SessionAction::Hibernate => flamewm_api::session::PowerVerb::Hibernate,
+            SessionAction::Reboot => flamewm_api::session::PowerVerb::Reboot,
+            SessionAction::Shutdown => flamewm_api::session::PowerVerb::Poweroff,
         };
         // Never block the single desktop thread while logind authorizes the action: a successful
         // spawn reports dispatch, not completion of the power transition.
-        let mut child = Command::new(program)
-            .args(args)
+        let plan = flamewm_api::session::power_command(verb).ok_or_else(|| {
+            FlameError::new(
+                ErrorCode::Unavailable,
+                "no power command is available on this system",
+            )
+        })?;
+        let mut child = Command::new(&plan.program)
+            .args(&plan.args)
             .spawn()
             .map_err(FlameError::io)?;
         // Reap the child on a detached thread so no zombie outlives the action. A refused thread

@@ -47,17 +47,9 @@ pub(super) fn record_intentional_logout_at(marker: Option<&std::ffi::OsStr>) {
     let _ = std::fs::write(marker, b"logout\n");
 }
 
-/// `systemctl`, when installed: suspend, reboot and shutdown go through logind rather than
-/// reinventing session policy here.
-pub(super) fn power_program() -> Option<&'static str> {
-    ["/usr/bin/systemctl", "/bin/systemctl"]
-        .into_iter()
-        .find(|program| std::path::Path::new(program).is_file())
-}
-
-/// Hibernation needs systemctl and a kernel that advertises disk sleep.
+/// Hibernation needs a power command and a kernel that advertises disk sleep.
 pub(super) fn hibernate_supported() -> bool {
-    power_program().is_some()
+    flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Hibernate).is_some()
         && flamewm_api::session::hibernate_state_supported(
             &std::fs::read_to_string("/sys/power/state").unwrap_or_default(),
         )

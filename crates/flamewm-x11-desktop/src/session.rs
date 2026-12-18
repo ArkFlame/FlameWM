@@ -18,7 +18,7 @@ pub fn session_logout_supported() -> bool {
 /// Hibernation needs systemctl and a kernel that advertises disk sleep.
 #[must_use]
 pub fn hibernate_supported() -> bool {
-    std::path::Path::new("/usr/bin/systemctl").exists()
+    flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Hibernate).is_some()
         && flamewm_api::session::hibernate_state_supported(
             &std::fs::read_to_string("/sys/power/state").unwrap_or_default(),
         )

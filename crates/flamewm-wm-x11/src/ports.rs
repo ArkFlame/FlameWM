@@ -680,14 +680,19 @@ impl SessionPort for X11Desktop {
         SessionCapabilities {
             lock: Path::new("/usr/bin/loginctl").exists(),
             logout: flamewm_x11_desktop::session_logout_supported(),
-            suspend: Path::new("/usr/bin/systemctl").exists(),
+            suspend: flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Suspend)
+                .is_some(),
             hibernate: flamewm_x11_desktop::hibernate_supported(),
-            reboot: Path::new("/usr/bin/systemctl").exists(),
-            shutdown: Path::new("/usr/bin/systemctl").exists(),
+            reboot: flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Reboot)
+                .is_some(),
+            shutdown: flamewm_api::session::power_command(
+                flamewm_api::session::PowerVerb::Poweroff,
+            )
+            .is_some(),
         }
     }
     fn perform_session_action(&mut self, action: SessionAction) -> FlameResult<()> {
-        let (program, args): (&str, &[&str]) = match action {
+        let verb = match action {
             SessionAction::Lock => return flamewm_x11_desktop::start_lock_screen(),
             SessionAction::LockPreview => return flamewm_x11_desktop::start_lock_preview(),
             SessionAction::ScreensaverPreview => {
@@ -703,14 +708,20 @@ impl SessionPort for X11Desktop {
                 flamewm_x11_desktop::request_session_logout();
                 return Ok(());
             }
-            SessionAction::Suspend => ("systemctl", &["suspend"]),
-            SessionAction::Hibernate => ("systemctl", &["hibernate"]),
-            SessionAction::Reboot => ("systemctl", &["reboot"]),
-            SessionAction::Shutdown => ("systemctl", &["poweroff"]),
+            SessionAction::Suspend => flamewm_api::session::PowerVerb::Suspend,
+            SessionAction::Hibernate => flamewm_api::session::PowerVerb::Hibernate,
+            SessionAction::Reboot => flamewm_api::session::PowerVerb::Reboot,
+            SessionAction::Shutdown => flamewm_api::session::PowerVerb::Poweroff,
         };
         // `systemctl suspend|reboot|poweroff` can block for the whole power transition, so it
         // runs reaped and off the WM loop; only a spawn failure is reported to the caller.
-        flamewm_applications::spawn_reaped(Command::new(program).args(args)).map(|_| ())
+        let plan = flamewm_api::session::power_command(verb).ok_or_else(|| {
+            FlameError::new(
+                ErrorCode::Unavailable,
+                "no power command is available on this system",
+            )
+        })?;
+        flamewm_applications::spawn_reaped(Command::new(&plan.program).args(&plan.args)).map(|_| ())
     }
 }
 

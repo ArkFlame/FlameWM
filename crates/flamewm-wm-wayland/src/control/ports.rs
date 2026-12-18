@@ -285,16 +285,17 @@ impl ApplicationPort for WaylandDesktop {
 
 impl SessionPort for WaylandDesktop {
     fn session_capabilities(&self) -> SessionCapabilities {
-        let power = power_program().is_some();
+        let can = |verb| flamewm_api::session::power_command(verb).is_some();
+        let power = |verb| can(verb);
         SessionCapabilities {
             // The bundled lock screen is an X11 grab, which cannot secure native Wayland clients.
             // Not advertised until a compositor-owned session lock exists.
             lock: false,
             logout: logout_supported(),
-            suspend: power,
+            suspend: power(flamewm_api::session::PowerVerb::Suspend),
             hibernate: hibernate_supported(),
-            reboot: power,
-            shutdown: power,
+            reboot: power(flamewm_api::session::PowerVerb::Reboot),
+            shutdown: power(flamewm_api::session::PowerVerb::Poweroff),
         }
     }
 
@@ -309,19 +310,22 @@ impl SessionPort for WaylandDesktop {
             | SessionAction::Hibernate
             | SessionAction::Reboot
             | SessionAction::Shutdown => {
-                let program = power_program().ok_or_else(|| {
-                    FlameError::new(ErrorCode::Unavailable, "systemctl is not installed")
-                })?;
                 let verb = match action {
-                    SessionAction::Suspend => "suspend",
-                    SessionAction::Hibernate => "hibernate",
-                    SessionAction::Reboot => "reboot",
-                    _ => "poweroff",
+                    SessionAction::Suspend => flamewm_api::session::PowerVerb::Suspend,
+                    SessionAction::Hibernate => flamewm_api::session::PowerVerb::Hibernate,
+                    SessionAction::Reboot => flamewm_api::session::PowerVerb::Reboot,
+                    _ => flamewm_api::session::PowerVerb::Poweroff,
                 };
-                // Never block the single-threaded compositor while logind authorizes the action:
-                // a successful spawn reports dispatch, not completion of the power transition.
-                let mut child = std::process::Command::new(program)
-                    .arg(verb)
+                let plan = flamewm_api::session::power_command(verb).ok_or_else(|| {
+                    FlameError::new(
+                        ErrorCode::Unavailable,
+                        "no power command is available on this system",
+                    )
+                })?;
+                // Never block the single-threaded compositor while the action is authorized: a
+                // successful spawn reports dispatch, not completion of the power transition.
+                let mut child = std::process::Command::new(&plan.program)
+                    .args(&plan.args)
                     .spawn()
                     .map_err(|error| {
                         FlameError::new(
