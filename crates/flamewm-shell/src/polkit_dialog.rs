@@ -52,16 +52,23 @@ impl PasswordField {
         self.bytes.is_empty()
     }
 
-    /// Appends typed text up to `MAX_PASSWORD_BYTES`, never splitting a character.
-    /// Returns the number of bytes accepted.
+    /// Appends typed text up to `MAX_PASSWORD_BYTES`, never splitting a character. Control characters
+    /// (a pasted newline, Tab, Escape) are dropped like the lock screen's password field does, so they
+    /// cannot reach the helper as an extra or corrupted line. Returns the number of bytes accepted.
     pub fn push_str(&mut self, text: &str) -> usize {
-        let room = MAX_PASSWORD_BYTES - self.bytes.len();
-        let mut take = text.len().min(room);
-        while !text.is_char_boundary(take) {
-            take -= 1;
+        let mut accepted = 0;
+        for character in text.chars().filter(|character| !character.is_control()) {
+            let mut buffer = [0u8; 4];
+            let encoded = character.encode_utf8(&mut buffer);
+            if self.bytes.len() + encoded.len() > MAX_PASSWORD_BYTES {
+                break;
+            }
+            self.bytes.extend_from_slice(encoded.as_bytes());
+            accepted += encoded.len();
+            let used = encoded.len();
+            wipe_bytes(&mut buffer[..used]);
         }
-        self.bytes.extend_from_slice(&text.as_bytes()[..take]);
-        take
+        accepted
     }
 
     /// Removes the last character (UTF-8 aware). The removed bytes are overwritten with zero.
