@@ -474,10 +474,15 @@ fn discover(root: &Path) -> Option<BacklightDevice> {
         .iter()
         .filter_map(|name| {
             let dir = root.join(name);
+            let max_brightness: u32 = read_text(&dir.join("max_brightness"))?.parse().ok()?;
+            // A zero range cannot be scaled: a percent write would set the panel to 0 (dark).
+            if max_brightness == 0 {
+                return None;
+            }
             Some(BacklightDevice {
                 name: name.clone(),
                 kind: read_text(&dir.join("type"))?,
-                max_brightness: read_text(&dir.join("max_brightness"))?.parse().ok()?,
+                max_brightness,
             })
         })
         .collect::<Vec<_>>();
