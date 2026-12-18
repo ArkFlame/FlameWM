@@ -58,11 +58,13 @@ impl PasswordField {
     pub fn push_str(&mut self, text: &str) -> usize {
         let mut accepted = 0;
         for character in text.chars().filter(|character| !character.is_control()) {
-            let mut buffer = [0u8; 4];
-            let encoded = character.encode_utf8(&mut buffer);
-            if self.bytes.len() + encoded.len() > MAX_PASSWORD_BYTES {
+            // Check the width first: a character that does not fit is never encoded, so there is no
+            // stack copy left unwiped on the way out.
+            if self.bytes.len() + character.len_utf8() > MAX_PASSWORD_BYTES {
                 break;
             }
+            let mut buffer = [0u8; 4];
+            let encoded = character.encode_utf8(&mut buffer);
             self.bytes.extend_from_slice(encoded.as_bytes());
             accepted += encoded.len();
             let used = encoded.len();
