@@ -547,10 +547,9 @@ impl App {
         }
     }
 
-    fn send_to(&self, id: u64, bytes: Vec<u8>) {
-        if let Some(pane) = self.pane(id) {
-            pane.session.write(bytes);
-        }
+    /// Queues `bytes` for pane `id`'s child. `false` when the pane is gone or the chunk was refused.
+    fn send_to(&self, id: u64, bytes: Vec<u8>) -> bool {
+        self.pane(id).is_some_and(|pane| pane.session.write(bytes))
     }
 
     fn send_to_focused(&self, bytes: Vec<u8>) {

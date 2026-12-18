@@ -320,11 +320,15 @@ impl App {
         if text.is_empty() {
             return;
         }
+        // The tracked input line follows only what the child received: a chunk the PTY queue
+        // refused (backlog full) must not move it.
+        if !self.send_to(id, paste_bytes(&text, bracketed)) {
+            return;
+        }
         if let Some(pane) = self.pane_mut(id) {
             pane.input.paste(&text);
             pane.view_offset = 0;
         }
-        self.send_to(id, paste_bytes(&text, bracketed));
     }
 }
 

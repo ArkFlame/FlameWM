@@ -259,10 +259,11 @@ impl Session {
         }
     }
 
-    pub fn write(&self, bytes: Vec<u8>) {
-        // Backpressure (WouldBlock past the backlog cap) drops this chunk; a dead child
-        // (BrokenPipe) ends input. Neither may panic in the event loop.
-        let _ = self.pty.write(bytes);
+    /// Queues `bytes` for the child. Returns `false` when the chunk was refused: backpressure
+    /// (WouldBlock past the backlog cap) drops it, a dead child (BrokenPipe) ends input. Neither may
+    /// panic in the event loop.
+    pub fn write(&self, bytes: Vec<u8>) -> bool {
+        self.pty.write(bytes).is_ok()
     }
 
     /// Resizes the grid and tells the child the new size (TIOCSWINSZ sends SIGWINCH to the foreground group).
