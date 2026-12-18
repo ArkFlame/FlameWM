@@ -172,6 +172,11 @@ impl ShellLoop {
         ) {
             self.clock_settings_key = None;
         }
+        // `CloseStart` (queued by the same signal) leaves quick-control popups mapped by design, so a
+        // lock closes them here: no flyout may stay interactive over the locked session.
+        if matches!(signal, flamewm_control_wire::ControlSignal::SessionLocked) {
+            self.close_quick_control_nonfatal();
+        }
         self.shell.mark_signal(signal);
     }
 
