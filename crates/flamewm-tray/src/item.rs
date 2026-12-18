@@ -191,10 +191,10 @@ fn take_text(props: &mut BTreeMap<String, PropValue>, key: &str) -> String {
 
 /// `IconName` is a freedesktop theme name, never a location. A name with a path separator or a
 /// URI scheme would make the shell load an arbitrary local or remote file, so it is dropped here
-/// and the item falls back to its pixmap or glyph.
+/// and the item falls back to its pixmap or glyph. A name over `MAX_NAME_BYTES` is dropped too.
 fn theme_icon_name(name: String) -> String {
     // A theme name is short; a multi-megabyte one would only bloat props and cache keys.
-    if name.len() > 255 || name.contains(['/', '\\', ':', '\0']) {
+    if name.len() > MAX_NAME_BYTES || name.contains(['/', '\\', ':', '\0']) {
         String::new()
     } else {
         name
