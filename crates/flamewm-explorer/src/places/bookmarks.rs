@@ -136,11 +136,25 @@ pub fn save_bookmarks(file: &Path, items: &[Bookmark]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("bookmarks path has no parent"))?;
     fs::create_dir_all(parent)?;
+    // Entries this sidebar does not show (`sftp://`, `smb://`, ... added by other GTK apps) are kept
+    // verbatim after ours, so editing the visible list never deletes them.
+    let foreign: String = flamewm_api::safe_config::read_text(file)
+        .map(|text| {
+            text.lines()
+                .filter(|line| {
+                    let line = line.trim_start();
+                    !line.is_empty() && !line.starts_with("file://")
+                })
+                .flat_map(|line| [line, "\n"])
+                .collect::<String>()
+        })
+        .unwrap_or_default();
     // Per-process name: two Explorer windows must not truncate each other's temp file.
     let temp = parent.join(format!(".bookmarks.flamewm-tmp{}", std::process::id()));
     let written = (|| -> io::Result<()> {
         let mut out = fs::File::create(&temp)?;
         out.write_all(render_bookmarks(items).as_bytes())?;
+        out.write_all(foreign.as_bytes())?;
         out.sync_all()?;
         fs::rename(&temp, file)
     })();

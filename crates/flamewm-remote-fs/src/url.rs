@@ -99,6 +99,10 @@ impl Url {
         check_chars(&host, "host", |c| {
             c.is_ascii_alphanumeric() || ".-_:".contains(c)
         })?;
+        // A host that begins with `-` would reach ssh/sftp as an option, not as the destination.
+        if host.starts_with('-') {
+            return Err(invalid("host must not start with '-'"));
+        }
         let path = percent_decode(raw_path)?;
         Ok(Self {
             protocol,
