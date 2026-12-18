@@ -9,6 +9,8 @@ use crate::themes::{Theme, builtin_themes, format_hex, parse_hex};
 
 /// Most user theme files read from the themes folder.
 const MAX_USER_THEMES: usize = 512;
+/// Longest theme name saved; the slug becomes a file stem, which Linux limits to 255 bytes.
+const MAX_THEME_NAME_BYTES: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -357,8 +359,33 @@ impl ThemeStore {
                 "built-in themes are read-only",
             ));
         }
+        if theme.name.len() > MAX_THEME_NAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "theme name is too long",
+            ));
+        }
+        // Two names can share a file stem (`Dark+` and `dark`); a different theme already stored
+        // under this stem would be overwritten and lost, so refuse instead.
+        if let Ok(text) = flamewm_api::safe_config::decode_read(
+            flamewm_api::safe_config::read_bounded(&self.path_for(&theme.name)),
+        ) {
+            if theme_from_toml(&text).is_ok_and(|existing| existing.name != theme.name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another theme already uses this file name",
+                ));
+            }
+        }
+        self.write_theme(theme)
+    }
+
+    fn write_theme(&self, theme: &Theme) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        flamewm_api::safe_config::atomic_write_text(&self.path_for(&theme.name), &theme_to_toml(theme))
+        flamewm_api::safe_config::atomic_write_text(
+            &self.path_for(&theme.name),
+            &theme_to_toml(theme),
+        )
     }
 
     /// Copies any theme into a new user theme with a unique name, e.g. `Dark+ copy` or `Dark+ copy 2`.
@@ -393,10 +420,18 @@ impl ThemeStore {
                 "theme name is empty",
             ));
         }
+        if new.len() > MAX_THEME_NAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "theme name is too long",
+            ));
+        }
         if self
             .all_themes()
             .iter()
-            .any(|t| t.name == new && t.name != old)
+            .any(|t| {
+                t.name != old && (t.name == new || (!t.builtin && slug(&t.name) == slug(new)))
+            })
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -410,7 +445,7 @@ impl ThemeStore {
             ));
         };
         new.clone_into(&mut theme.name);
-        self.save(&theme)?;
+        self.write_theme(&theme)?;
         if slug(old) != slug(new) {
             self.delete(old)?;
         }
