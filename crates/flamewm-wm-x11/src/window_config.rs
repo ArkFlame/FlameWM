@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::geometry::Rect;
 use flamewm_window_core::geometry_memory::{GeometryMemory, PersistDebounce};
 use flamewm_window_core::window_rules::{WindowRule, match_rule, parse_rules};
-use inotify::{Inotify, WatchMask};
+use inotify::{EventMask, Inotify, WatchMask};
 
 use crate::atoms::AnyError;
 use flamewm_api::safe_config::{ReadFailure, failure_reason, read_text};
@@ -145,17 +145,21 @@ pub fn watch_rules(
         return Ok(());
     };
     std::fs::create_dir_all(&dir)?;
+    let mask = WatchMask::CLOSE_WRITE
+        | WatchMask::MOVED_TO
+        | WatchMask::CREATE
+        | WatchMask::DELETE
+        | WatchMask::DELETE_SELF
+        | WatchMask::MOVE_SELF;
     let inotify = Inotify::init()?;
-    inotify.watches().add(
-        &dir,
-        WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE,
-    )?;
+    inotify.watches().add(&dir, mask)?;
     reactor.borrow_mut().register_fd_with_source_action(
         inotify,
         calloop::Interest::READ,
         move |_, source, _| {
             let mut buffer = [0_u8; 4096];
             let mut touched = false;
+            let mut watch_lost = false;
             loop {
                 let events = match source.read_events(&mut buffer) {
                     Ok(events) => events,
@@ -166,10 +170,27 @@ pub fn watch_rules(
                 for event in events {
                     any = true;
                     touched |= event.name.is_some_and(|name| name == RULES_FILE);
+                    // A queue overflow drops events and a gone directory drops the watch. Both
+                    // can hide a rules change, so reload from disk once the batch is drained.
+                    if event.mask.intersects(
+                        EventMask::Q_OVERFLOW
+                            | EventMask::IGNORED
+                            | EventMask::DELETE_SELF
+                            | EventMask::MOVE_SELF,
+                    ) {
+                        touched = true;
+                        watch_lost |= !event.mask.contains(EventMask::Q_OVERFLOW);
+                    }
                 }
                 if !any {
                     break;
                 }
+            }
+            if watch_lost {
+                // Best effort: recreate the directory and re-arm. A failure leaves the previous
+                // rules in force until the next session start.
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = source.watches().add(&dir, mask);
             }
             if touched {
                 config.borrow_mut().reload_rules();

@@ -14,3 +14,11 @@ SOURCE-REVIEWED / UNBUILT / UNTESTED. Source-only phase continues (no builds, te
 
 ## Inventory (updated as items are verified)
 (empty: first results pending)
+
+## Inventory (batch 1)
+F004 | x11 | PARTIAL->landed | wm-x11 window_config.rs `watch_rules` | rules.conf edit -> `reload_rules` | overflow/IGNORED/DELETE_SELF/MOVE_SELF now reload and re-arm the watch (best effort) | this commit | overflow with dir replaced during session
+F004 | desktop downloads.rs | MISSING (scout, unverified read) | `downloads.rs:25-29,207,619` no overflow/IGNORED | held: next slice | -
+F004 | explorer refresh.rs, desktop main.rs, finder | PRESENT (explorer), PARTIAL (desktop re-add unverified) | - | none | -
+F008 | explorer | PARTIAL | `jobs.rs:491 cross_device_move` stages copy, parks original, deletes only after `tree_fingerprint` equal; fingerprint lacks ino/ctime | held: add ctime/ino to fingerprint (small) | needs copy_and_verify read
+F001 | wayland | MISSING (setting `lockTimeoutMinutes` exists, X11 `idle.rs` implements it) | wayland has idle-off timer `protocols/idle_notify.rs fire_idle_timer`, `control/mirror.rs:331` sets `idle_off_after`; lock spawn lives in `drm/init.rs:743 dispatch_logind_bus` (state in `LogindWatchShared`) | design: second deadline `idle_lock_after` + queue a `SessionLockEvent::Lock`-equivalent into that path | next, needs read of logind queue push API
+F002 | settings | PARTIAL | `app_impl_1.rs:1912-1939` toggles call `apply_setting` sync; `control.rs` DragWriter has no request id/kind | design: separate discrete writer with ids, per-key latest-wins | held
