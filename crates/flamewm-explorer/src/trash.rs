@@ -222,11 +222,10 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
             Err(err) => return Err(err),
         }
     }
-    if let Err(error) = fs::remove_file(&entry.info)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error);
-    }
+    // The item is already back in place, so a failed info removal must not report the restore as
+    // failed: a retry would restore it a second time under a new name. `list` skips an info file whose
+    // stored item is gone, so a leftover one is invisible.
+    let _ = fs::remove_file(&entry.info);
     Ok(destination)
 }
 
