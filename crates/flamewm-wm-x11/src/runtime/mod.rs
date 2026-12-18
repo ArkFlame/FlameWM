@@ -945,8 +945,19 @@ where
     let dock_auto_hide_toggle = std::mem::take(&mut changes.dock_auto_hide_toggle);
     let media_audio_key = changes.media_audio_key.take();
     let media_brightness_key = changes.media_brightness_key.take();
+    let session_lock_edge = changes.session_lock_edge.take();
     for signal in collect_wm_signals(host, changes).map_err(any_from_flame)? {
         emit_control(control, &signal);
+    }
+    if let Some(locked) = session_lock_edge {
+        emit_control(
+            control,
+            &if locked {
+                ControlSignal::SessionLocked
+            } else {
+                ControlSignal::SessionUnlocked
+            },
+        );
     }
     if start_menu_toggle {
         emit_control(control, &ControlSignal::StartMenuToggleRequested);

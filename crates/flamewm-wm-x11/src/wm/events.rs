@@ -857,6 +857,7 @@ impl<C: Connection> Wm<'_, C> {
                 if self.session_locked != Some(locked_now) {
                     // Cached for resource facts so snapshot emits never round-trip.
                     self.session_locked = Some(locked_now);
+                    self.changes.session_lock_edge = Some(locked_now);
                     self.switcher_thumbs.on_root_lock_property(
                         window,
                         atom,

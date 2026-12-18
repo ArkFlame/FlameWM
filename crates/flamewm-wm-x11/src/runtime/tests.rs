@@ -230,6 +230,7 @@ fn change(windows: bool, workspaces: bool, panels: bool) -> WmChangeSet {
         dock_auto_hide_toggle: false,
         media_audio_key: None,
         media_brightness_key: None,
+        session_lock_edge: None,
     }
 }
 

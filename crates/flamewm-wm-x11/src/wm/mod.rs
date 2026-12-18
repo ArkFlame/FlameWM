@@ -281,6 +281,8 @@ pub struct WmChangeSet {
     pub media_audio_key: Option<MediaAudioKey>,
     /// One-shot brightness-key request; the flush dispatches it through the platform host.
     pub media_brightness_key: Option<MediaBrightnessKey>,
+    /// Lock-state edge seen on the root property (`Some(true)` locked); the flush emits it once.
+    pub session_lock_edge: Option<bool>,
 }
 
 impl WmChangeSet {
@@ -301,6 +303,7 @@ impl WmChangeSet {
             || self.dock_auto_hide_toggle
             || self.media_audio_key.is_some()
             || self.media_brightness_key.is_some()
+            || self.session_lock_edge.is_some()
     }
 }
 
