@@ -202,7 +202,11 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
                 match fs::hard_link(&entry.stored, &destination) {
                     Ok(()) => {
-                        fs::remove_file(&entry.stored)?;
+                        // The inode still lives at `stored`: drop the new name so a retry cannot restore a second copy.
+                        if let Err(error) = fs::remove_file(&entry.stored) {
+                            let _ = fs::remove_file(&destination);
+                            return Err(error);
+                        }
                         break;
                     }
                     Err(link) if link.kind() == io::ErrorKind::AlreadyExists => {
