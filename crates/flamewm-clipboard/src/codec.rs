@@ -89,8 +89,7 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
-    text
-        .lines()
+    text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(parse_file_uri)

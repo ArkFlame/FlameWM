@@ -213,7 +213,13 @@ fn run(display: Option<&str>) -> Result<(), String> {
         .map_err(err)?;
     let atoms = intern(
         &conn,
-        &["CLIPBOARD", "TARGETS", PASSWORD_HINT, CLEAR_PROPERTY, "PRIMARY"],
+        &[
+            "CLIPBOARD",
+            "TARGETS",
+            PASSWORD_HINT,
+            CLEAR_PROPERTY,
+            "PRIMARY",
+        ],
     )?;
     let (selection, targets, hint, clear, primary) =
         (atoms[0], atoms[1], atoms[2], atoms[3], atoms[4]);

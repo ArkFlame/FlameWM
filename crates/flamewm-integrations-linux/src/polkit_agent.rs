@@ -456,7 +456,10 @@ fn string_pairs(item: &MessageItem) -> FlameResult<Vec<(String, String)>> {
         .map(|(k, v)| {
             let key = text(k).ok_or_else(|| invalid("detail key is not a string"))?;
             let value = text(v).ok_or_else(|| invalid("detail value is not a string"))?;
-            Ok((cap_chars(key, MAX_DETAIL_CHARS), cap_chars(value, MAX_DETAIL_CHARS)))
+            Ok((
+                cap_chars(key, MAX_DETAIL_CHARS),
+                cap_chars(value, MAX_DETAIL_CHARS),
+            ))
         })
         .collect()
 }

@@ -242,8 +242,7 @@ const REAP_FALLBACK_GRACE: Duration = Duration::from_millis(250);
 const REAP_FALLBACK_POLL: Duration = Duration::from_millis(5);
 
 /// Children whose reaper thread could not be started, swept by the next successful launch.
-static PENDING_REAP: std::sync::Mutex<Vec<std::process::Child>> =
-    std::sync::Mutex::new(Vec::new());
+static PENDING_REAP: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
 
 /// Reaps parked children that have exited, keeping the ones still running.
 fn sweep_pending_reaps() {

@@ -181,7 +181,8 @@ pub struct Launch {
 /// A regular file with an execute bit (following symlinks, as `exec` does).
 fn is_executable_file(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Whether `$SHELL` can start: a bare name must be found on `PATH`, a path must be an executable

@@ -436,8 +436,8 @@ impl WatcherState {
                 }
             }
             Some(Pending::Layout(key)) => {
-                let reply = layout_from_wire(message)
-                    .map_or(LayoutReply::Failed, LayoutReply::Menu);
+                let reply =
+                    layout_from_wire(message).map_or(LayoutReply::Failed, LayoutReply::Menu);
                 self.layouts.insert(key, reply);
             }
             None => {}
@@ -576,7 +576,10 @@ impl WatcherState {
         // A request that replaces its own slot does not grow the table, so a full table must not
         // refuse the one item that already holds a slot.
         if self.pending.len() >= MAX_PENDING
-            && !self.pending.values().any(|existing| existing.same_slot(&pending))
+            && !self
+                .pending
+                .values()
+                .any(|existing| existing.same_slot(&pending))
         {
             return false;
         }

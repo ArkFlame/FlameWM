@@ -422,8 +422,7 @@ impl SystemService {
         let pending = self
             .pending_audio
             .filter(|pending| pending.matches(endpoint_id, endpoint_kind));
-        let (volume, muted) =
-            audio_key_base(endpoint_volume, endpoint_muted, pending, now);
+        let (volume, muted) = audio_key_base(endpoint_volume, endpoint_muted, pending, now);
         let (target_volume, target_muted, action) = match key {
             MediaAudioKey::VolumeUp | MediaAudioKey::VolumeDown => {
                 let percent = stepped_volume(volume, key == MediaAudioKey::VolumeUp, cap);

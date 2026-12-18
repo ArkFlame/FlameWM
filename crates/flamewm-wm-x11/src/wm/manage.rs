@@ -887,17 +887,13 @@ impl<C: Connection> Wm<'_, C> {
     /// Most recently used window that can take focus after `excluding` leaves or is minimized:
     /// a normal, unminimized client visible on the current workspace.
     pub(super) fn next_focus_candidate(&self, excluding: Window) -> Option<Window> {
-        pick_focus_candidate(
-            self.mru.order().iter().copied(),
-            excluding,
-            |window| {
-                self.clients.get(&window).map(|state| FocusCandidate {
-                    kind: state.kind,
-                    minimized: state.minimized,
-                    visible: state.visible_on(self.current_workspace),
-                })
-            },
-        )
+        pick_focus_candidate(self.mru.order().iter().copied(), excluding, |window| {
+            self.clients.get(&window).map(|state| FocusCandidate {
+                kind: state.kind,
+                minimized: state.minimized,
+                visible: state.visible_on(self.current_workspace),
+            })
+        })
     }
 
     pub(super) fn unmanage(
@@ -1011,9 +1007,7 @@ impl<C: Connection> Wm<'_, C> {
         // Closing the focused window hands focus to the most recently used normal window that is
         // still visible here, as `focus_monitor` does; otherwise input would stay on the root
         // until the next click. Hover-focus modes are unaffected: this only runs on a close.
-        if was_active
-            && let Some(next) = self.next_focus_candidate(window)
-        {
+        if was_active && let Some(next) = self.next_focus_candidate(window) {
             self.focus(next)?;
         }
         Ok(())
@@ -1101,11 +1095,14 @@ mod tests {
             (10, Some(normal(false, true))),
             (20, Some(normal(true, true))),
             (30, Some(normal(false, false))),
-            (40, Some(FocusCandidate {
-                kind: WindowKind::Dock,
-                minimized: false,
-                visible: true,
-            })),
+            (
+                40,
+                Some(FocusCandidate {
+                    kind: WindowKind::Dock,
+                    minimized: false,
+                    visible: true,
+                }),
+            ),
             (50, None),
             (60, Some(normal(false, true))),
         ];

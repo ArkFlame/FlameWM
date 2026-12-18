@@ -225,7 +225,12 @@ pub(crate) fn layout_bounds(outputs: &[Rect]) -> Option<Rect> {
         right = right.max(rect.x.saturating_add(rect.w));
         bottom = bottom.max(rect.y.saturating_add(rect.h));
     }
-    Some(Rect::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top)))
+    Some(Rect::new(
+        left,
+        top,
+        right.saturating_sub(left),
+        bottom.saturating_sub(top),
+    ))
 }
 
 /// Index of the output whose area contains `(x, y)`, using the half-open rule of `Rect::contains`.

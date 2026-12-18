@@ -38,7 +38,9 @@ impl WorkspaceSnapshot {
         // The product clamps the topology to `MAX_WORKSPACES`; a larger wire value is forged or
         // corrupt and would size per-workspace vectors in every consumer.
         if self.count > MAX_WORKSPACES {
-            return Err(FlameError::invalid("workspace count exceeds the product maximum"));
+            return Err(FlameError::invalid(
+                "workspace count exceeds the product maximum",
+            ));
         }
         if !self.occupancy.is_empty() && self.occupancy.len() != self.count {
             return Err(FlameError::invalid(

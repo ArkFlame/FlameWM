@@ -430,9 +430,7 @@ impl ThemeStore {
         if self
             .all_themes()
             .iter()
-            .any(|t| {
-                t.name != old && (t.name == new || (!t.builtin && slug(&t.name) == slug(new)))
-            })
+            .any(|t| t.name != old && (t.name == new || (!t.builtin && slug(&t.name) == slug(new))))
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,

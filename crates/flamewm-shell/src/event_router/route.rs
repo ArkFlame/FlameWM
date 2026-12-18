@@ -634,7 +634,8 @@ impl ShellLoop {
                 // path; its typed copy must not also land in the query.
                 " " if self.start_session_row().is_some() => {}
                 value if !value.is_empty() => {
-                    self.start_query.extend(value.chars().filter(|c| !c.is_control()));
+                    self.start_query
+                        .extend(value.chars().filter(|c| !c.is_control()));
                     self.start_selection.reset();
                     self.start_scroll = 0;
                     self.project_start(runtime)?;

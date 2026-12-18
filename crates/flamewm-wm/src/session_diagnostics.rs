@@ -15,8 +15,7 @@ use flamewm_session_core::SessionPaths;
 use flamewm_session_core::diagnostics::{
     DirState, Finding, LOG_ROTATE_BYTES, Severity, X_EXTENSIONS, component_finding, config_dir_for,
     dir_finding, display_finding, extension_finding, fallback_log_path, log_line,
-    open_log_no_follow, rotated_log_path,
-    runtime_dir_finding, session_log_path,
+    open_log_no_follow, rotated_log_path, runtime_dir_finding, session_log_path,
 };
 use flamewm_wm_x11::dependencies::{INVENTORY, Impact, install_hint, log_missing_once};
 use flamewm_wm_x11::startup_safety::run_with_deadline;

@@ -641,11 +641,10 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
             handled += 1;
             // Queue overflow drops events and DELETE_SELF/MOVE_SELF mean the watch is
             // gone. IGNORED is skipped on purpose: our own `stop` unwatch emits one, which would loop.
-            if event.mask.intersects(
-                EventMask::Q_OVERFLOW
-                    | EventMask::DELETE_SELF
-                    | EventMask::MOVE_SELF,
-            ) {
+            if event
+                .mask
+                .intersects(EventMask::Q_OVERFLOW | EventMask::DELETE_SELF | EventMask::MOVE_SELF)
+            {
                 queue.borrow_mut().push((String::new(), false, false));
                 continue;
             }

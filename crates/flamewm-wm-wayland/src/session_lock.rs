@@ -216,8 +216,14 @@ impl SessionLockHandler for State {
             use smithay::wayland::selection::SelectionTarget;
             use smithay::wayland::selection::data_device::clear_data_device_selection;
             use smithay::wayland::selection::primary_selection::clear_primary_selection;
-            self.compat.clipboard.slot_mut(SelectionTarget::Clipboard).clear();
-            self.compat.clipboard.slot_mut(SelectionTarget::Primary).clear();
+            self.compat
+                .clipboard
+                .slot_mut(SelectionTarget::Clipboard)
+                .clear();
+            self.compat
+                .clipboard
+                .slot_mut(SelectionTarget::Primary)
+                .clear();
             clear_data_device_selection(&self.display, &self.seat);
             clear_primary_selection(&self.display, &self.seat);
             // An X11 client may own either selection; the X server routes its reads directly between
@@ -227,7 +233,9 @@ impl SessionLockHandler for State {
             if let Some(xwm) = self.xwm.as_mut() {
                 for target in [SelectionTarget::Clipboard, SelectionTarget::Primary] {
                     if let Err(error) = xwm.new_selection(target, Some(Vec::new())) {
-                        eprintln!("flamewm-wayland: clearing the X11 selection for the lock failed: {error}");
+                        eprintln!(
+                            "flamewm-wayland: clearing the X11 selection for the lock failed: {error}"
+                        );
                     }
                 }
             }

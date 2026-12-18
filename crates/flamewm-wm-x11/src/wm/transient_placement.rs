@@ -7,8 +7,14 @@ use crate::frame::coords::RootRect;
 pub(super) fn centre_over_parent(parent: RootRect, w: i32, h: i32, work: RootRect) -> RootRect {
     let x = parent.x.saturating_add(parent.w.saturating_sub(w) / 2);
     let y = parent.y.saturating_add(parent.h.saturating_sub(h) / 2);
-    let x = x.clamp(work.x, work.x.saturating_add(work.w.saturating_sub(w).max(0)));
-    let y = y.clamp(work.y, work.y.saturating_add(work.h.saturating_sub(h).max(0)));
+    let x = x.clamp(
+        work.x,
+        work.x.saturating_add(work.w.saturating_sub(w).max(0)),
+    );
+    let y = y.clamp(
+        work.y,
+        work.y.saturating_add(work.h.saturating_sub(h).max(0)),
+    );
     RootRect::new(x, y, w, h)
 }
 

@@ -943,10 +943,18 @@ fn paint_overlay(
 }
 
 pub(super) fn normalized_selection_rect(start: Point, end: Point, bounds: Rect) -> Rect {
-    let start_x = start.x.clamp(bounds.x, bounds.right().saturating_sub(1).max(bounds.x));
-    let start_y = start.y.clamp(bounds.y, bounds.bottom().saturating_sub(1).max(bounds.y));
-    let end_x = end.x.clamp(bounds.x, bounds.right().saturating_sub(1).max(bounds.x));
-    let end_y = end.y.clamp(bounds.y, bounds.bottom().saturating_sub(1).max(bounds.y));
+    let start_x = start
+        .x
+        .clamp(bounds.x, bounds.right().saturating_sub(1).max(bounds.x));
+    let start_y = start
+        .y
+        .clamp(bounds.y, bounds.bottom().saturating_sub(1).max(bounds.y));
+    let end_x = end
+        .x
+        .clamp(bounds.x, bounds.right().saturating_sub(1).max(bounds.x));
+    let end_y = end
+        .y
+        .clamp(bounds.y, bounds.bottom().saturating_sub(1).max(bounds.y));
     Rect::new(
         start_x.min(end_x),
         start_y.min(end_y),

@@ -236,7 +236,10 @@ pub fn snap_client_size(mut w: u32, mut h: u32, hints: &ClientSizeHints) -> (u32
         h = h.min(max.1.max(1));
     }
     // A hostile `min` of 0xFFFFFFFF would wrap negative at the callers' `as i32`; X11 sizes are u16.
-    (w.clamp(1, u32::from(u16::MAX)), h.clamp(1, u32::from(u16::MAX)))
+    (
+        w.clamp(1, u32::from(u16::MAX)),
+        h.clamp(1, u32::from(u16::MAX)),
+    )
 }
 
 /// Full pure constraint pipeline for a corner drag.

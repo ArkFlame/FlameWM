@@ -15,8 +15,7 @@ pub mod failure;
 pub use failure::{
     BlastRadius, FailureCode, FailureRecord, RestartDecision, RestartPolicy, StageTiming,
     StageTimingTable, append_record, format_startup_failure, guard, install_panic_hook,
-    open_log_no_follow,
-    unix_seconds_now,
+    open_log_no_follow, unix_seconds_now,
 };
 
 /// Severity ordered from least to most serious.

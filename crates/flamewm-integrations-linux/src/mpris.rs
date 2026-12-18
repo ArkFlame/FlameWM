@@ -619,7 +619,10 @@ impl MprisProvider {
             PendingRequest::ListNames => {
                 // Only `org.mpris.MediaPlayer2.*` names remain; more than the tracked cap would be
                 // refused at `refresh_player` anyway, so stop queueing owner lookups at the cap.
-                for player in names_from_reply(&items)?.into_iter().take(MAX_TRACKED_PLAYERS) {
+                for player in names_from_reply(&items)?
+                    .into_iter()
+                    .take(MAX_TRACKED_PLAYERS)
+                {
                     self.queue_name_owner(player)?;
                 }
                 Ok(())

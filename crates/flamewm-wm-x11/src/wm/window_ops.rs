@@ -456,9 +456,7 @@ impl<C: Connection> Wm<'_, C> {
         }
         // The minimized window held focus: hand input to the same most-recently-used successor
         // `unmanage` picks, so minimizing never strands focus on the root until the next click.
-        if was_active
-            && let Some(next) = self.next_focus_candidate(client)
-        {
+        if was_active && let Some(next) = self.next_focus_candidate(client) {
             self.focus(next)?;
         }
         Ok(())

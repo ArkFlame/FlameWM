@@ -397,7 +397,8 @@ fn decode_file_bounded(
     // A neighbour preview of a large image would hold a full decode (about 3 to 4 bytes per source
     // pixel) next to the active image's own; skip it, the image is decoded when it is opened.
     if edge == PREFETCH_EDGE
-        && declared.is_some_and(|(width, height)| width.saturating_mul(height) > PREFETCH_MAX_PIXELS)
+        && declared
+            .is_some_and(|(width, height)| width.saturating_mul(height) > PREFETCH_MAX_PIXELS)
     {
         return Err("neighbour preview skipped: image too large".into());
     }

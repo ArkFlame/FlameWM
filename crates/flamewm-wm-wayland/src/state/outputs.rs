@@ -201,8 +201,14 @@ impl State {
             if let Some(window) = self.model.get_mut(*id) {
                 for (mode, rect) in [
                     (Mode::Normal, &mut window.restore),
-                    (window.fullscreen_restore_mode, &mut window.fullscreen_restore_rect),
-                    (window.maximize_restore_mode, &mut window.maximize_restore_rect),
+                    (
+                        window.fullscreen_restore_mode,
+                        &mut window.fullscreen_restore_rect,
+                    ),
+                    (
+                        window.maximize_restore_mode,
+                        &mut window.maximize_restore_rect,
+                    ),
                     (window.cover_restore_mode, &mut window.cover_restore_rect),
                 ] {
                     let centre_x = f64::from(rect.x) + f64::from(rect.w) / 2.0;
