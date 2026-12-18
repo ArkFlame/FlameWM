@@ -18,7 +18,9 @@ set -uo pipefail
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SELF_DIR/.." && pwd)
 
-BASE=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-session-fallbacks.XXXXXX") || exit 1
+# Short prefix on purpose: the private-runtime fallback socket path is BASE + ~85 bytes and a Unix socket
+# path is capped at 107, so a long BASE makes the wrapper correctly refuse with path_too_long before the stub runs.
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/fwsf.XXXXXX") || exit 1
 cleanup() { rm -rf "$BASE"; }
 trap cleanup EXIT
 
