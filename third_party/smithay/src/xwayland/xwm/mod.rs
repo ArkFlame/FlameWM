@@ -146,6 +146,9 @@ pub use self::surface::*;
 // copied from wlroots - docs say "maximum size can vary widely depending on the implementation"
 // and there is no way to query the maximum size, you just get a non-descriptive `Length` error...
 const INCR_CHUNK_SIZE: usize = 64 * 1024;
+/// Most bytes one Wayland-to-X paste may buffer for a requestor that reads slowly or never deletes the INCR
+/// property; past it the transfer is refused instead of growing compositor memory without bound.
+const MAX_OUTGOING_SELECTION_BYTES: usize = 64 * 1024 * 1024;
 
 #[allow(missing_docs)]
 mod atoms {
@@ -2539,6 +2542,14 @@ fn read_selection_callback(
         len
     );
 
+    if transfer.pending().saturating_add(len) > MAX_OUTGOING_SELECTION_BYTES {
+        debug!(
+            requestor = transfer.request.requestor,
+            "Selection data exceeds the transfer cap, aborting transfer."
+        );
+        send_selection_notify_resp(conn, &transfer.request, false)?;
+        return Ok(OutgoingAction::Done);
+    }
     transfer.source_data.extend_from_slice(&buf[..len]);
     if transfer.pending() >= INCR_CHUNK_SIZE {
         if !transfer.incr {

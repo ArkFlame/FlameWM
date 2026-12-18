@@ -42,3 +42,15 @@ pending tail. Error and completion semantics are unchanged: the offset advances 
 `change_property8` call, as the old swap did. Unverified: not built or run (static edit).
 
 Drop this patch when upstream smithay stops copying the remainder per chunk.
+
+## Fifth patch: outgoing selection byte cap (`src/xwayland/xwm/mod.rs`)
+
+Why: `read_selection_callback` appended every readable chunk to `OutgoingTransfer::source_data` with no limit, so a
+Wayland selection owner writing to an X requestor that stalls (never deletes the INCR property) grew compositor
+memory without bound, and no timer ends the transfer. The callback now refuses the transfer (failed
+`SelectionNotify`, `OutgoingAction::Done`, which removes the pipe source and so gives the writer EPIPE) once
+`pending() + len` would exceed `MAX_OUTGOING_SELECTION_BYTES` (64 MiB). A larger legitimate paste is truncated by
+refusal, not by cutting. Unverified: not built or run (static edit). Not covered: the X-to-Wayland direction
+(`read_selection_prop`, INCR accumulation) and any idle timer.
+
+Drop this patch when upstream smithay caps or times out outgoing selection transfers.
