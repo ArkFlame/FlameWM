@@ -9,8 +9,8 @@
 //! unsafe code and adds no dependency for this.
 //!
 //! Requirements follow the selected backend: the `drm` (native) backend needs GBM, libdrm, libinput
-//! and libudev on top of EGL/GLESv2, the nested backend only needs EGL/GLESv2. libseat is never
-//! required: the session comes from systemd-logind, so seatd/libseat is not part of the stack.
+//! and libudev plus libseat on top of EGL/GLESv2, the nested backend only needs EGL/GLESv2. The native
+//! session comes from systemd-logind when login1 answers and from seatd (libseat) otherwise.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -34,8 +34,6 @@ enum Need {
     Always,
     /// Required only by the native (`drm`) backend.
     NativeOnly,
-    /// Reported, never a failure.
-    Informational,
 }
 
 struct Library {
@@ -49,7 +47,6 @@ impl Library {
         match self.need {
             Need::Always => true,
             Need::NativeOnly => backend == Backend::Native,
-            Need::Informational => false,
         }
     }
 }
@@ -88,8 +85,8 @@ const LIBRARIES: &[Library] = &[
     },
     Library {
         soname: "libseat.so.1",
-        why: "not required: logind session",
-        need: Need::Informational,
+        why: "seat fallback when login1 is unavailable, drm backend",
+        need: Need::NativeOnly,
     },
 ];
 
@@ -165,7 +162,7 @@ pub fn run() -> i32 {
     libraries(&mut report, backend);
     let xwayland = find_in_path("Xwayland");
     report.check(
-        true,
+        false,
         xwayland.is_some(),
         "XWayland binary",
         &xwayland.map_or_else(
@@ -226,6 +223,13 @@ fn environment(report: &mut Report) {
     }
 }
 
+/// Socket libseat connects to: `SEATD_SOCK` when set, else the default seatd path.
+fn seatd_socket(env_value: Option<&str>) -> PathBuf {
+    env_value
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/run/seatd.sock"), PathBuf::from)
+}
+
 /// logind session of this process: `GetSessionByPID` first (the process's own session, like the
 /// native backend), then `XDG_SESSION_ID` only as a hint when the PID lookup fails. A stale
 /// `XDG_SESSION_ID` used to make the probe judge a greeter or old session instead. Only `Get`/property
@@ -259,12 +263,29 @@ fn logind(report: &mut Report, native: bool) -> bool {
         .and_then(|out| last_quoted(&out))
     });
     let Some(path) = session else {
-        report.check(
-            true,
-            false,
-            "logind session",
-            "no session found (GetSessionByPID, then XDG_SESSION_ID as hint; no system bus?)",
-        );
+        let seat = seatd_socket(env::var("SEATD_SOCK").ok().as_deref());
+        if seat.exists() {
+            report.info(
+                "logind session",
+                "none (login1 unavailable); the native backend takes the seat from seatd",
+            );
+            report.check(
+                native,
+                true,
+                "seatd seat",
+                &format!(
+                    "{} (libseat backend, FLAMEWM_SEAT=seatd forces it)",
+                    seat.display()
+                ),
+            );
+        } else {
+            report.check(
+                true,
+                false,
+                "logind session",
+                "no session found (GetSessionByPID, then XDG_SESSION_ID as hint; no system bus?) and no seatd socket",
+            );
+        }
         return false;
     };
     report.check(true, true, "logind session", &path);
@@ -467,17 +488,6 @@ fn libraries(report: &mut Report, backend: Backend) {
     });
     for library in LIBRARIES {
         let ok = cached.contains(library.soname);
-        if library.need == Need::Informational {
-            report.info(
-                library.soname,
-                &format!(
-                    "{} ({})",
-                    if ok { "present" } else { "absent" },
-                    library.why
-                ),
-            );
-            continue;
-        }
         let detail = match (&cache, ok) {
             (None, _) => "ldconfig -p unavailable".to_owned(),
             (Some(_), true) => format!("in loader cache ({})", library.why),
@@ -591,7 +601,7 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 mod tests {
     use super::{
         LIBRARIES, Need, bool_value, last_quoted, list_names, output_bounded, partition_dri_names,
-        required_sonames, runtime_dir_check,
+        required_sonames, runtime_dir_check, seatd_socket,
     };
 
     /// The value reaches `bool_value` with the busctl type letter already stripped.
@@ -624,15 +634,20 @@ mod tests {
     }
 
     #[test]
-    fn libseat_is_never_required() {
-        assert!(!required_sonames(Backend::Native).contains(&"libseat.so.1"));
+    fn libseat_is_required_by_the_native_backend_only() {
+        assert!(required_sonames(Backend::Native).contains(&"libseat.so.1"));
         assert!(!required_sonames(Backend::Nested).contains(&"libseat.so.1"));
-        let seat = LIBRARIES
-            .iter()
-            .find(|library| library.soname == "libseat.so.1")
-            .expect("libseat is still reported");
-        assert_eq!(seat.need, Need::Informational);
-        assert_eq!(seat.why, "not required: logind session");
+    }
+
+    #[test]
+    fn seatd_socket_honours_the_environment() {
+        use std::path::PathBuf;
+        assert_eq!(seatd_socket(None), PathBuf::from("/run/seatd.sock"));
+        assert_eq!(seatd_socket(Some("")), PathBuf::from("/run/seatd.sock"));
+        assert_eq!(
+            seatd_socket(Some("/tmp/x.sock")),
+            PathBuf::from("/tmp/x.sock")
+        );
     }
 
     #[test]
@@ -645,7 +660,8 @@ mod tests {
                 "libgbm.so.1",
                 "libdrm.so.2",
                 "libinput.so.10",
-                "libudev.so.1"
+                "libudev.so.1",
+                "libseat.so.1"
             ]
         );
         assert_eq!(
