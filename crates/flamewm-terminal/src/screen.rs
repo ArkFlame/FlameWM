@@ -427,7 +427,15 @@ impl Screen {
         match rows.cmp(&self.rows) {
             Ordering::Less => {
                 let excess = self.rows - rows;
-                let shift = excess.min(self.row);
+                // While the alternate screen is active `self.row` is the program's cursor, not the
+                // primary screen's: the rows to push into scrollback follow the saved primary cursor,
+                // and that saved row moves with them (it is restored on leaving the alternate screen).
+                let anchor = if self.alt_active {
+                    self.alt_saved.as_ref().map_or(0, |saved| saved.row)
+                } else {
+                    self.row
+                };
+                let shift = excess.min(anchor);
                 if shift > 0 {
                     // One drain, packing each departing top line into scrollback as it leaves. The drain borrows only
                     // the primary grid, so the drops need no temporary list of removed lines.
@@ -445,7 +453,13 @@ impl Screen {
                     }
                     self.primary
                         .extend((0..shift).map(|_| blank_line(cols, Color::Default)));
-                    self.row = self.row.saturating_sub(shift);
+                    if self.alt_active {
+                        if let Some(saved) = self.alt_saved.as_mut() {
+                            saved.row = saved.row.saturating_sub(shift);
+                        }
+                    } else {
+                        self.row = self.row.saturating_sub(shift);
+                    }
                 }
             }
             Ordering::Greater => {
