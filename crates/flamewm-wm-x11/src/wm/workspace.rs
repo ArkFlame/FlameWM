@@ -314,6 +314,10 @@ impl<C: Connection> Wm<'_, C> {
         if target >= self.workspace_count {
             return Ok(());
         }
+        if target != self.current_workspace {
+            // The window leaves the screen: end a live move or resize on it first.
+            self.abort_interaction(client)?;
+        }
         self.snap_preview.hide(self.conn);
         let (frame_mapped, visible) = {
             let Some(state) = self.clients.get_mut(&client) else {

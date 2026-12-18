@@ -367,7 +367,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Ends a live pointer move or resize on `client` through the reducer (ungrab, snap preview,
     /// outline), as `unmanage` does, before the window leaves the screen.
-    fn abort_interaction(&mut self, client: Window) -> Result<(), ReplyError> {
+    pub(super) fn abort_interaction(&mut self, client: Window) -> Result<(), ReplyError> {
         if let Some(controller) = self.controller_for(client)
             && !controller.session.is_idle()
         {
