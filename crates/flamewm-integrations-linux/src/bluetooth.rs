@@ -408,6 +408,43 @@ fn device_visible(entry: &DeviceEntry) -> bool {
         || entry.connected
 }
 
+/// Most devices a snapshot carries: BlueZ lists every device it ever saw, so a crowded place would
+/// otherwise grow the snapshot, its wire encoding and the UI rows without bound.
+const SNAPSHOT_DEVICE_CAP: usize = 256;
+
+/// The visible devices in path order; past the cap, connected devices are kept first, then paired
+/// ones, then the rest. The mirror itself stays whole so later property changes still apply.
+fn capped_visible(
+    devices: &BTreeMap<String, DeviceEntry>,
+) -> impl Iterator<Item = (&String, &DeviceEntry)> {
+    let visible = devices.iter().filter(|(_, entry)| device_visible(entry));
+    let mut ranked: Vec<(u8, usize)> = Vec::new();
+    let over_cap = visible.clone().count() > SNAPSHOT_DEVICE_CAP;
+    if over_cap {
+        ranked = visible
+            .clone()
+            .enumerate()
+            .map(|(index, (_, entry))| {
+                (u8::from(!entry.connected) + u8::from(!entry.paired), index)
+            })
+            .collect();
+        ranked.sort_unstable();
+        ranked.truncate(SNAPSHOT_DEVICE_CAP);
+        ranked.sort_unstable_by_key(|&(_, index)| index);
+    }
+    let mut kept = ranked.into_iter().map(|(_, index)| index).peekable();
+    visible.enumerate().filter_map(move |(index, item)| {
+        if !over_cap {
+            return Some(item);
+        }
+        if kept.peek() == Some(&index) {
+            kept.next();
+            return Some(item);
+        }
+        None
+    })
+}
+
 impl BluetoothState {
     fn new(adapter_path: String) -> Self {
         Self {
@@ -809,10 +846,7 @@ impl BluetoothState {
             } else {
                 String::new()
             },
-            devices: self
-                .devices
-                .iter()
-                .filter(|(_, entry)| device_visible(entry))
+            devices: capped_visible(&self.devices)
                 .map(|(path, entry)| Device {
                     path: path.clone(),
                     adapter: path
