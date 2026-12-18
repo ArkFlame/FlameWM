@@ -86,6 +86,18 @@ impl XdgCache {
         view
     }
 
+    /// Desktop ID shown in `slot` by the projection last rendered.
+    ///
+    /// Never re-reads the XDG state: an insertion or deletion after the repaint must
+    /// not retarget the row the user clicked, so dispatch resolves identity from the
+    /// displayed view and the write path validates that ID against the live entries.
+    pub(crate) fn displayed_startup_id(&self, slot: usize) -> Option<String> {
+        self.startup
+            .as_ref()
+            .and_then(|(_, view)| view.rows.get(slot))
+            .map(|entry| entry.id.clone())
+    }
+
     /// Default-applications labels, re-read only when the stamp moved.
     pub(crate) fn defaults(&mut self) -> Rc<Vec<String>> {
         let stamp = self.stamp();

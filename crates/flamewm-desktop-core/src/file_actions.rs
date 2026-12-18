@@ -254,33 +254,101 @@ pub const fn launcher_open_kind(is_desktop_entry: bool) -> LauncherOpen {
     }
 }
 
+/// `(stem, extension)` of a shortcut source: `app.desktop` becomes `("app", ".desktop")`.
+fn shortcut_stem(file_name: &str) -> (String, Option<String>) {
+    match file_name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => {
+            (stem.to_owned(), Some(extension.to_owned()))
+        }
+        _ => (file_name.to_owned(), None),
+    }
+}
+
+/// Shortcut path for `suffix`, keeping the source extension before the directory join.
+fn shortcut_path(desktop: &Path, extension: &Option<String>, suffix: &str) -> PathBuf {
+    match extension {
+        Some(extension) => desktop.join(format!("{suffix}.{extension}")),
+        None => desktop.join(suffix),
+    }
+}
+
 /// Collision-safe shortcut destination inside the desktop directory.
 /// `.desktop` sources are copied with a ` link` suffix before the extension;
 /// other sources get a symlinked sibling of the same scheme. Pure path
 /// computation, no shell strings.
 #[must_use]
 pub fn shortcut_destination(desktop: &Path, file_name: &str) -> PathBuf {
-    let (stem, extension) = match file_name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => {
-            (stem.to_owned(), Some(extension.to_owned()))
-        }
-        _ => (file_name.to_owned(), None),
-    };
-    let join = |stem: &str| match &extension {
-        Some(extension) => desktop.join(format!("{stem}.{extension}")),
-        None => desktop.join(stem),
-    };
-    let first = join(&format!("{stem} link"));
+    let (stem, extension) = shortcut_stem(file_name);
+    let first = shortcut_path(desktop, &extension, &format!("{stem} link"));
     if !path_entry_exists(&first) {
         return first;
     }
     for number in 2_u32..=u32::MAX {
-        let candidate = join(&format!("{stem} link ({number})"));
+        let candidate = shortcut_path(desktop, &extension, &format!("{stem} link ({number})"));
         if !path_entry_exists(&candidate) {
             return candidate;
         }
     }
-    join(&format!("{stem} link (overflow)"))
+    shortcut_path(desktop, &extension, &format!("{stem} link (overflow)"))
+}
+
+/// Candidate names tried before a shortcut copy gives up, keeping the retry bounded.
+const MAX_SHORTCUT_ATTEMPTS: u32 = 1_024;
+
+/// Atomically reserve a fresh shortcut name and copy `source` into it.
+///
+/// [`shortcut_destination`] only looks at the directory, so a file created after
+/// that check could be overwritten by a plain copy. The destination is instead
+/// opened with `create_new`, which refuses an existing file or symlink (dangling
+/// symlinks included); only `AlreadyExists` moves to the next candidate name.
+/// Permission bits follow `fs::copy`, and a failed copy removes only the file
+/// this call created. Callers run this off the UI thread.
+pub fn copy_shortcut_entry(desktop: &Path, file_name: &str, source: &Path) -> FlameResult<PathBuf> {
+    use std::io::ErrorKind;
+    let (stem, extension) = shortcut_stem(file_name);
+    for attempt in 0..MAX_SHORTCUT_ATTEMPTS {
+        let suffix = if attempt == 0 {
+            format!("{stem} link")
+        } else {
+            format!("{stem} link ({})", attempt + 1)
+        };
+        let candidate = shortcut_path(desktop, &extension, &suffix);
+        let mut destination = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(FlameError::new(
+                    ErrorCode::IoFailure,
+                    format!("reserve {}: {error}", candidate.display()),
+                ));
+            }
+        };
+        let copied = fs::File::open(source).and_then(|mut input| {
+            std::io::copy(&mut input, &mut destination)?;
+            let permissions = input.metadata()?.permissions();
+            fs::set_permissions(&candidate, permissions)
+        });
+        drop(destination);
+        match copied {
+            Ok(()) => return Ok(candidate),
+            Err(error) => {
+                // Only the file this attempt created may be removed.
+                let _ = fs::remove_file(&candidate);
+                return Err(FlameError::new(
+                    ErrorCode::IoFailure,
+                    format!("copy shortcut to {}: {error}", candidate.display()),
+                ));
+            }
+        }
+    }
+    Err(FlameError::new(
+        ErrorCode::Conflict,
+        format!("no free shortcut name for {file_name}"),
+    ))
 }
 
 #[cfg(test)]
@@ -335,6 +403,44 @@ mod tests {
             shortcut_destination(&root, "notes"),
             root.join("notes link")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_shortcut_entry_reserves_distinct_names_sequentially() {
+        let root = unique_test_root("flamewm-shortcut-copy");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.desktop");
+        fs::write(&source, b"[Desktop Entry]\n").unwrap();
+
+        let first = copy_shortcut_entry(&root, "app.desktop", &source).unwrap();
+        let second = copy_shortcut_entry(&root, "app.desktop", &source).unwrap();
+
+        assert_eq!(first, root.join("app link.desktop"));
+        assert_eq!(second, root.join("app link (2).desktop"));
+        assert_eq!(fs::read(&first).unwrap(), b"[Desktop Entry]\n");
+        assert_eq!(fs::read(&second).unwrap(), b"[Desktop Entry]\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_shortcut_entry_never_overwrites_existing_file_or_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_root("flamewm-shortcut-noclobber");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.desktop");
+        fs::write(&source, b"new").unwrap();
+        let existing = root.join("app link.desktop");
+        fs::write(&existing, b"keep").unwrap();
+        let link = root.join("app link (2).desktop");
+        symlink(root.join("missing"), &link).unwrap();
+
+        let destination = copy_shortcut_entry(&root, "app.desktop", &source).unwrap();
+
+        assert_eq!(destination, root.join("app link (3).desktop"));
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+        assert!(link.is_symlink(), "the pre-existing symlink must survive");
         fs::remove_dir_all(root).unwrap();
     }
 

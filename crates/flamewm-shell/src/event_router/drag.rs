@@ -51,14 +51,8 @@ pub(super) fn create_app_shortcut(app_id: &flamewm_api::DesktopAppId) -> Result<
         .ok_or_else(|| "application has no desktop-entry file".to_owned())?;
     fs::create_dir_all(&desktop)
         .map_err(|error| format!("create desktop directory {}: {error}", desktop.display()))?;
-    let destination = flamewm_desktop_core::file_actions::shortcut_destination(&desktop, file_name);
-    fs::copy(source, &destination).map_err(|error| {
-        format!(
-            "copy application shortcut to {}: {error}",
-            destination.display()
-        )
-    })?;
-    Ok(destination)
+    flamewm_desktop_core::file_actions::copy_shortcut_entry(&desktop, file_name, source)
+        .map_err(|error| format!("copy application shortcut: {error}"))
 }
 
 /// Runs [`create_app_shortcut`] on a short-lived worker. The worker logs its own failure exactly as

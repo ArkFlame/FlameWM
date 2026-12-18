@@ -27,18 +27,19 @@ pub fn rows_with(settings: &ApplicationSettings) -> Result<Vec<StartupEntry>, St
         .map_err(|error| error.to_string())
 }
 
-/// Flip the enabled state of the entry in `slot`.
-pub fn toggle(slot: usize) -> Result<(), String> {
+/// Flip the entry with the displayed desktop ID `id`, validated against the live list.
+pub fn toggle_id(id: &str) -> Result<(), String> {
     let settings = ApplicationSettings::from_environment().map_err(|e| e.to_string())?;
-    toggle_with(&settings, slot)
+    toggle_id_with(&settings, id)
 }
 
-/// Remove the entry in `slot`; system entries are masked, not deleted.
-pub fn remove(slot: usize) -> Result<(), String> {
+/// Remove the entry with the displayed desktop ID `id`; system entries are masked.
+pub fn remove_id(id: &str) -> Result<(), String> {
     let settings = ApplicationSettings::from_environment().map_err(|e| e.to_string())?;
-    remove_with(&settings, slot)
+    remove_id_with(&settings, id)
 }
 
+#[cfg(test)]
 fn entry_at(settings: &ApplicationSettings, slot: usize) -> Result<StartupEntry, String> {
     settings
         .startup_entries()
@@ -48,6 +49,17 @@ fn entry_at(settings: &ApplicationSettings, slot: usize) -> Result<StartupEntry,
         .ok_or_else(|| "that startup row no longer exists".to_owned())
 }
 
+/// The entry the user saw, found by desktop ID in the live startup list.
+fn entry_by_id(settings: &ApplicationSettings, id: &str) -> Result<StartupEntry, String> {
+    settings
+        .startup_entries()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| format!("startup entry '{id}' is no longer installed"))
+}
+
+#[cfg(test)]
 fn toggle_with(settings: &ApplicationSettings, slot: usize) -> Result<(), String> {
     let entry = entry_at(settings, slot)?;
     settings
@@ -55,8 +67,23 @@ fn toggle_with(settings: &ApplicationSettings, slot: usize) -> Result<(), String
         .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 fn remove_with(settings: &ApplicationSettings, slot: usize) -> Result<(), String> {
     let entry = entry_at(settings, slot)?;
+    settings
+        .remove_startup(&entry.id)
+        .map_err(|error| error.to_string())
+}
+
+fn toggle_id_with(settings: &ApplicationSettings, id: &str) -> Result<(), String> {
+    let entry = entry_by_id(settings, id)?;
+    settings
+        .set_startup_enabled(&entry.id, !entry.enabled)
+        .map_err(|error| error.to_string())
+}
+
+fn remove_id_with(settings: &ApplicationSettings, id: &str) -> Result<(), String> {
+    let entry = entry_by_id(settings, id)?;
     settings
         .remove_startup(&entry.id)
         .map_err(|error| error.to_string())
@@ -89,10 +116,10 @@ pub fn delay_text(entry: &StartupEntry) -> String {
     delay_label(startup_delay(&entry.text))
 }
 
-/// Advances the delay of the entry in `slot` to the next preset.
-pub fn cycle_delay(slot: usize) -> Result<(), String> {
+/// Advances the delay of the displayed desktop ID `id` to the next preset.
+pub fn cycle_delay_id(id: &str) -> Result<(), String> {
     let settings = ApplicationSettings::from_environment().map_err(|e| e.to_string())?;
-    cycle_delay_with(&settings, slot)
+    cycle_delay_id_with(&settings, id)
 }
 
 /// Adds the candidate at `index`, wrapping it into the current list.
@@ -110,8 +137,17 @@ pub fn add_command(command: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 fn cycle_delay_with(settings: &ApplicationSettings, slot: usize) -> Result<(), String> {
     let entry = entry_at(settings, slot)?;
+    let next = next_delay(startup_delay(&entry.text));
+    settings
+        .set_startup_delay(&entry.id, next)
+        .map_err(|error| error.to_string())
+}
+
+fn cycle_delay_id_with(settings: &ApplicationSettings, id: &str) -> Result<(), String> {
+    let entry = entry_by_id(settings, id)?;
     let next = next_delay(startup_delay(&entry.text));
     settings
         .set_startup_delay(&entry.id, next)
@@ -257,6 +293,59 @@ mod tests {
         );
 
         assert!(toggle_with(&settings, 9).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn id_actions_survive_reorder_and_deletion_between_render_and_click() {
+        let (root, settings) = roots("identity");
+        let autostart = settings.config_dirs[0].join("autostart");
+        std::fs::write(
+            autostart.join("alpha.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Alpha\nExec=alpha\n",
+        )
+        .unwrap();
+        std::fs::write(
+            autostart.join("beta.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Beta\nExec=beta\n",
+        )
+        .unwrap();
+        let displayed = settings.startup_entries().unwrap();
+        let alpha = displayed[0].id.clone();
+        let beta = displayed[1].id.clone();
+        assert_eq!(displayed[0].id, "alpha.desktop");
+        assert_eq!(displayed[1].id, "beta.desktop");
+
+        // An external entry sorts before the rendered rows, so index 0 now names another entry.
+        std::fs::write(
+            autostart.join("aaa.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Aaa\nExec=aaa\n",
+        )
+        .unwrap();
+        assert_eq!(settings.startup_entries().unwrap()[0].id, "aaa.desktop");
+
+        // The carried ID toggles the entry the user saw, not the row now at that slot.
+        toggle_id_with(&settings, &beta).unwrap();
+        let live = settings.startup_entries().unwrap();
+        assert!(!live.iter().find(|entry| entry.id == beta).unwrap().enabled);
+        assert!(live.iter().find(|entry| entry.id == alpha).unwrap().enabled);
+        assert!(
+            live.iter()
+                .find(|entry| entry.id == "aaa.desktop")
+                .unwrap()
+                .enabled
+        );
+
+        // A carried ID whose entry vanished is an error, never a retarget onto a neighbour.
+        std::fs::remove_file(autostart.join("alpha.desktop")).unwrap();
+        assert!(toggle_id_with(&settings, &alpha).is_err());
+        assert!(
+            settings
+                .startup_entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == beta)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
