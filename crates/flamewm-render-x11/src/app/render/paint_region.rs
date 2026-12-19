@@ -82,19 +82,37 @@ fn merge_adjacent_regions(regions: &[PixelRegion]) -> Option<Vec<PixelRegion>> {
     if regions.len() < 2 || regions.len() > MERGE_MAX_REGIONS {
         return None;
     }
-    let mut out: Vec<PixelRegion> = Vec::with_capacity(regions.len());
-    let mut merged_any = false;
-    'next: for region in regions.iter().copied() {
-        for slot in &mut out {
+    // Allocated on the first proven merge. Until then the untouched input prefix already is the
+    // output prefix, so a call that merges nothing allocates nothing.
+    let mut out: Option<Vec<PixelRegion>> = None;
+    'next: for (index, region) in regions.iter().copied().enumerate() {
+        if let Some(slots) = out.as_mut() {
+            for slot in slots.iter_mut() {
+                if let Some(merged) = merge_pair(*slot, region) {
+                    *slot = merged;
+                    continue 'next;
+                }
+            }
+            slots.push(region);
+            continue;
+        }
+        // Nothing merged yet: scanning the input prefix is scanning the output prefix.
+        let mut found = None;
+        for (slot_index, slot) in regions[..index].iter().enumerate() {
             if let Some(merged) = merge_pair(*slot, region) {
-                *slot = merged;
-                merged_any = true;
-                continue 'next;
+                found = Some((slot_index, merged));
+                break;
             }
         }
-        out.push(region);
+        let Some((slot_index, merged)) = found else {
+            continue;
+        };
+        let mut buffer = Vec::with_capacity(regions.len());
+        buffer.extend_from_slice(&regions[..index]);
+        buffer[slot_index] = merged;
+        out = Some(buffer);
     }
-    merged_any.then_some(out)
+    out
 }
 
 fn with_cleanup(mut ops: Vec<RegionOp>) -> Vec<RegionOp> {
