@@ -111,3 +111,14 @@ busy 32 to 35 ticks against about 1,962 idle ticks (about 1.7 percent busy, 200 
 These two runs are NOT matched, so they support no ranking: the FlameWM run was taken with a Conky widget
 and a calculator window open and overlapped scripts; the IceWM run had its own panel apps. A matched run needs
 the same background processes, the same settle time, and the same sampling script in both sessions, repeated.
+
+### Workspace tests in the jammy container (source commit c21ae3ffe): NOT a valid gate
+
+`cargo test --workspace --no-fail-fast`: 181 test binaries passed; 9 packages reported failures.
+Every failure I inspected is the container, not product code:
+- the source is mounted read-only, so tests that create a test dir fail (`flamewm-assistant-core`, 15 tests);
+- `dbus-daemon`, `zstd` and `curl` are missing (`flamewm-dbus-reactor` real-bus tests, `flamewm-archiver`, downloads);
+- `git archive` omits the ignored `wallpaper.ppm` and the IBM Plex font is not installed (`flamewm-render-core`).
+Not inspected: `flamewm-explorer` (progress), `flamewm-integrations-linux` (backlight, pulse_stress), `flamewm-shell --lib`.
+A valid gate needs a container with those tools, a writable source copy that includes the generated assets,
+or the host run. Clippy `-D warnings` and the DRM build were not repeated here.
