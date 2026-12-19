@@ -33,12 +33,10 @@ impl Kind {
         if entry.is_dir {
             return Self::Folder;
         }
-        let ext = entry
-            .name()
-            .rsplit_once('.')
-            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
-            .map(|(_, ext)| ext.to_ascii_lowercase());
-        match ext.as_deref() {
+        // `Entry::extension` is the same derivation the `type:` filter matches on, already
+        // lowercased and folded once per entry; re-splitting the name here allocated a new
+        // `String` for every painted row.
+        match entry.extension() {
             Some("pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "pages" | "tex") => {
                 Self::Document
             }
