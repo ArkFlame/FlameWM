@@ -43,9 +43,25 @@ pub(crate) fn debug_cursor_enabled() -> bool {
 /// the last value of a fast motion burst may be missing until the next change.
 pub(crate) struct DebugSlot(Mutex<Option<(Instant, String)>>);
 
+/// Minimum gap between two prints of one slot.
+const MIN_GAP: Duration = Duration::from_secs(1);
+
 impl DebugSlot {
     pub(crate) const fn new() -> Self {
         Self(Mutex::new(None))
+    }
+
+    /// Pre-check for callers whose line is expensive to build: true when this slot has not printed
+    /// within the last second, so a line that differs from the last one would print now. Text
+    /// equality is still checked in `emit`, so skipping the build when this is false never changes
+    /// the output.
+    pub(crate) fn wants(&self) -> bool {
+        let Ok(last) = self.0.lock() else {
+            return false;
+        };
+        last.as_ref().is_none_or(|(printed_at, _)| {
+            Instant::now().duration_since(*printed_at) >= MIN_GAP
+        })
     }
 
     /// Prints `line` to stderr under the `flamewm-cursor-debug:` prefix, subject to the rules above.
@@ -55,7 +71,7 @@ impl DebugSlot {
         };
         let now = Instant::now();
         if let Some((printed_at, previous)) = last.as_ref()
-            && (*previous == line || now.duration_since(*printed_at) < Duration::from_secs(1))
+            && (*previous == line || now.duration_since(*printed_at) < MIN_GAP)
         {
             return;
         }
