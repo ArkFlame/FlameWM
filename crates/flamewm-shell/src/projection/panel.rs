@@ -645,15 +645,12 @@ fn project_taskbar_metrics(
     } else {
         (scaled(TASK_SLOT_WIDTH), inner)
     };
-    // Two reused id buffers: the eight slots no longer format sixteen fresh strings.
-    let mut slot_id = String::with_capacity("task-slot-".len() + 2);
+    // One reused id buffer for the icon suffix; slot roots borrow the shared table.
     let mut icon_id = String::with_capacity("task-slot-".len() + "-icon".len() + 2);
-    for slot in 1..=TASK_SLOT_COUNT {
-        slot_id.clear();
-        let _ = write!(slot_id, "task-slot-{slot}");
+    for (index, slot_id) in PanelView::TASK_SLOT_IDS.iter().enumerate() {
         icon_id.clear();
-        let _ = write!(icon_id, "task-slot-{slot}-icon");
-        document.size(&slot_id, slot_size.0, slot_size.1)?;
+        let _ = write!(icon_id, "task-slot-{}-icon", index + 1);
+        document.size(slot_id, slot_size.0, slot_size.1)?;
         document.size(&icon_id, icon, icon)?;
     }
     let glyph = scaled(TRAY_ICON_LOGICAL_PX);
@@ -903,17 +900,14 @@ pub(crate) fn project_panel(
     // One borrowed index for the whole pass: the eight slots no longer rescan
     // the desktop application list to resolve their labels.
     let app_names = app_name_index(snapshot);
-    let (mut slot_id, mut icon_id, mut label_id, mut line_id, mut progress_id) = (
-        String::new(),
+    let (mut icon_id, mut label_id, mut line_id, mut progress_id) = (
         String::new(),
         String::new(),
         String::new(),
         String::new(),
     );
-    for index in 0..TASK_SLOT_COUNT {
+    for (index, slot_id) in PanelView::TASK_SLOT_IDS.iter().enumerate() {
         let n = index + 1;
-        slot_id.clear();
-        let _ = write!(slot_id, "task-slot-{n}");
         icon_id.clear();
         let _ = write!(icon_id, "task-slot-{n}-icon");
         label_id.clear();
@@ -940,7 +934,7 @@ pub(crate) fn project_panel(
             document.image_rgb8(&icon_id, icon)?;
             document.text_ref(&label_id, label)?;
             document.visible(&line_id, state.running)?;
-            document.background_clear(&slot_id)?;
+            document.background_clear(slot_id)?;
             if state.unresponsive {
                 document.background(&line_id, TASK_NOT_RESPONDING)?;
             } else if state.attention {
@@ -953,10 +947,10 @@ pub(crate) fn project_panel(
         } else {
             document.text_ref(&label_id, "")?;
             document.visible(&line_id, false)?;
-            document.background_clear(&slot_id)?;
+            document.background_clear(slot_id)?;
         }
         document.visible(
-            &slot_id,
+            slot_id,
             view.items.activities && states.get(index).is_some(),
         )?;
     }
