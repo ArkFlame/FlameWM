@@ -17,7 +17,7 @@ XINJECT="${V41_XINJECT:-$ROOT/scripts/perf/.build/xinject_drag}"
 DX="${V41_DX:-120}" DY="${V41_DY:-80}" HY="${V41_HEADER_Y:-20}"
 NAME="${V41_CLIENT_NAME:-remmina}"
 (($#)) || set -- /usr/bin/remmina
-HOST_DISPLAY="${DISPLAY:-}"; [[ "${V41_SERVER:-xephyr}" == xvfb || -n "$HOST_DISPLAY" ]] || { echo "Xephyr needs a host X display" >&2; exit 2; }
+HOST_DISPLAY="${DISPLAY:-}"; [[ "${V41_SERVER:-xephyr}" != xephyr || -n "$HOST_DISPLAY" ]] || { echo "Xephyr needs a host X display" >&2; exit 2; }
 HOST_AUTH="${XAUTHORITY:-$HOME/.Xauthority}"
 R="${V41_OUT:-$ROOT/.target/v41-xephyr/$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p "$R"/{home,run,shots,logs}
@@ -35,7 +35,9 @@ for n in $(seq 97 119); do
     DISPLAY=":$n" XAUTHORITY="$HOST_AUTH" xdpyinfo >/dev/null 2>&1 || { NESTED=":$n"; break; }
 done
 [[ -n "$NESTED" ]] || { echo "no free display :97-:119" >&2; exit 1; }
-if [[ "${V41_SERVER:-xephyr}" == xvfb ]]; then
+if [[ "${V41_SERVER:-xephyr}" == xwayland ]]; then # rootful Xwayland window on the host compositor: ARGB visuals + COMPOSITE
+    XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY="${V41_HOST_WAYLAND:-wayland-0}" Xwayland "$NESTED" -geometry "${V41_SCREEN:-1280x800}" -ac -nolisten tcp +extension COMPOSITE >"$R/logs/xephyr.log" 2>&1 &
+elif [[ "${V41_SERVER:-xephyr}" == xvfb ]]; then
     Xvfb "$NESTED" -screen 0 "${V41_SCREEN:-1280x800}x${V41_DEPTH:-24}" +extension COMPOSITE -ac -nolisten tcp >"$R/logs/xephyr.log" 2>&1 &
 else
     DISPLAY="$HOST_DISPLAY" XAUTHORITY="$HOST_AUTH" Xephyr "$NESTED" -screen "${V41_SCREEN:-1280x800}" -dpi 96 -ac -br -noreset \
