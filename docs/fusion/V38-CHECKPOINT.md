@@ -132,3 +132,16 @@ Both pass when rerun alone (terminal test twice, realtime test once), so they ar
 The realtime test changes process-wide priority state, which another test in the same binary can race with;
 this is a suspicion, not a verified cause. They stay listed as open flakes, not fixed. Clippy, doc tests and the DRM
 feature build were not run on the host in this pass, so the gate is incomplete.
+
+### Clippy `-D warnings` (gate incomplete)
+
+- Host, pinned nightly, default features (`cargo clippy --keep-going --workspace --all-targets`): the only errors are in
+  `flamewm-wm-wayland`. Most are dead code that exists only without the `drm` feature (`dmabuf.rs`, `state/frame_pacing.rs`,
+  `scanout_overlay_veto.rs`, `session_lock.rs`, `input/pointer.rs`) plus duplicated `#[allow(dead_code)]` lines in two of
+  those files. I did not touch them. The host has no `libseat-dev`, so `--features drm` cannot be linted there.
+- Two errors came from this campaign and are fixed: the autostart runner lints (8f7fc9e56) and the unused test imports in `probe.rs`.
+- Container (rust 1.89, jammy) with `--features drm`: stops at `flamewm-integrations-linux/src/resource_conflicts.rs:127`
+  (`needless_range_loop`), a lint this older toolchain raises and the pinned nightly does not, in a file I did not touch.
+  The container toolchain is not the repo gate, so that run proves nothing either way.
+A clean gate needs nightly with `libseat-dev` and `libsystemd-dev` installed on the host, plus a decision on the
+no-`drm` dead code (gate it behind the feature or lint the workspace with the feature on).
