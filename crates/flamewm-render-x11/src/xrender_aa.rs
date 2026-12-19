@@ -19,6 +19,10 @@ thread_local! {
     /// One row's run list, reused by every rounded fill on the display thread instead of
     /// allocating a fresh `Vec` per fill.
     static ROW_RUNS: std::cell::RefCell<Vec<Run>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The stroke path's `(current, next)` run lists, reused by every stroked rounded rect on
+    /// the display thread instead of allocating a fresh pair per stroke.
+    static STROKE_RUNS: std::cell::RefCell<(Vec<Run>, Vec<Run>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// Fills a device-pixel rect with a solid color through the pinned backend.
@@ -390,41 +394,52 @@ pub(crate) unsafe fn stroke_rounded_rect_clipped(
     // Rows in the straight middle of a rounded rect share one run list. Painting them row by
     // row issued one XRender request per run per row; equal consecutive rows merge into a
     // single rect of the span, which is pixel-equal (same x, width, color, adjacent rows).
-    let mut current = Vec::new();
-    let mut next = Vec::new();
-    stroke_row_runs_into(&mut current, width, height, radius, thickness, 0);
-    let mut span_start = 0u32;
-    for row in 1..height {
-        stroke_row_runs_into(&mut next, width, height, radius, thickness, row);
-        if next != current {
+    // The two run lists come from a thread-local scratch pair, so a stroke allocates nothing
+    // per frame. They are taken out for the duration of the call and put back at the end; a
+    // re-entrant stroke just finds empty scratch (reuse is lost, correctness is not).
+    STROKE_RUNS.with(|scratch| {
+        let (mut current, mut next) = std::mem::take(&mut *scratch.borrow_mut());
+        current.clear();
+        next.clear();
+        let mut paint = || -> Result<(), String> {
+            stroke_row_runs_into(&mut current, width, height, radius, thickness, 0);
+            let mut span_start = 0u32;
+            for row in 1..height {
+                stroke_row_runs_into(&mut next, width, height, radius, thickness, row);
+                if next != current {
+                    // SAFETY: validated inputs above.
+                    unsafe {
+                        paint_span(
+                            backend,
+                            (x, y),
+                            span_start,
+                            row - span_start,
+                            &current,
+                            clip,
+                            color,
+                        )?
+                    };
+                    std::mem::swap(&mut current, &mut next);
+                    span_start = row;
+                }
+            }
             // SAFETY: validated inputs above.
             unsafe {
                 paint_span(
                     backend,
                     (x, y),
                     span_start,
-                    row - span_start,
+                    height - span_start,
                     &current,
                     clip,
                     color,
-                )?
-            };
-            std::mem::swap(&mut current, &mut next);
-            span_start = row;
-        }
-    }
-    // SAFETY: validated inputs above.
-    unsafe {
-        paint_span(
-            backend,
-            (x, y),
-            span_start,
-            height - span_start,
-            &current,
-            clip,
-            color,
-        )
-    }
+                )
+            }
+        };
+        let result = paint();
+        *scratch.borrow_mut() = (current, next);
+        result
+    })
 }
 
 #[cfg(test)]
