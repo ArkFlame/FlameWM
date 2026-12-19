@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// The palette grid's ids and colours never change: build them once instead of formatting and
+/// re-parsing 78 hex colours on every settle (the picker projects on every input event).
+fn picker_palette() -> Result<&'static [(String, UiColor)], String> {
+    static PALETTE: OnceLock<Result<Vec<(String, UiColor)>, String>> = OnceLock::new();
+    let palette = PALETTE.get_or_init(|| {
+        let mut cells = Vec::with_capacity(PICKER_HUES * PICKER_SHADES + PICKER_GREYS);
+        for hue in 0..PICKER_HUES {
+            for shade in 0..PICKER_SHADES {
+                cells.push((
+                    format!("color-picker-grid-{hue}-{shade}"),
+                    solid_color(&picker_grid_color(hue, shade))?,
+                ));
+            }
+        }
+        for step in 0..PICKER_GREYS {
+            cells.push((
+                format!("color-picker-grid-grey-{step}"),
+                solid_color(&picker_grey(step))?,
+            ));
+        }
+        Ok(cells)
+    });
+    palette.as_ref().map(Vec::as_slice).map_err(Clone::clone)
+}
+
 impl<T: ControlTransport> SettingsApplication<T> {
     /// Nav row index of the visible page: the six Appearance tabs first, then the rest.
     pub(crate) fn nav_index(&self) -> usize {
@@ -349,15 +374,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        for hue in 0..PICKER_HUES {
-            for shade in 0..PICKER_SHADES {
-                let id = format!("color-picker-grid-{hue}-{shade}");
-                document.background(&id, solid_color(&picker_grid_color(hue, shade))?)?;
-            }
-        }
-        for step in 0..PICKER_GREYS {
-            let id = format!("color-picker-grid-grey-{step}");
-            document.background(&id, solid_color(&picker_grey(step))?)?;
+        for (id, color) in picker_palette()? {
+            document.background(id, *color)?;
         }
         let Some(picker) = self.color_picker.as_ref() else {
             document.visible("color-picker", false)?;
