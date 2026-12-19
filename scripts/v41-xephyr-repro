@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# V41: isolated Xephyr reproduction of GTK window drag / titlebar double-click under the FlameWM X11 WM.
+# usage: scripts/v41-xephyr-repro <client-cmd...>   (default: /usr/bin/remmina)
+# env: V41_OUT=<dir> (default .target/v41-xephyr/<ts>), V41_CLIENT_NAME=<WM_NAME substring>, V41_DX/V41_DY drag delta,
+#      V41_HEADER_Y=<px below window top to press> (default 20), V41_WM_BIN, V41_CANARY.
+# Needs a host X display ($DISPLAY) for Xephyr. All input goes to the nested display only.
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+if [[ "${V41_INNER:-}" != 1 ]]; then
+    export V41_INNER=1
+    exec dbus-run-session -- "$0" "$@"
+fi
+CACHE_T="$HOME/.cache/cargo-target/release"
+WM_BIN="${V41_WM_BIN:-$CACHE_T/flamewm}"
+CANARY="${V41_CANARY:-$CACHE_T/flamewm-x11-canary}"
+XINJECT="${V41_XINJECT:-$ROOT/scripts/perf/.build/xinject_drag}"
+DX="${V41_DX:-120}" DY="${V41_DY:-80}" HY="${V41_HEADER_Y:-20}"
+NAME="${V41_CLIENT_NAME:-remmina}"
+(($#)) || set -- /usr/bin/remmina
+HOST_DISPLAY="${DISPLAY:-}"; [[ "${V41_SERVER:-xephyr}" == xvfb || -n "$HOST_DISPLAY" ]] || { echo "Xephyr needs a host X display" >&2; exit 2; }
+HOST_AUTH="${XAUTHORITY:-$HOME/.Xauthority}"
+R="${V41_OUT:-$ROOT/.target/v41-xephyr/$(date -u +%Y%m%dT%H%M%SZ)}"
+mkdir -p "$R"/{home,run,shots,logs}
+chmod 700 "$R/run"
+: >"$R/xauth"; chmod 600 "$R/xauth"
+for b in "$WM_BIN" "$CANARY" "$XINJECT" "$1"; do
+    [[ -x "$b" ]] || { echo "MISSING binary: $b" >&2; exit 2; }
+done
+export HOME="$R/home" XDG_CONFIG_HOME="$R/home/.config" XDG_CACHE_HOME="$R/home/.cache" \
+    XDG_DATA_HOME="$R/home/.local/share" XDG_STATE_HOME="$R/home/.local/state" XDG_RUNTIME_DIR="$R/run"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+
+NESTED=''
+for n in $(seq 97 119); do
+    DISPLAY=":$n" XAUTHORITY="$HOST_AUTH" xdpyinfo >/dev/null 2>&1 || { NESTED=":$n"; break; }
+done
+[[ -n "$NESTED" ]] || { echo "no free display :97-:119" >&2; exit 1; }
+if [[ "${V41_SERVER:-xephyr}" == xvfb ]]; then
+    Xvfb "$NESTED" -screen 0 "${V41_SCREEN:-1280x800}x24" +extension COMPOSITE -ac -nolisten tcp >"$R/logs/xephyr.log" 2>&1 &
+else
+    DISPLAY="$HOST_DISPLAY" XAUTHORITY="$HOST_AUTH" Xephyr "$NESTED" -screen "${V41_SCREEN:-1280x800}" -dpi 96 -ac -br -noreset \
+        -nolisten tcp -extension GLX -dumb -sw-cursor >"$R/logs/xephyr.log" 2>&1 &
+fi
+XEPHYR_PID=$!
+trap 'set +e; [[ -n "${CLIENT_PID:-}" ]] && kill "$CLIENT_PID" 2>/dev/null; [[ -n "${WM_PID:-}" ]] && kill "$WM_PID" 2>/dev/null; [[ -n "${FAKE_CM_PID:-}" ]] && kill "$FAKE_CM_PID" 2>/dev/null; kill "$XEPHYR_PID" 2>/dev/null; wait 2>/dev/null' EXIT
+export DISPLAY="$NESTED" XAUTHORITY="$R/xauth"
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export GDK_BACKEND=x11 GTK_USE_PORTAL=0 GDK_DEBUG=no-portals LIBGL_ALWAYS_SOFTWARE=1
+timeout 15s bash -c 'until xdpyinfo >/dev/null 2>&1; do :; done' || { echo "Xephyr $NESTED never ready" >&2; exit 1; }
+
+if [[ -n "${V41_FAKE_CM:-}" ]]; then "$V41_FAKE_CM" >"$R/logs/fake-cm.log" 2>&1 & FAKE_CM_PID=$!; fi
+FLAMEWM_DEBUG=1 FLAMEWM_DEBUG_DIR="$R/logs" "$WM_BIN" >"$R/logs/wm.log" 2>&1 &
+WM_PID=$!
+timeout 20s bash -c 'until xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "#"; do :; done' \
+    || { echo "WM never published _NET_SUPPORTING_WM_CHECK" >&2; tail -20 "$R/logs/wm.log" >&2; exit 1; }
+xprop -root _NET_SUPPORTED _NET_WORKAREA | tee "$R/logs/root.xprop" >/dev/null
+
+"$@" >"$R/logs/client.log" 2>&1 &
+CLIENT_PID=$!
+timeout "${V41_MAP_TIMEOUT:-120}s" bash -c 'until "$1" list --name "$2" 2>/dev/null | grep -q "map=viewable"; do :; done' _ "$CANARY" "$NAME" \
+    || { echo "client window '$NAME' never mapped" >&2; tail -20 "$R/logs/client.log" >&2; exit 1; }
+
+shot() { import -window root "$R/shots/$1.png"; }
+dump() { # $1 label
+    local line id frame
+    line="$("$CANARY" list --name "$NAME" | grep "map=viewable" | head -1)"
+    echo "[$1] canary: $line" | tee -a "$R/logs/trace.txt"
+    id="$(sed -n 's/.*\bid=\([0-9]*\).*/\1/p' <<<"$line")"
+    frame="$(sed -n 's/.*\bparent=\([0-9]*\).*/\1/p' <<<"$line")"
+    for w in "$id" "$frame"; do
+        [[ -n "$w" && "$w" != 0 ]] || continue
+        printf -v hex '0x%x' "$w"
+        {
+            echo "[$1] window $hex"
+            xwininfo -id "$hex" | grep -E "Absolute|Width|Height|Map State"
+            xprop -id "$hex" WM_NAME WM_CLASS _NET_WM_STATE _GTK_FRAME_EXTENTS _NET_FRAME_EXTENTS _MOTIF_WM_HINTS 2>&1 | head -8
+        } | tee -a "$R/logs/trace.txt"
+    done
+}
+geom() { # prints "x y w h" of the window named $NAME (top-level frame if reparented)
+    local line w hex
+    line="$("$CANARY" list --name "$NAME" | grep "map=viewable" | head -1)"
+    w="$(sed -n 's/.*\bparent=\([0-9]*\).*/\1/p' <<<"$line")"
+    [[ -n "$w" && "$w" != 0 ]] || w="$(sed -n 's/.*\bid=\([0-9]*\).*/\1/p' <<<"$line")"
+    printf -v hex '0x%x' "$w"
+    xwininfo -id "$hex" | awk -F': *' '/Absolute upper-left X/{x=$2}/Absolute upper-left Y/{y=$2}/^ *Width:/{ww=$2}/^ *Height:/{h=$2}END{print x, y, ww, h}'
+}
+
+xprop -root -f _NET_ACTIVE_WINDOW 32c _NET_ACTIVE_WINDOW >/dev/null 2>&1 || true
+dump before; shot 0-before
+read -r X Y W H < <(geom); echo "[before] frame abs x=$X y=$Y w=$W h=$H" | tee -a "$R/logs/trace.txt"
+PX=$((X + W / 2)); PY=$((Y + HY))
+echo "[drag] press=($PX,$PY) delta=($DX,$DY)" | tee -a "$R/logs/trace.txt"
+"$XINJECT" move "$PX" "$PY"
+# drag in two phases so we can capture the mid-drag frame: press+move, hold, then release.
+"$XINJECT" drag "$PX" "$PY" "$((PX + DX / 2))" "$((PY + DY / 2))" 8 15 || true
+shot 1-after-half-drag
+"$XINJECT" drag "$((PX + DX / 2))" "$((PY + DY / 2))" "$((PX + DX))" "$((PY + DY))" 8 15 || true
+shot 2-after-full-drag
+dump after-drag
+read -r X2 Y2 W2 H2 < <(geom); echo "[after-drag] frame abs x=$X2 y=$Y2 w=$W2 h=$H2 (moved dx=$((X2 - X)) dy=$((Y2 - Y)))" | tee -a "$R/logs/trace.txt"
+# double-click the (new) header position
+QX=$((X2 + W2 / 2)); QY=$((Y2 + HY))
+"$XINJECT" move "$QX" "$QY"; "$XINJECT" click "$QX" "$QY" 1; "$XINJECT" click "$QX" "$QY" 1
+shot 3-after-dblclick; dump after-dblclick
+read -r X3 Y3 W3 H3 < <(geom); echo "[after-dblclick] frame abs x=$X3 y=$Y3 w=$W3 h=$H3" | tee -a "$R/logs/trace.txt"
+read -r -t "${V41_GAP:-1.2}" <> <(:) || true
+"$XINJECT" move "$((X3 + W3 / 2))" "$((Y3 + HY))"
+"$XINJECT" click "$((X3 + W3 / 2))" "$((Y3 + HY))" 1; "$XINJECT" click "$((X3 + W3 / 2))" "$((Y3 + HY))" 1
+shot 4-after-second-dblclick; dump after-second-dblclick
+read -r X4 Y4 W4 H4 < <(geom); echo "[after-2nd-dblclick] frame abs x=$X4 y=$Y4 w=$W4 h=$H4" | tee -a "$R/logs/trace.txt"
+echo "V41-REPRO-DONE out=$R"

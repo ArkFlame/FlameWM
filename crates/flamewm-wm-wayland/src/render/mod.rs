@@ -700,7 +700,8 @@ fn managed_client_elements(
     scale: f64,
 ) -> Vec<Elem> {
     let Some((sx, sy)) = client_stretch(state, id, surface, rect) else {
-        return surface_elements(renderer, surface, rect.x, rect.y, scale);
+        let (gx, gy) = crate::handlers::xdg_window_geometry_offset(surface);
+        return surface_elements(renderer, surface, rect.x - gx, rect.y - gy, scale);
     };
     // G06 hunk 2: the element origin is the canonical presentation's client (0,0) in device px. Render
     // space is the layout space, so the output sits at the origin and is untransformed; the fallback

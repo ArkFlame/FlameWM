@@ -1296,15 +1296,24 @@ impl State {
         .ok()
     }
 
-    /// Global origin of a managed window's client (0,0): the fit origin when the window is fitted,
-    /// else the rect's top-left. Pointer focus and client mapping both start from this origin.
+    /// Global origin of a managed window's surface (0,0): the fit origin when the window is fitted,
+    /// else the rect's top-left, minus the declared xdg window-geometry offset (a client-side shadow
+    /// is drawn outside the geometry the model rect names). Pointer focus and client mapping both
+    /// start from this origin.
     pub fn client_origin(&self, id: WindowId) -> Option<(f64, f64)> {
-        if let Some(placement) = self.window_placement(id) {
+        let (x, y) = if let Some(placement) = self.window_placement(id) {
             let origin = placement.origin();
-            return Some((origin.x, origin.y));
-        }
-        let rect = self.model.get(id)?.rect;
-        Some((f64::from(rect.x), f64::from(rect.y)))
+            (origin.x, origin.y)
+        } else {
+            let rect = self.model.get(id)?.rect;
+            (f64::from(rect.x), f64::from(rect.y))
+        };
+        let Some(surface) = self.window_wl_surface(id) else {
+            return Some((x, y));
+        };
+        let (gx, gy) = crate::handlers::xdg_window_geometry_offset(&surface);
+        let (sx, sy) = self.window_stretch(id).unwrap_or((1.0, 1.0));
+        Some((x - f64::from(gx) * sx, y - f64::from(gy) * sy))
     }
 
     /// False only for a point in a letterbox bar of a fitted window. Every 1:1 window returns true.

@@ -1325,7 +1325,10 @@ fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
                 else {
                     return None;
                 };
-                let origin = physical_point(managed.rect.x, managed.rect.y, scale);
+                let origin = {
+                    let (gx, gy) = crate::handlers::xdg_window_geometry_offset(&surface);
+                    physical_point(managed.rect.x - gx, managed.rect.y - gy, scale)
+                };
                 collect_tree_stamp(&surface, origin.to_f64(), scale, out);
             }
             SceneItem::Popup { .. } => {}

@@ -2558,7 +2558,7 @@ impl State {
 
 /// The surface-local origin of the window geometry the client declared, `(0, 0)` when it declared
 /// none. xdg popup positions and constraint targets are both relative to this rectangle.
-fn xdg_window_geometry_offset(surface: &WlSurface) -> (i32, i32) {
+pub(crate) fn xdg_window_geometry_offset(surface: &WlSurface) -> (i32, i32) {
     with_states(surface, |states| {
         let mut cached = states
             .cached_state

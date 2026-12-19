@@ -985,7 +985,10 @@ impl State {
                 ((origin.x, origin.y), Some(stretch), extent)
             }
             None => (
-                (f64::from(rect.x), f64::from(rect.y)),
+                {
+                    let (gx, gy) = self.window_wl_surface(id).map_or((0, 0), |s| crate::handlers::xdg_window_geometry_offset(&s));
+                    (f64::from(rect.x - gx), f64::from(rect.y - gy))
+                },
                 None,
                 (f64::from(rect.w), f64::from(rect.h)),
             ),
