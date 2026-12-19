@@ -124,6 +124,7 @@ ui/
 @exec scripts/flamewm-startx
 @exec scripts/x11-resize-cpu
 @exec scripts/x11-resize-check
+@exec scripts/x11-session-check
 @exec scripts/wayland-resize-check
 @exec scripts/test-wrapper-faults
 @exec scripts/test-session-fallbacks
