@@ -15,7 +15,6 @@ pub struct LockView {
     pub show_date: bool,
     pub username: String,
     pub show_username: bool,
-    pub initial: String,
     pub mask: String,
     pub status: &'static str,
     /// The last attempt failed: the password field takes the red-tinted glass.
@@ -51,7 +50,6 @@ impl LockView {
             show_date: settings.show_date,
             username: username.to_string(),
             show_username: settings.show_username,
-            initial: initial_of(username),
             mask: password.masked(),
             status: if status.text().is_empty() && caps_lock {
                 CAPS_LOCK_HINT
@@ -61,16 +59,6 @@ impl LockView {
             failed: status == Status::Failed,
         }
     }
-}
-
-/// Avatar letter: first character of the user name, upper-cased.
-#[must_use]
-pub fn initial_of(username: &str) -> String {
-    username
-        .chars()
-        .next()
-        .map(|character| character.to_uppercase().collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -106,7 +94,6 @@ mod tests {
         assert_eq!(view.date, "Monday, 12 October 2026");
         assert_eq!(view.mask, "\u{2022}\u{2022}");
         assert!(!view.mask.contains('s'));
-        assert_eq!(view.initial, "A");
         assert_eq!(view.status, "Authentication failed");
     }
 
@@ -164,11 +151,5 @@ mod tests {
         assert_eq!(project(Status::Idle, false), "");
         // An attempt status outranks the hint.
         assert_eq!(project(Status::Failed, true), "Authentication failed");
-    }
-
-    #[test]
-    fn initial_is_empty_for_empty_user() {
-        assert_eq!(initial_of(""), "");
-        assert_eq!(initial_of("zed"), "Z");
     }
 }
