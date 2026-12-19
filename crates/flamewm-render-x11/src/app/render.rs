@@ -415,7 +415,7 @@ impl X11App {
                 spans.clear();
             }
             let previous = self.cached_paint.take();
-            let span_diff = previous.as_ref().and_then(|old| {
+            let mut span_diff = previous.as_ref().and_then(|old| {
                 if !interaction_only
                     || old.scroll_fingerprint != scroll_fp
                     || old.spans.is_empty()
@@ -549,8 +549,10 @@ impl X11App {
             // Exact strips from the span walk when it proved them; the full-list diff is the
             // fallback for frames the span path declined (shape/clip change, filtered spans).
             let interaction_regions = if interaction_only {
-                match &span_diff {
-                    Some((_, regions, true)) => Some(regions.clone()),
+                // `span_diff` is not consulted again beyond its optional bounding region below,
+                // so the exact strips move out instead of being cloned per interaction frame.
+                match &mut span_diff {
+                    Some((_, regions, true)) => Some(std::mem::take(regions)),
                     _ => previous.as_ref().and_then(|old| {
                         super::damage_plan::diff_command_regions_at(
                             &old.commands,
