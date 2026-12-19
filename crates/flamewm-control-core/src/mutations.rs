@@ -332,8 +332,24 @@ impl ControlMutationQueue {
             }
         }
         inner.results.push_back(result);
-        let bytes = vec![1_u8; wake_bytes];
-        let written = lock_unpoisoned(&self.wake_writer).write_all(&bytes);
+        // One readiness byte per queued result, written from a fixed stack
+        // buffer so a completion never allocates on the worker path.
+        let written = {
+            const WAKE_CHUNK: usize = 64;
+            let chunk = [1_u8; WAKE_CHUNK];
+            let mut writer = lock_unpoisoned(&self.wake_writer);
+            let mut remaining = wake_bytes;
+            let mut outcome: std::io::Result<()> = Ok(());
+            while remaining > 0 {
+                let len = remaining.min(WAKE_CHUNK);
+                if let Err(error) = writer.write_all(&chunk[..len]) {
+                    outcome = Err(error);
+                    break;
+                }
+                remaining -= len;
+            }
+            outcome
+        };
         self.result_cv.notify_all();
         drop(inner);
         written
