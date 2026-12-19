@@ -22,6 +22,10 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
+};
 
 #[derive(Default)]
 struct App {
@@ -30,6 +34,7 @@ struct App {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    deco_mgr: Option<ZxdgDecorationManagerV1>,
     surface: Option<wl_surface::WlSurface>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
     pending_serial: Option<u32>,
@@ -65,6 +70,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
+                "zxdg_decoration_manager_v1" => state.deco_mgr = Some(registry.bind(name, 1, qh, ())),
                 _ => {}
             }
         }
@@ -155,7 +161,9 @@ ignore_events!(
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_buffer::WlBuffer,
-    wl_surface::WlSurface
+    wl_surface::WlSurface,
+    ZxdgDecorationManagerV1,
+    ZxdgToplevelDecorationV1
 );
 
 /// Rewrites the window's pixels in the shared file and commits the buffer again.
@@ -220,6 +228,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let surface = compositor.create_surface(&qh, ());
     let xdg = base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
+    // FLAMEWM_TEST_DECORATION=server asks for compositor-drawn decorations (xdg-decoration), the
+    // server-decorated control case; unset keeps the client undecorated.
+    if std::env::var("FLAMEWM_TEST_DECORATION").as_deref() == Ok("server")
+        && let Some(mgr) = app.deco_mgr.as_ref()
+    {
+        mgr.get_toplevel_decoration(&toplevel, &qh, ())
+            .set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    }
     app.toplevel = Some(toplevel.clone());
     if app.move_mode.as_deref() == Some("unprompted")
         && let Some(seat) = app.seat.as_ref()
