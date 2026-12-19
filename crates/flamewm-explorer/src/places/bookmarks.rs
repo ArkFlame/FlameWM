@@ -26,12 +26,22 @@ impl Bookmark {
 /// Strips control characters and caps length. Used for labels from bookmarks and devices.
 #[must_use]
 pub fn sanitize_label(raw: &str) -> String {
-    raw.chars()
+    // One allocation per label: leading whitespace is skipped as it is pushed and the tail is cut in
+    // place. Collecting and then calling `trim().to_owned()` allocated twice per sidebar rebuild.
+    let mut out = String::with_capacity(raw.len().min(MAX_LABEL_CHARS * 4));
+    for ch in raw
+        .chars()
         .filter(|c| !c.is_control())
         .take(MAX_LABEL_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    {
+        if out.is_empty() && ch.is_whitespace() {
+            continue;
+        }
+        out.push(ch);
+    }
+    let end = out.trim_end().len();
+    out.truncate(end);
+    out
 }
 
 /// Encodes an absolute path as a `file://` URI, percent-encoding everything outside the unreserved set.
