@@ -414,7 +414,7 @@ pub(super) fn parse_owner_changed(items: Vec<MessageItem>) -> Result<Incoming, F
 
 /// Property names [`parse_property_dict`] caches. An invalidation of one of them makes the cached
 /// value stale, so the caller must re-read the object instead of trusting the changed dict.
-const TRACKED_PROPERTIES: [&str; 9] = [
+const TRACKED_PROPERTIES: [&str; 10] = [
     "NetworkingEnabled",
     "WirelessEnabled",
     "WirelessHardwareEnabled",
@@ -424,6 +424,7 @@ const TRACKED_PROPERTIES: [&str; 9] = [
     "ActiveAccessPoint",
     "LastScan",
     "Interface",
+    "ActiveConnections",
 ];
 
 pub(super) fn parse_properties_changed(
@@ -490,6 +491,12 @@ pub(super) fn parse_property_dict(
             }
             "LastScan" => properties.last_scan = Some(item_i64(&value, &key)?),
             "Interface" => properties.interface = Some(item_string(&value, &key)?),
+            "ActiveConnections" => {
+                properties.active_connections = Some(object_paths(
+                    std::slice::from_ref(&value),
+                    "NetworkManager active connections",
+                )?);
+            }
             _ => {}
         }
     }
@@ -743,16 +750,17 @@ impl NetworkManagerProvider {
                     }
                     self.controller.service_appeared();
                     self.reconcile_pending = true;
-                    self.apply_properties(properties);
+                    self.apply_properties(properties)?;
                     return Ok(());
                 }
                 if path == NETWORK_MANAGER_ROOT {
-                    self.apply_properties(properties);
                     // An invalidated root property has no new value in this signal, so the cached
-                    // value is stale: reconcile re-reads the root with `GetAll`.
+                    // value is stale: reconcile re-reads the root with `GetAll`. Armed before
+                    // `apply_properties` so a bus error there cannot skip the re-read.
                     if invalidated {
                         self.reconcile_pending = true;
                     }
+                    self.apply_properties(properties)?;
                 } else if self.wifi_devices.contains_key(&path)
                     || path.starts_with("/org/freedesktop/NetworkManager/Devices/")
                 {
@@ -888,7 +896,6 @@ impl NetworkManagerProvider {
                 | PendingRequest::VpnAction
                 | PendingRequest::VpnActiveList { .. }
                 | PendingRequest::VpnActiveUuid { .. }
-                | PendingRequest::VpnRowsActiveList { .. }
                 | PendingRequest::VpnRowsActiveUuid { .. } => {
                     eprintln!("flamewm: NetworkManager VPN request failed: {items:?}");
                     return Ok(());
@@ -949,22 +956,6 @@ impl NetworkManagerProvider {
                 self.queue(message, PendingRequest::VpnAction)
             }
             PendingRequest::VpnAction => Ok(()),
-            PendingRequest::VpnRowsActiveList { generation } => {
-                if generation != self.controller.generation() {
-                    return Ok(());
-                }
-                let paths = vpn::active_paths_from_items(
-                    &items,
-                    "network manager active connections reply",
-                )?;
-                self.vpn_active.clear();
-                for path in paths {
-                    let message = vpn::active_uuid_message(&path)?;
-                    self.queue(message, PendingRequest::VpnRowsActiveUuid { generation })?;
-                }
-                self.publish_vpn();
-                Ok(())
-            }
             PendingRequest::VpnRowsActiveUuid { generation } => {
                 if generation != self.controller.generation() {
                     return Ok(());
@@ -1120,8 +1111,7 @@ impl NetworkManagerProvider {
                     return Ok(());
                 }
                 let properties = parse_property_dict(items.first())?;
-                self.apply_properties(properties);
-                Ok(())
+                self.apply_properties(properties)
             }
             PendingRequest::Devices { generation } => {
                 if generation != self.controller.generation() {
@@ -1335,7 +1325,10 @@ impl NetworkManagerProvider {
         }
     }
 
-    pub(super) fn apply_properties(&mut self, properties: NetworkManagerProperties) {
+    pub(super) fn apply_properties(
+        &mut self,
+        properties: NetworkManagerProperties,
+    ) -> FlameResult<()> {
         if let Some(value) = properties.networking_enabled {
             self.status.networking_enabled = value;
             self.status.snapshot.networking_enabled = value;
@@ -1375,6 +1368,13 @@ impl NetworkManagerProvider {
         }
         self.status.snapshot.availability = flamewm_api::system::ServiceAvailability::Available;
         self.publish_status();
+        // The root `GetAll` reply carries `ActiveConnections` already, so the VPN row flags only
+        // need the per-path `Uuid` probes here instead of a second request for that list.
+        if let Some(paths) = properties.active_connections {
+            let generation = self.controller.generation();
+            self.queue_vpn_row_probes(generation, paths)?;
+        }
+        Ok(())
     }
 
     pub(super) fn apply_secret_agent_call(&mut self, call: SecretAgentCall) -> FlameResult<()> {

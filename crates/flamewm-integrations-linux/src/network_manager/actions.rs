@@ -845,6 +845,29 @@ impl NetworkManagerProvider {
         Ok(())
     }
 
+    /// Fills the VPN row active flags from a root `ActiveConnections` list: one `Uuid` read per
+    /// path, then a publish. The list itself rides the reconcile `GetAll`, never its own request.
+    pub(super) fn queue_vpn_row_probes(
+        &mut self,
+        generation: u64,
+        paths: Vec<String>,
+    ) -> FlameResult<()> {
+        self.vpn_active.clear();
+        let mut queued = Ok(());
+        for path in paths {
+            queued = vpn::active_uuid_message(&path)
+                .and_then(|message| {
+                    self.queue(message, PendingRequest::VpnRowsActiveUuid { generation })
+                });
+            if queued.is_err() {
+                break;
+            }
+        }
+        // Publish even when a probe failed to queue, so the rows never lag the cleared set.
+        self.publish_vpn();
+        queued
+    }
+
     /// Probes the next candidate active connection for a VPN deactivation. Fails when none is left,
     /// so an unknown UUID is an error, not a silent no-op.
     pub(super) fn probe_vpn_active(

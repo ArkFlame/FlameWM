@@ -100,6 +100,9 @@ pub struct NetworkManagerProperties {
     pub primary_connection: Option<String>,
     pub state: Option<u32>,
     pub last_scan: Option<i64>,
+    /// Root `ActiveConnections`: every active-connection path. The reconcile `GetAll` already
+    /// carries it, so the VPN row flags need only the per-path `Uuid` probes.
+    pub active_connections: Option<Vec<String>>,
     /// Device-level `ActiveConnection` (present on wireless device signals).
     pub active_connection: Option<String>,
     /// Device-level `ActiveAccessPoint` (present on wireless device signals).
@@ -186,10 +189,6 @@ enum PendingRequest {
         uuid: String,
         path: String,
         remaining: Vec<String>,
-    },
-    /// Root `ActiveConnections` for the VPN row active flags, queued by `reconcile`.
-    VpnRowsActiveList {
-        generation: u64,
     },
     /// `Connection.Active.Uuid` of one active connection, for the VPN row active flags.
     VpnRowsActiveUuid {
@@ -474,15 +473,7 @@ impl NetworkManagerProvider {
         self.queue(message, PendingRequest::RootProperties { generation })?;
         self.queue_devices(generation)?;
         self.queue_profiles(generation)?;
-        self.queue_vpn_active(generation)?;
         Ok(true)
-    }
-
-    /// Root `ActiveConnections` for the VPN row active flags. Rides the existing reconcile, so it
-    /// adds no timer and no polling; the per-path UUID replies follow in the same reactor turns.
-    fn queue_vpn_active(&mut self, generation: u64) -> FlameResult<()> {
-        let message = vpn::active_connections_message()?;
-        self.queue(message, PendingRequest::VpnRowsActiveList { generation })
     }
 
     /// Rebuild the VPN rows in the status snapshot and hand them to the controller.
@@ -627,7 +618,6 @@ impl NetworkManagerProvider {
                 | PendingRequest::VpnAction
                 | PendingRequest::VpnActiveList { .. }
                 | PendingRequest::VpnActiveUuid { .. }
-                | PendingRequest::VpnRowsActiveList { .. }
                 | PendingRequest::VpnRowsActiveUuid { .. } => {
                     eprintln!("flamewm: NetworkManager VPN request timed out");
                 }
