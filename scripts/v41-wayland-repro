@@ -20,16 +20,26 @@ env -u WAYLAND_DISPLAY HOME="$R/home" XDG_RUNTIME_DIR="$R/rt" XDG_CONFIG_HOME="$
 for _ in $(seq 1 80); do [[ -S "$R/rt/$sock" ]] && break; w 0.1; done
 env -u DISPLAY WAYLAND_DISPLAY="$sock" XDG_RUNTIME_DIR="$R/rt" HOME="$R/home" GDK_BACKEND=wayland GTK_USE_PORTAL=0 \
   LIBGL_ALWAYS_SOFTWARE=1 "$@" >"$OUT/logs/client.log" 2>&1 & CL=$!
-w 5
+w "${V41_WAIT:-5}"
 shot() { import -window root "$OUT/shots/$1.png" 2>/dev/null; }
 shot 0-before
 DX="${V41_DX:-120}" DY="${V41_DY:-80}"; PX="${V41_PX:-300}" PY="${V41_PY:-110}"
-# title bar is the top ~20px of the centred window; press there, drag in two phases
-"$H" move $PX $PY >/dev/null; w 0.3
-"$H" drag $PX $PY $((PX+DX/2)) $((PY+DY/2)) 10 30 >/dev/null; shot 1-after-half-drag
-"$H" drag $((PX+DX/2)) $((PY+DY/2)) $((PX+DX)) $((PY+DY)) 10 30 >/dev/null; w 0.5; shot 2-after-drag
-GAP="${V41_GAP:-1.2}"
-"$H" click $((PX+DX)) $((PY+DY)) 1 >/dev/null; "$H" click $((PX+DX)) $((PY+DY)) 1 >/dev/null; w 1; shot 3-after-dblclick
-w "$GAP"
-"$H" click 640 24 1 >/dev/null; "$H" click 640 24 1 >/dev/null; w 1; shot 4-after-second-dblclick
-cp "$R"/../v41wl.log "$OUT/logs/" 2>/dev/null; echo done
+case "${V41_MODE:-move}" in
+resize) # bottom-right corner grip of the 640x420 window at 60,91 (V41_CX/CY override)
+  CX="${V41_CX:-698}" CY="${V41_CY:-509}"
+  "$H" move $CX $CY >/dev/null; w 0.3
+  "$H" drag $CX $CY $((CX+DX)) $((CY+DY)) 20 30 >/dev/null; w 0.5; shot 2-after-resize
+  "$H" drag $((CX+DX)) $((CY+DY)) $((CX-DX/2)) $((CY-DY/2)) 20 30 >/dev/null; w 0.5; shot 3-after-shrink ;;
+cancel) # press in the title bar, move, press Escape while the button is held, release
+  "$H" move $PX $PY >/dev/null; w 0.3
+  XTESTKEY=1; "$H" drag $PX $PY $((PX+DX)) $((PY+DY)) 10 30 >/dev/null; w 0.3; shot 2-after-drag
+  "$H" key Escape >/dev/null; w 0.3; shot 3-after-escape ;;
+*)
+  "$H" move $PX $PY >/dev/null; w 0.3
+  "$H" drag $PX $PY $((PX+DX/2)) $((PY+DY/2)) 10 30 >/dev/null; shot 1-after-half-drag
+  "$H" drag $((PX+DX/2)) $((PY+DY/2)) $((PX+DX)) $((PY+DY)) 10 30 >/dev/null; w 0.5; shot 2-after-drag
+  "$H" click $((PX+DX)) $((PY+DY)) 1 >/dev/null; "$H" click $((PX+DX)) $((PY+DY)) 1 >/dev/null; w 1; shot 3-after-dblclick
+  w "${V41_GAP:-1.2}"
+  "$H" click 640 24 1 >/dev/null; "$H" click 640 24 1 >/dev/null; w 1; shot 4-after-second-dblclick ;;
+esac
+echo done

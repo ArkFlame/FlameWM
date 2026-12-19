@@ -264,6 +264,17 @@ fn outline_cancel_hides_outline() {
 }
 
 #[test]
+fn outline_cancel_restores_the_stored_rect() {
+    let s0 = outline_state();
+    let (s1, _) = reduce(&s0, press(1, 150, 120));
+    let (s2, _) = reduce(&s1, motion(260, 200));
+    assert_ne!(s2.placement.current, s0.placement.current, "preview moved the stored rect");
+    let (s3, _) = reduce(&s2, FrameEvent::Cancel);
+    assert_eq!(s3.placement.current, s0.placement.current);
+    assert_eq!(s3.placement.floating_restore, s0.placement.floating_restore);
+}
+
+#[test]
 fn live_contents_mode_emits_no_outline() {
     let (s1, _) = reduce(&floating_state(), press(1, 150, 120));
     let (_, e2) = reduce(&s1, motion(200, 170));

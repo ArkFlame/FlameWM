@@ -245,6 +245,17 @@ pub fn reduce_owned(
                 (state, vec![FrameEffect::Noop])
             } else {
                 let contents = state.contents_while_dragging;
+                // An outline drag tracks the preview in `placement.current` while the frame stays put:
+                // a cancel must put the stored rect back, or the next drag starts from the abandoned
+                // preview. Only a drag that started and stayed floating left the frame untouched.
+                if !contents
+                    && state.placement.mode == PlacementMode::Floating
+                    && let InteractionSession::Move(m) = &state.session
+                    && m.start_placement.mode == PlacementMode::Floating
+                {
+                    state.placement.current = m.start_placement.rect;
+                    state.placement.floating_restore = m.start_placement.rect;
+                }
                 state.session.cancel();
                 let mut effects = vec![
                     FrameEffect::Ungrab,
