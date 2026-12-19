@@ -329,7 +329,7 @@ impl State {
     /// key reaches smithay, so the wake rule can exempt it.
     fn is_media_keycode(&mut self, keycode: smithay::input::keyboard::Keycode) -> bool {
         let raw = keycode.raw();
-        let slot = (raw as usize < MEDIA_KEY_CACHE_LEN).then_some(raw as usize);
+        let slot = ((raw as usize) < MEDIA_KEY_CACHE_LEN).then_some(raw as usize);
         if let Some(slot) = slot
             && let Some(cached) = MEDIA_KEY_CACHE.with(|cache| cache.get()[slot])
         {
