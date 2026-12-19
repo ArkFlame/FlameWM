@@ -713,10 +713,21 @@ impl Tab {
         self.entries.get(row)
     }
     /// Typeahead over the filtered listing: index of the first visible row, starting at `from` and
-    /// wrapping, whose name starts with `prefix` case-insensitively. Reads `visible()`, which is
-    /// backed by the cached match index, so a keystroke never re-tests the listing.
+    /// wrapping, whose name starts with `prefix` case-insensitively. Walks the cached match index in
+    /// place, so a keystroke never re-tests the listing and never collects its rows into a `Vec`
+    /// (one pointer per match, ~800 KB on a 100k-row folder).
     #[must_use] pub fn typeahead_match(&self,prefix:&str,from:usize) -> Option<usize> {
-        crate::view::typeahead_match_iter(self.visible().map(|entry|entry.name.as_str()),self.filtered_count(),prefix,from)
+        if self.search.is_empty() {
+            return crate::view::typeahead_match_entries(&self.entries,prefix,from);
+        }
+        self.with_matches(|rows| {
+            crate::view::typeahead_match_iter(
+                rows.iter().filter_map(|&row| self.entries.get(row)).map(|entry|entry.name.as_str()),
+                rows.len(),
+                prefix,
+                from,
+            )
+        })
     }
     /// Position of `path` among the filtered rows: one path lookup, then a binary search of the
     /// cached match index (ascending by construction), so a keystroke never walks the listing.
