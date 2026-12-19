@@ -124,11 +124,10 @@ impl Default for ResourceConflicts {
 impl ResourceConflicts {
     /// Refresh at startup and on owner, unit or hold changes; pass `None` on disconnection.
     pub fn refresh(&mut self, bus: ConflictBus, pump: Option<&BusPump>) {
-        for index in 0..self.probes.len() {
+        for (index, probe) in self.probes.iter_mut().enumerate() {
             if probe_bus(index) != bus {
                 continue;
             }
-            let probe = &mut self.probes[index];
             probe.observation = Observation::Unknown;
             if pump.is_none() {
                 probe.pending = None;

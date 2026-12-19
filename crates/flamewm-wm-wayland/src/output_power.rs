@@ -399,11 +399,10 @@ impl PowerRegistry {
             .filter(|(_, s)| s.target == PowerMode::Off && s.off_reason == Some(OffReason::Idle))
             .map(|(name, _)| name.clone())
             .collect();
-        let issued = self.request_all(&names, PowerMode::On, OffReason::Client);
         // Keep the flag set after issuing: if the wake apply fails, `finish_apply` restores the
         // idle-off state and the next input must retry it. The next input clears the flag when
         // no idle-off output remains.
-        issued
+        self.request_all(&names, PowerMode::On, OffReason::Client)
     }
 
     /// True when input would wake at least one output: some output is off because of idle. Same

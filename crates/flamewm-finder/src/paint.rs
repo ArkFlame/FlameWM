@@ -349,7 +349,7 @@ impl Finder {
         // Keys of the slots painted by this pass. They are committed after the index guard drops:
         // reading the previous keys while comparing needs no clone of the whole array.
         let mut changed: [Option<RowKey>; ROW_SLOTS] = std::array::from_fn(|_| None);
-        for slot in 0..ROW_SLOTS {
+        for (slot, changed_slot) in changed.iter_mut().enumerate() {
             let position = self.first + slot;
             let item = match &mode_items {
                 Some(items) => items.get(position).cloned(),
@@ -406,7 +406,7 @@ impl Finder {
                 }
             }
             if cacheable {
-                changed[slot] = Some(RowKey::from(next));
+                *changed_slot = Some(RowKey::from(next));
             }
         }
         drop(view);

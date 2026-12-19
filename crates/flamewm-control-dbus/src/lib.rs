@@ -141,8 +141,8 @@ impl ControlServer {
             if let Err(error) = result
                 && !message.get_no_reply()
                 && let Ok(name) = ErrorName::new(error_name(&error))
-                && let text = error_reply_text(&error)
             {
+                let text = error_reply_text(&error);
                 let _ = pump.send(message.error(&name, &text));
             }
             MessageDisposition::Handled

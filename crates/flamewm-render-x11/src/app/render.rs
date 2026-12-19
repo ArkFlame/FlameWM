@@ -367,7 +367,7 @@ impl X11App {
             && exact_damage.is_empty()
             && !force_full
             && base_valid
-            && !(self.window_backdrop_pixmap.is_some() && !backdrop_unchanged)
+            && (self.window_backdrop_pixmap.is_none() || backdrop_unchanged)
             && self.clip_stack.is_empty()
             && surface_backdrop_unchanged;
         let mut plan = if cache_skip {
