@@ -600,8 +600,8 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LIBRARIES, Need, bool_value, last_quoted, list_names, output_bounded, partition_dri_names,
-        required_sonames, runtime_dir_check, seatd_socket,
+        bool_value, last_quoted, list_names, output_bounded, partition_dri_names, required_sonames,
+        runtime_dir_check, seatd_socket,
     };
 
     /// The value reaches `bool_value` with the busctl type letter already stripped.
