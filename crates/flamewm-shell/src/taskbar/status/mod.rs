@@ -110,9 +110,12 @@ pub fn views(snapshot: &SystemSnapshot) -> StatusViews {
     // Media is the one intentional divergence: core shows it whenever the
     // backend is not `Unavailable`, while `media::project` additionally
     // requires `Available` + Playing/Paused (and gates its text on that), so
-    // the shell project overrides the core media view.
+    // the shell re-applies that rule to the core view. `apply` reuses the
+    // metadata the gated constructor already cloned from this same snapshot
+    // and clears it when hidden, instead of cloning it a second time per
+    // tray derivation only to drop the core copy.
     let mut views = StatusViews::from_snapshot_gated(snapshot);
-    views.media = media::project(snapshot);
+    views.media = media::apply(views.media, snapshot);
     views
 }
 
