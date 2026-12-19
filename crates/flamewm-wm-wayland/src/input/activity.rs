@@ -149,13 +149,13 @@ impl State {
         self.note_input_activity();
     }
 
-    /// Activity from one event that already counts. Continuous motion goes through the coalescer;
-    /// every other class notes at once. Call only for events that passed
-    /// [`counts_as_activity_event`].
-    pub(crate) fn note_input_event_activity<I: InputBackend>(&mut self, event: &InputEvent<I>) {
-        match activity_class(event) {
-            Some(class) if is_coalesced_motion(class) => self.note_relative_input_activity(),
-            _ => self.note_input_activity(),
+    /// Activity from an already-classified event. Continuous motion goes through the coalescer;
+    /// every other class notes at once. Call only once the class passed [`counts_as_activity`].
+    pub(crate) fn note_class_activity(&mut self, class: ActivityClass) {
+        if is_coalesced_motion(class) {
+            self.note_relative_input_activity();
+        } else {
+            self.note_input_activity();
         }
     }
 }

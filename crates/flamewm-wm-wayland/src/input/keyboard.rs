@@ -240,6 +240,18 @@ const MEDIA_KEYSYMS: [u32; 5] = [
     0x1008_ff13,
 ];
 
+/// Size of `MEDIA_KEY_CACHE`: xkb keycodes are evdev codes plus 8 and fit below 256.
+const MEDIA_KEY_CACHE_LEN: usize = 256;
+
+thread_local! {
+    /// Per-keycode result of `State::is_media_keycode`, filled on first sight. The XKB walk takes
+    /// the keyboard and xkb mutexes on every key event, so the boolean is remembered instead.
+    /// Keymap or group switches are not wired today; if one is added, clear this cache there,
+    /// because a layout change can change a keycode's keysyms.
+    static MEDIA_KEY_CACHE: std::cell::Cell<[Option<bool>; MEDIA_KEY_CACHE_LEN]> =
+        const { std::cell::Cell::new([None; MEDIA_KEY_CACHE_LEN]) };
+}
+
 /// Remembers a keycode whose press a shortcut or grab consumed, so its release is consumed too.
 fn record_swallowed(swallowed: &mut Vec<u32>, keycode: u32) {
     swallowed.push(keycode);
@@ -316,16 +328,31 @@ impl State {
     /// Whether the key's active-layout keysyms include an XF86 media or backlight key. Read before the
     /// key reaches smithay, so the wake rule can exempt it.
     fn is_media_keycode(&mut self, keycode: smithay::input::keyboard::Keycode) -> bool {
+        let raw = keycode.raw();
+        let slot = (raw as usize < MEDIA_KEY_CACHE_LEN).then_some(raw as usize);
+        if let Some(slot) = slot
+            && let Some(cached) = MEDIA_KEY_CACHE.with(|cache| cache.get()[slot])
+        {
+            return cached;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return false;
         };
-        keyboard.with_xkb_state(self, |context| {
+        let is_media = keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
             let layout = xkb.active_layout();
             xkb.raw_syms_for_key_in_layout(keycode, layout)
                 .iter()
                 .any(|sym| MEDIA_KEYSYMS.contains(&sym.raw()))
-        })
+        });
+        if let Some(slot) = slot {
+            MEDIA_KEY_CACHE.with(|cache| {
+                let mut table = cache.get();
+                table[slot] = Some(is_media);
+                cache.set(table);
+            });
+        }
+        is_media
     }
 
     /// Sink for a recognised touchpad swipe. The direction-to-action map belongs to the shortcut
@@ -367,8 +394,11 @@ impl State {
         // One shared activity call for every physical class that reaches here (keys, pointer
         // button/axis/absolute motion, touch, gesture, tablet). Relative motion enters through
         // drm/input.rs `handle_input` and calls `note_input_activity` there, so it is never counted twice.
-        if !is_media_key && super::activity::counts_as_activity_event(&event) {
-            self.note_input_event_activity(&event);
+        if !is_media_key
+            && let Some(class) = super::activity::activity_class(&event)
+            && super::activity::counts_as_activity(class)
+        {
+            self.note_class_activity(class);
         }
         if let Some(code) = swallowed_button {
             super::pointer::record_swallowed_button_press(code);
