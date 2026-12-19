@@ -102,7 +102,8 @@ impl State {
             self.focus_layer_on_press(press_focus.as_ref());
         }
         // A release that ends a compositor grab is not forwarded: the client never saw the press.
-        let ends_grab = !pressed && self.grab.is_some();
+        // A client-initiated grab forwarded the press, so its release is delivered below.
+        let ends_grab = !pressed && self.grab.is_some_and(|grab| !grab.client_owned());
         let mut consumed = ends_grab;
 
         if !pressed {
@@ -125,6 +126,7 @@ impl State {
                 anchor_den,
                 anchor_y,
                 titlebar,
+                ..
             }) = self.grab
             {
                 let time_ms = time;
@@ -181,6 +183,7 @@ impl State {
                 pointer,
                 start,
                 edge,
+                ..
             }) = self.grab
             {
                 // Resize grabs are not title clicks. Outline mode commits the final rectangle now,
@@ -220,13 +223,14 @@ impl State {
                 if let Some(managed) = self.model.get(id).cloned() {
                     consumed = true;
                     self.grab = Some(if button == BTN_LEFT {
-                        Grab::move_window(id, pointer_pos, &managed, false)
+                        Grab::move_window(id, pointer_pos, &managed, false, false)
                     } else {
                         Grab::Resize {
                             id,
                             pointer: pointer_pos,
                             start: managed.rect,
                             edge: ResizeEdge::quadrant(managed.rect, location.x, location.y),
+                            client_owned: false,
                         }
                     });
                 }
@@ -249,7 +253,7 @@ impl State {
                     self.refresh_dock_struts();
                     if let Some(managed) = self.model.get(id).cloned() {
                         consumed = true;
-                        self.grab = Some(Grab::move_window(id, pointer_pos, &managed, true));
+                        self.grab = Some(Grab::move_window(id, pointer_pos, &managed, true, false));
                     }
                 }
                 Some(Hit::Resize(id)) => {
@@ -266,6 +270,7 @@ impl State {
                             // pointer because the titlebar shift is constant.
                             start: rect,
                             edge: resize_edge_at(window.frame(), rect, location.x, location.y),
+                            client_owned: false,
                         });
                     }
                 }

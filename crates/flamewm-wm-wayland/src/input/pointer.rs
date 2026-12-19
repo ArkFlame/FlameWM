@@ -443,14 +443,20 @@ impl State {
         grab: Grab,
         location: Point<f64, Logical>,
     ) -> Option<Grab> {
-        let (id, pointer, titlebar) = match grab {
+        let (id, pointer, titlebar, client_owned) = match grab {
             Grab::Move {
                 id,
                 pointer,
                 titlebar,
+                client_owned,
                 ..
-            } => (id, pointer, titlebar),
-            Grab::Resize { id, pointer, .. } => (id, pointer, false),
+            } => (id, pointer, titlebar, client_owned),
+            Grab::Resize {
+                id,
+                pointer,
+                client_owned,
+                ..
+            } => (id, pointer, false, client_owned),
         };
         if self
             .model
@@ -471,12 +477,13 @@ impl State {
         self.request_paint();
         let managed = self.model.get(id)?;
         let rebased = match grab {
-            Grab::Move { .. } => Grab::move_window(id, pointer, managed, titlebar),
+            Grab::Move { .. } => Grab::move_window(id, pointer, managed, titlebar, client_owned),
             Grab::Resize { .. } => Grab::Resize {
                 id,
                 pointer,
                 start: managed.rect,
                 edge: ResizeEdge::quadrant(managed.rect, pointer.0, pointer.1),
+                client_owned,
             },
         };
         self.grab = Some(rebased);
@@ -496,7 +503,7 @@ impl State {
         let Some(grab) = self
             .model
             .get(id)
-            .map(|managed| Grab::move_window(id, (x, y), managed, true))
+            .map(|managed| Grab::move_window(id, (x, y), managed, true, false))
         else {
             return false;
         };
@@ -678,6 +685,7 @@ impl State {
                     pointer,
                     start,
                     edge,
+                    ..
                 } => {
                     let (dx, dy) = grab_delta(pointer, (location.x, location.y));
                     let rect = self.limit_resize(id, edge, start, edge.resized(start, dx, dy));

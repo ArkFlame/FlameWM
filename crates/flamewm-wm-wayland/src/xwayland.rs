@@ -2523,6 +2523,7 @@ impl XwmHandler for State {
                 (self.pointer.x, self.pointer.y),
                 &managed,
                 false,
+                true,
             ));
         }
     }
@@ -2540,6 +2541,7 @@ impl XwmHandler for State {
                 pointer: (self.pointer.x, self.pointer.y),
                 start: managed.rect,
                 edge: xwm_edge(edge),
+                client_owned: true,
             });
         }
     }

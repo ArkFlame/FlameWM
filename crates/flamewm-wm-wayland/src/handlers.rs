@@ -1107,6 +1107,7 @@ impl XdgShellHandler for State {
                 (self.pointer.x, self.pointer.y),
                 &managed,
                 false,
+                true,
             ));
         }
     }
@@ -1141,6 +1142,7 @@ impl XdgShellHandler for State {
                 pointer: (self.pointer.x, self.pointer.y),
                 start: managed.rect,
                 edge,
+                client_owned: true,
             });
         }
     }
@@ -1349,6 +1351,9 @@ impl State {
         let want_max = on;
         let is_max = current == Mode::Maximized;
         if want_max == is_max || current == Mode::Fullscreen {
+            // A state request is always answered: the client waits on the configure. Same rule as
+            // the fullscreen path (`answer_geometry_request`).
+            self.answer_geometry_request(id);
             return;
         }
         // Only a request that will move the window needs the current Dock reservations; the

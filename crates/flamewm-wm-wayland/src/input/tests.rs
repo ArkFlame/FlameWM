@@ -96,7 +96,7 @@ fn all_activated_move_origins_can_snap_and_restore_layout_geometry() {
             anchor_den,
             anchor_y,
             ..
-        } = Grab::move_window(1, start_pointer, &managed, false)
+        } = Grab::move_window(1, start_pointer, &managed, false, true)
         else {
             unreachable!()
         };
@@ -253,7 +253,7 @@ fn activated_fullscreen_move_snaps_using_saved_floating_geometry() {
         anchor_den,
         anchor_y,
         ..
-    } = Grab::move_window(1, start_pointer, &fullscreen, false)
+    } = Grab::move_window(1, start_pointer, &fullscreen, false, false)
     else {
         unreachable!()
     };

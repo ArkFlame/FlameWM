@@ -580,21 +580,32 @@ pub enum Grab {
         anchor_den: i32,
         anchor_y: i32,
         titlebar: bool,
+        client_owned: bool,
     },
     Resize {
         id: WindowId,
         pointer: (f64, f64),
         start: Rect,
         edge: ResizeEdge,
+        client_owned: bool,
     },
 }
 
 impl Grab {
+    /// True when the client asked for the drag (`xdg_toplevel.move`/`resize_request`): it saw the
+    /// press, so it must see the release. A compositor grab swallowed the press and both.
+    pub const fn client_owned(self) -> bool {
+        match self {
+            Self::Move { client_owned, .. } | Self::Resize { client_owned, .. } => client_owned,
+        }
+    }
+
     pub fn move_window(
         id: WindowId,
         pointer: (f64, f64),
         managed: &Managed,
         titlebar: bool,
+        client_owned: bool,
     ) -> Self {
         let frame = managed.frame();
         let anchor_num = (pointer.0.round() as i32)
@@ -613,6 +624,7 @@ impl Grab {
             anchor_den: frame.w.max(1),
             anchor_y,
             titlebar,
+            client_owned,
         }
     }
 }
