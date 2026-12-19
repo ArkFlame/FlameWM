@@ -145,3 +145,24 @@ feature build were not run on the host in this pass, so the gate is incomplete.
   The container toolchain is not the repo gate, so that run proves nothing either way.
 A clean gate needs nightly with `libseat-dev` and `libsystemd-dev` installed on the host, plus a decision on the
 no-`drm` dead code (gate it behind the feature or lint the workspace with the feature on).
+
+## Update: antiX 26.1 i386 (32-bit) guest (QEMU/KVM, virtio-vga, runit + seatd, kernel 5.10 686-smp)
+
+Built natively: `i386/debian:bookworm` container with an i686 Rust 1.89 toolchain, `cargo build --release --workspace
+--features flamewm-wm-wayland/drm` exits 0 (22 flamewm binaries, ELF 32-bit). It first failed with 56 type errors in
+`flamewm-render-x11` (Xlib ids are `c_ulong`, 32-bit on i686); fixed in e5c592d62 and verified on x86_64 (clippy and 631 tests).
+The old claim "i686 works" came from a cross-build; this one is a native build plus a booted guest.
+
+Guest results (evidence in `antix-lab/evidence/i386-*`):
+- `uname -m` i686, `getconf LONG_BIT` 32, PID 1 runit, seatd present, no loginctl/systemctl.
+- `flamewm-wayland --probe`: PASS (after `apt install xwayland`; `[ok] seatd seat`).
+- X11 session: PASS. Panel, Explorer and Settings drew; the X11 lock covered the screen, a wrong password gave
+  "Authentication failed", the right one returned to the same windows.
+- Native Wayland on seatd: starts and draws (frames presented on card0, Explorer and Settings visible), but the VT
+  round trip FAILS: after Ctrl+Alt+F2 the compositor logs `render gate closed detail=session-paused`; after returning to
+  tty7 there is no `session_resumed`, and the screen stays black (reproduced twice, F2 and F3). The x64 guest resumed fine
+  with the same steps. The i386 log also shows `stage=drm status=fail detail=render_retry_exhausted` at t=16 s, and
+  a software renderer (llvmpipe), which the x64 run also used. Cause not found.
+
+Gate: the 32-bit guest fails the native Wayland check, so antiX 32-bit stays out of the README. The x64 entry is still
+blocked by the Wayland lock.
