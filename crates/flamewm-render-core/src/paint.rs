@@ -374,9 +374,7 @@ pub fn clamp_radius_px(width: u32, height: u32, radius: u32) -> u32 {
 /// Surface-shape pixels for an X Shape bounding mask: (width, height, radius)
 /// clamped so the radius never exceeds half the smallest side.
 pub fn surface_shape_pixels(width: u32, height: u32, radius: f32) -> (u32, u32, u32) {
-    let clamped = (radius.round().max(0.0) as u32)
-        .min(width / 2)
-        .min(height / 2);
+    let clamped = clamp_radius_px(width, height, radius.round().max(0.0) as u32);
     (width.max(1), height.max(1), clamped)
 }
 
