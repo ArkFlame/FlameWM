@@ -181,10 +181,9 @@ fn entries(user: &Path) -> BTreeMap<String, (PathBuf, bool)> {
             if path
                 .extension()
                 .is_some_and(|extension| extension == "desktop")
+                && let Some(id) = path.file_name()
             {
-                if let Some(id) = path.file_name() {
-                    result.insert(id.to_string_lossy().into_owned(), (path, is_user));
-                }
+                result.insert(id.to_string_lossy().into_owned(), (path, is_user));
             }
         }
     }
@@ -202,8 +201,7 @@ pub(crate) fn run(home: &Path) {
         return;
     }
     let user_dir = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"))
+        .map_or_else(|| home.join(".config"), PathBuf::from)
         .join("autostart");
     let desktops = env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_else(|_| "FlameWM".to_owned())
