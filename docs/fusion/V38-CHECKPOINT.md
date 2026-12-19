@@ -122,3 +122,13 @@ Every failure I inspected is the container, not product code:
 Not inspected: `flamewm-explorer` (progress), `flamewm-integrations-linux` (backlight, pulse_stress), `flamewm-shell --lib`.
 A valid gate needs a container with those tools, a writable source copy that includes the generated assets,
 or the host run. Clippy `-D warnings` and the DRM build were not repeated here.
+
+### Host workspace tests (`cargo test --workspace --no-fail-fast`, 2 jobs, 2 test threads, HEAD 0779c36a5)
+
+188 test binaries passed; 2 tests failed in the full run:
+- `flamewm-integrations-linux realtime::tests::children_get_reset_priority_not_the_shells` (priority read back `(0, 200)`, expected `(5, 200)`);
+- `flamewm-terminal pty::tests::closing_hangs_up_a_shell_that_saves_state...` (HUP trap shell did not exit in time).
+Both pass when rerun alone (terminal test twice, realtime test once), so they are load or ordering sensitive.
+The realtime test changes process-wide priority state, which another test in the same binary can race with;
+this is a suspicion, not a verified cause. They stay listed as open flakes, not fixed. Clippy, doc tests and the DRM
+feature build were not run on the host in this pass, so the gate is incomplete.
