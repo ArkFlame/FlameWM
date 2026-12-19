@@ -10,6 +10,7 @@
  * Usage:
  *   xinject_drag move <x> <y>
  *   xinject_drag click <x> <y> <button>
+ *   xinject_drag down <x> <y> / xinject_drag up   (hold / release button 1)
  *   xinject_drag key <keysym>
  *   xinject_drag focus <window-id>
  *   xinject_drag drag <x0> <y0> <x1> <y1> <steps> <delay_ms>
@@ -118,6 +119,7 @@ int main(int argc, char **argv) {
         usleep(50000);
         XTestFakeButtonEvent(display, (unsigned)b, False, CurrentTime); XSync(display, False);
         fprintf(stderr, "XTEST click display=%s button=%d at=%d,%d\n", DisplayString(display), b, x, y);
+} else if (!strcmp(argv[1], "down") && argc == 4) { /* press button 1 at x y and leave it held */ XTestFakeMotionEvent(display, screen, atoi(argv[2]), atoi(argv[3]), CurrentTime); XSync(display, False); usleep(100000); XTestFakeButtonEvent(display, 1, True, CurrentTime); } else if (!strcmp(argv[1], "up") && argc == 2) { /* release button 1 */ XTestFakeButtonEvent(display, 1, False, CurrentTime);
     } else if (!strcmp(argv[1], "move") && argc == 4) {
         XTestFakeMotionEvent(display, screen, atoi(argv[2]), atoi(argv[3]), CurrentTime);
     } else if (!strcmp(argv[1], "key") && argc == 3) {

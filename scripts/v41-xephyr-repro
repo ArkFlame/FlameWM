@@ -92,11 +92,31 @@ read -r X Y W H < <(geom); echo "[before] frame abs x=$X y=$Y w=$W h=$H" | tee -
 PX=$((X + W / 2)); PY=$((Y + HY))
 echo "[drag] press=($PX,$PY) delta=($DX,$DY)" | tee -a "$R/logs/trace.txt"
 "$XINJECT" move "$PX" "$PY"
+if [[ "${V41_MODE:-move}" == cancel ]]; then # hold a title drag, press Escape, release, then drag again
+  "$XINJECT" down "$PX" "$PY"
+  for s in 1 2 3 4; do "$XINJECT" move "$((PX + DX * s / 4))" "$((PY + DY * s / 4))"; read -r -t 0.15 <> <(:) || true; done
+  shot 2-during-drag; read -r X2 Y2 W2 H2 < <(geom); echo "[during-drag] frame abs x=$X2 y=$Y2" | tee -a "$R/logs/trace.txt"
+  "$XINJECT" key Escape; read -r -t 0.4 <> <(:) || true; shot 3-after-escape
+  "$XINJECT" up; read -r -t 0.4 <> <(:) || true; shot 4-after-release
+  read -r X3 Y3 W3 H3 < <(geom); echo "[after-cancel] frame abs x=$X3 y=$Y3 (start $X,$Y)" | tee -a "$R/logs/trace.txt"
+  "$XINJECT" drag "$PX" "$PY" "$((PX + 60))" "$((PY + 40))" 6 20 || true
+  read -r X4 Y4 W4 H4 < <(geom); echo "[next-drag] frame abs x=$X4 y=$Y4 (expect $((X + 60)),$((Y + 40)))" | tee -a "$R/logs/trace.txt"
+  exit 0
+fi
+if [[ "${V41_MODE:-move}" == snaprestore ]]; then # drag to the top edge (maximize on release), then restore via titlebar double-click
+  "$XINJECT" drag "$PX" "$PY" "$PX" 1 12 20 || true; read -r -t 0.8 <> <(:) || true; shot 2-after-edge-drop
+  read -r X2 Y2 W2 H2 < <(geom); echo "[after-edge-drop] frame abs x=$X2 y=$Y2 w=$W2 h=$H2" | tee -a "$R/logs/trace.txt"
+  "$XINJECT" click "$((X2 + W2 / 2))" "$((Y2 + HY))" 1; "$XINJECT" click "$((X2 + W2 / 2))" "$((Y2 + HY))" 1; read -r -t 1 <> <(:) || true; shot 3-after-restore
+  read -r X3 Y3 W3 H3 < <(geom); echo "[after-restore] frame abs x=$X3 y=$Y3 w=$W3 h=$H3 (before $X,$Y,$W,$H)" | tee -a "$R/logs/trace.txt"
+  exit 0
+fi
 if [[ "${V41_MODE:-move}" == resize ]]; then # bottom-right corner (inside the frame edge) resize, then shrink
-  CX=$((X + W - 3)); CY=$((Y + H - 3))
+  CX=$((X + W - ${V41_INSET:-3})); CY=$((Y + H - ${V41_INSET:-3}))
+  "$XINJECT" move "$CX" "$CY"; read -r -t 0.5 <> <(:) || true
   "$XINJECT" drag "$CX" "$CY" "$((CX + DX))" "$((CY + DY))" 10 15 || true; shot 2-after-resize
   read -r X2 Y2 W2 H2 < <(geom); echo "[after-resize] frame abs x=$X2 y=$Y2 w=$W2 h=$H2 (grew dw=$((W2 - W)) dh=$((H2 - H)))" | tee -a "$R/logs/trace.txt"
-  CX=$((X2 + W2 - 3)); CY=$((Y2 + H2 - 3))
+  CX=$((X2 + W2 - ${V41_INSET:-3})); CY=$((Y2 + H2 - ${V41_INSET:-3}))
+  "$XINJECT" move "$CX" "$CY"; read -r -t 0.5 <> <(:) || true
   "$XINJECT" drag "$CX" "$CY" "$((CX - DX))" "$((CY - DY))" 10 15 || true; shot 3-after-shrink
   read -r X3 Y3 W3 H3 < <(geom); echo "[after-shrink] frame abs x=$X3 y=$Y3 w=$W3 h=$H3" | tee -a "$R/logs/trace.txt"
   exit 0
