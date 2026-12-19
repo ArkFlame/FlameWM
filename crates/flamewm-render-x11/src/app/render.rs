@@ -703,11 +703,10 @@ impl X11App {
                 // and with empty strips it can still send the frame to Full on size or draw cost.
                 // Submit the exact strips when measured, else the planner's own bounded damage
                 // region, which is exactly the changed bounds the diff proved.
-                DamagePaintPlan::Regions(if strips.is_empty() {
-                    vec![region]
-                } else {
-                    strips
-                })
+                if strips.is_empty() {
+                    strips.push(region);
+                }
+                DamagePaintPlan::Regions(strips)
             } else if tile_exact {
                 plan_exact_strip_paint(
                     region,
