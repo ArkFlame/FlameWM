@@ -86,13 +86,38 @@ pub(crate) fn assign_layers(document: &mut impl UiDocumentAccess) -> Result<(), 
     document.layer("widget-config", UiLayer::Popover)
 }
 
+/// Appends `suffix` to `line` in a fixed stack buffer. The clock sync calls `set_alignment` every
+/// second, so a line id that fits 64 bytes allocates nothing; a longer one is `None` and the
+/// caller falls back to `format!`.
+fn line_id<'a>(line: &str, suffix: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let end = line.len() + suffix.len();
+    let dst = buf.get_mut(..end)?;
+    dst[..line.len()].copy_from_slice(line.as_bytes());
+    dst[line.len()..].copy_from_slice(suffix.as_bytes());
+    // Both halves are `&str`, so their concatenation is valid UTF-8.
+    std::str::from_utf8(dst).ok()
+}
+
+fn set_line_visible(
+    document: &mut impl UiDocumentAccess,
+    line: &str,
+    suffix: &str,
+    visible: bool,
+) -> Result<(), String> {
+    let mut buf = [0u8; 64];
+    match line_id(line, suffix, &mut buf) {
+        Some(id) => document.visible(id, visible),
+        None => document.visible(&format!("{line}{suffix}"), visible),
+    }
+}
+
 pub(super) fn set_alignment(
     document: &mut impl UiDocumentAccess,
     line: &str,
     align: TextAlign,
 ) -> Result<(), String> {
-    document.visible(&format!("{line}-lead"), align != TextAlign::Left)?;
-    document.visible(&format!("{line}-trail"), align != TextAlign::Right)
+    set_line_visible(document, line, "-lead", align != TextAlign::Left)?;
+    set_line_visible(document, line, "-trail", align != TextAlign::Right)
 }
 
 pub(super) fn widget_placeholders(state: &DesktopState, time: WallTime) -> Placeholders {
