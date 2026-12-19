@@ -902,14 +902,19 @@ impl X11App {
         let picture =
             u64::from(alpha_mode == SurfaceAlphaMode::CompositedArgb32 && xrender.is_some());
         let mut surface = NativeSurfaceTarget::create_plan(
-            window,
+            u64::from(window),
             visual as u64,
             depth as u32,
             alpha_mode,
             GeometryCommit::new(width, height).map_err(|e| presenter_error(&e))?,
         );
         surface
-            .bind_handles(colormap, backbuffer, gc as u64, picture)
+            .bind_handles(
+                u64::from(colormap),
+                u64::from(backbuffer),
+                gc as u64,
+                picture,
+            )
             .map_err(|e| presenter_error(&e))?;
         // XRender backend owns the live destination picture; the plan records
         // presence (1) only when composited + xrender is live.

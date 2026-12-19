@@ -1191,7 +1191,8 @@ impl X11App {
                         && client.format == 32
                         // SAFETY: XClientMessageEvent format 32 selects the initialized long data
                         // representation used by the WM_DELETE protocol.
-                        && unsafe { client.data.l[0] } as u64 == self.wm_delete
+                        && u64::try_from(unsafe { client.data.l[0] }).unwrap_or(0)
+                            == u64::from(self.wm_delete)
                     {
                         self.close_requested = true;
                     }

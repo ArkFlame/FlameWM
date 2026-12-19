@@ -175,7 +175,7 @@ pub fn capture_window(display: *mut Display, window: Window) -> Result<CapturedI
     }
     let (width, height) = window_size(display, window)?;
     check_capture_size(width, height)?;
-    match capture_drawable_rect(display, window, (0, 0, width, height)) {
+    match capture_drawable_rect(display, u64::from(window), (0, 0, width, height)) {
         Ok(BackdropCapture {
             width,
             height,
@@ -226,7 +226,7 @@ fn capture_clipped(
         width: cw,
         height: ch,
         pixels,
-    } = capture_drawable_rect(display, window, (vx, vy, vw, vh)).ok()?;
+    } = capture_drawable_rect(display, u64::from(window), (vx, vy, vw, vh)).ok()?;
     embed_subrect_argb(width, height, (vx as u32, vy as u32), (cw, ch), &pixels)
 }
 

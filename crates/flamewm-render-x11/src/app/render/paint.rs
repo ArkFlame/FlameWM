@@ -90,7 +90,13 @@ impl X11App {
                     // SAFETY: the app's display and colormap are initialized for this draw.
                     let pixel = unsafe { self.pixel(*color)? };
                     // SAFETY: display and GC are valid X11 resources owned by this app.
-                    unsafe { XSetForeground(self.display, self.gc, pixel) };
+                    unsafe {
+                        XSetForeground(
+                            self.display,
+                            self.gc,
+                            c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
+                        )
+                    };
                     // SAFETY: the app's display, GC, and backbuffer are valid for this draw.
                     unsafe { self.fill_rounded_rect(rect, radius) };
                 }
@@ -144,7 +150,13 @@ impl X11App {
                     // SAFETY: the app's display and colormap are initialized for this draw.
                     let pixel = unsafe { self.pixel(*color)? };
                     // SAFETY: display and GC are valid X11 resources owned by this app.
-                    unsafe { XSetForeground(self.display, self.gc, pixel) };
+                    unsafe {
+                        XSetForeground(
+                            self.display,
+                            self.gc,
+                            c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
+                        )
+                    };
                     let repeats = width.round().clamp(1.0, 8.0) as i32;
                     for inset in 0..repeats {
                         // SAFETY: the app's display, GC, and backbuffer are valid for this draw.
@@ -425,7 +437,13 @@ impl X11App {
                     // SAFETY: the app's display and colormap are initialized for this draw.
                     let pixel = unsafe { self.pixel(*color)? };
                     // SAFETY: display and GC are valid X11 resources owned by this app.
-                    unsafe { XSetForeground(self.display, self.gc, pixel) };
+                    unsafe {
+                        XSetForeground(
+                            self.display,
+                            self.gc,
+                            c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
+                        )
+                    };
                     // SAFETY: font pointers are loaded and retained by X11App for its lifetime.
                     if let Some(font) = unsafe { self.font_for_size(size) } {
                         // SAFETY: display and GC are valid X11 resources owned by this app.

@@ -724,7 +724,7 @@ impl X11App {
             opacity,
         };
         let Ok(capture) =
-            crate::backdrop::capture_drawable_rect(self.display, self.backbuffer, clip)
+            crate::backdrop::capture_drawable_rect(self.display, u64::from(self.backbuffer), clip)
         else {
             return Ok(());
         };

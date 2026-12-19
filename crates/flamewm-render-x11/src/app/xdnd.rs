@@ -460,7 +460,7 @@ impl X11App {
         let source = data[0] as u64;
         let kind = client.message_type;
         if kind == atoms.enter {
-            let enter = protocol::decode_enter([data[0], data[1], data[2], data[3], data[4]]);
+            let enter = protocol::decode_enter(data.map(i64::from));
             // SAFETY: the source window is named by the message; reads are guarded by Xlib errors.
             let offered = if enter.more_types {
                 unsafe { read_atoms(self.display, enter.source as Window, atoms.type_list) }
@@ -479,7 +479,7 @@ impl X11App {
             }
             Ok(true)
         } else if kind == atoms.position {
-            let (root_x, root_y) = protocol::unpack_position(data[2]);
+            let (root_x, root_y) = protocol::unpack_position(i64::from(data[2]));
             // SAFETY: display and window are this app's live resources.
             let (x, y) = unsafe { self.root_to_window(root_x, root_y) };
             let Some(state) = self.xdnd.as_mut() else {
@@ -982,7 +982,7 @@ impl X11App {
                 KEY_PRESS => {
                     // SAFETY: the discriminator selects XKeyEvent.
                     let mut key = unsafe { event.xkey };
-                    if unsafe { XLookupKeysym(&mut key, 0) } == XK_ESCAPE {
+                    if u64::from(unsafe { XLookupKeysym(&mut key, 0) }) == XK_ESCAPE {
                         if let Some((w, _)) = target {
                             unsafe { send_client(display, w, atoms.leave, window, [0; 4]) };
                         }

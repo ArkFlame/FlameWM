@@ -190,7 +190,8 @@ impl SurfaceController {
             return None;
         }
         // The controller owns a live display and the rect is fully inside the root.
-        crate::backdrop::capture_drawable_rect(self.display, self.root_window(), rect).ok()
+        crate::backdrop::capture_drawable_rect(self.display, u64::from(self.root_window()), rect)
+            .ok()
     }
 
     /// Scene under the popup, blurred like the desktop layer: the live composition of the redirected

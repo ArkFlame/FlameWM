@@ -125,12 +125,12 @@ impl X11App {
             .map_or(0, |last| last.wrapping_add(1));
         let atom = unsafe { self.desktop_frame_atom() };
         let data: [std::os::raw::c_long; 6] = [
-            self.backbuffer as std::os::raw::c_long,
-            std::os::raw::c_long::from(x as u32),
-            std::os::raw::c_long::from(y as u32),
-            std::os::raw::c_long::from(self.width),
-            std::os::raw::c_long::from(self.height),
-            std::os::raw::c_long::from(serial),
+            std::os::raw::c_long::try_from(self.backbuffer).unwrap_or(std::os::raw::c_long::MAX),
+            std::os::raw::c_long::from(x),
+            std::os::raw::c_long::from(y),
+            std::os::raw::c_long::try_from(self.width).unwrap_or(std::os::raw::c_long::MAX),
+            std::os::raw::c_long::try_from(self.height).unwrap_or(std::os::raw::c_long::MAX),
+            std::os::raw::c_long::try_from(serial).unwrap_or(std::os::raw::c_long::MAX),
         ];
         // SAFETY: six 32-bit property units, matching format 32 (c_long items).
         unsafe {

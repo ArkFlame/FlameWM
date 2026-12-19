@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::os::raw::c_ulong;
 use std::ptr;
 
 thread_local! {
@@ -579,7 +580,13 @@ impl ExternalDrawableTarget {
                 pixel
             }
         };
-        unsafe { XSetForeground(display, gc, pixel) };
+        unsafe {
+            XSetForeground(
+                display,
+                gc,
+                c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
+            )
+        };
         unsafe {
             XFillRectangle(
                 display,
@@ -901,7 +908,13 @@ impl<'a> NativeDrawableRenderer<'a> {
             return Err("external draw_text requires a live backbuffer".to_string());
         }
         let pixel = unsafe { self.app.pixel_pub(color)? };
-        unsafe { XSetForeground(self.app.display, self.app.gc, pixel) };
+        unsafe {
+            XSetForeground(
+                self.app.display,
+                self.app.gc,
+                c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
+            )
+        };
         if let Some(font) = unsafe { self.app.font_for_size_pub(size) } {
             unsafe { XSetFont(self.app.display, self.app.gc, font) };
         }

@@ -519,23 +519,23 @@ pub const MOD4_MASK: c_uint = 1 << 6;
 #[cfg(test)]
 pub const MOD5_MASK: c_uint = 1 << 7;
 
-pub const XK_BACK_SPACE: c_ulong = 0xff08;
-pub const XK_DELETE: c_ulong = 0xffff;
-pub const XK_TAB: c_ulong = 0xff09;
-pub const XK_SPACE: c_ulong = 0x0020;
-pub const XK_RETURN: c_ulong = 0xff0d;
-pub const XK_ESCAPE: c_ulong = 0xff1b;
-pub const XK_LEFT: c_ulong = 0xff51;
-pub const XK_UP: c_ulong = 0xff52;
-pub const XK_RIGHT: c_ulong = 0xff53;
-pub const XK_DOWN: c_ulong = 0xff54;
-pub const XK_PAGE_UP: c_ulong = 0xff55;
-pub const XK_PAGE_DOWN: c_ulong = 0xff56;
-pub const XK_HOME: c_ulong = 0xff50;
-pub const XK_END: c_ulong = 0xff57;
-pub const XK_ISO_LEFT_TAB: c_ulong = 0xfe20;
-pub const XK_SUPER_L: c_ulong = 0xffeb;
-pub const XK_SUPER_R: c_ulong = 0xffec;
+pub const XK_BACK_SPACE: u64 = 0xff08;
+pub const XK_DELETE: u64 = 0xffff;
+pub const XK_TAB: u64 = 0xff09;
+pub const XK_SPACE: u64 = 0x0020;
+pub const XK_RETURN: u64 = 0xff0d;
+pub const XK_ESCAPE: u64 = 0xff1b;
+pub const XK_LEFT: u64 = 0xff51;
+pub const XK_UP: u64 = 0xff52;
+pub const XK_RIGHT: u64 = 0xff53;
+pub const XK_DOWN: u64 = 0xff54;
+pub const XK_PAGE_UP: u64 = 0xff55;
+pub const XK_PAGE_DOWN: u64 = 0xff56;
+pub const XK_HOME: u64 = 0xff50;
+pub const XK_END: u64 = 0xff57;
+pub const XK_ISO_LEFT_TAB: u64 = 0xfe20;
+pub const XK_SUPER_L: u64 = 0xffeb;
+pub const XK_SUPER_R: u64 = 0xffec;
 
 // Xcursor client-library theme/size applicators. Resolved dynamically by
 // native/cursor.rs via `DynamicLibrary`; declared here so the facade has one

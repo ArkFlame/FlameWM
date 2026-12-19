@@ -454,6 +454,8 @@ impl ExternalDecorationRenderer {
         if self.display.is_null() {
             return Err("capture: renderer has no display".to_string());
         }
+        let window =
+            crate::xlib::Window::try_from(window).map_err(|_| "capture: window id out of range")?;
         capture_window(self.display, window)
     }
 

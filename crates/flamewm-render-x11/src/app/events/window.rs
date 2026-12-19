@@ -306,7 +306,7 @@ impl X11App {
         self.backbuffer_cap = capacity;
         refresh_backbuffer_gauge(replacement_bytes as u64);
         if let Some(surface) = self.surface.as_mut() {
-            surface.pixmap = replacement;
+            surface.pixmap = u64::from(replacement);
         }
         if previous != 0 {
             // Keep the old backbuffer alive until the replacement is

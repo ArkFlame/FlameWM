@@ -1,4 +1,10 @@
-#![allow(clippy::unnecessary_cast)]
+// Xlib ids are `c_ulong`: 32-bit on i686, 64-bit on x86_64. Widening conversions are identities on
+// x86_64 and required on i686, so both lints would fire on one target or the other.
+#![allow(
+    clippy::unnecessary_cast,
+    clippy::useless_conversion,
+    clippy::unnecessary_fallible_conversions
+)]
 
 mod accel;
 mod lamp;
