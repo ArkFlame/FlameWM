@@ -36,7 +36,7 @@ for n in $(seq 97 119); do
 done
 [[ -n "$NESTED" ]] || { echo "no free display :97-:119" >&2; exit 1; }
 if [[ "${V41_SERVER:-xephyr}" == xvfb ]]; then
-    Xvfb "$NESTED" -screen 0 "${V41_SCREEN:-1280x800}x24" +extension COMPOSITE -ac -nolisten tcp >"$R/logs/xephyr.log" 2>&1 &
+    Xvfb "$NESTED" -screen 0 "${V41_SCREEN:-1280x800}x${V41_DEPTH:-24}" +extension COMPOSITE -ac -nolisten tcp >"$R/logs/xephyr.log" 2>&1 &
 else
     DISPLAY="$HOST_DISPLAY" XAUTHORITY="$HOST_AUTH" Xephyr "$NESTED" -screen "${V41_SCREEN:-1280x800}" -dpi 96 -ac -br -noreset \
         -nolisten tcp -extension GLX -dumb -sw-cursor >"$R/logs/xephyr.log" 2>&1 &
@@ -92,6 +92,15 @@ read -r X Y W H < <(geom); echo "[before] frame abs x=$X y=$Y w=$W h=$H" | tee -
 PX=$((X + W / 2)); PY=$((Y + HY))
 echo "[drag] press=($PX,$PY) delta=($DX,$DY)" | tee -a "$R/logs/trace.txt"
 "$XINJECT" move "$PX" "$PY"
+if [[ "${V41_MODE:-move}" == resize ]]; then # bottom-right corner (inside the frame edge) resize, then shrink
+  CX=$((X + W - 3)); CY=$((Y + H - 3))
+  "$XINJECT" drag "$CX" "$CY" "$((CX + DX))" "$((CY + DY))" 10 15 || true; shot 2-after-resize
+  read -r X2 Y2 W2 H2 < <(geom); echo "[after-resize] frame abs x=$X2 y=$Y2 w=$W2 h=$H2 (grew dw=$((W2 - W)) dh=$((H2 - H)))" | tee -a "$R/logs/trace.txt"
+  CX=$((X2 + W2 - 3)); CY=$((Y2 + H2 - 3))
+  "$XINJECT" drag "$CX" "$CY" "$((CX - DX))" "$((CY - DY))" 10 15 || true; shot 3-after-shrink
+  read -r X3 Y3 W3 H3 < <(geom); echo "[after-shrink] frame abs x=$X3 y=$Y3 w=$W3 h=$H3" | tee -a "$R/logs/trace.txt"
+  exit 0
+fi
 # drag in two phases so we can capture the mid-drag frame: press+move, hold, then release.
 "$XINJECT" drag "$PX" "$PY" "$((PX + DX / 2))" "$((PY + DY / 2))" 8 15 || true
 shot 1-after-half-drag
