@@ -141,13 +141,6 @@ canonical_target = "crates/flamewm-lock/src/x11.rs"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-remote-fs/src/client.rs"
-capability = "j11-g08-prefixed-env"
-reason = "The remote filesystem client names its per-user fallback runtime directory from USER, the standard login name; the guard only admits FLAMEWM_, XDG_ and similar prefixes."
-canonical_target = "crates/flamewm-remote-fs/src/client.rs"
-remove_by = "0.3.0"
-
-[[exception]]
 path = "crates/flamewm-screenshot/Cargo.toml"
 capability = "x11rb-dependency"
 reason = "The screenshot binary is an X client (RandR/XFixes capture plus an override-redirect selection window) built directly on x11rb."
@@ -573,4 +566,11 @@ path = "crates/flamewm-settings/src/app_impl_2.rs"
 capability = "renderer-symbol"
 reason = "`document.set_focus_node` is the typed `UiDocumentAccess` focus API on the settings document parameter, not a `RuntimeDocument` mutation; the regex matches the method prefix only."
 canonical_target = "crates/flamewm-settings/src/app_impl_2.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-wm-wayland/src/probe.rs"
+capability = "j11-g08-prefixed-env"
+reason = "The startup probe reports the seat/session environment: `XDG_SESSION_ID`, `SEATD_SOCK` and `PATH`, which libseat and logind define."
+canonical_target = "crates/flamewm-wm-wayland/src/probe.rs"
 remove_by = "0.3.0"
