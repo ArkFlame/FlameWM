@@ -60,6 +60,29 @@ pub(crate) fn handle_desktop_key(
             None => Ok(()),
         };
     }
+    // Enter opens every selected item exactly like a double-click does. It only applies while the
+    // desktop has keyboard focus, and never while an editor, menu or delete confirmation owns Enter.
+    if key.phase == UiKeyPhase::Press
+        && matches!(key.key.as_str(), "Return" | "KP_Enter")
+        && key.modifiers.is_empty()
+        && state.rename.is_none()
+        && state.menu.is_none()
+        && state.pending_delete.is_none()
+        && !sticky::is_editing(state)
+        && !state.widgets.is_editing()
+    {
+        let indices: Vec<usize> = state
+            .model
+            .items()
+            .enumerate()
+            .filter(|(_, item)| state.selection.selected().contains(&item.id))
+            .map(|(index, _)| index)
+            .collect();
+        for index in indices {
+            open_item(state, index)?;
+        }
+        return Ok(());
+    }
     // Escape clears the desktop selection when nothing else is editing.
     if key.phase == UiKeyPhase::Press
         && key.key == "Escape"

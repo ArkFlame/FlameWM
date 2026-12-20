@@ -1,3 +1,7 @@
+## 0.2.52 — Enter opens the selected desktop items
+
+With the desktop focused, Enter opens every selected icon, file, folder or launcher exactly like a double-click.
+
 ## 0.2.51 — idle-CPU reduction
 
 Background CPU reduction across shell, compositor, render, services and session startup:
