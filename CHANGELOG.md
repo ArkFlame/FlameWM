@@ -1,3 +1,11 @@
+## 0.2.55 — volume OSD only for real changes
+
+A volume or mute request that asks for the value the endpoint already holds (before == after) is
+now dropped in `SystemService::perform_action`, so periodic same-value writes no longer reach
+PulseAudio, no longer trigger a refresh, and never show the volume OSD. A fresh pending media-key
+target disables the shortcut because the published level is stale while a write is in flight.
+The OSD already ignores equal readings; this stops the request loop at its source.
+
 ## 0.2.54 — native DRM first-frame startup (HP Pavilion dv6000 report)
 
 Report: `flamewm-wayland` exited with `no_first_queue` (queued=0 presented=0 crtc=none) after ~9 s while

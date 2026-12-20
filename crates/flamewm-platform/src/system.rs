@@ -374,6 +374,12 @@ impl SystemService {
             }
             _ => {}
         }
+        // A volume or mute request that asks for what the endpoint already holds changes nothing:
+        // writing it would only make PulseAudio emit a refresh that wakes the shell and the volume
+        // OSD for a level that did not move. Periodic same-value writes stop here.
+        if self.audio_write_is_noop(&action, Instant::now()) {
+            return Ok(());
+        }
         // Resolve the handler before copying the snapshot: the copy deep-clones every
         // String and Vec in the state, so it must not run when no provider can consume it.
         let Some(handler) = self.action_handler.as_mut() else {
@@ -383,6 +389,45 @@ impl SystemService {
             ));
         };
         handler(action, self.snapshot.clone())
+    }
+
+    /// True when `action` is a volume or mute write whose value equals the published level of its
+    /// target. A fresh pending media-key target means a write is still in flight, so the published
+    /// level is stale and nothing is treated as a no-op then. An unknown target is never a no-op:
+    /// the provider reports it.
+    fn audio_write_is_noop(&self, action: &SystemAction, now: Instant) -> bool {
+        if self
+            .pending_audio
+            .is_some_and(|pending| pending.is_fresh(now))
+        {
+            return false;
+        }
+        let (target, volume, muted) = match action {
+            SystemAction::SetVolume(action) => (action.target, Some(action.percent), None),
+            SystemAction::SetMute(action) => (action.target, None, Some(action.muted)),
+            _ => return false,
+        };
+        let audio = &self.snapshot.audio;
+        let (held_volume, held_muted) = match target {
+            AudioTarget::Endpoint { id, kind } => {
+                match audio
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.id == id && endpoint.kind == kind)
+                {
+                    Some(endpoint) => (endpoint.volume_percent, endpoint.muted),
+                    None => return false,
+                }
+            }
+            AudioTarget::Stream { id } => {
+                match audio.streams.iter().find(|stream| stream.id == id) {
+                    Some(stream) => (stream.volume_percent, stream.muted),
+                    None => return false,
+                }
+            }
+        };
+        volume.is_none_or(|percent| percent == held_volume)
+            && muted.is_none_or(|requested| requested == held_muted)
     }
 
     /// Applies a media key to the default output sink through `perform_action`,
@@ -1025,6 +1070,50 @@ mod media_key_tests {
     }
 
     #[test]
+    fn same_value_volume_and_mute_requests_are_not_dispatched() {
+        let (mut service, seen) = service_with(vec![sink(2, true, 40, false)]);
+        let target = AudioTarget::Endpoint {
+            id: 2,
+            kind: AudioEndpointKind::Sink,
+        };
+        let volume = |percent| {
+            SystemAction::SetVolume(AudioVolumeAction {
+                target,
+                percent,
+                generation: 4,
+                server_generation: 9,
+            })
+        };
+        service.perform_action(volume(40), 0).expect("noop is ok");
+        assert!(
+            seen.borrow().is_empty(),
+            "same volume must not reach the provider"
+        );
+        service
+            .perform_action(volume(41), 0)
+            .expect("change dispatches");
+        assert_eq!(seen.borrow().len(), 1);
+        let mute = |muted| {
+            SystemAction::SetMute(AudioMuteAction {
+                target,
+                muted,
+                generation: 4,
+                server_generation: 9,
+            })
+        };
+        service.perform_action(mute(false), 0).expect("noop is ok");
+        assert_eq!(
+            seen.borrow().len(),
+            1,
+            "same mute must not reach the provider"
+        );
+        service
+            .perform_action(mute(true), 0)
+            .expect("change dispatches");
+        assert_eq!(seen.borrow().len(), 2);
+    }
+
+    #[test]
     fn step_moves_five_percent_and_clamps_to_0_through_150() {
         assert_eq!(stepped_volume(40, true, 150), 45);
         assert_eq!(stepped_volume(40, false, 150), 35);
@@ -1103,18 +1192,13 @@ mod media_key_tests {
     }
 
     #[test]
-    fn volume_down_at_zero_dispatches_zero_not_underflow() {
+    fn volume_down_at_zero_is_a_no_op_not_an_underflow() {
+        // Already at 0: stepping down asks for 0 again, which changes nothing and is not written.
         let (mut service, seen) = service_with(vec![sink(2, true, 0, false)]);
         service
             .media_audio_key(MediaAudioKey::VolumeDown, MAX_VOLUME_PERCENT)
-            .expect("dispatch");
-        assert!(matches!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetVolume(AudioVolumeAction {
-                percent: 0,
-                ..
-            })]
-        ));
+            .expect("no-op is ok");
+        assert!(seen.borrow().is_empty());
     }
 
     #[test]
