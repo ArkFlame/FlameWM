@@ -55,8 +55,10 @@ pub(super) fn window_state_of(minimized: bool, mode: WindowMode) -> WindowState 
 }
 
 /// How much of the mirror a comparison covers. `Structural` skips the fields that move during a
-/// drag, a resize or a pointer motion (geometry, titles, app ids, pointer). Every field the shell
-/// uses to decide what is on screen (window set, focus, state, workspace, output) is still compared.
+/// drag, a resize or a pointer motion (geometry, pointer). Titles and app ids are identity, not
+/// motion: they are compared in both scopes so a late `app_id`/title reaches the shell at once
+/// instead of waiting for a geometry change. Every field the shell uses to decide what is on
+/// screen (window set, focus, state, workspace, output) is still compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MirrorScope {
     Full,
@@ -88,15 +90,15 @@ pub(super) fn mirror_matches(prev: &Mirror, state: &State, scope: MirrorScope) -
                     && snap.state == window_state_of(window.minimized, window.mode)
                     && snap.focused == (focused == Some(window.id))
                     && snap.workspace.index == window.workspace as i32
+                    && toplevel_metadata_matches(
+                        state,
+                        window.id,
+                        &snap.title,
+                        snap.app_id.as_str(),
+                    )
                     && (!full
                         || (snap.outer_geometry == to_api_rect(window.frame())
-                            && snap.restore_geometry == to_api_rect(window.restore)
-                            && toplevel_metadata_matches(
-                                state,
-                                window.id,
-                                &snap.title,
-                                snap.app_id.as_str(),
-                            )))
+                            && snap.restore_geometry == to_api_rect(window.restore)))
             })
 }
 
@@ -219,8 +221,8 @@ impl Service {
     /// comparison instead of a value a reader derives on demand.
     pub(super) fn sync(&self, state: &State) -> bool {
         // Cheap, non-allocating checks first: `turn` and `after_dispatch` both call this, so an
-        // unchanged mirror costs one scan and no build. While a fullscreen client presents, geometry,
-        // titles and pointer changes are deferred; structural changes still rebuild at once.
+        // unchanged mirror costs one scan and no build. While a fullscreen client presents, geometry
+        // and pointer changes are deferred; identity changes still rebuild at once.
         let plan = {
             let previous = self.mirror.borrow();
             let full = mirror_matches(&previous, state, MirrorScope::Full);

@@ -79,10 +79,10 @@ pub struct TaskIconCache {
 }
 
 /// Exact retained key of everything one task-cell pass reads: window
-/// reference/generation, state, sticky, focused, workspace index, output,
-/// unresponsive, skip-taskbar and attention; task id/app/kind/order; pinned
-/// apps; task progress; and the pressed slot. Borrowed comparison allocates
-/// nothing; the owned copy is built only when a changed pass commits.
+/// reference/generation, app id, state, sticky, focused, workspace index,
+/// output, unresponsive, skip-taskbar and attention; task id/app/kind/order;
+/// pinned apps; task progress; and the pressed slot. Borrowed comparison
+/// allocates nothing; the owned copy is built only when a changed pass commits.
 /// The shared taskbar factor is deliberately absent: it is derived only
 /// from this panel's height (`scale_for_height(panel.logical_size)`), so a
 /// height change arrives as `changed.panels`, whose geometry scope drops
@@ -107,6 +107,7 @@ pub(crate) struct TaskCellsKey {
 struct TaskWindowKey {
     reference: WindowRef,
     state_generation: u64,
+    app_id: DesktopAppId,
     state: flamewm_api::window::WindowState,
     sticky: bool,
     focused: bool,
@@ -122,6 +123,7 @@ impl TaskWindowKey {
         Self {
             reference: window.reference,
             state_generation: window.state_generation,
+            app_id: window.app_id.clone(),
             state: window.state,
             sticky: window.sticky,
             focused: window.focused,
@@ -136,6 +138,7 @@ impl TaskWindowKey {
     fn matches(&self, window: &WindowSnapshot) -> bool {
         self.reference == window.reference
             && self.state_generation == window.state_generation
+            && self.app_id == window.app_id
             && self.state == window.state
             && self.sticky == window.sticky
             && self.focused == window.focused
@@ -257,18 +260,21 @@ struct TaskContent {
 
 /// Retained-input equality for the task-cell projection. Compared: reference
 /// (its generation mirrors `state_generation` in the X11 producer, so a
-/// generation bump alone already differs), output, workspace index, sticky,
-/// skip-taskbar, state, focused, unresponsive and attention — every
+/// generation bump alone already differs), app id, output, workspace index,
+/// sticky, skip-taskbar, state, focused, unresponsive and attention — every
 /// `WindowSnapshot` field this projection renders or filters on. Iconified
 /// is `WindowState::Minimized` (the `_NET_WM_STATE_HIDDEN` atom), hence the
 /// compared `state`; shaded lives only in `WindowFeatureSnapshot`, which
 /// this projection never reads, and its toggle bumps the reference
-/// generation anyway. Deliberately not compared: `state_generation` (see
-/// reference), `title` and `app_id` (labels/icons come from the task entry
-/// and desktop applications), geometries (listing uses the stored output)
-/// and `workspace.revision` (not rendered).
+/// generation anyway. The app id is compared because it is the window's
+/// identity: a late `app_id`/`WM_CLASS` must invalidate the retained task
+/// cells at once instead of waiting for a geometry or focus change.
+/// Deliberately not compared: `state_generation` (see reference), `title`
+/// (labels come from the task entry) and geometries (listing uses the
+/// stored output) and `workspace.revision` (not rendered).
 fn same_window(left: &WindowSnapshot, right: &WindowSnapshot) -> bool {
     left.reference == right.reference
+        && left.app_id == right.app_id
         && left.output == right.output
         && left.workspace.index == right.workspace.index
         && left.sticky == right.sticky
@@ -1265,5 +1271,40 @@ mod tests {
         assert_eq!(doc.visible.get("task-slot-1-progress"), Some(&false));
         assert_eq!(doc.sizes.get("task-slot-1-progress"), Some(&(0.0, inner)));
         assert_eq!(doc.visible.get("task-slot-2-progress"), None);
+    }
+
+    #[test]
+    fn window_app_id_change_invalidates_task_cells() {
+        use flamewm_api::window::{WindowSnapshot, WindowState};
+        use flamewm_api::{DesktopAppId, OutputId, Rect, WindowRef, WorkspaceRef};
+        let window = |app: &str| WindowSnapshot {
+            reference: WindowRef::new(1, 1),
+            title: String::new(),
+            app_id: DesktopAppId::new(app),
+            outer_geometry: Rect::new(0, 0, 10, 10),
+            restore_geometry: Rect::new(0, 0, 10, 10),
+            state: WindowState::Normal,
+            sticky: false,
+            focused: false,
+            workspace: WorkspaceRef {
+                index: 0,
+                revision: 1,
+            },
+            output: OutputId::new("A"),
+            state_generation: 1,
+            unresponsive: false,
+            skip_taskbar: false,
+            attention: false,
+        };
+        let before = window("steam");
+        let after = window("firefox");
+        // A late app id is a window identity change, not geometry: it must
+        // invalidate both the content delta and the retained task-cells key.
+        assert!(!same_window(&before, &after));
+        let mut snapshot = ShellSnapshot::default();
+        snapshot.windows = vec![before];
+        let key = TaskCellsKey::capture(&snapshot, &[], None);
+        snapshot.windows = vec![after];
+        assert!(!key.matches(&snapshot, &[], None));
     }
 }

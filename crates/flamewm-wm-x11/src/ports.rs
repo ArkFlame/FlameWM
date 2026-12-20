@@ -302,7 +302,10 @@ impl X11Desktop {
             flamewm_api::window::WindowState::Normal
         };
         Ok(flamewm_api::window::WindowSnapshot {
-            reference: WindowRef::new(u64::from(window), self.ensure_generation(window)),
+            reference: WindowRef::new(
+                u64::from(window),
+                self.ensure_generation(window, wm_instance.as_ref(), wm_class.as_ref()),
+            ),
             title,
             app_id: window_application_id(&self.catalog, wm_instance.as_ref(), wm_class.as_ref()),
             outer_geometry: outer,
@@ -424,6 +427,20 @@ impl WindowPort for X11Desktop {
                 Err(error) => return Err(error.into_error()),
             }
         }
+        // Window ids are reused by the server. Forget the generation of
+        // windows that no longer exist, so a recycled id starts a new
+        // lifetime instead of inheriting the previous window's reference
+        // (task entries and icon geometry key on it).
+        let live: std::collections::BTreeSet<u32> = snapshots
+            .iter()
+            .filter_map(|snapshot| u32::try_from(snapshot.reference.id).ok())
+            .collect();
+        self.generations
+            .borrow_mut()
+            .retain(|window, _| live.contains(window));
+        self.window_classes
+            .borrow_mut()
+            .retain(|window, _| live.contains(window));
         Ok(snapshots)
     }
     fn activate(&mut self, w: WindowRef) -> FlameResult<()> {

@@ -128,14 +128,31 @@ impl TaskStrip {
             }
             changed |= self.remove_window(window);
         }
+        // A window id can be reused by the server, and a window's application
+        // identity can arrive after its first map (late WM_CLASS/app_id). The
+        // strip keys entries by window id, so the app identity is refreshed
+        // here too: a plain window entry follows its window, while a pinned
+        // slot only represents a window of its pinned app and is detached
+        // (the add loop below then re-attaches or appends the new identity).
+        let mut detached = Vec::new();
         for entry in &mut self.entries {
             let Some(window) = entry.represented_window() else {
                 continue;
             };
-            let Some((_, current)) = live.iter().find(|(_, current)| current.id == window.id)
+            let Some((app, current)) = live.iter().find(|(_, current)| current.id == window.id)
             else {
                 continue;
             };
+            if entry.app != **app {
+                match entry.kind {
+                    TaskEntryKind::Window { .. } => {
+                        entry.app = (**app).clone();
+                        changed = true;
+                    }
+                    TaskEntryKind::Pinned { window: Some(_) } => detached.push(*current),
+                    TaskEntryKind::Pinned { window: None } => {}
+                }
+            }
             match &mut entry.kind {
                 TaskEntryKind::Pinned { window: Some(slot) }
                 | TaskEntryKind::Window { window: slot } => {
@@ -146,6 +163,9 @@ impl TaskStrip {
                 }
                 TaskEntryKind::Pinned { window: None } => {}
             }
+        }
+        for window in detached {
+            changed |= self.remove_window(window);
         }
         for &(app, window) in live {
             changed |= self.add_window_borrowed(app, window);
@@ -588,5 +608,42 @@ mod order_invariant_tests {
         let mut strip = abc();
         strip.reconcile_live(&live(&[("c", 3, 1), ("a", 1, 1), ("b", 2, 1)]));
         assert_ne!(order(&strip), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn reused_window_id_with_a_new_app_replaces_the_old_identity() {
+        let mut strip = abc();
+        // The server reused id 2 for a different application.
+        assert!(strip.reconcile_live(&live(&[("a", 1, 1), ("d", 2, 2), ("c", 3, 1)])));
+        let entry = strip
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry
+                    .represented_window()
+                    .is_some_and(|window| window.id == 2)
+            })
+            .expect("window 2 is represented");
+        assert_eq!(entry.app, DesktopAppId::new("d"));
+        assert_eq!(order(&strip), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn reused_window_id_detaches_a_pinned_slot_of_the_old_app() {
+        let mut strip = TaskStrip::default();
+        strip.pin_app(DesktopAppId::new("steam"));
+        strip.add_window(DesktopAppId::new("steam"), WindowRef::new(7, 1));
+        // A new application reuses the Steam window id.
+        assert!(strip.reconcile_live(&live(&[("firefox", 7, 1)])));
+        let pinned = strip
+            .entries()
+            .iter()
+            .find(|entry| entry.id().as_str() == "pin:steam")
+            .expect("steam stays pinned");
+        assert_eq!(pinned.represented_window(), None);
+        assert!(strip.entries().iter().any(|entry| {
+            entry.app == DesktopAppId::new("firefox")
+                && entry.represented_window() == Some(WindowRef::new(7, 1))
+        }));
     }
 }

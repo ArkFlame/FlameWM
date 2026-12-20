@@ -969,7 +969,47 @@ impl<C: Connection> Wm<'_, C> {
         let Some(client_id) = self.client_for(window) else {
             return Ok(());
         };
-        if atom == self.atoms.net_wm_name || atom == AtomEnum::WM_NAME.into() {
+        if atom == AtomEnum::WM_CLASS.into() {
+            // WM_CLASS may arrive after the window is managed. The manage-time
+            // copy names the catalog icon and the chrome identity, so refresh
+            // it here and re-request the icon under a fresh lifetime token:
+            // an in-flight result for the old identity must not be applied.
+            let (instance, class) = self.wm_identity(client_id);
+            let changed = self.clients.get(&client_id).is_some_and(|client| {
+                client.wm_instance.as_ref() != instance.as_str()
+                    || client.wm_class.as_ref() != class.as_str()
+            });
+            if !changed {
+                return Ok(());
+            }
+            self.deferred_icon_jobs.remove(&client_id);
+            for requesters in self.icon_requests.values_mut() {
+                requesters.retain(|(id, _)| *id != client_id);
+            }
+            self.icon_requests
+                .retain(|_, requesters| !requesters.is_empty());
+            // A native `_NET_WM_ICON` raster stays authoritative for this
+            // window: only a missing or catalog-derived icon is re-requested.
+            let keeps_native_icon = self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| client.icon.is_some() && client.catalog_icon_key.is_none());
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.wm_instance = instance.into();
+                client.wm_class = class.into();
+                client.icon_request_token = self.next_client_lifetime;
+                client.catalog_icon_key = None;
+            }
+            self.next_client_lifetime = self.next_client_lifetime.saturating_add(1);
+            if !keeps_native_icon {
+                self.request_catalog_icon(client_id);
+            }
+            if let Some(runtime) = self.chrome_runtimes.get_mut(&client_id) {
+                runtime.invalidate();
+            }
+            self.mark_windows();
+            self.defer_chrome_paint(client_id);
+        } else if atom == self.atoms.net_wm_name || atom == AtomEnum::WM_NAME.into() {
             if let Ok(title) = self.read_title(client_id) {
                 // Clients rewrite the same title on focus changes; skip the text measurement
                 // and the chrome repaint when the value did not change.

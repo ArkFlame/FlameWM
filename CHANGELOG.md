@@ -1,3 +1,8 @@
+## 0.2.53 — terminal keystrokes no longer click, stale window icons
+
+- Terminal: typed keys are no longer reported to mouse-aware programs as a left click at the pointer position.
+- Taskbar and window chrome: a late app id / WM_CLASS or a reused window id now refreshes the icon at once instead of keeping the previous app icon until the window moved.
+
 ## 0.2.52 — Enter opens the selected desktop items
 
 With the desktop focused, Enter opens every selected icon, file, folder or launcher exactly like a double-click.

@@ -107,6 +107,16 @@ impl App {
     /// Mouse and wheel actions from the `terminal.surface` region.
     /// Returns true when the projected document may have changed; false only on paths proven to change nothing.
     pub fn pointer(&mut self, event: &UiActionEvent) -> bool {
+        // Typed keys reach the controller stamped with the last pointer position and button 0. They are not
+        // clicks: reporting them would send a left press at the mouse position to a mouse-aware child on
+        // every keystroke. Real mouse presses and releases always carry button 1 or higher.
+        if event.action.starts_with("keyboard.")
+            || event.action.starts_with("__flamewm.")
+            || (event.button == 0
+                && matches!(event.phase, UiActionPhase::Press | UiActionPhase::Release))
+        {
+            return false;
+        }
         if event.action == "scroll" {
             let dy = event
                 .text

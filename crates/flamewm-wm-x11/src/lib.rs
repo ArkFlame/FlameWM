@@ -98,6 +98,11 @@ pub struct X11Desktop {
     user_mode_outputs: Vec<String>,
     generations: RefCell<BTreeMap<Window, u64>>,
     next_generation: Cell<u64>,
+    /// Last `WM_CLASS` (instance, class) seen per window id. The server
+    /// reuses window ids and a client may set `WM_CLASS` after mapping, so
+    /// a differing identity must start a new generation instead of
+    /// inheriting the previous window's reference.
+    window_classes: RefCell<BTreeMap<Window, (String, String)>>,
     /// Clients that missed their `_NET_WM_PING`, shared with the WM loop.
     unresponsive: crate::wm::UnresponsiveClients,
 }
@@ -169,6 +174,7 @@ impl X11Desktop {
             user_mode_outputs: Vec::new(),
             generations: RefCell::new(BTreeMap::new()),
             next_generation: Cell::new(1),
+            window_classes: RefCell::new(BTreeMap::new()),
             unresponsive,
         })
     }
@@ -288,7 +294,34 @@ impl X11Desktop {
     fn generation_of(&self, window: Window) -> u64 {
         *self.generations.borrow().get(&window).unwrap_or(&0)
     }
-    fn ensure_generation(&self, window: Window) -> u64 {
+    fn ensure_generation(&self, window: Window, wm_instance: &str, wm_class: &str) -> u64 {
+        // A changed `WM_CLASS` means a different application on this id (the
+        // server reuses ids) or the same client's identity arriving late.
+        // Both must not reuse the previous generation: task entries, icon
+        // geometry and bindings are keyed by it. Steady state only compares.
+        let identity_changed = {
+            let mut classes = self.window_classes.borrow_mut();
+            match classes.get_mut(&window) {
+                Some((instance, class)) => {
+                    if instance.as_str() == wm_instance && class.as_str() == wm_class {
+                        false
+                    } else {
+                        instance.clear();
+                        instance.push_str(wm_instance);
+                        class.clear();
+                        class.push_str(wm_class);
+                        true
+                    }
+                }
+                None => {
+                    classes.insert(window, (wm_instance.to_owned(), wm_class.to_owned()));
+                    false
+                }
+            }
+        };
+        if identity_changed {
+            return self.bump_generation(window);
+        }
         let current = self.generation_of(window);
         if current != 0 {
             return current;
