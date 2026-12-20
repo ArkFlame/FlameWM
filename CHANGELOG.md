@@ -1,3 +1,9 @@
+## 0.2.51 — idle-CPU reduction
+
+Background CPU reduction across shell, compositor, render, services and session startup:
+event-driven wakeups, coarser timers, dirty-flag redraws and cached reads, with the
+same behaviour. Idle CPU was not measured for this build.
+
 ## 0.2.50 — V30: independent network menus, real audio app identity, indicator disable
 
 Public release. Six user-reported desktop defects fixed end to end, plus the
