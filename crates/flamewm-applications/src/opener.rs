@@ -145,12 +145,16 @@ pub(super) fn short_command_output(program: &str, args: &[&std::ffi::OsStr]) -> 
         .spawn()
         .ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+    // Short command, short deadline: probe on a widening interval instead of a
+    // fixed 2 ms tick that spends the whole window waking.
+    let mut pause = std::time::Duration::from_millis(1);
     loop {
         match child.try_wait().ok()? {
             Some(status) if status.success() => break,
             Some(_) => return None,
             None if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(8));
             }
             None => {
                 let _ = child.kill();

@@ -137,15 +137,18 @@ flamewm_session_systemd_ready() {
 # flamewm_session_systemd_stop STEM: stop exactly this session's two units and delete exactly their files.
 # Safe to call twice and when the manager is gone (files are still removed).
 flamewm_session_systemd_stop() {
-    local stem="${1:-}" dir=""
+    local stem="${1:-}" dir="" available=0
     flamewm_session_stem_valid "$stem" || return 0
+    # One probe for the whole stop: flamewm_systemd_available forks systemctl, and the
+    # manager cannot appear or vanish between the stop and the reload a moment later.
     if flamewm_systemd_available; then
+        available=1
         _flamewm_sysd_run 20 systemctl --user stop "$stem.target" "$stem-env.service" >/dev/null 2>&1 || :
     fi
     dir="$(flamewm_transient_dir 2>/dev/null)" || dir=""
     if [[ -n "$dir" ]]; then
         rm -f "$dir/$stem.target" "$dir/$stem-env.service" 2>/dev/null || :
-        if flamewm_systemd_available; then
+        if (( available )); then
             _flamewm_sysd_run 10 systemctl --user daemon-reload >/dev/null 2>&1 || :
         fi
     fi

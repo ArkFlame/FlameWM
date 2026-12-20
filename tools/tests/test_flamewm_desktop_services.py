@@ -96,7 +96,7 @@ class Services(unittest.TestCase):
             file_descriptor = os.open(os.devnull, os.O_RDONLY)
             fake_dex = mock.Mock()
             fake_dex.wait.return_value = 0
-            first = {'autostart': ['/bin/dex', '--autostart'], 'polkit': ['/bin/polkit']}
+            first = ['/bin/dex', '--autostart']
             second = {'autostart': ['/bin/dex', '--autostart'], 'polkit': None,
                       'notifications': None, 'clipboard': None, 'bluetooth': None}
             signals = []
@@ -109,7 +109,8 @@ class Services(unittest.TestCase):
             with mock.patch.object(services, 'wait_for_wm', return_value=True), \
                  mock.patch.object(services, 'session_lock', return_value=file_descriptor), \
                  mock.patch.object(services, 'flamewm_autostart_environment', side_effect=lambda v: v), \
-                 mock.patch.object(services, 'choose_programs', side_effect=[first, second]), \
+                 mock.patch.object(services, 'choose_autostart', return_value=first), \
+                 mock.patch.object(services, 'choose_programs', return_value=second), \
                  mock.patch.object(services, 'launch_program', side_effect=spawn):
                 self.assertEqual(services.run_services(env, NoWait()), 0)
             self.assertEqual(signals, ['autostart'])

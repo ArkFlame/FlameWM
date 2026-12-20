@@ -857,6 +857,16 @@ where
             connection
                 .flush()
                 .map_err(|error| LockError::Protocol(error.to_string()))?;
+            // ext-session-lock-v1 has no event that acknowledges `unlock`: the request is
+            // asynchronous, so the compositor answers it and any protocol error it raises (an
+            // unlock before `locked`, or a request on a surface the compositor already destroyed)
+            // only surfaces on a later dispatch. Round-trip before exiting, so the compositor
+            // processes the unlock and a refused request fails here instead of vanishing with the
+            // socket. Exiting without it, or after a dispatch error, would report an unlock the
+            // protocol never confirmed.
+            queue
+                .roundtrip(&mut client)
+                .map_err(|error| LockError::Protocol(error.to_string()))?;
             return Ok(());
         }
         if client.finished {

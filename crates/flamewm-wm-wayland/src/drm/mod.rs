@@ -354,12 +354,14 @@ fn frame_answer(
             .iter()
             .zip(callbacks.iter())
             .filter(|(_, woken)| **woken)
-            .map(|(out, _)| state.output_rect_on(&out.output.name()))
+            .map(|(out, _)| state.output_rect_of_handle(&out.output))
             .collect()
     })
 }
 
-/// Per-output awake flags: the outputs a full-scene change may wake.
+/// Per-output awake flags: the outputs a full-scene change may wake. Test-only: the production
+/// wake iterates `asleep` directly, so it allocates no mask per call.
+#[cfg(test)]
 fn awake_mask(asleep: &[bool]) -> Vec<bool> {
     asleep.iter().map(|&off| !off).collect()
 }
@@ -370,7 +372,7 @@ fn wake_awake_outputs(surfaces: &mut [OutputSurface], callbacks: &mut [bool], as
     for ((out, callback), awake) in surfaces
         .iter_mut()
         .zip(callbacks.iter_mut())
-        .zip(awake_mask(asleep))
+        .zip(asleep.iter().map(|&off| !off))
     {
         if awake {
             out.frames.dirty = true;
@@ -2502,16 +2504,12 @@ fn on_render_fence(
     poll: FencePoll,
 ) {
     let Ok(mut guard) = drm.try_borrow_mut() else {
-        // The device is borrowed on this thread: re-deliver the same readiness on the next loop turn
-        // instead of dropping it, which would leave this output waiting on a removed source.
+        // The device is borrowed on this thread by a paint: an idle callback runs after that paint
+        // returns, so re-deliver the same readiness there instead of spinning a 1 ms timer.
         let again = Rc::clone(drm);
-        let redeliver = Timer::from_duration(Duration::from_millis(1));
-        let _ = state
-            .loop_handle
-            .insert_source(redeliver, move |_, (), state| {
-                on_render_fence(state, &again, crtc, generation, token, poll);
-                TimeoutAction::Drop
-            });
+        state.loop_handle.insert_idle(move |state| {
+            on_render_fence(state, &again, crtc, generation, token, poll);
+        });
         return;
     };
     let d = &mut *guard;
@@ -3428,16 +3426,15 @@ impl Drm {
                     None => cursor_affected(previous_cursor, &cursor_name, name),
                 };
             // A window on this output still holds a frame callback, judged by its rect on this output.
-            let owed = {
-                let output = state.output_rect_on(name);
-                owing.iter().any(|frame| match *frame {
-                    None => true,
-                    Some(frame) => rects_overlap(frame, output),
-                })
-            };
+            // One rect lookup serves both this test and the bounded-damage gate below.
+            let output_rect = state.output_rect_on(name);
+            let owed = owing.iter().any(|frame| match *frame {
+                None => true,
+                Some(frame) => rects_overlap(frame, output_rect),
+            });
             // A bounded scene paint skips an output its damage cannot reach, unless the cursor or an
             // overlay touches it or a frame callback is owed there. A clean scene keeps today's behaviour.
-            let output_rect = state.output_rect_on(name);
+            let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
             let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
             let scene_skip =
                 scene_dirty && !crate::state::scene_owed_to_output(true, scene_damage, out_rect);
@@ -3562,6 +3559,8 @@ impl Drm {
         // a scene change repaints every output anyway. An idle output is not repainted, so pointer motion
         // that changes nothing on it costs no composition. A plane move or reload stays a cursor-only paint,
         // so the cached game scene is reused and never recomposed.
+        // The pointer scale is constant for this pass: read it once instead of per output.
+        let output_scale = state.output_scale();
         if cursor_only {
             let path = state.cursors.path();
             // Only a pass with no overlay, marquee or game fast candidate may clear a dirty flag here: those
@@ -3574,7 +3573,7 @@ impl Drm {
             for (index, out) in self.surfaces.iter_mut().enumerate() {
                 // The pointer as this output shows it: hidden unless it overlaps this output, so an output
                 // the pointer never touches plans Idle and is not repainted for this motion.
-                let rect = state.output_rect_on(&out.output.name());
+                let rect = state.output_rect_of_handle(&out.output);
                 // The pointer origin is physical at the pointer scale, so the output rectangle is brought to the
                 // same physical space before the overlap test (identical at scale 1).
                 let here = pointer_next.clipped_to(cursor_plane::physical_rect(
@@ -3584,7 +3583,7 @@ impl Drm {
                         w: rect.w,
                         h: rect.h,
                     },
-                    state.output_scale(),
+                    output_scale,
                 ));
                 let path = effective_cursor_path(path, out.cursor_verdict);
                 // The probe verdict with this frame's image size: an oversize pointer is software, logged once.
@@ -3639,21 +3638,21 @@ impl Drm {
                         // The plane takes output-local physical pixels: the global origin less this output's
                         // logical origin, at this output's own scale (see `cursor_plane::output_local_origin`).
                         let out_name = out.output.name();
-                        let output_scale = crate::output_layout::scale_for_output(
+                        let effective_scale = crate::output_layout::scale_for_output(
                             &state.output_scales,
                             Some(out_name.as_str()),
-                            state.output_scale(),
+                            output_scale,
                         );
                         let local = cursor_plane::output_local_origin(
                             origin,
-                            state.output_scale(),
+                            output_scale,
                             cursor_plane::Rect {
                                 x: rect.x,
                                 y: rect.y,
                                 w: rect.w,
                                 h: rect.h,
                             },
-                            output_scale,
+                            effective_scale,
                         );
                         let location = Point::<i32, Physical>::from(local);
                         match out.compositor.move_cursor_plane(location) {
@@ -4105,20 +4104,23 @@ impl Drm {
         // answering it now would let a callback-locked output pipeline past depth 1. `!queued` means no
         // vblank is coming to answer it later (an empty render, a depth-0 failed commit), so it is
         // answered now; a queued output that queued is answered because its frame is on the way.
-        let mut answerable = callbacks.clone();
-        for (out, answerable) in self.surfaces.iter().zip(answerable.iter_mut()) {
-            if out.frames.queued && !queued_this_pass.contains(&u32::from(out.crtc)) {
-                *answerable = false;
+        // The row is cleared in place and restored after the answer instead of cloned: the common
+        // pass has nothing deferred, so it allocates nothing here.
+        let mut wake_scoped = wake_scoped;
+        let mut restored: Vec<usize> = Vec::new();
+        for (index, (out, callback)) in self.surfaces.iter().zip(callbacks.iter_mut()).enumerate() {
+            if out.frames.queued && !queued_this_pass.contains(&u32::from(out.crtc)) && *callback {
+                *callback = false;
+                wake_scoped = true;
+                restored.push(index);
             }
         }
         // A narrowed answer must name its outputs: `None` would answer every window, including the
         // deferred output's.
-        let wake_scoped = wake_scoped
-            || answerable
-                .iter()
-                .zip(&callbacks)
-                .any(|(answer, callback)| *callback && !*answer);
-        let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &answerable);
+        let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &callbacks);
+        for index in restored {
+            callbacks[index] = true;
+        }
         let mut skips = send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),
@@ -4496,7 +4498,7 @@ impl Drm {
                                                 answered_this_sequence,
                                                 owed,
                                             ) {
-                                                let rect = state.output_rect_on(&out.output.name());
+                                                let rect = state.output_rect_of_handle(&out.output);
                                                 let answered = send_frame_callbacks(
                                                     state,
                                                     self.occluded.as_deref().unwrap_or_default(),
@@ -4542,7 +4544,7 @@ impl Drm {
                                     answered_this_sequence,
                                     owed,
                                 ) {
-                                    let rect = state.output_rect_on(&out.output.name());
+                                    let rect = state.output_rect_of_handle(&out.output);
                                     let answered = send_frame_callbacks(
                                         state,
                                         self.occluded.as_deref().unwrap_or_default(),
@@ -4992,7 +4994,7 @@ impl Drm {
         // G1 (FLAMEWM_EARLY_CALLBACK): answer this output's owed frame callbacks at the vblank, before the
         // paint of this pass, so the client gets the whole period to commit. Off by default.
         if sync::early_callback_enabled() && matches!(disposition, VblankDisposition::Presented) {
-            let rect = state.output_rect_on(&self.surfaces[index].output.name());
+            let rect = state.output_rect_of_handle(&self.surfaces[index].output);
             let vblank_time = match vblank.map(|m| m.time) {
                 Some(DrmEventTime::Monotonic(time)) => Some(time),
                 _ => None,
@@ -5126,7 +5128,7 @@ impl Drm {
             .frames
             .prepaint_due(prepaint_presented, prepaint_sequence)
         {
-            let rect = state.output_rect_on(&self.surfaces[index].output.name());
+            let rect = state.output_rect_of_handle(&self.surfaces[index].output);
             let vblank_time = match vblank.map(|m| m.time) {
                 Some(DrmEventTime::Monotonic(time)) => Some(time),
                 _ => None,

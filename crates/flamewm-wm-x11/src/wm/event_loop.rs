@@ -44,12 +44,14 @@ pub(super) fn drain_pumped_events(
     conn: &RustConnection,
 ) -> Result<DrainOutcome, AnyError> {
     let mut batch: usize = 0;
+    // One OnceLock resolution for the whole batch instead of one per event and counter.
+    let counters = resize_counters();
     while !drain_batch_full(batch, DRAIN_BATCH_LIMIT) {
         let Some(pumped) = pump.next(conn).map_err(any_conn_err)? else {
             break;
         };
-        resize_counters().record_received(pumped.received as u64);
-        resize_counters().record_coalesced(pumped.coalesced as u64);
+        counters.record_received(pumped.received as u64);
+        counters.record_coalesced(pumped.coalesced as u64);
         batch += 1;
         {
             let _guard = flamewm_profiler::start("wm.resize.motion.drain");
@@ -57,8 +59,8 @@ pub(super) fn drain_pumped_events(
             wm.handle_event(pumped.event)?;
         }
     }
-    if batch > resize_counters().max_batch() {
-        resize_counters().set_max_batch(batch);
+    if batch > counters.max_batch() {
+        counters.set_max_batch(batch);
     }
     // One client-list publish per batch: manage/unmanage only mark it dirty, so a mass
     // teardown pays a single root QueryTree instead of one per destroyed window.

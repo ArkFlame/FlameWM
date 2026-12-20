@@ -47,7 +47,8 @@ fi
 # Icon caches: hicolor carries the FlameWM app icons. gtk-update-icon-cache
 # refuses a theme without index.theme, so the test keeps the call honest.
 if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
-    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+    # No -f: regenerate only when the theme actually changed, so a reinstall is a no-op.
+    gtk-update-icon-cache -q -t /usr/share/icons/hicolor >/dev/null 2>&1 || :
 fi
 
 # Font cache: only when the package's own asset tree carries fonts.

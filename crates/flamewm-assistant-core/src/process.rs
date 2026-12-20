@@ -139,6 +139,10 @@ fn wait_or_cancel(
     child: &mut Child,
     cancel: &CancelToken,
 ) -> Result<std::process::ExitStatus, AssistantError> {
+    // Exponential backoff from the first probe to a coarse cap: a long-running
+    // command costs a few wakes per second instead of fifty, and a cancel is
+    // still noticed within one cap.
+    let mut pause = Duration::from_millis(5);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
@@ -148,7 +152,8 @@ fn wait_or_cancel(
             let _ = child.wait();
             return Err(AssistantError::Cancelled);
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 

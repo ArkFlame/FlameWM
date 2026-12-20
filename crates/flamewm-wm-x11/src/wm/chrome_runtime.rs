@@ -85,10 +85,15 @@ pub fn state_changed(old: Option<ChromeState>, next: ChromeState) -> bool {
     old != Some(next)
 }
 
-/// Controls whose hover/pressed look differs between two states, when that is
-/// the *only* difference. `None` (unchanged, or any other input moved) means
-/// the next paint must be a full scene paint, never a partial one.
-fn control_only_affected(old: ChromeState, new: ChromeState) -> Option<Vec<FrameControl>> {
+/// Hover/pressed-only repaint targets: one cell per control plus how many are valid.
+type PartialCells = ([(FrameControl, i32, u16); 3], usize);
+
+/// Controls whose hover/pressed look differs between two states, as one bit per
+/// control in `[Minimize, MaximizeRestore, Close]` order, when that is the *only*
+/// difference. `None` (unchanged, or any other input moved) means the next paint
+/// must be a full scene paint, never a partial one. A bitmask keeps the per-paint
+/// path allocation-free.
+fn control_only_affected(old: ChromeState, new: ChromeState) -> Option<u8> {
     if old == new {
         return None;
     }
@@ -100,18 +105,22 @@ fn control_only_affected(old: ChromeState, new: ChromeState) -> Option<Vec<Frame
     if bare_old != bare_new {
         return None;
     }
-    let affected: Vec<FrameControl> = [
+    let mut affected = 0_u8;
+    for (bit, control) in [
         FrameControl::Minimize,
         FrameControl::MaximizeRestore,
         FrameControl::Close,
     ]
     .into_iter()
-    .filter(|control| {
-        (old.hover == Some(*control) || old.pressed == Some(*control))
-            != (new.hover == Some(*control) || new.pressed == Some(*control))
-    })
-    .collect();
-    (!affected.is_empty()).then_some(affected)
+    .enumerate()
+    {
+        if (old.hover == Some(control) || old.pressed == Some(control))
+            != (new.hover == Some(control) || new.pressed == Some(control))
+        {
+            affected |= 1 << bit;
+        }
+    }
+    (affected != 0).then_some(affected)
 }
 
 /// What the last successful paint put on the frame, for the hover-only fast
@@ -304,7 +313,7 @@ impl ChromeRuntime {
         // recommitting the whole scene. Every other input must still match
         // what is on screen; an Expose repaint arrives with no such delta
         // (or after a full paint reset the marker), so it stays a full paint.
-        let partial_cells: Option<Vec<(FrameControl, i32, u16)>> = (|| {
+        let partial_cells: Option<PartialCells> = (|| {
             let painted = self.painted.as_ref()?;
             let state = self.state?;
             let affected = control_only_affected(painted.state, state)?;
@@ -327,13 +336,21 @@ impl ChromeRuntime {
                 crate::frame::layout::controls_width_for_titlebar(h),
                 thickness,
             );
-            let mut cells = Vec::with_capacity(affected.len());
-            for control in affected {
-                let index = match control {
-                    FrameControl::Minimize => 0,
-                    FrameControl::MaximizeRestore => 1,
-                    FrameControl::Close => 2,
-                };
+            // At most three controls: a fixed array keeps the partial-paint path
+            // allocation-free.
+            let mut cells = [(FrameControl::Minimize, 0_i32, 0_u16); 3];
+            let mut count = 0;
+            for (index, control) in [
+                FrameControl::Minimize,
+                FrameControl::MaximizeRestore,
+                FrameControl::Close,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if affected & (1 << index) == 0 {
+                    continue;
+                }
                 let rect = layout.controls[index];
                 let width = u16::try_from(rect.w).ok()?;
                 if rect.w <= 0
@@ -343,11 +360,12 @@ impl ChromeRuntime {
                 {
                     return None;
                 }
-                cells.push((control, rect.x, width));
+                cells[count] = (control, rect.x, width);
+                count += 1;
             }
-            Some(cells)
+            Some((cells, count))
         })();
-        if let Some(cells) = partial_cells {
+        if let Some((cells, count)) = partial_cells {
             let result = (|| -> Result<(), ReplyError> {
                 use flamewm_render_core::Rect;
                 renderer
@@ -370,7 +388,7 @@ impl ChromeRuntime {
                     scene.pressed,
                     &scene.tokens,
                 );
-                for (control, cell_x, cell_w) in &cells {
+                for (control, cell_x, cell_w) in &cells[..count] {
                     // Clear the cell to the cached base fill, then the new
                     // backplate: this removes the old hover/pressed plate
                     // (and, for circle buttons, the old glyph disk under it).
@@ -434,7 +452,7 @@ impl ChromeRuntime {
                     {
                         let strip_x = i32::try_from(x).unwrap_or(i32::MAX);
                         let strip_w = i32::try_from(w).unwrap_or(i32::MAX);
-                        let hit = cells.iter().any(|(_, cell_x, cell_w)| {
+                        let hit = cells[..count].iter().any(|(_, cell_x, cell_w)| {
                             strip_x < *cell_x + i32::from(*cell_w) && strip_x + strip_w > *cell_x
                         });
                         if hit

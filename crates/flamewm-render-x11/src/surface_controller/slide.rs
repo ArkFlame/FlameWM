@@ -459,6 +459,11 @@ impl SurfaceController {
     /// Settled entries on surfaces that no longer exist never wake the loop. When nothing runs the
     /// reactor blocks with no timer.
     pub(super) fn motion_frame_timeout(&self) -> Option<Duration> {
+        // No slide runs: skip the clock read and the per-surface scan on every
+        // reactor wake. `next_deadline` is `None` for an empty timeline anyway.
+        if self.slides.is_empty() {
+            return None;
+        }
         let now = Instant::now();
         let landing_due = self
             .surfaces

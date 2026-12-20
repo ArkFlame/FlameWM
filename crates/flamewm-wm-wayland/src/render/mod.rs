@@ -2211,7 +2211,6 @@ pub fn render_frame(state: &mut State) {
         state.request_paint();
     }
     let scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
-    prewarm_chrome_glyphs();
     // A frame-only commit (no pixels) still owes its client a callback, which only a paint sends.
     let frame_owed = state.take_frame_only_owed();
     // The gate now comes from the typed frame-pacing facade shared with the tty backend. Its inputs
@@ -2226,6 +2225,8 @@ pub fn render_frame(state: &mut State) {
     {
         return;
     }
+    // Only a pass that paints can draw the chrome buttons: an idle frame opportunity does no work.
+    prewarm_chrome_glyphs();
     let Some(mut backend) = state.backend.take() else {
         // Taking the scene flag transfers the repaint obligation to this frame. If the
         // backend is temporarily unavailable, put the obligation back rather than dropping

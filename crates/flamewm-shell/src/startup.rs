@@ -661,16 +661,15 @@ pub(super) fn execute() -> Result<(), String> {
         let polkit_dialog = Rc::clone(&state.borrow().polkit_dialog);
         let watch = agent.borrow().watch();
         let polkit_state = Rc::clone(agent);
-        // A new prompt changes only the dialog model; the card opens on the next tick. Wake the
-        // loop now so the card maps at once instead of at the next scheduled tick.
-        let polkit_wake = reactor.wake_deadline();
+        // The fd callback only records the prompt in the dialog model. The shell tick runs
+        // after it in the same turn and maps the card, so the callback publishes no wake:
+        // a persistent `set(now)` would keep dispatch at a zero timeout.
         reactor
             .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
                 let mut agent = polkit_state.borrow_mut();
                 match agent.on_ready() {
                     Ok(_) => {
                         drain_polkit_prompts(&mut agent, &polkit_dialog);
-                        polkit_wake.set(Some(std::time::Instant::now()));
                         flamewm_reactor::FdAction::Continue
                     }
                     Err(error) => {
@@ -685,15 +684,12 @@ pub(super) fn execute() -> Result<(), String> {
         state.borrow_mut().bluetooth_agent = Some(Rc::clone(agent));
         let watch = agent.borrow().watch();
         let bluetooth_state = Rc::clone(agent);
-        // A new prompt changes only the card model; wake the loop so the card maps at once.
-        let bluetooth_wake = reactor.wake_deadline();
+        // As with polkit: the callback updates the card model, and the tick that follows in
+        // this same turn maps it. Publishing `now` would leave a permanent zero-timeout wake.
         reactor
             .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
                 match bluetooth_state.borrow_mut().on_ready() {
-                    Ok(_) => {
-                        bluetooth_wake.set(Some(std::time::Instant::now()));
-                        flamewm_reactor::FdAction::Continue
-                    }
+                    Ok(_) => flamewm_reactor::FdAction::Continue,
                     Err(error) => {
                         eprintln!("flamewm-shell: bluetooth D-Bus source failed: {error}");
                         flamewm_reactor::FdAction::Remove
@@ -777,12 +773,12 @@ pub(super) fn execute() -> Result<(), String> {
         let image_fd = host.borrow().image_wake_fd();
         if let Some(image_fd) = image_fd {
             let image_state = Rc::clone(host);
-            let image_wake = reactor.wake_deadline();
             reactor
                 .register_raw_fd_with_action(image_fd, calloop::Interest::READ, move |_, _| {
+                    // The shell tick runs after every fd callback in this same reactor turn,
+                    // so it drains the applied result without publishing an extra wake. A
+                    // persistent `set(now)` here would keep dispatch at a zero timeout.
                     let alive = image_state.borrow_mut().on_image_wake();
-                    // Publish the applied result on this turn so the tick drains it now.
-                    image_wake.set(Some(std::time::Instant::now()));
                     if alive {
                         flamewm_reactor::FdAction::Continue
                     } else {
@@ -802,9 +798,17 @@ pub(super) fn execute() -> Result<(), String> {
             .map_err(|error| format!("register profile timer: {error}"))?;
     }
     let badge_tick = Rc::clone(&badge_link);
-    let shared_wake = reactor.wake_deadline();
+    // The badge is the sole owner of this slot, so its deadline is replaced exactly
+    // (including `None`). A shared min-merge could only move earlier and would leave the
+    // last past instant behind forever, pinning dispatch at a zero timeout.
+    let badge_wake = reactor.owned_wake_deadline();
+    // Notifications own their deadline (toast expiry plus the bounded icon poll). The slot
+    // is private so the host can clear it when neither is pending; min-merging into the
+    // shared slot could never retract an expired deadline.
+    let notification_wake = reactor.owned_wake_deadline();
     // Tray-only slot: a silent dbusmenu item sends no D-Bus event, so the loop needs its own
-    // one-shot wake at the layout deadline. A separate slot keeps it from clobbering shared_wake.
+    // one-shot wake at the layout deadline. A separate slot keeps it from clobbering the
+    // shell's shared wake.
     let tray_wake = reactor.owned_wake_deadline();
     let tray_wake_host = tray_host.clone();
     let mut notification_dnd_projected = None;
@@ -1031,7 +1035,7 @@ pub(super) fn execute() -> Result<(), String> {
                         host.set_game_mode(runtime, state.game_mode.active());
                         host.set_session_locked(runtime, state.shell.session_locked());
                     }
-                    if let Err(error) = host.tick(runtime, Some(&shared_wake)) {
+                    if let Err(error) = host.tick(runtime, Some(&notification_wake)) {
                         eprintln!("flamewm-shell: notification UI update failed: {error}");
                     }
                     let dnd = host.dnd_enabled();
@@ -1069,28 +1073,28 @@ pub(super) fn execute() -> Result<(), String> {
                         std::time::Instant::now(),
                     )
                 });
-                match badge_result {
-                    Some(Ok(Some(next))) => {
-                        // Ordering (E356): this tick runs after the reactor dispatch that
-                        // woke the loop, never during its wait, so the badge deadline cannot
-                        // be missed by the timeout already spent. `set` marks the slot dirty
-                        // when the merged value moves earlier, and the next loop step's
-                        // dispatch recomputes the earliest wake before it sleeps; between
-                        // this tick returning and that dispatch nothing parks. The next
-                        // turn is safe too: `publish_wake` keeps the slot's current value as
-                        // a candidate and the badge tick re-reports its live deadline every
-                        // turn, so an earlier badge wake survives the timers publish.
-                        shared_wake.set(Some(shared_wake.get().map_or(next, |old| old.min(next))));
-                    }
+                let badge_next = match badge_result {
+                    Some(Ok(Some(next))) => Some(next),
                     Some(Err(error)) => {
                         // An unavailable XShape/input overlay may disable the badge,
                         // but must never terminate the shell or its taskbar. Disabled is
                         // final: the fd keeps draining, no reconnect follows.
                         eprintln!("flamewm-shell: launch feedback disabled: {error:?}");
                         badge_tick.borrow_mut().disabled = true;
+                        None
                     }
-                    _ => {}
-                }
+                    _ => None,
+                };
+                // Replace, never min-merge: this slot has one owner. An overdue instant is
+                // pushed one frame out so a badge that cannot advance cannot spin the loop.
+                badge_wake.set(badge_next.map(|at| {
+                    let now = std::time::Instant::now();
+                    if at > now {
+                        at
+                    } else {
+                        now + std::time::Duration::from_millis(16)
+                    }
+                }));
                 // The sections above only read plain snapshot values (volume,
                 // battery, network, game mode, displays, settings), so they are
                 // safe on a partially ticked state, and their tooltip/badge

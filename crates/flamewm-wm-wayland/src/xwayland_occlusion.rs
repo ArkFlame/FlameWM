@@ -105,7 +105,7 @@ pub(super) fn update(state: &State) {
     );
     let single;
     let outputs: &[Rect] = if state.pointer_layout.is_empty() {
-        single = [state.output_rect_on(&state.output.name())];
+        single = [state.output_rect_of_handle(&state.output)];
         &single
     } else {
         &state.pointer_layout

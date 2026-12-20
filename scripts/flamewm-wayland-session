@@ -292,12 +292,18 @@ chain_stage_presented() {
 # allowed when none is left, so the old process never shares DRM master or the VT with the new one.
 chain_reap_owned() {
     local i pid left
+    local -a pids=()
     chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-3}"
+    # chain_descendants walks every /proc entry, so re-scan every 0.5 s and only check
+    # the known pids in between: the same 5 s bound, a fraction of the /proc reads.
     for (( i = 0; i < 50; i++ )); do
+        if (( i % 5 == 0 )); then
+            mapfile -t pids < <(chain_descendants | sort -un)
+        fi
         left=0
-        while IFS= read -r pid; do
+        for pid in "${pids[@]}"; do
             if [[ -n "$pid" && "$pid" != "$$" ]] && kill -s 0 "$pid" 2>/dev/null; then left=1; break; fi
-        done < <(chain_descendants | sort -un)
+        done
         (( left == 0 )) && return 0
         chain_pause 0.1
     done
@@ -1324,8 +1330,20 @@ compositor_first_ms=""
 compositor_ready_ms=""
 compositor_firstframe_ms=""
 compositor_presented_ms=""
-scan_compositor() {
+# The waits below poll liveness every 100 ms, but grepping the (growing) session log
+# four times per poll is the expensive part. Scan at most every 250 ms; callers that
+# need the final answer after a wait pass `force`. Detection is delayed by <250 ms,
+# which is invisible next to the multi-second startup budget.
+SCAN_INTERVAL_MS=250
+last_scan_ms=-1000
+scan_compositor() { # [force]
     [[ -n "$LOG_FILE" ]] || return 0
+    local now
+    now="$(now_ms)"
+    if [[ "${1:-}" != force ]] && (( now - last_scan_ms < SCAN_INTERVAL_MS )); then
+        return 0
+    fi
+    last_scan_ms=$now
     if [[ -z "$compositor_first_ms" ]] \
         && grep -qE 'FLAMEWM-WAYLAND-STARTUP stage=(seat|drm|outputs|libinput) ' "$LOG_FILE" 2>/dev/null; then
         compositor_first_ms="$(now_ms)"
@@ -1408,14 +1426,26 @@ socket_ok=0
 # file is reported, never deleted.
 attempt_epoch="$(date +%s)"
 socket_detail="absent"
+# The cheap checks (existence, type, owner, mtime) stay at the 100 ms poll rate, so
+# a socket that appears is noticed at once. Only the connect probe -- a socat/nc
+# process with its own timeout -- is throttled: while the compositor is still
+# binding, probing 10x/s just burns CPU and can stretch the wait past its budget.
+last_connect_probe_ms=-1000
 socket_validate() { # path
-    local p="$1" mtime
+    local p="$1" mtime now
     [[ -e "$p" ]] || { socket_detail="absent"; return 1; }
     [[ -S "$p" ]] || { socket_detail="not_a_socket"; return 1; }
     [[ -O "$p" ]] || { socket_detail="not_owned"; return 1; }
     mtime="$(stat -c %Y "$p" 2>/dev/null || printf 0)"
     if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime + 1 < attempt_epoch )); then
         socket_detail="stale_before_attempt"; return 1
+    fi
+    if command -v socat >/dev/null 2>&1 || command -v nc >/dev/null 2>&1; then
+        now="$(now_ms)"
+        if (( now - last_connect_probe_ms < 500 )); then
+            socket_detail="connect_pending"; return 1
+        fi
+        last_connect_probe_ms=$now
     fi
     if command -v socat >/dev/null 2>&1; then
         timeout --foreground 2 socat -u /dev/null "UNIX-CONNECT:$p" >/dev/null 2>&1 \
@@ -1440,8 +1470,14 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
         sleep 0.1
         waited=$(( waited + 100 ))
     done
+    # One last probe at the end of the budget: the throttle must not hide a socket
+    # that appeared in its final interval.
+    if (( ! socket_ok )); then
+        last_connect_probe_ms=-1000
+        socket_validate "$socket_path" && socket_ok=1
+    fi
 fi
-scan_compositor
+scan_compositor force
 if (( socket_ok )); then
     export WAYLAND_DISPLAY="$SOCKET_NAME"
     stage socket ok 0 "wayland_display=$SOCKET_NAME,validation=$socket_detail"
@@ -1457,17 +1493,26 @@ xwayland_display=""
 if (( socket_ok )) && [[ -n "$LOG_FILE" ]]; then
     waited=0
     while (( waited < STARTUP_TIMEOUT_MS )); do
-        xwayland_display="$(grep -oE 'XWayland ready on DISPLAY=:[0-9]+' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/.*DISPLAY=//')"
-        [[ -n "$xwayland_display" ]] && break
+        # Grep the log only every 300 ms: the announcement is a one-line event and a
+        # sub-second detection delay is irrelevant next to the socket/XWayland budget.
+        if (( waited % 300 == 0 )); then
+            xwayland_display="$(grep -oE 'XWayland ready on DISPLAY=:[0-9]+' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/.*DISPLAY=//')"
+            [[ -n "$xwayland_display" ]] && break
+            # The compositor says so the moment Xwayland cannot start: stop waiting out the budget.
+            grep -qaE '^flamewm-wayland: XWayland (unavailable|failed to start)' "$LOG_FILE" 2>/dev/null && break
+        fi
         scan_compositor
-        # The compositor says so the moment Xwayland cannot start: stop waiting out the budget.
-        grep -qaE '^flamewm-wayland: XWayland (unavailable|failed to start)' "$LOG_FILE" 2>/dev/null && break
         pid_alive "$session_pid" || break
         sleep 0.1
         waited=$(( waited + 100 ))
     done
+    # Final look after the budget: the 300 ms cadence must not miss a line that
+    # arrived in its last interval (the budget itself is env-tunable and may be short).
+    if [[ -z "$xwayland_display" ]]; then
+        xwayland_display="$(grep -oE 'XWayland ready on DISPLAY=:[0-9]+' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/.*DISPLAY=//')"
+    fi
 fi
-scan_compositor
+scan_compositor force
 if [[ -n "$xwayland_display" ]]; then
     export DISPLAY="$xwayland_display"
     stage xwayland ok 0 "display=$xwayland_display"
@@ -1551,7 +1596,7 @@ activation_lock_acquire() { # -> 0 when held or when flock is unavailable; 1 on 
     (( ACTIVATION_LOCK_HELD )) && return 0
     command -v flock >/dev/null 2>&1 || return 0
     lock="$dir/flamewm-activation-env.$(id -u).lock"
-    ( exec 9>>"$lock" ) 2>/dev/null || return 1
+    # One open: the real one below already reports failure, the subshell test only cost a fork.
     exec 9>>"$lock" || return 1
     if flock -w "$ACTIVATION_LOCK_WAIT_S" 9; then
         ACTIVATION_LOCK_HELD=1
@@ -1710,6 +1755,9 @@ else
         (( $(now_ms) - start_ms < READY_TIMEOUT_MS )) || break
         sleep 0.1
     done
+    # Throttled scans may have missed a `presented` line written in the last interval:
+    # read the log once more before deciding to stop a compositor that did present.
+    scan_compositor force
     if ! compositor_presented && pid_alive "$session_pid"; then
         first_frame_timed_out=1
         missing=""
@@ -1767,17 +1815,23 @@ fi
 
 # Advisory probe, off the critical path: the compositor is already running or gone, so this can no
 # longer delay startup. Its result is recorded before the failure report reads it.
-# The probe still runs after a compositor death: its [FAIL] lines (no seat, no GPU) explain the crash.
-probe_out="$(run_bounded "$PROBE_TIMEOUT_S" "$SESSION" --probe 2>&1)"; probe_rc=$?
-log "probe exit=$probe_rc (advisory; does not change the session exit code)"
-if [[ -n "$probe_out" ]]; then
-    # The probe prints DBUS_SESSION_BUS_ADDRESS as an informational line: keep it out of the log.
-    printf '%s\n' "$probe_out" | grep -v 'DBUS_SESSION_BUS_ADDRESS' | grep -vE 'unix:(path|abstract)=' | sed 's/^/  /'
-fi
-if (( probe_rc == 0 )); then
-    stage probe ok 0 "advisory,exit=0"
+# It launches a second compositor process with a 20 s bound, so a healthy login does not pay for it:
+# it runs only when the session did not present (its [FAIL] lines then explain the crash) or when
+# explicitly requested. FLAMEWM_WAYLAND_PROBE=1 restores the unconditional run for diagnostics.
+if ! compositor_presented || [[ "${FLAMEWM_WAYLAND_PROBE:-0}" == 1 ]]; then
+    probe_out="$(run_bounded "$PROBE_TIMEOUT_S" "$SESSION" --probe 2>&1)"; probe_rc=$?
+    log "probe exit=$probe_rc (advisory; does not change the session exit code)"
+    if [[ -n "$probe_out" ]]; then
+        # The probe prints DBUS_SESSION_BUS_ADDRESS as an informational line: keep it out of the log.
+        printf '%s\n' "$probe_out" | grep -v 'DBUS_SESSION_BUS_ADDRESS' | grep -vE 'unix:(path|abstract)=' | sed 's/^/  /'
+    fi
+    if (( probe_rc == 0 )); then
+        stage probe ok 0 "advisory,exit=0"
+    else
+        stage probe fail "$probe_rc" "advisory,continuing,exit=$probe_rc"
+    fi
 else
-    stage probe fail "$probe_rc" "advisory,continuing,exit=$probe_rc"
+    stage probe skip 0 "healthy_startup,set_FLAMEWM_WAYLAND_PROBE=1_to_run"
 fi
 
 # Wait for the compositor. A forwarded signal interrupts `wait`; loop until the child is really gone.
@@ -1786,7 +1840,7 @@ while :; do
     wait "$session_pid"; result=$?
     pid_alive "$session_pid" || break
 done
-scan_compositor
+scan_compositor force
 elapsed_ms=$(( $(now_ms) - start_ms ))
 elapsed_s=$(( elapsed_ms / 1000 ))
 if [[ -n "$watchdog_pid" ]]; then

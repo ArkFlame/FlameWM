@@ -588,6 +588,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 {
                     Ok(mut child) => {
                         let deadline = std::time::Instant::now() + OPEN_DEADLINE;
+                        // xdg-open is usually instant; when a handler hangs, probe on a
+                        // widening interval instead of a fixed 50 ms tick for 30 s.
+                        let mut pause = std::time::Duration::from_millis(50);
                         loop {
                             match child.try_wait() {
                                 Ok(Some(status)) if status.success() => break Ok(()),
@@ -597,7 +600,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                                     ));
                                 }
                                 Ok(None) if std::time::Instant::now() < deadline => {
-                                    thread::sleep(std::time::Duration::from_millis(50));
+                                    thread::sleep(pause);
+                                    pause = (pause * 2).min(std::time::Duration::from_millis(250));
                                 }
                                 Ok(None) => {
                                     let _ = child.kill();

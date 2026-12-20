@@ -582,13 +582,19 @@ fn wait_for_exit(pid: rustix::process::Pid, grace: Duration) -> Option<bool> {
 /// Pre-pidfd fallback: samples the child until it exits or `grace` elapses.
 fn sample_until_exit(child: &mut Child, grace: Duration) -> bool {
     let deadline = Instant::now() + grace;
+    // Widen the probe instead of a fixed 5 ms tick: the grace is a quarter of a
+    // second, so this costs a handful of wakes, not fifty, and still reaps well
+    // inside it.
+    let mut pause = HANGUP_POLL;
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(_)) => return true,
-            Ok(None) => std::thread::sleep(HANGUP_POLL),
             // An error is not evidence of exit; keep the child alive through
             // the grace period so the caller kills it before the final wait.
-            Err(_) => std::thread::sleep(HANGUP_POLL),
+            Ok(None) | Err(_) => {
+                std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
         }
     }
     false
@@ -732,6 +738,43 @@ mod tests {
         }
     }
 
+    /// Waits, bounded by `timeout`, for the one byte a test shell writes after installing its
+    /// SIGHUP trap. A closed pipe (child already gone) also ends the wait, so a broken child fails
+    /// the caller's assertions instead of hanging the test. The parent blocks only here in the
+    /// test; the production close path never waits for readiness.
+    fn wait_for_trap_installed<R: std::os::fd::AsFd + Read>(readiness: &mut R, timeout: Duration) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            // The poll fd borrows `readiness`; end that borrow before reading the byte.
+            let ready = {
+                let mut fds = [PollFd::new(&*readiness, PollFlags::IN)];
+                match poll(&mut fds, Some(&wait)) {
+                    Ok(0) => return,
+                    Ok(_) => true,
+                    Err(rustix::io::Errno::INTR) => {
+                        // A signal must not extend the wait past its deadline.
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            if ready {
+                let mut byte = [0_u8; 1];
+                let _ = readiness.read(&mut byte);
+            }
+            return;
+        }
+    }
+
     #[test]
     fn echo_runs_on_a_pty_and_output_is_readable() {
         let launch = Launch {
@@ -864,12 +907,16 @@ mod tests {
         let mut polite = Command::new("/bin/sh")
             .args([
                 "-c",
-                "trap 'echo saved > \"$0\"; exit 0' HUP; while :; do sleep 0.05; done",
+                "trap 'echo saved > \"$0\"; exit 0' HUP; printf r; while :; do sleep 0.05; done",
             ])
             .arg(&marker)
+            .stdout(Stdio::piped())
             .spawn()
             .expect("spawn polite shell");
-        std::thread::sleep(Duration::from_millis(50));
+        // The shell writes one byte after the trap is installed; wait for that instead of
+        // guessing that 50 ms is long enough under load.
+        let mut readiness = polite.stdout.take().expect("readiness pipe");
+        wait_for_trap_installed(&mut readiness, Duration::from_secs(10));
         let status = hangup_then_reap(&mut polite).expect("reap the polite shell");
         assert!(status.success(), "the polite shell exits from its HUP trap");
         assert_eq!(
@@ -881,10 +928,12 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         // A child that ignores the hangup is still gone before the master closes.
         let mut stubborn = Command::new("/bin/sh")
-            .args(["-c", "trap '' HUP; while :; do sleep 0.05; done"])
+            .args(["-c", "trap '' HUP; printf r; while :; do sleep 0.05; done"])
+            .stdout(Stdio::piped())
             .spawn()
             .expect("spawn stubborn shell");
-        std::thread::sleep(Duration::from_millis(50));
+        let mut readiness = stubborn.stdout.take().expect("readiness pipe");
+        wait_for_trap_installed(&mut readiness, Duration::from_secs(10));
         let status = hangup_then_reap(&mut stubborn).expect("reap the stubborn shell");
         assert_eq!(
             status.signal(),

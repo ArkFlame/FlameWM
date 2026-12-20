@@ -13,7 +13,8 @@ refresh_caches() {
         update-mime-database /usr/share/mime >/dev/null 2>&1 || :
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
-        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+        # No -f: removing our files already invalidates the cache; skip the work when it did not.
+        gtk-update-icon-cache -q -t /usr/share/icons/hicolor >/dev/null 2>&1 || :
     fi
     if command -v fc-cache >/dev/null 2>&1 && [ -d /usr/share/flamewm/assets ]; then
         fc-cache -q /usr/share/flamewm/assets >/dev/null 2>&1 || :

@@ -529,12 +529,16 @@ fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
         text
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Exponential backoff: the first poll keeps the old 5 ms cadence, but a slow
+    // `fc-match` no longer wakes the thread ~600 times before the deadline.
+    let mut backoff = std::time::Duration::from_millis(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(Some(_)) | Err(_) => return None,
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
             }
             Ok(None) => {
                 let _ = child.kill();
@@ -568,8 +572,13 @@ fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::Path
     let file = fallback_font_file_uncached(c, language);
     FALLBACK_FONT_FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= FAMILY_RESOLVE_CACHE_CAP {
-            cache.clear();
+        // Evict one entry rather than clearing: a miss spawns `fc-match`, so a
+        // wholesale reset after the cap turned one new character into a process
+        // burst for every cached fallback on the next paint.
+        if cache.len() >= FAMILY_RESOLVE_CACHE_CAP
+            && let Some(oldest) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest);
         }
         cache.insert(key, file.clone());
     });
@@ -592,9 +601,9 @@ fn fallback_font_file_uncached(c: char, language: Option<&str>) -> Option<std::p
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilyId(Arc<str>);
 
-/// Bound on cached `FamilyId::resolve` answers (positive and negative). The
-/// cache clears wholesale when full: family sets are tiny (a handful of
-/// previewed families), so eviction simplicity beats LRU bookkeeping here.
+/// Bound on cached `FamilyId::resolve` answers (positive and negative). A full
+/// cache evicts one entry: family sets are tiny (a handful of previewed
+/// families), and a wholesale clear would re-run `fc-match` for every one.
 const FAMILY_RESOLVE_CACHE_CAP: usize = 64;
 
 thread_local! {
@@ -619,8 +628,12 @@ impl FamilyId {
         let resolved = preferred_font_file(family).map(|_| Arc::from(family));
         FAMILY_RESOLVE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.len() >= FAMILY_RESOLVE_CACHE_CAP {
-                cache.clear();
+            // One out, one in: clearing re-resolves every cached family through
+            // `fc-match` on the next frame.
+            if cache.len() >= FAMILY_RESOLVE_CACHE_CAP
+                && let Some(oldest) = cache.keys().next().cloned()
+            {
+                cache.remove(&oldest);
             }
             cache.insert(family.to_owned(), resolved.clone());
         });

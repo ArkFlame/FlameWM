@@ -317,8 +317,12 @@ fn ink_for_key(key: InkKey) -> Option<Palette> {
     let resolved = ink_for_uncached(key);
     INK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= INK_CACHE_CAP {
-            cache.clear();
+        // One eviction, not a full reset: the ink solve is the expensive part of
+        // every frame's projection, so clearing the memo re-solves every key.
+        if cache.len() >= INK_CACHE_CAP
+            && let Some(oldest) = cache.keys().next().copied()
+        {
+            cache.remove(&oldest);
         }
         cache.insert(key, resolved);
     });
@@ -419,7 +423,7 @@ const fn standard_rgb(appearance: Appearance) -> u32 {
 }
 
 /// Cap for the appearance-keyed material cache. A live desktop holds a handful of distinct glass
-/// appearances, so a full cache is reset rather than grown.
+/// appearances, so a full cache evicts its oldest entry rather than growing.
 const REGULAR_CACHE_CAP: usize = 16;
 
 /// Same rationale as `REGULAR_CACHE_CAP`: a live desktop has a handful of distinct ink appearances.
@@ -439,8 +443,12 @@ fn regular(appearance: Appearance) -> (u32, u16, u16) {
     let resolved = regular_uncached(appearance);
     REGULAR_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= REGULAR_CACHE_CAP {
-            cache.clear();
+        // Evict one entry so the other cached materials stay warm; a reset made
+        // the next frame re-run the scrim binary searches for every appearance.
+        if cache.len() >= REGULAR_CACHE_CAP
+            && let Some(oldest) = cache.keys().next().copied()
+        {
+            cache.remove(&oldest);
         }
         cache.insert(appearance, resolved);
     });

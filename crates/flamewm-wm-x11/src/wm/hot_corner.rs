@@ -195,6 +195,14 @@ impl<C: Connection> Wm<'_, C> {
                 self.send_root_xi_select(opcode, motion)?;
             }
         }
+        // Nothing can sample and no dwell or trailing sample is owed: skip the clock read
+        // and the sampler bookkeeping on every idle turn.
+        if !corners_live
+            && self.hot_corner.dwell_deadline.is_none()
+            && !self.hot_corner.sample_pending
+        {
+            return Ok(());
+        }
         let now = Instant::now();
         let due = self
             .hot_corner

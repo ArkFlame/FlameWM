@@ -63,6 +63,11 @@ impl<C: Connection> Wm<'_, C> {
     /// Per-turn upkeep: restores the nominal size when the window ends or the setting went off.
     pub(super) fn tick_shake_locate(&mut self) {
         let enabled = live_settings::shake_to_locate_enabled();
+        // Disabled and no restore pending: `restore_due` could only return false, so
+        // skip the clock read on every idle turn.
+        if !enabled && self.shake_locate.machine.deadline_ms().is_none() {
+            return;
+        }
         let now_ms = self.shake_locate.now_ms();
         if self.shake_locate.machine.restore_due(now_ms, enabled) {
             apply_cursor_size(live_settings::cursor_size());

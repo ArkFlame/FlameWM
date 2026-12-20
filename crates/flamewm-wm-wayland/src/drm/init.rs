@@ -301,6 +301,9 @@ pub(super) fn init_backend(
     };
     // The watch is reinstalled after a reconnect, so its shared state lives in `shared`.
     let shared = LogindWatchShared::from_env();
+    // The lock shortcut launches through the same tracked supervisor as logind, so a locker started
+    // by hand is relaunched when it exits while the session stays locked.
+    install_lock_shortcut_supervisor(handle, &shared);
     install_logind_bus_watch(handle, &drm, session_fd, session_generation, &shared)?;
     // Pauses and resumes drained while waiting for activation are answered now, in delivery order. An
     // activation is not replayed: `is_active` already reflects it and the device is live.
@@ -782,8 +785,7 @@ fn dispatch_logind_bus(
                     )
                 };
                 if let Some(command) = plan {
-                    track_lock_spawn(&shared.relaunch_state, handle, command, now);
-                    shared.lock_spawn_pending.set(Some(now));
+                    spawn_tracked_lock(shared, handle, command, now, &state.socket_name);
                 } else if !suppressed
                     && !crate::session_lock::lock_client_available(live)
                     && !shared.lock_ignored_logged.get()
@@ -824,8 +826,7 @@ fn dispatch_logind_bus(
                 if sleep_lock_policy(true, lock_config) == SleepLockAction::LockBeforeSuspend {
                     match plan {
                         Some(command) => {
-                            track_lock_spawn(&shared.relaunch_state, handle, command, now);
-                            shared.lock_spawn_pending.set(Some(now));
+                            spawn_tracked_lock(shared, handle, command, now, &state.socket_name);
                             locker_spawned_at = Some(now);
                         }
                         None if suppressed => locker_spawned_at = shared.lock_spawn_pending.get(),
@@ -1012,21 +1013,69 @@ fn lock_poll_decision(
     }
 }
 
+/// Spawns `command` through the tracked supervisor, arms its poll timer and records the launch so an
+/// immediate second request is suppressed. Every lock launch in this module goes through here.
+fn spawn_tracked_lock(
+    shared: &LogindWatchShared,
+    loop_handle: &LoopHandle<'static, State>,
+    command: crate::session_lock::LockCommand,
+    now: Instant,
+    socket: &str,
+) {
+    track_lock_spawn(&shared.relaunch_state, loop_handle, command, now, socket);
+    shared.lock_spawn_pending.set(Some(now));
+}
+
+/// Routes the lock shortcut through the same tracked supervisor as the logind launches, so a locker
+/// requested by hand is relaunched by [`poll_lock_relaunch`] if it exits while the session is locked.
+fn install_lock_shortcut_supervisor(
+    handle: &LoopHandle<'static, State>,
+    shared: &LogindWatchShared,
+) {
+    let hook_shared = shared.clone();
+    let hook_handle = handle.clone();
+    crate::session_lock::install_tracked_lock_launch(Rc::new(
+        move |state: &State, command: crate::session_lock::LockCommand| {
+            let now = Instant::now();
+            // A live locker owns the session: a second client would only fight it for the lock. A dead
+            // locker's surface is not alive, so its exit still reaches the supervisor and is relaunched.
+            if state.lock_surface().is_some() {
+                return;
+            }
+            if spawn_suppressed(hook_shared.lock_spawn_pending.get(), now) {
+                return;
+            }
+            spawn_tracked_lock(&hook_shared, &hook_handle, command, now, &state.socket_name);
+        },
+    ));
+}
+
+/// Spawns `command` tracked and records it as the current client. The caller owns the poll timer:
+/// [`track_lock_spawn`] arms it, and a relaunch is already inside it.
+fn spawn_tracked_into(
+    r: &mut LockRelaunch,
+    command: crate::session_lock::LockCommand,
+    now: Instant,
+    socket: &str,
+) {
+    r.handle = Some(crate::session_lock::spawn_lock_client_tracked(
+        command.clone(),
+        socket,
+    ));
+    r.command = Some(command);
+    r.history.push(now);
+    r.exit_latched = false;
+}
+
 /// Spawns `command` tracked so its exit is seen, and arms the poll timer while the handle is live.
 fn track_lock_spawn(
     relaunch: &Rc<RefCell<LockRelaunch>>,
     loop_handle: &LoopHandle<'static, State>,
     command: crate::session_lock::LockCommand,
     now: Instant,
+    socket: &str,
 ) {
-    let handle = crate::session_lock::spawn_lock_client_tracked(command.clone());
-    {
-        let mut r = relaunch.borrow_mut();
-        r.handle = Some(handle);
-        r.command = Some(command);
-        r.history.push(now);
-        r.exit_latched = false;
-    }
+    spawn_tracked_into(&mut relaunch.borrow_mut(), command, now, socket);
     arm_lock_relaunch_timer(relaunch, loop_handle);
 }
 
@@ -1088,9 +1137,8 @@ fn poll_lock_relaunch(
                     "flamewm-wayland: lock client exited while locked detail=relaunch attempt={}",
                     r.history.len() + 1
                 );
-                r.handle = Some(crate::session_lock::spawn_lock_client_tracked(command));
-                r.history.push(now);
-                r.exit_latched = false;
+                // Already inside the timer, so this tick keeps it armed for the new client.
+                spawn_tracked_into(&mut r, command, now, &state.socket_name);
                 TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL)
             }
             None => stop_lock_relaunch(&mut r),
@@ -1314,6 +1362,34 @@ mod lock_relaunch_decision_tests {
             lock_poll_decision(true, false, true, true),
             LockPollDecision::Stop
         );
+    }
+
+    /// Pins every row of the table, so a later edit cannot stop on a surface-less exit while the
+    /// session is still locked unless the limit is exhausted. Stopping never unlocks anything.
+    #[test]
+    fn every_row_matches_the_documented_table() {
+        for exit_latched in [false, true] {
+            for session_locked in [false, true] {
+                for surface in [false, true] {
+                    for allowed in [false, true] {
+                        let want = if !session_locked {
+                            LockPollDecision::Stop
+                        } else if !exit_latched || surface {
+                            LockPollDecision::KeepPolling
+                        } else if allowed {
+                            LockPollDecision::Relaunch
+                        } else {
+                            LockPollDecision::Stop
+                        };
+                        assert_eq!(
+                            lock_poll_decision(exit_latched, session_locked, surface, allowed),
+                            want,
+                            "exit={exit_latched} locked={session_locked} surface={surface} allowed={allowed}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

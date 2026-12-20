@@ -6,6 +6,18 @@ use x11rb::protocol::xproto::ImageFormat;
 /// file; this module only caches whether the gate is configured at all.
 const OUTLINE_TUNE_ENV: &str = "FLAMEWM_OUTLINE_TUNE";
 
+/// Everything `outline_strips` reads, so an equal key means an equal strip set.
+type OutlineStripKey = (u32, u32, u32, u32, u32, u8);
+
+thread_local! {
+    /// Last ring strip set, keyed by every input `outline_strips` reads. Chrome paints of one
+    /// frame (hover, focus, title) repeat the same ring, so a hit skips the geometry walk and
+    /// one allocation per strip.
+    static OUTLINE_STRIPS: std::cell::RefCell<
+        Option<(OutlineStripKey, Vec<flamewm_render_core::outline::OutlineStrip>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// Pure gate over a cached environment value: a tune is configured only for a non-empty path.
 #[must_use]
 pub(crate) fn outline_tune_configured(value: Option<&std::ffi::OsStr>) -> bool {
@@ -140,7 +152,7 @@ impl<C: Connection> Wm<'_, C> {
             )?;
             // The ring host decides the client mask and the client inset: settle it before
             // re-placing the client, because a changed outline width moves the client window edge.
-            self.refresh_outline_overlay(client);
+            let _ = self.refresh_outline_overlay(client);
             self.apply_frame_geometry(client)?;
             self.paint_chrome(client)?;
         }
@@ -347,7 +359,7 @@ impl<C: Connection> Wm<'_, C> {
             };
             state.shaped = None;
             self.chrome_runtimes.entry(client).or_default().invalidate();
-            self.refresh_outline_overlay(client);
+            let _ = self.refresh_outline_overlay(client);
             // A tuned width moves the client window edge as well as the ring band.
             self.apply_frame_geometry(client)?;
             self.paint_chrome(client)?;
@@ -412,12 +424,12 @@ impl<C: Connection> Wm<'_, C> {
             height,
             band,
         };
-        let cached = self.client_edges.get(&client).map(|(key, _)| *key);
-        if crate::frame::chrome::client_edges_reusable(cached, key, interactive) {
-            return self
-                .client_edges
-                .get(&client)
-                .map(|(_, edges)| (*edges).clone());
+        // One map lookup: the reusable key and the edges it guards come from the
+        // same entry, so probing with `get` and then reading again hashed twice.
+        if let Some((cached, edges)) = self.client_edges.get(&client)
+            && crate::frame::chrome::client_edges_reusable(Some(*cached), key, interactive)
+        {
+            return Some(edges.clone());
         }
         // One pixel inside the ring band, i.e. the client's outermost painted column/row.
         // All three samples are sent before any reply is awaited: one round trip, not three.
@@ -499,25 +511,29 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Creates the ARGB ring window for `client` when the session can blend one, and drops it when
     /// the outline is off. Only a compositing manager with a 32-bit visual gets an overlay; every
-    /// other session keeps the ring painted into the frame's own pixels.
-    pub(super) fn refresh_outline_overlay(&mut self, client: Window) {
+    /// other session keeps the ring painted into the frame's own pixels. Returns the ring spec the
+    /// caller must paint with, so the paint path computes it once instead of twice.
+    pub(super) fn refresh_outline_overlay(
+        &mut self,
+        client: Window,
+    ) -> Option<(u32, u32, u8, u32)> {
+        let spec = self.outline_spec(client);
         let wanted = self.outline_overlay_available
-            && self
-                .outline_spec(client)
-                .is_some_and(|(_, _, alpha, _)| outline_overlay_wanted(alpha));
+            && spec.is_some_and(|(_, _, alpha, _)| outline_overlay_wanted(alpha));
         if !wanted {
             self.outline_overlays.remove(&client);
-            return;
+            return None;
         }
+        let spec = spec?;
         if self.outline_overlays.contains_key(&client) {
-            return;
+            return Some(spec);
         }
         let Some(state) = self.clients.get(&client) else {
-            return;
+            return None;
         };
         let (frame, outer) = (state.frame, state.outer);
         let Some(renderer) = self.renderer.as_ref() else {
-            return;
+            return None;
         };
         let opened = renderer.borrow().open_outline_overlay(
             u64::from(frame),
@@ -528,10 +544,12 @@ impl<C: Connection> Wm<'_, C> {
         match opened {
             Ok(overlay) => {
                 self.outline_overlays.insert(client, overlay);
+                Some(spec)
             }
             Err(error) => {
                 // Fail open: no overlay, the frame band ring stays the owner.
                 eprintln!("FLAMEWM_OUTLINE_OVERLAY_FAILED client={client} reason={error}");
+                None
             }
         }
     }
@@ -544,28 +562,42 @@ impl<C: Connection> Wm<'_, C> {
         if !self.outline_overlay_available {
             return;
         }
-        self.refresh_outline_overlay(client);
-        let Some((radius, rgb, alpha, thickness)) = self.outline_spec(client) else {
+        let Some((radius, rgb, alpha, thickness)) = self.refresh_outline_overlay(client) else {
             return;
         };
         let Some(state) = self.clients.get(&client) else {
             return;
         };
         let (width, height) = (state.outer.width.max(1), state.outer.height.max(1));
-        let strips = flamewm_render_core::outline::outline_strips(
-            width, height, radius, thickness, rgb, alpha,
-        );
-        let Some(overlay) = self.outline_overlays.get_mut(&client) else {
-            return;
-        };
-        let painted = match overlay.configure((0, 0), (width, height), radius) {
-            Ok(()) => overlay.present(&strips),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = painted {
-            eprintln!("FLAMEWM_OUTLINE_OVERLAY_PAINT_FAILED client={client} reason={error}");
-            self.outline_overlays.remove(&client);
-        }
+        // Hover, focus and title paints of one frame repeat the same ring. Memoise the last
+        // strip set: the key is everything the strips derive from, and a hit skips both the
+        // geometry walk and one allocation per strip.
+        let key = (width, height, radius, thickness, rgb, alpha);
+        OUTLINE_STRIPS.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.as_ref().is_none_or(|(cached, _)| *cached != key) {
+                *memo = Some((
+                    key,
+                    flamewm_render_core::outline::outline_strips(
+                        width, height, radius, thickness, rgb, alpha,
+                    ),
+                ));
+            }
+            let Some((_, strips)) = memo.as_ref() else {
+                return;
+            };
+            let Some(overlay) = self.outline_overlays.get_mut(&client) else {
+                return;
+            };
+            let painted = match overlay.configure((0, 0), (width, height), radius) {
+                Ok(()) => overlay.present(strips),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = painted {
+                eprintln!("FLAMEWM_OUTLINE_OVERLAY_PAINT_FAILED client={client} reason={error}");
+                self.outline_overlays.remove(&client);
+            }
+        });
     }
 
     pub(super) fn pressed_control(&self, client: Window) -> Option<FrameControl> {

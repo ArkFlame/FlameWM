@@ -311,8 +311,11 @@ pub fn discard_in_place_output(dir: &Path, top_level: &[OsString]) {
     }
 }
 
-/// Cancel-watch period: bounds how long a cancel takes to reach the archiver.
-const CANCEL_WATCH: Duration = Duration::from_millis(20);
+/// Cancel-watch period: bounds how long a cancel takes to reach the archiver. The
+/// watcher is woken by the condvar when the job finishes, so the period only
+/// caps cancel latency: 100 ms is imperceptible and costs five times fewer wakes
+/// than the old 20 ms tick over a long extraction.
+const CANCEL_WATCH: Duration = Duration::from_millis(100);
 
 /// User-facing text for an archiver failure. Encryption and cancellation get their own wording.
 #[must_use]

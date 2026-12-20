@@ -291,11 +291,15 @@ where
             let grab_stop = &grab_stop;
             let _pipeline_guard = PipelineStopOnDrop(pipeline_stop, grab_stop);
             let forwarder = scope.spawn(move || {
+                // The flags are plain atomics with no wake channel: poll them, but
+                // back off so an idle recording does not wake every 5 ms.
+                let mut pause = Duration::from_millis(5);
                 while !pipeline_stop.load(Ordering::Relaxed) {
                     if stop.load(Ordering::Relaxed) {
                         grab_stop.store(true, Ordering::Relaxed);
                     }
-                    thread::park_timeout(Duration::from_millis(5));
+                    thread::park_timeout(pause);
+                    pause = (pause * 2).min(Duration::from_millis(50));
                 }
                 grab_stop.store(true, Ordering::Relaxed);
             });
@@ -460,7 +464,7 @@ where
             pipeline_stop.store(true, Ordering::Relaxed);
             drop(rx);
             worker.thread().unpark();
-            // Joining the forwarder first waits at most its 5ms poll interval. Its
+            // Joining the forwarder first waits at most its 50ms poll cap. Its
             // `Err` is deliberately ignored: the body is only atomic loads/stores and
             // a bounded park, and the unconditional `grab_stop` store below covers a
             // forwarder that died before its final store, so the worker join cannot
@@ -521,7 +525,7 @@ impl Write for EncoderInput {
     }
 
     /// Stall bound for direct callers, matching `write_frame`: five seconds without
-    /// progress (including repeated `Interrupted`, which parks 5 ms per retry) fails,
+    /// progress (including repeated `Interrupted`, which parks a frame per retry) fails,
     /// however long steady progress takes. The recording path never
     /// reaches this override -- `write_frame` calls `write` only -- so no timeout
     /// layers stack on either route to the pipe.
@@ -543,7 +547,9 @@ impl Write for EncoderInput {
                     last_progress = Instant::now();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    thread::park_timeout(Duration::from_millis(5));
+                    // A signal interrupted the write; the retry can run at once, but
+                    // a signal storm must not spin, so back off a frame.
+                    thread::park_timeout(Duration::from_millis(16));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let timeout = Timespec {
@@ -567,11 +573,15 @@ impl Write for EncoderInput {
 pub fn finish_encoder(child: &mut Child, flush: bool) -> io::Result<ExitStatus> {
     if flush {
         let deadline = Instant::now() + Duration::from_secs(10);
+        // ffmpeg's flush is usually quick; widen the exit probe so a slow one
+        // does not cost forty wakeups a second for the whole deadline.
+        let mut pause = Duration::from_millis(25);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) if Instant::now() < deadline => {
-                    thread::park_timeout(Duration::from_millis(25));
+                    thread::park_timeout(pause);
+                    pause = (pause * 2).min(Duration::from_millis(100));
                 }
                 Ok(None) => break,
                 Err(error) => {

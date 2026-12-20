@@ -102,6 +102,11 @@ impl SurfaceController {
 
     pub fn redraw_dirty(&mut self) -> Result<(), String> {
         let _guard = flamewm_profiler::start("render.present");
+        // Idle reactor turns call this with nothing to paint: return before
+        // collecting ids or scanning for the dock rect. The loop would be empty.
+        if self.surfaces.is_empty() {
+            return Ok(());
+        }
         let ids: Vec<SurfaceId> = self.surfaces.keys().copied().collect();
         // The dock rect is a scan over every surface and cannot change while a redraw runs
         // (redraw never resizes a surface), so resolve it once for the whole batch.

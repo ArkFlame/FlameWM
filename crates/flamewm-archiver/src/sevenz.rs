@@ -686,8 +686,11 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         // result and the reader is detached below. The entries cap is honored here exactly
         // as in the collecting loop above.
         let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
+        // The reader is expected at once; widen the probe instead of a fixed
+        // 5 ms tick for the whole timeout when it is wedged.
+        let mut drain_wait = POLL_FIRST;
         loop {
-            match rx.recv_timeout(POLL_FIRST) {
+            match rx.recv_timeout(drain_wait) {
                 Ok(ListingLine::Entry(entry)) => {
                     if entries.len() >= MAX_LISTING_ENTRIES {
                         failure = Some(ArchiveError::Unsupported(format!(
@@ -716,6 +719,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                         reader_detached = true;
                         break;
                     }
+                    drain_wait = (drain_wait * 2).min(POLL_MAX);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }

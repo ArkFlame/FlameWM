@@ -456,7 +456,7 @@ chain_supervisor() {
     if chain_guard_trip; then
         chain_record guard fail crash_loop 0 "$(chain_works safe)" "$(chain_degraded safe)" \
             "attempts=$CHAIN_ATTEMPTS"
-        preflight_libs "$SESSION" || : # record only; safe mode remains the last resort
+        preflight_cached "$SESSION" || : # record only; safe mode remains the last resort
         run_safe_mode; rc=$?
         # Keep counting while safe mode fails too; only a stage that actually came up clears the loop.
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then chain_clear_guard; fi
@@ -469,7 +469,7 @@ chain_supervisor() {
         ready_mark=""
         if [[ "$stage" == x11 ]]; then
             # Missing NEEDED libraries skip this backend; the chain then picks safe mode.
-            if preflight_libs "$SESSION"; then
+            if preflight_cached "$SESSION"; then
                 if [[ -n "$CHAIN_CACHE_DIR" ]]; then ready_mark="$CHAIN_CACHE_DIR/x11-ready.$$"; rm -f "$ready_mark" 2>/dev/null || :; fi
                 env FLAMEWM_SESSION_ATTEMPT=x11 FLAMEWM_CHAIN_OWNER="$$" FLAMEWM_SESSION_CHAIN_READY_MARK="$ready_mark" "$0" "$@" & CHAIN_CHILD=$!
                 chain_wait "$CHAIN_CHILD"; rc=$?
@@ -478,7 +478,7 @@ chain_supervisor() {
                 rc=78
             fi
         else
-            preflight_libs "$SESSION" || : # record only; safe mode remains the last resort
+            preflight_cached "$SESSION" || : # record only; safe mode remains the last resort
             run_safe_mode; rc=$?
         fi
         CHAIN_STAGE_MS=$(( $(chain_now_ms) - stage_t0_ms ))
@@ -585,6 +585,18 @@ session_preflight_record() { # stage status cause code works degraded [extra]
         mkdir -p "$log_dir" 2>/dev/null || :
         printf '%s\n' "$line" >>"$log_dir/session.log" 2>/dev/null || :
     fi
+}
+
+# One ldd per binary per session: the x11 stage and the safe stage ask for the same
+# binary, and a second run would only fork ldd again and repeat identical records.
+PREFLIGHT_BIN=""
+PREFLIGHT_RC=0
+preflight_cached() { # bin
+    local bin="${1:-}"
+    if [[ -z "$PREFLIGHT_BIN" || "$bin" != "$PREFLIGHT_BIN" ]]; then
+        preflight_libs "$bin"; PREFLIGHT_RC=$?; PREFLIGHT_BIN="$bin"
+    fi
+    return "$PREFLIGHT_RC"
 }
 
 # preflight_libs BIN: record every unresolved NEEDED library and return non-zero so the fallback

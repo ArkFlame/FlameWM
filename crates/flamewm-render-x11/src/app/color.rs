@@ -45,8 +45,12 @@ impl X11App {
                 opaque.r, opaque.g, opaque.b
             ));
         }
-        if self.colors.len() >= COLOR_CACHE_CAPACITY {
-            self.colors.clear();
+        // Evict one entry: a cleared map made every later paint re-issue
+        // XAllocColor for colours that were still on screen.
+        if self.colors.len() >= COLOR_CACHE_CAPACITY
+            && let Some(oldest) = self.colors.keys().next().copied()
+        {
+            self.colors.remove(&oldest);
         }
         self.colors.insert(opaque, xcolor.pixel as u64);
         Ok(xcolor.pixel as u64)

@@ -83,6 +83,11 @@ impl Fetcher for CurlFetcher {
         // Report only when the byte count moved (the first poll always reports), so a stalled transfer
         // does not wake the consumer ten times a second.
         let mut last_reported = u64::MAX;
+        // The size is a file stat, not an event: poll while the transfer makes
+        // progress, then widen the interval to a coarse cap so a slow or stalled
+        // download costs a few wakes per second instead of ten. Cancel is still
+        // noticed within one cap.
+        let mut pause = Duration::from_millis(100);
         loop {
             if let Some(status) = child.try_wait()? {
                 let mut message = String::new();
@@ -108,8 +113,10 @@ impl Fetcher for CurlFetcher {
             if len != last_reported {
                 last_reported = len;
                 progress(len, expected);
+                pause = Duration::from_millis(100);
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(400));
         }
     }
 }

@@ -112,8 +112,12 @@ impl XftBackend {
         }
         // SAFETY: as above; the resolved face is owned by `fallback_faces` from here on.
         let found = unsafe { self.resolve_fallback(key, c) };
-        if self.fallback_for.len() >= MAX_FALLBACK_RESOLUTIONS {
-            self.fallback_for.clear();
+        // Evict one: a cleared map re-runs fontconfig for every character that
+        // was already resolved, and a miss here is a fontconfig round trip.
+        if self.fallback_for.len() >= MAX_FALLBACK_RESOLUTIONS
+            && let Some(oldest) = self.fallback_for.keys().next().copied()
+        {
+            self.fallback_for.remove(&oldest);
         }
         self.fallback_for.insert((key, c), found);
         found.map_or(primary, |index| self.fallback_faces[index].1)

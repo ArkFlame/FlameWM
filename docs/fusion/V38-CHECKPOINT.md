@@ -166,3 +166,14 @@ Guest results (evidence in `antix-lab/evidence/i386-*`):
 
 Gate: the 32-bit guest fails the native Wayland check, so antiX 32-bit stays out of the README. The x64 entry is still
 blocked by the Wayland lock.
+
+## Update: native Wayland session lock (x64 antiX guest, runit + seatd)
+
+Source: the lock shortcut (`Super+L`) now starts `flamewm-lock` with the compositor's `WAYLAND_DISPLAY`
+(`State::lock_session_now`), and `flamewm-lock` is built with its `wayland` feature (`--features flamewm-lock/wayland`).
+Guest evidence (live ISO guest, native DRM on seatd, shell + Explorer running):
+- Super+L: the lock screen (clock, user, password field) covers the output.
+- Wrong password: "Authentication failed", still locked.
+- Locker killed with SIGKILL: the screen goes opaque black, Ctrl+Alt+T and Super+E start nothing (input blocked).
+- First build could not re-lock after that (the shortcut returned early while `session_locked`); fixed to relaunch when no live
+  lock surface exists. Re-verification of the relaunch and the correct-password unlock is below when recorded.

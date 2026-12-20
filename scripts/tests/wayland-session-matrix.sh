@@ -402,8 +402,10 @@ check_file_has "unsupported-line" "$LOG" "stage=capabilities status=fail code=2 
 check_file_lacks_line "compositor-not-started" "$RECORD" "run"
 
 # --- 7. A failing probe is recorded but never changes the session exit code.
+# The probe is skipped on a healthy presented start, so ask for it explicitly here.
 start_case probe-advisory
 add_env STUB_PROBE_RC "3"
+add_env FLAMEWM_WAYLAND_PROBE "1"
 run_wrapper
 check_eq "exit" 0 "$RUN_RC"
 check_file_has "probe-exit" "$LOG" "probe exit=3"

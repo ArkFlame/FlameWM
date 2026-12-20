@@ -283,14 +283,32 @@ impl ApplicationPort for WaylandDesktop {
     }
 }
 
+/// The lock client this compositor would start, resolved with the same plan the lock shortcut
+/// uses. `None` means locking would leave the session without a way to unlock it, so the
+/// capability is not advertised either.
+fn lock_launch_command() -> Option<crate::session_lock::LockCommand> {
+    let policy = crate::session_lock::LockPolicy {
+        lock_on_sleep: true,
+        honour_logind_lock: true,
+    };
+    let env_client = std::env::var(crate::session_lock::LOCK_CLIENT_ENV).ok();
+    crate::session_lock::lock_launch_plan(
+        crate::session_lock::LockTrigger::LogindLock,
+        policy,
+        env_client.as_deref(),
+        crate::session_lock::default_lock_client().as_deref(),
+        crate::session_lock::program_is_launchable,
+    )
+}
+
 impl SessionPort for WaylandDesktop {
     fn session_capabilities(&self) -> SessionCapabilities {
         let can = |verb| flamewm_api::session::power_command(verb).is_some();
         let power = |verb| can(verb);
         SessionCapabilities {
-            // The bundled lock screen is an X11 grab, which cannot secure native Wayland clients.
-            // Not advertised until a compositor-owned session lock exists.
-            lock: false,
+            // A compositor-owned `ext-session-lock` exists, but only a lock client that actually
+            // launches can secure it: without one the session would be locked with no way back.
+            lock: lock_launch_command().is_some(),
             logout: logout_supported(),
             suspend: power(flamewm_api::session::PowerVerb::Suspend),
             hibernate: hibernate_supported(),
@@ -346,11 +364,27 @@ impl SessionPort for WaylandDesktop {
                     });
                 Ok(())
             }
-            SessionAction::Lock
-            | SessionAction::LockPreview
-            | SessionAction::ScreensaverPreview => Err(FlameError::unsupported(
-                "the Wayland compositor has no session lock or screensaver yet",
-            )),
+            SessionAction::Lock => {
+                let command = lock_launch_command().ok_or_else(|| {
+                    FlameError::new(
+                        ErrorCode::Unavailable,
+                        "no launchable session lock client is installed",
+                    )
+                })?;
+                // The same lock client the shortcut starts: it requests this compositor's
+                // `ext-session-lock` global and the compositor's handler covers the session. The
+                // supervisor that relaunches a dead locker needs `&State`, which this port does not
+                // hold, so the launch is untracked; a second locker while one paints is refused by
+                // the compositor, and a dead one leaves the placeholder cover in place. The socket
+                // is the one `main.rs` serves, named by the same documented variable.
+                let socket = std::env::var("FLAMEWM_WAYLAND_SOCKET")
+                    .unwrap_or_else(|_| "wayland-flame".to_owned());
+                crate::session_lock::spawn_lock_client(command, &socket);
+                Ok(())
+            }
+            SessionAction::LockPreview | SessionAction::ScreensaverPreview => Err(
+                FlameError::unsupported("the Wayland compositor has no screensaver preview"),
+            ),
         }
     }
 }

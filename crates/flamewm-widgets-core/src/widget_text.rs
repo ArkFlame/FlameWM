@@ -1,4 +1,5 @@
 use flamewm_desktop_core::sticky::Rgb;
+use std::fmt::Write as _;
 
 pub const MAX_TEMPLATE_LINES: usize = 6;
 pub const MAX_LINE_SPANS: usize = 6;
@@ -29,30 +30,41 @@ impl WallTime {
 
 #[must_use]
 pub fn format_time(time: WallTime, use_24_hour: bool, show_seconds: bool) -> String {
-    let seconds = if show_seconds {
-        format!(":{:02}", time.second)
-    } else {
-        String::new()
-    };
+    // One buffer for the whole string: the clock sync runs every second and the old
+    // per-part `format!`s allocated a scratch String for the seconds suffix alone.
+    let mut text = String::with_capacity(9);
     if use_24_hour {
-        return format!("{:02}:{:02}{seconds}", time.hour, time.minute);
+        let _ = write!(text, "{:02}:{:02}", time.hour, time.minute);
+        if show_seconds {
+            let _ = write!(text, ":{:02}", time.second);
+        }
+    } else {
+        let hour = match time.hour % 12 {
+            0 => 12,
+            hour => hour,
+        };
+        let meridiem = if time.hour < 12 { "AM" } else { "PM" };
+        let _ = write!(text, "{hour}:{:02}", time.minute);
+        if show_seconds {
+            let _ = write!(text, ":{:02}", time.second);
+        }
+        let _ = write!(text, " {meridiem}");
     }
-    let hour = match time.hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
-    let meridiem = if time.hour < 12 { "AM" } else { "PM" };
-    format!("{hour}:{:02}{seconds} {meridiem}", time.minute)
+    text
 }
 
 #[must_use]
 pub fn format_date(time: WallTime, show_weekday: bool, show_year: bool) -> String {
-    let mut date = format!("{} {}", time.day, time.month_name());
-    if show_year {
-        date.push_str(&format!(" {}", time.year));
-    }
+    // Build once, in display order, instead of allocating a new String for the year
+    // suffix and again to prepend the weekday.
+    let mut date = String::with_capacity(24);
     if show_weekday {
-        date = format!("{}, {date}", time.weekday_name());
+        date.push_str(time.weekday_name());
+        date.push_str(", ");
+    }
+    let _ = write!(date, "{} {}", time.day, time.month_name());
+    if show_year {
+        let _ = write!(date, " {}", time.year);
     }
     date
 }
@@ -85,6 +97,15 @@ impl Placeholders {
             _ => return None,
         })
     }
+
+    /// Case-insensitive lookup without allocating for the common all-lowercase name.
+    fn lookup_ascii_case(&self, name: &str) -> Option<String> {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.lookup(&name.to_ascii_lowercase())
+        } else {
+            self.lookup(name)
+        }
+    }
 }
 
 #[must_use]
@@ -101,7 +122,7 @@ pub fn expand_placeholders(text: &str, values: &Placeholders) -> String {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             })
-            .and_then(|end| Some((end, values.lookup(&after[..end].to_ascii_lowercase())?)));
+            .and_then(|end| Some((end, values.lookup_ascii_case(&after[..end])?)));
         if let Some((end, value)) = value {
             output.push_str(&value);
             rest = &after[end + 1..];

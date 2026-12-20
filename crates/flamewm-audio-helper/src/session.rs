@@ -16,7 +16,7 @@ use flamewm_integrations_linux::audio_protocol::{AudioRequest, parse_request};
 pub const READY_WAIT: Duration = Duration::from_secs(2);
 /// Readiness probes back off from the first interval to the cap instead of polling on a
 /// fixed short tick: a backend that starts a moment late is still found, without a tight loop.
-const READY_POLL_START: Duration = Duration::from_millis(25);
+const READY_POLL_START: Duration = Duration::from_millis(50);
 const READY_POLL_MAX: Duration = Duration::from_millis(500);
 
 /// The `PulseAudio` operations the request loop needs.

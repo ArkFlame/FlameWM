@@ -311,6 +311,28 @@ fn unit(result: Result<(), FlameError>) -> Result<ControlResponse, ControlError>
         .map_err(ControlError::from)
 }
 
+/// Caller-supplied launch lists are appended verbatim to the spawned argv, so a
+/// hostile bus peer could otherwise hand a single message millions of strings.
+/// Real callers pass one URI (file handler) or none (shell launchers).
+const MAX_LAUNCH_ARGUMENTS: usize = 1024;
+const MAX_LAUNCH_ARGUMENT_BYTES: usize = 4096;
+
+fn validate_launch_options(options: &ApplicationLaunchOptions) -> Result<(), ControlError> {
+    let bounded = |values: &[String]| {
+        values.len() <= MAX_LAUNCH_ARGUMENTS
+            && values
+                .iter()
+                .all(|value| value.len() <= MAX_LAUNCH_ARGUMENT_BYTES)
+    };
+    if bounded(&options.extra_args) && bounded(&options.uris) {
+        return Ok(());
+    }
+    Err(ControlError::from(FlameError::new(
+        ErrorCode::InvalidArgument,
+        "application launch arguments are too large",
+    )))
+}
+
 pub struct Dispatcher;
 
 impl Default for Dispatcher {
@@ -383,6 +405,7 @@ impl Dispatcher {
                 ControlResponse::Applications(host.search_applications(""))
             }
             ControlRequest::LaunchApplication { app, options } => {
+                validate_launch_options(&options)?;
                 unit(host.launch_application(&app, &options))?
             }
             ControlRequest::ActivateWindow(window) => unit(host.activate_window(window))?,

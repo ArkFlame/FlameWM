@@ -39,8 +39,13 @@ impl XftBackend {
         let runs = unsafe { self.face_runs(key, font, text) };
         let width = unsafe { self.runs_width(&runs, text) };
         if cacheable {
-            if self.measures.len() >= MAX_MEASURE_ENTRIES {
-                self.measures.clear();
+            // One out, one in: wrapping re-measures growing prefixes, so a
+            // wholesale clear threw away exactly the entries about to be asked
+            // for again.
+            if self.measures.len() >= MAX_MEASURE_ENTRIES
+                && let Some(oldest) = self.measures.keys().next().cloned()
+            {
+                self.measures.remove(&oldest);
             }
             self.measures.insert(
                 TextMaskKey::new(&self.preferred_family, text, size, weight, 0),

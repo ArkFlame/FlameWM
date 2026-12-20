@@ -306,8 +306,9 @@ impl WeatherHost {
             return None;
         }
         if self.fetch_on_open {
-            return self
-                .is_stale(now)
+            // No fetch can start while offline, so a `now` deadline would be republished
+            // every turn until the network returns. The online edge wakes the loop itself.
+            return (self.online && self.is_stale(now))
                 .then(|| self.retry_at.map_or(now, |retry_at| retry_at.max(now)));
         }
         if !self.tray_visible || !self.online {

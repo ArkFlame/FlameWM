@@ -27,7 +27,8 @@ done
 [[ -x "$WM" ]] || fail "flamewm binary not executable: $WM"
 Xvfb "$DISPLAY_NAME" -screen 0 1280x800x24 -nolisten tcp -noreset >"$LOG/xvfb.log" 2>&1 &
 xvfb_pid=$!
-timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" \
+# A timed read waits without spinning: `:;` in the loop burned a core while Xvfb came up.
+timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do read -r -t 0.1 <> <(:) || :; done' _ "$DISPLAY_NAME" \
   || fail "Xvfb $DISPLAY_NAME did not accept clients"
 start="$(date +%s.%N)"
 env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" strace -f -ttt -e trace=futex,epoll_wait,epoll_pwait,ppoll,statx \

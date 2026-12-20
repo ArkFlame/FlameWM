@@ -32,8 +32,12 @@ use crate::pidfd;
 const REAP_LIMIT: Duration = Duration::from_millis(250);
 /// How long a dropped, still-running child may keep running before the detached reaper kills it.
 const REAPER_GRACE: Duration = Duration::from_secs(5);
-const REAPER_INTERVAL: Duration = Duration::from_millis(20);
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const REAPER_INTERVAL: Duration = Duration::from_millis(50);
+/// First pause after a refused nonblocking connect; doubles up to [`CONNECT_BACKOFF_MAX`]. The
+/// connect deadline bounds the whole loop, so backing off costs no correctness, only fewer
+/// syscalls while a helper's listen backlog stays full.
+const CONNECT_BACKOFF_START: Duration = Duration::from_millis(1);
+const CONNECT_BACKOFF_MAX: Duration = Duration::from_millis(50);
 
 std::thread_local! {
     static WAIT_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -215,6 +219,7 @@ impl ChildPipe {
         )
         .map_err(io::Error::from)?;
         let until = Instant::now() + deadline;
+        let mut pause = CONNECT_BACKOFF_START;
         loop {
             match connect(fd.as_fd(), &addr) {
                 Ok(()) => break,
@@ -229,7 +234,8 @@ impl ChildPipe {
                             "helper socket backlog full past the connect deadline",
                         ));
                     }
-                    thread::sleep(POLL_INTERVAL);
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(CONNECT_BACKOFF_MAX);
                 }
             }
         }
@@ -486,7 +492,7 @@ impl ChildPipe {
                     loop {
                         match child.try_wait()? {
                             Some(status) => break status,
-                            None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                            None if Instant::now() < deadline => thread::sleep(REAPER_INTERVAL),
                             None => return Err(wait_timed_out()),
                         }
                     }

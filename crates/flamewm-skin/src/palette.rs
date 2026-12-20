@@ -344,8 +344,12 @@ fn on_accent_cached(accent: Rgb) -> Rgb {
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= INK_CACHE_CAP {
-        cache.clear();
+    // Evict one entry, not all: clearing the memo re-solves every accent still on
+    // screen on the next frame, so a full cache used to cost a burst of `powf`.
+    if cache.len() >= INK_CACHE_CAP
+        && let Some(oldest) = cache.keys().next().copied()
+    {
+        cache.remove(&oldest);
     }
     cache.insert(accent, resolved);
     resolved
@@ -388,8 +392,12 @@ pub fn ink_palette_on(surface: Rgb) -> Palette {
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= INK_CACHE_CAP {
-        cache.clear();
+    // One out, one in: a cleared cache re-runs both contrast ratios for every
+    // titlebar material on the next frame.
+    if cache.len() >= INK_CACHE_CAP
+        && let Some(oldest) = cache.keys().next().copied()
+    {
+        cache.remove(&oldest);
     }
     cache.insert(surface, resolved);
     resolved

@@ -198,14 +198,24 @@ fn bridge_cancel(
     let spawned = std::thread::Builder::new()
         .name("remote-cancel-bridge".into())
         .spawn(move || {
+            // The timeout exists only to notice an ops cancel; a transfer can run
+            // for minutes without an event, so widen it while the channel is quiet
+            // instead of polling at a fixed 40 Hz.
+            let mut wait = Duration::from_millis(25);
             loop {
-                match events.recv_timeout(Duration::from_millis(25)) {
-                    Ok(event @ TransferEvent::Progress { .. }) => match bridge_tx.try_send(event) {
-                        Ok(()) | Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => return,
-                    },
+                match events.recv_timeout(wait) {
+                    Ok(event @ TransferEvent::Progress { .. }) => {
+                        wait = Duration::from_millis(25);
+                        match bridge_tx.try_send(event) {
+                            Ok(()) | Err(TrySendError::Full(_)) => {}
+                            Err(TrySendError::Disconnected(_)) => return,
+                        }
+                    }
                     Ok(mut event) => {
                         let deadline = Instant::now() + TERMINAL_RETRY_DEADLINE;
+                        // A full bridge queue is transient; back off instead of a
+                        // fixed 5 ms retry for up to the 30 s deadline.
+                        let mut pause = Duration::from_millis(5);
                         loop {
                             // The remote-fs producer sends on an unbounded channel, so it
                             // never parks here; only this dedicated bridge thread can wait
@@ -227,12 +237,14 @@ fn bridge_cancel(
                                         transfer_cancel.cancel();
                                         return;
                                     }
-                                    std::thread::sleep(Duration::from_millis(5));
+                                    std::thread::sleep(pause);
+                                    pause = (pause * 2).min(Duration::from_millis(50));
                                 }
                             }
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        wait = (wait * 2).min(Duration::from_millis(200));
                         if ops_token.is_cancelled() {
                             transfer_cancel.cancel();
                         }
@@ -477,15 +489,22 @@ fn drive(
     base: u64,
     progress: &mut impl FnMut(u64),
 ) -> Result<u64, Error> {
+    // Same as the cancel bridge: poll the local cancel on a widening interval
+    // between progress events instead of a fixed 50 ms tick.
+    let mut wait = Duration::from_millis(50);
     loop {
-        match events.recv_timeout(Duration::from_millis(50)) {
-            Ok(TransferEvent::Progress { done, .. }) => progress(base + done),
+        match events.recv_timeout(wait) {
+            Ok(TransferEvent::Progress { done, .. }) => {
+                wait = Duration::from_millis(50);
+                progress(base + done);
+            }
             Ok(TransferEvent::Done { bytes }) => {
                 progress(base + bytes);
                 return Ok(bytes);
             }
             Ok(TransferEvent::Failed(error)) => return Err(error),
             Err(RecvTimeoutError::Timeout) => {
+                wait = (wait * 2).min(Duration::from_millis(250));
                 if cancel.is_cancelled() {
                     remote_cancel.cancel();
                 }

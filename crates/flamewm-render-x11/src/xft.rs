@@ -187,8 +187,8 @@ pub struct XftBackend {
     preferred_family: String,
     text_masks: TextMaskCache,
     /// Widths already measured by `XftTextExtentsUtf8`, keyed by family, text, size and weight
-    /// (`pad` is always 0). Wrapping measures every growing prefix of a paragraph, so this map is
-    /// cleared wholesale once it reaches [`MAX_MEASURE_ENTRIES`] to bound its memory.
+    /// (`pad` is always 0). Wrapping measures every growing prefix of a paragraph, so this map
+    /// evicts its oldest entry once it reaches [`MAX_MEASURE_ENTRIES`] to bound its memory.
     measures: HashMap<TextMaskKey, f32>,
     /// Synchronous `XGetImage` readbacks issued for text masks (one per batch).
     pub(crate) readbacks: u64,

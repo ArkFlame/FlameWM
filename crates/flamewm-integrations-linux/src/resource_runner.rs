@@ -58,8 +58,11 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_millis(500);
 /// Longest time shutdown waits for restores. A restore missed here stays journaled, so the next
 /// session's sweep restores it conditionally.
 const RESTORE_DEADLINE: Duration = Duration::from_secs(6);
-/// Pause between settle passes during shutdown.
+/// First pause between settle passes during shutdown, doubled up to [`SETTLE_PAUSE_MAX`].
+/// Restores usually complete on the first pass; the backoff only slows the poll for the
+/// remaining wait inside [`RESTORE_DEADLINE`].
 const SETTLE_PAUSE: Duration = Duration::from_millis(5);
+const SETTLE_PAUSE_MAX: Duration = Duration::from_millis(50);
 /// Upper bound on actions processed per wakeup, guarding against feedback loops.
 const MAX_STEPS: usize = 256;
 /// Systemd's accepted `CPUWeight` range.
@@ -1424,6 +1427,7 @@ impl Runner {
         let deadline = self
             .now_us()
             .saturating_add(u64::try_from(RESTORE_DEADLINE.as_micros()).unwrap_or(u64::MAX));
+        let mut pause = SETTLE_PAUSE;
         loop {
             let now_us = self.now_us();
             let completions = self.backend.poll(now_us / 1000);
@@ -1435,7 +1439,8 @@ impl Runner {
             {
                 break;
             }
-            thread::sleep(SETTLE_PAUSE);
+            thread::sleep(pause);
+            pause = (pause * 2).min(SETTLE_PAUSE_MAX);
         }
     }
 
@@ -1480,11 +1485,14 @@ impl Runner {
         if self.next_wake_us.is_none_or(|at| now_us < at) {
             return Vec::new();
         }
+        // Consume the due deadline before any early return: a past deadline left in place makes
+        // `wait_timeout` zero on every turn, spinning this thread at full CPU while no plan or
+        // coordinator exists to produce a new one.
+        self.next_wake_us = None;
         let (Some(stamp), Some(coordinator)) = (self.stamp.clone(), self.coordinator.as_mut())
         else {
             return Vec::new();
         };
-        self.next_wake_us = None;
         coordinator.on_sample(Input::Tick { stamp, now_us })
     }
 

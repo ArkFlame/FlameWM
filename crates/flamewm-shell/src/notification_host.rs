@@ -122,6 +122,11 @@ const ICON_MID_WINDOW: Duration = Duration::from_millis(500);
 /// Coarse check step once the middle window has passed; bounds the wakes of a stuck request.
 const ICON_SLOW_POLL: Duration = Duration::from_millis(250);
 
+/// Retry floor for a toast deadline that is already due when the wake is published. Expiry runs
+/// before the publish, so a still-due instant means the provider could not make progress; retrying
+/// at this floor keeps a failure bounded instead of turning dispatch into a busy loop.
+const TOAST_RETRY_FLOOR: Duration = Duration::from_millis(50);
+
 /// Next instant to check an unregistered icon loader, strictly after `now` and never past the
 /// expiry limit, so the wait clears on schedule. The step backs off (25, 100, then 250 ms), so a
 /// slow loader costs about a dozen wakes over the whole wait. A finished loader is collected by
@@ -1161,11 +1166,7 @@ impl NotificationHost {
     /// Applies a finished named icon when it belongs to the visible toast. With a registered
     /// wake fd, the icon's arrival schedules the tick that collects it; unregistered loaders
     /// keep the bounded short poll.
-    fn poll_icon(
-        &mut self,
-        runtime: &mut SurfaceRuntime,
-        wake: Option<&flamewm_reactor::WakeDeadline>,
-    ) -> Result<(), String> {
+    fn poll_icon(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         let Some(requested_at) = self.icon_wait else {
             return Ok(());
         };
@@ -1203,17 +1204,9 @@ impl NotificationHost {
             // keep the fallback glyph instead of waking for as long as the toast is visible.
             self.icon_wait = None;
             Ok(())
-        } else if self.icon_event_wake {
-            // The icon worker's fd is registered on the reactor: its wake byte triggers the
-            // tick that collects the raster, so no timer runs while the icon is in flight.
-            Ok(())
         } else {
-            // A loader spawned after startup has no registered fd: wake on a deadline schedule
-            // (fine while the icon is young, coarse later) until it arrives or the limit expires.
-            if let Some(wake) = wake {
-                let deadline = icon_poll_deadline(requested_at, Instant::now());
-                wake.set(Some(wake.get().map_or(deadline, |old| old.min(deadline))));
-            }
+            // Either the icon worker's fd wakes the tick (`icon_event_wake`) or `next_wake`
+            // arms the bounded poll schedule from `icon_wait`.
             Ok(())
         }
     }
@@ -1241,24 +1234,47 @@ impl NotificationHost {
     ) -> Result<(), String> {
         if self.game_active || self.locked {
             // Game mode: no expiry, icon poll, projection or deadline publish. The provider keeps
-            // its queued updates; the exit flush applies them all at once.
+            // its queued updates; the exit flush applies them all at once. The slot is private,
+            // so it is cleared rather than left armed: nothing can retract it later.
             self.game_deferred = true;
+            if let Some(wake) = wake {
+                wake.set(None);
+            }
             return Ok(());
         }
-        // Publish the toast deadline on every path below, including when a step fails: an
-        // error from `expire`, `show` or projection must not leave an expiry the reactor cannot
-        // see. A past deadline left by a failed `expire` is consumed by the next tick, which
-        // removes each expired entry before its fallible send, so every wake makes progress.
-        let result = self.tick_toasts(runtime, wake);
-        self.publish_toast_deadline(wake);
+        // Publish one exact deadline after every path below, including a failed step: the slot
+        // belongs to this host, so replacing it cannot clobber another owner, and clearing it
+        // when nothing is pending is what keeps an idle shell from waking.
+        let result = self.tick_toasts(runtime);
+        if let Some(wake) = wake {
+            wake.set(self.next_wake(Instant::now()));
+        }
         result
     }
 
-    fn tick_toasts(
-        &mut self,
-        runtime: &mut SurfaceRuntime,
-        wake: Option<&flamewm_reactor::WakeDeadline>,
-    ) -> Result<(), String> {
+    /// Earliest instant this host must run again: the next toast expiry or the bounded icon
+    /// poll. An already-due instant is pushed one retry floor out, so a provider that cannot
+    /// expire (or a loader that never answers) costs a bounded retry instead of a zero-timeout
+    /// spin. `None` means no wake is armed at all.
+    fn next_wake(&self, now: Instant) -> Option<Instant> {
+        let toast = self.provider.next_deadline().map(|at| {
+            if at > now {
+                at
+            } else {
+                now + TOAST_RETRY_FLOOR
+            }
+        });
+        let icon = self.icon_wait.and_then(|requested_at| {
+            (!self.icon_event_wake && !icon_wait_expired(requested_at, now))
+                .then(|| icon_poll_deadline(requested_at, now))
+        });
+        match (toast, icon) {
+            (Some(toast), Some(icon)) => Some(toast.min(icon)),
+            (toast, icon) => toast.or(icon),
+        }
+    }
+
+    fn tick_toasts(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         // `expire` only removes entries past their own deadline, so skipping it until the
         // earliest deadline is due is behavior-preserving.
         let now = std::time::Instant::now();
@@ -1273,7 +1289,7 @@ impl NotificationHost {
         if !self.provider.drain_ui_updates().is_empty() {
             self.active_dirty = true;
         }
-        self.poll_icon(runtime, wake)?;
+        self.poll_icon(runtime)?;
         if !self.active_dirty {
             // History-only changes (dismiss, mute, DND, clear) still reproject the centre.
             self.refresh_center(runtime, None)?;
@@ -1348,19 +1364,6 @@ impl NotificationHost {
                 .map_err(|error| format!("hide notification: {error:?}"))?;
         }
         expiry_error.map_or(Ok(()), Err)
-    }
-
-    /// Publishes the earliest toast expiry as the reactor wake, keeping any earlier deadline.
-    /// An empty, non-expiring list publishes nothing, so no timer is armed while idle or hidden.
-    fn publish_toast_deadline(&self, wake: Option<&flamewm_reactor::WakeDeadline>) {
-        // Event-driven ticks carry no reactor wake handle; skip the deadline scan entirely.
-        let Some(wake) = wake else {
-            return;
-        };
-        let Some(deadline) = self.provider.next_deadline() else {
-            return;
-        };
-        wake.set(Some(wake.get().map_or(deadline, |old| old.min(deadline))));
     }
 }
 

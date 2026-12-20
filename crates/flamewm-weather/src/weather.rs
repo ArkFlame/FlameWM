@@ -12,6 +12,7 @@
 //! must not refresh while [`WeatherSettings::enabled`] is false.
 
 use flamewm_api::settings::{SettingValue, SettingsChange, SettingsSnapshot};
+use std::fmt::Write as _;
 
 const NAME_MAX_CHARS: usize = 80;
 
@@ -318,6 +319,19 @@ pub struct WeatherFeed {
 const FEED_SEP: char = '\u{1f}';
 const SNAPSHOT_SEP: char = '\u{1e}';
 
+/// Joins fields without allocating a separator `String` per call (the old
+/// `join(&SEP.to_string())` did, on every feed encode).
+fn join_fields<'a>(fields: impl IntoIterator<Item = &'a str>, separator: char) -> String {
+    let mut text = String::new();
+    for (index, field) in fields.into_iter().enumerate() {
+        if index > 0 {
+            text.push(separator);
+        }
+        text.push_str(field);
+    }
+    text
+}
+
 impl WeatherFeed {
     /// `enabled`, `units`, `location`, state tag, state payload.
     #[must_use]
@@ -337,29 +351,42 @@ impl WeatherFeed {
             .as_ref()
             .map(encode_location)
             .unwrap_or_default();
-        [
-            if self.settings.enabled { "1" } else { "0" },
-            self.settings.units.tag(),
-            &location,
-            tag,
-            &payload,
-        ]
-        .join(&FEED_SEP.to_string())
+        join_fields(
+            [
+                if self.settings.enabled { "1" } else { "0" },
+                self.settings.units.tag(),
+                location.as_str(),
+                tag,
+                payload.as_str(),
+            ],
+            FEED_SEP,
+        )
     }
 
     #[must_use]
     pub fn decode(text: &str) -> Option<Self> {
-        let fields: Vec<&str> = text.split(FEED_SEP).collect();
-        let [enabled, units, location, tag, payload] = fields.as_slice() else {
+        // Split by iterator instead of collecting a Vec: decode runs on every settings or
+        // feed read, and the five fields are matched by position anyway.
+        let mut fields = text.split(FEED_SEP);
+        let (Some(enabled), Some(units), Some(location), Some(tag), Some(payload)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             return None;
         };
+        if fields.next().is_some() {
+            return None;
+        }
         let settings = WeatherSettings {
-            enabled: match *enabled {
+            enabled: match enabled {
                 "1" => true,
                 "0" => false,
                 _ => return None,
             },
-            units: match *units {
+            units: match units {
                 "celsius" => TemperatureUnit::Celsius,
                 "fahrenheit" => TemperatureUnit::Fahrenheit,
                 _ => return None,
@@ -370,7 +397,7 @@ impl WeatherFeed {
                 Some(decode_location(location)?)
             },
         };
-        let state = match *tag {
+        let state = match tag {
             "disabled" => WeatherState::Disabled,
             "unconfigured" => WeatherState::Unconfigured,
             "loading" => WeatherState::Loading,
@@ -385,28 +412,34 @@ impl WeatherFeed {
 }
 
 fn encode_snapshot(s: &WeatherSnapshot) -> String {
-    let days = s
-        .days
-        .iter()
-        .map(|d| {
-            format!(
-                "{}|{}|{}|{}",
-                d.date,
-                condition_tag(d.condition),
-                d.min_c,
-                d.max_c
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    [
-        s.temperature_c.to_string(),
-        condition_tag(s.condition).to_owned(),
-        s.fetched_at.to_string(),
-        days,
-        encode_location(&s.location),
-    ]
-    .join(&SNAPSHOT_SEP.to_string())
+    // One buffer for the day list instead of a Vec of Strings plus join.
+    let mut days = String::new();
+    for (index, day) in s.days.iter().enumerate() {
+        if index > 0 {
+            days.push(';');
+        }
+        let _ = write!(
+            days,
+            "{}|{}|{}|{}",
+            day.date,
+            condition_tag(day.condition),
+            day.min_c,
+            day.max_c
+        );
+    }
+    let temperature_c = s.temperature_c.to_string();
+    let fetched_at = s.fetched_at.to_string();
+    let location = encode_location(&s.location);
+    join_fields(
+        [
+            temperature_c.as_str(),
+            condition_tag(s.condition),
+            fetched_at.as_str(),
+            days.as_str(),
+            location.as_str(),
+        ],
+        SNAPSHOT_SEP,
+    )
 }
 
 fn decode_snapshot(text: &str) -> Option<WeatherSnapshot> {

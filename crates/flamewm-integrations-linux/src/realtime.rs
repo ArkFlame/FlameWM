@@ -189,30 +189,41 @@ fn write_oom_score_adj(value: i32) -> io::Result<()> {
 /// few microseconds at the boost before `exec`; that is the only window, and real-time children are
 /// already reset by the kernel (`SCHED_RESET_ON_FORK`). Safe code only: the workspace forbids
 /// `unsafe`, which rules out a `pre_exec` hook.
+///
+/// The reset is a transaction: [`Ok`] means both fields are at their default, and an [`Err`] means
+/// the child is left exactly as it was. `nice` is applied first; if the later, capability-gated
+/// `oom_score_adj` write is refused, the previous `nice` is restored (increasing `nice` is always
+/// allowed), so a caller never sees a half-reset child. A caller that only logs the error can
+/// therefore treat it as "nothing changed".
 pub fn reset_child_priority(pid: u32) -> io::Result<()> {
     let raw = i32::try_from(pid)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
         .ok_or_else(|| io::Error::other("child pid is not valid"))?;
-    // Change only what differs from the default. A child already at nice 0 or OOM 0 needs no call,
-    // and an unprivileged parent cannot lower a value it raised for the child only when it is
-    // refused, so a refusal is reported as the error (`PermissionDenied`) and never panics.
+    // Read both fields before touching anything: they are the values a refused reset restores.
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let nice =
         nice_from_stat(&stat).ok_or_else(|| io::Error::other("child stat has no nice field"))?;
-    let mut refusal = None;
+    let oom_path = format!("/proc/{pid}/oom_score_adj");
+    let oom = std::fs::read_to_string(&oom_path)?;
+    // Change only what differs from the default. An unprivileged parent cannot raise a value it
+    // lowered for the child only when the kernel refuses, so a refusal is reported as the error
+    // (`PermissionDenied`) and never panics.
     if nice != 0
         && let Err(error) = setpriority_process(Some(raw), 0)
     {
-        refusal = Some(io::Error::from(error));
+        return Err(io::Error::from(error));
     }
-    let oom = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))?;
     if oom.trim() != "0"
-        && let Err(error) = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "0\n")
+        && let Err(error) = std::fs::write(&oom_path, "0\n")
     {
-        refusal.get_or_insert(error);
+        // Roll the `nice` change back so the documented "refused means unchanged" contract holds.
+        if nice != 0 {
+            let _ = setpriority_process(Some(raw), nice);
+        }
+        return Err(error);
     }
-    refusal.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// The `nice` value (field 19) of a `/proc/<pid>/stat` line. The command name may contain spaces
@@ -238,8 +249,9 @@ pub fn spawn_user_program(command: &mut std::process::Command) -> io::Result<std
 const PENDING_REAP_LIMIT: usize = 64;
 /// How long a child is sampled when no reaper thread could be started.
 const REAP_FALLBACK_GRACE: Duration = Duration::from_millis(250);
-/// Step between samples of a child that may have exited.
-const REAP_FALLBACK_POLL: Duration = Duration::from_millis(5);
+/// Step between samples of a child that may have exited. Coarse on purpose: the grace bounds the
+/// wait, and a thread that could not be spawned is a rare, one-shot fallback.
+const REAP_FALLBACK_POLL: Duration = Duration::from_millis(25);
 
 /// Children whose reaper thread could not be started, swept by the next successful launch.
 static PENDING_REAP: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
@@ -381,12 +393,20 @@ mod tests {
     #[test]
     fn children_get_reset_priority_not_the_shells() {
         use std::process::Command;
-        let mut child = Command::new("sleep").arg("5").spawn().expect("sleep runs");
-        let before = child_values(child.id());
-        let result = reset_child_priority(child.id());
-        let after = child_values(child.id());
-        child.kill().ok();
-        child.wait().ok();
+        // `nice` is per-thread and inherited across `fork`: pin this fresh thread to a boosted nice
+        // so the spawned child's `before` does not depend on whatever priority the harness thread
+        // happened to carry, and other tests' `nice` writes cannot leak into this one.
+        let handle = std::thread::spawn(|| {
+            setpriority_process(Some(gettid()), 5).expect("raising nice needs no capability");
+            let mut child = Command::new("sleep").arg("5").spawn().expect("sleep runs");
+            let before = child_values(child.id());
+            let result = reset_child_priority(child.id());
+            let after = child_values(child.id());
+            child.kill().ok();
+            child.wait().ok();
+            (before, result, after)
+        });
+        let (before, result, after) = handle.join().expect("thread");
         match result {
             Ok(()) => assert_eq!(after, (0, 0), "success means fully reset"),
             Err(error) => {

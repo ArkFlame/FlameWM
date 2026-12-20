@@ -45,7 +45,11 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Matches the backend's per-operation deadline, so a silent manager refuses within one window.
 const PROBE_TIMEOUT_MS: u64 = 5_000;
+/// First pause between version-probe polls, doubled up to [`PROBE_PAUSE_MAX`]. A probe answered
+/// on the first turn costs nothing extra; a silent manager is checked a few dozen times, not
+/// five hundred, before the timeout refuses it.
 const PROBE_PAUSE: Duration = Duration::from_millis(10);
+const PROBE_PAUSE_MAX: Duration = Duration::from_millis(50);
 
 /// Why mutation authority was refused. Every refusal leaves the gates unissued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +395,7 @@ fn probe_systemd_version(
     let ticket = backend
         .submit(Op::Probe { access: ReadAccess })
         .map_err(|_| Refusal::ManagerCapability)?;
+    let mut pause = PROBE_PAUSE;
     loop {
         let now_ms = elapsed_ms(origin);
         let completed = backend
@@ -409,7 +414,8 @@ fn probe_systemd_version(
         if now_ms >= PROBE_TIMEOUT_MS {
             return Err(Refusal::ManagerCapability);
         }
-        thread::sleep(PROBE_PAUSE);
+        thread::sleep(pause);
+        pause = (pause * 2).min(PROBE_PAUSE_MAX);
     }
 }
 

@@ -205,7 +205,9 @@ pub fn run_with_timeout(
                         Err(_) => pidfd = None,
                     }
                 } else {
-                    thread::sleep(Duration::from_millis(10));
+                    // No pidfd: sample at the same bound the pidfd poll uses, so the
+                    // fallback does not wake five times as often.
+                    thread::sleep(CANCEL_POLL);
                 }
             }
             Err(error) => {

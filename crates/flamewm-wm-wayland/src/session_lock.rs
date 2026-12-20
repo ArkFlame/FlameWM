@@ -6,6 +6,8 @@
 //! session is locked the compositor paints those surfaces alone, so no other client content is
 //! reachable.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -36,6 +38,38 @@ impl State {
     /// only that holder can unlock; a dead holder leaves the session locked and open to takeover.
     pub fn init_session_lock(&mut self) {
         self.session_lock = Some(crate::lock_global::install::<State>(&self.display));
+    }
+
+    /// Starts the lock client for the lock shortcut. Nothing launches when no client resolves, so the
+    /// session is never locked without a way to unlock it. A launch goes through the installed
+    /// tracked supervisor when the backend has one, so it decides whether a locker already paints (or
+    /// was spawned moments ago) and relaunches a dead one; the shortcut itself never skips a launch
+    /// that could restore a dead locker. A locker that dies leaves the session locked behind an
+    /// opaque cover (see `prune_dead_locks`).
+    pub fn lock_session_now(&self) {
+        let policy = LockPolicy {
+            lock_on_sleep: true,
+            honour_logind_lock: true,
+        };
+        let env = std::env::var(LOCK_CLIENT_ENV).ok();
+        let plan = lock_launch_plan(
+            LockTrigger::LogindLock,
+            policy,
+            env.as_deref(),
+            default_lock_client().as_deref(),
+            program_is_launchable,
+        );
+        let Some(command) = plan else {
+            eprintln!("flamewm-wayland: lock shortcut ignored detail=no_lock_client");
+            return;
+        };
+        match tracked_lock_launch() {
+            Some(launch) => launch(self, command),
+            // No supervisor (a backend without the relaunch timer): keep the old rule that a live
+            // locker is not doubled, and leave the client tracked but unobserved.
+            None if self.lock_surface().is_some() => {}
+            None => spawn_lock_client(command, &self.socket_name),
+        }
     }
 
     /// Forgets every lock surface. Called on unlock. Coverage starts over with nothing covered;
@@ -706,7 +740,8 @@ impl LockSpawnHandle {
 /// reaped on that thread too, so an exited locker leaves no zombie behind. The returned handle
 /// reports the exit; see [`LockSpawnHandle`].
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn spawn_lock_client_tracked(command: LockCommand) -> LockSpawnHandle {
+pub fn spawn_lock_client_tracked(command: LockCommand, socket: &str) -> LockSpawnHandle {
+    let socket = socket.to_owned();
     let exited = Arc::new(AtomicBool::new(false));
     let reaper_flag = Arc::clone(&exited);
     let program = command.program.clone();
@@ -715,6 +750,8 @@ pub fn spawn_lock_client_tracked(command: LockCommand) -> LockSpawnHandle {
         .spawn(move || {
             match std::process::Command::new(&command.program)
                 .args(&command.args)
+                .env("WAYLAND_DISPLAY", &socket)
+                .env_remove("DISPLAY")
                 .spawn()
             {
                 Ok(mut child) => {
@@ -737,10 +774,32 @@ pub fn spawn_lock_client_tracked(command: LockCommand) -> LockSpawnHandle {
     LockSpawnHandle { exited }
 }
 
-/// Fire-and-forget form of [`spawn_lock_client_tracked`] for callers that do not relaunch.
-#[allow(dead_code)] // Retained spawn entry point; the tracked variant is the one in use.
-pub fn spawn_lock_client(command: LockCommand) {
-    let _ = spawn_lock_client_tracked(command);
+/// Fire-and-forget form of [`spawn_lock_client_tracked`] for a backend that owns no relaunch timer:
+/// the client is still reaped on its own thread, but nobody polls the exit flag.
+pub fn spawn_lock_client(command: LockCommand, socket: &str) {
+    let _ = spawn_lock_client_tracked(command, socket);
+}
+
+/// A tracked launch: hands a planned lock client to the supervisor that spawns it and watches its
+/// exit, so an exited locker is relaunched while the session stays locked.
+type TrackedLockLaunch = Rc<dyn Fn(&State, LockCommand)>;
+
+thread_local! {
+    /// Installed once by the backend that owns the lock relaunch timer. Thread-local because the
+    /// supervisor holds the event loop handle and non-`Send` state, and every lock request runs on
+    /// the thread that owns that loop.
+    static TRACKED_LOCK_LAUNCH: RefCell<Option<TrackedLockLaunch>> = RefCell::new(None);
+}
+
+/// Installs the supervisor every lock launch goes through. Called once at backend startup; a
+/// process without it still launches a tracked client, but nothing watches that client's exit.
+pub fn install_tracked_lock_launch(launch: Rc<dyn Fn(&State, LockCommand)>) {
+    TRACKED_LOCK_LAUNCH.with(|slot| *slot.borrow_mut() = Some(launch));
+}
+
+/// The installed supervisor, cloned out so the borrow is not held across the launch.
+fn tracked_lock_launch() -> Option<TrackedLockLaunch> {
+    TRACKED_LOCK_LAUNCH.with(|slot| slot.borrow().clone())
 }
 
 /// Most lock-client launches allowed inside [`RELAUNCH_WINDOW`]. Bounds a crash loop.

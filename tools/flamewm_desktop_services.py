@@ -166,6 +166,23 @@ def notification_fallback_argv(candidate: str, env: dict[str, str]) -> list[str]
     return [candidate]
 
 
+def choose_autostart(
+    env: dict[str, str], find: Callable[[str], str | None] = shutil.which,
+) -> list[str] | None:
+    """The dex command alone, for the phase before dex has run.
+
+    The full provider plan scans /proc, the D-Bus owner table and the service
+    directories; computing it twice per login only to discard everything but
+    autostart is wasted startup CPU.
+    """
+    if not is_flamewm(env):
+        return None
+    dex = executable("dex", find)
+    # Use the upstream parser for OnlyShowIn/Hidden/TryExec; do not implement
+    # a second, security-sensitive Desktop Entry parser in FlameWM.
+    return [dex, "--autostart", "--environment", "FlameWM"] if dex else None
+
+
 def choose_programs(
     env: dict[str, str],
     find: Callable[[str], str | None] = shutil.which,
@@ -178,10 +195,7 @@ def choose_programs(
                 "clipboard": None, "bluetooth": None}
     if notifier_available is None:
         notifier_available = lambda: notification_activatable(session_service_roots(env))
-    dex = executable("dex", find)
-    # Use the upstream parser for OnlyShowIn/Hidden/TryExec; do not implement
-    # a second, security-sensitive Desktop Entry parser in FlameWM.
-    autostart = [dex, "--autostart", "--environment", "FlameWM"] if dex else None
+    autostart = choose_autostart(env, find)
     polkit = None
     polkit_names = tuple(Path(x).name for x in POLKIT_CANDIDATES)
     if not process_active(polkit_names):
@@ -275,7 +289,7 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
         # The native session creates these before WM readiness. Import their
         # per-session XDG overlay, not a global KDE desktop identity.
         env = flamewm_autostart_environment(env)
-        autostart = choose_programs(env)["autostart"]
+        autostart = choose_autostart(env)
         if autostart and not stop.is_set():
             child = launch_program("autostart", autostart, env)
             if child is not None:

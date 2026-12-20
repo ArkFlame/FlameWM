@@ -17,7 +17,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const MAX_ENTRIES: usize = 250_000;
 pub const MAX_DEPTH: usize = 12;
 pub const WALK_BUDGET: Duration = Duration::from_secs(20);
-const WALK_YIELD_BUDGET: Duration = Duration::from_millis(2);
+// One yield per slice keeps the background-priority walk from monopolizing a
+// core; 8 ms is still far below a frame, so the window stays responsive while
+// the walk sheds a quarter of the scheduler churn of a 2 ms slice.
+const WALK_YIELD_BUDGET: Duration = Duration::from_millis(8);
 /// Number of most recently modified files kept for the empty-query view.
 pub const RECENT_LIMIT: usize = 50;
 /// Newest files actually retained, `RECENT_LIMIT` plus a margin. A file leaving the margin still

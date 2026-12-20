@@ -599,6 +599,8 @@ fn throttle_for_millihertz(millihertz: i32) -> Duration {
 
 /// Whether a layer surface on an output gets its callback this pass: the output must be powered on
 /// and its rect must be one the pass answers (`answer`: `None` answers every output).
+/// Test-only: the send paths inline the same rule so they can skip the rect lookup.
+#[cfg(test)]
 fn layer_gets_callback(powered_on: bool, rect: Rect, answer: Option<&[Rect]>) -> bool {
     powered_on && answered(Some(rect), answer)
 }
@@ -795,15 +797,18 @@ fn step_covered_streaks(
             .next()
             .is_some()
     });
-    let ids: Vec<WindowId> = state
+    let mut ids: Vec<WindowId> = state
         .toplevels
         .iter()
         .map(|(id, _)| *id)
         .chain(state.x11.iter().map(|(id, _)| *id))
         .collect();
+    // Sorted once so both the retain and the walk below can binary-search instead of scanning
+    // the id list for every streak entry and every covered window.
+    ids.sort_unstable();
     // Updated in place: no clone of the previous map per pass. Entries of windows that are gone drop out
     // first, then each visited window is rewritten (or removed when its streak ends).
-    streaks.retain(|id, _| ids.contains(id));
+    streaks.retain(|id, _| ids.binary_search(id).is_ok());
     let mut throttled = Vec::new();
     for id in ids {
         let is_covered = covered.contains(&id);
@@ -836,7 +841,7 @@ fn step_covered_streaks(
 /// Whether a Top or Overlay layer surface on any layout output overlaps `frame` (layout coordinates).
 fn layer_overlaps_frame(state: &State, frame: Rect) -> bool {
     layer_outputs(&state.output, state.output_handles.as_slice()).any(|layer_output| {
-        let origin = state.output_rect_on(&layer_output.name());
+        let origin = state.output_rect_of_handle(layer_output);
         let map = layer_map_for_output(layer_output);
         map.layers()
             .filter(|layer| matches!(layer.layer(), Layer::Top | Layer::Overlay))
@@ -901,7 +906,8 @@ fn home_rect(state: &State, surface: &WlSurface) -> Rect {
 /// Home of an unmanaged X11 entry: the output holding most of the rect it is actually drawn in.
 /// X11 surfaces are never tagged in `surface_outputs`, so `output_handle_of` always answers the
 /// primary output for them; the drawn geometry is the only truth about where they are.
-fn unmanaged_home(state: &State, entry: &crate::xwayland::Unmanaged) -> (String, Rect) {
+/// The name is borrowed from the layout (or `primary_name`), so a callback pass allocates nothing.
+fn unmanaged_home<'a>(state: &'a State, entry: &crate::xwayland::Unmanaged) -> (&'a str, Rect) {
     let visible = entry.visible_rect();
     let rect = Rect {
         x: visible.loc.x,
@@ -909,15 +915,13 @@ fn unmanaged_home(state: &State, entry: &crate::xwayland::Unmanaged) -> (String,
         w: visible.size.w,
         h: visible.size.h,
     };
-    let primary = state.output.name();
     let name = crate::output_layout::output_name_for_rect(
         &state.pointer_layout,
         &state.layout_outputs,
         rect,
-        &primary,
-    )
-    .to_owned();
-    let home = state.output_rect_on(&name);
+        state.primary_name.as_str(),
+    );
+    let home = state.output_rect_on(name);
     (name, home)
 }
 
@@ -1025,29 +1029,31 @@ fn owes_frame_callback(surface: &WlSurface) -> bool {
 pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
     let mut owed = Vec::new();
     for (id, top) in &state.toplevels {
+        if !owes_frame_callback(top.wl_surface()) {
+            continue;
+        }
         let frame = match seen_frame(state, *id) {
             SeenFrame::Hidden => continue,
             SeenFrame::Unknown => None,
             SeenFrame::At(_) => Some(home_rect(state, top.wl_surface())),
         };
-        if owes_frame_callback(top.wl_surface()) {
-            // Wake the output that will answer it, not every output its frame overlaps: the send
-            // path answers a surface only on its home output (`home_rect`).
-            owed.push(frame);
-        }
+        // Wake the output that will answer it, not every output its frame overlaps: the send
+        // path answers a surface only on its home output (`home_rect`).
+        owed.push(frame);
     }
     for (id, window) in &state.x11 {
         let Some(surface) = window.wl_surface() else {
             continue;
         };
+        if !owes_frame_callback(&surface) {
+            continue;
+        }
         let frame = match seen_frame(state, *id) {
             SeenFrame::Hidden => continue,
             SeenFrame::Unknown => None,
             SeenFrame::At(_) => Some(home_rect(state, &surface)),
         };
-        if owes_frame_callback(&surface) {
-            owed.push(frame);
-        }
+        owed.push(frame);
     }
     // Unmanaged windows are answered on the output they are actually drawn on. Their surface is
     // never tagged in `surface_outputs`, so `home_rect` would say primary; the visible rect names
@@ -1068,28 +1074,23 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
         let owes = layer_map_for_output(layer_output)
             .layers()
             .any(|layer| owes_frame_callback(layer.layer_surface().wl_surface()));
-        let rect = state.output_rect_on(&name);
-        owed.extend(
-            owed_output_frame(output_callbacks_allowed(state, &name), owes, rect).map(Some),
-        );
+        if owes && output_callbacks_allowed(state, &name) {
+            owed.push(Some(state.output_rect_on(&name)));
+        }
     }
     for locked in &state.locked_outputs {
         let owes = owes_frame_callback(locked.surface.wl_surface());
-        let rect = state.output_rect_on(&locked.output_name);
-        owed.extend(
-            owed_output_frame(
-                output_callbacks_allowed(state, &locked.output_name),
-                owes,
-                rect,
-            )
-            .map(Some),
-        );
+        if owes && output_callbacks_allowed(state, &locked.output_name) {
+            owed.push(Some(state.output_rect_on(&locked.output_name)));
+        }
     }
     owed
 }
 
 /// The wake frame a layer or lock surface adds: its output's rect when the output may receive
 /// callbacks and the surface owes one, else nothing. Pure so the rule is testable without outputs.
+/// Test-only: the send paths inline the rule so an unowed output never looks its rect up.
+#[cfg(test)]
 fn owed_output_frame(powered_on: bool, owes: bool, rect: Rect) -> Option<Rect> {
     (powered_on && owes).then_some(rect)
 }
@@ -1165,6 +1166,8 @@ fn note_if_throttled(
     }
 }
 
+/// Sends this pass's callbacks. `throttled` is sorted by id (`step_covered_streaks` walks the
+/// sorted id list), so membership is a binary search instead of a scan per window.
 fn send_frame_callbacks_with(
     state: &State,
     throttled: &[WindowId],
@@ -1179,12 +1182,17 @@ fn send_frame_callbacks_with(
     // output passed in, so a secondary-output window must not be sent against the primary.
     for (id, top) in &state.toplevels {
         let surface = top.wl_surface();
+        // A toplevel (or popup) that holds no callback is not answered: skip the home/output
+        // resolution and refresh read for it.
+        if !owes_frame_callback(surface) {
+            continue;
+        }
         let home = home_rect(state, surface);
         let Some(hidden) = pass_answer(state, *id, home, answer) else {
             continue;
         };
         let on = state.output_handle_of(surface);
-        let limited = hidden || throttled.contains(id);
+        let limited = hidden || throttled.binary_search(id).is_ok();
         let throttle = toplevel_throttle(limited, output_millihertz(&on));
         cadence_diag::note_throttled(|| limited && has_pending_frame_callback(surface));
         // Only a surface that owes a callback is visited: smithay stamps its throttle `last` on every
@@ -1210,22 +1218,36 @@ fn send_frame_callbacks_with(
     }
     let managed_x11 = state.x11.iter().filter_map(|(id, window)| {
         let surface = window.wl_surface()?;
+        // The consumer only answers a surface that still holds a callback; resolving its home and
+        // output for an idle one was per-window work on every pass.
+        if !has_pending_frame_callback(&surface) {
+            return None;
+        }
         let home = home_rect(state, &surface);
         let hidden = pass_answer(state, *id, home, answer)?;
         let on = state.output_handle_of(&surface);
-        Some((hidden || throttled.contains(id), surface, home, on))
+        Some((
+            hidden || throttled.binary_search(id).is_ok(),
+            surface,
+            home,
+            on,
+        ))
     });
     // A Dock or below-window the scene hides under a fullscreen cover (`walk_scene_on` skips them once the
     // walk stops at the cover) gets the occluded cadence. The set is `handlers::surface_is_hidden`'s, and it
     // needs a cover on every output: an entry is painted on any output the walk does not cover. Menus and
     // tooltips stay visible above the cover and keep the refresh cadence. Desktop entries are left as they
-    // are: `xwayland_occlusion` suspends them.
-    let all_covered = crate::scene::covered_on_every_output(state);
+    // are: `xwayland_occlusion` suspends them. Computed only when an unmanaged entry exists.
+    let all_covered = !state.unmanaged.is_empty() && crate::scene::covered_on_every_output(state);
     let unmanaged_x11 = state.unmanaged.iter().filter_map(|entry| {
         let surface = entry.surface.wl_surface()?;
+        // Only a surface that still holds a callback is answered below.
+        if !has_pending_frame_callback(&surface) {
+            return None;
+        }
         let (name, home) = unmanaged_home(state, entry);
         let hidden = (entry.kind == crate::xwayland::Kind::Dock || entry.below) && all_covered;
-        Some((hidden, surface, home, state.output_handle(&name)))
+        Some((hidden, surface, home, state.output_handle(name)))
     });
     for (is_covered, surface, home, on) in managed_x11.chain(unmanaged_x11) {
         // A visible managed or unmanaged surface is answered only on its home output's pass. A
@@ -1252,14 +1274,19 @@ fn send_frame_callbacks_with(
     // the outputs it woke (`answer`). Each map lock is scoped to its loop body.
     for layer_output in layer_outputs(output, state.output_handles.as_slice()) {
         let layer_name = layer_output.name();
-        let powered_on = output_callbacks_allowed(state, &layer_name);
-        if !layer_gets_callback(powered_on, state.output_rect_on(&layer_name), answer) {
+        // Same rule as `layer_gets_callback`, with the rect lookup only reached for a powered
+        // output: a dark output costs no layout scan.
+        if !output_callbacks_allowed(state, &layer_name)
+            || !answered(Some(state.output_rect_on(&layer_name)), answer)
+        {
             continue;
         }
         // Only a genuinely opaque cover hides the lower layers visually. A translucent fullscreen
         // surface still needs those layers' normal callback cadence so their content can keep moving.
         let opaque_cover = crate::scene::walk_cover_on(state, layer_output)
             .is_some_and(|cover| super::surface_opaque(state, cover));
+        // One refresh read for every layer of this output.
+        let millihertz = output_millihertz(layer_output);
         let map = layer_map_for_output(layer_output);
         for layer in map.layers() {
             let surface = layer.layer_surface().wl_surface();
@@ -1271,7 +1298,7 @@ fn send_frame_callbacks_with(
                     layer.layer(),
                     Layer::Top | Layer::Bottom | Layer::Background
                 );
-            let throttle = toplevel_throttle(hidden, output_millihertz(layer_output));
+            let throttle = toplevel_throttle(hidden, millihertz);
             send_frames_surface_tree(surface, layer_output, time, throttle, |_, _| {
                 callback_primary(hidden, layer_output)
             });
@@ -1282,9 +1309,10 @@ fn send_frame_callbacks_with(
     // Gated like the layers above (powered, and answered by this pass), paced by its own output.
     for locked in &state.locked_outputs {
         let lock_output = state.output_handle_ref(&locked.output_name);
-        let powered_on = output_callbacks_allowed(state, &locked.output_name);
-        let rect = state.output_rect_on(&locked.output_name);
-        if !layer_gets_callback(powered_on, rect, answer) {
+        // Same rule as `layer_gets_callback`, with the rect lookup reached only for a powered output.
+        if !output_callbacks_allowed(state, &locked.output_name)
+            || !answered(Some(state.output_rect_on(&locked.output_name)), answer)
+        {
             continue;
         }
         let surface = locked.surface.wl_surface();
@@ -1365,8 +1393,13 @@ fn on_throttle_recheck(
     generation: u64,
 ) -> TimeoutAction {
     let Ok(d) = drm.try_borrow_mut() else {
-        // Busy: keep the source alive and look again in a millisecond.
-        return TimeoutAction::ToDuration(Duration::from_millis(1));
+        // Busy with a paint on this thread: re-run from an idle callback (which cannot find the
+        // device borrowed) instead of re-arming a 1 ms timer.
+        let again = Rc::clone(drm);
+        state.loop_handle.insert_idle(move |state| {
+            let _ = on_throttle_recheck(state, &again, crtc, generation);
+        });
+        return TimeoutAction::Drop;
     };
     // This source is consumed by its firing: the token is dropped by returning `Drop`. Its map entry goes on every
     // path below, so a fired source never blocks a later arm for the same CRTC.
@@ -1382,8 +1415,8 @@ fn on_throttle_recheck(
         return TimeoutAction::Drop;
     }
     let rect = state.output_rect_on(&name);
-    let covered = d.occluded.clone().unwrap_or_default();
-    let skips = send_frame_callbacks(state, &covered, Some(&[rect]));
+    let covered = d.occluded.as_deref().unwrap_or_default();
+    let skips = send_frame_callbacks(state, covered, Some(&[rect]));
     if let Some(wait) = skip_for(&skips, &name) {
         arm_throttle_recheck(&d.handle, drm, crtc, generation, wait);
     }

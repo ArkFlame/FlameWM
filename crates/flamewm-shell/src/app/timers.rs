@@ -26,6 +26,11 @@ thread_local! {
 /// the first arm of an episode. See the settle arm in `tick`.
 const ZONE_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(5_500);
 
+/// Retry floor for a wake deadline that is already due when published. Re-arming a past
+/// instant makes the reactor dispatch with a zero timeout; one floor keeps a stuck owner
+/// bounded while still making progress soon.
+const OVERDUE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Drops the revision-keyed clock presentation. A same-revision non-derived settings
 /// change (for example `clockFormat` or `taskbarShowSeconds`) keeps `settings_revision`,
 /// so without this the cache would keep serving the pre-change display.
@@ -156,7 +161,12 @@ impl ShellLoop {
     /// Makes the reactor return from dispatch immediately so the next tick runs.
     pub(super) fn request_tick(&self) {
         if let Some(wake) = &self.wake {
-            wake.set(Some(std::time::Instant::now()));
+            let now = std::time::Instant::now();
+            // An already-due slot already guarantees the immediate turn; rewriting it would
+            // dirty the reactor cache (and re-arm the same past instant) for no gain.
+            if wake.get().is_none_or(|at| at > now) {
+                wake.set(Some(now));
+            }
         }
     }
 
@@ -681,26 +691,14 @@ impl ShellLoop {
     pub(crate) fn publish_wake(&self, now: std::time::Instant) {
         let Some(wake) = &self.wake else { return };
         let windows_now = self.shell.snapshot().windows.len();
-        // Fellow shared-slot writers (toast, tray, image) min-merge against the
-        // slot instead of overwriting it, so an earlier deadline they published
-        // since the last tick must survive this publish too; a plain set here
-        // would clobber it with a later shell deadline and miss that wake. The
-        // badge tick in `startup.rs` does the same (`old.min(next)`), and its
-        // retry timer arms `register_timer` rather than writing this slot, so
-        // neither badge path can clobber an earlier shell deadline. A
-        // slot value is therefore a candidate below. A past value is clamped to
-        // now, so its owner still receives a wake even if it missed the tick
-        // that made the value overdue; the owner progresses and clears or
-        // advances its slot on that wake (toast/badge owners do).
-        // A fellow owner that clears early cannot retract its value here: one
-        // shared slot carries no owner identity, so a live early deadline and a
-        // retired one read identically. Retaining it costs one spurious wake at
-        // that instant, where the filter above drops it and the next publish
-        // recomputes from live owners only; dropping the shared candidate
-        // instead would let a later shell deadline clobber a live fellow one
-        // and miss its wake. Per-owner reactor slots would separate these, but
-        // `attach_wake` is handed the shared clone, so that split belongs to
-        // the attach site, not this publish.
+        // This slot is the shell's own: the tray, badge and notification hosts each
+        // own a separate `WakeDeadline`, and the one-shot owners (image, polkit,
+        // bluetooth) no longer publish a deadline at all. A value still here is a
+        // previous shell deadline or a transient `request_tick`, so it is a
+        // candidate below. A past value is dropped: dispatch already woke for it,
+        // and re-arming it at `now` would keep the reactor at a zero timeout
+        // forever. An owner that still needs a wake republishes a future deadline
+        // from its own tick.
         //
         // Per-candidate clamp audit (E301): the reactor saturates any past
         // deadline to a zero timeout, so a past candidate is harmless only
@@ -716,8 +714,9 @@ impl ShellLoop {
         //   due, else `Wait(last + MIN_INTERVAL)` in the future.
         // - `drag_hover_at`: `tick_drag_hover` polls when due; a fired hold
         //   reports no wait, so the deadline clears instead of re-arming past.
-        // - `clock_next_at`: clamped to `now` like `shared_deadline` and
-        //   `osd` (E337), so there is no unclamped candidate left to audit.
+        // - `clock_next_at`: clamped to `now` like `osd` (E337), so there is no
+        //   unclamped candidate left to audit. The final retry floor below also
+        //   keeps any candidate that is still due from becoming a zero timeout.
         //   Clamping is behavior-identical: the reactor saturates a past
         //   deadline to a zero timeout, and `now` is that same zero timeout.
         //   A past value arises when a boundary is crossed during the
@@ -777,8 +776,8 @@ impl ShellLoop {
         // caller sample unconditionally would drop the clamp that keeps a
         // sample taken before a long `sync_dock` from landing in the past.
         let now = now.max(std::time::Instant::now());
-        let shared_deadline = wake.get().map(|at| at.max(now));
-        wake.set(earliest_wake([
+        let shared_deadline = wake.get().filter(|at| *at > now);
+        let next = earliest_wake([
             shared_deadline,
             self.osd.deadline().map(|at| at.max(now)),
             self.switcher.deadline(),
@@ -862,7 +861,11 @@ impl ShellLoop {
             self.weather_tray_retry
                 .next_deadline()
                 .filter(|_| !self.game_mode.active()),
-        ]));
+        ]);
+        // An already-due candidate would become a zero dispatch timeout. Its tick
+        // just ran and did not service it, so retry after one floor instead of
+        // spinning the loop at full CPU.
+        wake.set(next.map(|at| if at > now { at } else { now + OVERDUE_RETRY }));
     }
 
     /// Volume and brightness OSD: shows a kind's snapshot level when it changes and

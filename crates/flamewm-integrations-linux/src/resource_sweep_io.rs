@@ -36,7 +36,11 @@ const BOOT_ID_MAX_BYTES: u64 = 64;
 const PROCS_MAX_BYTES: u64 = 16 * 1024;
 /// Longer than the backend's own five-second operation timeout, so the backend expires first.
 const OP_WAIT: Duration = Duration::from_secs(6);
+/// First pause between backend polls, doubled up to [`POLL_INTERVAL_MAX`]: a completion that
+/// lands immediately is seen at once, while a slow operation costs a few dozen wakeups, not
+/// thousands, over the six-second wait.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+const POLL_INTERVAL_MAX: Duration = Duration::from_millis(50);
 /// Systemd's accepted `CPUWeight` range.
 const WEIGHT_RANGE: std::ops::RangeInclusive<u16> = 1..=10_000;
 
@@ -102,6 +106,7 @@ impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
         let deadline = self
             .now_ms()
             .saturating_add(u64::try_from(OP_WAIT.as_millis()).unwrap_or(u64::MAX));
+        let mut pause = POLL_INTERVAL;
         loop {
             let now = self.now_ms();
             let found = self
@@ -116,7 +121,8 @@ impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
             if now >= deadline {
                 return None;
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(pause);
+            pause = (pause * 2).min(POLL_INTERVAL_MAX);
         }
     }
 

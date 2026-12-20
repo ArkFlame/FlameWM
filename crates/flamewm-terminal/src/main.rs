@@ -404,13 +404,20 @@ fn apply_settings(app: &mut App, snapshot: SettingsSnapshot) -> bool {
 
 fn initial_settings() -> Option<SettingsSnapshot> {
     let deadline = Instant::now() + SETTINGS_BUDGET;
+    // Each failed attempt opens a fresh bus connection and waits up to
+    // `SETTINGS_ATTEMPT`; widen the pause between attempts instead of retrying
+    // on a fixed 100 ms tick for the whole budget.
+    let mut pause = SETTINGS_RETRY_PAUSE;
     loop {
         // A fresh connection per attempt, so a late reply to an abandoned call cannot be read as the next answer.
         let client = ControlClient::connect(BusKind::Session).ok()?;
         match client.call_with_timeout(&ControlRequest::GetSettings, SETTINGS_ATTEMPT) {
             Ok(ControlResponse::Settings(snapshot)) => return Some(snapshot),
             _ if Instant::now() >= deadline => return None,
-            _ => std::thread::sleep(SETTINGS_RETRY_PAUSE),
+            _ => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(500));
+            }
         }
     }
 }

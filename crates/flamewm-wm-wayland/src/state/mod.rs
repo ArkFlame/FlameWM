@@ -1560,6 +1560,19 @@ impl State {
             .unwrap_or_else(|| self.output_rect())
     }
 
+    /// Output-local layout rect of a live output handle: the same row lookup as
+    /// [`Self::output_rect_on`], without allocating the output's name.
+    pub fn output_rect_of_handle(&self, output: &Output) -> Rect {
+        if output == &self.output {
+            return self.output_rect_on(&self.primary_name);
+        }
+        self.layout_outputs
+            .iter()
+            .position(|name| self.output_handle_ref(name) == output)
+            .and_then(|index| self.pointer_layout.get(index).copied())
+            .unwrap_or_else(|| self.output_rect())
+    }
+
     /// Work area of output `name`: its layer zone and the unmanaged struts whose window sits on it,
     /// lifted to layout coordinates. The Dock stays on the primary output.
     pub fn work_area_on(&self, name: &str) -> Rect {

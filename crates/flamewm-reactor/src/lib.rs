@@ -377,7 +377,10 @@ impl Reactor {
                     return TimeoutAction::Drop;
                 }
                 if delay.is_zero() {
-                    return TimeoutAction::ToDuration(delay);
+                    // A zero-delay repeat re-arms a zero-timeout epoll wait, so the loop would
+                    // never park. One millisecond keeps the "as soon as possible" intent while
+                    // giving the reactor a real idle turn.
+                    return TimeoutAction::ToDuration(Duration::from_millis(1));
                 }
                 TimeoutAction::ToInstant(next_repeat_deadline(anchor, delay, Instant::now()))
             })
