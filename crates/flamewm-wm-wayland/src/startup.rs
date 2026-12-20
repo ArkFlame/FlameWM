@@ -111,6 +111,10 @@ pub struct FirstFrameGate {
     last_error: Option<String>,
     /// The session is not ours: vblanks cannot be attributed to our flips while it is paused.
     paused: bool,
+    /// Renders that came back empty (nothing to present) before the first queue.
+    empty_frames: u64,
+    /// Frames held back by a fence or sync decision instead of being queued.
+    deferred_frames: u64,
 }
 
 impl FirstFrameGate {
@@ -130,6 +134,8 @@ impl FirstFrameGate {
             presented_at: None,
             last_error: None,
             paused: false,
+            empty_frames: 0,
+            deferred_frames: 0,
         }
     }
 
@@ -221,6 +227,16 @@ impl FirstFrameGate {
         }
     }
 
+    /// A render came back empty while no flip had been queued.
+    pub fn note_empty(&mut self) {
+        self.empty_frames = self.empty_frames.saturating_add(1);
+    }
+
+    /// `count` frames were deferred (fence or sync) instead of queued in one paint pass.
+    pub fn note_deferred(&mut self, count: u64) {
+        self.deferred_frames = self.deferred_frames.saturating_add(count);
+    }
+
     /// Records the last render or queue error; the deadline line names it.
     pub fn note_error(&mut self, error: impl Into<String>) {
         self.last_error = Some(error.into());
@@ -255,6 +271,12 @@ impl FirstFrameGate {
             self.presented,
             elapsed.as_millis()
         );
+        if self.empty_frames > 0 {
+            detail.push_str(&format!(" empty_frames={}", self.empty_frames));
+        }
+        if self.deferred_frames > 0 {
+            detail.push_str(&format!(" deferred_frames={}", self.deferred_frames));
+        }
         if let Some(error) = &self.last_error {
             detail.push_str(" last_render_error=");
             detail.push_str(error);
@@ -468,5 +490,24 @@ mod tests {
             stall_detail("i915", 63, Duration::from_millis(1002)),
             "pageflip stall detail=driver=i915 crtc=63 elapsed=1002ms"
         );
+    }
+
+    /// A deadline with no queue names how many renders came back empty or were deferred, and still
+    /// reads `no_first_queue`; a queued-but-never-presented flip stays `pageflip_timeout`.
+    #[test]
+    fn no_first_queue_detail_counts_empty_and_deferred_frames() {
+        let mut gate = FirstFrameGate::with_deadline(Duration::from_millis(10));
+        for _ in 0..3 {
+            gate.note_empty();
+        }
+        gate.note_deferred(2);
+        let late = Duration::from_millis(50);
+        assert_eq!(gate.failure(late), NO_FIRST_QUEUE);
+        let detail = gate.failure_detail(NO_FIRST_QUEUE, late);
+        assert!(detail.contains("queued=0"), "{detail}");
+        assert!(detail.contains("empty_frames=3"), "{detail}");
+        assert!(detail.contains("deferred_frames=2"), "{detail}");
+        gate.queued(7);
+        assert_eq!(gate.failure(late), PAGEFLIP_TIMEOUT);
     }
 }

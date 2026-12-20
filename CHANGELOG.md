@@ -1,3 +1,19 @@
+## 0.2.54 — native DRM first-frame startup (HP Pavilion dv6000 report)
+
+Report: `flamewm-wayland` exited with `no_first_queue` (queued=0 presented=0 crtc=none) after ~9 s while
+the presentation counters showed 1055 composited frames and no render or queue error.
+
+- Fix (suspected cause, hardware-unverified): every output now calls `reset_state()` right after its
+  `DrmCompositor` is built, so the first paint is never judged empty against the CRTC state a previous
+  DRM master left behind. Smithay forces non-empty frames from `reset_state` until the first `queue_frame`.
+  Before this, an empty first result kept the output dirty and repainting without ever queueing.
+- Diagnostics: the `stage=firstframe` failure detail now carries `empty_frames=` and `deferred_frames=`,
+  so the next failure names whether renders were empty, deferred by a fence, or never attempted.
+- Not changed: the first-presentation gate, its deadline, fence handling and scanout policy.
+- Unverified: no access to the affected laptop or its logs. Acceptance needs a native DRM cold start with
+  `stage=presented status=ok code=8`; if it still fails, the new counters in
+  `wayland-session-last-failure.log` identify the branch.
+
 ## 0.2.53 — terminal keystrokes no longer click, stale window icons
 
 - Terminal: typed keys are no longer reported to mouse-aware programs as a left click at the pointer position.

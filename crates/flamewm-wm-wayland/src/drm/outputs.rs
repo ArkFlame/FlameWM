@@ -1073,6 +1073,18 @@ pub(super) fn build_output(
         "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=ok",
         rung.format, rung.modifiers
     );
+    // Nothing is on this CRTC yet, whatever state the previous DRM master (firmware, fbcon, a login
+    // screen) left on it. `reset_state` re-reads the CRTC and forces `render_frame` to report a
+    // non-empty frame until the first `queue_frame`, so the very first paint can never be judged
+    // "unchanged" against that inherited state and dropped; without it an output can repaint forever
+    // with `is_empty` results and never queue (`no_first_queue`). It touches only the surface state.
+    let mut compositor = compositor;
+    if let Err(error) = compositor.reset_state() {
+        eprintln!(
+            "flamewm-wayland: init phase=compositor reset_state failed on {}: {error}",
+            output.name()
+        );
+    }
     // Once a plane rung is chosen the real scanout formats are known: publish them as the
     // Scanout-preference feedback snapshot. Never call this before the ladder has picked a rung.
     // Planes AND renderer must both support a format, so every scanout hint keeps a composited

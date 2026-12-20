@@ -4422,6 +4422,7 @@ impl Drm {
                                 // lifetime count, and flips are pushed only with a queue). So this output's FIFO
                                 // is empty and `wake_keep_flips` equals `empty` plus dirty: keep depth-1 behaviour.
                                 if self.first_frame.queued_count() == 0 {
+                                    self.first_frame.note_empty();
                                     out.frames.wake_keep_flips();
                                 }
                             } else {
@@ -4750,6 +4751,9 @@ impl Drm {
         }
         if let Some(error) = last_error {
             self.first_frame.note_error(error);
+        }
+        if deferred > 0 {
+            self.first_frame.note_deferred(deferred as u64);
         }
         // Logged once each, not once per paint: a wedged GPU would otherwise flood the log that a
         // hardware diagnosis depends on.
