@@ -135,6 +135,7 @@ ui/
 @exec scripts/proc-smaps-top
 @exec scripts/pool-run
 @exec scripts/perf-loop
+@exec scripts/v41-xephyr-repro
 @exec scripts/perf-compose
 @exec scripts/perf-clients
 @exec scripts/measure-panic-profile
