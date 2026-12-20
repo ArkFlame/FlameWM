@@ -63,9 +63,13 @@ impl<C: Connection> Wm<'_, C> {
     /// Per-turn upkeep: restores the nominal size when the window ends or the setting went off.
     pub(super) fn tick_shake_locate(&mut self) {
         let enabled = live_settings::shake_to_locate_enabled();
-        // Disabled and no restore pending: `restore_due` could only return false, so
-        // skip the clock read on every idle turn.
-        if !enabled && self.shake_locate.machine.deadline_ms().is_none() {
+        // Disabled, no restore pending and no detector history: `restore_due` could
+        // only return false, so skip the clock read on every idle turn. A non-empty
+        // machine still runs once so disabling drops its history, as documented.
+        if !enabled
+            && self.shake_locate.machine.deadline_ms().is_none()
+            && self.shake_locate.machine == ShakeLocate::new()
+        {
             return;
         }
         let now_ms = self.shake_locate.now_ms();

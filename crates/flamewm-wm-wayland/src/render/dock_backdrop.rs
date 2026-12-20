@@ -387,7 +387,8 @@ fn scene_stamp(
     region: Rectangle<i32, Physical>,
     scale: f64,
 ) -> Vec<(RectKey, CommitCounter)> {
-    let mut stamp = Vec::new();
+    // Every element is an upper bound: only the overlapping ones are kept.
+    let mut stamp = Vec::with_capacity(elements.len());
     for element in elements {
         let geometry = element.geometry(Scale::from(scale));
         if region.overlaps(geometry) {

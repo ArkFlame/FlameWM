@@ -150,6 +150,30 @@ static NAV_FOLDED: std::sync::LazyLock<Vec<(String, Vec<String>)>> =
             .collect()
     });
 
+/// Node ids of each `NAV_PAGES` row, formatted once. A nav-search projection used to build
+/// three `String`s per page (`nav-`, `nav-group-`, `nav-group-count-`) on every key press.
+pub(crate) struct NavIds {
+    pub(crate) nav: String,
+    pub(crate) group: String,
+    pub(crate) count: String,
+}
+
+static NAV_IDS: std::sync::LazyLock<Vec<NavIds>> = std::sync::LazyLock::new(|| {
+    NAV_PAGES
+        .iter()
+        .map(|(slug, _, _)| NavIds {
+            nav: format!("nav-{slug}"),
+            group: format!("nav-group-{slug}"),
+            count: format!("nav-group-count-{slug}"),
+        })
+        .collect()
+});
+
+/// Preformatted ids of `NAV_PAGES[index]`.
+pub(crate) fn nav_ids_at(index: usize) -> Option<&'static NavIds> {
+    NAV_IDS.get(index)
+}
+
 /// Match `NAV_PAGES[index]` against an already lowercased `needle`.
 pub(crate) fn nav_page_matches_at(index: usize, needle: &str) -> bool {
     NAV_FOLDED.get(index).is_some_and(|(title, keywords)| {

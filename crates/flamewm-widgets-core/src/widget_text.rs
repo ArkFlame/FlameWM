@@ -1,4 +1,5 @@
 use flamewm_desktop_core::sticky::Rgb;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 pub const MAX_TEMPLATE_LINES: usize = 6;
@@ -82,24 +83,25 @@ pub struct Placeholders {
 }
 
 impl Placeholders {
-    fn lookup(&self, name: &str) -> Option<String> {
-        let percent =
-            |value: Option<u8>| value.map_or_else(|| "--%".to_owned(), |v| format!("{v}%"));
+    fn lookup<'a>(&'a self, name: &str) -> Option<Cow<'a, str>> {
+        let percent = |value: Option<u8>| {
+            value.map_or_else(|| Cow::Borrowed("--%"), |v| Cow::Owned(format!("{v}%")))
+        };
         Some(match name {
-            "username" | "user" => self.username.clone(),
-            "hostname" | "host" => self.hostname.clone(),
-            "time" => self.time.clone(),
-            "date" => self.date.clone(),
-            "weekday" | "day" => self.weekday.clone(),
+            "username" | "user" => Cow::Borrowed(self.username.as_str()),
+            "hostname" | "host" => Cow::Borrowed(self.hostname.as_str()),
+            "time" => Cow::Borrowed(self.time.as_str()),
+            "date" => Cow::Borrowed(self.date.as_str()),
+            "weekday" | "day" => Cow::Borrowed(self.weekday.as_str()),
             "cpu" => percent(self.cpu_percent),
             "memory" | "ram" => percent(self.memory_percent),
-            "uptime" => self.uptime.clone(),
+            "uptime" => Cow::Borrowed(self.uptime.as_str()),
             _ => return None,
         })
     }
 
     /// Case-insensitive lookup without allocating for the common all-lowercase name.
-    fn lookup_ascii_case(&self, name: &str) -> Option<String> {
+    fn lookup_ascii_case<'a>(&'a self, name: &str) -> Option<Cow<'a, str>> {
         if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
             self.lookup(&name.to_ascii_lowercase())
         } else {
@@ -328,8 +330,12 @@ pub fn fit_lines(mut lines: Vec<Vec<Span>>) -> Vec<Vec<Span>> {
 }
 
 #[must_use]
-pub fn display_text(text: &str) -> String {
-    text.replace(' ', "\u{a0}")
+pub fn display_text(text: &str) -> Cow<'_, str> {
+    if text.contains(' ') {
+        Cow::Owned(text.replace(' ', "\u{a0}"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 #[must_use]
@@ -546,7 +552,7 @@ mod tests {
 
     #[test]
     fn display_text_keeps_spaces_and_width_grows_with_glyph_class() {
-        assert_eq!(display_text(" a b "), "\u{a0}a\u{a0}b\u{a0}");
+        assert_eq!(display_text(" a b ").as_ref(), "\u{a0}a\u{a0}b\u{a0}");
         let narrow = estimate_text_width("iiii", 20.0, false);
         let wide = estimate_text_width("MMMM", 20.0, false);
         assert!(wide > narrow * 2.0);

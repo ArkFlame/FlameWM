@@ -983,6 +983,9 @@ fn rasterize_coverage(
 ) -> Option<Vec<CoveragePixel>> {
     let mut buffer = CoverageBuffer::new(region);
     let mut clips: Vec<Rect> = Vec::new();
+    // One scratch across every command: each row helper clears it, so a command no
+    // longer allocates a fresh run buffer per fill or stroke.
+    let mut runs = Vec::new();
     for command in commands {
         match command {
             PaintCommand::PushClip { rect } => clips.push(scale_rect(*rect, scale)),
@@ -1026,7 +1029,6 @@ fn rasterize_coverage(
                         None => continue,
                     }
                 };
-                let mut runs = Vec::new();
                 for row in 0..height {
                     fill_row_runs_into(&mut runs, width, height, radius, row);
                     for (start, len, coverage) in runs.iter().copied() {
@@ -1069,7 +1071,6 @@ fn rasterize_coverage(
                 let radius =
                     clamp_radius(width_px, height, (*radius * scale).round().max(0.0) as u32);
                 let clip = clip_pixel_bounds(&clips);
-                let mut runs = Vec::new();
                 for row in 0..height {
                     stroke_row_runs_into(&mut runs, width_px, height, radius, thickness, row);
                     for (start, len, coverage) in runs.iter().copied() {

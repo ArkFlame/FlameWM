@@ -755,27 +755,19 @@ pub fn discover(
             }
         })
         .collect::<Vec<_>>();
-    apps.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| {
-                match (
-                    positions.get(a.entry.id().as_str()),
-                    positions.get(b.entry.id().as_str()),
-                ) {
-                    (Some(left), Some(right)) => left.cmp(right),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                }
-            })
-            .then_with(|| {
-                a.entry
-                    .name()
-                    .to_lowercase()
-                    .cmp(&b.entry.name().to_lowercase())
-            })
-            .then_with(|| a.entry.id().as_str().cmp(b.entry.id().as_str()))
+    // sort_by_cached_key builds each component once per app: the old comparator lowercased both
+    // names on every comparison. The key encodes the same order (default first, installed handler
+    // order, folded name, id), and the sort is stable like the comparator it replaces.
+    apps.sort_by_cached_key(|app| {
+        let position = positions
+            .get(app.entry.id().as_str())
+            .map_or((1_usize, 0_usize), |&index| (0, index));
+        (
+            !app.is_default,
+            position,
+            app.entry.name().to_lowercase(),
+            app.entry.id().as_str().to_owned(),
+        )
     });
     let selected = apps.iter().position(|app| app.associated);
     let show_all = selected.is_none();

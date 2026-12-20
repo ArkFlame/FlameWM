@@ -1471,7 +1471,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             selected.and_then(|mime| mime.choices.get(choice_slot))
                         {
                             document.visible(&id, true)?;
-                            document.text(&id, choice.name.clone())?;
+                            document.text_ref(&id, &choice.name)?;
                             document.attribute(
                                 &id,
                                 "aria-pressed",
@@ -1598,33 +1598,43 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return vec![];
         };
         let mut indices: Vec<_> = (0..snapshot.outputs.len()).collect();
-        indices.sort_by_key(|&i| {
+        // The key is built once per output: `sort_by_key` rebuilt it (and re-tested the
+        // geometry validity three times) for every comparison.
+        indices.sort_by_cached_key(|&i| {
             let o = &snapshot.outputs[i];
-            (
-                !o.geometry.is_valid(),
-                if o.geometry.is_valid() {
-                    o.geometry.x
-                } else {
-                    i32::MAX
-                },
-                if o.geometry.is_valid() {
-                    o.geometry.y
-                } else {
-                    i32::MAX
-                },
-                i,
-            )
+            if o.geometry.is_valid() {
+                (false, o.geometry.x, o.geometry.y, i)
+            } else {
+                (true, i32::MAX, i32::MAX, i)
+            }
         });
         indices
     }
 
-    pub(crate) fn output_page_index(&self, slot: usize) -> Option<usize> {
+    fn output_page_index_in(&self, order: &[usize], slot: usize) -> Option<usize> {
         let absolute = self
             .pages
             .output_page
             .checked_mul(OUTPUT_PAGE_SLOTS)?
             .checked_add(slot)?;
-        self.ordered_output_indices().get(absolute).copied()
+        order.get(absolute).copied()
+    }
+
+    pub(crate) fn output_page_index(&self, slot: usize) -> Option<usize> {
+        self.output_page_index_in(&self.ordered_output_indices(), slot)
+    }
+
+    /// [`Self::output_page_slot`] for a caller that already has the visual order, so a loop over
+    /// slots sorts once instead of once per slot.
+    pub(crate) fn output_page_slot_in(
+        &self,
+        order: &[usize],
+        slot: usize,
+    ) -> Option<&flamewm_api::display::OutputSnapshot> {
+        self.client
+            .displays()?
+            .outputs
+            .get(self.output_page_index_in(order, slot)?)
     }
 
     /// Output row `slot` in visual left-to-right order; page/slot and the
@@ -1633,10 +1643,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         slot: usize,
     ) -> Option<&flamewm_api::display::OutputSnapshot> {
-        self.client
-            .displays()?
-            .outputs
-            .get(self.output_page_index(slot)?)
+        self.output_page_slot_in(&self.ordered_output_indices(), slot)
     }
 
     pub(crate) fn execute(&mut self, action: SettingsAction) -> Result<(), String> {

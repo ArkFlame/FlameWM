@@ -379,12 +379,24 @@ fn on_accent_uncached(accent: Rgb) -> Rgb {
 /// is cached by surface RGB rather than re-running both contrast ratios for every window.
 #[must_use]
 pub fn ink_palette_on(surface: Rgb) -> Palette {
+    thread_local! {
+        /// One-entry cache in front of the shared map, like [`on_accent`]: every window of
+        /// one material asks for the same surface, and this hit takes no mutex.
+        static LAST_INK: std::cell::Cell<Option<(Rgb, Palette)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if let Some((cached, ink)) = LAST_INK.with(std::cell::Cell::get)
+        && cached == surface
+    {
+        return ink;
+    }
     let cache = ink_palette_cache();
     {
         let cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(hit) = cache.get(&surface) {
+            LAST_INK.with(|last| last.set(Some((surface, *hit))));
             return *hit;
         }
     }
@@ -400,6 +412,7 @@ pub fn ink_palette_on(surface: Rgb) -> Palette {
         cache.remove(&oldest);
     }
     cache.insert(surface, resolved);
+    LAST_INK.with(|last| last.set(Some((surface, resolved))));
     resolved
 }
 

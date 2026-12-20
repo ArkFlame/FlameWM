@@ -418,7 +418,9 @@ impl Iterator for Walk {
                     .and_then(std::iter::Iterator::collect::<std::io::Result<Vec<_>>>)
                 {
                     Ok(mut children) => {
-                        children.sort_by_key(fs::DirEntry::file_name);
+                        // `file_name` returns an owned `OsString`: cache one per entry instead of
+                        // rebuilding it for every comparison.
+                        children.sort_by_cached_key(fs::DirEntry::file_name);
                         children
                     }
                     Err(err) => return Some(Err(err.into())),

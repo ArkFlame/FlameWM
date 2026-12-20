@@ -31,7 +31,14 @@ pub fn active_outputs(snapshot: &DisplaySnapshot) -> Vec<&OutputSnapshot> {
         .iter()
         .filter(|o| o.connected && o.geometry.is_valid() && o.current_mode.0 != 0)
         .collect();
-    outputs.sort_by_key(|o| (o.geometry.x, o.geometry.y, o.connector.clone()));
+    // Compare the connector by reference: a key closure would clone it on every comparison.
+    outputs.sort_by(|a, b| {
+        (a.geometry.x, a.geometry.y, a.connector.as_str()).cmp(&(
+            b.geometry.x,
+            b.geometry.y,
+            b.connector.as_str(),
+        ))
+    });
     outputs
 }
 

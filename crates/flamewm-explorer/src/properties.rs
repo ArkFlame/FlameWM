@@ -90,15 +90,16 @@ pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
         let Ok(child) = child else {
             continue;
         };
-        let child_path = child.path();
-        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+        // `DirEntry::metadata` is the same no-follow lstat, but the entry already carries the
+        // path: no `PathBuf` is built for entries that are not directories.
+        let Ok(meta) = child.metadata() else {
             continue;
         };
         total += meta.len();
         if !meta.is_dir() {
             continue;
         }
-        let Ok(grandchildren) = fs::read_dir(&child_path) else {
+        let Ok(grandchildren) = fs::read_dir(child.path()) else {
             continue;
         };
         stack.push(grandchildren);

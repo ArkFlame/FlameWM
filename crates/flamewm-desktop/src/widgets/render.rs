@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::sampling::custom_needs;
 use super::sampling::{CustomNeeds, clock_tick};
+use super::sync::NodeId;
 use super::*;
 
 /// Values one widget card hands the document: fill, backdrop blur and corner radius.
@@ -75,12 +76,18 @@ fn widget_surface_from(widget: &Widget, surface: &SurfaceKey) -> WidgetSurface {
 
 pub(crate) fn assign_layers(document: &mut impl UiDocumentAccess) -> Result<(), String> {
     for slot in 1..=MAX_WIDGETS {
-        document.layer(&format!("widget-{slot}"), UiLayer::Content)?;
+        document.layer(
+            NodeId::new(format_args!("widget-{slot}")).as_str(),
+            UiLayer::Content,
+        )?;
     }
     // Drag ghost sits above every widget slot while a gesture is live.
     document.layer("widget-ghost", UiLayer::Overlay)?;
     for index in 0..WIDGET_OVERLAY_CELLS {
-        document.layer(&format!("widget-slot-{index}"), UiLayer::Overlay)?;
+        document.layer(
+            NodeId::new(format_args!("widget-slot-{index}")).as_str(),
+            UiLayer::Overlay,
+        )?;
     }
     document.layer("widget-gallery", UiLayer::Popover)?;
     document.layer("widget-config", UiLayer::Popover)
@@ -405,34 +412,52 @@ fn sync_card_chrome(
     document.node_backdrop(id, surface.blur)?;
     document.opacity(id, card_opacity)?;
     for edge in WIDGET_EDGES {
-        document.visible(&format!("{id}-edge-{edge}"), !widget.locked)?;
+        document.visible(
+            NodeId::new(format_args!("{id}-edge-{edge}")).as_str(),
+            !widget.locked,
+        )?;
     }
     let analog = is_analog(widget);
     document.visible(
-        &format!("{id}-clock"),
+        NodeId::new(format_args!("{id}-clock")).as_str(),
         widget.kind == WidgetKind::Clock && !analog,
     )?;
-    document.visible(&format!("{id}-analog"), analog)?;
+    document.visible(NodeId::new(format_args!("{id}-analog")).as_str(), analog)?;
     document.visible(
-        &format!("{id}-gauge"),
+        NodeId::new(format_args!("{id}-gauge")).as_str(),
         matches!(
             widget.kind,
             WidgetKind::Cpu | WidgetKind::Memory | WidgetKind::Ring
         ),
     )?;
-    document.visible(&format!("{id}-history"), widget.kind == WidgetKind::History)?;
-    document.visible(&format!("{id}-network"), widget.kind == WidgetKind::Network)?;
-    document.visible(&format!("{id}-media"), widget.kind == WidgetKind::Media)?;
-    document.visible(&format!("{id}-weather"), widget.kind == WidgetKind::Weather)?;
     document.visible(
-        &format!("{id}-calendar"),
+        NodeId::new(format_args!("{id}-history")).as_str(),
+        widget.kind == WidgetKind::History,
+    )?;
+    document.visible(
+        NodeId::new(format_args!("{id}-network")).as_str(),
+        widget.kind == WidgetKind::Network,
+    )?;
+    document.visible(
+        NodeId::new(format_args!("{id}-media")).as_str(),
+        widget.kind == WidgetKind::Media,
+    )?;
+    document.visible(
+        NodeId::new(format_args!("{id}-weather")).as_str(),
+        widget.kind == WidgetKind::Weather,
+    )?;
+    document.visible(
+        NodeId::new(format_args!("{id}-calendar")).as_str(),
         widget.kind == WidgetKind::Calendar,
     )?;
     document.visible(
-        &format!("{id}-custom"),
+        NodeId::new(format_args!("{id}-custom")).as_str(),
         widget.kind == WidgetKind::Custom && editing.is_none(),
     )?;
-    document.visible(&format!("{id}-editor"), editing.is_some())?;
+    document.visible(
+        NodeId::new(format_args!("{id}-editor")).as_str(),
+        editing.is_some(),
+    )?;
     Ok(())
 }
 

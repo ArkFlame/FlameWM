@@ -275,9 +275,11 @@ pub fn lower_commands<'a>(
             rgba,
         });
     }
-    let mut stack: Vec<Rect> = Vec::new();
-    // Running intersection of `stack`, maintained on push/pop: primitives no longer re-walk the
-    // whole stack for every rect.
+    // Only the depth of the clip stack is read (emptiness), so a counter replaces a
+    // `Vec<Rect>` of pushed rects that were never looked at again.
+    let mut clip_depth: usize = 0;
+    // Running intersection of the clip stack, maintained on push/pop: primitives no longer
+    // re-walk the whole stack for every rect.
     let mut bounds_stack: Vec<Option<Rect>> = Vec::new();
     let mut bounds: Option<Rect> = None;
     let mut sources = sources.iter().copied();
@@ -285,14 +287,14 @@ pub fn lower_commands<'a>(
         match *command {
             PaintCommand::PushClip { rect } => {
                 let rect = scale_rect(rect, scale);
-                stack.push(rect);
+                clip_depth += 1;
                 bounds_stack.push(bounds);
                 bounds = Some(
                     bounds.map_or(rect, |current| intersect(current, rect).unwrap_or_default()),
                 );
             }
             PaintCommand::PopClip => {
-                stack.pop();
+                clip_depth = clip_depth.saturating_sub(1);
                 bounds = bounds_stack.pop().flatten();
             }
             PaintCommand::FillRect {
@@ -303,7 +305,7 @@ pub fn lower_commands<'a>(
                 let Some((rect, radius)) = visible_fill_bounds(
                     scale_rect(rect, scale),
                     radius * scale,
-                    stack.is_empty(),
+                    clip_depth == 0,
                     bounds,
                 ) else {
                     continue;
@@ -321,7 +323,7 @@ pub fn lower_commands<'a>(
                 radius,
             } => {
                 if let Some(op) =
-                    stroke_op(rect, radius, width, color, scale, stack.is_empty(), bounds)?
+                    stroke_op(rect, radius, width, color, scale, clip_depth == 0, bounds)?
                 {
                     ops.push(op);
                 }
@@ -340,7 +342,7 @@ pub fn lower_commands<'a>(
                 let Some((rect, radius)) = visible_fill_bounds(
                     scale_rect(thumb, scale),
                     3.0 * scale,
-                    stack.is_empty(),
+                    clip_depth == 0,
                     bounds,
                 ) else {
                     continue;

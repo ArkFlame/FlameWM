@@ -140,9 +140,14 @@ pub(crate) fn input_spans(
     entries: &[WindowRect],
 ) -> Vec<(u32, u32, u32)> {
     let (bx, by, bw, bh) = band;
-    let mut spans = Vec::new();
+    // One span per row at least, so the row count is a safe lower bound.
+    let mut spans = Vec::with_capacity(h as usize);
+    // Reused across rows: a tall band is thousands of rows, and a fresh pair of
+    // vectors per row allocated twice per row just to be dropped.
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
     for row in 0..h {
-        let mut intervals: Vec<(u32, u32)> = Vec::new();
+        intervals.clear();
         if row >= by && row < by + bh {
             intervals.push((bx, bx + bw));
         }
@@ -158,8 +163,8 @@ pub(crate) fn input_spans(
         }
         intervals.retain(|&(start, end)| end > start);
         intervals.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::new();
-        for (start, end) in intervals {
+        merged.clear();
+        for &(start, end) in &intervals {
             let start = start.min(w);
             let end = end.min(w);
             if end <= start {
@@ -170,7 +175,7 @@ pub(crate) fn input_spans(
                 _ => merged.push((start, end)),
             }
         }
-        spans.extend(merged.into_iter().map(|(start, end)| (row, start, end)));
+        spans.extend(merged.iter().map(|&(start, end)| (row, start, end)));
     }
     spans
 }

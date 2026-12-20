@@ -340,7 +340,8 @@ impl ThemeStore {
                     .and_then(|text| theme_from_toml(&text).ok())
             })
             .collect();
-        themes.sort_by_key(|a| a.name.to_lowercase());
+        // The folded key is built once per theme: `sort_by_key` would rebuild it on every comparison.
+        themes.sort_by_cached_key(|a| a.name.to_lowercase());
         themes
     }
 

@@ -167,7 +167,8 @@ impl X11App {
         scale: f32,
     ) {
         let family = document.ui_font_family();
-        let mut runs: Vec<(f32, u16, u32, std::sync::Arc<str>)> = Vec::new();
+        // At most one run per retained command.
+        let mut runs: Vec<(f32, u16, u32, std::sync::Arc<str>)> = Vec::with_capacity(count);
         for index in 0..count {
             let Some(command) = self.retained_command(index) else {
                 continue;

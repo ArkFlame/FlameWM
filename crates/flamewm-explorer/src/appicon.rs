@@ -74,28 +74,33 @@ pub fn parse_desktop_entry(text: &str) -> Option<Launcher> {
 }
 
 /// Icon roots, in preference order: user data, legacy per-user icons, then system roots.
-pub fn icon_dirs() -> Vec<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let mut dirs = Vec::with_capacity(6);
-    match env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-        Some(data) => dirs.push(data.join("icons")),
-        None => {
-            if let Some(home) = &home {
-                dirs.push(home.join(".local/share/icons"));
+/// Resolved once: the environment cannot change mid-process and this runs for every
+/// `.desktop` thumbnail, which used to re-read three variables and rebuild the list each time.
+pub fn icon_dirs() -> &'static [PathBuf] {
+    static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let mut dirs = Vec::with_capacity(6);
+        match env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+            Some(data) => dirs.push(data.join("icons")),
+            None => {
+                if let Some(home) = &home {
+                    dirs.push(home.join(".local/share/icons"));
+                }
             }
         }
-    }
-    if let Some(home) = home {
-        dirs.push(home.join(".icons"));
-    }
-    for root in [
-        "/usr/share/icons",
-        "/usr/local/share/icons",
-        "/usr/share/pixmaps",
-    ] {
-        dirs.push(PathBuf::from(root));
-    }
-    dirs
+        if let Some(home) = home {
+            dirs.push(home.join(".icons"));
+        }
+        for root in [
+            "/usr/share/icons",
+            "/usr/local/share/icons",
+            "/usr/share/pixmaps",
+        ] {
+            dirs.push(PathBuf::from(root));
+        }
+        dirs
+    })
 }
 
 /// Paths to probe for an `Icon=` value. An absolute path is the only form accepted as a path:
@@ -208,7 +213,7 @@ pub fn icon_file_in(desktop: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
 /// Icon file named by a `.desktop` entry, using the real icon roots.
 #[must_use]
 pub fn icon_file(desktop: &Path) -> Option<PathBuf> {
-    icon_file_in(desktop, &icon_dirs())
+    icon_file_in(desktop, icon_dirs())
 }
 
 #[cfg(test)]

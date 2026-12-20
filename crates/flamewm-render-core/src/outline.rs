@@ -366,7 +366,8 @@ pub fn outline_strips(
     let mid_h = height - top_h - bottom_h;
     let left_w = band.min(width);
     let right_w = band.min(width - left_w);
-    let mut strips = Vec::new();
+    // Four perimeter bands at most: top, bottom, left, right.
+    let mut strips = Vec::with_capacity(4);
     for (x, y, w, h) in [
         (0, 0, width, top_h),
         (0, height - bottom_h, width, bottom_h),

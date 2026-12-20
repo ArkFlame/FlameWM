@@ -329,7 +329,8 @@ impl X11App {
                         && key.width >= filled.0
                         && key.height >= filled.1 =>
                 {
-                    let mut strips = Vec::new();
+                    // At most the right strip and the bottom strip.
+                    let mut strips = Vec::with_capacity(2);
                     if key.width > filled.0 && filled.1 > 0 {
                         let strip_h = filled.1.min(key.height);
                         let w = key.width - filled.0;

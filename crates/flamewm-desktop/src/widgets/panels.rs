@@ -1,3 +1,4 @@
+use super::sync::NodeId;
 use super::*;
 
 pub(crate) fn hide_panels(document: &mut impl UiDocumentAccess) -> Result<(), String> {
@@ -62,14 +63,16 @@ pub(crate) fn place_gallery(
 ) -> Result<(), String> {
     let placed = panel_rect(work_area, GALLERY_SIZE);
     let count = state.widgets.store.widgets().len();
-    document.text(
-        "widget-gallery-count",
-        if count >= MAX_WIDGETS {
-            format!("All {MAX_WIDGETS} widget slots are in use; remove one to add another")
-        } else {
-            format!("{count} of {MAX_WIDGETS} placed. Right-click a widget to configure it")
-        },
-    )?;
+    let count_text = if count >= MAX_WIDGETS {
+        NodeId::new(format_args!(
+            "All {MAX_WIDGETS} widget slots are in use; remove one to add another"
+        ))
+    } else {
+        NodeId::new(format_args!(
+            "{count} of {MAX_WIDGETS} placed. Right-click a widget to configure it"
+        ))
+    };
+    document.text_ref("widget-gallery-count", count_text.as_str())?;
     let time = local_wall_time();
     document.text("widget-card-clock-time", format_time(time, true, false))?;
     document.text("widget-card-clock-date", format_date(time, true, false))?;
@@ -91,7 +94,7 @@ pub(crate) fn place_gallery(
     ] {
         let preview = Widget::new(0, kind, Point::new(0, 0));
         document.image_rgba8(
-            &format!("widget-card-{}-image", kind.id()),
+            NodeId::new(format_args!("widget-card-{}-image", kind.id())).as_str(),
             RuntimeImage {
                 source: format!("widget-card-{}-{percent}", kind.id()),
                 width: CARD_RING_SIZE,
@@ -112,7 +115,10 @@ pub(crate) fn place_gallery(
     }
     let full = state.widgets.store.is_full();
     for kind in WidgetKind::ALL {
-        document.visible(&format!("widget-card-{}-add", kind.id()), !full)?;
+        document.visible(
+            NodeId::new(format_args!("widget-card-{}-add", kind.id())).as_str(),
+            !full,
+        )?;
     }
     document.position("widget-gallery", placed.x as f32, placed.y as f32)?;
     document.size("widget-gallery", placed.width as f32, placed.height as f32)?;
@@ -133,33 +139,34 @@ pub(crate) fn place_config(
     };
     let options = widget.kind.visible_options(widget.stored_values());
     for row in 0..CONFIG_ROWS {
-        let row_id = format!("widget-config-row-{row}");
+        let row_id = NodeId::new(format_args!("widget-config-row-{row}"));
         let Some(spec) = options.get(row) else {
-            document.visible(&row_id, false)?;
+            document.visible(row_id.as_str(), false)?;
             continue;
         };
         let value = widget.value(spec.key);
-        document.text_ref(&format!("{row_id}-label"), spec.label)?;
-        document.text(&format!("{row_id}-value"), spec.label_for(value))?;
+        let label_id = NodeId::new(format_args!("{}-label", row_id.as_str()));
+        let value_id = NodeId::new(format_args!("{}-value", row_id.as_str()));
+        let swatch_id = NodeId::new(format_args!("{}-swatch", row_id.as_str()));
+        document.text_ref(label_id.as_str(), spec.label)?;
+        document.text(value_id.as_str(), spec.label_for(value))?;
         let is_color = matches!(
             spec.control,
             OptionControl::Color | OptionControl::AccentColor
         );
-        document.visible(&format!("{row_id}-swatch"), is_color)?;
+        document.visible(swatch_id.as_str(), is_color)?;
         if is_color {
             let swatch = if value == flamewm_widgets_core::widgets::ACCENT_COLOR {
                 projection_accent(state)
             } else {
                 palette_color(value)
             };
-            document.background(&format!("{row_id}-swatch"), color(swatch, 255))?;
+            document.background(swatch_id.as_str(), color(swatch, 255))?;
         }
-        document.visible(&row_id, true)?;
+        document.visible(row_id.as_str(), true)?;
     }
-    document.text(
-        "widget-config-title",
-        format!("{} settings", widget.kind.title()),
-    )?;
+    let title = NodeId::new(format_args!("{} settings", widget.kind.title()));
+    document.text_ref("widget-config-title", title.as_str())?;
     let rows = options.len().min(CONFIG_ROWS) as i32;
     let size = (
         CONFIG_WIDTH,

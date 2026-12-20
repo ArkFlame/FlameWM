@@ -23,12 +23,16 @@ thread_local! {
 pub fn appearance_from_settings(snapshot: &SettingsSnapshot) -> Appearance {
     let hit = APPEARANCE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        // The hottest entry is the last one (hits are moved there), so search from the
+        // back: a repeated projection then compares against one map, not up to eight.
         let index = cache
             .iter()
-            .position(|(values, _)| values == &snapshot.values)?;
+            .rposition(|(values, _)| values == &snapshot.values)?;
         let appearance = cache[index].1;
-        let entry = cache.remove(index);
-        cache.push(entry);
+        if index + 1 != cache.len() {
+            let entry = cache.remove(index);
+            cache.push(entry);
+        }
         Some(appearance)
     });
     if let Some(appearance) = hit {

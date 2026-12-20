@@ -146,7 +146,9 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
 /// Returns a destination path that does not exist, appending ` (restored N)` before the extension.
 #[must_use]
 pub fn unique_destination(original: &Path) -> PathBuf {
-    if !original.exists() && original.symlink_metadata().is_err() {
+    // One lstat decides both questions: it succeeds for a live path and for a dangling
+    // symlink (which `exists` misses), and fails exactly when nothing is there.
+    if original.symlink_metadata().is_err() {
         return original.to_path_buf();
     }
     let parent = original.parent().unwrap_or(Path::new("/")).to_path_buf();

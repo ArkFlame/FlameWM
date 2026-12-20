@@ -354,7 +354,8 @@ pub(crate) fn rules_for(html: &ParsedHtml, first_order: u32) -> Vec<Rule> {
     }
     used.sort_unstable();
     used.dedup();
-    let mut rules = Vec::new();
+    // One rule per surviving token at most: the deduplicated list is the exact upper bound.
+    let mut rules = Vec::with_capacity(used.len());
     let mut order = first_order;
     for token in used {
         let Some(resolved) = lookup(token) else {

@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PARSED_MARKUP_CACHE_CAPACITY: usize = MAX_WIDGETS;
 
@@ -11,10 +11,10 @@ struct ParsedMarkupEntry {
     height: i32,
     text_size: i64,
     base: SpanStyle,
-    lines: Vec<Vec<Span>>,
+    lines: Arc<Vec<Vec<Span>>>,
 }
 
-fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
+fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Arc<Vec<Vec<Span>>> {
     static CACHE: OnceLock<Mutex<VecDeque<ParsedMarkupEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
     let mut entries = cache
@@ -29,14 +29,14 @@ fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
             && entry.base == base
     }) && let Some(entry) = entries.remove(index)
     {
-        let lines = entry.lines.clone();
+        let lines = Arc::clone(&entry.lines);
         entries.push_front(entry);
         return lines;
     }
 
     // Replacing the widget's entry invalidates template edits and geometry changes.
     entries.retain(|entry| entry.widget_id != id);
-    let lines = fit_lines(parse_markup(&widget.template, base));
+    let lines = Arc::new(fit_lines(parse_markup(&widget.template, base)));
     entries.push_front(ParsedMarkupEntry {
         widget_id: id.to_owned(),
         template: widget.template.clone(),
@@ -44,7 +44,7 @@ fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
         height: widget.rect.height,
         text_size: widget.value("textSize"),
         base,
-        lines: lines.clone(),
+        lines: Arc::clone(&lines),
     });
     entries.truncate(PARSED_MARKUP_CACHE_CAPACITY);
     lines
@@ -53,13 +53,13 @@ fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
 /// A node id formatted into a fixed stack buffer. The clock and analog syncs run every second,
 /// and each `format!` id used to allocate a fresh `String`. Widget ids are `widget-N` with
 /// N <= `MAX_WIDGETS`, so 64 bytes always fits.
-struct NodeId {
+pub(crate) struct NodeId {
     buf: [u8; 64],
     len: usize,
 }
 
 impl NodeId {
-    fn new(args: std::fmt::Arguments<'_>) -> Self {
+    pub(crate) fn new(args: std::fmt::Arguments<'_>) -> Self {
         let mut id = Self {
             buf: [0; 64],
             len: 0,
@@ -69,7 +69,7 @@ impl NodeId {
         id
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         // Only `write_str` fills the buffer, and it copies whole `&str`s, so it stays valid UTF-8.
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
     }
@@ -130,7 +130,7 @@ pub(super) fn sync_analog(
     }
     if *face != Some(key) {
         document.image_rgba8(
-            &format!("{id}-analog-image"),
+            NodeId::new(format_args!("{id}-analog-image")).as_str(),
             RuntimeImage {
                 source: format!("{id}-analog-face"),
                 width: size,
@@ -236,10 +236,14 @@ pub(super) fn sync_gauge(
         WidgetKind::Cpu => (
             "CPU",
             samples.cpu_percent,
-            match samples.cpu_count {
-                0 => String::new(),
-                1 => "1 core".to_owned(),
-                count => format!("{count} cores"),
+            if show_details {
+                match samples.cpu_count {
+                    0 => String::new(),
+                    1 => "1 core".to_owned(),
+                    count => format!("{count} cores"),
+                }
+            } else {
+                String::new()
             },
         ),
         _ => (
@@ -280,27 +284,30 @@ pub(super) fn sync_gauge(
     }
     .max(24.0)
     .floor();
-    document.visible(&format!("{id}-gauge-copy"), side_by_side)?;
-    document.visible(&format!("{id}-gauge-caption"), !side_by_side && show_title)?;
-    document.visible(&format!("{id}-gauge-center"), !side_by_side && show_percent)?;
-    document.visible(&format!("{id}-gauge-title"), show_title)?;
-    document.visible(&format!("{id}-gauge-value"), show_percent)?;
-    document.visible(
-        &format!("{id}-gauge-detail"),
-        show_details && !detail.is_empty(),
-    )?;
-    document.text_ref(&format!("{id}-gauge-title"), title)?;
-    document.text_ref(&format!("{id}-gauge-caption"), title)?;
-    document.text_ref(&format!("{id}-gauge-value"), &percent_text)?;
-    document.text_ref(&format!("{id}-gauge-percent"), &percent_text)?;
-    document.text(&format!("{id}-gauge-detail"), detail)?;
-    document.font_size(
-        &format!("{id}-gauge-percent"),
-        (ring_size * 0.22).clamp(10.0, 40.0),
-    )?;
-    for part in ["title", "caption", "value", "detail", "percent"] {
-        document.foreground(&format!("{id}-gauge-{part}"), text_color)?;
-    }
+    let copy_id = NodeId::new(format_args!("{id}-gauge-copy"));
+    let caption_id = NodeId::new(format_args!("{id}-gauge-caption"));
+    let center_id = NodeId::new(format_args!("{id}-gauge-center"));
+    let title_id = NodeId::new(format_args!("{id}-gauge-title"));
+    let value_id = NodeId::new(format_args!("{id}-gauge-value"));
+    let detail_id = NodeId::new(format_args!("{id}-gauge-detail"));
+    let percent_id = NodeId::new(format_args!("{id}-gauge-percent"));
+    document.visible(copy_id.as_str(), side_by_side)?;
+    document.visible(caption_id.as_str(), !side_by_side && show_title)?;
+    document.visible(center_id.as_str(), !side_by_side && show_percent)?;
+    document.visible(title_id.as_str(), show_title)?;
+    document.visible(value_id.as_str(), show_percent)?;
+    document.visible(detail_id.as_str(), show_details && !detail.is_empty())?;
+    document.text_ref(title_id.as_str(), title)?;
+    document.text_ref(caption_id.as_str(), title)?;
+    document.text_ref(value_id.as_str(), &percent_text)?;
+    document.text_ref(percent_id.as_str(), &percent_text)?;
+    document.text(detail_id.as_str(), detail)?;
+    document.font_size(percent_id.as_str(), (ring_size * 0.22).clamp(10.0, 40.0))?;
+    document.foreground(title_id.as_str(), text_color)?;
+    document.foreground(caption_id.as_str(), text_color)?;
+    document.foreground(value_id.as_str(), text_color)?;
+    document.foreground(detail_id.as_str(), text_color)?;
+    document.foreground(percent_id.as_str(), text_color)?;
     let key = RingKey {
         size: ring_size as u32,
         thickness: widget.value("thickness") as u32,
@@ -311,9 +318,11 @@ pub(super) fn sync_gauge(
     if *ring != Some(key) {
         // The ring node's size is part of the key, so an unchanged ring would only rewrite
         // the same width/height on every sample.
-        document.size(&format!("{id}-gauge-ring"), ring_size, ring_size)?;
+        let ring_id = NodeId::new(format_args!("{id}-gauge-ring"));
+        let image_id = NodeId::new(format_args!("{id}-gauge-image"));
+        document.size(ring_id.as_str(), ring_size, ring_size)?;
         document.image_rgba8(
-            &format!("{id}-gauge-image"),
+            image_id.as_str(),
             RuntimeImage {
                 source: format!("{id}-ring-{}-{}", key.size, key.percent),
                 width: key.size,
@@ -511,35 +520,45 @@ pub(super) fn sync_weather(
     // City name is one line at 15px semibold: ellipsise it to the card's inner width.
     // The width estimate reads semibold ~8% narrow, so keep a 10% margin.
     let city_width = (widget.rect.width as f32 - WIDGET_PADDING * 2.0) * 0.9;
+    let city_id = NodeId::new(format_args!("{id}-weather-city"));
+    let temp_id = NodeId::new(format_args!("{id}-weather-temp"));
+    let condition_id = NodeId::new(format_args!("{id}-weather-condition"));
+    let range_id = NodeId::new(format_args!("{id}-weather-range"));
+    let attr_id = NodeId::new(format_args!("{id}-weather-attr"));
     document.text(
-        &format!("{id}-weather-city"),
+        city_id.as_str(),
         ellipsize(&view.location, 15.0, true, city_width),
     )?;
-    document.text_ref(&format!("{id}-weather-temp"), &view.temperature)?;
-    document.text_ref(&format!("{id}-weather-condition"), &view.condition_text)?;
-    document.text_ref(&format!("{id}-weather-range"), &view.range)?;
-    document.foreground(&format!("{id}-weather-city"), text)?;
-    document.foreground(&format!("{id}-weather-temp"), text)?;
-    document.foreground(&format!("{id}-weather-condition"), text)?;
-    document.foreground(&format!("{id}-weather-range"), text)?;
-    document.text(
-        &format!("{id}-weather-attr"),
-        view.attribution.unwrap_or(EMPTY_TEXT).to_owned(),
-    )?;
-    document.visible(&format!("{id}-weather-attr"), view.attribution.is_some())?;
+    document.text_ref(temp_id.as_str(), &view.temperature)?;
+    document.text_ref(condition_id.as_str(), &view.condition_text)?;
+    document.text_ref(range_id.as_str(), &view.range)?;
+    document.foreground(city_id.as_str(), text)?;
+    document.foreground(temp_id.as_str(), text)?;
+    document.foreground(condition_id.as_str(), text)?;
+    document.foreground(range_id.as_str(), text)?;
+    document.text_ref(attr_id.as_str(), view.attribution.unwrap_or(EMPTY_TEXT))?;
+    document.visible(attr_id.as_str(), view.attribution.is_some())?;
     // Cards under 300 px wide (one 2x2 cell) have no room beside the city name.
-    document.visible(&format!("{id}-weather-right"), widget.rect.width >= 300)?;
-    document.visible(&format!("{id}-weather-hours"), widget.flag("showHourly"))?;
+    document.visible(
+        NodeId::new(format_args!("{id}-weather-right")).as_str(),
+        widget.rect.width >= 300,
+    )?;
+    document.visible(
+        NodeId::new(format_args!("{id}-weather-hours")).as_str(),
+        widget.flag("showHourly"),
+    )?;
     for slot in 0..flamewm_weather::weather_feed::WEATHER_STRIP_DAYS {
         let hour = slot + 1;
         let (day, high) = match view.days.get(slot) {
-            Some(day) => (day.weekday, day.high.clone()),
-            None => (EMPTY_TEXT, EMPTY_TEXT.to_owned()),
+            Some(day) => (day.weekday, day.high.as_str()),
+            None => (EMPTY_TEXT, EMPTY_TEXT),
         };
-        document.text_ref(&format!("{id}-weather-hour-{hour}-time"), day)?;
-        document.text(&format!("{id}-weather-hour-{hour}-temp"), high)?;
-        document.foreground(&format!("{id}-weather-hour-{hour}-time"), accent)?;
-        document.foreground(&format!("{id}-weather-hour-{hour}-temp"), text)?;
+        let time_id = NodeId::new(format_args!("{id}-weather-hour-{hour}-time"));
+        let temp_id = NodeId::new(format_args!("{id}-weather-hour-{hour}-temp"));
+        document.text_ref(time_id.as_str(), day)?;
+        document.text_ref(temp_id.as_str(), high)?;
+        document.foreground(time_id.as_str(), accent)?;
+        document.foreground(temp_id.as_str(), text)?;
     }
     Ok(())
 }
@@ -556,30 +575,31 @@ pub(super) fn sync_calendar(
     let marker = color(widget.color_or_accent("accentColor", accent), 255);
     let ink = color(flamewm_desktop_core::sticky::Rgb::new(16, 16, 16), 255);
     let month = usize::from(time.month.clamp(1, 12)) - 1;
-    document.visible(&format!("{id}-cal-month"), widget.flag("showMonth"))?;
+    let month_id = NodeId::new(format_args!("{id}-cal-month"));
+    document.visible(month_id.as_str(), widget.flag("showMonth"))?;
     document.text(
-        &format!("{id}-cal-month"),
+        month_id.as_str(),
         flamewm_api::format::MONTH_NAMES[month].to_uppercase(),
     )?;
-    document.foreground(&format!("{id}-cal-month"), text)?;
+    document.foreground(month_id.as_str(), text)?;
     for (column, initial) in WEEKDAY_INITIALS.iter().enumerate() {
-        let cell = format!("{id}-cal-wd-{column}");
-        document.text(&cell, (*initial).to_owned())?;
-        document.foreground(&cell, text)?;
+        let cell = NodeId::new(format_args!("{id}-cal-wd-{column}"));
+        document.text_ref(cell.as_str(), *initial)?;
+        document.foreground(cell.as_str(), text)?;
     }
     let weeks = flamewm_widgets_core::widgets::calendar_weeks(time.year, u32::from(time.month));
     for (row, days) in weeks.iter().enumerate() {
         for (column, day) in days.iter().enumerate() {
-            let cell = format!("{id}-cal-{row}-{column}");
+            let cell = NodeId::new(format_args!("{id}-cal-{row}-{column}"));
             let today = *day != 0 && *day == u32::from(time.day);
-            let label = if *day == 0 {
-                EMPTY_TEXT.to_owned()
+            if *day == 0 {
+                document.text_ref(cell.as_str(), EMPTY_TEXT)?;
             } else {
-                day.to_string()
-            };
-            document.text(&cell, label)?;
-            document.foreground(&cell, if today { ink } else { text })?;
-            document.background(&cell, if today { marker } else { clear })?;
+                let label = NodeId::new(format_args!("{day}"));
+                document.text_ref(cell.as_str(), label.as_str())?;
+            }
+            document.foreground(cell.as_str(), if today { ink } else { text })?;
+            document.background(cell.as_str(), if today { marker } else { clear })?;
         }
     }
     Ok(())
@@ -595,39 +615,47 @@ pub(super) fn sync_media(
     let available =
         media.availability == ServiceAvailability::Available && !media.active_bus_name.is_empty();
     let title = if available && !media.title.is_empty() {
-        media.title.clone()
+        media.title.as_str()
     } else if available {
-        "Unknown track".to_owned()
+        "Unknown track"
     } else {
-        "Nothing playing".to_owned()
+        "Nothing playing"
     };
     let player = if available && !media.identity.is_empty() {
         media.identity.to_uppercase()
     } else {
         "MEDIA".to_owned()
     };
-    document.text(&format!("{id}-media-player"), player)?;
-    document.text(&format!("{id}-media-title"), title)?;
-    document.text_ref(&format!("{id}-media-artist"), &media.artist)?;
-    document.visible(&format!("{id}-media-player"), widget.flag("showPlayer"))?;
+    let player_id = NodeId::new(format_args!("{id}-media-player"));
+    let title_id = NodeId::new(format_args!("{id}-media-title"));
+    let artist_id = NodeId::new(format_args!("{id}-media-artist"));
+    let controls_id = NodeId::new(format_args!("{id}-media-controls"));
+    let play_id = NodeId::new(format_args!("{id}-media-play-icon"));
+    let pause_id = NodeId::new(format_args!("{id}-media-pause-icon"));
+    let prev_id = NodeId::new(format_args!("{id}-media-prev"));
+    let next_id = NodeId::new(format_args!("{id}-media-next"));
+    document.text_ref(player_id.as_str(), &player)?;
+    document.text_ref(title_id.as_str(), title)?;
+    document.text_ref(artist_id.as_str(), &media.artist)?;
+    document.visible(player_id.as_str(), widget.flag("showPlayer"))?;
     document.visible(
-        &format!("{id}-media-artist"),
+        artist_id.as_str(),
         widget.flag("showArtist") && available && !media.artist.is_empty(),
     )?;
     document.visible(
-        &format!("{id}-media-controls"),
+        controls_id.as_str(),
         widget.flag("showControls") && available,
     )?;
     let playing = media.playback == PlaybackState::Playing;
-    document.visible(&format!("{id}-media-play-icon"), !playing)?;
-    document.visible(&format!("{id}-media-pause-icon"), playing)?;
-    document.visible(&format!("{id}-media-prev"), media.can_previous)?;
-    document.visible(&format!("{id}-media-next"), media.can_next)?;
+    document.visible(play_id.as_str(), !playing)?;
+    document.visible(pause_id.as_str(), playing)?;
+    document.visible(prev_id.as_str(), media.can_previous)?;
+    document.visible(next_id.as_str(), media.can_next)?;
     let text = color(widget.color("textColor"), 255);
-    document.foreground(&format!("{id}-media-title"), text)?;
-    document.foreground(&format!("{id}-media-artist"), text)?;
+    document.foreground(title_id.as_str(), text)?;
+    document.foreground(artist_id.as_str(), text)?;
     document.foreground(
-        &format!("{id}-media-player"),
+        player_id.as_str(),
         color(widget.color_or_accent("accentColor", accent), 255),
     )
 }
@@ -709,14 +737,14 @@ pub(super) fn sync_custom(
     };
     let align = widget.align();
     for line_index in 0..MAX_TEMPLATE_LINES {
-        let line_id = format!("{id}-line-{}", line_index + 1);
+        let line_id = NodeId::new(format_args!("{id}-line-{}", line_index + 1));
         let line = lines.get(line_index);
-        document.visible(&line_id, line.is_some())?;
-        set_alignment(document, &line_id, align)?;
+        document.visible(line_id.as_str(), line.is_some())?;
+        set_alignment(document, line_id.as_str(), align)?;
         for span_index in 0..MAX_LINE_SPANS {
-            let span_id = format!("{line_id}-span-{}", span_index + 1);
+            let span_id = NodeId::new(format_args!("{}-span-{}", line_id.as_str(), span_index + 1));
             let Some(span) = line.and_then(|spans| spans.get(span_index)) else {
-                document.visible(&span_id, false)?;
+                document.visible(span_id.as_str(), false)?;
                 continue;
             };
             let text = ellipsize(
@@ -729,26 +757,29 @@ pub(super) fn sync_custom(
                 inner_width,
             );
             document.size(
-                &span_id,
+                span_id.as_str(),
                 estimate_text_width(&text, size, span.style.bold),
                 (size * 1.3).ceil(),
             )?;
-            document.text(
-                &span_id,
-                if text.is_empty() {
-                    "\u{200b}".to_owned()
-                } else {
-                    display_text(&text)
-                },
-            )?;
-            document.font_size(&span_id, size)?;
-            document.font_weight(&span_id, if span.style.bold { 700 } else { 400 })?;
-            document.foreground(&span_id, color(span.style.color.unwrap_or(base_color), 255))?;
-            match span.style.background {
-                Some(background) => document.background(&span_id, color(background, 255))?,
-                None => document.background_clear(&span_id)?,
+            if text.is_empty() {
+                document.text_ref(span_id.as_str(), "\u{200b}")?;
+            } else {
+                let shown = display_text(&text);
+                document.text_ref(span_id.as_str(), &shown)?;
             }
-            document.visible(&span_id, true)?;
+            document.font_size(span_id.as_str(), size)?;
+            document.font_weight(span_id.as_str(), if span.style.bold { 700 } else { 400 })?;
+            document.foreground(
+                span_id.as_str(),
+                color(span.style.color.unwrap_or(base_color), 255),
+            )?;
+            match span.style.background {
+                Some(background) => {
+                    document.background(span_id.as_str(), color(background, 255))?
+                }
+                None => document.background_clear(span_id.as_str())?,
+            }
+            document.visible(span_id.as_str(), true)?;
         }
     }
     Ok(())

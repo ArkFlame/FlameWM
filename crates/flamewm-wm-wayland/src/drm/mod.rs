@@ -2224,8 +2224,10 @@ fn backdrop_above_blocks(
         return true;
     }
     // The changed window's position in the painted bottom-to-top stack. It left the stack between
-    // the build and this paint: nothing can be proven.
-    let Some(rank) = state.model.managed().iter().position(|m| m.id == window) else {
+    // the build and this paint: nothing can be proven. One borrow serves the rank and every
+    // sampler owner lookup below.
+    let managed = state.model.managed();
+    let Some(rank) = managed.iter().position(|m| m.id == window) else {
         return true;
     };
     let current = state.model.current_workspace();
@@ -2242,9 +2244,9 @@ fn backdrop_above_blocks(
             // A window's own backdrop captures the scene beneath it, never its own client.
             render::SamplerOwner::Window(id) if id == window => false,
             render::SamplerOwner::Window(id) => {
-                match state.model.managed().iter().position(|m| m.id == id) {
+                match managed.iter().position(|m| m.id == id) {
                     Some(index) => {
-                        let managed = &state.model.managed()[index];
+                        let managed = &managed[index];
                         // `managed()` is bottom-to-top: only rows after `window` are stacked
                         // above it, and only a painted one can have emitted a sampler.
                         index > rank
@@ -3434,7 +3436,6 @@ impl Drm {
             });
             // A bounded scene paint skips an output its damage cannot reach, unless the cursor or an
             // overlay touches it or a frame callback is owed there. A clean scene keeps today's behaviour.
-            let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
             let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
             let scene_skip =
                 scene_dirty && !crate::state::scene_owed_to_output(true, scene_damage, out_rect);

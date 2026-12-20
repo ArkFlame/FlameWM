@@ -138,7 +138,7 @@ pub fn project_weather_popup(
     }
     document.visible("weather-offline-veil", offline_dimmed(state))?;
     document.background("weather-offline-veil", UiColor { a: 160, ..veil })?;
-    document.text("weather-search-value", search.query.clone())?;
+    document.text_ref("weather-search-value", &search.query)?;
     document.visible("weather-search-placeholder", search.query.is_empty())?;
     for row in 1..=WEATHER_RESULT_ROWS {
         let location = search.results.get(row - 1).filter(|_| picker);

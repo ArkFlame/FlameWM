@@ -194,7 +194,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 format!("{} themes", items.len())
             };
             if picker.count.as_deref() != Some(count.as_str()) {
-                document.text(&format!("{node}-count"), count.clone())?;
+                document.text_ref(&format!("{node}-count"), &count)?;
                 picker.count = Some(count);
             }
             // Rows and their images are uploaded only while the picker is open; a
@@ -847,7 +847,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     document.visible(&id, true)?;
                 }
                 Some(installed_fonts::PickerRow::Family(name)) => {
-                    document.text(&id, name.clone())?;
+                    document.text_ref(&id, name)?;
                     document.visible(&id, true)?;
                 }
                 None => document.visible(&id, false)?,
@@ -1059,26 +1059,24 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let prior_focus = document.focused_action().map(str::to_owned);
         self.keyed_section("nav-rows", Some(nav_rows_key), &mut *document, |document| {
             for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
-                let id = format!("nav-{slug}");
+                let Some(ids) = nav_ids_at(index) else {
+                    continue;
+                };
                 let visible = nav_matches.as_ref().is_none_or(|rows| rows[index].visible);
-                document.visible(&id, visible)?;
-                let group = format!("nav-group-{slug}");
-                let count_node = format!("nav-group-count-{slug}");
+                document.visible(&ids.nav, visible)?;
                 let count = nav_matches.as_ref().map_or(0, |rows| rows[index].count);
-                document.visible(&group, filtering && visible)?;
-                document.text(
-                    &count_node,
-                    if count == 0 {
-                        String::new()
-                    } else {
-                        count.to_string()
-                    },
-                )?;
+                document.visible(&ids.group, filtering && visible)?;
+                let count_text = if count == 0 {
+                    String::new()
+                } else {
+                    count.to_string()
+                };
+                document.text_ref(&ids.count, &count_text)?;
                 if let Some(ink) = ink {
                     if slug == selected_slug && !filtering {
-                        document.foreground(&id, ink)?;
+                        document.foreground(&ids.nav, ink)?;
                     } else {
-                        document.foreground_clear(&id)?;
+                        document.foreground_clear(&ids.nav)?;
                     }
                 }
             }
@@ -1092,8 +1090,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             let node = nav_matches
                 .as_ref()
                 .and_then(|rows| rows.iter().position(|row| row.visible))
-                .map(|index| format!("nav-{}", NAV_PAGES[index].0));
-            document.set_focus_node(node.as_deref())?;
+                .and_then(nav_ids_at)
+                .map(|ids| ids.nav.as_str());
+            document.set_focus_node(node)?;
         }
         document.visible("nav-selection", !filtering)?;
         document.visible(

@@ -585,15 +585,20 @@ pub fn inner_contour_coverage(w: u32, h: u32, radius: u32, x: u32, y: u32) -> u8
         let fx = x.min(w - 1 - x);
         let fy = y.min(h - 1 - y);
         if fx < side && fy < side {
-            return corner_tile(r)[(fy * side + fx) as usize];
+            return corner_tile_coverage(r, (fy * side + fx) as usize);
         }
     }
     inner_contour_direct(w, h, radius, x, y)
 }
 
-/// `(r+2)^2` top-left corner coverage for radius `r`, sampled on a reference surface large
-/// enough that no far edge reaches it. Built once per radius; later calls only index it.
-fn corner_tile(r: u32) -> Arc<[u8]> {
+/// One byte of the `(r+2)^2` top-left corner coverage for radius `r`, sampled on a reference
+/// surface large enough that no far edge reaches it. Built once per radius; later calls only
+/// index it.
+///
+/// `index` is read while the thread-local tile is borrowed instead of returning an `Arc` and
+/// dropping it at the call site: `inner_contour_coverage` runs per pixel, and an `Arc` clone per
+/// pixel cost an atomic increment and decrement for a value that was only indexed once.
+fn corner_tile_coverage(r: u32, index: usize) -> u8 {
     thread_local! {
         /// Radius most recently sampled on this thread. `inner_contour_coverage` runs per
         /// pixel and one radius repeats for a whole contour, so this hit skips the global
@@ -601,14 +606,16 @@ fn corner_tile(r: u32) -> Arc<[u8]> {
         static LAST_TILE: std::cell::RefCell<Option<(u32, Arc<[u8]>)>> =
             const { std::cell::RefCell::new(None) };
     }
-    if let Some((radius, tile)) = LAST_TILE.with(|last| last.borrow().clone())
-        && radius == r
-    {
-        return tile;
-    }
-    let tile = corner_tile_uncached(r);
-    LAST_TILE.with(|last| *last.borrow_mut() = Some((r, Arc::clone(&tile))));
-    tile
+    LAST_TILE.with(|last| {
+        let mut last = last.borrow_mut();
+        if !matches!(&*last, Some((radius, _)) if *radius == r) {
+            *last = Some((r, corner_tile_uncached(r)));
+        }
+        match &*last {
+            Some((_, tile)) => tile[index],
+            None => 0,
+        }
+    })
 }
 
 fn corner_tile_uncached(r: u32) -> Arc<[u8]> {

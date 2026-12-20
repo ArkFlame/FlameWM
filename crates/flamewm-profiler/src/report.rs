@@ -27,9 +27,9 @@ fn fmt_ms(ns: u64) -> String {
     format!("{:.2}ms", ns as f64 / 1_000_000.0)
 }
 
-fn process_name() -> String {
+fn process_name() -> &'static str {
     if let Some(name) = PROCESS_OVERRIDE.get() {
-        return (*name).to_owned();
+        return *name;
     }
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
@@ -38,7 +38,7 @@ fn process_name() -> String {
             .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
             .unwrap_or_else(|| "flamewm".to_owned())
     })
-    .clone()
+    .as_str()
 }
 
 /// Sanitize to `[A-Za-z0-9_.-]`; empty becomes `flamewm`.

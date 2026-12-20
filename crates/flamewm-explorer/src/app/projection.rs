@@ -1947,7 +1947,7 @@ impl ExplorerApp {
             ((self.window.0 - w) / 2.0).max(0.0),
             64f32.min((self.window.1 - h).max(8.0)),
         )?;
-        doc.text("preview-name", target.name.clone())?;
+        doc.text_ref("preview-name", &target.name)?;
         doc.text(
             "preview-meta",
             format!(

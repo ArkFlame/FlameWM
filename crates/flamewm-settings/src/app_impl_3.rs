@@ -80,8 +80,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Projects the current default handler name for each Default Applications row.
     pub(crate) fn sync_defaults(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         let labels = self.xdg_cache.borrow_mut().defaults();
+        // Reuse one id buffer and borrow each label: a repaint formats no per-row String.
+        use std::fmt::Write as _;
+        let mut id = String::new();
         for (slot, value) in labels.iter().enumerate() {
-            document.text(&format!("defaults-value-{slot}"), value.clone())?;
+            id.clear();
+            let _ = write!(id, "defaults-value-{slot}");
+            document.text_ref(&id, value)?;
         }
         Ok(())
     }
@@ -101,8 +106,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
             b: 255,
             a: 0x1a,
         };
+        // Reuse one id buffer for the whole node table instead of formatting each id per repaint.
+        use std::fmt::Write as _;
+        let mut id = String::new();
         for index in 0..display_canvas::CANVAS_NODES {
-            let id = format!("display-canvas-node-{index}");
+            id.clear();
+            let _ = write!(id, "display-canvas-node-{index}");
             let Some(canvas) = canvas.as_ref().filter(|c| index < c.outputs().len()) else {
                 document.visible(&id, false)?;
                 continue;
@@ -113,7 +122,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             document.size(&id, width, height)?;
             let output = &canvas.outputs()[index];
             let rect = output.rect;
-            document.text(&id, output.connector.clone())?;
+            document.text_ref(&id, &output.connector)?;
             document.attribute(
                 &id,
                 "aria-label",
@@ -252,22 +261,24 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
         let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
         let label = slider.unit.label(value);
-        document.text(&format!("{}-value", slider.slug), label.clone())?;
-        let track = format!("{}-track", slider.slug);
-        document.attribute(&track, "aria-valuemin", &slider.minimum.to_string())?;
-        document.attribute(&track, "aria-valuemax", &slider.maximum.to_string())?;
-        document.attribute(&track, "aria-valuenow", &value.to_string())?;
-        document.attribute(&track, "aria-valuetext", &label)?;
-        document.size(
-            &format!("{}-fill", slider.slug),
-            fill_width as f32,
-            GLASS_SLIDER_TRACK_HEIGHT as f32,
-        )?;
-        document.position(
-            &format!("{}-thumb", slider.slug),
-            fill as f32,
-            GLASS_SLIDER_THUMB_TOP as f32,
-        )
+        // One reused id buffer for the four nodes of this slider instead of four `format!`s per
+        // pointer sample (a drag projects this slider on every motion event).
+        use std::fmt::Write as _;
+        let mut id = String::new();
+        let _ = write!(id, "{}-value", slider.slug);
+        document.text_ref(&id, &label)?;
+        id.clear();
+        let _ = write!(id, "{}-track", slider.slug);
+        document.attribute(&id, "aria-valuemin", &slider.minimum.to_string())?;
+        document.attribute(&id, "aria-valuemax", &slider.maximum.to_string())?;
+        document.attribute(&id, "aria-valuenow", &value.to_string())?;
+        document.attribute(&id, "aria-valuetext", &label)?;
+        id.clear();
+        let _ = write!(id, "{}-fill", slider.slug);
+        document.size(&id, fill_width as f32, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
+        id.clear();
+        let _ = write!(id, "{}-thumb", slider.slug);
+        document.position(&id, fill as f32, GLASS_SLIDER_THUMB_TOP as f32)
     }
 
     /// Projects setting sliders, taskbar material segments and the twins that show
@@ -788,9 +799,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             None => "No output selected".to_owned(),
         };
         optional_text(document, "taskbar-output-title", title);
+        // One visual-order sort feeds every slot; a per-slot lookup would sort each time.
+        let order = self.ordered_output_indices();
+        use std::fmt::Write as _;
+        let mut id = String::new();
         for slot in 0..OUTPUT_PAGE_SLOTS {
-            let id = format!("taskbar-output-{slot}");
-            match self.output_page_slot(slot) {
+            id.clear();
+            let _ = write!(id, "taskbar-output-{slot}");
+            match self.output_page_slot_in(&order, slot) {
                 Some(output) => {
                     let selected = self.client.ui().selected_output.as_ref() == Some(&output.id);
                     let label = if selected {

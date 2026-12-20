@@ -510,10 +510,7 @@ fn obsolete_source_identity(name: &str, keep: &str) -> bool {
 /// Removes obsolete identities for the source, then evicts least recently used files until the
 /// directory holds at most `max_bytes`. `keep` is never removed. Unreadable entries are skipped.
 fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
-    let Some(keep_name) = keep
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-    else {
+    let Some(keep_name) = keep.file_name().map(|name| name.to_string_lossy()) else {
         return;
     };
     let Ok(read) = fs::read_dir(dir) else { return };
@@ -525,7 +522,10 @@ fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
             continue;
         }
         let path = item.path();
-        let name = item.file_name().to_string_lossy().into_owned();
+        // Borrow the entry name instead of copying it: `to_string_lossy` allocates only for a
+        // non-UTF-8 name. The `OsString` stays alive so the borrowed form can be used below.
+        let file_name = item.file_name();
+        let name = file_name.to_string_lossy();
         if name.ends_with(".tmp") {
             // A writer that crashed before its rename leaves a temp that nothing else removes
             // and the byte budget never counted. Sweep stale temps on this same scan; a fresh
@@ -558,7 +558,7 @@ fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
         }
         if path
             .file_name()
-            .is_some_and(|name| name == keep_name.as_str())
+            .is_some_and(|name| name == keep_name.as_ref())
         {
             continue;
         }

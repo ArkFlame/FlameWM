@@ -247,9 +247,11 @@ fn stable_solid(
 }
 
 /// One opaque full-area element. Used for outputs the lock client did not give a surface for.
-fn solid_lock_cover(output: &str, rect: Rectangle<i32, Physical>) -> Elem {
+/// Takes the name by value so a caller that already owns `Output::name()`'s `String` moves it
+/// into the cache key instead of allocating a second copy per painted frame.
+fn solid_lock_cover(output: impl Into<String>, rect: Rectangle<i32, Physical>) -> Elem {
     Elem::Solid(stable_solid(
-        SolidKey::LockCover(output.to_owned(), rect.size.w, rect.size.h),
+        SolidKey::LockCover(output.into(), rect.size.w, rect.size.h),
         rect,
         LOCK_COVER,
     ))
@@ -275,7 +277,7 @@ fn lock_placeholder_rect(
 fn lock_cover_placeholder(state: &State, output: &smithay::output::Output) -> Elem {
     let scale = output.current_scale().fractional_scale();
     solid_lock_cover(
-        &output.name(),
+        output.name(),
         lock_placeholder_rect(
             output.current_mode().map(|mode| mode.size),
             state.lock_size(),
@@ -2308,7 +2310,7 @@ fn render_into(
             ),
             Screen::Blank => (
                 vec![solid_lock_cover(
-                    &state.output.name(),
+                    state.output.name(),
                     Rectangle::from_size(size),
                 )],
                 None,
