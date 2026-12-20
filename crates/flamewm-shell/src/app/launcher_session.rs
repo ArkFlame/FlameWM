@@ -61,9 +61,9 @@ impl ShellLoop {
         Ok(())
     }
 
-    /// Launcher open: lists apps installed since the last read. Gated on XDG application dir
+    /// Launcher and Start open: list apps installed since the last read. Gated on XDG application dir
     /// mtimes (KDE kbuildsycoca precedent), so an unchanged set costs stat calls only. No watcher.
-    fn refresh_launcher_applications(&mut self) {
+    pub(super) fn refresh_launcher_applications(&mut self) {
         // Catalog discovery runs on a startup worker. Until it lands, the Start snapshot from the
         // session bus already lists the applications, so skip this open instead of parsing every
         // `.desktop` file on the UI thread.
@@ -72,7 +72,8 @@ impl ShellLoop {
         };
         match catalog.refresh_if_dirs_changed(flamewm_applications::cached_application_dirs()) {
             Ok(delta) if !delta.is_empty() => {
-                let applications = catalog.current().all();
+                let applications =
+                    flamewm_shell::start::with_settings_entry(catalog.current().all());
                 self.start_model.replace_applications(applications);
             }
             Ok(_) => {}

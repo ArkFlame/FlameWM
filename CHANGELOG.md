@@ -1,3 +1,11 @@
+## 0.2.56 — Start menu: flyout after keyboard use, new apps
+
+- The category flyout no longer stays empty after navigating with the arrow keys: a rail hover is
+  skipped only when the flyout is really showing that category for the current model, and Left/Right
+  forget the last projected hover.
+- Start rescans the application directories (stat-gated) when a session opens, so freshly installed
+  apps appear without restarting the shell; the FlameWM Settings row is kept on every refresh.
+
 ## 0.2.55 — volume OSD only for real changes
 
 A volume or mute request that asks for the value the endpoint already holds (before == after) is

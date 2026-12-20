@@ -293,6 +293,16 @@ impl StartViewNote {
         self.projected = self.projected.wrapping_add(1);
     }
 
+    /// Forgets which view, category and query the last hover projected, without touching the
+    /// pointer identity. Keyboard moves between categories (Left/Right) change the open category
+    /// behind this note's back; the next rail hover must then project afresh, never be swallowed
+    /// as redundant against a category the flyout no longer shows.
+    pub fn forget_projection(&mut self) {
+        self.last_view = None;
+        self.last_category = None;
+        self.last_query = None;
+    }
+
     /// Invalidates a pending hover (pointer left the rail or the popup closed). The next hover
     /// on the same row is a fresh request and cannot be swallowed as redundant.
     pub fn cancel_hover(&mut self) {

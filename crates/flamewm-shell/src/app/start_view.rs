@@ -158,6 +158,9 @@ impl ShellLoop {
         // this projection, so a scroll offset kept from the last session would paint one list
         // while the hit-test and launch index use another. A context-menu restore keeps its state.
         if !self.start_open {
+            // Apps installed since the last session must show in this one: a stat-gated rescan
+            // (stat calls only when nothing changed) before the projection reads the model.
+            self.refresh_launcher_applications();
             self.start_scroll = 0;
             self.start_selection.reset();
             self.start_session_highlight = None;
@@ -588,7 +591,21 @@ impl ShellLoop {
         self.start_category = first;
         self.start_scroll = 0;
         self.start_selection.reset();
+        self.start_view.forget_projection();
         self.project_start(runtime)
+    }
+
+    /// True when the flyout is mapped with a document projected for exactly `category` and the
+    /// live model/query. A rail hover on that category has nothing left to do; any other state
+    /// (hidden, a different category, a stale model generation) must reproject.
+    pub(crate) fn start_flyout_shows(&self, category: StartCategory) -> bool {
+        self.surfaces.is_start_flyout_shown()
+            && self.start_flyout_note.shown_content()
+                == Some(&async_projection::StartFlyoutContent::new(
+                    &self.start_model,
+                    category,
+                    &self.start_query,
+                ))
     }
 
     /// Keyboard Left: returns to the rail's closed state. All Programs keeps its list; a typed
@@ -608,6 +625,7 @@ impl ShellLoop {
         self.start_category = StartCategory::All;
         self.start_scroll = 0;
         self.start_selection.reset();
+        self.start_view.forget_projection();
         self.project_start(runtime)
     }
 

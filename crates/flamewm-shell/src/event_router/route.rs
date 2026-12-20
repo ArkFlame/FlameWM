@@ -760,9 +760,13 @@ impl ShellLoop {
                 !self
                     .start_view
                     .note_start_view(self.start_model.view, target, &self.start_query);
+            // The note only proves the hover repeated; the flyout must also really be showing
+            // this category now. Keyboard moves, a rebuilt model or a hidden flyout otherwise
+            // leave the column empty until the Start menu is closed and reopened.
             if note_redundant
                 && self.start_category == target
                 && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories
+                && self.start_flyout_shows(target)
             {
                 return Ok(());
             }

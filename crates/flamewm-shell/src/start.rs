@@ -125,9 +125,10 @@ pub fn start_view_on_open(
     }
 }
 
+/// Start's application list: the catalog plus exactly one FlameWM Settings row. Every writer of
+/// the model (startup, bootstrap, rescans) goes through this so the entry survives a refresh.
 #[must_use]
-pub fn state(applications: Vec<DesktopApplication>) -> StartState {
-    let mut applications = applications;
+pub fn with_settings_entry(mut applications: Vec<DesktopApplication>) -> Vec<DesktopApplication> {
     // One FlameWM Settings row: a real installed entry is reused (and filed under System when it
     // declares no System category); the built-in entry is added only when none is installed.
     match applications.iter().position(is_settings_application) {
@@ -140,7 +141,12 @@ pub fn state(applications: Vec<DesktopApplication>) -> StartState {
         }
         None => applications.push(synthetic_settings_application()),
     }
-    StartModel::new(applications)
+    applications
+}
+
+#[must_use]
+pub fn state(applications: Vec<DesktopApplication>) -> StartState {
+    StartModel::new(with_settings_entry(applications))
 }
 
 fn is_settings_application(application: &DesktopApplication) -> bool {
@@ -219,6 +225,20 @@ mod settings_entry_tests {
             .iter()
             .filter(|a| a.name == "FlameWM Settings" || a.id.as_str() == "flamewm-settings.desktop")
             .count()
+    }
+
+    #[test]
+    fn rescanned_catalog_keeps_one_settings_row_and_the_new_app() {
+        let mut model = state(vec![app("a.desktop", "Alpha", &["Utility"])]);
+        model.replace_applications(super::with_settings_entry(vec![
+            app("a.desktop", "Alpha", &["Utility"]),
+            app("new.desktop", "Newly Installed", &["Network"]),
+        ]));
+        assert_eq!(settings_count(&model), 1);
+        assert!(model
+            .applications()
+            .iter()
+            .any(|a| a.id.as_str() == "new.desktop"));
     }
 
     #[test]
