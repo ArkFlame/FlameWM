@@ -855,10 +855,9 @@ impl NetworkManagerProvider {
         self.vpn_active.clear();
         let mut queued = Ok(());
         for path in paths {
-            queued = vpn::active_uuid_message(&path)
-                .and_then(|message| {
-                    self.queue(message, PendingRequest::VpnRowsActiveUuid { generation })
-                });
+            queued = vpn::active_uuid_message(&path).and_then(|message| {
+                self.queue(message, PendingRequest::VpnRowsActiveUuid { generation })
+            });
             if queued.is_err() {
                 break;
             }

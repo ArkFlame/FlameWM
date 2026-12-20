@@ -59,9 +59,8 @@ impl DebugSlot {
         let Ok(last) = self.0.lock() else {
             return false;
         };
-        last.as_ref().is_none_or(|(printed_at, _)| {
-            Instant::now().duration_since(*printed_at) >= MIN_GAP
-        })
+        last.as_ref()
+            .is_none_or(|(printed_at, _)| Instant::now().duration_since(*printed_at) >= MIN_GAP)
     }
 
     /// Prints `line` to stderr under the `flamewm-cursor-debug:` prefix, subject to the rules above.

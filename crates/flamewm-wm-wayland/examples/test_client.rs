@@ -21,11 +21,11 @@ use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
 };
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Default)]
 struct App {
@@ -70,7 +70,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
-                "zxdg_decoration_manager_v1" => state.deco_mgr = Some(registry.bind(name, 1, qh, ())),
+                "zxdg_decoration_manager_v1" => {
+                    state.deco_mgr = Some(registry.bind(name, 1, qh, ()))
+                }
                 _ => {}
             }
         }

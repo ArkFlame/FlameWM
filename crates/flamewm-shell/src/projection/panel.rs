@@ -900,12 +900,8 @@ pub(crate) fn project_panel(
     // One borrowed index for the whole pass: the eight slots no longer rescan
     // the desktop application list to resolve their labels.
     let app_names = app_name_index(snapshot);
-    let (mut icon_id, mut label_id, mut line_id, mut progress_id) = (
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-    );
+    let (mut icon_id, mut label_id, mut line_id, mut progress_id) =
+        (String::new(), String::new(), String::new(), String::new());
     for (index, slot_id) in PanelView::TASK_SLOT_IDS.iter().enumerate() {
         let n = index + 1;
         icon_id.clear();
