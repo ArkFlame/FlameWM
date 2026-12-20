@@ -136,6 +136,7 @@ ui/
 @exec scripts/pool-run
 @exec scripts/perf-loop
 @exec scripts/v41-xephyr-repro
+@exec scripts/v41-wayland-repro
 @exec scripts/perf-compose
 @exec scripts/perf-clients
 @exec scripts/measure-panic-profile
