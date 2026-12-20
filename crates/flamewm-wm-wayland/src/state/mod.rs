@@ -708,7 +708,7 @@ pub struct State {
     /// name is compared on every client commit (surface homing), every work-area query (pointer
     /// motion during a move grab) and every strut scan. An `Output`'s name never changes after
     /// creation, so the clone is cached once instead of being paid on each of those paths.
-    primary_name: String,
+    pub(crate) primary_name: String,
     /// Last work area per output, used to place snapped/maximized/fullscreen windows.
     cached_work_areas: Vec<(String, Rect)>,
     /// A layer surface mapped, unmapped or changed its protocol state: the layer maps need one
