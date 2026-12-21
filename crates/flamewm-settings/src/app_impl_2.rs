@@ -653,6 +653,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             None => self.percent_setting(key)?,
         };
         let next = stepped_percent(current, direction, maximum);
+        // A step already at the bound writes nothing: no churn for an unchanged value.
+        if next == current {
+            return Ok(());
+        }
         // The queued write keeps the stepped value on screen until its ack lands, so the glass
         // rows do not snap back to the cache between repeats.
         if self.write_drag_value(key, SettingValue::Percent(next))? {
@@ -669,7 +673,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         maximum: i64,
     ) -> Result<(), String> {
         let current = self.integer_setting(key)?;
-        let next = (current + delta).clamp(minimum, maximum);
+        let next = current.saturating_add(delta).clamp(minimum, maximum);
+        if next == current {
+            return Ok(());
+        }
         let value = stepped_setting(self.setting_value(key), next)?;
         self.client.apply_setting(key, value).map_err(control_error)
     }
