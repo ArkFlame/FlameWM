@@ -28,8 +28,7 @@ const RETRY_TIMER_SEED: Duration = Duration::from_secs(86_400);
 /// Subscription bursts share one pass: every event that arrives inside this window is answered by
 /// the same pass, so a burst of N events costs one pass, not N.
 const COALESCE_WINDOW: Duration = Duration::from_millis(20);
-/// Keep-alive probe once the fast reconnect backoff is exhausted (see `PulseController`): the first
-/// probe is 5 s, then exponential up to 60 s, reset by a successful connection.
+/// Longest stream label kept from the server, in chars; longer text is cut at this count.
 const STREAM_TEXT_MAX_CHARS: usize = 128;
 
 type SnapshotCallback = dyn FnMut(AudioSnapshot) + Send + 'static;
@@ -660,14 +659,19 @@ fn end_pass(hub: &Hub, epoch: u64, cache: Option<ListCache>) {
     }
 }
 
-/// The controller refused a pass that was marked busy. Frees the gate and owes a full pass, without
-/// re-arming, so a refused gate cannot spin the coalescer.
+/// The controller refused a pass that was marked busy. Frees the gate and owes a full pass. The owed
+/// pass must be re-armed: nothing else schedules it, so a refusal would otherwise stall until an
+/// unrelated event. Retries are paced by `COALESCE_WINDOW`, not a tight loop.
 fn release_unstarted(hub: &Hub, epoch: u64) {
-    let mut dirty = lock(&hub.dirty);
-    if dirty.epoch == epoch {
+    {
+        let mut dirty = lock(&hub.dirty);
+        if dirty.epoch != epoch {
+            return;
+        }
         dirty.busy = false;
         dirty.full = true;
     }
+    arm(hub);
 }
 
 /// A started pass that cannot query the server: release the controller gate and enumerate again.
