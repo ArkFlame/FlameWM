@@ -19,7 +19,7 @@ const MAX_TITLE_BYTES: usize = 1024;
 
 /// Longest client-owned window property read, in 32-bit units (16 KiB). A client can store a
 /// property of hundreds of MiB; reading it whole per snapshot would allocate that much in the WM.
-const MAX_CLIENT_PROPERTY_LONGS: u32 = 4096;
+pub(crate) const MAX_CLIENT_PROPERTY_LONGS: u32 = 4096;
 
 /// A window-snapshot stage failure. `Skip` is an X request that raced a window the
 /// client destroyed (`BadWindow` and friends); `Fatal` is everything else, including a

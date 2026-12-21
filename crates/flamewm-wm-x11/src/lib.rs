@@ -188,7 +188,14 @@ impl X11Desktop {
     }
     fn fetch_property(&self, window: Window, name: &str) -> FlameResult<xproto::GetPropertyReply> {
         self.conn
-            .get_property(false, window, self.atom(name), AtomEnum::ANY, 0, u32::MAX)
+            .get_property(
+                false,
+                window,
+                self.atom(name),
+                AtomEnum::ANY,
+                0,
+                ports::MAX_CLIENT_PROPERTY_LONGS,
+            )
             .map_err(FlameError::io)?
             .reply()
             .map_err(FlameError::io)

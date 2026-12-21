@@ -918,7 +918,9 @@ impl<C: Connection> Wm<'_, C> {
             self.animator.cancel(window);
             self.overlays.remove(&window);
         }
-        self.linger.remove(window);
+        // Through `release_linger` so the frozen frame anchor is dropped with the hold, not left
+        // in the global table until the next pump happens to find the client gone.
+        self.release_linger(window, "unmanaged");
         self.pings.forget(window);
         self.stack_layers.remove(&window);
         self.outline_overlays.remove(&window);

@@ -19,7 +19,9 @@ impl<C: Connection> Wm<'_, C> {
         workspace_counters().switch_total.increment();
         let visibility = self.apply_workspace_visibility(target);
         let _ = self.conn.ungrab_server();
-        let visibility_changed = visibility?;
+        // The switch already changed `current_workspace`: a failed visibility pass must still
+        // publish the new desktop and reconcile focus below, and report its error last.
+        let visibility_changed = visibility.as_ref().copied().unwrap_or(true);
         let previous_active = self.active;
         self.active = None;
         let restored = self
@@ -45,7 +47,7 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_active()?;
             workspace_counters().shell_publish.increment();
         }
-        Ok(())
+        visibility.map(|_| ())
     }
 
     /// Move the already-grabbed window into an adjacent workspace without
