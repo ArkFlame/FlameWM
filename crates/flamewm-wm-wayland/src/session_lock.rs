@@ -360,7 +360,7 @@ impl SessionLockHandler for State {
         self.lock_cover.cover(&output_name);
         // One live surface per output: a lock client re-requesting an output replaces the older
         // handle, so a client cannot grow `locked_outputs` without bound.
-        drop_output_locks(&mut self.locked_outputs, |l| l.output_name.as_str(), &output_name);
+        let _ = drop_output_locks(&mut self.locked_outputs, |l| l.output_name.as_str(), &output_name);
         self.locked_outputs.push(LockedOutput {
             _output: output,
             output_name,
