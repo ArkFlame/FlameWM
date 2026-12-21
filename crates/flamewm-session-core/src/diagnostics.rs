@@ -290,7 +290,10 @@ pub fn session_log_path(
     let base = xdg_state_home
         .filter(|value| !value.is_empty() && Path::new(value).is_absolute())
         .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(".local").join("state")));
+        .or_else(|| {
+            home.filter(|home| !home.as_os_str().is_empty() && home.is_absolute())
+                .map(|home| home.join(".local").join("state"))
+        });
     match base {
         Some(base) => base.join("flamewm").join("session.log"),
         None => fallback.to_path_buf(),
@@ -580,6 +583,15 @@ mod tests {
         assert_eq!(
             session_log_path(None, None, &fallback),
             PathBuf::from("/tmp/flamewm-session-1000.log")
+        );
+        // An empty or relative HOME must not turn the session log into a cwd-relative path.
+        assert_eq!(
+            session_log_path(None, Some(Path::new("")), &fallback),
+            fallback
+        );
+        assert_eq!(
+            session_log_path(None, Some(Path::new("home/u")), &fallback),
+            fallback
         );
     }
 
