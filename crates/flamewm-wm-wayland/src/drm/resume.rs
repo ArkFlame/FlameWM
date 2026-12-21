@@ -124,14 +124,32 @@ pub(super) fn resume_device(
 
 /// Builds device, GBM, EGL, renderer and outputs again from the descriptor logind handed back.
 ///
-/// The new objects are created before anything is dropped, so a failure leaves the compositor in
-/// its paused state instead of half rebuilt.
+/// Ordering invariant: every fallible step runs before the state the compositor reads is given up.
+/// The replacement notifier is registered and the outputs are rescanned first; only after the scan
+/// succeeds is the old notifier token removed, the new one stored, and `paused` cleared. A failure
+/// anywhere leaves `paused` set and the old notifier registered, and schedules one budgeted retry
+/// that rebuilds again from a duplicate of the same descriptor (see `arm_rebuild_retry`).
 pub(super) fn rebuild(
     state: &mut State,
     drm: &Rc<RefCell<Drm>>,
     fd: OwnedFd,
 ) -> Result<(), Box<dyn Error>> {
-    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    match rebuild_attempt(state, drm, &fd) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            arm_rebuild_retry(drm, fd, 1);
+            Err(error)
+        }
+    }
+}
+
+/// One rebuild from `fd`, following the ordering invariant documented on [`rebuild`].
+fn rebuild_attempt(
+    state: &mut State,
+    drm: &Rc<RefCell<Drm>>,
+    fd: &OwnedFd,
+) -> Result<(), Box<dyn Error>> {
+    let fd = DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
     let (device, notifier) = DrmDevice::new(fd.clone(), true)?;
     let gbm = GbmDevice::new(fd)?;
     // SAFETY: the EGL display is created on the new GBM device and only used by the replacement
@@ -146,6 +164,13 @@ pub(super) fn rebuild(
     crate::dmabuf::refresh_feedback(state, &renderer);
 
     let mut d = drm.borrow_mut();
+    // Registered before any teardown: a failure here leaves the outputs, the pause and the old
+    // notifier exactly as they were. The old token is removed only once the scan has succeeded.
+    let handle = d.handle.clone();
+    let again = Rc::clone(drm);
+    let token = handle.insert_source(notifier, move |event, metadata, state| {
+        on_drm_event(state, &again, event, metadata.take());
+    })?;
     // Teardown order on a device replacement (S8): the offload pool and its render nodes hold GBM clones
     // and logind descriptors of the old device, so they go first. Before this, a rebuild left them alive
     // and the next paint could render through a pool whose cards logind had already revoked.
@@ -168,26 +193,24 @@ pub(super) fn rebuild(
     crate::colour_pass::drop_cached_targets();
     crate::render::drop_offscreen_cache();
     d.formats = formats;
+    if let Err(error) = scan_connectors(&mut d, state) {
+        // The replacement notifier goes; the old one keeps its device registered and `paused` stays set.
+        handle.remove(token);
+        return Err(error);
+    }
+    // The old notifier owns the old device descriptor: it goes only once the replacement holds.
+    if let Some(old) = d.drm_event_token.take() {
+        handle.remove(old);
+    }
+    d.set_drm_event_token(token);
     d.paused = false;
-    if let Some(token) = d.retry_token.take() {
-        d.handle.remove(token);
+    if let Some(pending) = d.retry_token.take() {
+        handle.remove(pending);
     }
     d.retry_scheduled = false;
     d.resume_input();
     // Power writes are allowed again: one redraw drains any DPMS wake queued while the seat was away.
     state.request_redraw();
-    let handle = d.handle.clone();
-    let again = Rc::clone(drm);
-    // The replacement device needs its own event source. Remove the old one first: it owns the old
-    // device descriptor, which stays open for as long as the source is registered.
-    if let Some(old) = d.drm_event_token.take() {
-        handle.remove(old);
-    }
-    let token = handle.insert_source(notifier, move |event, metadata, state| {
-        on_drm_event(state, &again, event, metadata.take());
-    })?;
-    d.set_drm_event_token(token);
-    scan_connectors(&mut d, state)?;
     // Leave fullscreen only on outputs that did not come back in the rebuilt set (scan_connectors
     // already does this; the call stays as the rebuild's own contract).
     let live_names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
@@ -210,4 +233,79 @@ pub(super) fn rebuild(
     d.arm_first_frame_deadline(drm);
     state.request_full_redraw();
     Ok(())
+}
+
+/// Schedules the next rebuild after `failed` failed attempts, on the same budget and delays as the
+/// kept-fd resume. The descriptor travels with the timer so the retry rebuilds from it again.
+/// Once the budget is spent nothing is scheduled: the device stays paused and an error line says so.
+fn arm_rebuild_retry(drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
+    let handle = {
+        let mut d = drm.borrow_mut();
+        d.retry_scheduled = false;
+        if let Some(token) = d.retry_token.take() {
+            d.handle.remove(token);
+        }
+        d.handle.clone()
+    };
+    let Some(delay) = kept_fd_retry_delay(failed) else {
+        eprintln!(
+            "flamewm-wayland: ERROR device rebuild failed {failed} times; the display stays paused until \
+             a VT switch back to this session delivers a resume"
+        );
+        stage_line(Stage::Drm, StageStatus::Fail, "rebuild_exhausted");
+        return;
+    };
+    let mut held = Some(fd);
+    let again = Rc::clone(drm);
+    match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
+        if let Some(fd) = held.take() {
+            on_rebuild_retry(state, &again, fd, failed);
+        }
+        TimeoutAction::Drop
+    }) {
+        Ok(token) => {
+            let mut d = drm.borrow_mut();
+            d.retry_token = Some(token);
+            d.retry_scheduled = true;
+            eprintln!(
+                "flamewm-wayland: device rebuild retry in {}ms detail=attempt={}",
+                delay.as_millis(),
+                failed + 1
+            );
+        }
+        Err(error) => {
+            eprintln!("flamewm-wayland: device rebuild retry could not be armed: {error}");
+        }
+    }
+}
+
+/// One scheduled rebuild. It acts only while the device is still paused and our session is active:
+/// a `ResumeDevice` that already rebuilt is left alone, and a session logind took away is not touched.
+fn on_rebuild_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
+    let attempt = failed + 1;
+    {
+        let mut d = drm.borrow_mut();
+        d.retry_scheduled = false;
+        d.retry_token = None;
+        if !d.paused {
+            return;
+        }
+        if !d.session.is_active() {
+            eprintln!(
+                "flamewm-wayland: device rebuild retry attempt={attempt} skipped: session not active"
+            );
+            return;
+        }
+    }
+    match rebuild_attempt(state, drm, &fd) {
+        Ok(()) => {
+            eprintln!("flamewm-wayland: resume rebuilt detail=retry attempt={attempt}");
+            stage_line(Stage::Drm, StageStatus::Ok, "resume rebuilt");
+            render_all(state, drm);
+        }
+        Err(error) => {
+            eprintln!("flamewm-wayland: device rebuild retry attempt={attempt} failed: {error}");
+            arm_rebuild_retry(drm, fd, attempt);
+        }
+    }
 }
