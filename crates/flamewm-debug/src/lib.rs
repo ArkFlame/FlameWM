@@ -222,7 +222,8 @@ fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
     // Truncate the single line if it alone would overflow the cap.
     let owned;
     let mut text = line;
-    if current_len + line.len() as u64 + 1 > MAX_FILE_BYTES {
+    let truncated = current_len + line.len() as u64 + 1 > MAX_FILE_BYTES;
+    if truncated {
         let allowed = MAX_FILE_BYTES.saturating_sub(current_len + 1) as usize;
         owned = line
             .char_indices()
@@ -233,7 +234,9 @@ fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
     }
     append_line(path, text);
     state.len = current_len + text.len() as u64 + 1;
-    if state.len >= MAX_FILE_BYTES {
+    // A truncated line fills the file (a multi-byte char can leave a few bytes short), so the
+    // cap is reached now rather than on the next line.
+    if truncated || state.len >= MAX_FILE_BYTES {
         append_line(path, CAP_MARKER);
         state.capped = true;
     }
