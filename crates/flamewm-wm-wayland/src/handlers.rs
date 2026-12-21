@@ -187,6 +187,12 @@ pub(crate) mod wlr_output_power {
                 match (name, mode) {
                     (Some(name), Some(mode)) => {
                         obj.mode(wire_mode(mode));
+                        // Objects are only pruned on a mode change, so drop the destroyed ones here too:
+                        // a client that creates and destroys power objects must not grow the list.
+                        state
+                            .output_power_objects
+                            .live
+                            .retain(|(_, live)| live.is_alive());
                         state.output_power_objects.live.push((name, obj));
                     }
                     _ => obj.failed(),
