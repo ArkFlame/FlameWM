@@ -1520,6 +1520,35 @@ impl State {
 
 delegate_xdg_decoration!(State);
 
+/// Live (mapped) layer-shell surfaces one client may hold; a surface over this cap is closed unmapped.
+const MAX_LAYER_SURFACES_PER_CLIENT: usize = 64;
+
+/// True when a client already holding `existing_for_client` mapped layer surfaces must not get another.
+fn layer_surface_over_cap(existing_for_client: usize) -> bool {
+    existing_for_client >= MAX_LAYER_SURFACES_PER_CLIENT
+}
+
+impl State {
+    /// Mapped layer surfaces across every output that belong to `client`.
+    fn live_layer_surfaces_of(&self, client: &ClientId) -> usize {
+        self.output_handles
+            .iter()
+            .chain(std::iter::once(&self.output))
+            .map(|out| {
+                let map = layer_map_for_output(out);
+                map.layers()
+                    .filter(|layer| {
+                        self.display
+                            .get_client(layer.layer_surface().wl_surface().id())
+                            .ok()
+                            .is_some_and(|c| c.id() == *client)
+                    })
+                    .count()
+            })
+            .sum()
+    }
+}
+
 impl WlrLayerShellHandler for State {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.layer_shell
@@ -1532,6 +1561,18 @@ impl WlrLayerShellHandler for State {
         _layer: Layer,
         namespace: String,
     ) {
+        let client = self
+            .display
+            .get_client(surface.wl_surface().id())
+            .ok()
+            .map(|c| c.id());
+        let existing = client
+            .as_ref()
+            .map_or(0, |id| self.live_layer_surfaces_of(id));
+        if layer_surface_over_cap(existing) {
+            surface.send_close();
+            return;
+        }
         let requested = output
             .as_ref()
             .and_then(smithay::output::Output::from_resource)
@@ -2664,4 +2705,17 @@ fn bounded_positioner(mut positioner: PositionerState) -> PositionerState {
             .into(),
     );
     positioner
+}
+
+#[cfg(test)]
+mod layer_surface_cap_tests {
+    use super::{MAX_LAYER_SURFACES_PER_CLIENT, layer_surface_over_cap};
+
+    #[test]
+    fn surface_over_cap_is_refused_only_at_the_limit() {
+        assert!(!layer_surface_over_cap(0));
+        assert!(!layer_surface_over_cap(MAX_LAYER_SURFACES_PER_CLIENT - 1));
+        assert!(layer_surface_over_cap(MAX_LAYER_SURFACES_PER_CLIENT));
+        assert!(layer_surface_over_cap(usize::MAX));
+    }
 }
