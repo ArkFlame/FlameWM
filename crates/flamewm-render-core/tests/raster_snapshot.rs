@@ -27,7 +27,7 @@ fn frame(width: u32, height: u32, seed: u32) -> Vec<u8> {
 /// Random bytes are not premultiplied, and the clamp in `blend_image_span` changes their output.
 fn source(width: u32, height: u32, seed: u32) -> Vec<u8> {
     let mut bytes = frame(width, height, seed);
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         for channel in &mut pixel[..3] {
             *channel = (*channel).min(alpha);
