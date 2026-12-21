@@ -21,12 +21,13 @@ const TASK_CHROME_RESERVED_PX: f32 = 44.0 + 51.0 + 74.0 + 6.0 * TRAY_BUTTON_WIDT
 /// Cells that can fit: every task slot plus the overflow cell.
 const TASK_CELL_CAPACITY_MAX: usize = TASK_SLOT_COUNT + 1;
 /// Effective `.underline` track width, heights and bottom inset in CSS px from
-/// `ui/shell/flamewm.css` (the later same-specificity rule wins: 24 px wide, 2 px above the slot
-/// bottom; a focused slot raises the height to 3 px). The projection re-applies them scaled and
-/// centered on the slot so the line cannot drift from the icon at another `taskbarHeight`.
+/// `ui/shell/flamewm.css` (the later same-specificity rule at line 288 wins: 24 px wide, 2 px above
+/// the slot bottom, 3 px tall; a focused slot raises the height to 4 px). Heights of 3 and 4 px
+/// give the 1.5 px and 2 px radii a visible rounded corner. The projection re-applies them scaled
+/// and centered on the slot so the line cannot drift from the icon at another `taskbarHeight`.
 const TASK_LINE_WIDTH: f32 = 24.0;
-const TASK_LINE_HEIGHT: f32 = 2.0;
-const TASK_LINE_FOCUSED_HEIGHT: f32 = 3.0;
+const TASK_LINE_HEIGHT: f32 = 3.0;
+const TASK_LINE_FOCUSED_HEIGHT: f32 = 4.0;
 const TASK_LINE_BOTTOM: f32 = 2.0;
 /// `.tray-button` width in CSS px.
 const TRAY_BUTTON_WIDTH: f32 = 30.0;
