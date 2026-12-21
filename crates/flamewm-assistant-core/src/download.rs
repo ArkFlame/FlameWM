@@ -412,11 +412,9 @@ fn write_marker(model_dir: &Path, manifest: &ModelManifest) -> Result<(), Assist
         .iter()
         .map(|f| format!("{}\t{}\n", f.size_bytes, f.path))
         .collect();
-    let tmp = model_dir.join(format!("{COMPLETE_MARKER}.part"));
-    fs::write(&tmp, body)?;
-    File::open(&tmp)?.sync_all()?;
-    fs::rename(&tmp, model_dir.join(COMPLETE_MARKER))?;
-    Ok(())
+    // Shared atomic writer: a unique O_EXCL temp, so a planted `<marker>.part` symlink is never
+    // written through and the marker is durable before it is published.
+    crate::store::write_atomic(&model_dir.join(COMPLETE_MARKER), body.as_bytes())
 }
 
 /// Unpacks a zstd-compressed tar archive into `dest` with `tar --zstd`. Call only on an archive

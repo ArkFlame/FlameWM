@@ -434,7 +434,7 @@ fn tighten_mode(path: &Path, mode: u32) {
 }
 
 /// Writes through a temp file, fsyncs it, renames over `path`, then fsyncs the directory.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AssistantError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AssistantError> {
     // A unique sibling created with `create_new` (O_EXCL): a fixed `<name>.tmp` could be a planted
     // symlink followed by `truncate`, or another writer's in-flight file.
     static TEMP_ID: AtomicU64 = AtomicU64::new(0);
