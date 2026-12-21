@@ -408,7 +408,12 @@ impl SurfaceRuntime {
         // Without a caller txn the ui-request stage correlates with nothing;
         // the controller still records its own native stages.
         if trace.is_some() {
-            span.ui_request((x, y, width.max(1) as i32, height.max(1) as i32));
+            span.ui_request((
+                x,
+                y,
+                i32::try_from(width.max(1)).unwrap_or(i32::MAX),
+                i32::try_from(height.max(1)).unwrap_or(i32::MAX),
+            ));
         }
         if let Err(error) =
             self.controller
