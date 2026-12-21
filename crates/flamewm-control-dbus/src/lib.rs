@@ -499,40 +499,6 @@ impl MarqueeOwner {
     }
 }
 
-#[cfg(test)]
-mod marquee_owner_tests {
-    use super::MarqueeOwner;
-
-    #[test]
-    fn only_the_owner_can_move_the_marquee() {
-        let mut owner = MarqueeOwner::default();
-        assert!(owner.authorize_update(":1.7").is_ok(), "no owner yet");
-        owner.record_begin(":1.7");
-        assert!(owner.authorize_update(":1.7").is_ok());
-        assert!(owner.authorize_update(":1.9").is_err());
-    }
-
-    #[test]
-    fn owner_loss_hides_once_and_other_names_do_not() {
-        let mut owner = MarqueeOwner::default();
-        owner.record_begin(":1.7");
-        assert!(
-            !owner.owner_lost(":1.9"),
-            "a stranger leaving keeps the band"
-        );
-        assert!(owner.owner_lost(":1.7"), "the owner leaving hides it");
-        assert!(!owner.owner_lost(":1.7"), "a second loss is a no-op");
-        assert!(owner.authorize_update(":1.9").is_ok(), "ownership is gone");
-    }
-
-    #[test]
-    fn end_clears_ownership() {
-        let mut owner = MarqueeOwner::default();
-        owner.record_begin(":1.7");
-        owner.record_end();
-        assert!(!owner.owner_lost(":1.7"));
-    }
-}
 
 const OWNER_CHANGED_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
@@ -2158,5 +2124,40 @@ mod capture_owner_tests {
         owner
             .authorize_end(":1.7", 1)
             .expect("dispatcher reports NotFound");
+    }
+}
+
+#[cfg(test)]
+mod marquee_owner_tests {
+    use super::MarqueeOwner;
+
+    #[test]
+    fn only_the_owner_can_move_the_marquee() {
+        let mut owner = MarqueeOwner::default();
+        assert!(owner.authorize_update(":1.7").is_ok(), "no owner yet");
+        owner.record_begin(":1.7");
+        assert!(owner.authorize_update(":1.7").is_ok());
+        assert!(owner.authorize_update(":1.9").is_err());
+    }
+
+    #[test]
+    fn owner_loss_hides_once_and_other_names_do_not() {
+        let mut owner = MarqueeOwner::default();
+        owner.record_begin(":1.7");
+        assert!(
+            !owner.owner_lost(":1.9"),
+            "a stranger leaving keeps the band"
+        );
+        assert!(owner.owner_lost(":1.7"), "the owner leaving hides it");
+        assert!(!owner.owner_lost(":1.7"), "a second loss is a no-op");
+        assert!(owner.authorize_update(":1.9").is_ok(), "ownership is gone");
+    }
+
+    #[test]
+    fn end_clears_ownership() {
+        let mut owner = MarqueeOwner::default();
+        owner.record_begin(":1.7");
+        owner.record_end();
+        assert!(!owner.owner_lost(":1.7"));
     }
 }
