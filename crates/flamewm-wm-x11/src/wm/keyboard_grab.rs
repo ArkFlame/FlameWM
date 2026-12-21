@@ -137,8 +137,8 @@ impl<C: Connection> Wm<'_, C> {
                 0,
                 0,
                 0,
-                centre.x as i16,
-                centre.y as i16,
+                clamp_i16(centre.x),
+                clamp_i16(centre.y),
             )
             .map(|_| ());
         if let Err(error) = warp {

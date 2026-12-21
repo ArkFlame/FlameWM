@@ -143,11 +143,13 @@ where
     if let Err(error) = crate::window_config::watch_rules(reactor, Rc::clone(&wm.window_config)) {
         eprintln!("flamewm: window rules hot reload unavailable: {error}");
     }
+    // One pump for the whole run: a bounded drain that stops at its cap may leave a stashed
+    // lookahead in `pending`, which a per-turn pump would silently drop.
+    let mut pump = WmEventPump::new();
     loop {
         // Buffered drain before block: one pump collapses contiguous
         // same event+child MotionNotify; order vs Button/Key/Configure/
         // Property/Enter/Leave/ClientMessage/Expose is preserved.
-        let mut pump = WmEventPump::new();
         let _ = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         // Batch boundary: a bare-Super tap completes only after its autorepeat
         // partner (same timestamp) had the chance to cancel it.
