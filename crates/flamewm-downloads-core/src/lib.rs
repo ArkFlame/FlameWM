@@ -197,7 +197,10 @@ pub fn downloads_dir(home: &Path, user_dirs: Option<&str>) -> PathBuf {
         if let Some(suffix) = home_suffix {
             let suffix = suffix.trim_start_matches('/');
             let relative = Path::new(suffix).components().all(|part| {
-                matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)
+                matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
             });
             if relative {
                 return home.join(suffix);
@@ -369,7 +372,7 @@ fn copy_then_commit(
     target: &Path,
 ) -> Result<(), RenameFailure> {
     let partial = folder.join(format!(".{target_name}.flamewm-partial"));
-    let copied = copy_exclusive(source, &partial).and_then(|_| File::open(&partial)?.sync_all());
+    let copied = copy_exclusive(source, &partial).and_then(|()| File::open(&partial)?.sync_all());
     if let Err(error) = copied {
         let _ = fs::remove_file(&partial);
         return Err(RenameFailure::Failed(error));
@@ -464,7 +467,12 @@ mod tests {
 
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
         assert_eq!(fs::read(&partial).unwrap(), b"payload");
-        assert!(!fs::symlink_metadata(&partial).unwrap().file_type().is_symlink());
+        assert!(
+            !fs::symlink_metadata(&partial)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
