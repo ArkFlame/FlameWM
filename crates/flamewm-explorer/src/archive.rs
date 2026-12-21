@@ -205,13 +205,16 @@ pub fn extract_here(
                     token.cancel();
                     break;
                 }
-                let guard = wake.lock().expect("archive cancel watcher mutex poisoned");
+                // A poisoned wake mutex only guards a unit value: keep watching.
+                let guard = wake
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if finished.load(Ordering::SeqCst) {
                     break;
                 }
                 let _ = changed
                     .wait_timeout(guard, CANCEL_WATCH)
-                    .expect("archive cancel watcher mutex poisoned");
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         });
         let stop = StopWatcher {

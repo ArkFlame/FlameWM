@@ -43,9 +43,8 @@ fn delay_to_next_minute(elapsed: Duration) -> Duration {
     if seconds == 0 && nanos == 0 {
         Duration::from_secs(60)
     } else {
-        Duration::from_secs(60 - seconds)
-            .checked_sub(Duration::from_nanos(nanos))
-            .unwrap()
+        // nanos < 1s and seconds < 60, so the result is always at least 1ns.
+        Duration::from_secs(60 - seconds).saturating_sub(Duration::from_nanos(nanos))
     }
 }
 

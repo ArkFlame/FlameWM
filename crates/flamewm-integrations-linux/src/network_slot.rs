@@ -170,10 +170,7 @@ impl NetworkManagerSlot {
     }
 
     pub fn on_ready(&mut self) -> FlameResult<usize> {
-        if matches!(self, Self::Connected(_)) {
-            let Self::Connected(provider) = self else {
-                unreachable!("checked connected above")
-            };
+        if let Self::Connected(provider) = self {
             let result = provider.on_ready();
             return self.degrade_on_failure(result, 0);
         }
