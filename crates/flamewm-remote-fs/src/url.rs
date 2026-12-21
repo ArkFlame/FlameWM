@@ -104,6 +104,10 @@ impl Url {
             return Err(invalid("host must not start with '-'"));
         }
         let path = percent_decode(raw_path)?;
+        // `%00` decodes to NUL, which no argv or remote shell word can carry.
+        if path.contains('\0') {
+            return Err(invalid("path must not contain NUL"));
+        }
         Ok(Self {
             protocol,
             user,
@@ -298,6 +302,7 @@ mod tests {
         assert!(Url::parse("sftp:///path").is_err());
         assert!(Url::parse("sftp://h/%zz").is_err());
         assert!(Url::parse("sftp://h;rm/").is_err());
+        assert!(Url::parse("sftp://h/a%00b").is_err(), "NUL in path");
     }
 
     #[test]
