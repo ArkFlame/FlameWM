@@ -49,6 +49,9 @@ const FULL_SOURCE_BYTES: usize = raster_bytes(MAX_DECODE_EDGE, MAX_DECODE_EDGE);
 const PREVIEW_BYTES: usize = raster_bytes(PREFETCH_EDGE, PREFETCH_EDGE);
 /// Decoded images kept: the current one and its two neighbours.
 const CACHE_SLOTS: usize = 3;
+
+/// Most prefetches waiting at once; older ones are dropped when a new one arrives.
+const MAX_QUEUED_PREFETCHES: usize = 8;
 /// Decode-cache cap: the active full raster plus its two neighbour previews.
 const DECODE_BUDGET_BYTES: usize = FULL_SOURCE_BYTES + 2 * PREVIEW_BYTES;
 /// Scaled copies kept for zoom levels below 100%. A wheel step changes the display size by
@@ -785,6 +788,11 @@ impl Worker {
         let (state, ready) = &*self.shared;
         let mut state = lock(state);
         if !state.queued.contains(&path) {
+            // Bounded: a fast run through a large folder must not queue every image it passed.
+            // The oldest queued prefetch is the least likely to still be wanted.
+            if state.queued.len() >= MAX_QUEUED_PREFETCHES {
+                state.queued.pop_front();
+            }
             state.queued.push_back(path);
             ready.notify_all();
         }
