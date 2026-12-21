@@ -718,6 +718,21 @@ fn load_font_file(file: &std::path::Path) -> Option<Font> {
 /// Caps the cache so a hostile stream of distinct sizes cannot grow memory without bound.
 const CACHE_LIMIT: usize = 1024;
 
+/// Largest side, in px, of a glyph bitmap or a composed text mask that is rasterized. Every UI size
+/// is far below it; a huge font size or a long run would otherwise allocate an unbounded buffer.
+const MAX_MASK_SIDE: usize = 4096;
+/// Largest area, in px, of a glyph bitmap or a composed text mask that is rasterized.
+const MAX_MASK_AREA: usize = 16 * 1024 * 1024;
+
+/// Whether a `width` x `height` coverage mask may be rasterized. A mask over either limit is
+/// refused and paints nothing, the same as a glyph with no ink.
+#[must_use]
+fn mask_within_limits(width: usize, height: usize) -> bool {
+    width <= MAX_MASK_SIDE
+        && height <= MAX_MASK_SIDE
+        && width.checked_mul(height).is_some_and(|area| area <= MAX_MASK_AREA)
+}
+
 /// One line for the single report when the bundled font cannot be parsed: text is skipped.
 fn bundled_font_failure_notice(cause: &str) -> String {
     format!(
@@ -835,14 +850,29 @@ impl Run<'_> {
             return Arc::clone(&entry.mask);
         }
         let face = self.cache.face_index(&key);
-        let (metrics, coverage) = self.cache.face(face).rasterize(c, self.style.px);
-        let glyph = Arc::new(GlyphMask {
-            advance: metrics.advance_width,
-            left: metrics.xmin,
-            top: metrics.height as i32 + metrics.ymin,
-            width: metrics.width,
-            height: metrics.height,
-            coverage,
+        let font = self.cache.face(face);
+        // Metrics come from the same outline as the bitmap, so the size check needs no raster. An
+        // oversized glyph keeps its advance (layout is unchanged) and paints as an empty mask.
+        let metrics = font.metrics(c, self.style.px);
+        let glyph = Arc::new(if mask_within_limits(metrics.width, metrics.height) {
+            let (metrics, coverage) = font.rasterize(c, self.style.px);
+            GlyphMask {
+                advance: metrics.advance_width,
+                left: metrics.xmin,
+                top: metrics.height as i32 + metrics.ymin,
+                width: metrics.width,
+                height: metrics.height,
+                coverage,
+            }
+        } else {
+            GlyphMask {
+                advance: metrics.advance_width,
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                coverage: Vec::new(),
+            }
         });
         let bytes = glyph.coverage.len();
         if self.cache.make_room_for_glyph(bytes) {
@@ -1320,6 +1350,11 @@ fn compose_mask(
     let width = max_x.saturating_sub(min_x).max(0) as u32;
     let height = max_y.saturating_sub(min_y).max(0) as u32;
     coverage.clear();
+    // A run over the mask limit paints nothing, like a run with no ink. Layout uses advances, so
+    // it is unaffected.
+    if !mask_within_limits(width as usize, height as usize) {
+        return (0, 0, 0, 0);
+    }
     coverage.resize(width as usize * height as usize, 0u8);
 
     for_each_glyph(text, origins, run, |origin, glyph| {
@@ -1354,6 +1389,17 @@ fn compose_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_limits_admit_ui_sizes_and_refuse_oversized_masks() {
+        assert!(mask_within_limits(512, 512));
+        assert!(mask_within_limits(MAX_MASK_SIDE, MAX_MASK_SIDE / 4));
+        assert!(mask_within_limits(4096, 4096));
+        assert!(!mask_within_limits(MAX_MASK_SIDE + 1, 1));
+        assert!(!mask_within_limits(1, MAX_MASK_SIDE + 1));
+        assert!(!mask_within_limits(4096, 4097));
+        assert!(!mask_within_limits(usize::MAX, 2));
+    }
 
     #[test]
     fn bundled_font_failure_notice_names_cause_and_blast_radius() {
