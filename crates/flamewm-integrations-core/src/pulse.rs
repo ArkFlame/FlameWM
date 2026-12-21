@@ -1,6 +1,6 @@
 use flamewm_api::system::{
     AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot, AudioTarget,
-    AudioVolumeAction, ServiceAvailability,
+    AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
@@ -170,10 +170,10 @@ impl PulseController {
 
     pub fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<PulseIntent> {
         self.validate_ready(action.generation, action.server_generation)?;
-        if action.percent > 150 {
+        if action.percent > MAX_VOLUME_PERCENT {
             return Err(FlameError::new(
                 ErrorCode::InvalidArgument,
-                "audio volume must be in 0..=150",
+                format!("audio volume must be in 0..={MAX_VOLUME_PERCENT}"),
             ));
         }
         self.validate_target(action.target)?;
