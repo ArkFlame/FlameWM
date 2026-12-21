@@ -189,7 +189,8 @@ fn decode_svg(
     // SVG renders directly at the requested size; alpha preserved by image-core.
     // Themeable SVGs (currentColor / ColorScheme-*) need the flame scheme, as every other
     // SVG-to-RGBA caller does, or they rasterise as a flat default fill.
-    let image = flamewm_image_core::svg::render_icon(bytes, size.physical, size.physical).map_err(|message| invalid_raster_error(path, "SVG", &message))?;
+    let image = flamewm_image_core::svg::render_icon(bytes, size.physical, size.physical)
+        .map_err(|message| invalid_raster_error(path, "SVG", &message))?;
     Ok(raster_from_image(path, image, origin))
 }
 
