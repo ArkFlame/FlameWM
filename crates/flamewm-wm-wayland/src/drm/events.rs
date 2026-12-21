@@ -135,7 +135,8 @@ pub(super) fn on_pageflip_stall(
     let elapsed = queued_at.elapsed();
     if elapsed < PAGEFLIP_STALL_WINDOW {
         // A younger flip shares this timer's CRTC: keep the token and wait out the rest of its window.
-        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW.checked_sub(elapsed).unwrap());
+        // `elapsed < window` above, so the saturating form is exact and cannot panic.
+        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW.saturating_sub(elapsed));
     }
     d.surfaces[index].stall_token = None;
     // Kept on the single flag: defer_sync/park can clear it while FIFO entries remain (depth>=2 unverified).
