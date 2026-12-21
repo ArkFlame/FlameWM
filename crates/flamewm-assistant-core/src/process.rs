@@ -144,8 +144,15 @@ fn wait_or_cancel(
     // still noticed within one cap.
     let mut pause = Duration::from_millis(5);
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            // A failed poll must not leave the child running and unreaped.
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AssistantError::Io(error.to_string()));
+            }
         }
         if cancel.is_cancelled() {
             let _ = child.kill();
@@ -207,6 +214,9 @@ impl Recording {
     }
 }
 
+/// Largest speech config accepted; a real file is a few lines.
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+
 /// Command templates from `$XDG_CONFIG_HOME/flamewm/assistant-speech.conf`.
 ///
 /// Format: `key = command` per line, `#` starts a comment. Keys: `record_command`
@@ -258,11 +268,26 @@ impl SpeechConfig {
 
     /// Loads the config file. A missing file means defaults.
     pub fn load(path: &Path) -> Result<Self, AssistantError> {
-        match fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(AssistantError::Io(error.to_string())),
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(AssistantError::Io(error.to_string())),
+        };
+        // Bounded read: an oversized file is refused before it is held in memory.
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| AssistantError::Io(error.to_string()))?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(AssistantError::Config(format!(
+                "config file is larger than {MAX_CONFIG_BYTES} bytes"
+            )));
         }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| AssistantError::Io(format!("{}: not UTF-8", path.display())))?;
+        Self::parse(&text)
     }
 }
 
@@ -295,6 +320,23 @@ mod tests {
             expand("   ", &[]),
             Err(AssistantError::NotConfigured(_))
         ));
+    }
+
+    #[test]
+    fn load_refuses_an_oversized_config_and_reads_a_missing_one_as_defaults() {
+        let dir = std::env::temp_dir().join(format!("flamewm-speech-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let big = dir.join("big.conf");
+        fs::write(&big, vec![b'#'; (MAX_CONFIG_BYTES + 1) as usize]).expect("write");
+        assert!(matches!(
+            SpeechConfig::load(&big),
+            Err(AssistantError::Config(_))
+        ));
+        assert_eq!(
+            SpeechConfig::load(&dir.join("absent.conf")).expect("defaults"),
+            SpeechConfig::default()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
