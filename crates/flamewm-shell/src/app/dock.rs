@@ -558,6 +558,10 @@ impl ShellLoop {
             self.dock_entries.clear();
             self.dock_last = None;
             self.close_dock_menu(runtime);
+            // A drag or bounce begun before disabling would otherwise survive into a re-enable:
+            // a stale `dock_drag` pins the dock open and blocks the idle early-out.
+            self.dock_drag = None;
+            self.dock_bounce = None;
             self.dock_settings_key = None;
             if let Some(surface) = self.dock_surface.take() {
                 let _ = runtime.destroy(surface);

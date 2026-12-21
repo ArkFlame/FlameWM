@@ -4,11 +4,21 @@ use super::*;
 
 impl ShellLoop {
     pub(crate) fn ensure_loader(&mut self) {
-        if self.icon_loader.is_none() {
-            let theme =
-                crate::entry::settings_projection::icon_theme_name(self.settings_cache.as_ref());
-            self.icon_loader = IconLoader::spawn(self.loader_root.clone(), theme);
+        if self.icon_loader.is_some() {
+            return;
         }
+        // A failed spawn is retried at most once per 2 s; the first attempt is immediate.
+        let now = Instant::now();
+        if self.icon_loader_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let theme =
+            crate::entry::settings_projection::icon_theme_name(self.settings_cache.as_ref());
+        self.icon_loader = IconLoader::spawn(self.loader_root.clone(), theme);
+        self.icon_loader_retry_at = match self.icon_loader {
+            Some(_) => None,
+            None => Some(now + Duration::from_secs(2)),
+        };
     }
 
     /// Canonical `IconService` wake FD for the reactor loop. Ensures the

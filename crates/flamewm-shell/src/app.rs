@@ -216,6 +216,8 @@ pub(crate) struct ShellLoop {
     /// snapshot is applied.
     pub(crate) settings_duplicate_reprojected: std::cell::Cell<bool>,
     pub(crate) icon_loader: Option<IconLoader>,
+    /// Earliest instant the next `IconLoader::spawn` attempt may run after a failed spawn.
+    pub(crate) icon_loader_retry_at: Option<Instant>,
     pub(crate) task_icon_caches:
         std::collections::HashMap<flamewm_ui_x11::SurfaceHandle, async_projection::TaskIconCache>,
     pub(crate) loader_root: std::path::PathBuf,
@@ -394,6 +396,7 @@ impl ShellLoop {
             settings_full_reprojection: false,
             settings_duplicate_reprojected: std::cell::Cell::new(false),
             icon_loader: None,
+            icon_loader_retry_at: None,
             task_icon_caches: Default::default(),
             loader_root,
             start_view: StartViewNote::default(),

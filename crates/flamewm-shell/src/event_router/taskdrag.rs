@@ -165,7 +165,8 @@ impl ShellLoop {
                 let Some(drag) = self.task_drag.take() else {
                     return false;
                 };
-                let cached = self.task_drag_slot_count.take();
+                // The motion-time count may predate a task add/remove mid-drag; drop it.
+                self.task_drag_slot_count = None;
                 // Clear on the panel the marker was shown on: the release may be
                 // over another output or that panel may already be gone, in which
                 // case resolving by `event_output` would leave the node shown.
@@ -188,14 +189,12 @@ impl ShellLoop {
                     }
                 }
                 // A short press releases as a click before the count is read, so only a real
-                // drag resolves it (normally already cached by a motion).
-                let count = cached.unwrap_or_else(|| {
-                    if drag.is_dragging() {
-                        self.shell.task_slot_count()
-                    } else {
-                        0
-                    }
-                });
+                // drag reads it, fresh: a stale count would clamp the drop to a moved slot.
+                let count = if drag.is_dragging() {
+                    self.shell.task_slot_count()
+                } else {
+                    0
+                };
                 match drag.release_on_strip(event.action.x, event.action.y, count) {
                     TaskDragRelease::Click => false,
                     TaskDragRelease::Noop => {
