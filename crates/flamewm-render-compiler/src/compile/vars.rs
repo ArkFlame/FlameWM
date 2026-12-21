@@ -136,6 +136,21 @@ pub(super) fn collect_variables(rules: &[Rule]) -> Result<CustomProperties, Stri
     Ok((variables, variable_map, lengths))
 }
 
+/// Byte index of the `)` closing a `var(` whose arguments start at `args`,
+/// skipping balanced nested parentheses. Single pass, no recursion.
+fn matching_close(args: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, byte) in args.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some(index),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Replaces `var(--name[, fallback])` in a length-valued declaration with the
 /// token's literal text, or the fallback when the token is not a length.
 pub(super) fn resolve_length_vars(
@@ -147,9 +162,8 @@ pub(super) fn resolve_length_vars(
     while let Some(start) = rest.find("var(") {
         output.push_str(&rest[..start]);
         let after = &rest[start + "var(".len()..];
-        let end = after
-            .find(')')
-            .ok_or_else(|| format!("unterminated var() in '{input}'"))?;
+        let end =
+            matching_close(after).ok_or_else(|| format!("unterminated var() in '{input}'"))?;
         let (name, fallback) = match after[..end].split_once(',') {
             Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
             None => (after[..end].trim(), None),

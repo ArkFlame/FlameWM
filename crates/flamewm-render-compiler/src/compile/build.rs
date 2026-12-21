@@ -160,6 +160,16 @@ impl<'a> Compiler<'a> {
                 "runtime/network image URL '{src}' is forbidden; images must be local build inputs"
             ));
         }
+        let relative = Path::new(src);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(format!(
+                "image path '{src}' must be relative, inside the template"
+            ));
+        }
         if let Some(index) = self.asset_index.get(src).copied() {
             return Ok(index);
         }

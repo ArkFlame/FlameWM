@@ -224,6 +224,28 @@ fn length_var_rejects_unknown_without_fallback_and_color_tokens() {
 }
 
 #[test]
+fn length_var_fallback_keeps_nested_parens() {
+    let lengths = HashMap::new();
+    assert_eq!(
+        resolve_length_vars("var(--x, calc(1px + 2px)) 3px", &lengths).unwrap(),
+        "calc(1px + 2px) 3px"
+    );
+    assert_eq!(
+        resolve_length_vars("var(--x, rgb(1,2,3))", &lengths).unwrap(),
+        "rgb(1,2,3)"
+    );
+}
+
+#[test]
+fn length_var_plain_fallback_unchanged() {
+    let lengths = HashMap::new();
+    assert_eq!(
+        resolve_length_vars("var(--x, 4px) var(--y,  2px)", &lengths).unwrap(),
+        "4px 2px"
+    );
+}
+
+#[test]
 fn compiles_native_action() {
     assert!(interactive_fixture()
         .document
