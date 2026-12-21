@@ -814,147 +814,7 @@ impl Tab {
     }
 }
 
-#[cfg(test)]
-mod rubber_band_tests {
-    use super::*;
 
-    fn tab_with_rows(count: usize) -> Tab {
-        let mut tab = Tab::new(PathBuf::from("/tmp"));
-        tab.set_entries((0..count).map(|i| Entry::new(PathBuf::from(format!("/tmp/file{i}")), format!("file{i}"), false, false, 0, None)).collect());
-        tab
-    }
-    fn selected_names(tab: &Tab) -> Vec<String> {
-        let mut names: Vec<String> = tab.selected_paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    fn live_band_toggles_only_the_changed_rows_and_keeps_the_base() {
-        let mut tab = tab_with_rows(10);
-        tab.select_one(PathBuf::from("/tmp/file3"));
-        tab.band_begin(true);
-        assert!(tab.band_update(Some((0, 1)), 4));
-        assert_eq!(selected_names(&tab), ["file0", "file1", "file3"]);
-        assert!(tab.band_update(Some((1, 2)), 4));
-        assert_eq!(selected_names(&tab), ["file1", "file2", "file3"]);
-        assert!(!tab.band_update(Some((1, 2)), 4), "an unchanged band reports no change");
-        assert!(tab.band_update(None, 4));
-        assert_eq!(selected_names(&tab), ["file3"]);
-    }
-
-    #[test]
-    fn scroll_change_falls_back_to_a_full_window_pass() {
-        let mut tab = tab_with_rows(10);
-        tab.band_begin(false);
-        tab.band_update(Some((0, 1)), 4);
-        tab.scroll = 2;
-        tab.band_update(Some((0, 1)), 4);
-        assert_eq!(selected_names(&tab), ["file2", "file3"]);
-    }
-
-    #[test]
-    fn query_change_falls_back_even_when_the_band_rows_stay_the_same() {
-        let mut tab = tab_with_rows(12);
-        tab.band_begin(false);
-        tab.search = "1".into();
-        tab.band_update(Some((0, 1)), 4);
-        assert_eq!(selected_names(&tab), ["file1", "file10"]);
-        tab.search.clear();
-        tab.band_update(Some((0, 1)), 4);
-        assert_eq!(selected_names(&tab), ["file0", "file1"]);
-    }
-
-    #[test]
-    fn selection_changed_elsewhere_falls_back_to_a_full_window_pass() {
-        let mut tab = tab_with_rows(10);
-        tab.band_begin(false);
-        tab.band_update(Some((0, 1)), 4);
-        tab.selected_paths.insert(PathBuf::from("/tmp/file9"));
-        tab.band_update(Some((0, 1)), 4);
-        assert_eq!(selected_names(&tab), ["file0", "file1"]);
-    }
-
-    #[test]
-    fn cancel_restores_the_base_and_ends_the_drag() {
-        let mut tab = tab_with_rows(10);
-        tab.select_one(PathBuf::from("/tmp/file3"));
-        tab.band_begin(true);
-        tab.band_update(Some((0, 2)), 4);
-        tab.band_cancel();
-        assert_eq!(selected_names(&tab), ["file3"]);
-        assert!(tab.band.is_none());
-    }
-
-    #[test]
-    fn release_flushes_the_final_band_and_selects_its_first_row() {
-        let mut tab = tab_with_rows(10);
-        tab.band_begin(false);
-        tab.band_update(Some((0, 1)), 4);
-        tab.band_release(Some((2, 3)), 4);
-        assert_eq!(selected_names(&tab), ["file2", "file3"]);
-        assert_eq!(tab.selected, Some(PathBuf::from("/tmp/file2")));
-        assert_eq!(tab.anchor, Some(PathBuf::from("/tmp/file2")));
-        assert!(tab.band.is_none());
-    }
-
-    #[test]
-    fn release_of_a_click_clears_the_selection() {
-        let mut tab = tab_with_rows(10);
-        tab.select_one(PathBuf::from("/tmp/file4"));
-        tab.band_begin(false);
-        tab.band_update(Some((0, 1)), 4);
-        tab.band_release(None, 4);
-        assert!(tab.selected_paths.is_empty());
-        assert!(tab.selected.is_none());
-    }
-
-    #[test]
-    fn band_past_the_last_row_selects_nothing_and_does_not_panic() {
-        let mut tab = tab_with_rows(2);
-        tab.band_begin(false);
-        tab.band_update(Some((3, 5)), 4);
-        assert!(tab.selected_paths.is_empty());
-        tab.band_release(Some((3, 5)), 4);
-        assert!(tab.selected.is_none());
-    }
-}
-
-#[cfg(test)]
-mod history_bound_tests {
-    use super::*;
-
-    #[test]
-    fn visit_keeps_the_cap_and_the_current_path() {
-        let mut tab = Tab::new(PathBuf::from("/start"));
-        for i in 0..MAX_HISTORY + 8 {
-            tab.visit(PathBuf::from(format!("/dir-{i}")));
-        }
-        assert_eq!(tab.path(), Path::new(&format!("/dir-{}", MAX_HISTORY + 7)));
-        // The oldest visits were dropped; every retained step is still walkable, with no drain
-        // leaving the cursor pointing past the end of the history.
-        for _ in 0..MAX_HISTORY - 1 {
-            assert!(tab.back());
-        }
-        assert!(!tab.back());
-        assert!(tab.forward());
-    }
-
-    #[test]
-    fn visit_after_back_truncates_forward_history() {
-        let mut tab = Tab::new(PathBuf::from("/start"));
-        for i in 0..8 {
-            tab.visit(PathBuf::from(format!("/d{i}")));
-        }
-        for _ in 0..3 {
-            assert!(tab.back());
-        }
-        assert_eq!(tab.path(), Path::new("/d4"));
-        tab.visit(PathBuf::from("/branch"));
-        assert_eq!(tab.path(), Path::new("/branch"));
-        assert!(!tab.can_forward());
-    }
-}
 /// Merge-joins a sorted listing into the sorted rows on screen, matching by path. Unchanged rows keep
 /// their `Entry` (and its allocations); added rows are moved in, removed rows skipped. Both lists are
 /// in the same total display order, so this is one linear pass with no per-path map.
@@ -1686,3 +1546,145 @@ extern crate self as flamewm_explorer;
 #[rustfmt::skip]
 #[path = "main.rs"]
 pub mod entry;
+
+#[cfg(test)]
+mod rubber_band_tests {
+    use super::*;
+
+    fn tab_with_rows(count: usize) -> Tab {
+        let mut tab = Tab::new(PathBuf::from("/tmp"));
+        tab.set_entries((0..count).map(|i| Entry::new(PathBuf::from(format!("/tmp/file{i}")), format!("file{i}"), false, false, 0, None)).collect());
+        tab
+    }
+    fn selected_names(tab: &Tab) -> Vec<String> {
+        let mut names: Vec<String> = tab.selected_paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn live_band_toggles_only_the_changed_rows_and_keeps_the_base() {
+        let mut tab = tab_with_rows(10);
+        tab.select_one(PathBuf::from("/tmp/file3"));
+        tab.band_begin(true);
+        assert!(tab.band_update(Some((0, 1)), 4));
+        assert_eq!(selected_names(&tab), ["file0", "file1", "file3"]);
+        assert!(tab.band_update(Some((1, 2)), 4));
+        assert_eq!(selected_names(&tab), ["file1", "file2", "file3"]);
+        assert!(!tab.band_update(Some((1, 2)), 4), "an unchanged band reports no change");
+        assert!(tab.band_update(None, 4));
+        assert_eq!(selected_names(&tab), ["file3"]);
+    }
+
+    #[test]
+    fn scroll_change_falls_back_to_a_full_window_pass() {
+        let mut tab = tab_with_rows(10);
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.scroll = 2;
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file2", "file3"]);
+    }
+
+    #[test]
+    fn query_change_falls_back_even_when_the_band_rows_stay_the_same() {
+        let mut tab = tab_with_rows(12);
+        tab.band_begin(false);
+        tab.search = "1".into();
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file1", "file10"]);
+        tab.search.clear();
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file0", "file1"]);
+    }
+
+    #[test]
+    fn selection_changed_elsewhere_falls_back_to_a_full_window_pass() {
+        let mut tab = tab_with_rows(10);
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.selected_paths.insert(PathBuf::from("/tmp/file9"));
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file0", "file1"]);
+    }
+
+    #[test]
+    fn cancel_restores_the_base_and_ends_the_drag() {
+        let mut tab = tab_with_rows(10);
+        tab.select_one(PathBuf::from("/tmp/file3"));
+        tab.band_begin(true);
+        tab.band_update(Some((0, 2)), 4);
+        tab.band_cancel();
+        assert_eq!(selected_names(&tab), ["file3"]);
+        assert!(tab.band.is_none());
+    }
+
+    #[test]
+    fn release_flushes_the_final_band_and_selects_its_first_row() {
+        let mut tab = tab_with_rows(10);
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.band_release(Some((2, 3)), 4);
+        assert_eq!(selected_names(&tab), ["file2", "file3"]);
+        assert_eq!(tab.selected, Some(PathBuf::from("/tmp/file2")));
+        assert_eq!(tab.anchor, Some(PathBuf::from("/tmp/file2")));
+        assert!(tab.band.is_none());
+    }
+
+    #[test]
+    fn release_of_a_click_clears_the_selection() {
+        let mut tab = tab_with_rows(10);
+        tab.select_one(PathBuf::from("/tmp/file4"));
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.band_release(None, 4);
+        assert!(tab.selected_paths.is_empty());
+        assert!(tab.selected.is_none());
+    }
+
+    #[test]
+    fn band_past_the_last_row_selects_nothing_and_does_not_panic() {
+        let mut tab = tab_with_rows(2);
+        tab.band_begin(false);
+        tab.band_update(Some((3, 5)), 4);
+        assert!(tab.selected_paths.is_empty());
+        tab.band_release(Some((3, 5)), 4);
+        assert!(tab.selected.is_none());
+    }
+}
+
+#[cfg(test)]
+mod history_bound_tests {
+    use super::*;
+
+    #[test]
+    fn visit_keeps_the_cap_and_the_current_path() {
+        let mut tab = Tab::new(PathBuf::from("/start"));
+        for i in 0..MAX_HISTORY + 8 {
+            tab.visit(PathBuf::from(format!("/dir-{i}")));
+        }
+        assert_eq!(tab.path(), Path::new(&format!("/dir-{}", MAX_HISTORY + 7)));
+        // The oldest visits were dropped; every retained step is still walkable, with no drain
+        // leaving the cursor pointing past the end of the history.
+        for _ in 0..MAX_HISTORY - 1 {
+            assert!(tab.back());
+        }
+        assert!(!tab.back());
+        assert!(tab.forward());
+    }
+
+    #[test]
+    fn visit_after_back_truncates_forward_history() {
+        let mut tab = Tab::new(PathBuf::from("/start"));
+        for i in 0..8 {
+            tab.visit(PathBuf::from(format!("/d{i}")));
+        }
+        for _ in 0..3 {
+            assert!(tab.back());
+        }
+        assert_eq!(tab.path(), Path::new("/d4"));
+        tab.visit(PathBuf::from("/branch"));
+        assert_eq!(tab.path(), Path::new("/branch"));
+        assert!(!tab.can_forward());
+    }
+}

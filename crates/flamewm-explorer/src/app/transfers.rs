@@ -47,72 +47,7 @@ pub(crate) fn count_clashes(
         .count()
 }
 
-#[cfg(test)]
-mod clash_count_tests {
-    use super::*;
 
-    #[test]
-    fn counts_only_sources_whose_name_is_taken() {
-        let sources = vec![
-            PathBuf::from("/a/x"),
-            PathBuf::from("/a/y"),
-            PathBuf::from("/a/.hidden"),
-        ];
-        let mut asked = Vec::new();
-        let count = count_clashes(&sources, |n| {
-            asked.push(n.to_os_string());
-            n.to_str() == Some("x") || n.to_str() == Some(".hidden")
-        });
-        assert_eq!(count, 2);
-        assert_eq!(asked.len(), 3);
-    }
-
-    #[test]
-    fn a_source_without_a_file_name_never_clashes() {
-        assert_eq!(count_clashes(&[PathBuf::from("/")], |_| true), 0);
-        assert_eq!(count_clashes(&[], |_| true), 0);
-    }
-}
-
-#[cfg(test)]
-mod source_facts_tests {
-    use super::*;
-
-    #[test]
-    fn listed_rows_cost_no_stat_and_each_unlisted_path_costs_one() {
-        let listed = vec![
-            crate::Entry::new(PathBuf::from("/l/dir"), "dir".into(), true, false, 0, None),
-            crate::Entry::new(
-                PathBuf::from("/l/file"),
-                "file".into(),
-                false,
-                false,
-                3,
-                None,
-            ),
-        ];
-        let paths = vec![
-            PathBuf::from("/l/dir"),
-            PathBuf::from("/l/file"),
-            PathBuf::from("/elsewhere/a"),
-            PathBuf::from("/elsewhere/b"),
-        ];
-        let mut calls = Vec::new();
-        let facts = source_facts_from(&paths, &listed, |path| {
-            calls.push(path.to_path_buf());
-            (path.ends_with("a")).then_some(true)
-        });
-        assert_eq!(
-            calls,
-            vec![PathBuf::from("/elsewhere/a"), PathBuf::from("/elsewhere/b")]
-        );
-        assert_eq!(facts.len(), 4);
-        assert!(facts[0].exists && facts[0].is_dir);
-        assert!(facts[1].exists && !facts[1].is_dir);
-        assert!(facts[2].exists && facts[2].is_dir);
-        assert!(!facts[3].exists);
-    }
-}
 
 impl ExplorerApp {
     /// Filesystem facts for the transfer guard. Sources that are rows of the current listing already
@@ -980,5 +915,72 @@ impl ExplorerApp {
             .collect::<Vec<_>>()
             .join(" ");
         self.field.insert(&line);
+    }
+}
+
+#[cfg(test)]
+mod clash_count_tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_sources_whose_name_is_taken() {
+        let sources = vec![
+            PathBuf::from("/a/x"),
+            PathBuf::from("/a/y"),
+            PathBuf::from("/a/.hidden"),
+        ];
+        let mut asked = Vec::new();
+        let count = count_clashes(&sources, |n| {
+            asked.push(n.to_os_string());
+            n.to_str() == Some("x") || n.to_str() == Some(".hidden")
+        });
+        assert_eq!(count, 2);
+        assert_eq!(asked.len(), 3);
+    }
+
+    #[test]
+    fn a_source_without_a_file_name_never_clashes() {
+        assert_eq!(count_clashes(&[PathBuf::from("/")], |_| true), 0);
+        assert_eq!(count_clashes(&[], |_| true), 0);
+    }
+}
+
+#[cfg(test)]
+mod source_facts_tests {
+    use super::*;
+
+    #[test]
+    fn listed_rows_cost_no_stat_and_each_unlisted_path_costs_one() {
+        let listed = vec![
+            crate::Entry::new(PathBuf::from("/l/dir"), "dir".into(), true, false, 0, None),
+            crate::Entry::new(
+                PathBuf::from("/l/file"),
+                "file".into(),
+                false,
+                false,
+                3,
+                None,
+            ),
+        ];
+        let paths = vec![
+            PathBuf::from("/l/dir"),
+            PathBuf::from("/l/file"),
+            PathBuf::from("/elsewhere/a"),
+            PathBuf::from("/elsewhere/b"),
+        ];
+        let mut calls = Vec::new();
+        let facts = source_facts_from(&paths, &listed, |path| {
+            calls.push(path.to_path_buf());
+            (path.ends_with("a")).then_some(true)
+        });
+        assert_eq!(
+            calls,
+            vec![PathBuf::from("/elsewhere/a"), PathBuf::from("/elsewhere/b")]
+        );
+        assert_eq!(facts.len(), 4);
+        assert!(facts[0].exists && facts[0].is_dir);
+        assert!(facts[1].exists && !facts[1].is_dir);
+        assert!(facts[2].exists && facts[2].is_dir);
+        assert!(!facts[3].exists);
     }
 }

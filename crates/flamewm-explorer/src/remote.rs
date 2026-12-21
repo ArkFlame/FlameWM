@@ -517,245 +517,6 @@ fn drive(
     }
 }
 
-#[cfg(test)]
-mod ops_tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
-    use std::sync::mpsc::channel;
-
-    /// In-memory stand-in for the remote host. Transfers write local files with fixed contents.
-    #[derive(Default)]
-    struct FakeRemote {
-        existing: RefCell<HashSet<String>>,
-        dirs: RefCell<HashSet<String>>,
-        uploads: RefCell<HashMap<String, Vec<u8>>>,
-        removed: RefCell<Vec<String>>,
-    }
-
-    impl FakeRemote {
-        fn with(urls: &[Url]) -> Self {
-            let fake = Self::default();
-            for url in urls {
-                fake.existing.borrow_mut().insert(url.to_string());
-            }
-            fake
-        }
-    }
-
-    impl RemoteOps for FakeRemote {
-        fn stat(&self, url: &Url) -> Result<RemoteEntry, Error> {
-            let key = url.to_string();
-            if !self.existing.borrow().contains(&key) {
-                return Err(Error::NotFound(key));
-            }
-            let kind = if self.dirs.borrow().contains(&key) {
-                Kind::Dir
-            } else {
-                Kind::File
-            };
-            Ok(RemoteEntry {
-                name: url.file_name().into(),
-                kind,
-                size: 4,
-                mtime: 0,
-                mode: 0o644,
-                link_target: None,
-            })
-        }
-        fn mkdir(&self, url: &Url) -> Result<(), Error> {
-            let key = url.to_string();
-            if !self.existing.borrow_mut().insert(key.clone()) {
-                return Err(Error::AlreadyExists(key));
-            }
-            self.dirs.borrow_mut().insert(key);
-            Ok(())
-        }
-        fn rename(&self, from: &Url, to: &Url) -> Result<(), Error> {
-            if !self.existing.borrow().contains(&from.to_string()) {
-                return Err(Error::NotFound(from.to_string()));
-            }
-            if self.existing.borrow().contains(&to.to_string()) {
-                return Err(Error::AlreadyExists(to.to_string()));
-            }
-            Ok(())
-        }
-        fn remove(&self, url: &Url, _recursive: bool) -> Result<(), Error> {
-            self.removed.borrow_mut().push(url.to_string());
-            if self.existing.borrow_mut().remove(&url.to_string()) {
-                Ok(())
-            } else {
-                Err(Error::NotFound(url.to_string()))
-            }
-        }
-        fn download(
-            &self,
-            _url: &Url,
-            local: &Path,
-            cancel: &RemoteCancel,
-        ) -> Receiver<TransferEvent> {
-            let (tx, rx) = channel();
-            if cancel.is_cancelled() {
-                let _ = tx.send(TransferEvent::Failed(Error::Cancelled));
-            } else {
-                fs::write(local, b"data").unwrap();
-                let _ = tx.send(TransferEvent::Progress {
-                    done: 4,
-                    total: Some(4),
-                });
-                let _ = tx.send(TransferEvent::Done { bytes: 4 });
-            }
-            rx
-        }
-        fn upload(
-            &self,
-            local: &Path,
-            url: &Url,
-            _cancel: &RemoteCancel,
-        ) -> Receiver<TransferEvent> {
-            let (tx, rx) = channel();
-            let bytes = fs::read(local).unwrap();
-            let len = bytes.len() as u64;
-            self.uploads.borrow_mut().insert(url.to_string(), bytes);
-            self.existing.borrow_mut().insert(url.to_string());
-            let _ = tx.send(TransferEvent::Done { bytes: len });
-            rx
-        }
-    }
-
-    fn url(text: &str) -> Url {
-        Url::parse(text).unwrap()
-    }
-
-    fn scratch(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "flamewm-remote-ops-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn new_folder_skips_taken_names() {
-        let parent = url("sftp://u@h/srv");
-        let fake = FakeRemote::with(&[parent.join("New Folder")]);
-        assert_eq!(new_folder(&fake, &parent).unwrap(), "New Folder 2");
-        assert!(
-            fake.dirs
-                .borrow()
-                .contains(&parent.join("New Folder 2").to_string())
-        );
-    }
-
-    #[test]
-    fn delete_reports_each_item_and_keeps_going_after_failures() {
-        let fake = FakeRemote::with(&[url("sftp://u@h/srv/a")]);
-        let report = delete_items(
-            &fake,
-            &[url("sftp://u@h/srv/missing"), url("sftp://u@h/srv/a")],
-        );
-        assert_eq!((report.completed, report.failed), (1, 1));
-        assert_eq!(
-            report.failed_sources,
-            vec![to_path(&url("sftp://u@h/srv/missing"))]
-        );
-        assert_eq!(fake.removed.borrow().len(), 2);
-    }
-
-    #[test]
-    fn download_copies_into_a_fresh_local_name_and_reports_progress() {
-        let dir = scratch("download");
-        let fake = FakeRemote::with(&[url("sftp://u@h/srv/file.txt")]);
-        fs::write(dir.join("file.txt"), b"local old").unwrap();
-        let source = to_path(&url("sftp://u@h/srv/file.txt"));
-        let cancel = CancellationToken::new();
-        let mut seen = Vec::new();
-        let report = copy_items(&fake, &[source], &dir, &cancel, &mut |event| {
-            seen.push(event);
-        });
-        assert_eq!(report.completed, 1, "{report:?}");
-        assert_eq!(fs::read(dir.join("file.txt")).unwrap(), b"local old");
-        assert_eq!(fs::read(dir.join("file.txt (2)")).unwrap(), b"data");
-        assert_eq!(seen.first(), Some(&CopyEvent::Total(4)));
-        assert_eq!(seen.last(), Some(&CopyEvent::Progress(4)));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn upload_uses_a_free_remote_name_and_refuses_folders() {
-        let dir = scratch("upload");
-        fs::write(dir.join("note.txt"), b"hello").unwrap();
-        fs::create_dir(dir.join("folder")).unwrap();
-        let fake = FakeRemote::with(&[url("sftp://u@h/srv/note.txt")]);
-        let renamed = url("sftp://u@h/srv").join("note.txt (2)").to_string();
-        let destination = to_path(&url("sftp://u@h/srv"));
-        let sources = vec![dir.join("note.txt"), dir.join("folder")];
-        let report = copy_items(
-            &fake,
-            &sources,
-            &destination,
-            &CancellationToken::new(),
-            &mut |_| {},
-        );
-        assert_eq!((report.completed, report.failed), (1, 1), "{report:?}");
-        assert_eq!(
-            fake.uploads.borrow().get(&renamed).map(Vec::as_slice),
-            Some(&b"hello"[..])
-        );
-        assert!(
-            report
-                .first_error
-                .unwrap()
-                .contains("folders cannot be copied")
-        );
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn cancelled_batch_starts_no_further_items() {
-        let dir = scratch("cancel");
-        fs::write(dir.join("a"), b"a").unwrap();
-        fs::write(dir.join("b"), b"b").unwrap();
-        let fake = FakeRemote::default();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let report = copy_items(
-            &fake,
-            &[dir.join("a"), dir.join("b")],
-            &to_path(&url("sftp://u@h/srv")),
-            &cancel,
-            &mut |_| {},
-        );
-        assert!(report.cancelled);
-        assert_eq!((report.completed, report.failed), (0, 0));
-        assert!(fake.uploads.borrow().is_empty());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn copy_between_two_remote_folders_is_refused_per_item() {
-        let fake = FakeRemote::with(&[url("sftp://u@h/srv/x")]);
-        let report = copy_items(
-            &fake,
-            &[to_path(&url("sftp://u@h/srv/x"))],
-            &to_path(&url("sftp://u@h/other")),
-            &CancellationToken::new(),
-            &mut |_| {},
-        );
-        assert_eq!(report.failed, 1);
-        assert!(
-            report
-                .first_error
-                .unwrap()
-                .contains("between two remote folders")
-        );
-    }
-}
 
 /// Recent remote locations kept in `explorer.toml`.
 pub const RECENT_LIMIT: usize = 8;
@@ -1012,6 +773,246 @@ mod tests {
                 .filter(|r| r.as_str() == "sftp://u@h5:22/")
                 .count(),
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::mpsc::channel;
+
+    /// In-memory stand-in for the remote host. Transfers write local files with fixed contents.
+    #[derive(Default)]
+    struct FakeRemote {
+        existing: RefCell<HashSet<String>>,
+        dirs: RefCell<HashSet<String>>,
+        uploads: RefCell<HashMap<String, Vec<u8>>>,
+        removed: RefCell<Vec<String>>,
+    }
+
+    impl FakeRemote {
+        fn with(urls: &[Url]) -> Self {
+            let fake = Self::default();
+            for url in urls {
+                fake.existing.borrow_mut().insert(url.to_string());
+            }
+            fake
+        }
+    }
+
+    impl RemoteOps for FakeRemote {
+        fn stat(&self, url: &Url) -> Result<RemoteEntry, Error> {
+            let key = url.to_string();
+            if !self.existing.borrow().contains(&key) {
+                return Err(Error::NotFound(key));
+            }
+            let kind = if self.dirs.borrow().contains(&key) {
+                Kind::Dir
+            } else {
+                Kind::File
+            };
+            Ok(RemoteEntry {
+                name: url.file_name().into(),
+                kind,
+                size: 4,
+                mtime: 0,
+                mode: 0o644,
+                link_target: None,
+            })
+        }
+        fn mkdir(&self, url: &Url) -> Result<(), Error> {
+            let key = url.to_string();
+            if !self.existing.borrow_mut().insert(key.clone()) {
+                return Err(Error::AlreadyExists(key));
+            }
+            self.dirs.borrow_mut().insert(key);
+            Ok(())
+        }
+        fn rename(&self, from: &Url, to: &Url) -> Result<(), Error> {
+            if !self.existing.borrow().contains(&from.to_string()) {
+                return Err(Error::NotFound(from.to_string()));
+            }
+            if self.existing.borrow().contains(&to.to_string()) {
+                return Err(Error::AlreadyExists(to.to_string()));
+            }
+            Ok(())
+        }
+        fn remove(&self, url: &Url, _recursive: bool) -> Result<(), Error> {
+            self.removed.borrow_mut().push(url.to_string());
+            if self.existing.borrow_mut().remove(&url.to_string()) {
+                Ok(())
+            } else {
+                Err(Error::NotFound(url.to_string()))
+            }
+        }
+        fn download(
+            &self,
+            _url: &Url,
+            local: &Path,
+            cancel: &RemoteCancel,
+        ) -> Receiver<TransferEvent> {
+            let (tx, rx) = channel();
+            if cancel.is_cancelled() {
+                let _ = tx.send(TransferEvent::Failed(Error::Cancelled));
+            } else {
+                fs::write(local, b"data").unwrap();
+                let _ = tx.send(TransferEvent::Progress {
+                    done: 4,
+                    total: Some(4),
+                });
+                let _ = tx.send(TransferEvent::Done { bytes: 4 });
+            }
+            rx
+        }
+        fn upload(
+            &self,
+            local: &Path,
+            url: &Url,
+            _cancel: &RemoteCancel,
+        ) -> Receiver<TransferEvent> {
+            let (tx, rx) = channel();
+            let bytes = fs::read(local).unwrap();
+            let len = bytes.len() as u64;
+            self.uploads.borrow_mut().insert(url.to_string(), bytes);
+            self.existing.borrow_mut().insert(url.to_string());
+            let _ = tx.send(TransferEvent::Done { bytes: len });
+            rx
+        }
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-remote-ops-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn new_folder_skips_taken_names() {
+        let parent = url("sftp://u@h/srv");
+        let fake = FakeRemote::with(&[parent.join("New Folder")]);
+        assert_eq!(new_folder(&fake, &parent).unwrap(), "New Folder 2");
+        assert!(
+            fake.dirs
+                .borrow()
+                .contains(&parent.join("New Folder 2").to_string())
+        );
+    }
+
+    #[test]
+    fn delete_reports_each_item_and_keeps_going_after_failures() {
+        let fake = FakeRemote::with(&[url("sftp://u@h/srv/a")]);
+        let report = delete_items(
+            &fake,
+            &[url("sftp://u@h/srv/missing"), url("sftp://u@h/srv/a")],
+        );
+        assert_eq!((report.completed, report.failed), (1, 1));
+        assert_eq!(
+            report.failed_sources,
+            vec![to_path(&url("sftp://u@h/srv/missing"))]
+        );
+        assert_eq!(fake.removed.borrow().len(), 2);
+    }
+
+    #[test]
+    fn download_copies_into_a_fresh_local_name_and_reports_progress() {
+        let dir = scratch("download");
+        let fake = FakeRemote::with(&[url("sftp://u@h/srv/file.txt")]);
+        fs::write(dir.join("file.txt"), b"local old").unwrap();
+        let source = to_path(&url("sftp://u@h/srv/file.txt"));
+        let cancel = CancellationToken::new();
+        let mut seen = Vec::new();
+        let report = copy_items(&fake, &[source], &dir, &cancel, &mut |event| {
+            seen.push(event);
+        });
+        assert_eq!(report.completed, 1, "{report:?}");
+        assert_eq!(fs::read(dir.join("file.txt")).unwrap(), b"local old");
+        assert_eq!(fs::read(dir.join("file.txt (2)")).unwrap(), b"data");
+        assert_eq!(seen.first(), Some(&CopyEvent::Total(4)));
+        assert_eq!(seen.last(), Some(&CopyEvent::Progress(4)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upload_uses_a_free_remote_name_and_refuses_folders() {
+        let dir = scratch("upload");
+        fs::write(dir.join("note.txt"), b"hello").unwrap();
+        fs::create_dir(dir.join("folder")).unwrap();
+        let fake = FakeRemote::with(&[url("sftp://u@h/srv/note.txt")]);
+        let renamed = url("sftp://u@h/srv").join("note.txt (2)").to_string();
+        let destination = to_path(&url("sftp://u@h/srv"));
+        let sources = vec![dir.join("note.txt"), dir.join("folder")];
+        let report = copy_items(
+            &fake,
+            &sources,
+            &destination,
+            &CancellationToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!((report.completed, report.failed), (1, 1), "{report:?}");
+        assert_eq!(
+            fake.uploads.borrow().get(&renamed).map(Vec::as_slice),
+            Some(&b"hello"[..])
+        );
+        assert!(
+            report
+                .first_error
+                .unwrap()
+                .contains("folders cannot be copied")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_batch_starts_no_further_items() {
+        let dir = scratch("cancel");
+        fs::write(dir.join("a"), b"a").unwrap();
+        fs::write(dir.join("b"), b"b").unwrap();
+        let fake = FakeRemote::default();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let report = copy_items(
+            &fake,
+            &[dir.join("a"), dir.join("b")],
+            &to_path(&url("sftp://u@h/srv")),
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(report.cancelled);
+        assert_eq!((report.completed, report.failed), (0, 0));
+        assert!(fake.uploads.borrow().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_between_two_remote_folders_is_refused_per_item() {
+        let fake = FakeRemote::with(&[url("sftp://u@h/srv/x")]);
+        let report = copy_items(
+            &fake,
+            &[to_path(&url("sftp://u@h/srv/x"))],
+            &to_path(&url("sftp://u@h/other")),
+            &CancellationToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(report.failed, 1);
+        assert!(
+            report
+                .first_error
+                .unwrap()
+                .contains("between two remote folders")
         );
     }
 }
