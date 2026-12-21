@@ -445,7 +445,11 @@ impl DirWatch {
                     match poll(&mut fds, timeout.as_ref()) {
                         Ok(_) => {}
                         Err(Errno::INTR) => continue,
-                        Err(_) => break,
+                        // The watch is ending: one complete listing shows the final state before it goes silent.
+                        Err(_) => {
+                            notify(None);
+                            break;
+                        }
                     }
                     if let Some(wakeups) = &wakeups {
                         wakeups.fetch_add(1, Ordering::Relaxed);
@@ -472,7 +476,11 @@ impl DirWatch {
                                     had_events = true;
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => return,
+                                Err(_) => {
+                                    // A failed read ends the watch: rescan once so the listing cannot stay stale.
+                                    notify(None);
+                                    return;
+                                }
                             }
                         }
                         cap_pending_events(&mut pending_events);
