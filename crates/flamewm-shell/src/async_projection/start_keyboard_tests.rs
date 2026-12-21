@@ -3,7 +3,7 @@
 //! stay hidden, and the highlight must sit inside the visible window.
 //!
 //! The key driver mirrors `move_start_selection` and `wheel_start_list` (app rows only: the
-//! AllPrograms flyout has no session rows and no headers) over the same pure helpers
+//! `AllPrograms` flyout has no session rows and no headers) over the same pure helpers
 //! (`start_scroll_max`, `start_scroll_step`, `START_WHEEL_ROWS`, `ListSelection`). Every frame
 //! is rendered by the real `project_start_scroll_at`.
 

@@ -578,7 +578,7 @@ mod tests {
         let stdin = sup.child.as_mut().unwrap().stdin.as_mut().unwrap();
         // Fill the pipe until the kernel refuses; must stay nonblocking.
         let start = std::time::Instant::now();
-        let chunk = vec![0u8; 65536];
+        let chunk = vec![0u8; 65_536];
         let mut saw_wouldblock = false;
         for _ in 0..256 {
             match stdin.write(&chunk) {
@@ -614,7 +614,7 @@ mod tests {
         // Direct WouldBlock mapping: a second OPEN after backpressure
         // returns immediately rather than blocking the shell loop.
         let mut sup = stalled_supervisor();
-        let chunk = vec![0u8; 65536];
+        let chunk = vec![0u8; 65_536];
         for _ in 0..256 {
             let stdin = sup.child.as_mut().unwrap().stdin.as_mut().unwrap();
             if stdin.write(&chunk).is_err() {
