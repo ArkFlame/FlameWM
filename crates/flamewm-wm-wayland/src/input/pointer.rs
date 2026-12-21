@@ -312,16 +312,6 @@ impl MotionConstraint {
     }
 }
 
-#[cfg(test)]
-mod motion_constraint_tests {
-    use super::MotionConstraint;
-
-    #[test]
-    fn only_a_lock_freezes_the_cursor() {
-        assert!(MotionConstraint::Locked.is_locked());
-        assert!(!MotionConstraint::Confined.is_locked());
-    }
-}
 
 /// Which part of the scene owns the pixels under the pointer.
 ///
@@ -415,25 +405,6 @@ pub(super) fn grab_detach_due(pointer: (f64, f64), location: (f64, f64)) -> bool
     move_activated(dx, dy)
 }
 
-#[cfg(test)]
-mod grab_detach_tests {
-    use super::grab_detach_due;
-
-    #[test]
-    fn sub_threshold_motion_keeps_fullscreen_grab_pending() {
-        assert!(!grab_detach_due((100.0, 100.0), (100.0, 100.0)));
-        assert!(!grab_detach_due((100.0, 100.0), (103.0, 101.0)));
-        assert!(!grab_detach_due((100.0, 100.0), (97.0, 97.0)));
-    }
-
-    #[test]
-    fn threshold_motion_on_either_axis_detaches() {
-        assert!(grab_detach_due((100.0, 100.0), (104.0, 100.0)));
-        assert!(grab_detach_due((100.0, 100.0), (96.0, 100.0)));
-        assert!(grab_detach_due((100.0, 100.0), (100.0, 104.0)));
-        assert!(grab_detach_due((100.0, 100.0), (100.0, 96.0)));
-    }
-}
 
 /// `(origin, stretch, extent)` of a managed window's client surface, see
 /// [`State::window_surface_frame`].
@@ -2012,6 +1983,184 @@ fn monotonic_msec() -> u32 {
     u32::try_from(time.as_millis()).unwrap_or(0)
 }
 
+
+
+
+
+
+
+
+
+
+
+/// Opt-in gate for swallowing the pointer press that wakes dark outputs. `FLAMEWM_SWALLOW_WAKE_BUTTON=1`
+/// turns it on. Read once; default off, so every press is delivered exactly as before.
+pub(crate) fn swallow_wake_button_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        swallow_wake_button_from_env(std::env::var("FLAMEWM_SWALLOW_WAKE_BUTTON").ok().as_deref())
+    })
+}
+
+/// Pure parse of the gate value: only exactly `1` enables it.
+pub(crate) fn swallow_wake_button_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether a pointer button event is swallowed as the wake of dark outputs. Only a press can be
+/// swallowed; the flag, the output state and the activity rule are all required.
+pub(crate) fn wake_swallows_button_press(enabled: bool, power_off: bool, pressed: bool) -> bool {
+    enabled
+        && pressed
+        && super::activity::should_swallow_wake(
+            power_off,
+            super::activity::ActivityClass::PointerButton,
+            false,
+        )
+}
+
+/// Pending wake-swallowed button codes. A swallowed press never reaches smithay, so its release is
+/// dropped here instead of being forwarded without its press.
+pub(crate) fn record_swallowed_button(swallowed: &mut Vec<u32>, button: u32) {
+    if !swallowed.contains(&button) {
+        swallowed.push(button);
+    }
+}
+
+/// Consumes the pending swallow for `button`. Returns true when its release must be dropped.
+/// Other buttons' entries are untouched.
+pub(crate) fn take_swallowed_button(swallowed: &mut Vec<u32>, button: u32) -> bool {
+    match swallowed.iter().position(|code| *code == button) {
+        Some(index) => {
+            swallowed.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Drops a stale swallow for `button` when a press of it is forwarded, so that press's later release
+/// is not eaten.
+pub(crate) fn drop_stale_swallowed_button(swallowed: &mut Vec<u32>, button: u32) {
+    swallowed.retain(|code| *code != button);
+}
+
+thread_local! {
+    static SWALLOWED_BUTTONS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Remembers a wake-swallowed press of `button` so its release is consumed too.
+pub(crate) fn record_swallowed_button_press(button: u32) {
+    SWALLOWED_BUTTONS.with(|held| record_swallowed_button(&mut held.borrow_mut(), button));
+}
+
+/// Consumes the swallow for `button`'s release. True means the release must not reach the client.
+pub(crate) fn consume_swallowed_button_release(button: u32) -> bool {
+    SWALLOWED_BUTTONS.with(|held| take_swallowed_button(&mut held.borrow_mut(), button))
+}
+
+/// Forwarded press of `button`: any leftover swallow for it is stale and is dropped.
+pub(crate) fn forget_stale_swallowed_button(button: u32) {
+    SWALLOWED_BUTTONS.with(|held| drop_stale_swallowed_button(&mut held.borrow_mut(), button));
+}
+
+/// Drops every pending button swallow (lock, session pause). Their releases will not arrive.
+pub(crate) fn forget_swallowed_buttons() {
+    SWALLOWED_BUTTONS.with(|held| held.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod swallowed_button_tests {
+    use super::{
+        drop_stale_swallowed_button, record_swallowed_button, swallow_wake_button_from_env,
+        take_swallowed_button, wake_swallows_button_press,
+    };
+
+    const BTN_LEFT: u32 = 0x110;
+    const BTN_RIGHT: u32 = 0x111;
+
+    #[test]
+    fn flag_is_opt_in_and_exact() {
+        assert!(!swallow_wake_button_from_env(None));
+        assert!(!swallow_wake_button_from_env(Some("0")));
+        assert!(!swallow_wake_button_from_env(Some("true")));
+        assert!(swallow_wake_button_from_env(Some("1")));
+    }
+
+    #[test]
+    fn wake_press_is_swallowed_only_when_enabled_dark_and_pressed() {
+        assert!(wake_swallows_button_press(true, true, true));
+        assert!(!wake_swallows_button_press(false, true, true));
+        assert!(!wake_swallows_button_press(true, false, true));
+        // A release of a dark output's wake is never a swallow start.
+        assert!(!wake_swallows_button_press(true, true, false));
+    }
+
+    #[test]
+    fn press_then_release_is_consumed_exactly_once() {
+        let mut swallowed = Vec::new();
+        record_swallowed_button(&mut swallowed, BTN_LEFT);
+        assert!(take_swallowed_button(&mut swallowed, BTN_LEFT));
+        assert!(!take_swallowed_button(&mut swallowed, BTN_LEFT));
+        assert_eq!(swallowed, [] as [u32; 0]);
+    }
+
+    #[test]
+    fn unrelated_button_release_leaves_pending_swallow_alone() {
+        let mut swallowed = Vec::new();
+        record_swallowed_button(&mut swallowed, BTN_LEFT);
+        assert!(!take_swallowed_button(&mut swallowed, BTN_RIGHT));
+        assert_eq!(swallowed, vec![BTN_LEFT]);
+    }
+
+    #[test]
+    fn forwarded_press_drops_stale_swallow_so_its_release_is_kept() {
+        let mut swallowed = Vec::new();
+        record_swallowed_button(&mut swallowed, BTN_LEFT);
+        drop_stale_swallowed_button(&mut swallowed, BTN_LEFT);
+        assert!(!take_swallowed_button(&mut swallowed, BTN_LEFT));
+    }
+
+    #[test]
+    fn repeated_swallow_of_one_button_keeps_one_entry() {
+        let mut swallowed = Vec::new();
+        record_swallowed_button(&mut swallowed, BTN_LEFT);
+        record_swallowed_button(&mut swallowed, BTN_LEFT);
+        assert_eq!(swallowed.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod motion_constraint_tests {
+    use super::MotionConstraint;
+
+    #[test]
+    fn only_a_lock_freezes_the_cursor() {
+        assert!(MotionConstraint::Locked.is_locked());
+        assert!(!MotionConstraint::Confined.is_locked());
+    }
+}
+
+#[cfg(test)]
+mod grab_detach_tests {
+    use super::grab_detach_due;
+
+    #[test]
+    fn sub_threshold_motion_keeps_fullscreen_grab_pending() {
+        assert!(!grab_detach_due((100.0, 100.0), (100.0, 100.0)));
+        assert!(!grab_detach_due((100.0, 100.0), (103.0, 101.0)));
+        assert!(!grab_detach_due((100.0, 100.0), (97.0, 97.0)));
+    }
+
+    #[test]
+    fn threshold_motion_on_either_axis_detaches() {
+        assert!(grab_detach_due((100.0, 100.0), (104.0, 100.0)));
+        assert!(grab_detach_due((100.0, 100.0), (96.0, 100.0)));
+        assert!(grab_detach_due((100.0, 100.0), (100.0, 104.0)));
+        assert!(grab_detach_due((100.0, 100.0), (100.0, 96.0)));
+    }
+}
+
 #[cfg(test)]
 mod client_mapping_tests {
     use super::*;
@@ -2791,142 +2940,5 @@ mod capture_owner_tests {
         assert!(hint_owner_current(&7, Some(&7)));
         assert!(!hint_owner_current(&7, Some(&8)));
         assert!(!hint_owner_current(&7, None));
-    }
-}
-
-/// Opt-in gate for swallowing the pointer press that wakes dark outputs. `FLAMEWM_SWALLOW_WAKE_BUTTON=1`
-/// turns it on. Read once; default off, so every press is delivered exactly as before.
-pub(crate) fn swallow_wake_button_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        swallow_wake_button_from_env(std::env::var("FLAMEWM_SWALLOW_WAKE_BUTTON").ok().as_deref())
-    })
-}
-
-/// Pure parse of the gate value: only exactly `1` enables it.
-pub(crate) fn swallow_wake_button_from_env(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
-/// Whether a pointer button event is swallowed as the wake of dark outputs. Only a press can be
-/// swallowed; the flag, the output state and the activity rule are all required.
-pub(crate) fn wake_swallows_button_press(enabled: bool, power_off: bool, pressed: bool) -> bool {
-    enabled
-        && pressed
-        && super::activity::should_swallow_wake(
-            power_off,
-            super::activity::ActivityClass::PointerButton,
-            false,
-        )
-}
-
-/// Pending wake-swallowed button codes. A swallowed press never reaches smithay, so its release is
-/// dropped here instead of being forwarded without its press.
-pub(crate) fn record_swallowed_button(swallowed: &mut Vec<u32>, button: u32) {
-    if !swallowed.contains(&button) {
-        swallowed.push(button);
-    }
-}
-
-/// Consumes the pending swallow for `button`. Returns true when its release must be dropped.
-/// Other buttons' entries are untouched.
-pub(crate) fn take_swallowed_button(swallowed: &mut Vec<u32>, button: u32) -> bool {
-    match swallowed.iter().position(|code| *code == button) {
-        Some(index) => {
-            swallowed.remove(index);
-            true
-        }
-        None => false,
-    }
-}
-
-/// Drops a stale swallow for `button` when a press of it is forwarded, so that press's later release
-/// is not eaten.
-pub(crate) fn drop_stale_swallowed_button(swallowed: &mut Vec<u32>, button: u32) {
-    swallowed.retain(|code| *code != button);
-}
-
-thread_local! {
-    static SWALLOWED_BUTTONS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Remembers a wake-swallowed press of `button` so its release is consumed too.
-pub(crate) fn record_swallowed_button_press(button: u32) {
-    SWALLOWED_BUTTONS.with(|held| record_swallowed_button(&mut held.borrow_mut(), button));
-}
-
-/// Consumes the swallow for `button`'s release. True means the release must not reach the client.
-pub(crate) fn consume_swallowed_button_release(button: u32) -> bool {
-    SWALLOWED_BUTTONS.with(|held| take_swallowed_button(&mut held.borrow_mut(), button))
-}
-
-/// Forwarded press of `button`: any leftover swallow for it is stale and is dropped.
-pub(crate) fn forget_stale_swallowed_button(button: u32) {
-    SWALLOWED_BUTTONS.with(|held| drop_stale_swallowed_button(&mut held.borrow_mut(), button));
-}
-
-/// Drops every pending button swallow (lock, session pause). Their releases will not arrive.
-pub(crate) fn forget_swallowed_buttons() {
-    SWALLOWED_BUTTONS.with(|held| held.borrow_mut().clear());
-}
-
-#[cfg(test)]
-mod swallowed_button_tests {
-    use super::{
-        drop_stale_swallowed_button, record_swallowed_button, swallow_wake_button_from_env,
-        take_swallowed_button, wake_swallows_button_press,
-    };
-
-    const BTN_LEFT: u32 = 0x110;
-    const BTN_RIGHT: u32 = 0x111;
-
-    #[test]
-    fn flag_is_opt_in_and_exact() {
-        assert!(!swallow_wake_button_from_env(None));
-        assert!(!swallow_wake_button_from_env(Some("0")));
-        assert!(!swallow_wake_button_from_env(Some("true")));
-        assert!(swallow_wake_button_from_env(Some("1")));
-    }
-
-    #[test]
-    fn wake_press_is_swallowed_only_when_enabled_dark_and_pressed() {
-        assert!(wake_swallows_button_press(true, true, true));
-        assert!(!wake_swallows_button_press(false, true, true));
-        assert!(!wake_swallows_button_press(true, false, true));
-        // A release of a dark output's wake is never a swallow start.
-        assert!(!wake_swallows_button_press(true, true, false));
-    }
-
-    #[test]
-    fn press_then_release_is_consumed_exactly_once() {
-        let mut swallowed = Vec::new();
-        record_swallowed_button(&mut swallowed, BTN_LEFT);
-        assert!(take_swallowed_button(&mut swallowed, BTN_LEFT));
-        assert!(!take_swallowed_button(&mut swallowed, BTN_LEFT));
-        assert_eq!(swallowed, [] as [u32; 0]);
-    }
-
-    #[test]
-    fn unrelated_button_release_leaves_pending_swallow_alone() {
-        let mut swallowed = Vec::new();
-        record_swallowed_button(&mut swallowed, BTN_LEFT);
-        assert!(!take_swallowed_button(&mut swallowed, BTN_RIGHT));
-        assert_eq!(swallowed, vec![BTN_LEFT]);
-    }
-
-    #[test]
-    fn forwarded_press_drops_stale_swallow_so_its_release_is_kept() {
-        let mut swallowed = Vec::new();
-        record_swallowed_button(&mut swallowed, BTN_LEFT);
-        drop_stale_swallowed_button(&mut swallowed, BTN_LEFT);
-        assert!(!take_swallowed_button(&mut swallowed, BTN_LEFT));
-    }
-
-    #[test]
-    fn repeated_swallow_of_one_button_keeps_one_entry() {
-        let mut swallowed = Vec::new();
-        record_swallowed_button(&mut swallowed, BTN_LEFT);
-        record_swallowed_button(&mut swallowed, BTN_LEFT);
-        assert_eq!(swallowed.len(), 1);
     }
 }

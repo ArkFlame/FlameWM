@@ -25,8 +25,6 @@ mod process;
 mod redraw;
 pub(crate) use redraw::{Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget};
 mod resize_pacing;
-#[cfg(test)]
-mod tests;
 
 /// The facts `ext-foreign-toplevel-list` may show for a window: blank while the session is locked,
 /// so a same-session client cannot read titles or app ids off the lock screen.
@@ -64,45 +62,6 @@ fn push_foreign_facts(
     sent.clone_from(&*shown);
 }
 
-#[cfg(test)]
-mod foreign_redaction_tests {
-    use super::*;
-
-    fn facts(title: &str, app_id: &str) -> ToplevelFacts {
-        ToplevelFacts {
-            title: title.to_owned(),
-            app_id: app_id.to_owned(),
-        }
-    }
-
-    #[test]
-    fn unlocked_facts_pass_through_unchanged() {
-        assert_eq!(
-            foreign_facts_visible(false, &facts("Firefox", "firefox")).into_owned(),
-            facts("Firefox", "firefox")
-        );
-    }
-
-    #[test]
-    fn locked_facts_are_blanked() {
-        assert_eq!(
-            foreign_facts_visible(true, &facts("Firefox", "firefox")).into_owned(),
-            ToplevelFacts::default()
-        );
-    }
-
-    #[test]
-    fn lock_then_unlock_produces_blank_then_real_delta() {
-        let real = facts("term", "foot");
-        let mut sent = foreign_facts_visible(false, &real).into_owned();
-        let locked_shown = foreign_facts_visible(true, &real);
-        assert!(!diff_toplevel_facts(&sent, &locked_shown).is_empty());
-        sent = locked_shown.into_owned();
-        let unlocked_shown = foreign_facts_visible(false, &real);
-        let delta = diff_toplevel_facts(&sent, &unlocked_shown);
-        assert!(delta.title && delta.app_id);
-    }
-}
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -133,17 +92,6 @@ pub(crate) fn has_paint_queue_room(len: usize) -> bool {
     len < MAX_PENDING_PAINT_ITEMS
 }
 
-#[cfg(test)]
-mod paint_queue_tests {
-    use super::{MAX_PENDING_PAINT_ITEMS, has_paint_queue_room};
-
-    #[test]
-    fn paint_queue_refuses_overflow() {
-        assert!(has_paint_queue_room(MAX_PENDING_PAINT_ITEMS - 1));
-        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS));
-        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS + 1));
-    }
-}
 
 /// One cached answer to "which managed window owns this surface" (`None` means no managed window).
 /// The model revision and managed-window count make map, unmap, destroy and visibility changes
@@ -462,61 +410,6 @@ pub(crate) fn needs_flush_after_deadline(pending: bool, done: bool) -> bool {
     pending && done
 }
 
-#[cfg(test)]
-mod geometry_answer_tests {
-    use super::{
-        GeometryKey, GeometryTransaction, geometry_configure_skipped, needs_flush_after_deadline,
-    };
-
-    #[test]
-    fn deadline_flushes_only_a_queued_size_whose_transaction_settled() {
-        assert!(needs_flush_after_deadline(true, true));
-        assert!(
-            !needs_flush_after_deadline(true, false),
-            "ack still owed: keep holding"
-        );
-        assert!(!needs_flush_after_deadline(false, true), "nothing queued");
-        assert!(!needs_flush_after_deadline(false, false));
-    }
-    use crate::model::WindowId;
-
-    fn key(w: i32) -> GeometryKey {
-        GeometryKey::new((w, 1080), true, false, true, false)
-    }
-
-    #[test]
-    fn a_plain_reapply_of_the_sent_geometry_is_skipped() {
-        assert!(geometry_configure_skipped(false, false, true));
-    }
-
-    #[test]
-    fn a_forced_answer_is_never_skipped() {
-        // A no-op or refused fullscreen request must still get its configure, even when identical.
-        assert!(!geometry_configure_skipped(true, false, true));
-        assert!(!geometry_configure_skipped(true, false, false));
-        assert!(!geometry_configure_skipped(true, true, true));
-    }
-
-    #[test]
-    fn a_changed_or_pending_geometry_is_never_skipped() {
-        assert!(!geometry_configure_skipped(false, true, true));
-        assert!(!geometry_configure_skipped(false, false, false));
-    }
-
-    #[test]
-    fn a_refused_request_keeps_the_last_sent_key_for_the_answer() {
-        // The refused fullscreen answer re-sends the last valid key; the txn records that key as sent.
-        let mut txn = GeometryTransaction::default();
-        let id: WindowId = WindowId::default();
-        txn.note_current(id, key(1920));
-        assert!(txn.is_duplicate(id, key(1920)));
-        assert!(!geometry_configure_skipped(
-            true,
-            false,
-            txn.is_duplicate(id, key(1920))
-        ));
-    }
-}
 
 use flamewm_platform::shortcuts::ShortcutRegistry;
 use flamewm_window_core::dock_reserve::{self, ReserveEdge};
@@ -2165,6 +2058,200 @@ fn primary_work_area(
     crate::output_layout::zone_in_layout(output, area)
 }
 
+
+
+/// Client size an X11 window is configured to. Entering fullscreen (`entering`) takes the whole
+/// managed rect so a window that was maximized does not keep its work-area size; once fullscreen, a
+/// client that set its own mode keeps it (the stretch fills the output). A window with no size yet
+/// and every non-fullscreen window take the managed rect.
+fn x11_target_size(
+    fullscreen: bool,
+    entering: bool,
+    current: (i32, i32),
+    rect: (i32, i32),
+) -> (i32, i32) {
+    if fullscreen && !entering && current.0 > 0 && current.1 > 0 {
+        current
+    } else {
+        rect
+    }
+}
+
+
+/// Work area after the layer zone and the unmanaged struts, then the Dock's reserve. The Dock's
+/// own strut is already in `struts` when it touches its edge, so the same rule X11 applies skips
+/// that edge instead of reserving it twice.
+fn work_area_with_dock(zone: Rect, struts: &[[i32; 4]], dock: Option<(ReserveEdge, i32)>) -> Rect {
+    // One fold feeds both the edge reservation and the Dock's uncovered-edge check; this used to
+    // walk the strut list twice for the same per-edge maximum.
+    let folded = struts.iter().fold([0_i64; 4], |mut folded, strut| {
+        for (slot, value) in folded.iter_mut().zip(strut) {
+            *slot = (*slot).max(i64::from(*value));
+        }
+        folded
+    });
+    let work = reserve_struts_max(zone, folded.map(|value| value as i32));
+    cut_dock(
+        work,
+        dock_reserve::dock_reserve_uncovered_by_struts(folded, dock),
+    )
+}
+
+/// Cuts the Dock's reserve from a work area; `None` (dock hidden) returns it unchanged.
+fn cut_dock(work: Rect, dock: Option<(ReserveEdge, i32)>) -> Rect {
+    let cut = dock_reserve::cut_dock(flamewm_api::Rect::new(work.x, work.y, work.w, work.h), dock);
+    Rect::new(cut.x, cut.y, cut.width, cut.height)
+}
+
+/// Outputs whose work area differs from `previous`, as (name, previous, current). An output with no
+/// previous entry, such as a fresh hotplug, counts as changed from an empty rect.
+fn changed_work_areas(
+    previous: &[(String, Rect)],
+    current: &[(String, Rect)],
+) -> Vec<(String, Rect, Rect)> {
+    current
+        .iter()
+        .filter_map(|(name, work)| {
+            let old = previous.iter().find(|(p, _)| p == name).map(|(_, r)| *r);
+            (old != Some(*work))
+                .then(|| (name.clone(), old.unwrap_or(Rect::new(0, 0, 0, 0)), *work))
+        })
+        .collect()
+}
+
+/// Refit every work-area-sized placement (maximized, snapped, fullscreen) that `on_output` accepts,
+/// only when the work area changes.
+pub(crate) fn refit_model_placements(
+    model: &mut WindowModel,
+    previous_work: Rect,
+    work: Rect,
+    on_output: impl Fn(&crate::model::Managed) -> bool,
+) -> Vec<WindowId> {
+    if previous_work == work {
+        return Vec::new();
+    }
+    let fitted: Vec<_> = model
+        .managed()
+        .iter()
+        .filter(|window| window.mode != Mode::Normal && on_output(window))
+        .map(|window| window.id)
+        .collect();
+    for id in &fitted {
+        model.refit_output(*id, work);
+    }
+    fitted
+}
+
+fn focus_needs_restack(
+    previous: Option<WindowId>,
+    next: Option<WindowId>,
+    visible_stack_changed: bool,
+) -> bool {
+    previous != next || visible_stack_changed
+}
+
+fn set_state(
+    states: &mut smithay::wayland::shell::xdg::ToplevelStateSet,
+    state: xdg_toplevel::State,
+    on: bool,
+) {
+    if on {
+        states.set(state);
+    } else {
+        states.unset(state);
+    }
+}
+
+/// Serial helper shared by handlers and input.
+pub fn next_serial() -> Serial {
+    SERIAL_COUNTER.next_serial()
+}
+
+/// Child handles must not be abandoned when the nested compositor window closes: `XWayland`
+/// clients can otherwise survive and keep old DISPLAY/socket resources alive across tests.
+impl Drop for State {
+    fn drop(&mut self) {
+        for mut child in self.children.get_mut().drain(..) {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+
+
+
+
+#[cfg(test)]
+mod paint_queue_tests {
+    use super::{MAX_PENDING_PAINT_ITEMS, has_paint_queue_room};
+
+    #[test]
+    fn paint_queue_refuses_overflow() {
+        assert!(has_paint_queue_room(MAX_PENDING_PAINT_ITEMS - 1));
+        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS));
+        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS + 1));
+    }
+}
+
+#[cfg(test)]
+mod geometry_answer_tests {
+    use super::{
+        GeometryKey, GeometryTransaction, geometry_configure_skipped, needs_flush_after_deadline,
+    };
+
+    #[test]
+    fn deadline_flushes_only_a_queued_size_whose_transaction_settled() {
+        assert!(needs_flush_after_deadline(true, true));
+        assert!(
+            !needs_flush_after_deadline(true, false),
+            "ack still owed: keep holding"
+        );
+        assert!(!needs_flush_after_deadline(false, true), "nothing queued");
+        assert!(!needs_flush_after_deadline(false, false));
+    }
+    use crate::model::WindowId;
+
+    fn key(w: i32) -> GeometryKey {
+        GeometryKey::new((w, 1080), true, false, true, false)
+    }
+
+    #[test]
+    fn a_plain_reapply_of_the_sent_geometry_is_skipped() {
+        assert!(geometry_configure_skipped(false, false, true));
+    }
+
+    #[test]
+    fn a_forced_answer_is_never_skipped() {
+        // A no-op or refused fullscreen request must still get its configure, even when identical.
+        assert!(!geometry_configure_skipped(true, false, true));
+        assert!(!geometry_configure_skipped(true, false, false));
+        assert!(!geometry_configure_skipped(true, true, true));
+    }
+
+    #[test]
+    fn a_changed_or_pending_geometry_is_never_skipped() {
+        assert!(!geometry_configure_skipped(false, true, true));
+        assert!(!geometry_configure_skipped(false, false, false));
+    }
+
+    #[test]
+    fn a_refused_request_keeps_the_last_sent_key_for_the_answer() {
+        // The refused fullscreen answer re-sends the last valid key; the txn records that key as sent.
+        let mut txn = GeometryTransaction::default();
+        let id: WindowId = WindowId::default();
+        txn.note_current(id, key(1920));
+        assert!(txn.is_duplicate(id, key(1920)));
+        assert!(!geometry_configure_skipped(
+            true,
+            false,
+            txn.is_duplicate(id, key(1920))
+        ));
+    }
+}
+
 #[cfg(test)]
 mod primary_work_area_tests {
     use super::*;
@@ -2324,23 +2411,6 @@ mod dock_work_area_tests {
     }
 }
 
-/// Client size an X11 window is configured to. Entering fullscreen (`entering`) takes the whole
-/// managed rect so a window that was maximized does not keep its work-area size; once fullscreen, a
-/// client that set its own mode keeps it (the stretch fills the output). A window with no size yet
-/// and every non-fullscreen window take the managed rect.
-fn x11_target_size(
-    fullscreen: bool,
-    entering: bool,
-    current: (i32, i32),
-    rect: (i32, i32),
-) -> (i32, i32) {
-    if fullscreen && !entering && current.0 > 0 && current.1 > 0 {
-        current
-    } else {
-        rect
-    }
-}
-
 #[cfg(test)]
 mod x11_target_size_tests {
     use super::x11_target_size;
@@ -2371,108 +2441,6 @@ mod x11_target_size_tests {
             x11_target_size(false, false, (800, 600), (640, 480)),
             (640, 480)
         );
-    }
-}
-
-/// Work area after the layer zone and the unmanaged struts, then the Dock's reserve. The Dock's
-/// own strut is already in `struts` when it touches its edge, so the same rule X11 applies skips
-/// that edge instead of reserving it twice.
-fn work_area_with_dock(zone: Rect, struts: &[[i32; 4]], dock: Option<(ReserveEdge, i32)>) -> Rect {
-    // One fold feeds both the edge reservation and the Dock's uncovered-edge check; this used to
-    // walk the strut list twice for the same per-edge maximum.
-    let folded = struts.iter().fold([0_i64; 4], |mut folded, strut| {
-        for (slot, value) in folded.iter_mut().zip(strut) {
-            *slot = (*slot).max(i64::from(*value));
-        }
-        folded
-    });
-    let work = reserve_struts_max(zone, folded.map(|value| value as i32));
-    cut_dock(
-        work,
-        dock_reserve::dock_reserve_uncovered_by_struts(folded, dock),
-    )
-}
-
-/// Cuts the Dock's reserve from a work area; `None` (dock hidden) returns it unchanged.
-fn cut_dock(work: Rect, dock: Option<(ReserveEdge, i32)>) -> Rect {
-    let cut = dock_reserve::cut_dock(flamewm_api::Rect::new(work.x, work.y, work.w, work.h), dock);
-    Rect::new(cut.x, cut.y, cut.width, cut.height)
-}
-
-/// Outputs whose work area differs from `previous`, as (name, previous, current). An output with no
-/// previous entry, such as a fresh hotplug, counts as changed from an empty rect.
-fn changed_work_areas(
-    previous: &[(String, Rect)],
-    current: &[(String, Rect)],
-) -> Vec<(String, Rect, Rect)> {
-    current
-        .iter()
-        .filter_map(|(name, work)| {
-            let old = previous.iter().find(|(p, _)| p == name).map(|(_, r)| *r);
-            (old != Some(*work))
-                .then(|| (name.clone(), old.unwrap_or(Rect::new(0, 0, 0, 0)), *work))
-        })
-        .collect()
-}
-
-/// Refit every work-area-sized placement (maximized, snapped, fullscreen) that `on_output` accepts,
-/// only when the work area changes.
-pub(crate) fn refit_model_placements(
-    model: &mut WindowModel,
-    previous_work: Rect,
-    work: Rect,
-    on_output: impl Fn(&crate::model::Managed) -> bool,
-) -> Vec<WindowId> {
-    if previous_work == work {
-        return Vec::new();
-    }
-    let fitted: Vec<_> = model
-        .managed()
-        .iter()
-        .filter(|window| window.mode != Mode::Normal && on_output(window))
-        .map(|window| window.id)
-        .collect();
-    for id in &fitted {
-        model.refit_output(*id, work);
-    }
-    fitted
-}
-
-fn focus_needs_restack(
-    previous: Option<WindowId>,
-    next: Option<WindowId>,
-    visible_stack_changed: bool,
-) -> bool {
-    previous != next || visible_stack_changed
-}
-
-fn set_state(
-    states: &mut smithay::wayland::shell::xdg::ToplevelStateSet,
-    state: xdg_toplevel::State,
-    on: bool,
-) {
-    if on {
-        states.set(state);
-    } else {
-        states.unset(state);
-    }
-}
-
-/// Serial helper shared by handlers and input.
-pub fn next_serial() -> Serial {
-    SERIAL_COUNTER.next_serial()
-}
-
-/// Child handles must not be abandoned when the nested compositor window closes: `XWayland`
-/// clients can otherwise survive and keep old DISPLAY/socket resources alive across tests.
-impl Drop for State {
-    fn drop(&mut self) {
-        for mut child in self.children.get_mut().drain(..) {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
     }
 }
 
@@ -2660,3 +2628,46 @@ mod surface_window_cache_tests {
         assert_eq!(cache.get(&0, 1, 2), Miss);
     }
 }
+
+#[cfg(test)]
+mod foreign_redaction_tests {
+    use super::*;
+
+    fn facts(title: &str, app_id: &str) -> ToplevelFacts {
+        ToplevelFacts {
+            title: title.to_owned(),
+            app_id: app_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn unlocked_facts_pass_through_unchanged() {
+        assert_eq!(
+            foreign_facts_visible(false, &facts("Firefox", "firefox")).into_owned(),
+            facts("Firefox", "firefox")
+        );
+    }
+
+    #[test]
+    fn locked_facts_are_blanked() {
+        assert_eq!(
+            foreign_facts_visible(true, &facts("Firefox", "firefox")).into_owned(),
+            ToplevelFacts::default()
+        );
+    }
+
+    #[test]
+    fn lock_then_unlock_produces_blank_then_real_delta() {
+        let real = facts("term", "foot");
+        let mut sent = foreign_facts_visible(false, &real).into_owned();
+        let locked_shown = foreign_facts_visible(true, &real);
+        assert!(!diff_toplevel_facts(&sent, &locked_shown).is_empty());
+        sent = locked_shown.into_owned();
+        let unlocked_shown = foreign_facts_visible(false, &real);
+        let delta = diff_toplevel_facts(&sent, &unlocked_shown);
+        assert!(delta.title && delta.app_id);
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -292,18 +292,6 @@ pub(super) const fn power_writes_allowed(paused: bool, session_active: bool) -> 
     !paused && session_active
 }
 
-#[cfg(test)]
-mod power_gate_tests {
-    use super::power_writes_allowed;
-
-    #[test]
-    fn power_writes_need_an_active_unpaused_session() {
-        assert!(power_writes_allowed(false, true));
-        assert!(!power_writes_allowed(true, true), "paused seat");
-        assert!(!power_writes_allowed(false, false), "VT switched away");
-        assert!(!power_writes_allowed(true, false));
-    }
-}
 
 impl State {
     /// Input arrived: wake idle-off outputs and restart the idle clock. Called for every input
@@ -1412,27 +1400,6 @@ fn owned_by_removed(owner: Option<&str>, live: &[String]) -> bool {
     owner.is_some_and(|name| !live.iter().any(|alive| alive == name))
 }
 
-#[cfg(test)]
-mod removed_owner_tests {
-    use super::owned_by_removed;
-
-    #[test]
-    fn only_windows_whose_owner_is_not_live_are_selected() {
-        let live = vec!["DP-1".to_owned()];
-        assert!(owned_by_removed(Some("DP-2"), &live));
-        assert!(!owned_by_removed(Some("DP-1"), &live));
-        assert!(!owned_by_removed(None, &live));
-        // Empty live set (primary card lost): every owned window is selected.
-        assert!(owned_by_removed(Some("DP-1"), &[]));
-    }
-
-    #[test]
-    fn rebuild_keeps_fullscreen_on_a_connector_that_came_back() {
-        // Drop-then-rescan: DP-2 was a surface before the reset and is live again, so it is kept.
-        let live = vec!["DP-1".to_owned(), "DP-2".to_owned()];
-        assert!(!owned_by_removed(Some("DP-2"), &live));
-    }
-}
 
 /// Appends one output to the two rows that index each other: `layout_outputs[i]` names the output
 /// whose rect is `pointer_layout[i]`. An output without a mode has no rect, so it joins neither row;
@@ -1508,35 +1475,6 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     presentation_scale::notify_scale_change(state, &before);
 }
 
-#[cfg(test)]
-mod layout_row_tests {
-    use super::push_layout_row;
-    use crate::model::Rect;
-
-    /// A mode-less output between two live ones must not shift the later output's index.
-    #[test]
-    fn modeless_output_leaves_both_rows_and_later_indices_stay_aligned() {
-        let mut names: Vec<String> = Vec::new();
-        let mut rects: Vec<Rect> = Vec::new();
-        push_layout_row(
-            &mut names,
-            &mut rects,
-            "A".to_owned(),
-            Some(Rect::new(0, 0, 1920, 1080)),
-        );
-        push_layout_row(&mut names, &mut rects, "B".to_owned(), None);
-        push_layout_row(
-            &mut names,
-            &mut rects,
-            "C".to_owned(),
-            Some(Rect::new(1920, 0, 2560, 1440)),
-        );
-        assert_eq!(names.len(), rects.len());
-        let index = names.iter().position(|name| name == "C").unwrap();
-        assert_eq!(rects[index], Rect::new(1920, 0, 2560, 1440));
-        assert_eq!(names, ["A", "C"]);
-    }
-}
 
 /// Scanout formats for the primary plane, in the order [`build_output`] tries them.
 ///
@@ -2111,5 +2049,70 @@ mod mode_fallback_tests {
             "a failed probe is transient and keeps the output"
         );
         assert!(!connector_present::<()>(Ok(connector::State::Disconnected)));
+    }
+}
+
+#[cfg(test)]
+mod power_gate_tests {
+    use super::power_writes_allowed;
+
+    #[test]
+    fn power_writes_need_an_active_unpaused_session() {
+        assert!(power_writes_allowed(false, true));
+        assert!(!power_writes_allowed(true, true), "paused seat");
+        assert!(!power_writes_allowed(false, false), "VT switched away");
+        assert!(!power_writes_allowed(true, false));
+    }
+}
+
+#[cfg(test)]
+mod removed_owner_tests {
+    use super::owned_by_removed;
+
+    #[test]
+    fn only_windows_whose_owner_is_not_live_are_selected() {
+        let live = vec!["DP-1".to_owned()];
+        assert!(owned_by_removed(Some("DP-2"), &live));
+        assert!(!owned_by_removed(Some("DP-1"), &live));
+        assert!(!owned_by_removed(None, &live));
+        // Empty live set (primary card lost): every owned window is selected.
+        assert!(owned_by_removed(Some("DP-1"), &[]));
+    }
+
+    #[test]
+    fn rebuild_keeps_fullscreen_on_a_connector_that_came_back() {
+        // Drop-then-rescan: DP-2 was a surface before the reset and is live again, so it is kept.
+        let live = vec!["DP-1".to_owned(), "DP-2".to_owned()];
+        assert!(!owned_by_removed(Some("DP-2"), &live));
+    }
+}
+
+#[cfg(test)]
+mod layout_row_tests {
+    use super::push_layout_row;
+    use crate::model::Rect;
+
+    /// A mode-less output between two live ones must not shift the later output's index.
+    #[test]
+    fn modeless_output_leaves_both_rows_and_later_indices_stay_aligned() {
+        let mut names: Vec<String> = Vec::new();
+        let mut rects: Vec<Rect> = Vec::new();
+        push_layout_row(
+            &mut names,
+            &mut rects,
+            "A".to_owned(),
+            Some(Rect::new(0, 0, 1920, 1080)),
+        );
+        push_layout_row(&mut names, &mut rects, "B".to_owned(), None);
+        push_layout_row(
+            &mut names,
+            &mut rects,
+            "C".to_owned(),
+            Some(Rect::new(1920, 0, 2560, 1440)),
+        );
+        assert_eq!(names.len(), rects.len());
+        let index = names.iter().position(|name| name == "C").unwrap();
+        assert_eq!(rects[index], Rect::new(1920, 0, 2560, 1440));
+        assert_eq!(names, ["A", "C"]);
     }
 }

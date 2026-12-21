@@ -288,39 +288,6 @@ const fn scene_skip_may_clear_dirty(
     !(needs_retry || sync_waited_ms > 0 || watching)
 }
 
-#[cfg(test)]
-mod scene_skip_dirty_tests {
-    use super::scene_skip_may_clear_dirty;
-
-    #[test]
-    fn all_clear_may_clear_dirty() {
-        assert!(scene_skip_may_clear_dirty(false, 0, false));
-    }
-
-    #[test]
-    fn needs_retry_blocks_clearing() {
-        assert!(!scene_skip_may_clear_dirty(true, 0, false));
-    }
-
-    #[test]
-    fn sync_wait_blocks_clearing() {
-        assert!(!scene_skip_may_clear_dirty(false, 1, false));
-        assert!(!scene_skip_may_clear_dirty(false, u128::MAX, false));
-    }
-
-    #[test]
-    fn watched_fence_blocks_clearing() {
-        assert!(!scene_skip_may_clear_dirty(false, 0, true));
-    }
-
-    #[test]
-    fn any_combination_blocks_clearing() {
-        assert!(!scene_skip_may_clear_dirty(true, 5, false));
-        assert!(!scene_skip_may_clear_dirty(true, 0, true));
-        assert!(!scene_skip_may_clear_dirty(false, 5, true));
-        assert!(!scene_skip_may_clear_dirty(true, 5, true));
-    }
-}
 
 /// Whether the frame-callback answer must name outputs. A scoped pass always names the outputs it
 /// woke; a full mirror names them only once an output is asleep, so the sleeping output's windows keep
@@ -381,58 +348,6 @@ fn wake_awake_outputs(surfaces: &mut [OutputSurface], callbacks: &mut [bool], as
     }
 }
 
-#[cfg(test)]
-mod dpms_wake_tests {
-    use super::{awake_mask, needs_answer_list};
-
-    #[test]
-    fn a_full_mirror_answers_everything_only_while_every_output_is_awake() {
-        assert!(
-            !needs_answer_list(false, &[false, false]),
-            "all awake: answer None, as before"
-        );
-        assert!(
-            needs_answer_list(false, &[false, true]),
-            "a sleeping output needs an awake-only answer"
-        );
-        assert!(
-            needs_answer_list(true, &[false]),
-            "a scoped pass always names its outputs"
-        );
-        assert!(
-            needs_answer_list(false, &[true, true]),
-            "all asleep answers nothing"
-        );
-    }
-
-    #[test]
-    fn full_scene_wakes_skip_dark_outputs() {
-        assert_eq!(awake_mask(&[false, true, false]), vec![true, false, true]);
-        assert_eq!(awake_mask(&[]), Vec::<bool>::new());
-    }
-
-    #[test]
-    fn a_copy_for_a_dark_output_does_not_force_a_full_paint() {
-        use super::{DirtyScope, dirty_scope};
-        // Arguments: redraw, scene_dirty, cached, pending. A clean cached repaint with no pending
-        // debt is a cursor repaint.
-        assert_eq!(dirty_scope(true, false, true, false), DirtyScope::Cursor);
-        assert_eq!(dirty_scope(true, false, true, true), DirtyScope::Full);
-        assert_eq!(dirty_scope(false, false, true, false), DirtyScope::Idle);
-    }
-
-    #[test]
-    fn copies_for_dark_outputs_are_split_out_in_order() {
-        use super::split_copies_by_power;
-        let pending = vec![("a", 1), ("b", 2), ("a", 3)];
-        let (servable, dark) = split_copies_by_power(pending, |copy| copy.0, |name| name == "b");
-        assert_eq!(servable, vec![("a", 1), ("a", 3)]);
-        assert_eq!(dark, vec![("b", 2)]);
-        let (servable, dark) = split_copies_by_power(vec![("a", 1)], |copy| copy.0, |_| false);
-        assert_eq!(servable, vec![("a", 1)]);
-        assert_eq!(dark, Vec::new());
-    }
-}
 
 /// Whether output `name` is under the desktop rubber band now or was on the last drawn paint. Both
 /// count: a band that left an output must repaint that output to erase its old outline.
@@ -776,21 +691,6 @@ fn presentation_worth_logging(before: &PresentationStats, after: &PresentationSt
     quiet != *before
 }
 
-#[cfg(test)]
-mod presentation_log_tests {
-    use super::{PresentationStats, presentation_worth_logging};
-
-    #[test]
-    fn a_plain_flip_does_not_log_but_a_rejection_does() {
-        let before = PresentationStats::EMPTY;
-        let mut flipped = before;
-        flipped.frames_composited += 1;
-        assert!(!presentation_worth_logging(&before, &flipped));
-        let mut rejected = flipped;
-        rejected.scanout_rejected += 1;
-        assert!(presentation_worth_logging(&flipped, &rejected));
-    }
-}
 
 /// VRR is only requested when the connector advertises a no-modeset transition and the frame is
 /// an eligible fullscreen candidate. `RequiresModeset` deliberately stays off: a fast path must
@@ -843,48 +743,6 @@ impl VrrRetry {
     }
 }
 
-#[cfg(test)]
-mod vrr_retry_tests {
-    use super::VrrRetry;
-
-    #[test]
-    fn failed_probe_waits_then_retries_with_doubling_pause() {
-        let mut retry = VrrRetry::default();
-        assert!(retry.probe_due(), "first probe runs at once");
-        retry.probe_failed();
-        assert!(!retry.probe_due(), "first failure pauses two passes");
-        assert!(!retry.probe_due(), "first failure pauses two passes");
-        assert!(retry.probe_due(), "then the probe is retried");
-        retry.probe_failed();
-        let skipped = (0..4).filter(|_| !retry.probe_due()).count();
-        assert_eq!(skipped, 4, "second failure pauses four passes");
-    }
-
-    #[test]
-    fn pause_is_capped_and_success_clears_it() {
-        let mut retry = VrrRetry::default();
-        for _ in 0..40 {
-            retry.probe_failed();
-        }
-        assert_eq!(retry.probe_pause, super::VRR_PROBE_MAX_PAUSE);
-        retry.probe_succeeded();
-        assert_eq!(retry, VrrRetry::default());
-        assert!(retry.probe_due());
-    }
-
-    #[test]
-    fn toggle_failure_is_reported_once_per_output() {
-        let mut retry = VrrRetry::default();
-        assert!(retry.first_toggle_failure());
-        assert!(!retry.first_toggle_failure());
-        assert!(!retry.first_toggle_failure());
-        let mut other = VrrRetry::default();
-        assert!(
-            other.first_toggle_failure(),
-            "a second output logs its own failure"
-        );
-    }
-}
 
 /// Consecutive eligible frames required before the fast path is re-entered. Only re-entry is
 /// debounced: any ineligibility leaves direct scanout on the same frame.
@@ -910,33 +768,6 @@ pub(super) fn scanout_enter_frames() -> u32 {
     })
 }
 
-#[cfg(test)]
-mod scanout_enter_frames_tests {
-    use super::*;
-
-    #[test]
-    fn unset_or_garbage_keeps_the_default() {
-        assert_eq!(parse_scanout_enter_frames(None), 8);
-        assert_eq!(parse_scanout_enter_frames(Some("")), 8);
-        assert_eq!(parse_scanout_enter_frames(Some("fast")), 8);
-        assert_eq!(parse_scanout_enter_frames(Some("2.5")), 8);
-    }
-
-    #[test]
-    fn valid_values_are_used_with_whitespace_trimmed() {
-        assert_eq!(parse_scanout_enter_frames(Some("2")), 2);
-        assert_eq!(parse_scanout_enter_frames(Some(" 16 ")), 16);
-        assert_eq!(parse_scanout_enter_frames(Some("1")), 1);
-    }
-
-    #[test]
-    fn out_of_range_values_are_clamped() {
-        assert_eq!(parse_scanout_enter_frames(Some("0")), 1);
-        assert_eq!(parse_scanout_enter_frames(Some("-5")), 1);
-        assert_eq!(parse_scanout_enter_frames(Some("17")), 16);
-        assert_eq!(parse_scanout_enter_frames(Some("99999999999999999999")), 16);
-    }
-}
 
 /// Any ineligibility composites on this frame: overlay, lock, capture, colour/zoom, transform or
 /// output change. Only re-entry is debounced by [`SCANOUT_ENTER_FRAMES`]. Pure: `now` is accepted
@@ -1015,110 +846,6 @@ fn record_scanout_transition(before: &ScanoutHysteresis, after: &ScanoutHysteres
     }
 }
 
-#[cfg(test)]
-mod scanout_hysteresis_tests {
-    use super::*;
-
-    fn at(base: Instant, ms: u64) -> Instant {
-        base + Duration::from_millis(ms)
-    }
-
-    fn enter(state: &mut ScanoutHysteresis, base: Instant) {
-        for frame in 0..SCANOUT_ENTER_FRAMES {
-            state.update(None, at(base, u64::from(frame)));
-        }
-        assert!(state.held());
-    }
-
-    #[test]
-    fn starts_out_of_scanout_and_needs_consecutive_eligible_frames() {
-        let base = Instant::now();
-        let mut state = ScanoutHysteresis::default();
-        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
-            assert!(!state.update(None, at(base, u64::from(frame))));
-        }
-        // An ineligible frame restarts the count.
-        assert!(!state.update(Some("translucent"), at(base, 100)));
-        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
-            assert!(!state.update(None, at(base, 200 + u64::from(frame))));
-        }
-        assert!(state.update(None, at(base, 300)));
-    }
-
-    #[test]
-    fn ineligible_frame_leaves_scanout_at_once() {
-        let base = Instant::now();
-        let mut state = ScanoutHysteresis::default();
-        enter(&mut state, base);
-        // Any ineligibility composites on the same frame: no hold window.
-        assert!(!state.update(Some("translucent"), at(base, 1_000)));
-        assert!(!state.held());
-    }
-
-    #[test]
-    fn re_entry_needs_consecutive_eligible_frames_again() {
-        let base = Instant::now();
-        let mut state = ScanoutHysteresis::default();
-        enter(&mut state, base);
-        assert!(!state.update(Some("translucent"), at(base, 1_000)));
-        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
-            assert!(!state.update(None, at(base, 2_000 + u64::from(frame))));
-        }
-        assert!(state.update(None, at(base, 2_100)));
-        assert!(state.held());
-    }
-
-    #[test]
-    fn exit_records_reason_and_held_frames_then_resets_the_count() {
-        let base = Instant::now();
-        let mut state = ScanoutHysteresis::default();
-        enter(&mut state, base);
-        assert_eq!(state.held_frames, 1);
-        state.update(None, at(base, 1_000));
-        state.update(None, at(base, 1_001));
-        assert_eq!(state.held_frames, 3);
-        assert!(!state.update(Some("occluded"), at(base, 1_002)));
-        assert_eq!(state.last_exit, "occluded");
-        assert_eq!(state.held_frames, 0);
-        // A refused frame leaves through the same path and keeps the reason it was given.
-        enter(&mut state, at(base, 2_000));
-        state.refuse("plane_not_assigned");
-        assert_eq!(state.last_exit, "plane_not_assigned");
-        assert!(!state.held());
-    }
-
-    #[test]
-    fn transition_mirror_counts_enters_and_exits_process_wide() {
-        let base = Instant::now();
-        let mut state = ScanoutHysteresis::default();
-        for frame in 0..SCANOUT_ENTER_FRAMES {
-            let before = state;
-            state.update(None, at(base, u64::from(frame)));
-            record_scanout_transition(&before, &state);
-        }
-        let mid = presentation_stats();
-        assert_eq!(mid.scanout_enters, 1);
-        assert_eq!(mid.scanout_exits, 0);
-        for _ in 0..3 {
-            let before = state;
-            state.update(None, base);
-            record_scanout_transition(&before, &state);
-        }
-        let before = state;
-        state.update(Some("screencopy_pending"), base);
-        record_scanout_transition(&before, &state);
-        let stats = presentation_stats();
-        assert_eq!(stats.scanout_enters, 1);
-        assert_eq!(stats.scanout_exits, 1);
-        assert_eq!(stats.last_scanout_exit, "screencopy_pending");
-        assert_eq!(stats.last_exit_held_frames, 4);
-        // A frame that leaves the state unchanged counts nothing.
-        let before = state;
-        state.update(Some("occluded"), base);
-        record_scanout_transition(&before, &state);
-        assert_eq!(presentation_stats().scanout_exits, 1);
-    }
-}
 
 /// Derive the precheck facts from the current scene and output state. No plane is touched here:
 /// Smithay's atomic test commit still decides whether a candidate can actually be scanned out.
@@ -1730,59 +1457,6 @@ pub(super) fn frame_flags(
     flags
 }
 
-#[cfg(test)]
-mod frame_flag_tests {
-    use super::*;
-    use crate::cursor::CursorPath;
-
-    #[test]
-    fn hardware_allows_the_cursor_plane_and_software_does_not() {
-        let hardware = frame_flags(CursorPath::Hardware, true, false);
-        assert!(hardware.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
-        assert!(hardware.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(!hardware.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-        let software = frame_flags(CursorPath::Software, true, false);
-        assert!(!software.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
-        assert!(software.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(!software.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-    }
-
-    #[test]
-    fn ineligible_frames_keep_compositing_and_the_hardware_cursor() {
-        let flags = frame_flags(CursorPath::Hardware, false, false);
-        assert!(!flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-        assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
-    }
-
-    /// Direct scanout drops the overlay fallback (one fewer KMS `TEST_ONLY` per frame), while the
-    /// unspecialized default still carries it: only the fullscreen fast path is gated.
-    #[test]
-    fn fullscreen_scanout_drops_the_overlay_plane_fallback() {
-        assert!(FrameFlags::DEFAULT.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-        for path in [CursorPath::Hardware, CursorPath::Software] {
-            let flags = frame_flags(path, true, false);
-            assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-            assert!(flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        }
-    }
-
-    /// Overlay scanout is granted only when the frame is a scanout frame AND was requested. A request
-    /// on a composited frame, or a scanout frame without a request, keeps the overlay bit cleared.
-    #[test]
-    fn overlay_bit_needs_scanout_and_an_explicit_request() {
-        for path in [CursorPath::Hardware, CursorPath::Software] {
-            let granted = frame_flags(path, true, true);
-            assert!(granted.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-            assert!(granted.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-            let composited = frame_flags(path, false, true);
-            assert!(!composited.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-            assert!(!composited.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-            let not_requested = frame_flags(path, true, false);
-            assert!(!not_requested.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-        }
-    }
-}
 
 /// Delay of the retry armed only for a real sync or buffer error, and the fallback before the
 /// output's vblank clock has seen its first real flip.
@@ -2655,22 +2329,6 @@ const fn escalation(already_reset_this_generation: bool) -> Escalation {
     }
 }
 
-#[cfg(test)]
-mod escalation_tests {
-    use super::*;
-
-    #[test]
-    fn first_exhaustion_resets_the_device_and_later_ones_respend_the_budget() {
-        assert_eq!(escalation(false), Escalation::ResetDevice);
-        assert_eq!(escalation(true), Escalation::RespendBudget);
-    }
-
-    #[test]
-    fn hung_fence_guard_is_a_long_bound_so_slow_fences_stay_asynchronous() {
-        // A short guard cancels a slow-but-live fence and re-renders behind a blocking wait.
-        assert!(HUNG_FENCE_GUARD >= Duration::from_secs(1));
-    }
-}
 
 /// Arms the long-bound guard for a live fence watch. One guard per watch; the guard is removed when the
 /// watch resolves normally, so it only fires for a fence that never signaled.
@@ -5939,5 +5597,355 @@ mod input_retry_tests {
         assert_eq!(decision, FrameDecision::Draw);
         assert!(retry_delay_from([kept.unwrap()], now, FRAME_RETRY) <= FRAME_RETRY);
         assert!(attempts[1] < MAX_RETRIES);
+    }
+}
+
+#[cfg(test)]
+mod scene_skip_dirty_tests {
+    use super::scene_skip_may_clear_dirty;
+
+    #[test]
+    fn all_clear_may_clear_dirty() {
+        assert!(scene_skip_may_clear_dirty(false, 0, false));
+    }
+
+    #[test]
+    fn needs_retry_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(true, 0, false));
+    }
+
+    #[test]
+    fn sync_wait_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(false, 1, false));
+        assert!(!scene_skip_may_clear_dirty(false, u128::MAX, false));
+    }
+
+    #[test]
+    fn watched_fence_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(false, 0, true));
+    }
+
+    #[test]
+    fn any_combination_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(true, 5, false));
+        assert!(!scene_skip_may_clear_dirty(true, 0, true));
+        assert!(!scene_skip_may_clear_dirty(false, 5, true));
+        assert!(!scene_skip_may_clear_dirty(true, 5, true));
+    }
+}
+
+#[cfg(test)]
+mod dpms_wake_tests {
+    use super::{awake_mask, needs_answer_list};
+
+    #[test]
+    fn a_full_mirror_answers_everything_only_while_every_output_is_awake() {
+        assert!(
+            !needs_answer_list(false, &[false, false]),
+            "all awake: answer None, as before"
+        );
+        assert!(
+            needs_answer_list(false, &[false, true]),
+            "a sleeping output needs an awake-only answer"
+        );
+        assert!(
+            needs_answer_list(true, &[false]),
+            "a scoped pass always names its outputs"
+        );
+        assert!(
+            needs_answer_list(false, &[true, true]),
+            "all asleep answers nothing"
+        );
+    }
+
+    #[test]
+    fn full_scene_wakes_skip_dark_outputs() {
+        assert_eq!(awake_mask(&[false, true, false]), vec![true, false, true]);
+        assert_eq!(awake_mask(&[]), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn a_copy_for_a_dark_output_does_not_force_a_full_paint() {
+        use super::{DirtyScope, dirty_scope};
+        // Arguments: redraw, scene_dirty, cached, pending. A clean cached repaint with no pending
+        // debt is a cursor repaint.
+        assert_eq!(dirty_scope(true, false, true, false), DirtyScope::Cursor);
+        assert_eq!(dirty_scope(true, false, true, true), DirtyScope::Full);
+        assert_eq!(dirty_scope(false, false, true, false), DirtyScope::Idle);
+    }
+
+    #[test]
+    fn copies_for_dark_outputs_are_split_out_in_order() {
+        use super::split_copies_by_power;
+        let pending = vec![("a", 1), ("b", 2), ("a", 3)];
+        let (servable, dark) = split_copies_by_power(pending, |copy| copy.0, |name| name == "b");
+        assert_eq!(servable, vec![("a", 1), ("a", 3)]);
+        assert_eq!(dark, vec![("b", 2)]);
+        let (servable, dark) = split_copies_by_power(vec![("a", 1)], |copy| copy.0, |_| false);
+        assert_eq!(servable, vec![("a", 1)]);
+        assert_eq!(dark, Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod presentation_log_tests {
+    use super::{PresentationStats, presentation_worth_logging};
+
+    #[test]
+    fn a_plain_flip_does_not_log_but_a_rejection_does() {
+        let before = PresentationStats::EMPTY;
+        let mut flipped = before;
+        flipped.frames_composited += 1;
+        assert!(!presentation_worth_logging(&before, &flipped));
+        let mut rejected = flipped;
+        rejected.scanout_rejected += 1;
+        assert!(presentation_worth_logging(&flipped, &rejected));
+    }
+}
+
+#[cfg(test)]
+mod vrr_retry_tests {
+    use super::VrrRetry;
+
+    #[test]
+    fn failed_probe_waits_then_retries_with_doubling_pause() {
+        let mut retry = VrrRetry::default();
+        assert!(retry.probe_due(), "first probe runs at once");
+        retry.probe_failed();
+        assert!(!retry.probe_due(), "first failure pauses two passes");
+        assert!(!retry.probe_due(), "first failure pauses two passes");
+        assert!(retry.probe_due(), "then the probe is retried");
+        retry.probe_failed();
+        let skipped = (0..4).filter(|_| !retry.probe_due()).count();
+        assert_eq!(skipped, 4, "second failure pauses four passes");
+    }
+
+    #[test]
+    fn pause_is_capped_and_success_clears_it() {
+        let mut retry = VrrRetry::default();
+        for _ in 0..40 {
+            retry.probe_failed();
+        }
+        assert_eq!(retry.probe_pause, super::VRR_PROBE_MAX_PAUSE);
+        retry.probe_succeeded();
+        assert_eq!(retry, VrrRetry::default());
+        assert!(retry.probe_due());
+    }
+
+    #[test]
+    fn toggle_failure_is_reported_once_per_output() {
+        let mut retry = VrrRetry::default();
+        assert!(retry.first_toggle_failure());
+        assert!(!retry.first_toggle_failure());
+        assert!(!retry.first_toggle_failure());
+        let mut other = VrrRetry::default();
+        assert!(
+            other.first_toggle_failure(),
+            "a second output logs its own failure"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scanout_enter_frames_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_garbage_keeps_the_default() {
+        assert_eq!(parse_scanout_enter_frames(None), 8);
+        assert_eq!(parse_scanout_enter_frames(Some("")), 8);
+        assert_eq!(parse_scanout_enter_frames(Some("fast")), 8);
+        assert_eq!(parse_scanout_enter_frames(Some("2.5")), 8);
+    }
+
+    #[test]
+    fn valid_values_are_used_with_whitespace_trimmed() {
+        assert_eq!(parse_scanout_enter_frames(Some("2")), 2);
+        assert_eq!(parse_scanout_enter_frames(Some(" 16 ")), 16);
+        assert_eq!(parse_scanout_enter_frames(Some("1")), 1);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        assert_eq!(parse_scanout_enter_frames(Some("0")), 1);
+        assert_eq!(parse_scanout_enter_frames(Some("-5")), 1);
+        assert_eq!(parse_scanout_enter_frames(Some("17")), 16);
+        assert_eq!(parse_scanout_enter_frames(Some("99999999999999999999")), 16);
+    }
+}
+
+#[cfg(test)]
+mod scanout_hysteresis_tests {
+    use super::*;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    fn enter(state: &mut ScanoutHysteresis, base: Instant) {
+        for frame in 0..SCANOUT_ENTER_FRAMES {
+            state.update(None, at(base, u64::from(frame)));
+        }
+        assert!(state.held());
+    }
+
+    #[test]
+    fn starts_out_of_scanout_and_needs_consecutive_eligible_frames() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
+            assert!(!state.update(None, at(base, u64::from(frame))));
+        }
+        // An ineligible frame restarts the count.
+        assert!(!state.update(Some("translucent"), at(base, 100)));
+        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
+            assert!(!state.update(None, at(base, 200 + u64::from(frame))));
+        }
+        assert!(state.update(None, at(base, 300)));
+    }
+
+    #[test]
+    fn ineligible_frame_leaves_scanout_at_once() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        enter(&mut state, base);
+        // Any ineligibility composites on the same frame: no hold window.
+        assert!(!state.update(Some("translucent"), at(base, 1_000)));
+        assert!(!state.held());
+    }
+
+    #[test]
+    fn re_entry_needs_consecutive_eligible_frames_again() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        enter(&mut state, base);
+        assert!(!state.update(Some("translucent"), at(base, 1_000)));
+        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
+            assert!(!state.update(None, at(base, 2_000 + u64::from(frame))));
+        }
+        assert!(state.update(None, at(base, 2_100)));
+        assert!(state.held());
+    }
+
+    #[test]
+    fn exit_records_reason_and_held_frames_then_resets_the_count() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        enter(&mut state, base);
+        assert_eq!(state.held_frames, 1);
+        state.update(None, at(base, 1_000));
+        state.update(None, at(base, 1_001));
+        assert_eq!(state.held_frames, 3);
+        assert!(!state.update(Some("occluded"), at(base, 1_002)));
+        assert_eq!(state.last_exit, "occluded");
+        assert_eq!(state.held_frames, 0);
+        // A refused frame leaves through the same path and keeps the reason it was given.
+        enter(&mut state, at(base, 2_000));
+        state.refuse("plane_not_assigned");
+        assert_eq!(state.last_exit, "plane_not_assigned");
+        assert!(!state.held());
+    }
+
+    #[test]
+    fn transition_mirror_counts_enters_and_exits_process_wide() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        for frame in 0..SCANOUT_ENTER_FRAMES {
+            let before = state;
+            state.update(None, at(base, u64::from(frame)));
+            record_scanout_transition(&before, &state);
+        }
+        let mid = presentation_stats();
+        assert_eq!(mid.scanout_enters, 1);
+        assert_eq!(mid.scanout_exits, 0);
+        for _ in 0..3 {
+            let before = state;
+            state.update(None, base);
+            record_scanout_transition(&before, &state);
+        }
+        let before = state;
+        state.update(Some("screencopy_pending"), base);
+        record_scanout_transition(&before, &state);
+        let stats = presentation_stats();
+        assert_eq!(stats.scanout_enters, 1);
+        assert_eq!(stats.scanout_exits, 1);
+        assert_eq!(stats.last_scanout_exit, "screencopy_pending");
+        assert_eq!(stats.last_exit_held_frames, 4);
+        // A frame that leaves the state unchanged counts nothing.
+        let before = state;
+        state.update(Some("occluded"), base);
+        record_scanout_transition(&before, &state);
+        assert_eq!(presentation_stats().scanout_exits, 1);
+    }
+}
+
+#[cfg(test)]
+mod frame_flag_tests {
+    use super::*;
+    use crate::cursor::CursorPath;
+
+    #[test]
+    fn hardware_allows_the_cursor_plane_and_software_does_not() {
+        let hardware = frame_flags(CursorPath::Hardware, true, false);
+        assert!(hardware.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+        assert!(hardware.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(!hardware.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        let software = frame_flags(CursorPath::Software, true, false);
+        assert!(!software.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+        assert!(software.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(!software.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+    }
+
+    #[test]
+    fn ineligible_frames_keep_compositing_and_the_hardware_cursor() {
+        let flags = frame_flags(CursorPath::Hardware, false, false);
+        assert!(!flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+    }
+
+    /// Direct scanout drops the overlay fallback (one fewer KMS `TEST_ONLY` per frame), while the
+    /// unspecialized default still carries it: only the fullscreen fast path is gated.
+    #[test]
+    fn fullscreen_scanout_drops_the_overlay_plane_fallback() {
+        assert!(FrameFlags::DEFAULT.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        for path in [CursorPath::Hardware, CursorPath::Software] {
+            let flags = frame_flags(path, true, false);
+            assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+            assert!(flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        }
+    }
+
+    /// Overlay scanout is granted only when the frame is a scanout frame AND was requested. A request
+    /// on a composited frame, or a scanout frame without a request, keeps the overlay bit cleared.
+    #[test]
+    fn overlay_bit_needs_scanout_and_an_explicit_request() {
+        for path in [CursorPath::Hardware, CursorPath::Software] {
+            let granted = frame_flags(path, true, true);
+            assert!(granted.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+            assert!(granted.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+            let composited = frame_flags(path, false, true);
+            assert!(!composited.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+            assert!(!composited.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+            let not_requested = frame_flags(path, true, false);
+            assert!(!not_requested.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        }
+    }
+}
+
+#[cfg(test)]
+mod escalation_tests {
+    use super::*;
+
+    #[test]
+    fn first_exhaustion_resets_the_device_and_later_ones_respend_the_budget() {
+        assert_eq!(escalation(false), Escalation::ResetDevice);
+        assert_eq!(escalation(true), Escalation::RespendBudget);
+    }
+
+    #[test]
+    fn hung_fence_guard_is_a_long_bound_so_slow_fences_stay_asynchronous() {
+        // A short guard cancels a slow-but-live fence and re-renders behind a blocking wait.
+        assert!(HUNG_FENCE_GUARD >= Duration::from_secs(1));
     }
 }

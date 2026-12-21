@@ -498,49 +498,6 @@ impl State {
     }
 }
 
-#[cfg(test)]
-mod presentation_tests {
-    use super::LockPresentation;
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    #[test]
-    fn every_output_must_present_before_the_lock_is_confirmed() {
-        let mut waiting = LockPresentation::new(&names(&["A", "B"]), 1);
-        assert!(!waiting.presented("A"));
-        assert!(waiting.presented("B"));
-    }
-
-    #[test]
-    fn two_flips_are_needed_when_the_first_may_predate_the_lock() {
-        let mut waiting = LockPresentation::new(&names(&["A"]), 2);
-        assert!(!waiting.presented("A"));
-        assert!(waiting.presented("A"));
-    }
-
-    #[test]
-    fn an_unknown_output_changes_nothing() {
-        let mut waiting = LockPresentation::new(&names(&["A"]), 1);
-        assert!(!waiting.presented("Z"));
-        assert!(waiting.presented("A"));
-    }
-
-    #[test]
-    fn a_removed_output_stops_owing_a_frame() {
-        let mut waiting = LockPresentation::new(&names(&["A", "B"]), 1);
-        assert!(!waiting.presented("A"));
-        assert!(waiting.output_removed("B"));
-    }
-
-    #[test]
-    fn extra_presents_never_underflow() {
-        let mut waiting = LockPresentation::new(&names(&["A"]), 1);
-        assert!(waiting.presented("A"));
-        assert!(waiting.presented("A"));
-    }
-}
 /// Clears the interaction state a pre-lock action left behind: a pointer move or resize grab, a
 /// decoration resize cursor, an armed keyboard move, and cached switcher thumbnails. Nothing else
 /// would end them while locked.
@@ -1329,5 +1286,49 @@ mod tests {
         cover.cover("DP-1");
         cover.output_removed("HDMI-A-1");
         assert!(cover.is_complete());
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::LockPresentation;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_output_must_present_before_the_lock_is_confirmed() {
+        let mut waiting = LockPresentation::new(&names(&["A", "B"]), 1);
+        assert!(!waiting.presented("A"));
+        assert!(waiting.presented("B"));
+    }
+
+    #[test]
+    fn two_flips_are_needed_when_the_first_may_predate_the_lock() {
+        let mut waiting = LockPresentation::new(&names(&["A"]), 2);
+        assert!(!waiting.presented("A"));
+        assert!(waiting.presented("A"));
+    }
+
+    #[test]
+    fn an_unknown_output_changes_nothing() {
+        let mut waiting = LockPresentation::new(&names(&["A"]), 1);
+        assert!(!waiting.presented("Z"));
+        assert!(waiting.presented("A"));
+    }
+
+    #[test]
+    fn a_removed_output_stops_owing_a_frame() {
+        let mut waiting = LockPresentation::new(&names(&["A", "B"]), 1);
+        assert!(!waiting.presented("A"));
+        assert!(waiting.output_removed("B"));
+    }
+
+    #[test]
+    fn extra_presents_never_underflow() {
+        let mut waiting = LockPresentation::new(&names(&["A"]), 1);
+        assert!(waiting.presented("A"));
+        assert!(waiting.presented("A"));
     }
 }

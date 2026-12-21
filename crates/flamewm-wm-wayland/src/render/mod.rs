@@ -424,134 +424,8 @@ pub(crate) fn physical_point(x: i32, y: i32, scale: f64) -> Point<i32, Physical>
         .into()
 }
 
-#[cfg(test)]
-mod physical_point_guard {
-    use super::physical_point;
 
-    #[test]
-    fn outline_offsets_round_like_surfaces_at_fractional_scale() {
-        // 10 logical * 1.25 = 12.5 must round to 13 (surface rule), not stay fractional.
-        let p = physical_point(0, 10, 1.25);
-        assert_eq!((p.x, p.y), (0, 13));
-        assert_eq!(physical_point(-30, -50, 1.5).x, -45);
-    }
-}
 
-#[cfg(test)]
-mod lock_cover_placeholder_tests {
-    use super::*;
-
-    #[test]
-    fn a_placeholder_fills_the_reported_output_mode() {
-        let mode = Size::<i32, Physical>::from((2560, 1440));
-        let rect = lock_placeholder_rect(Some(mode), Size::from((1280u32, 720u32)), 1.25);
-        assert_eq!(rect.size, mode);
-        assert_eq!(rect.loc, Point::from((0, 0)));
-    }
-
-    #[test]
-    fn a_placeholder_falls_back_to_the_scaled_output_size() {
-        let rect = lock_placeholder_rect(None, Size::from((1280u32, 720u32)), 1.5);
-        assert_eq!(rect.size, Size::<i32, Physical>::from((1920, 1080)));
-    }
-
-    #[test]
-    fn a_placeholder_is_an_opaque_solid_cover() {
-        let rect = Rectangle::from_size(Size::<i32, Physical>::from((640, 480)));
-        assert!(matches!(solid_lock_cover("DP-1", rect), Elem::Solid(_)));
-        assert_eq!(LOCK_COVER[3], 1.0);
-    }
-}
-
-#[cfg(test)]
-mod solid_slot_cache_tests {
-    use super::*;
-
-    fn reset() {
-        SOLID_SLOTS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            cache.slots.clear();
-            cache.seq = 0;
-        });
-    }
-
-    fn rect() -> Rectangle<i32, Physical> {
-        Rectangle::from_size(Size::<i32, Physical>::from((640, 480)))
-    }
-
-    fn holds(key: SolidKey) -> bool {
-        SOLID_SLOTS.with(|cache| cache.borrow().slots.contains_key(&key))
-    }
-
-    #[test]
-    fn the_solid_slot_map_never_exceeds_its_bound() {
-        reset();
-        for n in 0..(MAX_SOLID_SLOTS as u64 + 64) {
-            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
-        }
-        assert_eq!(
-            SOLID_SLOTS.with(|cache| cache.borrow().slots.len()),
-            MAX_SOLID_SLOTS,
-            "one eviction per insertion over the bound keeps the exact bound"
-        );
-        assert!(holds(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64 + 63)));
-    }
-
-    #[test]
-    fn eviction_drops_the_least_recently_used_solid_not_an_fifo_oldest() {
-        reset();
-        for n in 0..(MAX_SOLID_SLOTS as u64) {
-            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
-        }
-        // Make the oldest key fresh again before crossing the bound: key 1 is now the LRU.
-        let _ = stable_solid(SolidKey::Backdrop(0), rect(), CLEAR);
-        let _ = stable_solid(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64), rect(), CLEAR);
-        assert!(holds(SolidKey::Backdrop(0)), "the touched key survives");
-        assert!(!holds(SolidKey::Backdrop(1)), "the true LRU is evicted");
-        assert!(holds(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64)));
-    }
-
-    #[test]
-    fn an_evicted_lock_cover_keeps_its_opaque_pixels_and_reuse_signal() {
-        reset();
-        let key = SolidKey::LockCover("DP-1".into(), 640, 480);
-        let first = stable_solid(key.clone(), rect(), LOCK_COVER);
-        let reused = stable_solid(key.clone(), rect(), LOCK_COVER);
-        let (_, commit) = SOLID_SLOTS.with(|cache| {
-            let cache = cache.borrow();
-            let slot = &cache.slots[&key];
-            (slot.id.clone(), slot.commit)
-        });
-        assert_eq!(
-            first.id(),
-            reused.id(),
-            "an unchanged key reuses its identity"
-        );
-        assert_eq!(
-            commit,
-            CommitCounter::default(),
-            "an unchanged cover has no new damage"
-        );
-
-        for n in 0..(MAX_SOLID_SLOTS as u64) {
-            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
-        }
-        assert!(!holds(key.clone()), "the cover slot was reclaimed");
-        let recreated = stable_solid(key.clone(), rect(), LOCK_COVER);
-        let (geometry, color) = SOLID_SLOTS.with(|cache| {
-            let cache = cache.borrow();
-            let slot = &cache.slots[&key];
-            (slot.geometry, slot.color)
-        });
-        assert_eq!(geometry, rect(), "the recreated cover fills the same area");
-        assert_eq!(color, LOCK_COVER, "the recreated cover stays opaque black");
-        assert_ne!(
-            recreated.id(),
-            first.id(),
-            "a recreated slot gets a fresh identity"
-        );
-    }
-}
 
 /// A logical corner radius in physical pixels at `scale`; identity at 1.0.
 fn physical_radius(radius: u8, scale: f64) -> u8 {
@@ -775,19 +649,6 @@ fn sweep_dead_surface_outputs(full_rebuild: bool, sweep: impl FnOnce()) {
     }
 }
 
-#[cfg(test)]
-mod dead_surface_sweep_tests {
-    use super::sweep_dead_surface_outputs;
-
-    #[test]
-    fn cursor_only_paints_do_not_sweep_but_full_rebuilds_do() {
-        let mut sweeps = 0;
-        sweep_dead_surface_outputs(false, || sweeps += 1);
-        assert_eq!(sweeps, 0, "reused scene must not walk dead surface tags");
-        sweep_dead_surface_outputs(true, || sweeps += 1);
-        assert_eq!(sweeps, 1, "the next full rebuild sweeps once");
-    }
-}
 
 /// One managed window's client elements inside a built element list. `start..end` are absolute indices
 /// when recorded; a cached scene stores them relative to the end of its cursor slice (see `relative_run`).
@@ -1240,198 +1101,8 @@ fn debug_check_walk_samplers(recorded: &SceneRuns, element_len: usize) {
     }
 }
 
-#[cfg(test)]
-mod client_run_tests {
-    use super::{ClientRun, absolute_run, relative_run};
 
-    #[test]
-    fn a_relative_run_follows_a_cursor_slice_that_changed_length() {
-        // Absolute 10..14 behind a 2-element cursor slice.
-        let stored = relative_run(
-            ClientRun {
-                id: 3,
-                start: 10,
-                end: 14,
-            },
-            2,
-        );
-        assert_eq!(absolute_run(stored, 2), 10..14);
-        // The cursor slice grew by three: the same run now sits 13..17.
-        assert_eq!(absolute_run(stored, 5), 13..17);
-    }
-}
 
-#[cfg(test)]
-mod ring_slice_tests {
-    use super::{
-        ClientRun, RingKey, RingPlan, SCENE_RUNS, SceneRing, SceneRuns, absolute_run, note_ring,
-        relative_span, ring_plan, splice_ring,
-    };
-    use crate::model::Rect;
-
-    const BAND: Rect = Rect {
-        x: 10,
-        y: 20,
-        w: 200,
-        h: 100,
-    };
-
-    fn key(rect: Rect) -> Option<RingKey> {
-        Some(RingKey {
-            rect,
-            origin: (0, 0),
-        })
-    }
-
-    #[test]
-    fn a_hidden_band_records_an_empty_span() {
-        // Nothing noted (hidden or locked: the walk never reaches the band) leaves the default span.
-        SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
-        let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
-        assert!(recorded.ring.is_empty());
-        assert_eq!(SceneRing::default().key, None);
-    }
-
-    #[test]
-    fn a_drawn_band_records_its_absolute_span() {
-        SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
-        note_ring(4, 6);
-        let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
-        assert_eq!(recorded.ring, 4..6);
-        // Outside a recording a note is dropped, so a capture never writes a stale span.
-        note_ring(9, 12);
-        assert!(SCENE_RUNS.with(|slot| slot.borrow().is_none()));
-    }
-
-    #[test]
-    fn the_plan_keeps_an_unchanged_band_and_splices_a_moved_or_hidden_one() {
-        let cached = SceneRing {
-            span: 0..3,
-            key: key(BAND),
-        };
-        assert_eq!(ring_plan(&cached, key(BAND)), RingPlan::Keep);
-        let moved = Rect { x: 15, ..BAND };
-        assert_eq!(ring_plan(&cached, key(moved)), RingPlan::Splice);
-        assert_eq!(ring_plan(&cached, None), RingPlan::Splice, "hide");
-    }
-
-    #[test]
-    fn a_band_that_appears_without_a_slot_needs_a_full_build() {
-        let none = SceneRing::default();
-        assert_eq!(ring_plan(&none, key(BAND)), RingPlan::Full);
-        assert_eq!(ring_plan(&none, None), RingPlan::Keep);
-    }
-
-    #[test]
-    fn a_band_splice_keeps_prefix_and_suffix_ids_and_shifts_later_runs() {
-        // Cursor 1,2 · band 10,11,12 · window 20..23 (its run sits behind the band).
-        let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
-        let mut ring = SceneRing {
-            span: relative_span(2..5, 2),
-            key: key(BAND),
-        };
-        let mut runs = [ClientRun {
-            id: 7,
-            start: 3,
-            end: 7,
-        }];
-        assert_eq!(absolute_run(runs[0], 2), 5..9);
-
-        // Shrink the band to two elements: the window run moves one slot forward.
-        splice_ring(
-            &mut elements,
-            2,
-            &mut ring,
-            &mut runs,
-            vec![30, 31],
-            key(BAND),
-        );
-        assert_eq!(elements, vec![1, 2, 30, 31, 20, 21, 22, 23]);
-        assert_eq!(ring.span, 0..2);
-        assert_eq!(absolute_run(runs[0], 2), 4..8);
-        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
-
-        // Grow it to four: the run moves two slots back.
-        splice_ring(
-            &mut elements,
-            2,
-            &mut ring,
-            &mut runs,
-            vec![40, 41, 42, 43],
-            key(BAND),
-        );
-        assert_eq!(elements, vec![1, 2, 40, 41, 42, 43, 20, 21, 22, 23]);
-        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
-
-        // Same length: prefix, suffix and runs are untouched.
-        splice_ring(
-            &mut elements,
-            2,
-            &mut ring,
-            &mut runs,
-            vec![50, 51, 52, 53],
-            key(BAND),
-        );
-        assert_eq!(&elements[..2], &[1, 2]);
-        assert_eq!(&elements[6..], &[20, 21, 22, 23]);
-        assert_eq!(absolute_run(runs[0], 2), 6..10);
-    }
-
-    #[test]
-    fn a_hide_splices_the_band_out_and_a_later_run_follows_it() {
-        let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
-        let mut ring = SceneRing {
-            span: relative_span(2..5, 2),
-            key: key(BAND),
-        };
-        let mut runs = [ClientRun {
-            id: 7,
-            start: 3,
-            end: 7,
-        }];
-        splice_ring(&mut elements, 2, &mut ring, &mut runs, Vec::new(), None);
-        assert_eq!(elements, vec![1, 2, 20, 21, 22, 23]);
-        assert!(ring.span.is_empty());
-        assert_eq!(ring.key, None);
-        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
-    }
-
-    #[test]
-    fn a_splice_with_the_cursor_slice_at_another_length_keeps_the_band() {
-        // The cursor grew by one between the build and the splice: the band's relative span still maps it.
-        let mut elements = vec![1, 2, 3, 10, 11, 12, 20];
-        let mut ring = SceneRing {
-            span: relative_span(2..5, 2),
-            key: key(BAND),
-        };
-        splice_ring(&mut elements, 3, &mut ring, &mut [], vec![30], key(BAND));
-        assert_eq!(elements, vec![1, 2, 3, 30, 20]);
-    }
-}
-
-#[cfg(test)]
-mod marquee_slot_tests {
-    use super::{Layer, marquee_in_scene, marquee_slot_starts};
-
-    #[test]
-    fn a_locked_session_draws_no_rubber_band() {
-        assert!(marquee_in_scene(true, false));
-        assert!(!marquee_in_scene(true, true), "locked => none");
-        assert!(!marquee_in_scene(false, false));
-    }
-
-    #[test]
-    fn the_band_starts_at_wallpaper_or_desktop_and_never_before_panels() {
-        // Wallpaper layer and the desktop unmanaged surface start the band's slot.
-        assert!(marquee_slot_starts(Some(Layer::Background), None));
-        assert!(marquee_slot_starts(None, Some(true)));
-        // Overlay/Top/Bottom panels and ordinary (non-below) unmanaged windows come earlier in the walk.
-        assert!(!marquee_slot_starts(Some(Layer::Overlay), None));
-        assert!(!marquee_slot_starts(Some(Layer::Top), None));
-        assert!(!marquee_slot_starts(Some(Layer::Bottom), None));
-        assert!(!marquee_slot_starts(None, Some(false)));
-    }
-}
 
 /// Appends the frame's scene elements to `out`, so a frame builder keeps one element buffer instead of
 /// allocating a second Vec and copying every element into it on each painted frame.
@@ -1529,25 +1200,6 @@ fn give_scene_buffer(mut buffer: Vec<Elem>) {
     });
 }
 
-#[cfg(test)]
-mod scene_buffer_tests {
-    use super::{give_scene_buffer, take_scene_buffer};
-
-    #[test]
-    fn a_returned_scene_buffer_keeps_its_capacity_for_the_next_take() {
-        let mut buffer = take_scene_buffer();
-        assert!(buffer.is_empty());
-        buffer.reserve(32);
-        let capacity = buffer.capacity();
-        give_scene_buffer(buffer);
-        let again = take_scene_buffer();
-        assert!(again.is_empty());
-        assert!(
-            again.capacity() >= capacity,
-            "steady state reuses the allocation"
-        );
-    }
-}
 
 /// Whether `outer` fully contains `inner`, so every pixel of `inner` has an opaque `outer` pixel
 /// in front of it.
@@ -1599,56 +1251,7 @@ thread_local! {
     static POPUP_TILE_SCRATCH: RefCell<Vec<Elem>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(test)]
-mod popup_tile_scratch_tests {
-    use super::{MAX_POPUP_TILE_CAPACITY, POPUP_TILE_SCRATCH};
 
-    #[test]
-    fn steady_state_builds_reuse_the_popup_tile_buffer() {
-        POPUP_TILE_SCRATCH.with(|cell| {
-            {
-                let mut first = cell.borrow_mut();
-                first.reserve(MAX_POPUP_TILE_CAPACITY);
-            }
-            let capacity = cell.borrow().capacity();
-            assert!(capacity >= MAX_POPUP_TILE_CAPACITY);
-            for _ in 0..3 {
-                let mut reused = cell.borrow_mut();
-                reused.clear();
-                reused.reserve(MAX_POPUP_TILE_CAPACITY);
-                assert_eq!(reused.len(), 0, "each build starts with no held tiles");
-                assert_eq!(reused.capacity(), capacity, "no new allocation on reuse");
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod occluder_scratch_tests {
-    use super::{MAX_OCCLUDERS, OCCLUDER_SCRATCH};
-    use smithay::utils::{Physical, Rectangle};
-
-    #[test]
-    fn steady_state_element_builds_reuse_the_occluder_buffer() {
-        OCCLUDER_SCRATCH.with(|cell| {
-            {
-                let mut first = cell.borrow_mut();
-                first.push(Rectangle::<i32, Physical>::new(
-                    (0, 0).into(),
-                    (10, 10).into(),
-                ));
-            }
-            let capacity = cell.borrow().capacity();
-            assert!(capacity >= MAX_OCCLUDERS);
-            for _ in 0..3 {
-                let mut reused = cell.borrow_mut();
-                reused.clear();
-                assert_eq!(reused.len(), 0, "each build starts with an empty list");
-                assert_eq!(reused.capacity(), capacity, "no new allocation on reuse");
-            }
-        });
-    }
-}
 
 fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangle<i32, Physical>>) {
     for element in elements {
@@ -1676,88 +1279,7 @@ fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangl
     }
 }
 
-#[cfg(test)]
-mod occluder_tests {
-    use super::covers;
-    use smithay::utils::{Physical, Rectangle};
 
-    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
-        Rectangle::new((x, y).into(), (w, h).into())
-    }
-
-    #[test]
-    fn a_larger_rect_covers_a_smaller_one() {
-        assert!(covers(rect(0, 0, 100, 80), rect(10, 10, 40, 40)));
-    }
-
-    #[test]
-    fn an_equal_rect_covers_itself() {
-        assert!(covers(rect(5, 7, 30, 20), rect(5, 7, 30, 20)));
-    }
-
-    #[test]
-    fn a_partial_overlap_is_not_coverage() {
-        // One pixel of the inner rect sticks out on the right and bottom.
-        assert!(!covers(rect(0, 0, 101, 60), rect(10, 10, 92, 40)));
-        assert!(!covers(rect(0, 0, 100, 80), rect(10, 10, 40, 80)));
-    }
-
-    #[test]
-    fn a_disjoint_rect_is_not_covered() {
-        assert!(!covers(rect(0, 0, 50, 50), rect(60, 60, 10, 10)));
-    }
-
-    #[test]
-    fn an_empty_rect_is_never_culled() {
-        assert!(!covers(rect(0, 0, 100, 100), rect(10, 10, 0, 0)));
-    }
-}
-
-#[cfg(test)]
-mod frame_reaches_output_tests {
-    use super::{Rect, frame_reaches_output};
-    use smithay::utils::{Physical, Rectangle, Size};
-
-    fn visible() -> Rectangle<i32, Physical> {
-        Rectangle::from_size(Size::from((1280, 800)))
-    }
-
-    #[test]
-    fn a_frame_inside_the_output_reaches_it() {
-        assert!(frame_reaches_output(
-            Rect::new(100, 100, 400, 300),
-            1.0,
-            visible()
-        ));
-    }
-
-    #[test]
-    fn a_frame_dragged_past_the_right_edge_is_culled() {
-        assert!(!frame_reaches_output(
-            Rect::new(1280, 100, 400, 300),
-            1.0,
-            visible()
-        ));
-    }
-
-    #[test]
-    fn a_frame_straddling_the_edge_still_reaches_it() {
-        assert!(frame_reaches_output(
-            Rect::new(1200, 100, 400, 300),
-            1.0,
-            visible()
-        ));
-    }
-
-    #[test]
-    fn the_scale_is_applied_before_the_check() {
-        // 1024 logical * 1.25 = 1280 physical: the first column past the output, so it is culled
-        // even though the same frame would fit at scale 1.0.
-        let frame = Rect::new(1024, 100, 256, 300);
-        assert!(!frame_reaches_output(frame, 1.25, visible()));
-        assert!(frame_reaches_output(frame, 1.0, visible()));
-    }
-}
 
 /// [`scene_elements`] appending into `out`, so a frame builder reuses its element buffer. Capture
 /// callers pass their own item lists; the painted frame uses `scene_elements_walk_into`.
@@ -2869,26 +2391,6 @@ pub fn serve_screencopy_frame(
     }
 }
 
-#[cfg(test)]
-mod screencopy_routing_tests {
-    use super::{readback_elements, split_for_output};
-
-    #[test]
-    fn copies_for_other_outputs_are_split_off_in_order() {
-        let pending = vec![("DP-1", true), ("HDMI-A-1", false), ("DP-1", false)];
-        let (mine, others) = split_for_output(pending, |copy| copy.0, "DP-1");
-        assert_eq!(mine, vec![("DP-1", true), ("DP-1", false)]);
-        assert_eq!(others, vec![("HDMI-A-1", false)]);
-    }
-
-    #[test]
-    fn a_copy_without_the_cursor_reads_the_list_after_the_cursor_prefix() {
-        let elements = [1, 2, 3, 4, 5];
-        assert_eq!(readback_elements(&elements[..], 2, true), &elements[..]);
-        assert_eq!(readback_elements(&elements[..], 2, false), &[3, 4, 5][..]);
-        assert_eq!(readback_elements(&elements[..], 9, false), &[] as &[i32]);
-    }
-}
 
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
@@ -2959,86 +2461,6 @@ impl OcclusionCache {
     }
 }
 
-#[cfg(test)]
-mod occlusion_cache_tests {
-    use super::{OcclusionCache, WindowFrame};
-    use crate::model::{
-        Rect, WindowId,
-        occlusion::{occluded, occluded_into},
-    };
-    use std::cell::Cell;
-
-    const BIG: Rect = Rect::new(0, 0, 1000, 800);
-    const SMALL: Rect = Rect::new(100, 100, 200, 200);
-
-    #[test]
-    fn an_unchanged_stack_reuses_the_covered_set_without_recomputing() {
-        let mut cache = OcclusionCache::default();
-        let calls = Cell::new(0);
-        let order: [WindowFrame; 2] = [(2, BIG), (1, SMALL)];
-        let count = |o: &[WindowFrame], s: &mut Vec<Rect>, out: &mut Vec<WindowId>| {
-            calls.set(calls.get() + 1);
-            occluded_into(o, s, out);
-        };
-        assert!(cache.refresh(&order, count), "first frame computes");
-        assert!(!cache.refresh(&order, count));
-        assert_eq!(calls.get(), 1);
-        assert!(cache.is_covered(1));
-        assert!(!cache.is_covered(2));
-    }
-
-    #[test]
-    fn a_moved_or_restacked_window_invalidates_the_cache() {
-        let mut cache = OcclusionCache::default();
-        cache.refresh(&[(2, BIG), (1, SMALL)], occluded_into);
-        assert!(cache.is_covered(1));
-        // The same windows, with the small one moved out past the big one's edge.
-        let moved = Rect::new(900, 100, 200, 200);
-        assert!(cache.refresh(&[(2, BIG), (1, moved)], occluded_into));
-        assert!(!cache.is_covered(1));
-        // The same frames with the stacking swapped: the small one now sits on top, and the big one
-        // is not inside it, so neither window is covered.
-        assert!(cache.refresh(&[(1, SMALL), (2, BIG)], occluded_into));
-        assert!(!cache.is_covered(1));
-        assert!(!cache.is_covered(2));
-    }
-
-    #[test]
-    fn a_window_leaving_the_list_is_no_longer_covered() {
-        let mut cache = OcclusionCache::default();
-        cache.refresh(&[(2, BIG), (1, SMALL)], occluded_into);
-        assert!(cache.refresh(&[(2, BIG)], occluded_into));
-        assert!(!cache.is_covered(1));
-    }
-
-    #[test]
-    fn an_empty_stack_covers_nothing_and_a_repeat_is_not_a_recompute() {
-        let mut cache = OcclusionCache::default();
-        assert!(
-            !cache.refresh(&[], occluded_into),
-            "empty key matches the default cache"
-        );
-        assert!(!cache.is_covered(1));
-        assert!(cache.refresh(&[(1, SMALL)], occluded_into));
-        assert!(!cache.refresh(&[(1, SMALL)], occluded_into));
-    }
-
-    #[test]
-    fn cached_membership_matches_a_fresh_occluded_pass() {
-        let stack: [WindowFrame; 4] = [
-            (4, BIG),
-            (3, SMALL),
-            (2, Rect::new(120, 120, 50, 50)),
-            (1, Rect::new(950, 10, 40, 40)),
-        ];
-        let mut cache = OcclusionCache::default();
-        cache.refresh(&stack, occluded_into);
-        let fresh = occluded(&stack);
-        for id in 1..=4 {
-            assert_eq!(cache.is_covered(id), fresh.contains(&id), "window {id}");
-        }
-    }
-}
 
 thread_local! {
     static CALLBACK_SCRATCH: RefCell<CallbackScratch> =
@@ -3060,35 +2482,6 @@ fn push_group<T>(
     group.push(value);
 }
 
-#[cfg(test)]
-mod callback_scratch_tests {
-    use super::push_group;
-    use std::collections::HashMap;
-
-    #[test]
-    fn reused_groups_match_a_fresh_map_and_keep_within_group_order() {
-        let mut fresh: HashMap<usize, Vec<u32>> = HashMap::new();
-        let mut groups: HashMap<usize, Vec<u32>> = HashMap::new();
-        let mut pool: Vec<Vec<u32>> = Vec::new();
-        for scene in [
-            vec![(usize::MAX, 10), (0, 11), (usize::MAX, 12), (1, 13)],
-            vec![(0, 20), (usize::MAX, 21)],
-            vec![],
-        ] {
-            // Both maps describe one frame. `groups` was drained at the end of the previous frame;
-            // the fresh reference must be cleared too, or it still holds those earlier callbacks.
-            fresh.clear();
-            for (index, value) in scene {
-                fresh.entry(index).or_default().push(value);
-                push_group(&mut groups, &mut pool, index, value);
-            }
-            assert_eq!(groups, fresh, "same grouping and per-group callback order");
-            for (_, values) in groups.drain() {
-                pool.push(values);
-            }
-        }
-    }
-}
 
 fn send_frame_callbacks(state: &State) {
     // Frame callback `done` stamps and smithay's per-surface throttle both need a monotonic clock:
@@ -3365,17 +2758,645 @@ pub(crate) fn packaged_root() -> std::path::PathBuf {
 #[cfg(test)]
 pub(crate) static GLASS_STATICS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+mod gl_probe;
+pub use gl_probe::*;
+
+#[cfg(test)]
+mod physical_point_guard {
+    use super::physical_point;
+
+    #[test]
+    fn outline_offsets_round_like_surfaces_at_fractional_scale() {
+        // 10 logical * 1.25 = 12.5 must round to 13 (surface rule), not stay fractional.
+        let p = physical_point(0, 10, 1.25);
+        assert_eq!((p.x, p.y), (0, 13));
+        assert_eq!(physical_point(-30, -50, 1.5).x, -45);
+    }
+}
+
+#[cfg(test)]
+mod lock_cover_placeholder_tests {
+    use super::*;
+
+    #[test]
+    fn a_placeholder_fills_the_reported_output_mode() {
+        let mode = Size::<i32, Physical>::from((2560, 1440));
+        let rect = lock_placeholder_rect(Some(mode), Size::from((1280u32, 720u32)), 1.25);
+        assert_eq!(rect.size, mode);
+        assert_eq!(rect.loc, Point::from((0, 0)));
+    }
+
+    #[test]
+    fn a_placeholder_falls_back_to_the_scaled_output_size() {
+        let rect = lock_placeholder_rect(None, Size::from((1280u32, 720u32)), 1.5);
+        assert_eq!(rect.size, Size::<i32, Physical>::from((1920, 1080)));
+    }
+
+    #[test]
+    fn a_placeholder_is_an_opaque_solid_cover() {
+        let rect = Rectangle::from_size(Size::<i32, Physical>::from((640, 480)));
+        assert!(matches!(solid_lock_cover("DP-1", rect), Elem::Solid(_)));
+        assert_eq!(LOCK_COVER[3], 1.0);
+    }
+}
+
+#[cfg(test)]
+mod solid_slot_cache_tests {
+    use super::*;
+
+    fn reset() {
+        SOLID_SLOTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.slots.clear();
+            cache.seq = 0;
+        });
+    }
+
+    fn rect() -> Rectangle<i32, Physical> {
+        Rectangle::from_size(Size::<i32, Physical>::from((640, 480)))
+    }
+
+    fn holds(key: SolidKey) -> bool {
+        SOLID_SLOTS.with(|cache| cache.borrow().slots.contains_key(&key))
+    }
+
+    #[test]
+    fn the_solid_slot_map_never_exceeds_its_bound() {
+        reset();
+        for n in 0..(MAX_SOLID_SLOTS as u64 + 64) {
+            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
+        }
+        assert_eq!(
+            SOLID_SLOTS.with(|cache| cache.borrow().slots.len()),
+            MAX_SOLID_SLOTS,
+            "one eviction per insertion over the bound keeps the exact bound"
+        );
+        assert!(holds(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64 + 63)));
+    }
+
+    #[test]
+    fn eviction_drops_the_least_recently_used_solid_not_an_fifo_oldest() {
+        reset();
+        for n in 0..(MAX_SOLID_SLOTS as u64) {
+            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
+        }
+        // Make the oldest key fresh again before crossing the bound: key 1 is now the LRU.
+        let _ = stable_solid(SolidKey::Backdrop(0), rect(), CLEAR);
+        let _ = stable_solid(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64), rect(), CLEAR);
+        assert!(holds(SolidKey::Backdrop(0)), "the touched key survives");
+        assert!(!holds(SolidKey::Backdrop(1)), "the true LRU is evicted");
+        assert!(holds(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64)));
+    }
+
+    #[test]
+    fn an_evicted_lock_cover_keeps_its_opaque_pixels_and_reuse_signal() {
+        reset();
+        let key = SolidKey::LockCover("DP-1".into(), 640, 480);
+        let first = stable_solid(key.clone(), rect(), LOCK_COVER);
+        let reused = stable_solid(key.clone(), rect(), LOCK_COVER);
+        let (_, commit) = SOLID_SLOTS.with(|cache| {
+            let cache = cache.borrow();
+            let slot = &cache.slots[&key];
+            (slot.id.clone(), slot.commit)
+        });
+        assert_eq!(
+            first.id(),
+            reused.id(),
+            "an unchanged key reuses its identity"
+        );
+        assert_eq!(
+            commit,
+            CommitCounter::default(),
+            "an unchanged cover has no new damage"
+        );
+
+        for n in 0..(MAX_SOLID_SLOTS as u64) {
+            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
+        }
+        assert!(!holds(key.clone()), "the cover slot was reclaimed");
+        let recreated = stable_solid(key.clone(), rect(), LOCK_COVER);
+        let (geometry, color) = SOLID_SLOTS.with(|cache| {
+            let cache = cache.borrow();
+            let slot = &cache.slots[&key];
+            (slot.geometry, slot.color)
+        });
+        assert_eq!(geometry, rect(), "the recreated cover fills the same area");
+        assert_eq!(color, LOCK_COVER, "the recreated cover stays opaque black");
+        assert_ne!(
+            recreated.id(),
+            first.id(),
+            "a recreated slot gets a fresh identity"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dead_surface_sweep_tests {
+    use super::sweep_dead_surface_outputs;
+
+    #[test]
+    fn cursor_only_paints_do_not_sweep_but_full_rebuilds_do() {
+        let mut sweeps = 0;
+        sweep_dead_surface_outputs(false, || sweeps += 1);
+        assert_eq!(sweeps, 0, "reused scene must not walk dead surface tags");
+        sweep_dead_surface_outputs(true, || sweeps += 1);
+        assert_eq!(sweeps, 1, "the next full rebuild sweeps once");
+    }
+}
+
+#[cfg(test)]
+mod client_run_tests {
+    use super::{ClientRun, absolute_run, relative_run};
+
+    #[test]
+    fn a_relative_run_follows_a_cursor_slice_that_changed_length() {
+        // Absolute 10..14 behind a 2-element cursor slice.
+        let stored = relative_run(
+            ClientRun {
+                id: 3,
+                start: 10,
+                end: 14,
+            },
+            2,
+        );
+        assert_eq!(absolute_run(stored, 2), 10..14);
+        // The cursor slice grew by three: the same run now sits 13..17.
+        assert_eq!(absolute_run(stored, 5), 13..17);
+    }
+}
+
+#[cfg(test)]
+mod ring_slice_tests {
+    use super::{
+        ClientRun, RingKey, RingPlan, SCENE_RUNS, SceneRing, SceneRuns, absolute_run, note_ring,
+        relative_span, ring_plan, splice_ring,
+    };
+    use crate::model::Rect;
+
+    const BAND: Rect = Rect {
+        x: 10,
+        y: 20,
+        w: 200,
+        h: 100,
+    };
+
+    fn key(rect: Rect) -> Option<RingKey> {
+        Some(RingKey {
+            rect,
+            origin: (0, 0),
+        })
+    }
+
+    #[test]
+    fn a_hidden_band_records_an_empty_span() {
+        // Nothing noted (hidden or locked: the walk never reaches the band) leaves the default span.
+        SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+        let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert!(recorded.ring.is_empty());
+        assert_eq!(SceneRing::default().key, None);
+    }
+
+    #[test]
+    fn a_drawn_band_records_its_absolute_span() {
+        SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+        note_ring(4, 6);
+        let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert_eq!(recorded.ring, 4..6);
+        // Outside a recording a note is dropped, so a capture never writes a stale span.
+        note_ring(9, 12);
+        assert!(SCENE_RUNS.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn the_plan_keeps_an_unchanged_band_and_splices_a_moved_or_hidden_one() {
+        let cached = SceneRing {
+            span: 0..3,
+            key: key(BAND),
+        };
+        assert_eq!(ring_plan(&cached, key(BAND)), RingPlan::Keep);
+        let moved = Rect { x: 15, ..BAND };
+        assert_eq!(ring_plan(&cached, key(moved)), RingPlan::Splice);
+        assert_eq!(ring_plan(&cached, None), RingPlan::Splice, "hide");
+    }
+
+    #[test]
+    fn a_band_that_appears_without_a_slot_needs_a_full_build() {
+        let none = SceneRing::default();
+        assert_eq!(ring_plan(&none, key(BAND)), RingPlan::Full);
+        assert_eq!(ring_plan(&none, None), RingPlan::Keep);
+    }
+
+    #[test]
+    fn a_band_splice_keeps_prefix_and_suffix_ids_and_shifts_later_runs() {
+        // Cursor 1,2 · band 10,11,12 · window 20..23 (its run sits behind the band).
+        let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
+        let mut ring = SceneRing {
+            span: relative_span(2..5, 2),
+            key: key(BAND),
+        };
+        let mut runs = [ClientRun {
+            id: 7,
+            start: 3,
+            end: 7,
+        }];
+        assert_eq!(absolute_run(runs[0], 2), 5..9);
+
+        // Shrink the band to two elements: the window run moves one slot forward.
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            vec![30, 31],
+            key(BAND),
+        );
+        assert_eq!(elements, vec![1, 2, 30, 31, 20, 21, 22, 23]);
+        assert_eq!(ring.span, 0..2);
+        assert_eq!(absolute_run(runs[0], 2), 4..8);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+
+        // Grow it to four: the run moves two slots back.
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            vec![40, 41, 42, 43],
+            key(BAND),
+        );
+        assert_eq!(elements, vec![1, 2, 40, 41, 42, 43, 20, 21, 22, 23]);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+
+        // Same length: prefix, suffix and runs are untouched.
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            vec![50, 51, 52, 53],
+            key(BAND),
+        );
+        assert_eq!(&elements[..2], &[1, 2]);
+        assert_eq!(&elements[6..], &[20, 21, 22, 23]);
+        assert_eq!(absolute_run(runs[0], 2), 6..10);
+    }
+
+    #[test]
+    fn a_hide_splices_the_band_out_and_a_later_run_follows_it() {
+        let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
+        let mut ring = SceneRing {
+            span: relative_span(2..5, 2),
+            key: key(BAND),
+        };
+        let mut runs = [ClientRun {
+            id: 7,
+            start: 3,
+            end: 7,
+        }];
+        splice_ring(&mut elements, 2, &mut ring, &mut runs, Vec::new(), None);
+        assert_eq!(elements, vec![1, 2, 20, 21, 22, 23]);
+        assert!(ring.span.is_empty());
+        assert_eq!(ring.key, None);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn a_splice_with_the_cursor_slice_at_another_length_keeps_the_band() {
+        // The cursor grew by one between the build and the splice: the band's relative span still maps it.
+        let mut elements = vec![1, 2, 3, 10, 11, 12, 20];
+        let mut ring = SceneRing {
+            span: relative_span(2..5, 2),
+            key: key(BAND),
+        };
+        splice_ring(&mut elements, 3, &mut ring, &mut [], vec![30], key(BAND));
+        assert_eq!(elements, vec![1, 2, 3, 30, 20]);
+    }
+}
+
+#[cfg(test)]
+mod marquee_slot_tests {
+    use super::{Layer, marquee_in_scene, marquee_slot_starts};
+
+    #[test]
+    fn a_locked_session_draws_no_rubber_band() {
+        assert!(marquee_in_scene(true, false));
+        assert!(!marquee_in_scene(true, true), "locked => none");
+        assert!(!marquee_in_scene(false, false));
+    }
+
+    #[test]
+    fn the_band_starts_at_wallpaper_or_desktop_and_never_before_panels() {
+        // Wallpaper layer and the desktop unmanaged surface start the band's slot.
+        assert!(marquee_slot_starts(Some(Layer::Background), None));
+        assert!(marquee_slot_starts(None, Some(true)));
+        // Overlay/Top/Bottom panels and ordinary (non-below) unmanaged windows come earlier in the walk.
+        assert!(!marquee_slot_starts(Some(Layer::Overlay), None));
+        assert!(!marquee_slot_starts(Some(Layer::Top), None));
+        assert!(!marquee_slot_starts(Some(Layer::Bottom), None));
+        assert!(!marquee_slot_starts(None, Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod scene_buffer_tests {
+    use super::{give_scene_buffer, take_scene_buffer};
+
+    #[test]
+    fn a_returned_scene_buffer_keeps_its_capacity_for_the_next_take() {
+        let mut buffer = take_scene_buffer();
+        assert!(buffer.is_empty());
+        buffer.reserve(32);
+        let capacity = buffer.capacity();
+        give_scene_buffer(buffer);
+        let again = take_scene_buffer();
+        assert!(again.is_empty());
+        assert!(
+            again.capacity() >= capacity,
+            "steady state reuses the allocation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod popup_tile_scratch_tests {
+    use super::{MAX_POPUP_TILE_CAPACITY, POPUP_TILE_SCRATCH};
+
+    #[test]
+    fn steady_state_builds_reuse_the_popup_tile_buffer() {
+        POPUP_TILE_SCRATCH.with(|cell| {
+            {
+                let mut first = cell.borrow_mut();
+                first.reserve(MAX_POPUP_TILE_CAPACITY);
+            }
+            let capacity = cell.borrow().capacity();
+            assert!(capacity >= MAX_POPUP_TILE_CAPACITY);
+            for _ in 0..3 {
+                let mut reused = cell.borrow_mut();
+                reused.clear();
+                reused.reserve(MAX_POPUP_TILE_CAPACITY);
+                assert_eq!(reused.len(), 0, "each build starts with no held tiles");
+                assert_eq!(reused.capacity(), capacity, "no new allocation on reuse");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod occluder_scratch_tests {
+    use super::{MAX_OCCLUDERS, OCCLUDER_SCRATCH};
+    use smithay::utils::{Physical, Rectangle};
+
+    #[test]
+    fn steady_state_element_builds_reuse_the_occluder_buffer() {
+        OCCLUDER_SCRATCH.with(|cell| {
+            {
+                let mut first = cell.borrow_mut();
+                first.push(Rectangle::<i32, Physical>::new(
+                    (0, 0).into(),
+                    (10, 10).into(),
+                ));
+            }
+            let capacity = cell.borrow().capacity();
+            assert!(capacity >= MAX_OCCLUDERS);
+            for _ in 0..3 {
+                let mut reused = cell.borrow_mut();
+                reused.clear();
+                assert_eq!(reused.len(), 0, "each build starts with an empty list");
+                assert_eq!(reused.capacity(), capacity, "no new allocation on reuse");
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod decoration_tests;
+
+#[cfg(test)]
+mod occluder_tests {
+    use super::covers;
+    use smithay::utils::{Physical, Rectangle};
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_larger_rect_covers_a_smaller_one() {
+        assert!(covers(rect(0, 0, 100, 80), rect(10, 10, 40, 40)));
+    }
+
+    #[test]
+    fn an_equal_rect_covers_itself() {
+        assert!(covers(rect(5, 7, 30, 20), rect(5, 7, 30, 20)));
+    }
+
+    #[test]
+    fn a_partial_overlap_is_not_coverage() {
+        // One pixel of the inner rect sticks out on the right and bottom.
+        assert!(!covers(rect(0, 0, 101, 60), rect(10, 10, 92, 40)));
+        assert!(!covers(rect(0, 0, 100, 80), rect(10, 10, 40, 80)));
+    }
+
+    #[test]
+    fn a_disjoint_rect_is_not_covered() {
+        assert!(!covers(rect(0, 0, 50, 50), rect(60, 60, 10, 10)));
+    }
+
+    #[test]
+    fn an_empty_rect_is_never_culled() {
+        assert!(!covers(rect(0, 0, 100, 100), rect(10, 10, 0, 0)));
+    }
+}
+
 #[cfg(test)]
 mod flat_default_tests;
-mod gl_probe;
+
+#[cfg(test)]
+mod frame_reaches_output_tests {
+    use super::{Rect, frame_reaches_output};
+    use smithay::utils::{Physical, Rectangle, Size};
+
+    fn visible() -> Rectangle<i32, Physical> {
+        Rectangle::from_size(Size::from((1280, 800)))
+    }
+
+    #[test]
+    fn a_frame_inside_the_output_reaches_it() {
+        assert!(frame_reaches_output(
+            Rect::new(100, 100, 400, 300),
+            1.0,
+            visible()
+        ));
+    }
+
+    #[test]
+    fn a_frame_dragged_past_the_right_edge_is_culled() {
+        assert!(!frame_reaches_output(
+            Rect::new(1280, 100, 400, 300),
+            1.0,
+            visible()
+        ));
+    }
+
+    #[test]
+    fn a_frame_straddling_the_edge_still_reaches_it() {
+        assert!(frame_reaches_output(
+            Rect::new(1200, 100, 400, 300),
+            1.0,
+            visible()
+        ));
+    }
+
+    #[test]
+    fn the_scale_is_applied_before_the_check() {
+        // 1024 logical * 1.25 = 1280 physical: the first column past the output, so it is culled
+        // even though the same frame would fit at scale 1.0.
+        let frame = Rect::new(1024, 100, 256, 300);
+        assert!(!frame_reaches_output(frame, 1.25, visible()));
+        assert!(frame_reaches_output(frame, 1.0, visible()));
+    }
+}
+
 #[cfg(test)]
 mod outline_tests;
+
+#[cfg(test)]
+mod screencopy_routing_tests {
+    use super::{readback_elements, split_for_output};
+
+    #[test]
+    fn copies_for_other_outputs_are_split_off_in_order() {
+        let pending = vec![("DP-1", true), ("HDMI-A-1", false), ("DP-1", false)];
+        let (mine, others) = split_for_output(pending, |copy| copy.0, "DP-1");
+        assert_eq!(mine, vec![("DP-1", true), ("DP-1", false)]);
+        assert_eq!(others, vec![("HDMI-A-1", false)]);
+    }
+
+    #[test]
+    fn a_copy_without_the_cursor_reads_the_list_after_the_cursor_prefix() {
+        let elements = [1, 2, 3, 4, 5];
+        assert_eq!(readback_elements(&elements[..], 2, true), &elements[..]);
+        assert_eq!(readback_elements(&elements[..], 2, false), &[3, 4, 5][..]);
+        assert_eq!(readback_elements(&elements[..], 9, false), &[] as &[i32]);
+    }
+}
+
 #[cfg(test)]
 mod renderer_class_tests;
+
+#[cfg(test)]
+mod occlusion_cache_tests {
+    use super::{OcclusionCache, WindowFrame};
+    use crate::model::{
+        Rect, WindowId,
+        occlusion::{occluded, occluded_into},
+    };
+    use std::cell::Cell;
+
+    const BIG: Rect = Rect::new(0, 0, 1000, 800);
+    const SMALL: Rect = Rect::new(100, 100, 200, 200);
+
+    #[test]
+    fn an_unchanged_stack_reuses_the_covered_set_without_recomputing() {
+        let mut cache = OcclusionCache::default();
+        let calls = Cell::new(0);
+        let order: [WindowFrame; 2] = [(2, BIG), (1, SMALL)];
+        let count = |o: &[WindowFrame], s: &mut Vec<Rect>, out: &mut Vec<WindowId>| {
+            calls.set(calls.get() + 1);
+            occluded_into(o, s, out);
+        };
+        assert!(cache.refresh(&order, count), "first frame computes");
+        assert!(!cache.refresh(&order, count));
+        assert_eq!(calls.get(), 1);
+        assert!(cache.is_covered(1));
+        assert!(!cache.is_covered(2));
+    }
+
+    #[test]
+    fn a_moved_or_restacked_window_invalidates_the_cache() {
+        let mut cache = OcclusionCache::default();
+        cache.refresh(&[(2, BIG), (1, SMALL)], occluded_into);
+        assert!(cache.is_covered(1));
+        // The same windows, with the small one moved out past the big one's edge.
+        let moved = Rect::new(900, 100, 200, 200);
+        assert!(cache.refresh(&[(2, BIG), (1, moved)], occluded_into));
+        assert!(!cache.is_covered(1));
+        // The same frames with the stacking swapped: the small one now sits on top, and the big one
+        // is not inside it, so neither window is covered.
+        assert!(cache.refresh(&[(1, SMALL), (2, BIG)], occluded_into));
+        assert!(!cache.is_covered(1));
+        assert!(!cache.is_covered(2));
+    }
+
+    #[test]
+    fn a_window_leaving_the_list_is_no_longer_covered() {
+        let mut cache = OcclusionCache::default();
+        cache.refresh(&[(2, BIG), (1, SMALL)], occluded_into);
+        assert!(cache.refresh(&[(2, BIG)], occluded_into));
+        assert!(!cache.is_covered(1));
+    }
+
+    #[test]
+    fn an_empty_stack_covers_nothing_and_a_repeat_is_not_a_recompute() {
+        let mut cache = OcclusionCache::default();
+        assert!(
+            !cache.refresh(&[], occluded_into),
+            "empty key matches the default cache"
+        );
+        assert!(!cache.is_covered(1));
+        assert!(cache.refresh(&[(1, SMALL)], occluded_into));
+        assert!(!cache.refresh(&[(1, SMALL)], occluded_into));
+    }
+
+    #[test]
+    fn cached_membership_matches_a_fresh_occluded_pass() {
+        let stack: [WindowFrame; 4] = [
+            (4, BIG),
+            (3, SMALL),
+            (2, Rect::new(120, 120, 50, 50)),
+            (1, Rect::new(950, 10, 40, 40)),
+        ];
+        let mut cache = OcclusionCache::default();
+        cache.refresh(&stack, occluded_into);
+        let fresh = occluded(&stack);
+        for id in 1..=4 {
+            assert_eq!(cache.is_covered(id), fresh.contains(&id), "window {id}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod scale_tests;
+
+#[cfg(test)]
+mod callback_scratch_tests {
+    use super::push_group;
+    use std::collections::HashMap;
+
+    #[test]
+    fn reused_groups_match_a_fresh_map_and_keep_within_group_order() {
+        let mut fresh: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut groups: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut pool: Vec<Vec<u32>> = Vec::new();
+        for scene in [
+            vec![(usize::MAX, 10), (0, 11), (usize::MAX, 12), (1, 13)],
+            vec![(0, 20), (usize::MAX, 21)],
+            vec![],
+        ] {
+            // Both maps describe one frame. `groups` was drained at the end of the previous frame;
+            // the fresh reference must be cleared too, or it still holds those earlier callbacks.
+            fresh.clear();
+            for (index, value) in scene {
+                fresh.entry(index).or_default().push(value);
+                push_group(&mut groups, &mut pool, index, value);
+            }
+            assert_eq!(groups, fresh, "same grouping and per-group callback order");
+            for (_, values) in groups.drain() {
+                pool.push(values);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod surface_backdrop_tests;
-pub use gl_probe::*;

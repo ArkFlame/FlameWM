@@ -164,43 +164,6 @@ pub(super) fn dmabuf_fourcc_opaque(code: Fourcc) -> Option<bool> {
     }
 }
 
-#[cfg(test)]
-mod dmabuf_fourcc_tests {
-    use super::*;
-
-    #[test]
-    fn x_formats_are_opaque() {
-        for code in [
-            Fourcc::Xrgb8888,
-            Fourcc::Xbgr8888,
-            Fourcc::Rgbx8888,
-            Fourcc::Bgrx8888,
-            Fourcc::Xrgb2101010,
-            Fourcc::Xbgr2101010,
-            Fourcc::Rgb888,
-            Fourcc::Bgr888,
-            Fourcc::Rgb565,
-            Fourcc::Bgr565,
-        ] {
-            assert_eq!(dmabuf_fourcc_opaque(code), Some(false), "{code:?}");
-        }
-    }
-
-    #[test]
-    fn alpha_capable_and_unknown_formats_are_none() {
-        for code in [
-            Fourcc::Argb8888,
-            Fourcc::Abgr8888,
-            Fourcc::Argb2101010,
-            Fourcc::Abgr2101010,
-            Fourcc::Xrgb8888_a8,
-            Fourcc::Xbgr8888_a8,
-            Fourcc::Yuyv,
-        ] {
-            assert_eq!(dmabuf_fourcc_opaque(code), None, "{code:?}");
-        }
-    }
-}
 
 /// A popup's client surface with its declared opaque region ignored. A client may mark its whole
 /// rectangle opaque while its corners are transparent. The renderer then skips redrawing what lies
@@ -798,94 +761,6 @@ fn crop_capture_reference(
     out
 }
 
-#[cfg(test)]
-mod crop_tests {
-    use super::*;
-
-    fn noise(len: usize) -> Vec<u8> {
-        let mut state = 0x9E37_79B9_u32;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect()
-    }
-
-    #[test]
-    fn crop_capture_matches_the_per_pixel_reference() {
-        for (src, origin, w, h, scale) in [
-            ((203, 117), (0, 0), 203, 117, 1.0),
-            ((203, 117), (-5, -3), 190, 110, 1.0),
-            ((200, 120), (7, 9), 61, 44, 1.5),
-            ((64, 64), (0, 0), 1, 1, 1.0),
-            ((1, 1), (0, 0), 7, 5, 2.0),
-            ((257, 31), (250, 20), 40, 30, 1.25),
-        ] {
-            let (sw, sh) = stored_size(src);
-            let pixels = noise(sw * sh * 4);
-            let fast = crop_capture(&pixels, src, origin, w, h, scale);
-            let slow = crop_capture_reference(&pixels, src, origin, w, h, scale);
-            assert_eq!(fast.len(), slow.len(), "{src:?} {w}x{h}");
-            let worst = fast
-                .iter()
-                .zip(&slow)
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap_or(0);
-            assert!(
-                worst <= 1,
-                "src {src:?} origin {origin:?} {w}x{h} scale {scale}: off by {worst}"
-            );
-        }
-    }
-
-    #[test]
-    fn cached_column_table_never_leaks_between_crops() {
-        // Each call sees the previous call's cached column table (or a miss). Interleave repeats,
-        // a same-origin crop of another source width, and a size change, and require every result
-        // to equal the per-pixel reference computed from scratch.
-        let calls = [
-            ((200, 120), (7, 9), 61, 44, 1.5),
-            ((200, 120), (7, 9), 61, 44, 1.5),
-            ((201, 120), (7, 9), 61, 44, 1.5),
-            ((203, 117), (-5, -3), 190, 110, 1.0),
-            ((200, 120), (7, 9), 61, 44, 1.5),
-            ((64, 64), (0, 0), 1, 1, 1.0),
-            ((200, 120), (7, 9), 33, 20, 1.5),
-            ((257, 31), (250, 20), 40, 30, 1.25),
-        ];
-        for (src, origin, w, h, scale) in calls {
-            let (sw, sh) = stored_size(src);
-            let pixels = noise(sw * sh * 4);
-            let fast = crop_capture(&pixels, src, origin, w, h, scale);
-            let slow = crop_capture_reference(&pixels, src, origin, w, h, scale);
-            let worst = fast
-                .iter()
-                .zip(&slow)
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap_or(0);
-            assert!(
-                worst <= 1,
-                "cached crop src {src:?} origin {origin:?} {w}x{h} scale {scale}: off by {worst}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_output_is_empty() {
-        let pixels = noise(4 * 4 * 4);
-        assert_eq!(
-            crop_capture(&pixels, (16, 16), (0, 0), 0, 5, 1.0),
-            Vec::<u8>::new()
-        );
-        assert_eq!(
-            crop_capture(&pixels, (16, 16), (0, 0), 5, 0, 1.0),
-            Vec::<u8>::new()
-        );
-    }
-}
 
 /// Half- and quarter-size render targets for the GPU downscale, reused while the capture size is unchanged.
 struct ReduceTargets {
@@ -1497,39 +1372,6 @@ fn desktop_consumer_regions(
     }
 }
 
-#[cfg(test)]
-mod consumer_region_tests {
-    use super::{
-        DESKTOP_BLUR_MARGIN_PX, Physical, Rectangle, sampled_region, unmanaged_reads_desktop,
-    };
-
-    #[test]
-    fn only_a_mapped_above_menu_reads_the_desktop_capture() {
-        assert!(unmanaged_reads_desktop(false, false, true));
-        assert!(
-            !unmanaged_reads_desktop(false, true, true),
-            "a Dock blends its own capture"
-        );
-        assert!(
-            !unmanaged_reads_desktop(true, false, true),
-            "a below surface is captured"
-        );
-        assert!(
-            !unmanaged_reads_desktop(false, false, false),
-            "unmapped draws nothing"
-        );
-    }
-
-    #[test]
-    fn a_sampled_rect_grows_by_the_blur_kernel_reach_on_every_side() {
-        let rect = Rectangle::<i32, Physical>::new((100, 200).into(), (50, 20).into());
-        let grown = sampled_region(rect);
-        assert_eq!(grown.loc.x, 100 - DESKTOP_BLUR_MARGIN_PX);
-        assert_eq!(grown.loc.y, 200 - DESKTOP_BLUR_MARGIN_PX);
-        assert_eq!(grown.size.w, 50 + 2 * DESKTOP_BLUR_MARGIN_PX);
-        assert_eq!(grown.size.h, 20 + 2 * DESKTOP_BLUR_MARGIN_PX);
-    }
-}
 
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
 /// size, or desktop-layer damage reaches a region a consumer shows. A commit whose damage misses
@@ -2116,5 +1958,166 @@ mod wrapper_skip_tests {
         assert!(!opaque_covers(&[], geometry));
         let half = Rectangle::new((0, 0).into(), (960, 1080).into());
         assert!(!opaque_covers(&[half], geometry));
+    }
+}
+
+#[cfg(test)]
+mod dmabuf_fourcc_tests {
+    use super::*;
+
+    #[test]
+    fn x_formats_are_opaque() {
+        for code in [
+            Fourcc::Xrgb8888,
+            Fourcc::Xbgr8888,
+            Fourcc::Rgbx8888,
+            Fourcc::Bgrx8888,
+            Fourcc::Xrgb2101010,
+            Fourcc::Xbgr2101010,
+            Fourcc::Rgb888,
+            Fourcc::Bgr888,
+            Fourcc::Rgb565,
+            Fourcc::Bgr565,
+        ] {
+            assert_eq!(dmabuf_fourcc_opaque(code), Some(false), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn alpha_capable_and_unknown_formats_are_none() {
+        for code in [
+            Fourcc::Argb8888,
+            Fourcc::Abgr8888,
+            Fourcc::Argb2101010,
+            Fourcc::Abgr2101010,
+            Fourcc::Xrgb8888_a8,
+            Fourcc::Xbgr8888_a8,
+            Fourcc::Yuyv,
+        ] {
+            assert_eq!(dmabuf_fourcc_opaque(code), None, "{code:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_u32;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn crop_capture_matches_the_per_pixel_reference() {
+        for (src, origin, w, h, scale) in [
+            ((203, 117), (0, 0), 203, 117, 1.0),
+            ((203, 117), (-5, -3), 190, 110, 1.0),
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((64, 64), (0, 0), 1, 1, 1.0),
+            ((1, 1), (0, 0), 7, 5, 2.0),
+            ((257, 31), (250, 20), 40, 30, 1.25),
+        ] {
+            let (sw, sh) = stored_size(src);
+            let pixels = noise(sw * sh * 4);
+            let fast = crop_capture(&pixels, src, origin, w, h, scale);
+            let slow = crop_capture_reference(&pixels, src, origin, w, h, scale);
+            assert_eq!(fast.len(), slow.len(), "{src:?} {w}x{h}");
+            let worst = fast
+                .iter()
+                .zip(&slow)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                worst <= 1,
+                "src {src:?} origin {origin:?} {w}x{h} scale {scale}: off by {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_column_table_never_leaks_between_crops() {
+        // Each call sees the previous call's cached column table (or a miss). Interleave repeats,
+        // a same-origin crop of another source width, and a size change, and require every result
+        // to equal the per-pixel reference computed from scratch.
+        let calls = [
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((201, 120), (7, 9), 61, 44, 1.5),
+            ((203, 117), (-5, -3), 190, 110, 1.0),
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((64, 64), (0, 0), 1, 1, 1.0),
+            ((200, 120), (7, 9), 33, 20, 1.5),
+            ((257, 31), (250, 20), 40, 30, 1.25),
+        ];
+        for (src, origin, w, h, scale) in calls {
+            let (sw, sh) = stored_size(src);
+            let pixels = noise(sw * sh * 4);
+            let fast = crop_capture(&pixels, src, origin, w, h, scale);
+            let slow = crop_capture_reference(&pixels, src, origin, w, h, scale);
+            let worst = fast
+                .iter()
+                .zip(&slow)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                worst <= 1,
+                "cached crop src {src:?} origin {origin:?} {w}x{h} scale {scale}: off by {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_output_is_empty() {
+        let pixels = noise(4 * 4 * 4);
+        assert_eq!(
+            crop_capture(&pixels, (16, 16), (0, 0), 0, 5, 1.0),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            crop_capture(&pixels, (16, 16), (0, 0), 5, 0, 1.0),
+            Vec::<u8>::new()
+        );
+    }
+}
+
+#[cfg(test)]
+mod consumer_region_tests {
+    use super::{
+        DESKTOP_BLUR_MARGIN_PX, Physical, Rectangle, sampled_region, unmanaged_reads_desktop,
+    };
+
+    #[test]
+    fn only_a_mapped_above_menu_reads_the_desktop_capture() {
+        assert!(unmanaged_reads_desktop(false, false, true));
+        assert!(
+            !unmanaged_reads_desktop(false, true, true),
+            "a Dock blends its own capture"
+        );
+        assert!(
+            !unmanaged_reads_desktop(true, false, true),
+            "a below surface is captured"
+        );
+        assert!(
+            !unmanaged_reads_desktop(false, false, false),
+            "unmapped draws nothing"
+        );
+    }
+
+    #[test]
+    fn a_sampled_rect_grows_by_the_blur_kernel_reach_on_every_side() {
+        let rect = Rectangle::<i32, Physical>::new((100, 200).into(), (50, 20).into());
+        let grown = sampled_region(rect);
+        assert_eq!(grown.loc.x, 100 - DESKTOP_BLUR_MARGIN_PX);
+        assert_eq!(grown.loc.y, 200 - DESKTOP_BLUR_MARGIN_PX);
+        assert_eq!(grown.size.w, 50 + 2 * DESKTOP_BLUR_MARGIN_PX);
+        assert_eq!(grown.size.h, 20 + 2 * DESKTOP_BLUR_MARGIN_PX);
     }
 }
