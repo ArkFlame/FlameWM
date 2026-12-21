@@ -628,6 +628,9 @@ pub fn project_task_slots_async(
     let old = icon_cache.applied.take();
     let old_layout = old.as_ref().map(|old| &old.layout);
     let scale_changed = old_layout.is_none_or(|old| old.scale != layout.scale);
+    // The line geometry depends on the scale and on the bar's orientation.
+    let line_geometry_changed =
+        scale_changed || old_layout.is_none_or(|old| old.vertical != layout.vertical);
     let (rendered, overflow) = crate::projection::task_slot_split(
         icon_cache.content.rows.len(),
         layout.activities,
@@ -702,8 +705,13 @@ pub fn project_task_slots_async(
                 document.background(&format!("{slot_id}-line"), line)?;
             }
         }
-        if scale_changed || previous.is_some_and(|row| row.focused) != focused {
-            crate::projection::project_task_line(document, &format!("{slot_id}-line"), focused)?;
+        if line_geometry_changed || previous.is_some_and(|row| row.focused) != focused {
+            crate::projection::project_task_line(
+                document,
+                &format!("{slot_id}-line"),
+                focused,
+                layout.vertical,
+            )?;
         }
         if old.is_none() {
             document.background_clear(slot_id)?;

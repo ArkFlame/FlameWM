@@ -29,6 +29,8 @@ const TASK_LINE_WIDTH: f32 = 24.0;
 const TASK_LINE_HEIGHT: f32 = 3.0;
 const TASK_LINE_FOCUSED_HEIGHT: f32 = 4.0;
 const TASK_LINE_BOTTOM: f32 = 2.0;
+/// Vertical taskbar line length along the edge (`.panel-vertical .underline` height).
+const TASK_LINE_VERTICAL_LENGTH: f32 = 28.0;
 /// `.tray-button` width in CSS px.
 const TRAY_BUTTON_WIDTH: f32 = 30.0;
 /// `.tray-button img` edge in CSS px.
@@ -899,6 +901,7 @@ pub(crate) fn project_panel(
     let app_names = app_name_index(snapshot);
     // Loop-invariant: the output scale cannot change between slots.
     let icon_px = task_icon_device_px(view.output);
+    let vertical = taskbar_is_vertical(&view);
     let (mut icon_id, mut label_id, mut line_id, mut progress_id) =
         (String::new(), String::new(), String::new(), String::new());
     for (index, slot_id) in PanelView::TASK_SLOT_IDS.iter().enumerate() {
@@ -921,6 +924,7 @@ pub(crate) fn project_panel(
             document,
             &line_id,
             states.get(index).is_some_and(|state| state.focused),
+            vertical,
         )?;
         if let Some(state) = states.get(index) {
             let label = task_label_from_index(&app_names, state);
@@ -952,11 +956,7 @@ pub(crate) fn project_panel(
             view.items.activities && states.get(index).is_some(),
         )?;
     }
-    project_task_slots_extent(
-        document,
-        rendered + usize::from(overflow > 0),
-        taskbar_is_vertical(&view),
-    )?;
+    project_task_slots_extent(document, rendered + usize::from(overflow > 0), vertical)?;
     project_task_overflow(document, overflow)?;
     document.visible("task-slot-insert", view.items.activities)?;
 
@@ -1258,17 +1258,25 @@ pub(crate) fn project_tray_button(
 /// icon: centering it on `TASK_SLOT_WIDTH` reproduces the stylesheet's `left:9px`
 /// (`(42 - 24) / 2`) and the bottom inset keeps its `bottom:2px`. This projection is the
 /// effective geometry for every bar height, so both renderers draw the same line.
+/// A vertical bar (Left/Right edge) mirrors it onto the edge: the line is `thickness` wide at
+/// `left:0`, `TASK_LINE_VERTICAL_LENGTH` tall and centred on the slot's `TASK_SLOT_WIDTH` run.
 pub(crate) fn project_task_line(
     document: &mut impl UiDocumentAccess,
     id: &str,
     focused: bool,
+    vertical: bool,
 ) -> Result<(), String> {
-    let width = scaled(TASK_LINE_WIDTH);
     let height = scaled(if focused {
         TASK_LINE_FOCUSED_HEIGHT
     } else {
         TASK_LINE_HEIGHT
     });
+    if vertical {
+        let length = scaled(TASK_LINE_VERTICAL_LENGTH);
+        document.position(id, 0.0, (scaled(TASK_SLOT_WIDTH) - length) / 2.0)?;
+        return document.size(id, height, length);
+    }
+    let width = scaled(TASK_LINE_WIDTH);
     document.position(
         id,
         (scaled(TASK_SLOT_WIDTH) - width) / 2.0,

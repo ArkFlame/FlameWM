@@ -142,7 +142,7 @@ fn task_line_is_centered_under_its_icon_at_every_scale_and_height() {
             project_taskbar_metrics(&mut doc, false).expect("metrics project");
             project_task_slots_extent(&mut doc, 1, false).expect("slots extent");
             doc.visible("task-slot-1", true).expect("slot visible");
-            project_task_line(&mut doc, "task-slot-1-line", false).expect("line projects");
+            project_task_line(&mut doc, "task-slot-1-line", false, false).expect("line projects");
             let rect = |id: &str| {
                 doc.layout_box_by_id(id, (width, height))
                     .unwrap_or_else(|| panic!("{percent}% h={logical}: '{id}' has no box"))
@@ -157,6 +157,51 @@ fn task_line_is_centered_under_its_icon_at_every_scale_and_height() {
             assert!(
                 (line_w - scaled(TASK_LINE_WIDTH)).abs() < 1e-3,
                 "{percent}% h={logical}: line width {line_w} != scaled {TASK_LINE_WIDTH}"
+            );
+        }
+    }
+    taskbar_scale::set_factor(1.0);
+}
+
+// REGRESSION: a Left/Right taskbar draws its running line as a vertical bar on the slot's left
+// edge, centred along the slot's height. The horizontal geometry put it bottom-anchored.
+// MUTATION: pass `vertical = false` to `project_task_line` on a vertical bar.
+#[test]
+fn vertical_task_line_is_centered_on_the_slot_edge_at_every_scale_and_height() {
+    let _scale = taskbar_scale::test_lock();
+    let device_height = 1280_i32;
+    for percent in [100_u16, 125, 150] {
+        for logical in [34_u16, 44, 52, 72] {
+            let mut doc = decode_panel();
+            taskbar_scale::set_factor(taskbar_scale::scale_for_height(logical));
+            let thickness = taskbar_css_height(logical);
+            let length = taskbar_css_width(device_height, percent);
+            doc.size("taskbar", thickness, length).expect("taskbar sizes");
+            project_taskbar_metrics(&mut doc, true).expect("metrics project");
+            doc.visible("task-slot-1", true).expect("slot visible");
+            project_task_line(&mut doc, "task-slot-1-line", false, true).expect("line projects");
+            let rect = |id: &str| {
+                doc.layout_box_by_id(id, (thickness, length))
+                    .unwrap_or_else(|| panic!("{percent}% h={logical}: '{id}' has no box"))
+            };
+            let (slot_x, slot_y, _, slot_h) = rect("task-slot-1");
+            let (line_x, line_y, line_w, line_h) = rect("task-slot-1-line");
+            assert!(
+                (line_x - slot_x).abs() < 1e-3,
+                "{percent}% h={logical}: line x {line_x} != slot x {slot_x}"
+            );
+            assert!(
+                (line_w - scaled(TASK_LINE_HEIGHT)).abs() < 1e-3,
+                "{percent}% h={logical}: line thickness {line_w} != scaled {TASK_LINE_HEIGHT}"
+            );
+            assert!(
+                (line_h - scaled(TASK_LINE_VERTICAL_LENGTH)).abs() < 1e-3,
+                "{percent}% h={logical}: line length {line_h} != {TASK_LINE_VERTICAL_LENGTH}"
+            );
+            let (line_centre, slot_centre) = (line_y + line_h / 2.0, slot_y + slot_h / 2.0);
+            assert!(
+                (line_centre - slot_centre).abs() < 0.01,
+                "{percent}% h={logical}: line centre {line_centre} != slot centre {slot_centre}"
             );
         }
     }
