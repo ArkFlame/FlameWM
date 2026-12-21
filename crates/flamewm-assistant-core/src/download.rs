@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -429,6 +430,8 @@ pub fn extract_zstd_tar_with(
     archive: &Path,
     dest: &Path,
 ) -> Result<(), AssistantError> {
+    // Refuse before the destination exists: links, specials and `..` names must never be written.
+    check_tar_listing(program, archive)?;
     fs::create_dir_all(dest)?;
     let output = Command::new(program)
         .args(["--zstd", "--no-same-owner", "-xf"])
@@ -439,12 +442,7 @@ pub fn extract_zstd_tar_with(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => AssistantError::NotConfigured(format!(
-                "{program} is required to unpack speech model archives (optional dependency); install tar and zstd"
-            )),
-            _ => AssistantError::Io(format!("{program}: {error}")),
-        })?;
+        .map_err(|error| tar_spawn_error(program, &error))?;
     if output.status.success() {
         return Ok(());
     }
@@ -453,6 +451,144 @@ pub fn extract_zstd_tar_with(
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     )))
+}
+
+fn tar_spawn_error(program: &str, error: &std::io::Error) -> AssistantError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => AssistantError::NotConfigured(format!(
+            "{program} is required to unpack speech model archives (optional dependency); install tar and zstd"
+        )),
+        _ => AssistantError::Io(format!("{program}: {error}")),
+    }
+}
+
+/// Entry, size and output caps for a listed archive. Mirrors `flamewm-conversion-core`
+/// (a Cargo dependency between the two crates is not allowed), so keep the two in step.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const LISTING_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LISTED_ENTRIES: usize = 100_000;
+const MAX_LISTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Lists the archive by names, then by verbose kinds, and refuses it through
+/// [`validate_tar_listing`]. Nothing is extracted until both listings pass.
+fn check_tar_listing(program: &str, archive: &Path) -> Result<(), AssistantError> {
+    let names = tar_listing(program, "-tf", archive)?;
+    let kinds = tar_listing(program, "-tvf", archive)?;
+    validate_tar_listing(&names, &kinds)
+}
+
+/// Runs one `tar --zstd <flag>` listing. The pipe is drained on a thread so a large listing cannot
+/// block tar; a timeout kills the whole process group.
+fn tar_listing(program: &str, flag: &str, archive: &Path) -> Result<String, AssistantError> {
+    let mut command = Command::new(program);
+    command
+        .args(["--zstd", flag])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| tar_spawn_error(program, &error))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AssistantError::Io(format!("{program} listing has no stdout")))?;
+    let reader = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        // One byte past the cap tells an oversized listing apart from an exact fit.
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(stdout, LISTING_MAX_BYTES + 1),
+            &mut buffer,
+        )
+        .map(|_| buffer)
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= LISTING_TIMEOUT => {
+                kill_process_group(&mut child);
+                return Err(AssistantError::Io(format!("{program} listing timed out")));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                kill_process_group(&mut child);
+                return Err(AssistantError::Io(format!("wait for {program}: {error}")));
+            }
+        }
+    };
+    let buffer = reader
+        .join()
+        .map_err(|_| AssistantError::Io(format!("{program} listing reader panicked")))?
+        .map_err(|error| AssistantError::Io(format!("read {program} listing: {error}")))?;
+    if !status.success() {
+        return Err(AssistantError::Io(format!(
+            "{program} listing failed ({status})"
+        )));
+    }
+    if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > LISTING_MAX_BYTES {
+        return Err(AssistantError::Io(
+            "archive listing is too large: refused".to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Pure check of a GNU tar listing. `names` is `tar -tf` (one name per line, escaped by tar),
+/// `kinds` is `tar -tvf` (`mode owner/group size date time name`). Only `-` files and `d` folders
+/// pass; every other type (link, hard link, device, FIFO, socket, unknown) is refused, and so is
+/// any line whose size cannot be read. Names with a `..` part or an absolute/drive prefix are refused.
+fn validate_tar_listing(names: &str, kinds: &str) -> Result<(), AssistantError> {
+    let refuse = |reason: String| AssistantError::Io(format!("archive refused: {reason}"));
+    let mut entries = 0usize;
+    for line in names.lines() {
+        entries += 1;
+        if entries > MAX_LISTED_ENTRIES {
+            return Err(refuse("too many entries".to_owned()));
+        }
+        let bytes = line.as_bytes();
+        let absolute = matches!(bytes.first(), Some(b'/' | b'\\'))
+            || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
+        if absolute || line.split(|c: char| c == '/' || c == '\\').any(|part| part == "..") {
+            return Err(refuse(format!("entry escapes its folder: {line}")));
+        }
+    }
+    let mut kind_lines = 0usize;
+    let mut total: u64 = 0;
+    for line in kinds.lines() {
+        if !matches!(line.as_bytes().first(), Some(b'-' | b'd')) {
+            return Err(refuse(format!("link or special entry: {line}")));
+        }
+        kind_lines += 1;
+        let size = line
+            .split_whitespace()
+            .nth(2)
+            .and_then(|field| field.parse::<u64>().ok())
+            .ok_or_else(|| refuse(format!("size unreadable: {line}")))?;
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| refuse("size overflows".to_owned()))?;
+    }
+    if kind_lines != entries {
+        return Err(refuse("listing does not match its entries".to_owned()));
+    }
+    if total > MAX_LISTED_BYTES {
+        return Err(refuse("too large when extracted".to_owned()));
+    }
+    Ok(())
 }
 
 /// `$XDG_DATA_HOME/flamewm/assistant/models`, falling back to `~/.local/share`.
@@ -1050,5 +1186,54 @@ mod tests {
             Err(AssistantError::NotConfigured(_)) => eprintln!("skipping: tar not installed"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tar_listing_tests {
+    use super::validate_tar_listing;
+
+    // Real GNU tar 1.35 `tar -tf` / `tar -tvf` lines (default escape quoting).
+    const DIR: &str = "drwxrwxr-x linsaftw/linsaftw 0 2026-12-21 04:15 pkg/";
+    const FILE: &str = "-rw-rw-r-- linsaftw/linsaftw 2 2026-12-21 04:15 pkg/readme.txt";
+    const SPACED: &str = "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 pkg/sub/a -> b.txt";
+    const LINK: &str = "lrwxrwxrwx linsaftw/linsaftw 0 2026-12-21 04:15 pkg/link -> /etc";
+    const HARD: &str = "hrw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/readme.txt link to pkg/hard.txt";
+    const FIFO: &str = "prw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/fifo";
+
+    fn check(names: &[&str], kinds: &[&str]) -> bool {
+        validate_tar_listing(&names.join("\n"), &kinds.join("\n")).is_ok()
+    }
+
+    #[test]
+    fn real_listing_with_spaces_arrows_and_dot_prefix_passes() {
+        assert!(check(&["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"], &[DIR, FILE, SPACED, "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"]));
+    }
+
+    #[test]
+    fn traversal_absolute_and_drive_names_are_refused() {
+        for name in ["../x", "./../x", "a/../../x", "/etc/passwd", "..", "C:evil", "..\\x"] {
+            assert!(!check(&[name], &[FILE]), "{name}");
+        }
+    }
+
+    #[test]
+    fn links_hard_links_and_specials_are_refused() {
+        for kind in [LINK, HARD, FIFO, "crw-r--r-- u/g 1, 3 2026-12-21 04:15 dev"] {
+            assert!(!check(&["x"], &[kind]), "{kind}");
+        }
+    }
+
+    #[test]
+    fn unreadable_size_and_count_mismatch_are_refused() {
+        assert!(!check(&["x"], &["-rw-r--r-- u/g size 2026 x"]));
+        assert!(!check(&["a", "b"], &[FILE]));
+        assert!(!check(&["a"], &[FILE, FILE]));
+    }
+
+    #[test]
+    fn total_size_cap_is_enforced() {
+        let big = "-rw-r--r-- u/g 3000000000 2026-01-01 00:00 a";
+        assert!(!check(&["a", "b"], &[big, big]));
     }
 }
