@@ -19,7 +19,7 @@ const PROBE_LIMIT: Duration = Duration::from_millis(300);
 
 /// True for an `http://` loopback base. The host must end at `:`, `/` or the string end, so
 /// `http://localhost.example` is refused.
-fn is_loopback_base(value: &str) -> bool {
+pub(crate) fn is_loopback_base(value: &str) -> bool {
     ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
         value
             .strip_prefix(host)

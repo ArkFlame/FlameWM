@@ -18,9 +18,7 @@ pub fn base_url() -> String {
     std::env::var(BASE_URL_ENV)
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| {
-            value.starts_with("http://127.0.0.1") || value.starts_with("http://localhost")
-        })
+        .filter(|value| crate::hermes::is_loopback_base(value))
         .unwrap_or_else(|| ARK_BASE_URL.to_owned())
 }
 
