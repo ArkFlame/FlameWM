@@ -332,14 +332,14 @@ impl ApplicationSettings {
     /// The target is the user file that actually owns this MIME type's effective precedence:
     /// an existing desktop-specific override is never shadowed by a generic write, and a
     /// generic entry is updated in place when no desktop-specific one exists. The file is
-    /// re-read and merged on a concurrent external edit, and a symlink target is refused.
+    /// re-read and merged on a concurrent external edit. A symlinked file is written through, so
+    /// the link is kept (see `flamewm_api::safe_config::atomic_write_text`).
     pub fn set_default_application(&self, mime: &str, id: &str) -> io::Result<()> {
         validate_key(mime)?;
         if !valid_desktop_id(id) {
             return Err(invalid("invalid desktop id"));
         }
         let path = self.default_write_path(mime)?;
-        refuse_symlink(&path)?;
         // Held across the whole read-merge-write loop so no other writer's edit is overwritten.
         let _lock = lock_for_update(&path)?;
         let expected = format!("{id};");
@@ -896,17 +896,6 @@ pub(crate) fn read_capped(path: &Path) -> io::Result<String> {
             io::Error::new(io::ErrorKind::InvalidData, failure_reason(failure))
         }
     })
-}
-
-fn refuse_symlink(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(invalid("refusing to write through a symlink"))
-        }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
 }
 
 /// Exclusive advisory lock on the sibling `<name>.lock` file, held until the returned handle drops.
