@@ -16,7 +16,13 @@ impl ShellLoop {
                     flamewm_shell_core::popup_session::PopupTransition::Close(lease.clone());
                 let sequence = lease.sequence;
                 let result = self.quick_control.close_session(sequence);
-                if result.is_ok() {
+                // A helper that is not running has no popup left: release the lease too, or
+                // `open` keeps answering `Keep` for this kind and the popup can never reopen.
+                let helper_gone = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.to_string().contains("not running"));
+                if result.is_ok() || helper_gone {
                     self.popup_session.commit(&transition);
                 }
                 result
