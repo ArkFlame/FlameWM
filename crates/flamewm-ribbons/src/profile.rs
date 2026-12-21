@@ -24,8 +24,10 @@ pub fn coverage(age_s: f64, z: f64) -> f64 {
 
 /// Ribbon width in px: `clamp(RibbonWidth * S * (0.72 + 0.55 z) * (0.75 + 0.25 |cos beta|), S, 36 S)`.
 pub fn ribbon_width(z: f64, beta: f64, scale: f64, width_px: f64) -> f64 {
+    // `f64::clamp` panics when a bound is NaN or min > max; max/min is the same for finite scale > 0.
     (width_px * scale * (0.72 + 0.55 * z) * (0.75 + 0.25 * beta.cos().abs()))
-        .clamp(scale, 36.0 * scale)
+        .max(scale)
+        .min(36.0 * scale)
 }
 
 /// Gaussian terms at `q = (d / w)^2`. Returns `(profile, core)`: the clamped three-term profile
