@@ -562,7 +562,7 @@ fn validate_tar_listing(names: &str, kinds: &str) -> Result<(), AssistantError> 
         let bytes = line.as_bytes();
         let absolute = matches!(bytes.first(), Some(b'/' | b'\\'))
             || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
-        if absolute || line.split(|c: char| c == '/' || c == '\\').any(|part| part == "..") {
+        if absolute || line.split(['/', '\\']).any(|part| part == "..") {
             return Err(refuse(format!("entry escapes its folder: {line}")));
         }
     }
