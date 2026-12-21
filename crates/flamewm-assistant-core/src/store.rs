@@ -153,9 +153,6 @@ impl ChatStore {
             write_atomic(&idx_path, &expected)?;
         }
 
-        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (Linux value 0o400000, as elsewhere in the workspace).
-        const O_NOFOLLOW: i32 = 0o400_000;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -216,6 +213,9 @@ impl ChatStore {
         turn: Option<&str>,
         state: MsgState,
     ) -> Result<u64, AssistantError> {
+        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
+        // appended through (Linux value 0o400000, as elsewhere in the workspace).
+        const O_NOFOLLOW: i32 = 0o400_000;
         let seq = self.entries.len() as u64;
         let ts_ms = now_ms();
         let mut line = json!({
