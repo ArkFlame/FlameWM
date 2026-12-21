@@ -199,11 +199,11 @@ impl XdgActivationHandler for State {
     ) {
         prune_activation_tokens(&mut self.compat.xdg_activation);
         let age = token_data.timestamp.elapsed();
+        // Single use, whether or not this request is honored: the token is spent on first presentation.
+        self.compat.xdg_activation.remove_token(&token);
         if !activation_allowed(token_data.serial.is_some(), age) {
             return;
         }
-        // Single use: a token that focused a window cannot be replayed.
-        self.compat.xdg_activation.remove_token(&token);
         if let Some(id) = self.window_for_surface(&surface) {
             self.set_focus(Some(id));
         }

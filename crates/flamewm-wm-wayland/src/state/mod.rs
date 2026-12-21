@@ -734,6 +734,8 @@ pub struct State {
     pub blue_light_veil_suppressed: bool,
     /// Smithay toplevels keyed by the model identifier.
     pub toplevels: Vec<(WindowId, ToplevelSurface)>,
+    /// Layer-shell surfaces created and not yet destroyed, mapped or not (for the per-client cap).
+    pub layer_surfaces: Vec<smithay::wayland::shell::wlr_layer::LayerSurface>,
     /// O(1) surface-to-window answers for the commit hot path. Populated at map and on the first
     /// lookup, invalidated on unmap/destroy and whenever the model or managed set changes.
     surface_window_cache: RefCell<SurfaceWindowCache>,
@@ -1048,6 +1050,7 @@ impl State {
             blue_light_intensity: 0,
             blue_light_veil_suppressed: false,
             toplevels: Vec::new(),
+            layer_surfaces: Vec::new(),
             surface_window_cache: RefCell::default(),
             next_id: 1,
             focused: None,

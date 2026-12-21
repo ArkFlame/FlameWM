@@ -971,6 +971,17 @@ impl XdgShellHandler for State {
     fn new_client(&mut self, _client: ShellClient) {}
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        // Same cap as layer surfaces: a client creating toplevels without bound is closed untracked.
+        let client = self
+            .display
+            .get_client(surface.wl_surface().id())
+            .ok()
+            .map(|c| c.id());
+        let existing = client.as_ref().map_or(0, |id| self.toplevels_of(id));
+        if toplevel_over_cap(existing) {
+            surface.send_close();
+            return;
+        }
         let id = self.alloc_id();
         let workspace = self.model.current_workspace();
         let mut rect = self.model.cascade_rect(workspace);
@@ -1134,7 +1145,7 @@ impl XdgShellHandler for State {
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
-            eprintln!("flamewm-wayland: xdg resize refused: no live press serial for this window");
+            eprintln!("flamewm-wayland: xdg resize refused: surface has no managed window");
             return;
         };
         let Some(edge) = model_edges(edges) else {
@@ -1526,32 +1537,48 @@ impl State {
 
 delegate_xdg_decoration!(State);
 
-/// Live (mapped) layer-shell surfaces one client may hold; a surface over this cap is closed unmapped.
+/// Layer-shell surfaces one client may create and not destroy, mapped or not; a surface over this
+/// cap is closed without being tracked or mapped.
 const MAX_LAYER_SURFACES_PER_CLIENT: usize = 64;
 
-/// True when a client already holding `existing_for_client` mapped layer surfaces must not get another.
+/// Toplevels one client may create and not destroy; a toplevel over this cap is closed untracked.
+const MAX_TOPLEVELS_PER_CLIENT: usize = 512;
+
+/// True when a client already holding `existing_for_client` layer surfaces must not get another.
 fn layer_surface_over_cap(existing_for_client: usize) -> bool {
     existing_for_client >= MAX_LAYER_SURFACES_PER_CLIENT
 }
 
+/// True when a client already holding `existing_for_client` toplevels must not get another.
+fn toplevel_over_cap(existing_for_client: usize) -> bool {
+    existing_for_client >= MAX_TOPLEVELS_PER_CLIENT
+}
+
 impl State {
-    /// Mapped layer surfaces across every output that belong to `client`.
-    fn live_layer_surfaces_of(&self, client: &ClientId) -> usize {
-        self.output_handles
+    /// Tracked layer surfaces (mapped or not) that belong to `client`.
+    fn layer_surfaces_of(&self, client: &ClientId) -> usize {
+        self.layer_surfaces
             .iter()
-            .chain(std::iter::once(&self.output))
-            .map(|out| {
-                let map = layer_map_for_output(out);
-                map.layers()
-                    .filter(|layer| {
-                        self.display
-                            .get_client(layer.layer_surface().wl_surface().id())
-                            .ok()
-                            .is_some_and(|c| c.id() == *client)
-                    })
-                    .count()
+            .filter(|layer| {
+                self.display
+                    .get_client(layer.wl_surface().id())
+                    .ok()
+                    .is_some_and(|c| c.id() == *client)
             })
-            .sum()
+            .count()
+    }
+
+    /// Tracked toplevels that belong to `client`.
+    fn toplevels_of(&self, client: &ClientId) -> usize {
+        self.toplevels
+            .iter()
+            .filter(|(_, top)| {
+                self.display
+                    .get_client(top.wl_surface().id())
+                    .ok()
+                    .is_some_and(|c| c.id() == *client)
+            })
+            .count()
     }
 }
 
@@ -1572,13 +1599,12 @@ impl WlrLayerShellHandler for State {
             .get_client(surface.wl_surface().id())
             .ok()
             .map(|c| c.id());
-        let existing = client
-            .as_ref()
-            .map_or(0, |id| self.live_layer_surfaces_of(id));
+        let existing = client.as_ref().map_or(0, |id| self.layer_surfaces_of(id));
         if layer_surface_over_cap(existing) {
             surface.send_close();
             return;
         }
+        self.layer_surfaces.push(surface.clone());
         let requested = output
             .as_ref()
             .and_then(smithay::output::Output::from_resource)
@@ -1613,6 +1639,8 @@ impl WlrLayerShellHandler for State {
         // Smithay drops the layer from its live list before this hook, so the fallback focus
         // never points at the dying surface.
         self.release_layer_keyboard(surface.wl_surface());
+        self.layer_surfaces
+            .retain(|tracked| tracked.wl_surface() != surface.wl_surface());
         // Same as popups: pointer focus must not stay on a destroyed layer (OSD, notification).
         self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
         let out = self.output_handle_of(surface.wl_surface());
@@ -2723,5 +2751,13 @@ mod layer_surface_cap_tests {
         assert!(!layer_surface_over_cap(MAX_LAYER_SURFACES_PER_CLIENT - 1));
         assert!(layer_surface_over_cap(MAX_LAYER_SURFACES_PER_CLIENT));
         assert!(layer_surface_over_cap(usize::MAX));
+    }
+
+    #[test]
+    fn toplevel_over_cap_is_refused_only_at_the_limit() {
+        use super::{MAX_TOPLEVELS_PER_CLIENT, toplevel_over_cap};
+        assert!(!toplevel_over_cap(0));
+        assert!(!toplevel_over_cap(MAX_TOPLEVELS_PER_CLIENT - 1));
+        assert!(toplevel_over_cap(MAX_TOPLEVELS_PER_CLIENT));
     }
 }
