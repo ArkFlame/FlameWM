@@ -689,6 +689,38 @@ impl<C: Connection> Wm<'_, C> {
     }
 }
 
+
+
+/// Server `ZPixmap` bytes (BGRX on a little-endian server) to straight RGB triples kept in RGBA
+/// stride so the frame-band ring can index a pixel uniformly.
+fn bgrx_to_rgb(data: &[u8]) -> Vec<u8> {
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| [px[2], px[1], px[0], 255])
+        .collect()
+}
+
+/// Whether the outline should live in its own ARGB window: only a session that can blend it (the
+/// probe already passed) and only while the ring is actually visible.
+pub(super) fn outline_overlay_wanted(alpha: u8) -> bool {
+    alpha > 0
+}
+
+#[cfg(test)]
+mod outline_overlay_tests {
+    use super::outline_overlay_wanted;
+
+    /// The ring host is a per-session probe plus the live token: no compositor means the frame
+    /// band keeps the ring, and `outlines=false` (alpha 0) means no ring at all.
+    #[test]
+    fn the_overlay_hosts_the_ring_only_when_it_is_visible() {
+        assert!(outline_overlay_wanted(127));
+        assert!(outline_overlay_wanted(255));
+        assert!(!outline_overlay_wanted(0));
+    }
+}
+
 #[cfg(test)]
 mod outline_tune_gate_tests {
     use super::outline_tune_configured;
@@ -759,35 +791,5 @@ mod chrome_pacing_tests {
         assert_eq!(chrome_wait_cap(None, now, None), None);
         let held = Duration::from_millis(50);
         assert_eq!(chrome_wait_cap(None, now, Some(held)), Some(held));
-    }
-}
-
-/// Server `ZPixmap` bytes (BGRX on a little-endian server) to straight RGB triples kept in RGBA
-/// stride so the frame-band ring can index a pixel uniformly.
-fn bgrx_to_rgb(data: &[u8]) -> Vec<u8> {
-    data.as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|px| [px[2], px[1], px[0], 255])
-        .collect()
-}
-
-/// Whether the outline should live in its own ARGB window: only a session that can blend it (the
-/// probe already passed) and only while the ring is actually visible.
-pub(super) fn outline_overlay_wanted(alpha: u8) -> bool {
-    alpha > 0
-}
-
-#[cfg(test)]
-mod outline_overlay_tests {
-    use super::outline_overlay_wanted;
-
-    /// The ring host is a per-session probe plus the live token: no compositor means the frame
-    /// band keeps the ring, and `outlines=false` (alpha 0) means no ring at all.
-    #[test]
-    fn the_overlay_hosts_the_ring_only_when_it_is_visible() {
-        assert!(outline_overlay_wanted(127));
-        assert!(outline_overlay_wanted(255));
-        assert!(!outline_overlay_wanted(0));
     }
 }

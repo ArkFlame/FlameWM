@@ -20,30 +20,6 @@ pub(crate) fn pre_map_frame_extents(decoration: Decoration, floating: [u32; 4]) 
     }
 }
 
-#[cfg(test)]
-mod frame_extents_request_tests {
-    use super::*;
-
-    #[test]
-    fn server_frame_reports_floating_extents_before_map() {
-        assert_eq!(
-            pre_map_frame_extents(Decoration::Server, [4, 4, 30, 4]),
-            [4, 4, 30, 4]
-        );
-    }
-
-    #[test]
-    fn client_drawn_frame_reports_zero_extents_before_map() {
-        assert_eq!(
-            pre_map_frame_extents(Decoration::ClientSide, [4, 4, 30, 4]),
-            [0; 4]
-        );
-        assert_eq!(
-            pre_map_frame_extents(Decoration::None, [4, 4, 30, 4]),
-            [0; 4]
-        );
-    }
-}
 
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn set_wm_state(&self, client: Window, state: u32) -> Result<(), ReplyError> {
@@ -666,5 +642,30 @@ mod notify_dedup_tests {
         assert!(!notify_payload_changed(Some(payload), payload));
         assert!(notify_payload_changed(Some((10, 21, 300, 200)), payload));
         assert!(notify_payload_changed(Some((10, 20, 301, 200)), payload));
+    }
+}
+
+#[cfg(test)]
+mod frame_extents_request_tests {
+    use super::*;
+
+    #[test]
+    fn server_frame_reports_floating_extents_before_map() {
+        assert_eq!(
+            pre_map_frame_extents(Decoration::Server, [4, 4, 30, 4]),
+            [4, 4, 30, 4]
+        );
+    }
+
+    #[test]
+    fn client_drawn_frame_reports_zero_extents_before_map() {
+        assert_eq!(
+            pre_map_frame_extents(Decoration::ClientSide, [4, 4, 30, 4]),
+            [0; 4]
+        );
+        assert_eq!(
+            pre_map_frame_extents(Decoration::None, [4, 4, 30, 4]),
+            [0; 4]
+        );
     }
 }

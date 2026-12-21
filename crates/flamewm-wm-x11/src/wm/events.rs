@@ -1531,109 +1531,6 @@ fn plan_net_wm_state(atoms: [Atom; 2], known: &StateAtoms) -> Vec<StateStep> {
     steps
 }
 
-#[cfg(test)]
-mod net_wm_state_tests {
-    use super::*;
-
-    const KNOWN: StateAtoms = StateAtoms {
-        demands_attention: 101,
-        maximize_horz: 102,
-        maximize_vert: 103,
-        fullscreen: 104,
-        hidden: 105,
-        above: 106,
-        below: 107,
-    };
-
-    #[test]
-    fn fullscreen_plus_above_yields_both_steps() {
-        let plan = plan_net_wm_state([104, 106], &KNOWN);
-        assert_eq!(
-            plan,
-            vec![StateStep::Fullscreen, StateStep::Layer { above: true }]
-        );
-    }
-
-    #[test]
-    fn fullscreen_plus_maximize_keeps_both() {
-        let plan = plan_net_wm_state([104, 102], &KNOWN);
-        assert_eq!(plan, vec![StateStep::Maximize, StateStep::Fullscreen]);
-    }
-
-    #[test]
-    fn hidden_plus_fullscreen_keeps_fullscreen() {
-        let plan = plan_net_wm_state([105, 104], &KNOWN);
-        assert!(plan.contains(&StateStep::Fullscreen));
-        assert!(plan.contains(&StateStep::Hidden));
-    }
-
-    #[test]
-    fn maximize_pair_is_one_step_so_it_toggles_once() {
-        let plan = plan_net_wm_state([102, 103], &KNOWN);
-        assert_eq!(plan, vec![StateStep::Maximize]);
-    }
-
-    #[test]
-    fn repeated_atom_is_one_step() {
-        assert_eq!(
-            plan_net_wm_state([104, 104], &KNOWN),
-            vec![StateStep::Fullscreen]
-        );
-    }
-
-    #[test]
-    fn none_atom_zero_is_ignored() {
-        assert_eq!(plan_net_wm_state([0, 0], &KNOWN), vec![]);
-        assert_eq!(
-            plan_net_wm_state([0, 104], &KNOWN),
-            vec![StateStep::Fullscreen]
-        );
-    }
-
-    #[test]
-    fn below_is_a_layer_step_not_above() {
-        assert_eq!(
-            plan_net_wm_state([107, 0], &KNOWN),
-            vec![StateStep::Layer { above: false }]
-        );
-    }
-
-    #[test]
-    fn enable_follows_add_remove_toggle_algebra() {
-        assert!(!net_wm_state_enable(0, true));
-        assert!(!net_wm_state_enable(0, false));
-        assert!(net_wm_state_enable(1, false));
-        assert!(net_wm_state_enable(1, true));
-        assert!(net_wm_state_enable(2, false));
-        assert!(!net_wm_state_enable(2, true));
-        // Unknown action keeps the current value.
-        assert!(net_wm_state_enable(9, true));
-        assert!(!net_wm_state_enable(9, false));
-    }
-
-    #[test]
-    fn rapid_toggles_return_to_start_and_repeated_adds_are_idempotent() {
-        let mut fullscreen = false;
-        for _ in 0..7 {
-            fullscreen = net_wm_state_enable(2, fullscreen);
-        }
-        assert!(fullscreen, "odd toggle count ends fullscreen");
-        fullscreen = net_wm_state_enable(2, fullscreen);
-        assert!(!fullscreen, "even toggle count ends windowed");
-        let once = net_wm_state_enable(1, false);
-        assert_eq!(net_wm_state_enable(1, once), once);
-    }
-
-    #[test]
-    fn source_indication_does_not_change_the_plan() {
-        // data[3] (1 application, 2 pager) is not an input to the plan: the plan takes only the
-        // two atoms, so a pager-sourced message applies the same steps as an application one.
-        assert_eq!(
-            plan_net_wm_state([104, 106], &KNOWN),
-            plan_net_wm_state([104, 106], &KNOWN)
-        );
-    }
-}
 
 /// First client in `topmost_first` that is not `active` and passes `eligible`.
 fn switch_target(
@@ -1653,34 +1550,6 @@ fn typed_cardinal_first(reply: &GetPropertyReply) -> Option<u32> {
         .flatten()
 }
 
-#[cfg(test)]
-mod window_switch_tests {
-    use super::*;
-
-    #[test]
-    fn switch_target_skips_active_and_ineligible_windows() {
-        let stack = [30, 20, 10];
-        assert_eq!(
-            switch_target(stack.iter().copied(), Some(30), |_| true),
-            Some(20)
-        );
-        assert_eq!(
-            switch_target(stack.iter().copied(), Some(30), |w| w != 20),
-            Some(10)
-        );
-        assert_eq!(
-            switch_target(stack.iter().copied(), None, |_| true),
-            Some(30)
-        );
-    }
-
-    #[test]
-    fn switch_target_is_none_without_another_eligible_window() {
-        assert_eq!(switch_target([30], Some(30), |_| true), None);
-        assert_eq!(switch_target([], None, |_| true), None);
-        assert_eq!(switch_target([30, 20], Some(30), |_| false), None);
-    }
-}
 
 /// Desktop named by an external `_NET_WM_DESKTOP` / `_NET_CURRENT_DESKTOP` value, filtered
 /// only by the product maximum. Absent and sticky (`0xFFFF_FFFF`) values yield `None`.
@@ -1801,5 +1670,138 @@ mod lock_property_type_tests {
         assert_eq!(typed_cardinal_first(&reply(cardinal)), Some(1));
         assert_eq!(typed_cardinal_first(&reply(cardinal + 1)), None);
         assert_eq!(typed_cardinal_first(&reply(0)), None);
+    }
+}
+
+#[cfg(test)]
+mod net_wm_state_tests {
+    use super::*;
+
+    const KNOWN: StateAtoms = StateAtoms {
+        demands_attention: 101,
+        maximize_horz: 102,
+        maximize_vert: 103,
+        fullscreen: 104,
+        hidden: 105,
+        above: 106,
+        below: 107,
+    };
+
+    #[test]
+    fn fullscreen_plus_above_yields_both_steps() {
+        let plan = plan_net_wm_state([104, 106], &KNOWN);
+        assert_eq!(
+            plan,
+            vec![StateStep::Fullscreen, StateStep::Layer { above: true }]
+        );
+    }
+
+    #[test]
+    fn fullscreen_plus_maximize_keeps_both() {
+        let plan = plan_net_wm_state([104, 102], &KNOWN);
+        assert_eq!(plan, vec![StateStep::Maximize, StateStep::Fullscreen]);
+    }
+
+    #[test]
+    fn hidden_plus_fullscreen_keeps_fullscreen() {
+        let plan = plan_net_wm_state([105, 104], &KNOWN);
+        assert!(plan.contains(&StateStep::Fullscreen));
+        assert!(plan.contains(&StateStep::Hidden));
+    }
+
+    #[test]
+    fn maximize_pair_is_one_step_so_it_toggles_once() {
+        let plan = plan_net_wm_state([102, 103], &KNOWN);
+        assert_eq!(plan, vec![StateStep::Maximize]);
+    }
+
+    #[test]
+    fn repeated_atom_is_one_step() {
+        assert_eq!(
+            plan_net_wm_state([104, 104], &KNOWN),
+            vec![StateStep::Fullscreen]
+        );
+    }
+
+    #[test]
+    fn none_atom_zero_is_ignored() {
+        assert_eq!(plan_net_wm_state([0, 0], &KNOWN), vec![]);
+        assert_eq!(
+            plan_net_wm_state([0, 104], &KNOWN),
+            vec![StateStep::Fullscreen]
+        );
+    }
+
+    #[test]
+    fn below_is_a_layer_step_not_above() {
+        assert_eq!(
+            plan_net_wm_state([107, 0], &KNOWN),
+            vec![StateStep::Layer { above: false }]
+        );
+    }
+
+    #[test]
+    fn enable_follows_add_remove_toggle_algebra() {
+        assert!(!net_wm_state_enable(0, true));
+        assert!(!net_wm_state_enable(0, false));
+        assert!(net_wm_state_enable(1, false));
+        assert!(net_wm_state_enable(1, true));
+        assert!(net_wm_state_enable(2, false));
+        assert!(!net_wm_state_enable(2, true));
+        // Unknown action keeps the current value.
+        assert!(net_wm_state_enable(9, true));
+        assert!(!net_wm_state_enable(9, false));
+    }
+
+    #[test]
+    fn rapid_toggles_return_to_start_and_repeated_adds_are_idempotent() {
+        let mut fullscreen = false;
+        for _ in 0..7 {
+            fullscreen = net_wm_state_enable(2, fullscreen);
+        }
+        assert!(fullscreen, "odd toggle count ends fullscreen");
+        fullscreen = net_wm_state_enable(2, fullscreen);
+        assert!(!fullscreen, "even toggle count ends windowed");
+        let once = net_wm_state_enable(1, false);
+        assert_eq!(net_wm_state_enable(1, once), once);
+    }
+
+    #[test]
+    fn source_indication_does_not_change_the_plan() {
+        // data[3] (1 application, 2 pager) is not an input to the plan: the plan takes only the
+        // two atoms, so a pager-sourced message applies the same steps as an application one.
+        assert_eq!(
+            plan_net_wm_state([104, 106], &KNOWN),
+            plan_net_wm_state([104, 106], &KNOWN)
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_switch_tests {
+    use super::*;
+
+    #[test]
+    fn switch_target_skips_active_and_ineligible_windows() {
+        let stack = [30, 20, 10];
+        assert_eq!(
+            switch_target(stack.iter().copied(), Some(30), |_| true),
+            Some(20)
+        );
+        assert_eq!(
+            switch_target(stack.iter().copied(), Some(30), |w| w != 20),
+            Some(10)
+        );
+        assert_eq!(
+            switch_target(stack.iter().copied(), None, |_| true),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn switch_target_is_none_without_another_eligible_window() {
+        assert_eq!(switch_target([30], Some(30), |_| true), None);
+        assert_eq!(switch_target([], None, |_| true), None);
+        assert_eq!(switch_target([30, 20], Some(30), |_| false), None);
     }
 }
