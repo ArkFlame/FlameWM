@@ -109,6 +109,9 @@ impl ShellLoop {
         );
         // This path ends the Start session without `end_start_session`.
         self.painted_start_category = None;
+        // A press-armed Start app drag dies with its Start session: an Esc or focus loss
+        // before release would otherwise leave `dragging` set and swallow later motion.
+        self.start_drag = None;
         self.reset_closed_start_markers();
         // Same as `end_start_session`: a dismissed Start must not keep its noted hover, or a
         // reopen on the same row would be swallowed as a redundant projection.
@@ -123,6 +126,7 @@ impl ShellLoop {
         // Clear at the session boundary (beside the fresh-open clear in
         // `open_start_surface`) so a reopen repaints the category fill.
         self.painted_start_category = None;
+        self.start_drag = None;
         self.reset_closed_start_markers();
         // Invalidate the noted hover so a reopen on the same row is projected, not swallowed.
         self.start_view.cancel_hover();
