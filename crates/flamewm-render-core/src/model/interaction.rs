@@ -8,11 +8,22 @@ pub struct ScrollState {
 }
 
 impl ScrollState {
+    /// Clamps each axis into `[0, max]`. NaN offsets or limits count as 0 (f32::clamp would pass
+    /// NaN through); an infinite limit is capped at `f32::MAX` so the offset stays finite.
     #[must_use]
     pub fn clamped(self, max_x: f32, max_y: f32) -> Self {
+        fn axis(offset: f32, max: f32) -> f32 {
+            let offset = if offset.is_nan() { 0.0 } else { offset };
+            let max = if max.is_nan() {
+                0.0
+            } else {
+                max.clamp(0.0, f32::MAX)
+            };
+            offset.clamp(0.0, max)
+        }
         Self {
-            offset_x: self.offset_x.clamp(0.0, max_x.max(0.0)),
-            offset_y: self.offset_y.clamp(0.0, max_y.max(0.0)),
+            offset_x: axis(self.offset_x, max_x),
+            offset_y: axis(self.offset_y, max_y),
         }
     }
 }
@@ -385,5 +396,34 @@ impl RuntimeDocument {
     #[must_use]
     pub fn active_moves_layout(&self, previous: Option<u32>, next: Option<u32>) -> bool {
         self.restyle_moves_layout(previous, next, RestyleSlot::Active)
+    }
+}
+
+#[cfg(test)]
+mod scroll_clamp_tests {
+    use super::ScrollState;
+
+    #[test]
+    fn nan_offsets_and_limits_count_as_zero_and_infinity_stays_finite() {
+        let nan = ScrollState {
+            offset_x: f32::NAN,
+            offset_y: f32::NAN,
+        };
+        assert_eq!(nan.clamped(10.0, 10.0), ScrollState::default());
+        let inf = ScrollState {
+            offset_x: f32::INFINITY,
+            offset_y: f32::NEG_INFINITY,
+        };
+        let clamped = inf.clamped(f32::INFINITY, f32::NAN);
+        assert_eq!(clamped.offset_x, f32::MAX);
+        assert_eq!(clamped.offset_y, 0.0);
+        let finite = ScrollState {
+            offset_x: 5.0,
+            offset_y: 5.0,
+        };
+        assert_eq!(finite.clamped(3.0, f32::NAN), ScrollState {
+            offset_x: 3.0,
+            offset_y: 0.0,
+        });
     }
 }
