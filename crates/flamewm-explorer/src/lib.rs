@@ -513,15 +513,16 @@ impl Tab {
     pub fn select_all_filtered(&mut self) {
         // With a query active, read the cached match index instead of re-testing every entry; an
         // empty query matches everything, so the listing is taken directly with no index build.
-        let all=if self.search.is_empty() {
+        let all:Vec<PathBuf>=if self.search.is_empty() {
             self.entries.iter().map(|entry|entry.path.clone()).collect()
         } else {
             self.with_matches(|rows| rows.iter().filter_map(|&row|self.entries.get(row))
                 .map(|entry|entry.path.clone()).collect())
         };
-        self.selected_paths=all;
-        self.selected=self.entries.iter().find(|e|self.selected_paths.contains(&e.path)).map(|e|e.path.clone());
+        // Focus lands on the first filtered row; the match index is in list order, so it is the first of `all`.
+        self.selected=all.first().cloned();
         self.anchor=self.selected.clone();
+        self.selected_paths=all.into_iter().collect();
     }
     /// Invert selection among the current filtered rows, preserving selections outside the filter.
     pub fn invert_selection_filtered(&mut self) {

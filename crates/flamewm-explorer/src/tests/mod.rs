@@ -216,6 +216,13 @@
         assert_eq!(tab.ordered_selection(),vec![PathBuf::from("/tmp/file7")]);
         tab.clear_selection();assert_eq!(tab.ordered_selection().len(), 0);
     }
+    #[test] fn select_all_filtered_focuses_first_filtered_row() {
+        let mut tab=Tab::new(PathBuf::from("/tmp"));
+        tab.set_entries(["b_1","a_1","b_2"].iter().map(|n|Entry::new(PathBuf::from(format!("/tmp/{n}")),n.to_string(),false,false,0,None)).collect());
+        tab.search="b_".into();tab.select_all_filtered();
+        assert_eq!(tab.selected,Some(PathBuf::from("/tmp/b_1")));
+        assert_eq!(tab.selected_paths.len(),2);
+    }
     #[test] fn batch_copy_continues_after_conflict_without_overwriting() {
         let base=std::env::temp_dir().join(format!("flamewm-explorer-batch-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let source=base.join("source");let dest=base.join("dest");
