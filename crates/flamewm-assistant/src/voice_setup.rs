@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use flamewm_assistant_core::{
@@ -328,10 +328,14 @@ struct SetupLock {
 
 impl SetupLock {
     fn acquire(dir: &Path) -> Result<Self, AssistantError> {
+        // O_NOFOLLOW: a symlink planted at the lock name is refused rather than locked through.
+        const O_NOFOLLOW: i32 = 0o400_000;
         let file = fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
             .open(dir.join(LOCK))?;
         flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
@@ -345,6 +349,12 @@ impl SetupLock {
 }
 
 fn write_script(path: &Path, body: &str) -> Result<(), AssistantError> {
+    // Replace, never write through: a symlink planted at the script name is unlinked, not followed.
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     fs::write(path, body)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
