@@ -743,10 +743,8 @@ fn project_app_window(
         }
         row_height = start_app_row_height(document).unwrap_or(0);
     }
-    debug_assert!(
-        rows.is_empty() || row_height > 0,
-        "visible Start row must lay out"
-    );
+    // Zero is handled by the fallback below; a debug assert here contradicted that fallback and
+    // would panic in debug builds whenever no row has a layout box yet.
     let (first, last) = if row_height == 0 {
         // Still unmeasurable: list the rows at the clamped offset instead of an empty window.
         (scroll_rows, (scroll_rows + START_APP_SLOT_COUNT).min(rows.len()))
@@ -756,7 +754,7 @@ fn project_app_window(
         flamewm_shell_core::status::visible_window(
             rows.len(),
             row_height,
-            START_APP_SLOT_COUNT as u32 * row_height,
+            (START_APP_SLOT_COUNT as u32).saturating_mul(row_height),
             scroll_px,
         )
     };
