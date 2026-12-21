@@ -83,7 +83,9 @@ fn parse_mode(s: &str) -> Option<(Kind, u32)> {
     Some((kind, mode))
 }
 
-fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry> {
+/// `listing` rejects names holding a separator; a stat line names the operand path, which the
+/// caller replaces with the URL basename, so it is accepted there.
+fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str, listing: bool) -> Option<Entry> {
     let (kind, mode) = parse_mode(mode_str)?;
     // Only symlinks carry a ` -> target` suffix; scanning every file name for it costs time on
     // large listings for nothing.
@@ -130,7 +132,7 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry>
     };
     // A basename never holds a separator; one from a hostile listing would escape the directory
     // when joined onto the listed URL (`dir.join(name)`), so the entry is dropped instead.
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+    if name.is_empty() || name == "." || name == ".." || (listing && name.contains('/')) {
         return None;
     }
     Some(Entry {
@@ -146,6 +148,17 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry>
 /// Parse one line of `ls -lAn --time-style=+%s`.
 #[must_use]
 pub fn parse_ls_numeric(line: &str) -> Option<Entry> {
+    parse_numeric(line, true)
+}
+
+/// Parse the `ls -lAnd` line of a stat. `ls -d` names the operand path, so the name is not
+/// checked for separators; the caller replaces it with the URL basename.
+#[must_use]
+pub fn parse_ls_stat(line: &str) -> Option<Entry> {
+    parse_numeric(line, false)
+}
+
+fn parse_numeric(line: &str, listing: bool) -> Option<Entry> {
     let (mode, r) = next_field(line)?;
     let (_links, r) = next_field(r)?;
     let (_uid, r) = next_field(r)?;
@@ -153,7 +166,7 @@ pub fn parse_ls_numeric(line: &str) -> Option<Entry> {
     let (size, r) = next_field(r)?;
     let (time, r) = next_field(r)?;
     let name = r.strip_prefix(' ')?;
-    build(mode, size.parse().ok()?, time.parse().ok()?, name)
+    build(mode, size.parse().ok()?, time.parse().ok()?, name, listing)
 }
 
 /// Parse one sftp-longname line. `now_year` resolves `Mon DD HH:MM` timestamps (UTC).
@@ -175,7 +188,7 @@ pub fn parse_longname(line: &str, now_year: i64) -> Option<Entry> {
     } else {
         civil_to_epoch(when.parse().ok()?, month, day, 0, 0)
     };
-    build(mode, size.parse().ok()?, mtime, name)
+    build(mode, size.parse().ok()?, mtime, name, true)
 }
 
 const MONTHS: [&str; 12] = [
@@ -217,6 +230,17 @@ mod tests {
         assert_eq!(l.kind, Kind::Symlink);
         assert_eq!(l.name, "current");
         assert_eq!(l.link_target.as_deref(), Some("releases/v2"));
+    }
+
+    #[test]
+    fn stat_line_accepts_the_operand_path_as_name() {
+        // Regression: `ls -d <path>` names the operand path; the listing guard must not reject it.
+        let d = parse_ls_stat("drwxr-xr-x 2 1000 1000 4096 1797858036 /srv/work/new dir").unwrap();
+        assert_eq!(d.kind, Kind::Dir);
+        assert_eq!(d.name, "/srv/work/new dir");
+        assert!(
+            parse_ls_numeric("drwxr-xr-x 2 1000 1000 4096 1797858036 /srv/work/new dir").is_none()
+        );
     }
 
     #[test]

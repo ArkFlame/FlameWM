@@ -5,7 +5,7 @@
 use crate::Error;
 use crate::cache::ListCache;
 use crate::cancel::Cancel;
-use crate::entry::{Entry, Kind, parse_ls_numeric};
+use crate::entry::{Entry, Kind, parse_ls_numeric, parse_ls_stat};
 use crate::pool::Pool;
 use crate::shell;
 use crate::transport::{
@@ -452,7 +452,7 @@ fn stat_entry(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<Entry, Error> {
     )?;
     let text = String::from_utf8_lossy(&out);
     let line = text.lines().next().unwrap_or("");
-    let mut e = parse_ls_numeric(line).ok_or_else(|| Error::Remote {
+    let mut e = parse_ls_stat(line).ok_or_else(|| Error::Remote {
         status: 0,
         message: "unparseable stat".into(),
     })?;
