@@ -350,6 +350,9 @@ pub(super) fn init_backend(
                     if let Ok(mut d) = udev_drm.try_borrow_mut() {
                         d.gpu.invalidate();
                         d.render_nodes.clear();
+                    } else {
+                        // The Drm is busy: the settle timer below applies the removal instead.
+                        pool_dirty.set(true);
                     }
                 } else if ignored {
                     // No settle timer is armed for this event: apply the pool change now, as before.
