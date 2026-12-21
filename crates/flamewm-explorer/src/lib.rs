@@ -1174,7 +1174,9 @@ pub fn home_dir_opt() -> Option<PathBuf> {
     // network home) is not cached, so a later call after the mount appears still resolves it.
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if let Some(home) = HOME.get() { return Some(home.clone()); }
-    let home = flamewm_api::paths::home_dir().filter(|home|home.is_dir())?;
+    // Probed with the UI deadline: while the home is absent this runs on every sidebar rebuild, and a
+    // stuck network home must not block the UI thread in `stat`.
+    let home = flamewm_api::paths::home_dir().filter(|home|probe::is_dir(home))?;
     let _ = HOME.set(home.clone());
     Some(home)
 }
