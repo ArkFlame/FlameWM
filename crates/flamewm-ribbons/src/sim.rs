@@ -346,10 +346,8 @@ impl Ribbons {
             return;
         }
         let elapsed = t_seconds - self.last_t;
-        if elapsed < 0.0 {
-            return;
-        }
-        if elapsed > REBUILD_AFTER_S {
+        // A backwards clock would otherwise freeze the trails until it caught up with `last_t`.
+        if !(0.0..=REBUILD_AFTER_S).contains(&elapsed) {
             self.reseed(t_seconds);
             return;
         }
@@ -628,6 +626,16 @@ mod tests {
         b.step_to(100.0);
         assert_eq!(a.streams()[0].position(), b.streams()[0].position());
         assert_eq!(a.time(), b.time());
+    }
+
+    #[test]
+    fn backwards_clock_rebuilds_instead_of_freezing() {
+        let mut r = Ribbons::new(cfg(2, 4), 0.0);
+        r.step_to(10.0);
+        r.step_to(3.0);
+        assert_eq!(r.time(), 3.0, "rebuilt at the new clock origin");
+        r.step_to(3.5);
+        assert!(r.time() > 3.0, "trails advance again after the rebuild");
     }
 
     #[test]
