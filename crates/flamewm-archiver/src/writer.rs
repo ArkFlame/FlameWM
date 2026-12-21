@@ -182,11 +182,11 @@ fn format_name(format: Format) -> &'static str {
 
 /// Sibling temp path that is renamed over the target only after a complete write.
 pub fn partial_path(out: &Path) -> PathBuf {
-    let name = out
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    out.with_file_name(format!(".{name}.partial"))
+    // Byte-exact name: a lossy name would give two distinct non-UTF-8 outputs the same partial.
+    let mut name = std::ffi::OsString::from(".");
+    name.push(out.file_name().unwrap_or_default());
+    name.push(".partial");
+    out.with_file_name(name)
 }
 
 /// Per-process sequence making each publish partial unique, so concurrent operations on the
