@@ -183,7 +183,8 @@ impl DesktopEntry {
         if path.file_name().is_none() {
             return Err(FlameError::invalid("desktop entry path has no file name"));
         }
-        let Some(parsed) = parse_parsed_desktop_entry(path, desktop_id_for_path(path), text)? else {
+        let Some(parsed) = parse_parsed_desktop_entry(path, desktop_id_for_path(path), text)?
+        else {
             return Ok(None);
         };
         Ok(parsed.entry(false)?.cloned())
@@ -285,7 +286,10 @@ fn collect_desktop_files_at(
     };
     for item in entries {
         if files.len() >= MAX_DESKTOP_FILES_PER_ROOT {
-            eprintln!("skip applications entries past file cap in {}", dir.display());
+            eprintln!(
+                "skip applications entries past file cap in {}",
+                dir.display()
+            );
             break;
         }
         let item = match item {
@@ -1161,7 +1165,8 @@ mod bom_tests {
             unescape_string_value(r"a\sb\nc\td\\e\qf\"),
             "a b\nc\td\\e\\qf\\"
         );
-        let text = "[Desktop Entry]\nType=Application\nName=Esc\\sApp\nExec=sh\\s-c\\s\"echo\\\\\\\\x\"\n";
+        let text =
+            "[Desktop Entry]\nType=Application\nName=Esc\\sApp\nExec=sh\\s-c\\s\"echo\\\\\\\\x\"\n";
         let entry = DesktopEntry::from_text(Path::new("/x.desktop"), text)
             .unwrap()
             .unwrap();

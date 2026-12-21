@@ -243,10 +243,9 @@ pub fn anchor_popover(
             centre_x,
             anchor.y.saturating_add(anchor.height).saturating_add(gap),
         ),
-        PopoverDirection::LeftOf => Point::new(
-            anchor.x.saturating_sub(width).saturating_sub(gap),
-            centre_y,
-        ),
+        PopoverDirection::LeftOf => {
+            Point::new(anchor.x.saturating_sub(width).saturating_sub(gap), centre_y)
+        }
         PopoverDirection::RightOf => Point::new(
             anchor.x.saturating_add(anchor.width).saturating_add(gap),
             centre_y,

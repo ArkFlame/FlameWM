@@ -499,7 +499,6 @@ impl MarqueeOwner {
     }
 }
 
-
 const OWNER_CHANGED_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 /// `true` for any `NameOwnerChanged` signal from the bus daemon.

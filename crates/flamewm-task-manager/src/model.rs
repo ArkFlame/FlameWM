@@ -955,8 +955,8 @@ fn signal_with(
     // The worker shares this process, and the session/group leaders end the terminal session. The
     // UI refuses these too; refusing here keeps the guard when a stale request reaches the worker.
     let group = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
-    let session = rustix::process::getsid(None)
-        .map_or(group, |sid| sid.as_raw_nonzero().get() as u32);
+    let session =
+        rustix::process::getsid(None).map_or(group, |sid| sid.as_raw_nonzero().get() as u32);
     if pid == std::process::id() || pid == group || pid == session {
         return Err("Refusing to signal this process or its session".to_owned());
     }

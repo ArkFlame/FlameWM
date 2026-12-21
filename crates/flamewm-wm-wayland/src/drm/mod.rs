@@ -288,7 +288,6 @@ const fn scene_skip_may_clear_dirty(
     !(needs_retry || sync_waited_ms > 0 || watching)
 }
 
-
 /// Whether the frame-callback answer must name outputs. A scoped pass always names the outputs it
 /// woke; a full mirror names them only once an output is asleep, so the sleeping output's windows keep
 /// their callbacks owed instead of being answered against a dark CRTC.
@@ -347,7 +346,6 @@ fn wake_awake_outputs(surfaces: &mut [OutputSurface], callbacks: &mut [bool], as
         }
     }
 }
-
 
 /// Whether output `name` is under the desktop rubber band now or was on the last drawn paint. Both
 /// count: a band that left an output must repaint that output to erase its old outline.
@@ -691,7 +689,6 @@ fn presentation_worth_logging(before: &PresentationStats, after: &PresentationSt
     quiet != *before
 }
 
-
 /// VRR is only requested when the connector advertises a no-modeset transition and the frame is
 /// an eligible fullscreen candidate. `RequiresModeset` deliberately stays off: a fast path must
 /// not reconfigure the display on every fullscreen transition.
@@ -743,7 +740,6 @@ impl VrrRetry {
     }
 }
 
-
 /// Consecutive eligible frames required before the fast path is re-entered. Only re-entry is
 /// debounced: any ineligibility leaves direct scanout on the same frame.
 pub(super) const SCANOUT_ENTER_FRAMES: u32 = 8;
@@ -767,7 +763,6 @@ pub(super) fn scanout_enter_frames() -> u32 {
         parse_scanout_enter_frames(std::env::var(SCANOUT_ENTER_FRAMES_ENV).ok().as_deref())
     })
 }
-
 
 /// Any ineligibility composites on this frame: overlay, lock, capture, colour/zoom, transform or
 /// output change. Only re-entry is debounced by [`SCANOUT_ENTER_FRAMES`]. Pure: `now` is accepted
@@ -845,7 +840,6 @@ fn record_scanout_transition(before: &ScanoutHysteresis, after: &ScanoutHysteres
         });
     }
 }
-
 
 /// Derive the precheck facts from the current scene and output state. No plane is touched here:
 /// Smithay's atomic test commit still decides whether a candidate can actually be scanned out.
@@ -1456,7 +1450,6 @@ pub(super) fn frame_flags(
     }
     flags
 }
-
 
 /// Delay of the retry armed only for a real sync or buffer error, and the fallback before the
 /// output's vblank clock has seen its first real flip.
@@ -2328,7 +2321,6 @@ const fn escalation(already_reset_this_generation: bool) -> Escalation {
         Escalation::ResetDevice
     }
 }
-
 
 /// Arms the long-bound guard for a live fence watch. One guard per watch; the guard is removed when the
 /// watch resolves normally, so it only fires for a fence that never signaled.

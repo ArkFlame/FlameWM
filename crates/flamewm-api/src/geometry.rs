@@ -171,7 +171,13 @@ mod tests {
     #[test]
     fn clamp_inside_shrinks_oversized_and_negative_rects() {
         let bounds = Rect::new(0, 0, 100, 100);
-        assert_eq!(Rect::new(-50, -50, 300, 40).clamp_inside(bounds), Rect::new(0, 0, 100, 40));
-        assert_eq!(Rect::new(10, 10, -5, 20).clamp_inside(bounds), Rect::new(10, 10, 0, 20));
+        assert_eq!(
+            Rect::new(-50, -50, 300, 40).clamp_inside(bounds),
+            Rect::new(0, 0, 100, 40)
+        );
+        assert_eq!(
+            Rect::new(10, 10, -5, 20).clamp_inside(bounds),
+            Rect::new(10, 10, 0, 20)
+        );
     }
 }

@@ -196,7 +196,8 @@ mod tests {
 
     #[test]
     fn save_refuses_to_drop_file_entries_beyond_the_sidebar_cap() {
-        let dir = std::env::temp_dir().join(format!("flamewm-bookmarks-cap-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-bookmarks-cap-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("bookmarks");
         let text: String = (0..=MAX_BOOKMARKS)

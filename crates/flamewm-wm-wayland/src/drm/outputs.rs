@@ -292,7 +292,6 @@ pub(super) const fn power_writes_allowed(paused: bool, session_active: bool) -> 
     !paused && session_active
 }
 
-
 impl State {
     /// Input arrived: wake idle-off outputs and restart the idle clock. Called for every input
     /// event, so the timer is armed lazily and is not re-inserted per event.
@@ -1400,7 +1399,6 @@ fn owned_by_removed(owner: Option<&str>, live: &[String]) -> bool {
     owner.is_some_and(|name| !live.iter().any(|alive| alive == name))
 }
 
-
 /// Appends one output to the two rows that index each other: `layout_outputs[i]` names the output
 /// whose rect is `pointer_layout[i]`. An output without a mode has no rect, so it joins neither row;
 /// pushing a name alone would shift every later output's index onto the wrong rect.
@@ -1474,7 +1472,6 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     state.refresh_window_outputs();
     presentation_scale::notify_scale_change(state, &before);
 }
-
 
 /// Scanout formats for the primary plane, in the order [`build_output`] tries them.
 ///

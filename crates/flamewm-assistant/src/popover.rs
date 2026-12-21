@@ -111,7 +111,10 @@ mod tests {
         let anchor = [i32::MAX - 1, 10, i32::MAX, 10];
         assert_eq!(origin((1280, 800), (300, 200), anchor), (980, 28));
         assert!(max_height((1280, 800), anchor) >= 240);
-        assert!(is_outside(&press(5.0, 5.0), &[[i32::MAX, i32::MAX, 10, 10]]));
+        assert!(is_outside(
+            &press(5.0, 5.0),
+            &[[i32::MAX, i32::MAX, 10, 10]]
+        ));
     }
 
     #[test]

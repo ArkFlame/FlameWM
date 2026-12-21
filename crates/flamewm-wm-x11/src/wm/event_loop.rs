@@ -184,7 +184,8 @@ where
         let drained = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         wm.commit_super_tap();
         super::ignore_destroyed_window_race(
-            wm.tick_edge_drag(edge_sample, drained.dispatched).map(|_| ()),
+            wm.tick_edge_drag(edge_sample, drained.dispatched)
+                .map(|_| ()),
         )?;
         // After the drain: an effect begun by a drained event (e.g. try_start_open) must cap the wait.
         let wait = wm.transition_wait(wait);

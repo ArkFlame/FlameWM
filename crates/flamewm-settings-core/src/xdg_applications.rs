@@ -908,7 +908,10 @@ pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
         .ok_or_else(|| invalid("config path must name a file"))?
         .to_os_string();
     lock_name.push(".lock");
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
     let file = fs::OpenOptions::new()
@@ -1188,7 +1191,10 @@ mod tests {
         let target = dir.join("entry.desktop");
         let guard = lock_for_update(&target).unwrap();
         let meta = fs::metadata(dir.join("entry.desktop.lock")).unwrap();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o600);
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777,
+            0o600
+        );
         drop(guard);
         assert_eq!(locked_base_text(&target, "fallback").unwrap(), "fallback");
         fs::remove_dir_all(&dir).unwrap();

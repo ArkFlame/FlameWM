@@ -330,7 +330,10 @@ impl FactCache {
         let mut carried = 0;
         for (index, row) in listing.iter_mut().enumerate() {
             // Match the exact OS name: `row.name` is lossy, so a non-UTF-8 change would miss.
-            let changed_name = row.path.file_name().is_some_and(|name| named.contains(name));
+            let changed_name = row
+                .path
+                .file_name()
+                .is_some_and(|name| named.contains(name));
             if window.contains(&index) || changed_name {
                 continue;
             }

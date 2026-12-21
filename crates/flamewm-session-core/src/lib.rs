@@ -498,9 +498,8 @@ fn service_runs(service: &str, daemon: &str) -> bool {
     // Capped: a system service file is a few hundred bytes; a huge one is not read whole.
     const MAX_SERVICE_BYTES: u64 = 256 * 1024;
     let mut text = String::new();
-    let read = std::fs::File::open(service).and_then(|file| {
-        file.take(MAX_SERVICE_BYTES).read_to_string(&mut text)
-    });
+    let read = std::fs::File::open(service)
+        .and_then(|file| file.take(MAX_SERVICE_BYTES).read_to_string(&mut text));
     read.is_ok() && service_text_runs(&text, daemon)
 }
 

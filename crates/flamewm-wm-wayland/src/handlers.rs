@@ -2157,8 +2157,6 @@ fn toplevel_facts(surface: &ToplevelSurface) -> ToplevelFacts {
     })
 }
 
-
-
 impl State {
     /// Whether `serial` may start a client move or resize on `toplevel`: the newest forwarded press
     /// must have carried this serial, focused this surface or a subsurface of it, and neither the

@@ -666,13 +666,12 @@ impl<C: Connection> Wm<'_, C> {
         let structural = (|| -> Result<(), ReplyOrIdError> {
             self.conn.change_save_set(SetMode::INSERT, window)?;
             saved.set(true);
-            self.conn
-                .reparent_window(
-                    window,
-                    frame,
-                    saturate_i16(reparent_x),
-                    saturate_i16(reparent_y),
-                )?;
+            self.conn.reparent_window(
+                window,
+                frame,
+                saturate_i16(reparent_x),
+                saturate_i16(reparent_y),
+            )?;
             reparented.set(true);
             self.conn.change_window_attributes(
                 window,
@@ -1001,10 +1000,18 @@ impl<C: Connection> Wm<'_, C> {
         self.sessions.remove(&window);
         // A pending edge dwell or resize probe for this client must not outlive it: the dwell
         // deadline would wake the loop for a window that no longer exists.
-        if self.edge_drag.as_ref().is_some_and(|pending| pending.client == window) {
+        if self
+            .edge_drag
+            .as_ref()
+            .is_some_and(|pending| pending.client == window)
+        {
             self.edge_drag = None;
         }
-        if self.resize_probe.as_ref().is_some_and(|probe| probe.client == window) {
+        if self
+            .resize_probe
+            .as_ref()
+            .is_some_and(|probe| probe.client == window)
+        {
             self.resize_probe = None;
         }
         let was_active = self.active == Some(window);

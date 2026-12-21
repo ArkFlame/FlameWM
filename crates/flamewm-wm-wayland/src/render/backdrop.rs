@@ -164,7 +164,6 @@ pub(super) fn dmabuf_fourcc_opaque(code: Fourcc) -> Option<bool> {
     }
 }
 
-
 /// A popup's client surface with its declared opaque region ignored. A client may mark its whole
 /// rectangle opaque while its corners are transparent. The renderer then skips redrawing what lies
 /// beneath that rectangle, and the stale framebuffer shows the desktop through the corners. A popup
@@ -760,7 +759,6 @@ fn crop_capture_reference(
     }
     out
 }
-
 
 /// Half- and quarter-size render targets for the GPU downscale, reused while the capture size is unchanged.
 struct ReduceTargets {
@@ -1371,7 +1369,6 @@ fn desktop_consumer_regions(
         );
     }
 }
-
 
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
 /// size, or desktop-layer damage reaches a region a consumer shows. A commit whose damage misses

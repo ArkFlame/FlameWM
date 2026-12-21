@@ -433,15 +433,14 @@ impl MemoryUsage {
 
     #[must_use]
     pub fn percent(self) -> Option<u8> {
-        (self.total_kib > 0)
-            .then(|| {
-                let percent = self
-                    .used_kib()
-                    .saturating_mul(100)
-                    .saturating_add(self.total_kib / 2)
-                    / self.total_kib;
-                percent.min(100) as u8
-            })
+        (self.total_kib > 0).then(|| {
+            let percent = self
+                .used_kib()
+                .saturating_mul(100)
+                .saturating_add(self.total_kib / 2)
+                / self.total_kib;
+            percent.min(100) as u8
+        })
     }
 }
 

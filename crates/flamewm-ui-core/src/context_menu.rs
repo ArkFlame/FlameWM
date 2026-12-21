@@ -511,7 +511,11 @@ mod shared_row_tests {
 
     #[test]
     fn menu_size_saturates_instead_of_overflowing() {
-        let huge = menu_size(&permanent_delete_parts(), i32::MAX, MenuMetrics::canonical());
+        let huge = menu_size(
+            &permanent_delete_parts(),
+            i32::MAX,
+            MenuMetrics::canonical(),
+        );
         assert_eq!(huge.width, i32::MAX);
         assert!(huge.height > 0);
     }

@@ -193,9 +193,17 @@ mod tests {
         let _ = l.set_selected(Some(9));
         assert_eq!(l.scroll(), 7);
         l.set_rows(4);
-        assert_eq!(l.scroll(), 1, "4 rows in a 3-row view scroll to row 1 at most");
+        assert_eq!(
+            l.scroll(),
+            1,
+            "4 rows in a 3-row view scroll to row 1 at most"
+        );
         l.set_visible_rows(8);
-        assert_eq!(l.scroll(), 0, "viewport taller than content shows from row 0");
+        assert_eq!(
+            l.scroll(),
+            0,
+            "viewport taller than content shows from row 0"
+        );
         l.set_rows(0);
         assert_eq!(l.scroll(), 0);
     }

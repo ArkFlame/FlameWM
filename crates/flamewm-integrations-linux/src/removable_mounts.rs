@@ -205,10 +205,7 @@ pub fn mounted_block_devices(mountinfo: &str) -> Vec<(String, PathBuf)> {
         else {
             continue;
         };
-        let entry = (
-            block_name.to_owned(),
-            PathBuf::from(unescape_mount(mount)),
-        );
+        let entry = (block_name.to_owned(), PathBuf::from(unescape_mount(mount)));
         if seen.insert(entry.clone()) {
             out.push(entry);
         }

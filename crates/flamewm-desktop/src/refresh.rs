@@ -863,7 +863,7 @@ mod changed_paths_tests {
     #[test]
     fn empty_watch_burst_is_known_and_not_a_full_recheck() {
         let changed = ChangedPaths::default();
-        assert_eq!(changed.take().map(BTreeSet::len), Some(0));
+        assert_eq!(changed.take().map(|names| names.len()), Some(0));
     }
 
     #[test]
@@ -872,7 +872,7 @@ mod changed_paths_tests {
         changed.note(OsStr::new("a.desktop"));
         let names = changed.take().expect("named burst is known");
         assert!(names.contains(OsStr::new("a.desktop")));
-        assert_eq!(changed.take().map(BTreeSet::len), Some(0));
+        assert_eq!(changed.take().map(|names| names.len()), Some(0));
     }
 
     #[test]
@@ -880,6 +880,6 @@ mod changed_paths_tests {
         let changed = ChangedPaths::default();
         changed.note_overflow();
         assert!(changed.take().is_none());
-        assert_eq!(changed.take().map(BTreeSet::len), Some(0));
+        assert_eq!(changed.take().map(|names| names.len()), Some(0));
     }
 }

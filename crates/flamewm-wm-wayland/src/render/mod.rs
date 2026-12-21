@@ -424,9 +424,6 @@ pub(crate) fn physical_point(x: i32, y: i32, scale: f64) -> Point<i32, Physical>
         .into()
 }
 
-
-
-
 /// A logical corner radius in physical pixels at `scale`; identity at 1.0.
 fn physical_radius(radius: u8, scale: f64) -> u8 {
     (f64::from(radius) * scale).round().min(f64::from(u8::MAX)) as u8
@@ -648,7 +645,6 @@ fn sweep_dead_surface_outputs(full_rebuild: bool, sweep: impl FnOnce()) {
         sweep();
     }
 }
-
 
 /// One managed window's client elements inside a built element list. `start..end` are absolute indices
 /// when recorded; a cached scene stores them relative to the end of its cursor slice (see `relative_run`).
@@ -1101,9 +1097,6 @@ fn debug_check_walk_samplers(recorded: &SceneRuns, element_len: usize) {
     }
 }
 
-
-
-
 /// Appends the frame's scene elements to `out`, so a frame builder keeps one element buffer instead of
 /// allocating a second Vec and copying every element into it on each painted frame.
 pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut Vec<Elem>) {
@@ -1200,7 +1193,6 @@ fn give_scene_buffer(mut buffer: Vec<Elem>) {
     });
 }
 
-
 /// Whether `outer` fully contains `inner`, so every pixel of `inner` has an opaque `outer` pixel
 /// in front of it.
 fn covers(outer: Rectangle<i32, Physical>, inner: Rectangle<i32, Physical>) -> bool {
@@ -1251,8 +1243,6 @@ thread_local! {
     static POPUP_TILE_SCRATCH: RefCell<Vec<Elem>> = const { RefCell::new(Vec::new()) };
 }
 
-
-
 fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangle<i32, Physical>>) {
     for element in elements {
         if occluders.len() >= MAX_OCCLUDERS {
@@ -1278,8 +1268,6 @@ fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangl
         }
     }
 }
-
-
 
 /// [`scene_elements`] appending into `out`, so a frame builder reuses its element buffer. Capture
 /// callers pass their own item lists; the painted frame uses `scene_elements_walk_into`.
@@ -2391,7 +2379,6 @@ pub fn serve_screencopy_frame(
     }
 }
 
-
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -2461,7 +2448,6 @@ impl OcclusionCache {
     }
 }
 
-
 thread_local! {
     static CALLBACK_SCRATCH: RefCell<CallbackScratch> =
         RefCell::new(CallbackScratch::default());
@@ -2481,7 +2467,6 @@ fn push_group<T>(
     });
     group.push(value);
 }
-
 
 fn send_frame_callbacks(state: &State) {
     // Frame callback `done` stamps and smithay's per-surface throttle both need a monotonic clock:

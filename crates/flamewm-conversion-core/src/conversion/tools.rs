@@ -303,9 +303,7 @@ fn unsafe_entry_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     matches!(bytes.first(), Some(b'/' | b'\\'))
         || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
-        || name
-            .split(['/', '\\'])
-            .any(|part| part == "..")
+        || name.split(['/', '\\']).any(|part| part == "..")
 }
 
 /// Byte count from a zip footer such as `4 files, 3 bytes uncompressed, ...`.
@@ -356,7 +354,9 @@ pub(super) fn validate_listing(
             }
         }
         if !matches!(line.as_bytes().first(), Some(b'-' | b'd')) {
-            return Err(format!("archive holds a link or special entry: refused ({line})"));
+            return Err(format!(
+                "archive holds a link or special entry: refused ({line})"
+            ));
         }
         kind_lines += 1;
         if format == ListingFormat::Tar {
@@ -594,21 +594,26 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod listing_tests {
-    use super::{operand, validate_listing, ListingFormat::{Tar, Zip}};
+    use super::{
+        ListingFormat::{Tar, Zip},
+        operand, validate_listing,
+    };
 
     // Real `tar -tvzf` / `tar -tzf` lines (GNU tar 1.35, default escape quoting).
     const TAR_DIR: &str = "drwxrwxr-x linsaftw/linsaftw 0 2026-12-21 04:15 pkg/";
     const TAR_FILE: &str = "-rw-rw-r-- linsaftw/linsaftw 2 2026-12-21 04:15 pkg/readme.txt";
     const TAR_SPACED: &str = "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 pkg/sub/a -> b.txt";
     const TAR_LINK: &str = "lrwxrwxrwx linsaftw/linsaftw 0 2026-12-21 04:15 pkg/link -> /etc";
-    const TAR_HARD: &str = "hrw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/readme.txt link to pkg/hard.txt";
+    const TAR_HARD: &str =
+        "hrw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/readme.txt link to pkg/hard.txt";
     const TAR_FIFO: &str = "prw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/fifo";
 
     // Real `unzip -Z1` / `zipinfo -l` output (Info-ZIP 3.0).
     const ZIP_HEADER: &str = "Archive:  good.zip";
     const ZIP_SIZE: &str = "Zip file size: 625 bytes, number of entries: 4";
     const ZIP_DIR: &str = "drwxrwxr-x  3.0 unx        0 bx        0 stor 26-Dec-21 04:15 pkg/";
-    const ZIP_FILE: &str = "-rw-rw-r--  3.0 unx        2 tx        2 stor 26-Dec-21 04:15 pkg/readme.txt";
+    const ZIP_FILE: &str =
+        "-rw-rw-r--  3.0 unx        2 tx        2 stor 26-Dec-21 04:15 pkg/readme.txt";
     const ZIP_FOOTER: &str = "4 files, 3 bytes uncompressed, 3 bytes compressed:  0.0%";
     const ZIP_LINK: &str = "lrwxrwxrwx  3.0 unx        4 bx        4 stor 26-Dec-21 04:15 pkg/link";
 
@@ -628,14 +633,39 @@ mod listing_tests {
 
     #[test]
     fn real_tar_listing_passes() {
-        assert!(tar(&["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"],
-            &[TAR_DIR, TAR_FILE, TAR_SPACED, "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"]).is_ok());
-        assert!(tar(&["ok/..hidden/file"], &["-rw-r--r-- u/g 1 2026 ok/..hidden/file"]).is_ok());
+        assert!(
+            tar(
+                &["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"],
+                &[
+                    TAR_DIR,
+                    TAR_FILE,
+                    TAR_SPACED,
+                    "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"
+                ]
+            )
+            .is_ok()
+        );
+        assert!(
+            tar(
+                &["ok/..hidden/file"],
+                &["-rw-r--r-- u/g 1 2026 ok/..hidden/file"]
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn unsafe_names_are_refused_for_both_formats() {
-        for name in ["../x", "a/../../x", "/etc/passwd", "..", "..\\x", "a\\..\\x", "C:evil", "\\\\srv\\x"] {
+        for name in [
+            "../x",
+            "a/../../x",
+            "/etc/passwd",
+            "..",
+            "..\\x",
+            "a\\..\\x",
+            "C:evil",
+            "\\\\srv\\x",
+        ] {
             assert!(tar(&[name], &[TAR_FILE]).is_err(), "tar {name}");
             assert!(validate_listing(Zip, name, ZIP_FILE).is_err(), "zip {name}");
         }
@@ -643,16 +673,42 @@ mod listing_tests {
 
     #[test]
     fn tar_links_and_specials_are_refused() {
-        for kind in [TAR_LINK, TAR_HARD, TAR_FIFO, "crw-r--r-- u/g 1, 3 2026-12-21 04:15 dev"] {
+        for kind in [
+            TAR_LINK,
+            TAR_HARD,
+            TAR_FIFO,
+            "crw-r--r-- u/g 1, 3 2026-12-21 04:15 dev",
+        ] {
             assert!(tar(&["x"], &[kind]).is_err(), "{kind}");
         }
     }
 
     #[test]
     fn zip_symlink_and_unknown_lines_are_refused() {
-        assert!(validate_listing(Zip, "pkg/link\n", &format!("{ZIP_HEADER}\n{ZIP_LINK}\n{ZIP_FOOTER}")).is_err());
-        assert!(validate_listing(Zip, "x\n", &format!("{ZIP_HEADER}\n?rw-r--r--  3.0 unx 1 tx\n{ZIP_FOOTER}")).is_err());
-        assert!(validate_listing(Zip, "x\n", &format!("{ZIP_HEADER}\nweird line\n{ZIP_FOOTER}")).is_err());
+        assert!(
+            validate_listing(
+                Zip,
+                "pkg/link\n",
+                &format!("{ZIP_HEADER}\n{ZIP_LINK}\n{ZIP_FOOTER}")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_listing(
+                Zip,
+                "x\n",
+                &format!("{ZIP_HEADER}\n?rw-r--r--  3.0 unx 1 tx\n{ZIP_FOOTER}")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_listing(
+                Zip,
+                "x\n",
+                &format!("{ZIP_HEADER}\nweird line\n{ZIP_FOOTER}")
+            )
+            .is_err()
+        );
     }
 
     #[test]

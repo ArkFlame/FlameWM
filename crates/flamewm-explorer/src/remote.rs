@@ -517,7 +517,6 @@ fn drive(
     }
 }
 
-
 /// Recent remote locations kept in `explorer.toml`.
 pub const RECENT_LIMIT: usize = 8;
 

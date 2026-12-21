@@ -734,7 +734,6 @@ pub fn flatpak_export_application_dirs(user_data_home: Option<&Path>) -> Vec<Pat
         .collect()
 }
 
-
 /// Entries that differ between two catalog snapshots, keyed by desktop id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CatalogDelta {
@@ -1057,7 +1056,6 @@ impl SharedApplicationCatalog {
         self.refresh(dirs, false)
     }
 }
-
 
 /// True when a reader that last fetched the catalog at `seen` must fetch again for `current`.
 #[must_use]

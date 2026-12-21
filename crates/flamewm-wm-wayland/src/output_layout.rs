@@ -305,14 +305,15 @@ pub(crate) fn changes_output(previous: &str, next: &str) -> bool {
 
 fn overlap_area(a: Rect, b: Rect) -> i64 {
     // i64 throughout: an output placed near i32::MAX by a client must not wrap the edge sums.
-    let (ax, ay, bx, by) = (i64::from(a.x), i64::from(a.y), i64::from(b.x), i64::from(b.y));
+    let (ax, ay, bx, by) = (
+        i64::from(a.x),
+        i64::from(a.y),
+        i64::from(b.x),
+        i64::from(b.y),
+    );
     let w = (ax + i64::from(a.w)).min(bx + i64::from(b.w)) - ax.max(bx);
     let h = (ay + i64::from(a.h)).min(by + i64::from(b.h)) - ay.max(by);
-    if w <= 0 || h <= 0 {
-        0
-    } else {
-        w * h
-    }
+    if w <= 0 || h <= 0 { 0 } else { w * h }
 }
 
 /// Pointer position on the layout. A point on any output stays put. A point in a gap or past an

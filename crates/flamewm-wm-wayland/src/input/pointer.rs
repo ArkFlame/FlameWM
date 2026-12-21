@@ -312,7 +312,6 @@ impl MotionConstraint {
     }
 }
 
-
 /// Which part of the scene owns the pixels under the pointer.
 ///
 /// A managed window splits three ways: its client area belongs to the client surface, its
@@ -404,7 +403,6 @@ pub(super) fn grab_detach_due(pointer: (f64, f64), location: (f64, f64)) -> bool
     let (dx, dy) = grab_delta(pointer, location);
     move_activated(dx, dy)
 }
-
 
 /// `(origin, stretch, extent)` of a managed window's client surface, see
 /// [`State::window_surface_frame`].
@@ -1982,16 +1980,6 @@ fn monotonic_msec() -> u32 {
         .into();
     u32::try_from(time.as_millis()).unwrap_or(0)
 }
-
-
-
-
-
-
-
-
-
-
 
 /// Opt-in gate for swallowing the pointer press that wakes dark outputs. `FLAMEWM_SWALLOW_WAKE_BUTTON=1`
 /// turns it on. Read once; default off, so every press is delivered exactly as before.

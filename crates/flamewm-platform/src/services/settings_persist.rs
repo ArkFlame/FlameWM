@@ -140,9 +140,14 @@ impl SettingsWriter {
 
     fn schedule_payload(&self, payload: PersistPayload) {
         if let Some(tx) = &self.tx {
-            let mut scheduled = self.scheduled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut scheduled = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(slot) = scheduled.as_ref() {
-                let mut pending = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut pending = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if pending.is_some() {
                     *pending = Some(payload);
                     return;
@@ -160,7 +165,10 @@ impl SettingsWriter {
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         let sent = {
-            let mut scheduled = self.scheduled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut scheduled = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *scheduled = None;
             tx.send(build(reply_tx))
         };
@@ -239,7 +247,11 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
 
         match command {
             Command::Schedule(slot) => {
-                let Some(payload) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+                let Some(payload) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                else {
                     continue;
                 };
                 // A repeat of the pending state carries no new information. Keeping the original

@@ -468,8 +468,14 @@ mod guarded_open_target_tests {
             guarded_open_target("https://example.org/a").as_deref(),
             Some("https://example.org/a")
         );
-        assert_eq!(guarded_open_target("mailto:a@b").as_deref(), Some("mailto:a@b"));
-        assert_eq!(guarded_open_target("/home/u/x").as_deref(), Some("/home/u/x"));
+        assert_eq!(
+            guarded_open_target("mailto:a@b").as_deref(),
+            Some("mailto:a@b")
+        );
+        assert_eq!(
+            guarded_open_target("/home/u/x").as_deref(),
+            Some("/home/u/x")
+        );
     }
 
     #[test]

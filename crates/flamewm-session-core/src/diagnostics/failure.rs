@@ -138,7 +138,10 @@ pub fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
         if file.metadata()?.uid() != owner {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("refusing to append to log not owned by this user: {}", path.display()),
+                format!(
+                    "refusing to append to log not owned by this user: {}",
+                    path.display()
+                ),
             ));
         }
     }

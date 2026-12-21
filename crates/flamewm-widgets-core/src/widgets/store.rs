@@ -313,7 +313,9 @@ pub fn load(path: &Path) -> FlameResult<WidgetStore> {
         .read_to_string(&mut text)
         .map_err(|error| io_error("read desktop widgets", error))?;
     if text.len() as u64 > MAX_STORE_BYTES {
-        return Err(FlameError::invalid("desktop widgets state file is too large"));
+        return Err(FlameError::invalid(
+            "desktop widgets state file is too large",
+        ));
     }
     parse(&text)
 }

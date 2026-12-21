@@ -64,7 +64,6 @@ pub fn tokenize_exec(exec: &str) -> FlameResult<Vec<String>> {
     Ok(result)
 }
 
-
 pub fn expand_exec(
     exec: &str,
     app: &DesktopApplication,
@@ -126,7 +125,12 @@ pub(super) fn expand_exec_tokens(
                             "list Exec field code must be standalone",
                         ));
                     }
-                    argv.extend(options.uris.iter().map(|uri| guard_uri_arg(uri).into_owned()));
+                    argv.extend(
+                        options
+                            .uris
+                            .iter()
+                            .map(|uri| guard_uri_arg(uri).into_owned()),
+                    );
                 }
                 // Deprecated by the XDG Desktop Entry spec: must be ignored (removed).
                 Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}

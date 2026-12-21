@@ -49,10 +49,7 @@ pub fn store(dir: &Path, key: u64, document: &CompiledDocument) {
         .create_new(true)
         .open(&temp)
         .and_then(|mut file| file.write_all(&bytes));
-    if written
-        .and_then(|()| fs::rename(&temp, &path))
-        .is_err()
-    {
+    if written.and_then(|()| fs::rename(&temp, &path)).is_err() {
         let _ = fs::remove_file(&temp);
         return;
     }
@@ -150,8 +147,15 @@ mod tests {
         let temp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
         std::os::unix::fs::symlink(&victim, &temp).unwrap();
         store(&dir, key, &document(3));
-        assert_eq!(fs::read(&victim).unwrap(), b"keep", "symlink target untouched");
-        assert!(load(&dir, key).is_some(), "entry stored despite the symlink");
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"keep",
+            "symlink target untouched"
+        );
+        assert!(
+            load(&dir, key).is_some(),
+            "entry stored despite the symlink"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

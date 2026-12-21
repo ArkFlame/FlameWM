@@ -1228,7 +1228,8 @@ mod tar_listing_tests {
     const FILE: &str = "-rw-rw-r-- linsaftw/linsaftw 2 2026-12-21 04:15 pkg/readme.txt";
     const SPACED: &str = "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 pkg/sub/a -> b.txt";
     const LINK: &str = "lrwxrwxrwx linsaftw/linsaftw 0 2026-12-21 04:15 pkg/link -> /etc";
-    const HARD: &str = "hrw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/readme.txt link to pkg/hard.txt";
+    const HARD: &str =
+        "hrw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/readme.txt link to pkg/hard.txt";
     const FIFO: &str = "prw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/fifo";
 
     fn check(names: &[&str], kinds: &[&str]) -> bool {
@@ -1237,12 +1238,28 @@ mod tar_listing_tests {
 
     #[test]
     fn real_listing_with_spaces_arrows_and_dot_prefix_passes() {
-        assert!(check(&["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"], &[DIR, FILE, SPACED, "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"]));
+        assert!(check(
+            &["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"],
+            &[
+                DIR,
+                FILE,
+                SPACED,
+                "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"
+            ]
+        ));
     }
 
     #[test]
     fn traversal_absolute_and_drive_names_are_refused() {
-        for name in ["../x", "./../x", "a/../../x", "/etc/passwd", "..", "C:evil", "..\\x"] {
+        for name in [
+            "../x",
+            "./../x",
+            "a/../../x",
+            "/etc/passwd",
+            "..",
+            "C:evil",
+            "..\\x",
+        ] {
             assert!(!check(&[name], &[FILE]), "{name}");
         }
     }

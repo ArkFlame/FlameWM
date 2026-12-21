@@ -415,7 +415,10 @@ mod tests {
         let icon = render_icon(themeable, 8, 8).unwrap();
         assert_eq!(&icon.pixels[centre..centre + 4], [0xf1, 0xf2, 0xf3, 0xff]);
         let document = render(themeable, 8, 8).unwrap();
-        assert_ne!(&document.pixels[centre..centre + 4], [0xf1, 0xf2, 0xf3, 0xff]);
+        assert_ne!(
+            &document.pixels[centre..centre + 4],
+            [0xf1, 0xf2, 0xf3, 0xff]
+        );
     }
 
     #[test]

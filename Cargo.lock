@@ -1121,6 +1121,7 @@ dependencies = [
  "flamewm-applications",
  "flamewm-control-core",
  "flamewm-ui-core",
+ "rustix 1.1.6",
 ]
 
 [[package]]

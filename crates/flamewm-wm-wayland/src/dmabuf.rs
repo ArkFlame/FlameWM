@@ -430,7 +430,6 @@ pub fn publish_surface_feedback(surface: &WlSurface, output_name: Option<&str>) 
     });
 }
 
-
 /// How long a scanout candidate must persist before its preference is announced. Short bursts stay
 /// on composition, so flicker does not churn client feedback.
 const SCANOUT_ENGAGE_HOLD: Duration = Duration::from_millis(500);
@@ -1086,7 +1085,6 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
 }
 
 /// Settles the imports queued while no renderer was reachable from `State` (native backend).
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 #[allow(dead_code)] // Retained for the native-backend settle path; no caller in this build.
 pub fn settle_pending(state: &mut State, renderer: &mut GlowRenderer) {
     for (dmabuf, notifier) in std::mem::take(&mut state.pending_dmabufs) {

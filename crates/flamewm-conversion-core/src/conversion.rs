@@ -154,10 +154,7 @@ pub(super) fn output_with_timeout(
     let mut child = command
         .spawn()
         .map_err(|err| format!("list archive: {err}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("archive listing has no stdout")?;
+    let stdout = child.stdout.take().ok_or("archive listing has no stdout")?;
     let reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut stdout = stdout;
         let mut buffer = Vec::new();

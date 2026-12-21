@@ -154,7 +154,12 @@ pub(crate) fn confirm_rename(
         }
     };
     // Enter on an unchanged name is a cancel, not a failure: close the editor quietly.
-    if rename.source_path.file_name().and_then(|name| name.to_str()) == Some(validated.as_str()) {
+    if rename
+        .source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some(validated.as_str())
+    {
         state.rename = None;
         return sync_document(document, state);
     }

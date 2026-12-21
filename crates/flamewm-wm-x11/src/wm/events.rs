@@ -1532,7 +1532,6 @@ fn plan_net_wm_state(atoms: [Atom; 2], known: &StateAtoms) -> Vec<StateStep> {
     steps
 }
 
-
 /// First client in `topmost_first` that is not `active` and passes `eligible`.
 fn switch_target(
     topmost_first: impl IntoIterator<Item = Window>,
@@ -1550,7 +1549,6 @@ fn typed_cardinal_first(reply: &GetPropertyReply) -> Option<u32> {
         .then(|| reply.value32()?.next())
         .flatten()
 }
-
 
 /// Desktop named by an external `_NET_WM_DESKTOP` / `_NET_CURRENT_DESKTOP` value, filtered
 /// only by the product maximum. Absent and sticky (`0xFFFF_FFFF`) values yield `None`.

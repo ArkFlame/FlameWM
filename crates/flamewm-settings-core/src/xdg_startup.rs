@@ -152,8 +152,8 @@ impl ApplicationSettings {
         if startup_delay(&base) == seconds {
             return Ok(());
         }
-        let text = set_value(&base, "Desktop Entry", DELAY_KEY, &seconds.to_string())
-            .map_err(invalid)?;
+        let text =
+            set_value(&base, "Desktop Entry", DELAY_KEY, &seconds.to_string()).map_err(invalid)?;
         atomic_write(&path, &text)
     }
 }

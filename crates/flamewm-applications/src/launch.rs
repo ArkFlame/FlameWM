@@ -106,10 +106,12 @@ pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> Flame
     let mut command = Command::new(program);
     configure_kde_theme(&mut command, program, None);
     configure_browser_secret(&mut command, program, argv)?;
-    command
-        .args(&argv[1..])
-        .args(&options.extra_args)
-        .args(options.uris.iter().map(|uri| guard_uri_arg(uri).into_owned()));
+    command.args(&argv[1..]).args(&options.extra_args).args(
+        options
+            .uris
+            .iter()
+            .map(|uri| guard_uri_arg(uri).into_owned()),
+    );
     let icon = std::path::Path::new(program)
         .file_name()
         .and_then(|value| value.to_str())

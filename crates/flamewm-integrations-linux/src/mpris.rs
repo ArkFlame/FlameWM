@@ -429,7 +429,9 @@ impl MprisProvider {
         // Expire Properties slots whose replies never came, so they stop counting against the cap.
         let now = Instant::now();
         self.pending_players.retain(|_, pending| {
-            pending.since.is_none_or(|since| now.duration_since(since) < PENDING_PLAYER_TIMEOUT)
+            pending
+                .since
+                .is_none_or(|since| now.duration_since(since) < PENDING_PLAYER_TIMEOUT)
         });
         // `retry_if_due` has no WM caller: the runtime only arms the
         // `next_retry_in` wake and calls this every turn, so an armed offline

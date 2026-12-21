@@ -121,7 +121,10 @@ pub(crate) fn unique_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
 pub(super) fn is_relative_subpath(path: &str) -> bool {
     !path.is_empty()
         && Path::new(path).components().all(|part| {
-            matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
         })
 }
 

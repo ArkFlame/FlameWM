@@ -689,8 +689,6 @@ impl<C: Connection> Wm<'_, C> {
     }
 }
 
-
-
 /// Server `ZPixmap` bytes (BGRX on a little-endian server) to straight RGB triples kept in RGBA
 /// stride so the frame-band ring can index a pixel uniformly.
 fn bgrx_to_rgb(data: &[u8]) -> Vec<u8> {

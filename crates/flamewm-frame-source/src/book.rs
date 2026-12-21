@@ -34,8 +34,16 @@ impl DamageRect {
             y: 0,
             // Saturates instead of wrapping: a size past i32::MAX must not describe a negative rect.
             // `try_from` is not const, so the clamp is written out.
-            width: if width > i32::MAX as u32 { i32::MAX } else { width as i32 },
-            height: if height > i32::MAX as u32 { i32::MAX } else { height as i32 },
+            width: if width > i32::MAX as u32 {
+                i32::MAX
+            } else {
+                width as i32
+            },
+            height: if height > i32::MAX as u32 {
+                i32::MAX
+            } else {
+                height as i32
+            },
         }
     }
 }

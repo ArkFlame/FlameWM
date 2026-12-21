@@ -62,7 +62,6 @@ fn push_foreign_facts(
     sent.clone_from(&*shown);
 }
 
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -91,7 +90,6 @@ const MAX_PENDING_PAINT_ITEMS: usize = 8;
 pub(crate) fn has_paint_queue_room(len: usize) -> bool {
     len < MAX_PENDING_PAINT_ITEMS
 }
-
 
 /// One cached answer to "which managed window owns this surface" (`None` means no managed window).
 /// The model revision and managed-window count make map, unmap, destroy and visibility changes
@@ -409,7 +407,6 @@ pub(crate) fn geometry_configure_skipped(force: bool, has_pending: bool, duplica
 pub(crate) fn needs_flush_after_deadline(pending: bool, done: bool) -> bool {
     pending && done
 }
-
 
 use flamewm_platform::shortcuts::ShortcutRegistry;
 use flamewm_window_core::dock_reserve::{self, ReserveEdge};
@@ -2058,8 +2055,6 @@ fn primary_work_area(
     crate::output_layout::zone_in_layout(output, area)
 }
 
-
-
 /// Client size an X11 window is configured to. Entering fullscreen (`entering`) takes the whole
 /// managed rect so a window that was maximized does not keep its work-area size; once fullscreen, a
 /// client that set its own mode keeps it (the stretch fills the output). A window with no size yet
@@ -2076,7 +2071,6 @@ fn x11_target_size(
         rect
     }
 }
-
 
 /// Work area after the layer zone and the unmanaged struts, then the Dock's reserve. The Dock's
 /// own strut is already in `struts` when it touches its edge, so the same rule X11 applies skips
@@ -2179,10 +2173,6 @@ impl Drop for State {
         }
     }
 }
-
-
-
-
 
 #[cfg(test)]
 mod paint_queue_tests {

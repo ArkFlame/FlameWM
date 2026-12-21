@@ -20,7 +20,6 @@ pub(crate) fn pre_map_frame_extents(decoration: Decoration, floating: [u32; 4]) 
     }
 }
 
-
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn set_wm_state(&self, client: Window, state: u32) -> Result<(), ReplyError> {
         self.conn.change_property32(

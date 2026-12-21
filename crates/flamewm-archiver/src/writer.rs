@@ -351,10 +351,8 @@ mod tar_file_tests {
     /// Writes one tar entry of `declared` bytes from `data` into a temp file and returns the
     /// result together with the archive length.
     fn tar_entry(data: &[u8], declared: u64, tag: &str) -> (Result<()>, u64) {
-        let path = std::env::temp_dir().join(format!(
-            "flamewm-tar-file-{}-{tag}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("flamewm-tar-file-{}-{tag}", std::process::id()));
         let file = File::create(&path).expect("create temp archive");
         let mut tar = tar::Builder::new(Sink::Raw(file));
         let cancel = CancelToken::new();

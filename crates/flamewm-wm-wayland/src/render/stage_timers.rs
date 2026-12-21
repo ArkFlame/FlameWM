@@ -154,9 +154,24 @@ mod tests {
         // 3e18 ns on one stage: `ns * 100` would overflow u64 (wrapping to a garbage share).
         let report = format_report(
             1,
-            &[0, 0, 3_000_000_000_000_000_000, 0, 1_000_000_000_000_000_000, 0, 0, 0, 0, 0, 0],
+            &[
+                0,
+                0,
+                3_000_000_000_000_000_000,
+                0,
+                1_000_000_000_000_000_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         );
-        assert_eq!(report, "frames=1 total_ms=4000000000000 elements=75% draw=25%");
+        assert_eq!(
+            report,
+            "frames=1 total_ms=4000000000000 elements=75% draw=25%"
+        );
     }
 
     #[test]

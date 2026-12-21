@@ -97,8 +97,14 @@ fn bucket_keys(rect: Rect) -> impl Iterator<Item = (i32, i32)> {
     // Saturating like `Rect::right`: a rect near the i32 edge must not wrap into other buckets.
     let x0 = rect.x.saturating_sub(1).div_euclid(RUBBER_BUCKET);
     let y0 = rect.y.saturating_sub(1).div_euclid(RUBBER_BUCKET);
-    let x1 = rect.x.saturating_add(rect.width.max(1)).div_euclid(RUBBER_BUCKET);
-    let y1 = rect.y.saturating_add(rect.height.max(1)).div_euclid(RUBBER_BUCKET);
+    let x1 = rect
+        .x
+        .saturating_add(rect.width.max(1))
+        .div_euclid(RUBBER_BUCKET);
+    let y1 = rect
+        .y
+        .saturating_add(rect.height.max(1))
+        .div_euclid(RUBBER_BUCKET);
     (x0..=x1).flat_map(move |bx| (y0..=y1).map(move |by| (bx, by)))
 }
 
@@ -359,10 +365,8 @@ pub(super) fn sync_selection_visuals(
             // linear `position` scan per changed id made a select-all over a large directory
             // quadratic on the UI thread.
             let positions: std::cell::OnceCell<HashMap<&str, usize>> = std::cell::OnceCell::new();
-            let changes = selection_changes(
-                &projected.selected,
-                state.selection.selected(),
-                |id| {
+            let changes =
+                selection_changes(&projected.selected, state.selection.selected(), |id| {
                     positions
                         .get_or_init(|| {
                             let mut map = HashMap::new();
@@ -373,8 +377,7 @@ pub(super) fn sync_selection_visuals(
                         })
                         .get(id)
                         .copied()
-                },
-            );
+                });
             for (position, id, selected) in changes {
                 if let Some(index) = position {
                     let slot = projection::item_slot_id(index);
