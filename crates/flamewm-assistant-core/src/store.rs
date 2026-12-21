@@ -134,8 +134,12 @@ impl ChatStore {
     /// Opens or creates the store, recovering from a torn tail or a stale index.
     pub fn open_with_cache(dir: &Path, cache_cap: usize) -> Result<Self, AssistantError> {
         // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (Linux value 0o400000, as elsewhere in the workspace).
-        const O_NOFOLLOW: i32 = 0o400_000;
+        // appended through (Linux O_NOFOLLOW, see flamewm-debug for the arch split).
+        const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+            0o100_000
+        } else {
+            0o400_000
+        };
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -217,8 +221,12 @@ impl ChatStore {
         state: MsgState,
     ) -> Result<u64, AssistantError> {
         // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (Linux value 0o400000, as elsewhere in the workspace).
-        const O_NOFOLLOW: i32 = 0o400_000;
+        // appended through (Linux O_NOFOLLOW, see flamewm-debug for the arch split).
+        const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+            0o100_000
+        } else {
+            0o400_000
+        };
         let seq = self.entries.len() as u64;
         let ts_ms = now_ms();
         let mut line = json!({
