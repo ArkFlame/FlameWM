@@ -88,8 +88,9 @@ pub(crate) fn sync_rename_editor(
         .enumerate()
         .find(|(_, item)| item.id == rename.item_id)
     {
-        let (output, cell) = &cells[slot];
-        anchor = grid_for_output(state, output).cell_to_pixel(*cell);
+        if let Some((output, cell)) = cells.get(slot) {
+            anchor = grid_for_output(state, output).cell_to_pixel(*cell);
+        }
         bounds = grid_for_output(state, &item.output).work_area;
     }
     // Value plus OK/Cancel on one row.

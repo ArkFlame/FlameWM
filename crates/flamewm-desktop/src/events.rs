@@ -414,12 +414,14 @@ pub(crate) fn handle_item(
                 .items()
                 .enumerate()
                 .filter(|(_, candidate)| state.selection.selected().contains(&candidate.id))
-                .map(|(slot, candidate)| OriginalItem {
-                    id: candidate.id.clone(),
-                    path: candidate.path.clone(),
-                    output: candidate.output.clone(),
-                    cell: candidate.cell,
-                    drag_cell: projected[slot].1,
+                .filter_map(|(slot, candidate)| {
+                    Some(OriginalItem {
+                        id: candidate.id.clone(),
+                        path: candidate.path.clone(),
+                        output: candidate.output.clone(),
+                        cell: candidate.cell,
+                        drag_cell: projected.get(slot)?.1,
+                    })
                 })
                 .collect();
             state.item_drag = Some(ItemDrag {
