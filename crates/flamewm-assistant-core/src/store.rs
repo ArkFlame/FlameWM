@@ -29,6 +29,30 @@ const INDEX_FILE: &str = "history.idx";
 const STATE_FILE: &str = "state.json";
 const INDEX_RECORD: usize = 28;
 const DEFAULT_CACHE: usize = 120;
+// Linux O_NOFOLLOW, arch-specific (libc `linux_like/linux`): 0o100000 on arm, aarch64 and
+// powerpc64; 0o400000 on x86, x86_64, riscv64, s390x, mips64, sparc64 and loongarch64.
+const O_NOFOLLOW: i32 = if !cfg!(target_os = "linux") {
+    0
+} else if cfg!(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+)) {
+    0o100_000
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64",
+    target_arch = "loongarch64",
+)) {
+    0o400_000
+} else {
+    0
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -134,12 +158,7 @@ impl ChatStore {
     /// Opens or creates the store, recovering from a torn tail or a stale index.
     pub fn open_with_cache(dir: &Path, cache_cap: usize) -> Result<Self, AssistantError> {
         // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (Linux O_NOFOLLOW, see flamewm-debug for the arch split).
-        const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
-            0o100_000
-        } else {
-            0o400_000
-        };
+        // appended through (see the arch-specific O_NOFOLLOW above).
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -221,12 +240,7 @@ impl ChatStore {
         state: MsgState,
     ) -> Result<u64, AssistantError> {
         // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (Linux O_NOFOLLOW, see flamewm-debug for the arch split).
-        const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
-            0o100_000
-        } else {
-            0o400_000
-        };
+        // appended through (see the arch-specific O_NOFOLLOW above).
         let seq = self.entries.len() as u64;
         let ts_ms = now_ms();
         let mut line = json!({
