@@ -134,9 +134,13 @@ pub fn display_modes(
             refresh_millihz: if mode.htotal == 0 || mode.vtotal == 0 {
                 0
             } else {
-                ((u64::from(mode.dot_clock) * 1000)
-                    / u64::from(mode.htotal)
-                    / u64::from(mode.vtotal)) as i32
+                // A hostile server can report a tiny total with a huge clock: saturate, never wrap.
+                i32::try_from(
+                    (u64::from(mode.dot_clock) * 1000)
+                        / u64::from(mode.htotal)
+                        / u64::from(mode.vtotal),
+                )
+                .unwrap_or(i32::MAX)
             },
             preferred: output_modes.first() == Some(&mode.id),
         })
