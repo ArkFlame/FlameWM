@@ -189,6 +189,8 @@ pub fn unescape_mount(text: &str) -> String {
 #[must_use]
 pub fn mounted_block_devices(mountinfo: &str) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
+    // Set lookup keeps the dedupe linear on large tables (many bind mounts, container overlays).
+    let mut seen: BTreeSet<(String, PathBuf)> = BTreeSet::new();
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let Some(separator) = fields.iter().position(|field| *field == "-") else {
@@ -203,12 +205,12 @@ pub fn mounted_block_devices(mountinfo: &str) -> Vec<(String, PathBuf)> {
         else {
             continue;
         };
-        let mount_point = PathBuf::from(unescape_mount(mount));
-        if !out
-            .iter()
-            .any(|(name, existing)| name == block_name && *existing == mount_point)
-        {
-            out.push((block_name.to_owned(), mount_point));
+        let entry = (
+            block_name.to_owned(),
+            PathBuf::from(unescape_mount(mount)),
+        );
+        if seen.insert(entry.clone()) {
+            out.push(entry);
         }
     }
     out
@@ -542,6 +544,18 @@ mod tests {
         let text = "abc-1\n\nbad uuid\n../etc\nabc-1\n  def  \n";
         assert_eq!(parse(text), vec!["abc-1".to_owned(), "def".to_owned()]);
         assert_eq!(parse(&"x".repeat(MAX_UUID_LEN + 1)).len(), 0);
+    }
+
+    #[test]
+    fn mountinfo_unescapes_mount_points_and_dedupes_bind_mounts() {
+        let text = "36 35 8:17 / /mnt/My\\040Disk rw - ext4 /dev/sdb1 rw\n\
+                    37 35 8:17 / /mnt/My\\040Disk rw - ext4 /dev/sdb1 rw\n\
+                    bad line\n\
+                    38 35 0:5 / /x rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            mounted_block_devices(text),
+            vec![("sdb1".to_owned(), PathBuf::from("/mnt/My Disk"))]
+        );
     }
 
     #[test]
