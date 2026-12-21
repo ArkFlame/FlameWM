@@ -292,6 +292,8 @@ impl Screen {
             self.history_free.reclaim(line);
         }
         self.scrollback_bytes = 0;
+        // Erasing the saved lines renumbers every absolute line, as ED 3 and a capped drop do; the counter must say so.
+        self.scrollback_drops = self.scrollback_drops.saturating_add(1);
         self.mark_all();
     }
 

@@ -302,6 +302,17 @@ fn shrinking_grid_obeys_scrollback_cap() {
 }
 
 #[test]
+fn clearing_scrollback_counts_as_a_renumbering_drop() {
+    let mut screen = Screen::new(5, 2, 10);
+    feed(&mut screen, b"a\r\nb\r\nc\r\n");
+    assert!(screen.scrollback_len() > 0);
+    let before = screen.scrollback_drops();
+    screen.clear_scrollback();
+    assert_eq!(screen.scrollback_len(), 0);
+    assert_eq!(screen.scrollback_drops(), before + 1);
+}
+
+#[test]
 fn capped_ring_keeps_two_newest_compressed_lines_and_trims_blank_tails() {
     // Eight columns, but each captured line keeps only its non-blank prefix before packing. A decode of "ccc"
     // rather than "ccc     " proves the blank tail was trimmed and the compact form round-trips through the cap.
