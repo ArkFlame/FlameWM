@@ -666,7 +666,12 @@ impl<C: Connection> Wm<'_, C> {
             self.conn.change_save_set(SetMode::INSERT, window)?;
             saved.set(true);
             self.conn
-                .reparent_window(window, frame, reparent_x as i16, reparent_y as i16)?;
+                .reparent_window(
+                    window,
+                    frame,
+                    saturate_i16(reparent_x),
+                    saturate_i16(reparent_y),
+                )?;
             reparented.set(true);
             self.conn.change_window_attributes(
                 window,
@@ -704,10 +709,10 @@ impl<C: Connection> Wm<'_, C> {
                     COPY_DEPTH_FROM_PARENT,
                     placement.xid,
                     frame,
-                    placement.x as i16,
-                    placement.y as i16,
-                    placement.w.max(1) as u16,
-                    placement.h.max(1) as u16,
+                    saturate_i16(placement.x),
+                    saturate_i16(placement.y),
+                    saturate_u16(placement.w),
+                    saturate_u16(placement.h),
                     0,
                     WindowClass::INPUT_ONLY,
                     0,
@@ -1102,11 +1107,32 @@ fn abandoned_frame_targets(frame: Window, children: &[u32]) -> Vec<Window> {
         .collect()
 }
 
+/// Saturating X11 `i16` coordinate: out-of-range values clamp to the nearest bound.
+fn saturate_i16(value: i32) -> i16 {
+    i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX })
+}
+
+/// Saturating X11 `u16` extent: never zero, clamped to `u16::MAX`.
+fn saturate_u16(value: u32) -> u16 {
+    u16::try_from(value.max(1)).unwrap_or(u16::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         FocusCandidate, WindowKind, abandoned_frame_targets, pick_focus_candidate, resolve_strut,
+        saturate_i16, saturate_u16,
     };
+
+    #[test]
+    fn saturating_x11_geometry_clamps_instead_of_wrapping() {
+        assert_eq!(saturate_i16(-7), -7);
+        assert_eq!(saturate_i16(i32::from(i16::MAX) + 1), i16::MAX);
+        assert_eq!(saturate_i16(i32::MIN), i16::MIN);
+        assert_eq!(saturate_u16(0), 1);
+        assert_eq!(saturate_u16(70_000), u16::MAX);
+        assert_eq!(saturate_u16(640), 640);
+    }
 
     #[test]
     fn focus_candidate_walk_skips_ineligible_and_keeps_mru_order() {
