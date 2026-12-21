@@ -2177,6 +2177,16 @@ impl State {
             props.forget_configure(wid);
             props.forget_fullscreen(wid);
         }
+        // A popup grab rooted on this window can never be dismissed by a key once the window is gone:
+        // end the chain now, as `toplevel_destroyed` does for a native root.
+        if let Some(root) = window.wl_surface()
+            && self
+                .popup_grab
+                .as_ref()
+                .is_some_and(|grab| grab.root == root)
+        {
+            self.dismiss_popup_grab();
+        }
         let unmanaged_index = self
             .unmanaged
             .iter()
@@ -2206,6 +2216,9 @@ impl State {
             if let Some(props) = self.props.as_ref() {
                 forget_indexed_id(&mut props.managed_ids.borrow_mut(), wid, id);
             }
+            // Same end-of-life as `toplevel_destroyed`: a closed owner must not keep a mode lease,
+            // because the focus-loss path below clears `focused` first and never sees it leave.
+            self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Exit);
             self.model.remove(id);
             self.titles.remove(&id);
             if self.grab.is_some_and(
