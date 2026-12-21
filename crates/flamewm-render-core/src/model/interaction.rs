@@ -8,8 +8,8 @@ pub struct ScrollState {
 }
 
 impl ScrollState {
-    /// Clamps each axis into `[0, max]`. NaN offsets or limits count as 0 (f32::clamp would pass
-    /// NaN through); an infinite limit is capped at `f32::MAX` so the offset stays finite.
+    /// Clamps each axis into `[0, max]`. `NaN` offsets or limits count as 0 (`f32::clamp` would pass
+    /// `NaN` through); an infinite limit is capped at `f32::MAX` so the offset stays finite.
     #[must_use]
     pub fn clamped(self, max_x: f32, max_y: f32) -> Self {
         fn axis(offset: f32, max: f32) -> f32 {
