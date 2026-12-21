@@ -1181,11 +1181,6 @@ fn stage_and_move(
     Ok(summary)
 }
 
-/// Removes the destination items this run moved, newest first, restoring the
-/// destination to its pre-move state. `moved` holds only targets that the
-/// precheck proved absent and a rename actually created, so no pre-existing
-/// data can be deleted; each path is drained once, keeping the work bounded by
-/// the number of top-level items.
 /// Moves `src` to `target` without replacing an existing `target`. Files use `hard_link` (fails
 /// atomically with `AlreadyExists`) then unlink, mirroring `publish_no_replace` in
 /// `flamewm-remote-fs/src/client.rs`. Directories have no atomic no-replace rename in std, so they
@@ -1218,6 +1213,11 @@ fn rename_no_replace(src: &Path, target: &Path, is_dir: bool) -> io::Result<()> 
     }
 }
 
+/// Removes the destination items this run moved, newest first, restoring the
+/// destination to its pre-move state. `moved` holds only targets that the
+/// precheck proved absent and a rename actually created, so no pre-existing
+/// data can be deleted; each path is drained once, keeping the work bounded by
+/// the number of top-level items.
 fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>) {
     for (path, is_dir) in moved.drain(..).rev() {
         let _ = if is_dir {

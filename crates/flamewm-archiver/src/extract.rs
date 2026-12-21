@@ -518,7 +518,8 @@ fn extract_one(
             summary.dirs += 1;
         }
         Kind::File => {
-            summary.bytes = summary.bytes.saturating_add(write_file(dest, rel, data, entry.size, entry.mode, rep, state)?);
+            let written = write_file(dest, rel, data, entry.size, entry.mode, rep, state)?;
+            summary.bytes = summary.bytes.saturating_add(written);
             summary.files += 1;
         }
         Kind::Symlink | Kind::Other => summary.skipped += 1,
