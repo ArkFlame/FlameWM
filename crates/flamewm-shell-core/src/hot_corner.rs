@@ -49,7 +49,7 @@ impl CornerDwell {
                 } else {
                     Dwell::Pending {
                         corner,
-                        deadline_ms: since + DWELL_MS,
+                        deadline_ms: since.saturating_add(DWELL_MS),
                     }
                 }
             }
@@ -58,7 +58,7 @@ impl CornerDwell {
                 self.fired = false;
                 Dwell::Pending {
                     corner,
-                    deadline_ms: now_ms + DWELL_MS,
+                    deadline_ms: now_ms.saturating_add(DWELL_MS),
                 }
             }
         }
