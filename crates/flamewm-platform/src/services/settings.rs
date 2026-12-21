@@ -191,8 +191,13 @@ impl SettingsService {
         for change in &transaction.changes {
             apply_change(&mut candidate, &change.key, change.value.as_ref())?;
         }
-        candidate.revision = self.store.current().revision.saturating_add(1);
         candidate.validate()?;
+        // Writing values that are already held changes nothing: keep the revision, the generation
+        // and the file, so no subscriber wakes for a same-value transaction.
+        if candidate == *self.store.current() {
+            return Ok(self.snapshot());
+        }
+        candidate.revision = self.store.current().revision.saturating_add(1);
 
         let changes_shortcuts = transaction_changes_shortcuts(transaction);
         if changes_shortcuts {
