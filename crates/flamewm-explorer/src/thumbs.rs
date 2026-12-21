@@ -56,6 +56,8 @@ pub enum ThumbFormat {
     Raster(ImageSourceFormat),
     /// Scalable vector, rendered straight at the thumbnail size.
     Svg,
+    /// Scalable vector named by a `.desktop` `Icon=`: an icon, so it takes the flame colour scheme.
+    SvgIcon,
     /// Windows icon container, decoded to its largest entry.
     Ico,
     /// `.desktop` launcher: the app icon named by its own `Icon=` metadata.
@@ -200,7 +202,7 @@ pub fn header_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u32
 pub fn probe_dimensions(bytes: &[u8], format: ThumbFormat) -> Option<(u32, u32)> {
     match format {
         ThumbFormat::Raster(format) => header_dimensions(bytes, format),
-        ThumbFormat::Svg => svg::natural_size(bytes).ok(),
+        ThumbFormat::Svg | ThumbFormat::SvgIcon => svg::natural_size(bytes).ok(),
         ThumbFormat::Ico => WrappedImageFormat::Ico.dimensions(bytes),
         ThumbFormat::Desktop => None,
     }
@@ -340,7 +342,7 @@ fn decode_image_at(
             image
         }
         // Vectors render straight at the fitted size: no full-size raster is ever allocated.
-        ThumbFormat::Svg | ThumbFormat::Ico => {
+        ThumbFormat::Svg | ThumbFormat::SvgIcon | ThumbFormat::Ico => {
             let (fit_w, fit_h) = fit_dimensions(width, height, edge);
             let decoded = match format {
                 ThumbFormat::Svg => decode_bytes_at(
@@ -350,6 +352,7 @@ fn decode_image_at(
                     fit_h,
                     ScaleFilter::Area,
                 ),
+                ThumbFormat::SvgIcon => svg::render_icon(bytes, fit_w, fit_h),
                 _ => decode_icon_container_at(
                     bytes,
                     WrappedImageFormat::Ico,
@@ -501,6 +504,10 @@ pub fn render_thumbnail_while(key: &ThumbKey, wanted: &mut impl FnMut() -> bool)
         };
         let Some(icon_format) = thumb_format(&icon).filter(|format| format.is_image()) else {
             return ThumbRender::None;
+        };
+        let icon_format = match icon_format {
+            ThumbFormat::Svg => ThumbFormat::SvgIcon,
+            other => other,
         };
         let Some(file) = open_source(&icon) else {
             return ThumbRender::None;

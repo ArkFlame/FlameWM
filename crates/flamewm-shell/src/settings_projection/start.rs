@@ -104,13 +104,18 @@ pub(super) fn load_start_icon(path: &str) -> Result<RuntimeImage, String> {
         return Ok(cached);
     }
     let bytes = read_capped(file)?;
-    let image = decode_bytes_at(
-        &bytes,
-        format,
-        START_ICON_SIZE,
-        START_ICON_SIZE,
-        ScaleFilter::Area,
-    )?;
+    // A custom Start icon is an icon: SVG takes the themeable-icon scheme, other formats decode as-is.
+    let image = if matches!(format, ImageSourceFormat::Svg) {
+        flamewm_image_core::svg::render_icon(&bytes, START_ICON_SIZE, START_ICON_SIZE)?
+    } else {
+        decode_bytes_at(
+            &bytes,
+            format,
+            START_ICON_SIZE,
+            START_ICON_SIZE,
+            ScaleFilter::Area,
+        )?
+    };
     let image = RuntimeImage {
         source: path.display().to_string(),
         width: image.width,

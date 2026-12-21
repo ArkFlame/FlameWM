@@ -82,6 +82,17 @@ pub fn render_with_color_scheme(
     render_inner(bytes, width, height, Some(scheme))
 }
 
+/// Renders an SVG *icon*: themeable icons (`currentColor` / `ColorScheme-*`) take the
+/// flame default scheme, everything else renders exactly as authored. Documents and
+/// photos must use [`render`], which never recolours.
+pub fn render_icon(bytes: &[u8], width: u32, height: u32) -> Result<RgbaImage, String> {
+    if uses_current_color_scheme(bytes) {
+        render_with_color_scheme(bytes, width, height, &SvgColorScheme::flame_default())
+    } else {
+        render(bytes, width, height)
+    }
+}
+
 fn rgba_css(color: [u8; 4]) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
 }
@@ -395,6 +406,16 @@ mod tests {
         );
         assert!(count_near(&themed, [0xef, 0x40, 0x48], 32) > 200);
         assert!(count_near(&plain, [0x3d, 0xae, 0xe9], 32) > 200);
+    }
+
+    #[test]
+    fn icon_entry_point_recolours_only_themeable_svg() {
+        let themeable = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect class="ColorScheme-Text" width="8" height="8" fill="currentColor"/></svg>"#;
+        let centre = (4 * 8 + 4) * 4;
+        let icon = render_icon(themeable, 8, 8).unwrap();
+        assert_eq!(&icon.pixels[centre..centre + 4], [0xf1, 0xf2, 0xf3, 0xff]);
+        let document = render(themeable, 8, 8).unwrap();
+        assert_ne!(&document.pixels[centre..centre + 4], [0xf1, 0xf2, 0xf3, 0xff]);
     }
 
     #[test]
