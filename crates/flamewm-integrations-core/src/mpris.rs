@@ -74,7 +74,10 @@ impl MprisController {
 
     #[must_use]
     pub fn snapshot(&self) -> MediaSnapshot {
-        let Some(bus) = self.active_bus_name.as_ref() else {
+        // A vanished active player keeps its bus name until the next reconcile(). Treat it as "no
+        // active player" with the current generation, not a generation-0 default.
+        let active = self.active_bus_name.as_ref().and_then(|bus| self.players.get(bus));
+        let Some(player) = active else {
             return MediaSnapshot {
                 availability: if self.players.is_empty() {
                     ServiceAvailability::Unavailable
@@ -84,9 +87,6 @@ impl MprisController {
                 generation: self.generation,
                 ..MediaSnapshot::default()
             };
-        };
-        let Some(player) = self.players.get(bus) else {
-            return MediaSnapshot::default();
         };
         MediaSnapshot {
             availability: ServiceAvailability::Available,
@@ -219,5 +219,17 @@ mod tests {
         assert!(controller.player_vanished("org.mpris.MediaPlayer2.a"));
         let _ = controller.reconcile();
         assert_eq!(controller.snapshot().active_bus_name.len(), 0);
+    }
+
+    #[test]
+    fn snapshot_between_vanish_and_reconcile_keeps_current_generation() {
+        let mut controller = MprisController::default();
+        controller.player_appeared(player("org.mpris.MediaPlayer2.a", PlaybackState::Playing));
+        assert!(controller.reconcile());
+        assert!(controller.player_vanished("org.mpris.MediaPlayer2.a"));
+        let snapshot = controller.snapshot();
+        assert_eq!(snapshot.generation, controller.generation());
+        assert_eq!(snapshot.availability, ServiceAvailability::Unavailable);
+        assert!(snapshot.active_bus_name.is_empty());
     }
 }
