@@ -94,10 +94,11 @@ impl GestureIndex {
 /// Every bucket a rect can touch. The rect is widened by one px on each side so that the
 /// half-open `Rect::intersects` test, including zero-sized edges, never misses a bucket.
 fn bucket_keys(rect: Rect) -> impl Iterator<Item = (i32, i32)> {
-    let x0 = (rect.x - 1).div_euclid(RUBBER_BUCKET);
-    let y0 = (rect.y - 1).div_euclid(RUBBER_BUCKET);
-    let x1 = (rect.x + rect.width.max(1)).div_euclid(RUBBER_BUCKET);
-    let y1 = (rect.y + rect.height.max(1)).div_euclid(RUBBER_BUCKET);
+    // Saturating like `Rect::right`: a rect near the i32 edge must not wrap into other buckets.
+    let x0 = rect.x.saturating_sub(1).div_euclid(RUBBER_BUCKET);
+    let y0 = rect.y.saturating_sub(1).div_euclid(RUBBER_BUCKET);
+    let x1 = rect.x.saturating_add(rect.width.max(1)).div_euclid(RUBBER_BUCKET);
+    let y1 = rect.y.saturating_add(rect.height.max(1)).div_euclid(RUBBER_BUCKET);
     (x0..=x1).flat_map(move |bx| (y0..=y1).map(move |by| (bx, by)))
 }
 
