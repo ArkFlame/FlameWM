@@ -182,6 +182,9 @@ pub enum ShellControl {
         interaction: Option<InteractionContext>,
     },
     CloseStart,
+    /// Outside press reported by the WM (Wayland shell-dismiss). Closes an open Start and latches
+    /// the Start opener; a closed Start ignores it.
+    DismissStartOutside,
     SelectStartCategory {
         category: StartCategory,
         output: Option<flamewm_api::OutputId>,

@@ -104,10 +104,11 @@ impl ShellRuntime {
                     interaction: None,
                 });
             }
-            // The WM saw a press outside the Start surfaces. The same close transaction as an
-            // outside click; idempotent when Start is already closed.
+            // The WM saw a press outside the Start surfaces. Its own control so the apply step can
+            // latch the Start opener: a press on the Start button arrives here before its release
+            // toggles Start, and that release must not reopen the menu this press just closed.
             ControlSignal::TransientDismissRequested => {
-                self.controls.push_back(ShellControl::CloseStart);
+                self.controls.push_back(ShellControl::DismissStartOutside);
             }
             // Same shape as the Start toggle: one queued control per request.
             ControlSignal::ClipboardHistoryRequested => {

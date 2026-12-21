@@ -110,6 +110,9 @@ impl ShellLoop {
         // This path ends the Start session without `end_start_session`.
         self.painted_start_category = None;
         self.reset_closed_start_markers();
+        // Same as `end_start_session`: a dismissed Start must not keep its noted hover, or a
+        // reopen on the same row would be swallowed as a redundant projection.
+        self.start_view.cancel_hover();
     }
 
     /// Single owner of the Start session end. Every Start close path routes
@@ -307,6 +310,17 @@ impl ShellLoop {
                     self.toggle_clipboard(runtime, output, interaction.as_ref())?;
                 }
                 ShellControl::CloseStart | ShellControl::ClosePopovers => {
+                    self.close_transients(runtime)?;
+                }
+                ShellControl::DismissStartOutside => {
+                    // Latch only a Start that this press actually closes: a press with Start
+                    // closed must not swallow the next real Start opener release.
+                    if self.start_open {
+                        self.dismiss_latch = Some(crate::entry::event_router::DismissLatch {
+                            group: "start",
+                            at: Instant::now(),
+                        });
+                    }
                     self.close_transients(runtime)?;
                 }
                 ShellControl::SelectStartCategory {

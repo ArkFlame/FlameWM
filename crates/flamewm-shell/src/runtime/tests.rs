@@ -195,6 +195,19 @@ fn weather_tray_click_dispatches_open_popover() {
     );
 }
 
+// The WM outside-press signal must reach the apply step as its own control: that step latches the
+// Start opener, and a plain `CloseStart` would drop the latch and let the same click reopen Start.
+#[test]
+fn wm_outside_press_signal_maps_to_dismiss_start_control() {
+    let mut runtime = ShellRuntime::default();
+    runtime.mark_signal(&ControlSignal::TransientDismissRequested);
+    let controls: Vec<_> = runtime.drain_controls().collect();
+    assert!(
+        matches!(controls.as_slice(), [ShellControl::DismissStartOutside]),
+        "{controls:?}"
+    );
+}
+
 #[test]
 fn window_snapshot_signal_applies_without_fetch() {
     let mut runtime = ShellRuntime::default();
