@@ -486,6 +486,49 @@ impl ShellLoop {
             )
     }
 
+    /// Shared recovery for a refused or failed panel sync. A failure can leave
+    /// caches keyed by a recycled handle (or a destroyed panel's record), and
+    /// handle-only retention would let a pair absent from `panels_before` inherit
+    /// the old panel's caches and SNI/clock documents on the next successful sync.
+    /// Prune by handle, then invalidate exactly the created pairs; destroy-only
+    /// partial syncs keep the remaining caches untouched.
+    fn recover_refused_panel_sync(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        panels_before: &[(flamewm_ui_x11::SurfaceHandle, flamewm_api::OutputId)],
+        scale_only_start_popup: bool,
+    ) {
+        let live_pairs = self.surfaces.panel_outputs();
+        let live: Vec<_> = live_pairs.iter().map(|(handle, _)| *handle).collect();
+        self.task_icon_caches
+            .retain(|handle, _| live.contains(handle));
+        let created: Vec<_> = live_pairs
+            .iter()
+            .filter(|pair| !panels_before.contains(pair))
+            .map(|(handle, _)| *handle)
+            .collect();
+        if !created.is_empty() {
+            self.clock_text_cache.clear();
+            self.weather_tray_retry.forget_projection();
+            for handle in &created {
+                self.task_icon_caches.remove(handle);
+            }
+            if let Some(tray) = self.tray.as_ref() {
+                tray.borrow().forget_panel_documents();
+            }
+        }
+        // The scale-only preserve assumed the sync lands the new placement; a
+        // refusal or failure leaves the popup at the stale scale, so fall back
+        // to the conservative close.
+        if scale_only_start_popup {
+            if let Err(error) = self.close_transients(runtime) {
+                eprintln!("flamewm-shell: close affected popup failed: {error:?}");
+            }
+            self.end_start_session();
+            self.context_menu = None;
+        }
+    }
+
     pub(crate) fn resync_panel_geometry(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -595,44 +638,7 @@ impl ShellLoop {
             Ok(true) => (),
             Ok(false) => {
                 eprintln!("flamewm-shell: panel context sync refused (missing output/panel)");
-                let live_pairs = self.surfaces.panel_outputs();
-                let live: Vec<_> = live_pairs.iter().map(|(handle, _)| *handle).collect();
-                self.task_icon_caches
-                    .retain(|handle, _| live.contains(handle));
-                // A sync refused after destroying/recreating a panel can
-                // leave a recycled handle whose new (output, handle) pair
-                // is not in `panels_before`. Handle-only retention above
-                // would keep that handle's old tray/task cache, and the
-                // next successful sync would then treat the recycled pair
-                // as pre-existing, so run the success path's created-panel
-                // invalidation (pair-compared) here as well. Destroy-only
-                // partial syncs keep the caches: the pruned entries are
-                // gone and the retained clock text has no document.
-                let created: Vec<_> = live_pairs
-                    .iter()
-                    .filter(|pair| !panels_before.contains(pair))
-                    .map(|(handle, _)| *handle)
-                    .collect();
-                if !created.is_empty() {
-                    self.clock_text_cache.clear();
-                    self.weather_tray_retry.forget_projection();
-                    for handle in &created {
-                        self.task_icon_caches.remove(handle);
-                    }
-                    if let Some(tray) = self.tray.as_ref() {
-                        tray.borrow().forget_panel_documents();
-                    }
-                }
-                // The scale-only preserve above assumed this sync lands
-                // the new placement; a refusal leaves the popup at the
-                // stale scale, so fall back to the conservative close.
-                if scale_only_start_popup {
-                    if let Err(error) = self.close_transients(runtime) {
-                        eprintln!("flamewm-shell: close affected popup failed: {error:?}");
-                    }
-                    self.end_start_session();
-                    self.context_menu = None;
-                }
+                self.recover_refused_panel_sync(runtime, &panels_before, scale_only_start_popup);
                 return false;
             }
             Err(error) => {
@@ -640,44 +646,7 @@ impl ShellLoop {
                     "panel surface sync failed",
                     format_args!("flamewm-shell: panel surface sync failed: {error}"),
                 );
-                // A destroy earlier in the removal loop already dropped its
-                // record before a later destroy failed, so prune the caches
-                // of those panels now instead of waiting for a successful
-                // projection pass that may not run while sync keeps failing.
-                let live_pairs = self.surfaces.panel_outputs();
-                let live: Vec<_> = live_pairs.iter().map(|(handle, _)| *handle).collect();
-                self.task_icon_caches
-                    .retain(|handle, _| live.contains(handle));
-                // As in the `Ok(false)` arm: a pair absent from
-                // `panels_before` was created (or a handle recycled onto a
-                // new output) before the failure, so handle-only retention
-                // would let it inherit the old panel's caches and SNI/clock
-                // documents on the next successful sync. Invalidate exactly
-                // those created panels; destroy-only partial syncs keep the
-                // remaining caches untouched.
-                let created: Vec<_> = live_pairs
-                    .iter()
-                    .filter(|pair| !panels_before.contains(pair))
-                    .map(|(handle, _)| *handle)
-                    .collect();
-                if !created.is_empty() {
-                    self.clock_text_cache.clear();
-                    self.weather_tray_retry.forget_projection();
-                    for handle in &created {
-                        self.task_icon_caches.remove(handle);
-                    }
-                    if let Some(tray) = self.tray.as_ref() {
-                        tray.borrow().forget_panel_documents();
-                    }
-                }
-                // Same stale-scale fallback as the `Ok(false)` arm.
-                if scale_only_start_popup {
-                    if let Err(error) = self.close_transients(runtime) {
-                        eprintln!("flamewm-shell: close affected popup failed: {error:?}");
-                    }
-                    self.end_start_session();
-                    self.context_menu = None;
-                }
+                self.recover_refused_panel_sync(runtime, &panels_before, scale_only_start_popup);
                 return false;
             }
         }
