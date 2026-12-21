@@ -93,17 +93,33 @@ pub enum Conflict {
 /// Identity of the entry an undo entry acts on, taken right after the operation
 /// published it. Undo and redo refuse to act when the path now holds another object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileId { dev: u64, ino: u64, len: u64, mtime: i64, dir: bool }
+pub struct FileId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    dir: bool,
+}
 
 impl FileId {
-    /// Identity of the entry at `path` without following symlinks; `None` when its metadata is unreadable.
-    #[must_use] pub fn of(path: &Path) -> Option<Self> {
+    /// Identity of the entry at `path` without following symlinks; `None` when its metadata
+    /// is unreadable.
+    #[must_use]
+    pub fn of(path: &Path) -> Option<Self> {
         let meta = fs::symlink_metadata(path).ok()?;
-        Some(Self { dev: meta.dev(), ino: meta.ino(), len: meta.len(), mtime: meta.mtime(), dir: meta.is_dir() })
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            dir: meta.is_dir(),
+        })
     }
+
     /// Directories compare by device and inode only: their mtime changes with their contents.
     fn is_same_as(&self, now: &Self) -> bool {
-        self.dev == now.dev && self.ino == now.ino && (self.dir || (self.len == now.len && self.mtime == now.mtime))
+        let same_object = self.dev == now.dev && self.ino == now.ino;
+        same_object && (self.dir || (self.len == now.len && self.mtime == now.mtime))
     }
 }
 
@@ -176,14 +192,21 @@ pub fn undo(entry: &Undo) -> io::Result<()> {
 /// Refuses to act on `path` when it no longer holds the object recorded as `recorded`.
 fn ensure_unchanged(path: &Path, recorded: Option<FileId>) -> io::Result<()> {
     let Some(recorded) = recorded else { return Ok(()) };
-    if FileId::of(path).is_some_and(|now| recorded.is_same_as(&now)) { return Ok(()); }
+    if FileId::of(path).is_some_and(|now| recorded.is_same_as(&now)) {
+        return Ok(());
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    Err(io::Error::other(format!("{name} was changed or removed since the operation; left as it is")))
+    Err(io::Error::other(format!(
+        "{name} was changed or removed since the operation; left as it is"
+    )))
 }
 
 /// Reverse one journal entry. `trash` moves a path to the Trash and returns the restorable entry (used for copies).
 /// Returns the entry to keep on the redo stack, with the identity it now has.
-pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<Undo> {
+pub fn undo_with(
+    entry: &Undo,
+    trash: &mut dyn FnMut(&Path) -> io::Result<Undo>,
+) -> io::Result<Undo> {
     match entry {
         Undo::Moved { from, to, id } => {
             ensure_unchanged(to, *id)?;
@@ -1330,12 +1353,18 @@ mod tests {
             let stored = trash_dir.join(path.file_name().unwrap());
             fs::rename(path, &stored)?;
             let id = FileId::of(&stored);
-            Ok(Undo::Trashed { original: path.to_path_buf(), stored, info: trash_dir.join("info"), id })
+            Ok(Undo::Trashed {
+                original: path.to_path_buf(),
+                stored,
+                info: trash_dir.join("info"),
+                id,
+            })
         };
         let report = transfer_batch_with(std::slice::from_ref(&src), &dest_dir, false, Conflict::KeepBoth,
             &CancellationToken::new(), &mut |_| {});
         let copy = dest_dir.join("src.txt");
-        assert_eq!(report.undo, vec![Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) }]);
+        let copied = Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) };
+        assert_eq!(report.undo, vec![copied]);
 
         let mut journal = Journal::default();
         journal.record(report.undo.clone());
@@ -1349,7 +1378,8 @@ mod tests {
         let next = redo_with(&entry, &mut fake_trash).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"data");
         // The redo copy is a new object, so the entry carries its fresh identity.
-        assert_eq!(next, Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) });
+        let copied = Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) };
+        assert_eq!(next, copied);
         journal.push_undo(next);
         assert_eq!(journal.len(), 1);
         assert!(journal.take_redo().is_none());
@@ -1385,7 +1415,13 @@ mod tests {
         fs::create_dir_all(info.parent().unwrap()).unwrap();
         fs::write(&stored, b"t").unwrap();
         fs::write(&info, b"[Trash Info]").unwrap();
-        undo(&Undo::Trashed { original: original.clone(), stored: stored.clone(), info: info.clone(), id: None }).unwrap();
+        let trashed = Undo::Trashed {
+            original: original.clone(),
+            stored: stored.clone(),
+            info: info.clone(),
+            id: None,
+        };
+        undo(&trashed).unwrap();
         assert_eq!(fs::read(&original).unwrap(), b"t");
         assert!(!stored.exists());
         assert!(!info.exists());
@@ -1403,7 +1439,9 @@ mod tests {
         // Another program puts a different file at the recorded path.
         fs::write(&other, b"replacement, longer").unwrap();
         fs::rename(&other, &to).unwrap();
-        let mut no_trash = |_: &Path| -> io::Result<Undo> { Err(io::Error::other("no trash in test")) };
+        let mut no_trash = |_: &Path| -> io::Result<Undo> {
+            Err(io::Error::other("no trash in test"))
+        };
         assert!(undo_with(&entry, &mut no_trash).is_err());
         assert_eq!(fs::read(&to).unwrap(), b"replacement, longer");
         assert!(!from.exists());
@@ -1417,11 +1455,14 @@ mod tests {
         fs::write(&from, b"data").unwrap();
         fs::rename(&from, &to).unwrap();
         let entry = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&to) };
-        let mut no_trash = |_: &Path| -> io::Result<Undo> { Err(io::Error::other("no trash in test")) };
+        let mut no_trash = |_: &Path| -> io::Result<Undo> {
+            Err(io::Error::other("no trash in test"))
+        };
         let undone = undo_with(&entry, &mut no_trash).unwrap();
         assert_eq!(fs::read(&from).unwrap(), b"data");
         assert!(!to.exists());
-        assert_eq!(undone, Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&from) });
+        let moved_back = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&from) };
+        assert_eq!(undone, moved_back);
         let redone = redo_with(&undone, &mut no_trash).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"data");
         assert_eq!(redone, Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&to) });
