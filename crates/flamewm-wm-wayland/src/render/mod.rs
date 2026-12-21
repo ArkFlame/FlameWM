@@ -209,7 +209,10 @@ fn stable_solid(
                 .collect();
             ordered.sort_unstable_by_key(|(_, stamp)| *stamp);
             for (stamp, (key, _)) in ordered.into_iter().enumerate() {
-                slots.get_mut(&key).expect("slot remains present").last_used = stamp as u64;
+                // Keys were just collected from this map, so the slot is always present.
+                if let Some(slot) = slots.get_mut(&key) {
+                    slot.last_used = stamp as u64;
+                }
             }
             cache.seq = slots.len() as u64;
         }
@@ -238,9 +241,10 @@ fn stable_solid(
             let lru = slots
                 .iter()
                 .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(key, _)| key.clone())
-                .expect("a map past the bound has a slot");
-            slots.remove(&lru);
+                .map(|(key, _)| key.clone());
+            if let Some(lru) = lru {
+                slots.remove(&lru);
+            }
         }
         SolidColorRenderElement::new(id, geometry, commit, color, Kind::Unspecified)
     })
