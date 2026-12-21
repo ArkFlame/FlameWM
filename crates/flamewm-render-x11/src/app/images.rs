@@ -350,21 +350,20 @@ impl X11App {
                 key.width, key.height
             ));
         }
-        let mut cache_bytes = self.images.values().map(|image| image.bytes).sum::<usize>();
-        while self.images.len() >= MAX_IMAGE_CACHE_ENTRIES
-            || cache_bytes.saturating_add(cached.bytes) > MAX_IMAGE_CACHE_BYTES
-        {
-            // Least recently used: smallest stamp. O(n) with n <= MAX_IMAGE_CACHE_ENTRIES.
-            let Some(eviction_key) = self
-                .images
-                .iter()
-                .min_by_key(|(_, image)| image.last_used)
-                .map(|(key, _)| *key)
-            else {
-                break;
-            };
+        let entries: Vec<(ImageCacheKey, u64, usize)> = self
+            .images
+            .iter()
+            .map(|(key, image)| (*key, image.last_used, image.bytes))
+            .collect();
+        let mut cache_bytes = entries.iter().map(|entry| entry.2).sum::<usize>();
+        for eviction_key in lru_eviction_plan(
+            &entries,
+            MAX_IMAGE_CACHE_ENTRIES,
+            MAX_IMAGE_CACHE_BYTES,
+            cached.bytes,
+        ) {
             let Some(evicted) = self.images.remove(&eviction_key) else {
-                break;
+                continue;
             };
             cache_bytes = cache_bytes.saturating_sub(evicted.bytes);
             let display = self.display;
@@ -707,9 +706,64 @@ impl X11App {
     }
 }
 
+/// Pure LRU bookkeeping behind `insert_cached_image`, free of X resources. `entries` holds
+/// `(key, last_used, bytes)` for every resident image. Returns the keys to evict, least recently
+/// used first, until the count is below `max_entries` and `incoming_bytes` fits in `max_bytes`.
+/// The incoming entry is not part of `entries`, so it can never be returned.
+fn lru_eviction_plan<K: Copy>(
+    entries: &[(K, u64, usize)],
+    max_entries: usize,
+    max_bytes: usize,
+    incoming_bytes: usize,
+) -> Vec<K> {
+    let mut by_age = entries.to_vec();
+    by_age.sort_by_key(|entry| entry.1);
+    let mut count = entries.len();
+    let mut bytes = entries.iter().map(|entry| entry.2).sum::<usize>();
+    let mut evict = Vec::new();
+    for (key, _, entry_bytes) in by_age {
+        if count < max_entries && bytes.saturating_add(incoming_bytes) <= max_bytes {
+            break;
+        }
+        evict.push(key);
+        count -= 1;
+        bytes = bytes.saturating_sub(entry_bytes);
+    }
+    evict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lru_plan_evicts_oldest_first_until_count_cap_holds() {
+        let entries = [(1u32, 40u64, 1usize), (2, 10, 1), (3, 30, 1), (4, 20, 1)];
+        // Cap 2 with incoming entry: count must drop below 2, so three evictions in age order.
+        assert_eq!(lru_eviction_plan(&entries, 2, usize::MAX, 1), vec![2, 4, 3]);
+        // Cap 4: count 4 is not below 4, so exactly the single oldest entry goes.
+        assert_eq!(lru_eviction_plan(&entries, 4, usize::MAX, 1), vec![2]);
+    }
+
+    #[test]
+    fn lru_plan_evicts_until_incoming_bytes_fit_budget() {
+        let entries = [(1u32, 1u64, 40usize), (2, 2, 40), (3, 3, 40)];
+        // 120 + 50 > 100 evicts key 1 (80 + 50 > 100 still), then key 2 (40 + 50 fits).
+        assert_eq!(lru_eviction_plan(&entries, 10, 100, 50), vec![1, 2]);
+        // Already fitting: nothing is evicted.
+        assert_eq!(lru_eviction_plan(&entries, 10, 200, 50), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn lru_plan_never_evicts_incoming_entry_even_when_it_alone_exceeds_budget() {
+        let entries = [(1u32, 5u64, 10usize), (2, 6, 10)];
+        let incoming_key = 9u32;
+        // Incoming 150 cannot fit a 100-byte budget even when empty: every resident goes,
+        // and the incoming key (absent from `entries`) is never selected.
+        let evicted = lru_eviction_plan(&entries, 10, 100, 150);
+        assert_eq!(evicted, vec![1, 2]);
+        assert!(!evicted.contains(&incoming_key));
+    }
 
     #[test]
     fn cache_budget_admits_one_4k_rgba_surface_and_stays_bounded() {
