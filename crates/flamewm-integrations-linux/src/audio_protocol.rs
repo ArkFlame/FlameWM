@@ -96,6 +96,9 @@ fn protocol_error(message: impl Into<String>) -> FlameError {
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Cap on endpoints in one snapshot block; a larger block is a protocol failure.
 pub(crate) const MAX_ENDPOINTS: usize = 256;
+/// Escaped-byte budget for one free-text field (sink, endpoint name/description), so a long
+/// name is cut on the encode side instead of making the decoder reject the whole snapshot.
+const MAX_TEXT_FIELD_BYTES: usize = MAX_LINE_BYTES / 4;
 /// Cap on streams in one snapshot block; a larger block is a protocol failure.
 pub(crate) const MAX_STREAMS: usize = 512;
 
@@ -172,7 +175,7 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
         snapshot.server_generation,
         snapshot.volume_percent,
         u8::from(snapshot.muted),
-        escape(&snapshot.sink_name)
+        escape_capped(&snapshot.sink_name, MAX_TEXT_FIELD_BYTES)
     );
     for endpoint in snapshot.endpoints.iter().take(MAX_ENDPOINTS) {
         let _ = writeln!(
@@ -183,8 +186,8 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
             endpoint.volume_percent,
             u8::from(endpoint.muted),
             u8::from(endpoint.is_default),
-            escape(&endpoint.name),
-            escape(&endpoint.description)
+            escape_capped(&endpoint.name, MAX_TEXT_FIELD_BYTES),
+            escape_capped(&endpoint.description, MAX_TEXT_FIELD_BYTES)
         );
     }
     // Producer and decoder must agree: stop at the decoder's stream cap and a byte budget below
@@ -346,6 +349,28 @@ pub fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// Escaped length of one character, as [`escape`] writes it.
+fn escaped_len(ch: char) -> usize {
+    match ch {
+        '\\' | ' ' | '\n' | '\r' | '\t' => 2,
+        other => other.len_utf8(),
+    }
+}
+
+/// [`escape`] of the longest prefix whose escaped form fits in `budget` bytes. The cut lands on
+/// a character boundary, so the result is still valid escaped text.
+fn escape_capped(text: &str, budget: usize) -> String {
+    let mut used = 0;
+    let end = text
+        .char_indices()
+        .find(|&(_, ch)| {
+            used += escaped_len(ch);
+            used > budget
+        })
+        .map_or(text.len(), |(index, _)| index);
+    escape(&text[..end])
 }
 
 /// Reverse [`escape`].
@@ -516,6 +541,25 @@ mod tests {
             decoded = decoder.push_line(line).expect("capped snapshot decodes");
         }
         assert_eq!(decoded.expect("end line").endpoints.len(), MAX_ENDPOINTS);
+    }
+
+    #[test]
+    fn encoder_cuts_oversized_text_fields_to_line_limit() {
+        let mut snapshot = sample_snapshot();
+        snapshot.sink_name = "s".repeat(MAX_LINE_BYTES * 2);
+        snapshot.endpoints[0].name = "é ".repeat(MAX_LINE_BYTES);
+        snapshot.endpoints[0].description = "d".repeat(MAX_LINE_BYTES * 2);
+        let encoded = encode_snapshot(&snapshot);
+        let mut decoder = SnapshotDecoder::default();
+        let mut decoded = None;
+        for line in encoded.lines() {
+            assert!(line.len() <= MAX_LINE_BYTES, "line exceeds decoder bound");
+            decoded = decoder.push_line(line).expect("capped snapshot decodes");
+        }
+        let decoded = decoded.expect("end line");
+        assert!(decoded.sink_name.len() <= MAX_TEXT_FIELD_BYTES);
+        assert!(decoded.endpoints[0].name.starts_with("é "));
+        assert!(decoded.endpoints[0].name.len() <= MAX_TEXT_FIELD_BYTES);
     }
 
     #[test]

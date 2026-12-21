@@ -86,7 +86,11 @@ impl IconThemeIndex {
 
     /// Reads only the `Inherits` list of the `[Icon Theme]` section, without
     /// building the per-directory tables of [`IconThemeIndex::parse`].
-    pub(super) fn parse_inherits(name: &str, mut reader: impl std::io::BufRead) -> Option<Self> {
+    /// The reader is capped internally, so a hostile file with one endless line cannot grow
+    /// `line` without bound.
+    pub(super) fn parse_inherits(name: &str, reader: impl std::io::Read) -> Option<Self> {
+        let capped = std::io::Read::take(reader, flamewm_api::safe_config::MAX_CONFIG_BYTES);
+        let mut reader = std::io::BufReader::new(capped);
         let mut line = String::new();
         let mut section = String::new();
         let mut inherits = None;

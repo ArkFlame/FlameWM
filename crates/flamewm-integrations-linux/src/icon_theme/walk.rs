@@ -165,9 +165,8 @@ pub(super) fn read_theme_inherits(roots: &[PathBuf], theme: &str) -> Option<Icon
         };
         #[cfg(test)]
         INDEX_THEME_READS.with(|c| c.set(c.get() + 1));
-        // Same cap as `read_theme_index`: also bounds a single endless line.
-        let capped = std::io::Read::take(file, flamewm_api::safe_config::MAX_CONFIG_BYTES);
-        IconThemeIndex::parse_inherits(theme, std::io::BufReader::new(capped))
+        // `parse_inherits` caps the reader itself, including a single endless line.
+        IconThemeIndex::parse_inherits(theme, file)
     })
 }
 
