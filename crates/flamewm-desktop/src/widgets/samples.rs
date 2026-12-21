@@ -294,4 +294,11 @@ mod generation_tests {
         samples.commit();
         assert_ne!(samples.generation, before);
     }
+
+    #[test]
+    fn huge_counter_rates_scale_without_overflow() {
+        // A counter jump near u64::MAX must keep the peak at 100 and never wrap.
+        let history = VecDeque::from([u64::MAX, 1]);
+        assert_eq!(scale_rates(&history), VecDeque::from([100u8, 0]));
+    }
 }
