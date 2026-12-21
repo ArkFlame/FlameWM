@@ -655,27 +655,6 @@ fn shared_icon_downscaled(name: &str, side: u32) -> Option<IconRaster> {
     })
 }
 
-#[cfg(test)]
-mod downscale_tests {
-    use super::downscale_rgba8_box;
-
-    #[test]
-    fn box_downscale_averages_premultiplied_colour_and_alpha() {
-        // Red and blue opaque, two transparent pixels: colour comes only from the opaque pair.
-        let src = [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
-        let out = downscale_rgba8_box(&src, 2, 2, 1, 1).expect("downscale");
-        assert_eq!(out, vec![128, 0, 128, 128]);
-    }
-
-    #[test]
-    fn box_downscale_refuses_upscale_and_bad_buffers() {
-        let src = [0u8; 16];
-        assert!(downscale_rgba8_box(&src, 2, 2, 2, 2).is_none());
-        assert!(downscale_rgba8_box(&src, 2, 2, 4, 1).is_none());
-        assert!(downscale_rgba8_box(&src[..8], 2, 2, 1, 1).is_none());
-    }
-}
-
 fn matches_icon_result(
     target: IconTarget,
     name: &str,
@@ -989,5 +968,26 @@ mod tests {
         assert_eq!(due, Some(t0 + POLL_STILL));
         // Recomputing from the same last_poll keeps the original instant.
         assert_eq!(poll_deadline(Some(t0), POLL_STILL), due);
+    }
+}
+
+#[cfg(test)]
+mod downscale_tests {
+    use super::downscale_rgba8_box;
+
+    #[test]
+    fn box_downscale_averages_premultiplied_colour_and_alpha() {
+        // Red and blue opaque, two transparent pixels: colour comes only from the opaque pair.
+        let src = [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+        let out = downscale_rgba8_box(&src, 2, 2, 1, 1).expect("downscale");
+        assert_eq!(out, vec![128, 0, 128, 128]);
+    }
+
+    #[test]
+    fn box_downscale_refuses_upscale_and_bad_buffers() {
+        let src = [0u8; 16];
+        assert!(downscale_rgba8_box(&src, 2, 2, 2, 2).is_none());
+        assert!(downscale_rgba8_box(&src, 2, 2, 4, 1).is_none());
+        assert!(downscale_rgba8_box(&src[..8], 2, 2, 1, 1).is_none());
     }
 }

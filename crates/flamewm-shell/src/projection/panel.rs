@@ -1105,124 +1105,6 @@ pub(crate) fn project_task_overflow(
     document.text_ref("task-overflow-label", overflow_label(overflow, &mut buffer))
 }
 
-#[cfg(test)]
-mod task_overflow_tests {
-    use super::*;
-
-    fn app(id: &str, name: &str) -> flamewm_api::applications::DesktopApplication {
-        flamewm_api::applications::DesktopApplication {
-            id: flamewm_api::DesktopAppId::new(id),
-            name: name.to_owned(),
-            generic_name: String::new(),
-            comment: String::new(),
-            startup_wm_class: String::new(),
-            argv: Vec::new(),
-            keywords: Vec::new(),
-            icon_name: String::new(),
-            categories: Vec::new(),
-        }
-    }
-
-    fn state(app_id: &str) -> flamewm_shell_core::TaskVisualState {
-        flamewm_shell_core::TaskVisualState {
-            id: flamewm_api::TaskEntryId::new(format!("win:{app_id}")),
-            app_id: flamewm_api::DesktopAppId::new(app_id),
-            window: None,
-            icon_name: String::new(),
-            running: true,
-            focused: false,
-            minimized: false,
-            unresponsive: false,
-            attention: false,
-        }
-    }
-
-    #[test]
-    fn label_index_resolves_names_and_keeps_the_first_duplicate() {
-        let snapshot = ShellSnapshot {
-            applications: vec![
-                app("org.example.editor", "Editor"),
-                app("org.example.blank", ""),
-                app("org.example.dup", "First"),
-                app("org.example.dup", "Second"),
-            ],
-            ..ShellSnapshot::default()
-        };
-        let index = app_name_index(&snapshot);
-        assert_eq!(
-            task_label_from_index(&index, &state("org.example.editor")),
-            "Editor"
-        );
-        assert_eq!(
-            task_label_from_index(&index, &state("org.example.blank")),
-            "org.example.blank"
-        );
-        assert_eq!(
-            task_label_from_index(&index, &state("org.example.dup")),
-            "First"
-        );
-        assert_eq!(
-            task_label_from_index(&index, &state("org.example.missing")),
-            "org.example.missing"
-        );
-        assert_eq!(
-            task_label(&snapshot, &state("org.example.editor")),
-            "Editor"
-        );
-    }
-
-    #[test]
-    fn overflow_label_is_cached_and_stable() {
-        let mut buffer = [0u8; 24];
-        assert_eq!(overflow_label(0, &mut buffer), "+0");
-        assert_eq!(overflow_label(9, &mut buffer), "+9");
-        assert_eq!(overflow_label(32, &mut buffer), "+32");
-        assert_eq!(overflow_label(65, &mut buffer), "+65");
-        let first = overflow_label(12, &mut buffer).as_ptr();
-        let second = overflow_label(12, &mut buffer).as_ptr();
-        assert_eq!(first, second, "cached count keeps one label buffer");
-    }
-
-    #[test]
-    fn split_keeps_all_slots_and_counts_the_rest() {
-        // Stale literal 8 replaced: TASK_SLOT_COUNT is 24 now (shared slot table).
-        assert_eq!(
-            task_slot_split(TASK_SLOT_COUNT, true, TASK_CELL_CAPACITY_MAX),
-            (TASK_SLOT_COUNT, 0)
-        );
-        assert_eq!(
-            task_slot_split(TASK_SLOT_COUNT + 3, true, TASK_CELL_CAPACITY_MAX),
-            (TASK_SLOT_COUNT, 3)
-        );
-        assert_eq!(
-            task_slot_split(TASK_SLOT_COUNT + 3, false, TASK_CELL_CAPACITY_MAX),
-            (0, 0)
-        );
-    }
-
-    #[test]
-    fn narrow_bar_gives_the_last_cell_to_the_overflow_count() {
-        assert_eq!(task_slot_split(5, true, 3), (2, 3));
-        assert_eq!(task_slot_split(2, true, 3), (2, 0));
-        assert_eq!(task_slot_split(4, true, 0), (0, 4));
-    }
-
-    #[test]
-    fn capacity_is_bar_length_minus_chrome_in_css_px() {
-        let _guard = taskbar_scale::test_lock();
-        taskbar_scale::set_factor(1.0);
-        let chrome = TASK_CHROME_RESERVED_PX as i32;
-        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3, 100), 3);
-        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3 - 1, 100), 2);
-        assert_eq!(
-            task_slot_capacity_for_length(4000, 100),
-            TASK_CELL_CAPACITY_MAX
-        );
-        // A 200% shell scale halves the CSS length of the same device bar.
-        assert_eq!(task_slot_capacity_for_length(2 * (chrome + 42 * 3), 200), 3);
-        assert_eq!(task_slot_capacity_for_length(0, 100), 0);
-    }
-}
 
 /// `#task-slots` covers exactly the window buttons that render, so a separate-mode capsule hugs
 /// them and the bar reflows; zero buttons leave no area behind for an empty capsule.
@@ -1890,3 +1772,122 @@ pub fn brightness_step_action(
 mod record_tests;
 #[cfg(test)]
 mod template_tests;
+
+#[cfg(test)]
+mod task_overflow_tests {
+    use super::*;
+
+    fn app(id: &str, name: &str) -> flamewm_api::applications::DesktopApplication {
+        flamewm_api::applications::DesktopApplication {
+            id: flamewm_api::DesktopAppId::new(id),
+            name: name.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            startup_wm_class: String::new(),
+            argv: Vec::new(),
+            keywords: Vec::new(),
+            icon_name: String::new(),
+            categories: Vec::new(),
+        }
+    }
+
+    fn state(app_id: &str) -> flamewm_shell_core::TaskVisualState {
+        flamewm_shell_core::TaskVisualState {
+            id: flamewm_api::TaskEntryId::new(format!("win:{app_id}")),
+            app_id: flamewm_api::DesktopAppId::new(app_id),
+            window: None,
+            icon_name: String::new(),
+            running: true,
+            focused: false,
+            minimized: false,
+            unresponsive: false,
+            attention: false,
+        }
+    }
+
+    #[test]
+    fn label_index_resolves_names_and_keeps_the_first_duplicate() {
+        let snapshot = ShellSnapshot {
+            applications: vec![
+                app("org.example.editor", "Editor"),
+                app("org.example.blank", ""),
+                app("org.example.dup", "First"),
+                app("org.example.dup", "Second"),
+            ],
+            ..ShellSnapshot::default()
+        };
+        let index = app_name_index(&snapshot);
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.editor")),
+            "Editor"
+        );
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.blank")),
+            "org.example.blank"
+        );
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.dup")),
+            "First"
+        );
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.missing")),
+            "org.example.missing"
+        );
+        assert_eq!(
+            task_label(&snapshot, &state("org.example.editor")),
+            "Editor"
+        );
+    }
+
+    #[test]
+    fn overflow_label_is_cached_and_stable() {
+        let mut buffer = [0u8; 24];
+        assert_eq!(overflow_label(0, &mut buffer), "+0");
+        assert_eq!(overflow_label(9, &mut buffer), "+9");
+        assert_eq!(overflow_label(32, &mut buffer), "+32");
+        assert_eq!(overflow_label(65, &mut buffer), "+65");
+        let first = overflow_label(12, &mut buffer).as_ptr();
+        let second = overflow_label(12, &mut buffer).as_ptr();
+        assert_eq!(first, second, "cached count keeps one label buffer");
+    }
+
+    #[test]
+    fn split_keeps_all_slots_and_counts_the_rest() {
+        // Stale literal 8 replaced: TASK_SLOT_COUNT is 24 now (shared slot table).
+        assert_eq!(
+            task_slot_split(TASK_SLOT_COUNT, true, TASK_CELL_CAPACITY_MAX),
+            (TASK_SLOT_COUNT, 0)
+        );
+        assert_eq!(
+            task_slot_split(TASK_SLOT_COUNT + 3, true, TASK_CELL_CAPACITY_MAX),
+            (TASK_SLOT_COUNT, 3)
+        );
+        assert_eq!(
+            task_slot_split(TASK_SLOT_COUNT + 3, false, TASK_CELL_CAPACITY_MAX),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn narrow_bar_gives_the_last_cell_to_the_overflow_count() {
+        assert_eq!(task_slot_split(5, true, 3), (2, 3));
+        assert_eq!(task_slot_split(2, true, 3), (2, 0));
+        assert_eq!(task_slot_split(4, true, 0), (0, 4));
+    }
+
+    #[test]
+    fn capacity_is_bar_length_minus_chrome_in_css_px() {
+        let _guard = taskbar_scale::test_lock();
+        taskbar_scale::set_factor(1.0);
+        let chrome = TASK_CHROME_RESERVED_PX as i32;
+        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3, 100), 3);
+        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3 - 1, 100), 2);
+        assert_eq!(
+            task_slot_capacity_for_length(4000, 100),
+            TASK_CELL_CAPACITY_MAX
+        );
+        // A 200% shell scale halves the CSS length of the same device bar.
+        assert_eq!(task_slot_capacity_for_length(2 * (chrome + 42 * 3), 200), 3);
+        assert_eq!(task_slot_capacity_for_length(0, 100), 0);
+    }
+}

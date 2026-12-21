@@ -370,114 +370,7 @@ fn dock_icon_node_id(index: usize) -> std::borrow::Cow<'static, str> {
     }
 }
 
-#[cfg(test)]
-mod dock_icon_node_id_tests {
-    use super::{catalog_idle_stale, dock_icon_node_id};
 
-    #[test]
-    fn icon_ids_match_the_slot_format_for_table_and_overflow() {
-        assert_eq!(dock_icon_node_id(0), "dock-slot-1-icon");
-        assert_eq!(dock_icon_node_id(31), "dock-slot-32-icon");
-        assert_eq!(dock_icon_node_id(32), "dock-slot-33-icon");
-    }
-
-    #[test]
-    fn unchanged_catalog_revision_skips_the_fetch() {
-        // Same revision as the snapshot the dock was built from: no refetch, not stale.
-        assert_eq!(
-            catalog_idle_stale(true, Some(4), true, Some(4)),
-            Some(false)
-        );
-        // Revision moved: the caller must fetch and compare.
-        assert_eq!(catalog_idle_stale(true, Some(4), true, Some(5)), None);
-        // Never built from a catalog yet: must fetch.
-        assert_eq!(catalog_idle_stale(false, None, true, Some(0)), None);
-        // Catalog became unready while the dock still holds a snapshot: stale, no fetch needed.
-        assert_eq!(catalog_idle_stale(true, Some(4), false, None), Some(true));
-        assert_eq!(catalog_idle_stale(false, None, false, None), Some(false));
-    }
-}
-
-#[cfg(test)]
-mod dock_layout_key_tests {
-    use super::{autohide_key, DockLayoutKey};
-    use flamewm_shell_core::autohide::AutoHide;
-    use std::time::{Duration, Instant};
-
-    fn key() -> DockLayoutKey {
-        DockLayoutKey {
-            settings: (7, true),
-            catalog: Some(3),
-            output: (0, 0, 1920, 1080, 100),
-            autohide: (0, false),
-        }
-    }
-
-    #[test]
-    fn identical_inputs_share_one_key() {
-        let first = key();
-        let second = key();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn every_input_changes_the_key() {
-        let base = key();
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                settings: (8, true),
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                catalog: Some(4),
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                catalog: None,
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                output: (0, 0, 1920, 1080, 125),
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                output: (0, 0, 2560, 1080, 100),
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                autohide: (1, false),
-                ..base
-            }
-        );
-    }
-
-    #[test]
-    fn autohide_state_changes_once_the_slide_moves() {
-        let t0 = Instant::now();
-        let shown = AutoHide::new(true, t0);
-        let mut hidden = shown;
-        hidden.step(t0 + Duration::from_secs(3600));
-        assert!(hidden.is_hidden());
-        assert_eq!(autohide_key(Some(shown)), (0.0_f32.to_bits(), false));
-        assert_ne!(autohide_key(Some(shown)), autohide_key(Some(hidden)));
-    }
-}
 
 /// Writes `aria-label` on `dock-slot-N` (1-based) for each slot label, in slot order.
 pub(crate) fn set_slot_labels(
@@ -2236,5 +2129,114 @@ mod backdrop_motion_tests {
         assert!(!cache.needs_recompose(key(during, 80, 50)));
         assert!(cache.needs_recompose(key(during, 60, 50)));
         assert!(cache.needs_recompose(key(during, 80, 70)));
+    }
+}
+
+#[cfg(test)]
+mod dock_icon_node_id_tests {
+    use super::{catalog_idle_stale, dock_icon_node_id};
+
+    #[test]
+    fn icon_ids_match_the_slot_format_for_table_and_overflow() {
+        assert_eq!(dock_icon_node_id(0), "dock-slot-1-icon");
+        assert_eq!(dock_icon_node_id(31), "dock-slot-32-icon");
+        assert_eq!(dock_icon_node_id(32), "dock-slot-33-icon");
+    }
+
+    #[test]
+    fn unchanged_catalog_revision_skips_the_fetch() {
+        // Same revision as the snapshot the dock was built from: no refetch, not stale.
+        assert_eq!(
+            catalog_idle_stale(true, Some(4), true, Some(4)),
+            Some(false)
+        );
+        // Revision moved: the caller must fetch and compare.
+        assert_eq!(catalog_idle_stale(true, Some(4), true, Some(5)), None);
+        // Never built from a catalog yet: must fetch.
+        assert_eq!(catalog_idle_stale(false, None, true, Some(0)), None);
+        // Catalog became unready while the dock still holds a snapshot: stale, no fetch needed.
+        assert_eq!(catalog_idle_stale(true, Some(4), false, None), Some(true));
+        assert_eq!(catalog_idle_stale(false, None, false, None), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod dock_layout_key_tests {
+    use super::{autohide_key, DockLayoutKey};
+    use flamewm_shell_core::autohide::AutoHide;
+    use std::time::{Duration, Instant};
+
+    fn key() -> DockLayoutKey {
+        DockLayoutKey {
+            settings: (7, true),
+            catalog: Some(3),
+            output: (0, 0, 1920, 1080, 100),
+            autohide: (0, false),
+        }
+    }
+
+    #[test]
+    fn identical_inputs_share_one_key() {
+        let first = key();
+        let second = key();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn every_input_changes_the_key() {
+        let base = key();
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                settings: (8, true),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                catalog: Some(4),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                catalog: None,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                output: (0, 0, 1920, 1080, 125),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                output: (0, 0, 2560, 1080, 100),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                autohide: (1, false),
+                ..base
+            }
+        );
+    }
+
+    #[test]
+    fn autohide_state_changes_once_the_slide_moves() {
+        let t0 = Instant::now();
+        let shown = AutoHide::new(true, t0);
+        let mut hidden = shown;
+        hidden.step(t0 + Duration::from_secs(3600));
+        assert!(hidden.is_hidden());
+        assert_eq!(autohide_key(Some(shown)), (0.0_f32.to_bits(), false));
+        assert_ne!(autohide_key(Some(shown)), autohide_key(Some(hidden)));
     }
 }

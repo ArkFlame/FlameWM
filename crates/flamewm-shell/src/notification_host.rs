@@ -34,21 +34,6 @@ pub(super) fn bus_retry_delay(attempt: u32) -> Duration {
         .min(BUS_RETRY_CAP)
 }
 
-#[cfg(test)]
-mod bus_retry_tests {
-    use super::*;
-
-    #[test]
-    fn delay_doubles_until_the_cap_and_never_overflows() {
-        assert_eq!(bus_retry_delay(0), Duration::from_secs(30));
-        assert_eq!(bus_retry_delay(1), Duration::from_secs(60));
-        assert_eq!(bus_retry_delay(2), Duration::from_secs(120));
-        assert_eq!(bus_retry_delay(3), Duration::from_secs(240));
-        assert_eq!(bus_retry_delay(4), Duration::from_secs(300));
-        assert_eq!(bus_retry_delay(5), Duration::from_secs(300));
-        assert_eq!(bus_retry_delay(u32::MAX), Duration::from_secs(300));
-    }
-}
 
 pub(super) struct NotificationHost {
     provider: flamewm_integrations_linux::notifications::NotificationProvider,
@@ -159,69 +144,7 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
     was_active && !now_active && deferred
 }
 
-#[cfg(test)]
-mod game_mode_tests {
-    use super::game_exit_flush_due;
 
-    #[test]
-    fn only_a_real_exit_with_deferred_work_flushes_once() {
-        // Exit after suppressed turns flushes exactly once (the caller clears `deferred`).
-        assert!(game_exit_flush_due(true, false, true));
-        // Nothing was skipped while active: no flush.
-        assert!(!game_exit_flush_due(true, false, false));
-        // Entering or staying active never flushes.
-        assert!(!game_exit_flush_due(false, true, true));
-        assert!(!game_exit_flush_due(true, true, true));
-        // Staying inactive never flushes.
-        assert!(!game_exit_flush_due(false, false, true));
-    }
-}
-
-#[cfg(test)]
-mod icon_wait_tests {
-    use super::*;
-
-    #[test]
-    fn icon_wait_expires_only_after_the_limit() {
-        let start = Instant::now();
-        assert!(!icon_wait_expired(start, start));
-        assert!(!icon_wait_expired(
-            start,
-            start + Duration::from_millis(1999)
-        ));
-        assert!(icon_wait_expired(start, start + Duration::from_secs(2)));
-        // A clock that appears to go backwards never counts as expired.
-        assert!(!icon_wait_expired(start + Duration::from_secs(5), start));
-    }
-
-    #[test]
-    fn icon_poll_steps_are_fine_then_coarse_and_end_at_the_limit() {
-        let start = Instant::now();
-        // Quick answers keep the 25 ms step: the first check lands inside the fast window.
-        assert_eq!(icon_poll_deadline(start, start), start + ICON_FAST_POLL);
-        // Past the fast window the step widens to 100 ms, then 250 ms after the middle window.
-        let later = start + Duration::from_millis(200);
-        assert_eq!(icon_poll_deadline(start, later), later + ICON_MID_POLL);
-        let late = start + Duration::from_millis(600);
-        assert_eq!(icon_poll_deadline(start, late), late + ICON_SLOW_POLL);
-        // Simulated wait: wakes stay bounded and the last one is the expiry limit.
-        let mut now = start;
-        let mut wakes = 0;
-        while !icon_wait_expired(start, now) {
-            let next = icon_poll_deadline(start, now);
-            assert!(next > now, "every wake must be strictly in the future");
-            assert!(next <= start + ICON_WAIT_LIMIT);
-            now = next;
-            wakes += 1;
-            assert!(wakes < 100, "poll schedule must stay bounded");
-        }
-        assert_eq!(now, start + ICON_WAIT_LIMIT);
-        assert!(wakes <= 50, "fast then coarse steps; got {wakes} wakes");
-        // A coarse step that would overshoot the limit lands exactly on it, never past it.
-        let near = start + Duration::from_millis(1990);
-        assert_eq!(icon_poll_deadline(start, near), start + ICON_WAIT_LIMIT);
-    }
-}
 /// Append one diagnostics failure record when the notification daemon cannot start. Notifications
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
@@ -281,37 +204,6 @@ fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-mod notification_startup_tests {
-    use super::*;
-
-    #[test]
-    fn owned_or_taken_name_keeps_the_host_and_each_failure_degrades_with_one_notice() {
-        // Both the owned and taken paths keep the host: a taken name is retried when its owner
-        // leaves, via the registered NameOwnerChanged watch.
-        for startup in [
-            NotificationStartup::Owned,
-            NotificationStartup::NameAlreadyOwned,
-        ] {
-            assert_eq!(notification_degrade_cause(&startup), None);
-        }
-
-        // Each failure degrades with exactly one notice and never an abort path.
-        let failures = [
-            (
-                NotificationStartup::NameRequestFailed("request failed".to_owned()),
-                "notification D-Bus name request failed: request failed",
-            ),
-            (
-                NotificationStartup::SessionBusUnavailable("no session bus".to_owned()),
-                "notification D-Bus session bus unavailable: no session bus",
-            ),
-        ];
-        for (startup, cause) in failures {
-            assert_eq!(notification_degrade_cause(&startup).as_deref(), Some(cause));
-        }
-    }
-}
 
 impl NotificationHost {
     pub(super) const fn dnd_enabled(&self) -> bool {
@@ -1395,5 +1287,117 @@ pub(super) fn display_text(value: &str, max_chars: usize) -> Cow<'_, str> {
     match value.char_indices().nth(max_chars) {
         None => Cow::Borrowed(value),
         Some((end, _)) => Cow::Owned(format!("{}…", &value[..end])),
+    }
+}
+
+#[cfg(test)]
+mod bus_retry_tests {
+    use super::*;
+
+    #[test]
+    fn delay_doubles_until_the_cap_and_never_overflows() {
+        assert_eq!(bus_retry_delay(0), Duration::from_secs(30));
+        assert_eq!(bus_retry_delay(1), Duration::from_secs(60));
+        assert_eq!(bus_retry_delay(2), Duration::from_secs(120));
+        assert_eq!(bus_retry_delay(3), Duration::from_secs(240));
+        assert_eq!(bus_retry_delay(4), Duration::from_secs(300));
+        assert_eq!(bus_retry_delay(5), Duration::from_secs(300));
+        assert_eq!(bus_retry_delay(u32::MAX), Duration::from_secs(300));
+    }
+}
+
+#[cfg(test)]
+mod game_mode_tests {
+    use super::game_exit_flush_due;
+
+    #[test]
+    fn only_a_real_exit_with_deferred_work_flushes_once() {
+        // Exit after suppressed turns flushes exactly once (the caller clears `deferred`).
+        assert!(game_exit_flush_due(true, false, true));
+        // Nothing was skipped while active: no flush.
+        assert!(!game_exit_flush_due(true, false, false));
+        // Entering or staying active never flushes.
+        assert!(!game_exit_flush_due(false, true, true));
+        assert!(!game_exit_flush_due(true, true, true));
+        // Staying inactive never flushes.
+        assert!(!game_exit_flush_due(false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod icon_wait_tests {
+    use super::*;
+
+    #[test]
+    fn icon_wait_expires_only_after_the_limit() {
+        let start = Instant::now();
+        assert!(!icon_wait_expired(start, start));
+        assert!(!icon_wait_expired(
+            start,
+            start + Duration::from_millis(1999)
+        ));
+        assert!(icon_wait_expired(start, start + Duration::from_secs(2)));
+        // A clock that appears to go backwards never counts as expired.
+        assert!(!icon_wait_expired(start + Duration::from_secs(5), start));
+    }
+
+    #[test]
+    fn icon_poll_steps_are_fine_then_coarse_and_end_at_the_limit() {
+        let start = Instant::now();
+        // Quick answers keep the 25 ms step: the first check lands inside the fast window.
+        assert_eq!(icon_poll_deadline(start, start), start + ICON_FAST_POLL);
+        // Past the fast window the step widens to 100 ms, then 250 ms after the middle window.
+        let later = start + Duration::from_millis(200);
+        assert_eq!(icon_poll_deadline(start, later), later + ICON_MID_POLL);
+        let late = start + Duration::from_millis(600);
+        assert_eq!(icon_poll_deadline(start, late), late + ICON_SLOW_POLL);
+        // Simulated wait: wakes stay bounded and the last one is the expiry limit.
+        let mut now = start;
+        let mut wakes = 0;
+        while !icon_wait_expired(start, now) {
+            let next = icon_poll_deadline(start, now);
+            assert!(next > now, "every wake must be strictly in the future");
+            assert!(next <= start + ICON_WAIT_LIMIT);
+            now = next;
+            wakes += 1;
+            assert!(wakes < 100, "poll schedule must stay bounded");
+        }
+        assert_eq!(now, start + ICON_WAIT_LIMIT);
+        assert!(wakes <= 50, "fast then coarse steps; got {wakes} wakes");
+        // A coarse step that would overshoot the limit lands exactly on it, never past it.
+        let near = start + Duration::from_millis(1990);
+        assert_eq!(icon_poll_deadline(start, near), start + ICON_WAIT_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod notification_startup_tests {
+    use super::*;
+
+    #[test]
+    fn owned_or_taken_name_keeps_the_host_and_each_failure_degrades_with_one_notice() {
+        // Both the owned and taken paths keep the host: a taken name is retried when its owner
+        // leaves, via the registered NameOwnerChanged watch.
+        for startup in [
+            NotificationStartup::Owned,
+            NotificationStartup::NameAlreadyOwned,
+        ] {
+            assert_eq!(notification_degrade_cause(&startup), None);
+        }
+
+        // Each failure degrades with exactly one notice and never an abort path.
+        let failures = [
+            (
+                NotificationStartup::NameRequestFailed("request failed".to_owned()),
+                "notification D-Bus name request failed: request failed",
+            ),
+            (
+                NotificationStartup::SessionBusUnavailable("no session bus".to_owned()),
+                "notification D-Bus session bus unavailable: no session bus",
+            ),
+        ];
+        for (startup, cause) in failures {
+            assert_eq!(notification_degrade_cause(&startup).as_deref(), Some(cause));
+        }
     }
 }

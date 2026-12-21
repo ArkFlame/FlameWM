@@ -309,66 +309,7 @@ fn tray_degrade_cause(startup: &TrayStartup) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-mod tray_menu_deadline_tests {
-    use super::*;
 
-    #[test]
-    fn layout_wait_gives_up_exactly_at_the_deadline() {
-        assert!(!layout_wait_expired(Duration::ZERO));
-        assert!(!layout_wait_expired(
-            MENU_LAYOUT_DEADLINE
-                .checked_sub(Duration::from_millis(1))
-                .expect("deadline exceeds 1 ms")
-        ));
-        assert!(layout_wait_expired(MENU_LAYOUT_DEADLINE));
-        assert!(layout_wait_expired(
-            MENU_LAYOUT_DEADLINE + Duration::from_secs(60)
-        ));
-        assert_eq!(MENU_LAYOUT_DEADLINE, Duration::from_secs(2));
-    }
-
-    #[test]
-    fn idle_tray_arms_no_wake() {
-        assert_eq!(next_layout_wake(None), None);
-    }
-
-    #[test]
-    fn pending_layout_wakes_once_just_after_its_deadline() {
-        let requested = Instant::now();
-        let wake = next_layout_wake(Some(requested)).expect("wake for pending layout");
-        let delay = wake.duration_since(requested);
-        assert_eq!(delay, MENU_LAYOUT_DEADLINE + MENU_LAYOUT_WAKE_MARGIN);
-        // The wake itself must satisfy the expiry policy, or the loop would wake without expiring.
-        assert!(layout_wait_expired(delay));
-        assert!(!layout_wait_expired(
-            delay
-                .checked_sub(MENU_LAYOUT_WAKE_MARGIN)
-                .and_then(|remaining| remaining.checked_sub(Duration::from_millis(1)))
-                .expect("delay exceeds margin and 1 ms")
-        ));
-    }
-}
-
-#[cfg(test)]
-mod tray_startup_tests {
-    use super::*;
-
-    #[test]
-    fn only_connected_watcher_keeps_the_host_and_unavailable_degrades_with_one_notice() {
-        // The success path emits no notice and keeps the host.
-        assert_eq!(tray_degrade_cause(&TrayStartup::Connected), None);
-
-        // A missing watcher degrades with exactly one notice and never an abort path.
-        let cause = tray_degrade_cause(&TrayStartup::WatcherUnavailable(
-            "no session bus".to_owned(),
-        ));
-        assert_eq!(
-            cause.as_deref(),
-            Some("StatusNotifier watcher unavailable: no session bus")
-        );
-    }
-}
 
 pub struct TrayHost {
     watcher: TrayWatcher,
@@ -1088,5 +1029,66 @@ mod tests {
         // Emptying the slot evicts the image.
         slot = None;
         assert!(slot.is_none());
+    }
+}
+
+#[cfg(test)]
+mod tray_menu_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn layout_wait_gives_up_exactly_at_the_deadline() {
+        assert!(!layout_wait_expired(Duration::ZERO));
+        assert!(!layout_wait_expired(
+            MENU_LAYOUT_DEADLINE
+                .checked_sub(Duration::from_millis(1))
+                .expect("deadline exceeds 1 ms")
+        ));
+        assert!(layout_wait_expired(MENU_LAYOUT_DEADLINE));
+        assert!(layout_wait_expired(
+            MENU_LAYOUT_DEADLINE + Duration::from_secs(60)
+        ));
+        assert_eq!(MENU_LAYOUT_DEADLINE, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn idle_tray_arms_no_wake() {
+        assert_eq!(next_layout_wake(None), None);
+    }
+
+    #[test]
+    fn pending_layout_wakes_once_just_after_its_deadline() {
+        let requested = Instant::now();
+        let wake = next_layout_wake(Some(requested)).expect("wake for pending layout");
+        let delay = wake.duration_since(requested);
+        assert_eq!(delay, MENU_LAYOUT_DEADLINE + MENU_LAYOUT_WAKE_MARGIN);
+        // The wake itself must satisfy the expiry policy, or the loop would wake without expiring.
+        assert!(layout_wait_expired(delay));
+        assert!(!layout_wait_expired(
+            delay
+                .checked_sub(MENU_LAYOUT_WAKE_MARGIN)
+                .and_then(|remaining| remaining.checked_sub(Duration::from_millis(1)))
+                .expect("delay exceeds margin and 1 ms")
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tray_startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_connected_watcher_keeps_the_host_and_unavailable_degrades_with_one_notice() {
+        // The success path emits no notice and keeps the host.
+        assert_eq!(tray_degrade_cause(&TrayStartup::Connected), None);
+
+        // A missing watcher degrades with exactly one notice and never an abort path.
+        let cause = tray_degrade_cause(&TrayStartup::WatcherUnavailable(
+            "no session bus".to_owned(),
+        ));
+        assert_eq!(
+            cause.as_deref(),
+            Some("StatusNotifier watcher unavailable: no session bus")
+        );
     }
 }
