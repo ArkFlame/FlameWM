@@ -147,6 +147,8 @@ struct WatcherState {
     /// signals for one item becomes one `GetAll`, sent after every signal in the drain was seen,
     /// so its reply reflects the item's state at least as new as the last of those signals.
     dirty: BTreeMap<ItemKey, Refresh>,
+    /// Items whose `GetNameOwner` was refused by a full pending table. Retried on each drain, bounded by the registry.
+    owner_retry: BTreeSet<ItemKey>,
     /// Single byte-bounded owner of decoded ARGB. Item snapshots keep only keys.
     icons: IconCache,
 }
@@ -336,21 +338,9 @@ impl WatcherState {
                     "StatusNotifierItemRegistered",
                     Some(&key.registry_string()),
                 );
-                if !key.service().starts_with(':') {
-                    self.request(
-                        pump,
-                        Pending::Owner(key.clone()),
-                        |service| {
-                            Message::new_method_call(
-                                DBUS_SERVICE,
-                                DBUS_PATH,
-                                DBUS_INTERFACE,
-                                "GetNameOwner",
-                            )
-                            .map(|call| call.append1(service.to_owned()))
-                        },
-                        key.service(),
-                    );
+                if !key.service().starts_with(':') && !self.request_owner(pump, &key) {
+                    // Pending table full: retry on the next drain so the well-known name still resolves.
+                    self.owner_retry.insert(key.clone());
                 }
                 if !self.request_props(pump, &key, Refresh::EVERYTHING) {
                     // Pending table full: retry on the next drain instead of leaving the item blank
@@ -452,8 +442,13 @@ impl WatcherState {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
-        if let Some(Pending::Layout(key)) = self.pending.remove(&serial) {
-            self.layouts.insert(key, LayoutReply::Failed);
+        // Every failed call frees its slot. Props and Owner keep the item's last good state; only a
+        // failed layout must be answered, so its menu is marked Failed instead of left pending.
+        match self.pending.remove(&serial) {
+            Some(Pending::Layout(key)) => {
+                self.layouts.insert(key, LayoutReply::Failed);
+            }
+            Some(Pending::Props(..) | Pending::Owner(_)) | None => {}
         }
     }
 
@@ -509,6 +504,7 @@ impl WatcherState {
         self.layouts.retain(|key, _| registry.get(key).is_some());
         self.iconless_reported
             .retain(|key| registry.get(key).is_some());
+        self.owner_retry.retain(|key| registry.get(key).is_some());
         self.prune_icons();
     }
 
@@ -534,6 +530,13 @@ impl WatcherState {
 
     /// Sends one `GetAll` per dirty item still registered. Items removed during the drain are skipped.
     fn flush_dirty(&mut self, pump: &BusPump) {
+        if !self.owner_retry.is_empty() {
+            for key in std::mem::take(&mut self.owner_retry) {
+                if self.registry.get(&key).is_some() && !self.request_owner(pump, &key) {
+                    self.owner_retry.insert(key);
+                }
+            }
+        }
         if self.dirty.is_empty() {
             return;
         }
@@ -544,6 +547,19 @@ impl WatcherState {
                 self.mark_dirty(key, refresh);
             }
         }
+    }
+
+    /// `false` when the pending table was full and nothing was sent.
+    fn request_owner(&mut self, pump: &BusPump, key: &ItemKey) -> bool {
+        self.request(
+            pump,
+            Pending::Owner(key.clone()),
+            |service| {
+                Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetNameOwner")
+                    .map(|call| call.append1(service.to_owned()))
+            },
+            key.service(),
+        )
     }
 
     /// `false` when the pending table was full and nothing was sent.
