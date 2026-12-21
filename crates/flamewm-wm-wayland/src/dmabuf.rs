@@ -170,9 +170,13 @@ impl<T: Clone> ImportCache<T> {
     }
 
     fn get(&mut self, key: &BufferKey) -> Option<T> {
-        self.prune();
+        // Only this key is checked: a dead entry is never handed out, and `insert` prunes the rest.
+        // Pruning the whole map here made every lookup O(entries).
         let used = self.tick();
         let entry = self.entries.get_mut(key)?;
+        if entry.source.is_gone() {
+            return None;
+        }
         entry.used = used;
         Some(entry.texture.clone())
     }
