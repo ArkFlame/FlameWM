@@ -160,16 +160,16 @@ pub fn group_drag_transaction(
     let mut d_column = delta.column;
     let mut d_row = delta.row;
     if min_column.saturating_add(d_column) < 0 {
-        d_column = -min_column;
+        d_column = min_column.saturating_neg();
     }
     if max_column.saturating_add(d_column) >= grid.columns {
-        d_column = grid.columns - 1 - max_column;
+        d_column = (grid.columns - 1).saturating_sub(max_column);
     }
     if min_row.saturating_add(d_row) < 0 {
-        d_row = -min_row;
+        d_row = min_row.saturating_neg();
     }
     if max_row.saturating_add(d_row) >= grid.rows {
-        d_row = grid.rows - 1 - max_row;
+        d_row = (grid.rows - 1).saturating_sub(max_row);
     }
 
     let mut result = BTreeMap::new();
