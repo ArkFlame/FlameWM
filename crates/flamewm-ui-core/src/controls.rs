@@ -88,7 +88,6 @@ impl ListState {
         if self.selected.is_some_and(|i| i >= rows) {
             self.selected = None;
         }
-        self.scroll = self.scroll.min(rows.saturating_sub(1));
         self.ensure_selected_visible();
     }
     pub fn set_visible_rows(&mut self, visible_rows: usize) {
@@ -127,16 +126,17 @@ impl ListState {
         self.scroll
     }
     fn ensure_selected_visible(&mut self) {
-        let Some(selected) = self.selected else {
-            return;
-        };
-        if selected < self.scroll {
-            self.scroll = selected;
+        if let Some(selected) = self.selected {
+            if selected < self.scroll {
+                self.scroll = selected;
+            }
+            let end = self.scroll.saturating_add(self.visible_rows);
+            if selected >= end {
+                self.scroll = selected + 1 - self.visible_rows;
+            }
         }
-        let end = self.scroll.saturating_add(self.visible_rows);
-        if selected >= end {
-            self.scroll = selected + 1 - self.visible_rows;
-        }
+        // Never leave blank rows below the last item after shrink or a taller viewport.
+        self.scroll = self.scroll.min(self.rows.saturating_sub(self.visible_rows));
     }
 }
 
@@ -184,6 +184,20 @@ mod tests {
         let _ = l.set_selected(Some(1));
         let _ = l.navigate(ListNavigation::End);
         assert_eq!(l.scroll(), 7);
+    }
+    #[test]
+    fn list_scroll_never_leaves_blank_rows_after_shrink_or_taller_viewport() {
+        let mut l = ListState::default();
+        l.set_rows(10);
+        l.set_visible_rows(3);
+        let _ = l.set_selected(Some(9));
+        assert_eq!(l.scroll(), 7);
+        l.set_rows(4);
+        assert_eq!(l.scroll(), 1, "4 rows in a 3-row view scroll to row 1 at most");
+        l.set_visible_rows(8);
+        assert_eq!(l.scroll(), 0, "viewport taller than content shows from row 0");
+        l.set_rows(0);
+        assert_eq!(l.scroll(), 0);
     }
     #[test]
     fn slider_pointer_is_clamped_outside_track() {
