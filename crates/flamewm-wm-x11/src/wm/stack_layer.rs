@@ -51,6 +51,8 @@ impl<C: Connection> Wm<'_, C> {
             Some(layer) => self.stack_layers.insert(client, layer),
             None => self.stack_layers.remove(&client),
         };
+        // Publish the layer as `_NET_WM_STATE_ABOVE/BELOW` so clients and later rewrites agree.
+        self.publish_window_state(client)?;
         // One root tree read serves both the layer check and the EWMH stacking list.
         // Only a corrective restack invalidates that snapshot.
         workspace_counters().query_tree.increment();

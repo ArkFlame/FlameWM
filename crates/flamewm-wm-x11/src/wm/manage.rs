@@ -942,6 +942,8 @@ impl<C: Connection> Wm<'_, C> {
         // A bypassed frame goes back under redirection before its record and frame are dropped.
         self.restore_frame_redirect(window);
         let Some(client) = self.clients.remove(&window) else {
+            // Never managed (or already torn down): a session seeded before manage must not outlive it.
+            self.sessions.remove(&window);
             return Ok(());
         };
         self.xres.forget(window);
