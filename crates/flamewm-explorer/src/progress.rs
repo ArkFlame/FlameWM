@@ -42,8 +42,9 @@ impl Snapshot {
         } else {
             (self.items_done, self.items_total)
         };
-        (done.min(total) * 100)
-            .checked_div(total)
+        // u128: `done * 100` overflows u64 once a total passes ~1.8e17 (wraps silently in release).
+        (u128::from(done.min(total)) * 100)
+            .checked_div(u128::from(total))
             .map_or(0, |share| share as u8)
     }
 
