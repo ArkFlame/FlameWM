@@ -754,8 +754,9 @@ impl LineInput {
 
     /// Text inserted by the terminal itself (an accepted suggestion) or by a paste.
     pub fn insert_str(&mut self, text: &str) {
-        self.text.insert_str(self.cursor, text);
-        self.cursor += text.len();
+        let at = self.boundary(self.cursor);
+        self.text.insert_str(at, text);
+        self.cursor = at + text.len();
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -782,10 +783,11 @@ impl LineInput {
                 "f" => self.right(),
                 "h" => self.backspace(),
                 "u" => {
-                    self.text.drain(..self.cursor);
+                    let at = self.boundary(self.cursor);
+                    self.text.drain(..at);
                     self.cursor = 0;
                 }
-                "k" => self.text.truncate(self.cursor),
+                "k" => self.text.truncate(self.boundary(self.cursor)),
                 "c" => self.clear(),
                 "l" => {}
                 _ => self.unknown(),
@@ -800,8 +802,9 @@ impl LineInput {
             }
             "backspace" => self.backspace(),
             "delete" => {
-                if self.cursor < self.text.len() {
-                    self.text.remove(self.cursor);
+                let at = self.boundary(self.cursor);
+                if at < self.text.len() {
+                    self.text.remove(at);
                 } else {
                     self.unknown();
                 }
