@@ -138,6 +138,8 @@ impl ShellLoop {
             async_projection::note_icon_result(&res.name, res.width, res.height, image.clone());
             let surface = match res.target {
                 IconTarget::StartSlot(_) if !self.start_open => {
+                    // Not painted: the node keeps its placeholder, so the binding must not claim it.
+                    async_projection::forget_binding(res.target, res.width, res.height);
                     continue;
                 }
                 target => IconLoader::dependent_surface(target),
@@ -227,10 +229,21 @@ impl ShellLoop {
                     }
                 }
                 DependentSurface::Start => {
-                    if matches!(
-                        runtime.with_document(self.surfaces.start_flyout, apply),
-                        Ok(true)
-                    ) {
+                    let applied = runtime.with_document(self.surfaces.start_flyout, |document| {
+                        if apply(document)? {
+                            Ok(true)
+                        } else {
+                            // A reply stale by epoch (category/rebuild) is dropped, but its raster is
+                            // cached: repaint the bound row now rather than leave the placeholder.
+                            async_projection::apply_cached_binding(
+                                document,
+                                res.target,
+                                res.width,
+                                res.height,
+                            )
+                        }
+                    });
+                    if matches!(applied, Ok(true)) {
                         need_submenu = true;
                     }
                 }

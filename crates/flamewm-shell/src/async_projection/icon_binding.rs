@@ -158,6 +158,15 @@ pub(super) fn record_binding(target: IconTarget, name: &str, w: u32, h: u32, gen
     }
 }
 
+/// Drops the live binding of one exact target key. A completion discarded without painting
+/// leaves its node on the placeholder, so the binding must stop claiming the node shows the
+/// key: `schedule_visible_reporting_cache` trusts a current binding and would skip the paint.
+pub(crate) fn forget_binding(target: IconTarget, w: u32, h: u32) {
+    if let Ok(mut bindings) = bindings().lock() {
+        bindings.remove(&(target, w, h));
+    }
+}
+
 /// Validate-and-refresh in one lock: when the live binding already names this
 /// exact key (name, width, height) under `generation`, update only its view
 /// epoch in place and return `true`. This is the common projection case, so it
@@ -390,6 +399,31 @@ mod tests {
         )
         .expect("apply ok");
         assert!(applied, "live binding must mutate");
+        assert_eq!(doc.images, vec!["start-app-slot-1-icon".to_owned()]);
+    }
+
+    #[test]
+    fn forgotten_start_binding_repaints_the_cached_raster_on_next_projection() {
+        // Regression: a Start completion dropped while the menu was closed left the node on the
+        // placeholder while its binding still matched, so the next hit skipped the paint.
+        let _guard = icon_test_lock().lock();
+        test_reset_icon_bindings();
+        let mut doc = FakeDoc::default();
+        let target = IconTarget::StartSlot(0);
+        test_record_binding(target, "icon-a", 20, 20, 7);
+        note_icon_result("icon-a", 20, 20, sized_test_image("a", 20));
+        forget_binding(target, 20, 20);
+        let painted = schedule_visible_reporting_cache(
+            &mut doc,
+            "start-app-slot-1-icon",
+            &mut None,
+            target,
+            "icon-a",
+            20,
+            20,
+        )
+        .expect("hit ok");
+        assert!(painted);
         assert_eq!(doc.images, vec!["start-app-slot-1-icon".to_owned()]);
     }
 
