@@ -294,7 +294,8 @@ const CONTENT_REFRESH_FACTOR: u32 = 2;
 const CONTENT_REFRESH_CAP: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn refresh_due(captured_at: Instant, cost: std::time::Duration, now: Instant) -> bool {
-    let wait = (cost * CONTENT_REFRESH_FACTOR).min(CONTENT_REFRESH_CAP);
+    // `Duration * u32` panics on overflow, which aborts the compositor (panic = "abort").
+    let wait = cost.saturating_mul(CONTENT_REFRESH_FACTOR).min(CONTENT_REFRESH_CAP);
     now.saturating_duration_since(captured_at) >= wait
 }
 
