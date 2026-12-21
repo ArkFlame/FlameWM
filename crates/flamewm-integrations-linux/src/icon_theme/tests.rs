@@ -116,6 +116,22 @@ fn cycle_terminates() {
 }
 
 #[test]
+fn deep_inherits_chain_is_bounded() {
+    // Each theme inherits the next: an unbounded walk would recurse once per directory.
+    let loader = |name: &str| {
+        let n: usize = name.trim_start_matches('T').parse().ok()?;
+        Some(IconThemeIndex {
+            name: name.to_owned(),
+            inherits: vec![format!("T{}", n + 1)],
+            ..IconThemeIndex::default()
+        })
+    };
+    let chain = inheritance_chain("T0", &loader);
+    assert!(chain.len() <= 257, "chain len {}", chain.len());
+    assert_eq!(chain.last().map(String::as_str), Some("hicolor"));
+}
+
+#[test]
 fn configured_theme_parses_kdeglobals_style_text() {
     let text = "[General]\nColorScheme=BreezeDark\n\n[Icons]\nTheme=Papirus-Dark\n\n[KDE]\nLookAndFeelPackage=org.kde.breeze.desktop\n";
     assert_eq!(

@@ -75,6 +75,11 @@ pub fn inheritance_chain(
     chain
 }
 
+/// Recursion bound for `Inherits`. A planted chain of theme directories must not exhaust the stack.
+const MAX_INHERITS_DEPTH: usize = 64;
+/// Bound on the expanded chain. Each entry costs a directory probe per icon root.
+const MAX_INHERITS_CHAIN: usize = 256;
+
 pub(super) fn expand(
     name: &str,
     loader: &dyn Fn(&str) -> Option<IconThemeIndex>,
@@ -82,6 +87,8 @@ pub(super) fn expand(
     visiting: &mut Vec<String>,
 ) {
     if name.is_empty()
+        || visiting.len() >= MAX_INHERITS_DEPTH
+        || chain.len() >= MAX_INHERITS_CHAIN
         || chain.iter().any(|item| item == name)
         || visiting.iter().any(|item| item == name)
     {
