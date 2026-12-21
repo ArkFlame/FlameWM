@@ -344,7 +344,8 @@ pub fn copy_items(
                 None,
             ),
         };
-        total += bytes;
+        // Sizes come from the remote host: a hostile server must not overflow the planned total.
+        total = total.saturating_add(bytes);
         remote_kinds.push(kind);
         source_urls.push(url);
     }
@@ -370,7 +371,7 @@ pub fn copy_items(
             },
         ) {
             Ok(bytes) => {
-                base += bytes;
+                base = base.saturating_add(bytes);
                 report.record(source, Ok(()));
             }
             Err(CopyError::Remote(Error::Cancelled)) => {
@@ -496,10 +497,10 @@ fn drive(
         match events.recv_timeout(wait) {
             Ok(TransferEvent::Progress { done, .. }) => {
                 wait = Duration::from_millis(50);
-                progress(base + done);
+                progress(base.saturating_add(done));
             }
             Ok(TransferEvent::Done { bytes }) => {
-                progress(base + bytes);
+                progress(base.saturating_add(bytes));
                 return Ok(bytes);
             }
             Ok(TransferEvent::Failed(error)) => return Err(error),

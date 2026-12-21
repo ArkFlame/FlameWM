@@ -68,7 +68,7 @@ pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(total);
     };
-    total += meta.len();
+    total = total.saturating_add(meta.len());
     if !meta.is_dir() {
         return Ok(total);
     }
@@ -95,7 +95,7 @@ pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
         let Ok(meta) = child.metadata() else {
             continue;
         };
-        total += meta.len();
+        total = total.saturating_add(meta.len());
         if !meta.is_dir() {
             continue;
         }
