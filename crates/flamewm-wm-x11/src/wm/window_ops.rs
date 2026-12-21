@@ -642,6 +642,15 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn toggle_maximize(&mut self, client: Window) -> Result<(), ReplyError> {
         // A toggle during a running maximize/unmaximize flight must invert that flight's landing.
         self.land_maximize_flight(client)?;
+        // A maximize request on a fullscreen client must not leave fullscreen (the reducer's
+        // ToggleMax would switch Fullscreen->Maximized). Ignored; unmaximize stays allowed.
+        if self
+            .clients
+            .get(&client)
+            .is_some_and(|state| state.is_fullscreen() && !state.is_maximized())
+        {
+            return Ok(());
+        }
         let effect = self.clients.get(&client).and_then(|state| {
             if state.is_maximized() {
                 unmaximize_target(&state.placement).map(|_| Effect::Unmaximize)
