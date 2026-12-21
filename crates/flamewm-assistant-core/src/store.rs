@@ -153,16 +153,21 @@ impl ChatStore {
             write_atomic(&idx_path, &expected)?;
         }
 
+        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
+        // appended through (Linux value 0o400000, as elsewhere in the workspace).
+        const O_NOFOLLOW: i32 = 0o400_000;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
             .open(&log_path)?;
         tighten_mode(&log_path, 0o600);
         let index = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
             .open(&idx_path)?;
         tighten_mode(&idx_path, 0o600);
         let reader = File::open(&log_path)?;
