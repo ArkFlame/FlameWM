@@ -887,7 +887,7 @@ fn default_lists(text: &str, mime: &str, id: &str) -> bool {
 /// `.desktop`, `mimeapps.list` or mime database file is refused instead of read whole. A missing
 /// file keeps `NotFound`; an oversized or non-UTF-8 one is `InvalidData`, which the read-modify-write
 /// callers propagate, so a file this cannot read is never rewritten from an empty string.
-fn read_capped(path: &Path) -> io::Result<String> {
+pub(crate) fn read_capped(path: &Path) -> io::Result<String> {
     use flamewm_api::safe_config::{ReadFailure, failure_reason, read_text};
     read_text(path).map_err(|failure| match failure {
         ReadFailure::NotFound => io::Error::from(io::ErrorKind::NotFound),

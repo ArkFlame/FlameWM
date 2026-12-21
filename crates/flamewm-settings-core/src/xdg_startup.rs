@@ -2,11 +2,11 @@
 //! installed application, and adding a custom command. Every write goes to the user autostart
 //! folder, so system entries are overridden rather than edited.
 
-use std::fs;
 use std::io;
 
 use crate::xdg_applications::{
-    ApplicationSettings, atomic_write, invalid, lock_for_update, locked_base_text, set_value, value,
+    ApplicationSettings, atomic_write, invalid, lock_for_update, locked_base_text, read_capped,
+    set_value, value,
 };
 
 /// Start delay in seconds, as GNOME-style autostart launchers read it.
@@ -85,7 +85,8 @@ impl ApplicationSettings {
             .iter()
             .find(|entry| entry.id.as_str() == id)
             .ok_or_else(|| not_found("application is not installed"))?;
-        let text = fs::read_to_string(&entry.path)?;
+        // Capped read: a huge .desktop in a system dir is refused rather than copied whole.
+        let text = read_capped(&entry.path)?;
         self.add_startup(id, &text)
     }
 
@@ -160,6 +161,7 @@ impl ApplicationSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     /// Isolated XDG roots with a user config, a system autostart, and an installed-app folder.
