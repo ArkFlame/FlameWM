@@ -611,12 +611,18 @@ impl SurfaceController {
                         flush_checked(display)
                     })();
                     if let Err(error) = map_result {
+                        // Drop the finished entry instead of leaving it for a retry: a finished
+                        // entry makes `motion_frame_timeout` return zero, so a persistent error
+                        // (e.g. BadWindow after the client died) would busy-wake the reactor.
+                        // The overlay and pending grab go with it; nothing else drives them.
+                        eprintln!("flamewm-render-x11: popup map failed, dropping slide: {error}");
+                        self.slides.finish(key);
+                        instance.overlay = None;
+                        instance.grab_pending = false;
                         loop_error = Some(error);
                         break 'slides;
                     }
-                    // Finish only after the map landed: the funnel break above
-                    // must leave the entry for a retry, or the overlay and
-                    // pending grab below are stranded with no slide to drive them.
+                    // Finish only after the map landed.
                     self.slides.finish(key);
                     instance.shown = true;
                     if std::mem::take(&mut instance.grab_pending) {
@@ -641,6 +647,11 @@ impl SurfaceController {
             if instance.slide_drawn != Some((x, y)) {
                 let status = unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
                 if let Err(error) = x_request_checked(status, "XMoveResizeWindow") {
+                    // A finished entry is dropped (not retried) so a persistent failure cannot
+                    // leave `motion_frame_timeout` returning zero; unfinished ones keep animating.
+                    if finished {
+                        self.slides.finish(key);
+                    }
                     loop_error = Some(error);
                     break 'slides;
                 }
@@ -658,11 +669,12 @@ impl SurfaceController {
                 let raise_status =
                     raise_above_taskbars(display, window, raise_targets(instance.role, &taskbars));
                 if let Err(error) = x_request_checked(raise_status, "XRaiseWindow") {
+                    // Same as the map path: a finished entry must not survive the error or
+                    // `motion_frame_timeout` spins on zero waits for a persistent failure.
+                    self.slides.finish(key);
                     loop_error = Some(error);
                     break 'slides;
                 }
-                // Finish only after the raise landed, so a funnel break
-                // retries the landing instead of losing it with the entry.
                 self.slides.finish(key);
             } else {
                 // Never restore the full shape while still mapped: that exposes a final
