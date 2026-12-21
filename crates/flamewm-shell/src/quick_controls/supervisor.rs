@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeSet, VecDeque},
     io::Read,
+    os::unix::io::AsFd,
     process::Child,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -77,32 +78,23 @@ fn close_result(result: Result<(), SupervisorError>) -> Result<(), SupervisorErr
 fn coalesce_pending_open(slot: &mut Option<OpenRequest>, req: OpenRequest) {
     *slot = Some(req);
 }
-fn set_stdin_nonblocking(child: &mut Child) -> Result<(), SupervisorError> {
-    use std::os::unix::io::AsFd;
-    let stdin = child.stdin.as_mut().ok_or(SupervisorError::NotRunning)?;
+/// Sets `O_NONBLOCK` on one child pipe end; a missing end is `NotRunning`.
+fn set_pipe_nonblocking(pipe: Option<&impl AsFd>) -> Result<(), SupervisorError> {
+    let fd = pipe.ok_or(SupervisorError::NotRunning)?.as_fd();
     let io = |e: rustix::io::Errno| SupervisorError::Io(e.into());
-    let flags = rustix::fs::fcntl_getfl(stdin.as_fd()).map_err(io)?;
-    rustix::fs::fcntl_setfl(stdin.as_fd(), flags | rustix::fs::OFlags::NONBLOCK).map_err(io)?;
-    Ok(())
-}
-
-fn set_stdout_nonblocking(child: &mut Child) -> Result<(), SupervisorError> {
-    use std::os::unix::io::AsFd;
-    let stdout = child.stdout.as_mut().ok_or(SupervisorError::NotRunning)?;
-    let io = |e: rustix::io::Errno| SupervisorError::Io(e.into());
-    let flags = rustix::fs::fcntl_getfl(stdout.as_fd()).map_err(io)?;
-    rustix::fs::fcntl_setfl(stdout.as_fd(), flags | rustix::fs::OFlags::NONBLOCK).map_err(io)?;
+    let flags = rustix::fs::fcntl_getfl(fd).map_err(io)?;
+    rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK).map_err(io)?;
     Ok(())
 }
 
 fn spawn_host(program: &str) -> Result<Child, SupervisorError> {
-    let mut child = std::process::Command::new(program)
+    let child = std::process::Command::new(program)
         .arg("--quick-control-host")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()?;
-    set_stdin_nonblocking(&mut child)?;
-    set_stdout_nonblocking(&mut child)?;
+    set_pipe_nonblocking(child.stdin.as_ref())?;
+    set_pipe_nonblocking(child.stdout.as_ref())?;
     Ok(child)
 }
 
@@ -477,14 +469,14 @@ mod tests {
     fn helper_death_resolves_unacknowledged_scoped_open() {
         use flamewm_api::OutputId;
         let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 0);
-        let mut child = std::process::Command::new("sh")
+        let child = std::process::Command::new("sh")
             .args(["-c", "IFS= read -r _; exit 0"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("spawn helper fixture");
-        set_stdin_nonblocking(&mut child).expect("nonblocking stdin");
-        set_stdout_nonblocking(&mut child).expect("nonblocking stdout");
+        set_pipe_nonblocking(child.stdin.as_ref()).expect("nonblocking stdin");
+        set_pipe_nonblocking(child.stdout.as_ref()).expect("nonblocking stdout");
         sup.child = Some(child);
         let sequence = 55;
         sup.open_scoped(
@@ -568,12 +560,12 @@ mod tests {
     /// without draining, so writes hit backpressure.
     fn stalled_supervisor() -> QuickControlSupervisor {
         let mut sup = QuickControlSupervisor::new("sleep".to_owned());
-        let mut child = std::process::Command::new("sleep")
+        let child = std::process::Command::new("sleep")
             .arg("30")
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn sleep");
-        set_stdin_nonblocking(&mut child).expect("nonblocking stdin");
+        set_pipe_nonblocking(child.stdin.as_ref()).expect("nonblocking stdin");
         sup.child = Some(child);
         sup
     }
