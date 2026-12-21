@@ -24,7 +24,9 @@ pub fn vmrss_fallback_kb() -> Option<u64> {
 
 pub(crate) fn parse_status_vmrss(text: &str) -> Option<u64> {
     for line in text.lines() {
-        let (key, rest) = line.split_once(':')?;
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
         if key.trim() == "VmRSS" {
             let mut parts = rest.split_whitespace();
             return parts.next()?.parse::<u64>().ok();
@@ -73,6 +75,13 @@ mod tests {
         assert!((cpu_percent(500_000_000, 1_000_000_000) - 50.0).abs() < 1e-9);
         assert!((cpu_percent(2_000_000_000, 1_000_000_000) - 200.0).abs() < 1e-9);
         assert_eq!(cpu_percent(1, 0), 0.0);
+    }
+
+    #[test]
+    fn status_vmrss_skips_lines_without_colon() {
+        let _guard = crate::span::TEST_LOCK.lock().unwrap();
+        assert_eq!(parse_status_vmrss("Junk line\nVmRSS:\t  42 kB\n"), Some(42));
+        assert_eq!(parse_status_vmrss("Name: x\n"), None);
     }
 
     #[test]
