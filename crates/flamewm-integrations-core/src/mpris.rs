@@ -76,7 +76,10 @@ impl MprisController {
     pub fn snapshot(&self) -> MediaSnapshot {
         // A vanished active player keeps its bus name until the next reconcile(). Treat it as "no
         // active player" with the current generation, not a generation-0 default.
-        let active = self.active_bus_name.as_ref().and_then(|bus| self.players.get(bus));
+        let active = self
+            .active_bus_name
+            .as_ref()
+            .and_then(|bus| self.players.get(bus));
         let Some(player) = active else {
             return MediaSnapshot {
                 availability: if self.players.is_empty() {
