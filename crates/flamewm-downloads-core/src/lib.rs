@@ -337,6 +337,13 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
 /// `fs::copy` replacement that never follows a planted entry at `to`: any existing name is removed
 /// first, the copy is created exclusively, and it keeps the source's permission bits.
 fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    // Refuse before opening: opening a FIFO blocks forever, and a symlink is not a plain download.
+    if !fs::symlink_metadata(from)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "copy source is not a regular file",
+        ));
+    }
     match fs::remove_file(to) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
