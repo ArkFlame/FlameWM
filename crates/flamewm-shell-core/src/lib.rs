@@ -387,9 +387,7 @@ fn shed_round_robin(
     }
     // Largest whole-round count whose removal stays within `amount`. The binary search is
     // bounded by log2(max cap), not by the excess.
-    let removed_in_rounds = |rounds: i64| -> i64 {
-        caps.iter().map(|&cap| cap.min(rounds)).sum()
-    };
+    let removed_in_rounds = |rounds: i64| -> i64 { caps.iter().map(|&cap| cap.min(rounds)).sum() };
     let (mut low, mut high) = (0_i64, caps.iter().copied().max().unwrap_or(0));
     while low < high {
         let mid = low + (high - low + 1) / 2;
