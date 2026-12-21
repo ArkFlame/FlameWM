@@ -86,7 +86,8 @@ mod tests {
 
     #[test]
     fn claim_does_not_write_through_a_planted_symlink() {
-        let dir = std::env::temp_dir().join(format!("single-instance-symlink-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("single-instance-symlink-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let target = dir.join("victim");
         let lock = dir.join("lock");
