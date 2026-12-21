@@ -764,7 +764,7 @@ pub fn main() -> Result<(), String> {
     );
     // Layout saves are deferred to the background flusher, and statics are never dropped, so the
     // final layout is committed here. This runs even when the loop returned an error.
-    sticky::flush_now(&state_cell.borrow());
+    sticky::flush_now(&mut state_cell.borrow_mut());
     if let Err(error) = LayoutStore::flush_pending() {
         eprintln!("desktop: layout flush at exit failed: {error:?}");
     }

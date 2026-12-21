@@ -133,6 +133,14 @@ impl StickyState {
         }
     }
 
+    /// Clears every armed save after a synchronous write already committed the store.
+    fn mark_persisted(&mut self) {
+        self.persist_pending = false;
+        self.persist_armed = false;
+        self.persist_due = None;
+        self.wake.set(None);
+    }
+
     /// Clears the armed save when it is due at `now`; returns whether it should run.
     fn take_due(&mut self, now: Instant) -> bool {
         match self.persist_due {
@@ -361,11 +369,14 @@ pub(crate) fn clamp_notes_to_work_area(state: &mut DesktopState) {
     schedule_persist(state);
 }
 
-pub(crate) fn flush_now(state: &DesktopState) {
-    if state.sticky.persist_pending
-        && let Err(error) = sticky_persistence::persist(&state.sticky.path, &state.sticky.store)
-    {
-        eprintln!("desktop: sticky notes flush failed: {error:?}; pending save kept");
+pub(crate) fn flush_now(state: &mut DesktopState) {
+    if !state.sticky.persist_pending {
+        return;
+    }
+    match sticky_persistence::persist(&state.sticky.path, &state.sticky.store) {
+        // Clear the armed save too, or the debounce timer rewrites the same file once more.
+        Ok(()) => state.sticky.mark_persisted(),
+        Err(error) => eprintln!("desktop: sticky notes flush failed: {error:?}; pending save kept"),
     }
 }
 
