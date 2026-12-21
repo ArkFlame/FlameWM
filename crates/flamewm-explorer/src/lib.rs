@@ -1202,8 +1202,10 @@ pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     let current=fs::read_to_string(&dest).unwrap_or_default();
     if current.lines().any(|line|line.split_whitespace().next()==Some(uri.as_str())) {return Ok(());}
     fs::create_dir_all(dest.parent().unwrap_or(home))?;
+    // A bookmarks file without a trailing newline must not have the new URI glued onto its last line.
+    let sep=if current.is_empty()||current.ends_with('\n') {""} else {"\n"};
     let mut file=OpenOptions::new().append(true).create(true).open(dest)?;
-    writeln!(file,"{uri}")
+    writeln!(file,"{sep}{uri}")
 }
 fn unescape_uri(raw:&str)->Option<PathBuf>{
     use std::os::unix::ffi::OsStringExt;
