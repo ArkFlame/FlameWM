@@ -315,9 +315,15 @@ impl XRenderBackend {
             return Ok(());
         }
         let radius = radius.round().max(0.0).min((width.min(height) / 2) as f32) as u32;
-        if radius <= 1 {
+        if radius == 0 {
             // SAFETY: same validated rect/color inputs as `fill_rounded_rect`.
             return unsafe { self.fill_rect(x, y, width, height, color) };
+        }
+        if radius == 1 {
+            // Radius 1 is anti-aliased (not a square composite) so 3px/4px indicators keep
+            // their rounded ends. The AA path only calls back with radius 0.
+            // SAFETY: same validated rect/color inputs as `fill_rounded_rect`.
+            return unsafe { crate::xrender_aa::fill_rounded_rect(self, rect, 1.0, color) };
         }
 
         // Paint each destination pixel at most once. With PictOpOver, overlapping

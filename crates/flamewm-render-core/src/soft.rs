@@ -105,12 +105,17 @@ impl PixelBackend for SoftPixels {
 /// Horizontal inset of `rect`'s rounded outline on one row: the corner curve, or 0 away
 /// from the corners. Same curve the X11 painter uses, so both agree pixel for pixel.
 fn row_inset(width: u32, height: u32, radius: u32, row: u32) -> u32 {
-    if radius <= 1 || width == 0 || height == 0 {
+    if radius == 0 || width == 0 || height == 0 {
         return 0;
     }
     let corner_row = row.min(height.saturating_sub(1).saturating_sub(row));
     if corner_row >= radius {
         return 0;
+    }
+    if radius == 1 {
+        // A radius-1 corner is one pixel: notch it (1px inset on the outermost row) so the
+        // 3px/4px taskbar indicator reads as rounded instead of square.
+        return 1;
     }
     let r = f64::from(radius);
     let dy = r - (f64::from(corner_row) + 0.5);
@@ -456,6 +461,63 @@ mod tests {
         .expect("paint");
         assert_eq!(pixel(&pixels, width, 0, 0), [0, 0, 0, 0], "corner clipped");
         assert_eq!(pixel(&pixels, width, 4, 4), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_radius_one_box_notches_only_its_outer_corner_pixels() {
+        let (width, height) = (8, 3);
+        let mut pixels = frame(width, height);
+        let mut soft = SoftPixels::new();
+        soft.paint(
+            &mut pixels,
+            width,
+            height,
+            &[PixelOp::FillRoundedRect {
+                outer: RoundedRect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 3,
+                    radius: 1,
+                },
+                hole: None,
+                color: [255, 255, 255, 255],
+            }],
+        )
+        .expect("paint");
+        assert_eq!(pixel(&pixels, width, 0, 0), [0, 0, 0, 0], "top-left notch");
+        assert_eq!(pixel(&pixels, width, 7, 0), [0, 0, 0, 0], "top-right notch");
+        assert_eq!(pixel(&pixels, width, 0, 2), [0, 0, 0, 0], "bottom-left notch");
+        assert_eq!(pixel(&pixels, width, 7, 2), [0, 0, 0, 0], "bottom-right notch");
+        assert_eq!(pixel(&pixels, width, 1, 0), [255, 255, 255, 255]);
+        assert_eq!(pixel(&pixels, width, 0, 1), [255, 255, 255, 255]);
+        assert_eq!(pixel(&pixels, width, 6, 2), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_radius_zero_box_keeps_its_corner_pixels() {
+        let (width, height) = (8, 3);
+        let mut pixels = frame(width, height);
+        let mut soft = SoftPixels::new();
+        soft.paint(
+            &mut pixels,
+            width,
+            height,
+            &[PixelOp::FillRoundedRect {
+                outer: RoundedRect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 3,
+                    radius: 0,
+                },
+                hole: None,
+                color: [255, 255, 255, 255],
+            }],
+        )
+        .expect("paint");
+        assert_eq!(pixel(&pixels, width, 0, 0), [255, 255, 255, 255]);
+        assert_eq!(pixel(&pixels, width, 7, 2), [255, 255, 255, 255]);
     }
 
     #[test]
