@@ -639,7 +639,9 @@ fn write_file(
             inner: &mut out,
             space: &mut state.space,
         };
-        copy_tracked(data, &mut sink, rep)
+        // One byte past the declared size is read so an over-long entry is still detected by the
+        // length check below, while a forged stream cannot write beyond that bound.
+        copy_tracked(&mut data.take(declared.saturating_add(1)), &mut sink, rep)
     };
     let finished = copied.and_then(|n| -> Result<u64> {
         // A cancel that arrived after the last read must not publish the target.
