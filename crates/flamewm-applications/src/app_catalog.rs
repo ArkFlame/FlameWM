@@ -847,17 +847,13 @@ impl LaunchTarget {
     }
 }
 
-fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-    flamewm_api::uri::percent_decode_bytes(bytes)
-}
-
 /// The local path named by `uri`, only for an unambiguous empty-host `file://` URI whose decoded
 /// bytes re-encode to exactly `uri`. Anything else returns `None` and keeps the URI verbatim.
 fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let path = uri.strip_prefix("file://")?.strip_prefix('/')?;
     let encoded = format!("/{path}");
-    let bytes = percent_decode(encoded.as_bytes())?;
+    let bytes = flamewm_api::uri::percent_decode_bytes(encoded.as_bytes())?;
     if bytes.contains(&0) || flamewm_api::uri::percent_encode_path(&bytes) != encoded {
         return None;
     }
