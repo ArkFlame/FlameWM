@@ -641,6 +641,9 @@ impl NotificationHost {
                 &event.action.action,
                 event.action.button,
             ) {
+                // A right-click release never opens the centre, so the outside-press latch
+                // from a centre it just closed must not swallow the next primary bell click.
+                self.closed_by_press = None;
                 return false;
             }
             // The bell release that closed the centre by outside press is the same click.
