@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use crate::css::strip_comments;
 
 const IMPORT_KEYWORD: &str = "@import";
+/// Deepest partial chain allowed. Each partial is inlined once, but a long chain of distinct files
+/// would otherwise recurse once per file on the compiler's stack.
+const MAX_IMPORT_DEPTH: usize = 64;
 
 /// Expands every `@import` in `source`, the text of `file`, into one flat stylesheet.
 pub fn expand_imports(file: &Path, source: &str) -> Result<String, String> {
@@ -60,6 +63,12 @@ impl Expander {
             let partial = fs::read_to_string(&resolved).map_err(|error| {
                 format!("failed to read @import {}: {error}", resolved.display())
             })?;
+            if self.stack.len() > MAX_IMPORT_DEPTH {
+                return Err(format!(
+                    "@import nests deeper than {MAX_IMPORT_DEPTH} levels at {}",
+                    file.display()
+                ));
+            }
             self.stack.push(resolved.clone());
             self.expand(&resolved, &partial)?;
             self.stack.pop();

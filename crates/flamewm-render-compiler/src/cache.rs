@@ -3,6 +3,7 @@
 //! from source instead. Entries are capped in size and count.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -37,10 +38,18 @@ pub fn store(dir: &Path, key: u64, document: &CompiledDocument) {
     if bytes.len() > MAX_ENTRY_BYTES || fs::create_dir_all(dir).is_err() {
         return;
     }
-    // Per-process temp name so concurrent writers never share a partial file.
+    // Per-process temp name so concurrent writers never share a partial file. The name is
+    // predictable, so a stale entry (or a planted symlink) is unlinked first and the file is
+    // created exclusively: `create_new` never follows a symlink into another file.
     let temp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
     let path = entry_path(dir, key);
-    if fs::write(&temp, &bytes)
+    let _ = fs::remove_file(&temp);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(&bytes));
+    if written
         .and_then(|()| fs::rename(&temp, &path))
         .is_err()
     {
@@ -128,5 +137,21 @@ mod tests {
             load(&dir, MAX_ENTRIES as u64 + 7).is_some(),
             "newest entry survives"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_never_writes_through_a_planted_temp_symlink() {
+        let dir = fixture_dir("symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let key = 9;
+        let temp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &temp).unwrap();
+        store(&dir, key, &document(3));
+        assert_eq!(fs::read(&victim).unwrap(), b"keep", "symlink target untouched");
+        assert!(load(&dir, key).is_some(), "entry stored despite the symlink");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
