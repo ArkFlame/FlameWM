@@ -269,6 +269,8 @@ fn run(
                     // the owner and drop CLIPBOARD for everyone.
                     if let Err(error) = answer(&conn, &served, &req, &mut pending) {
                         eprintln!("flamewm: clipboard owner refused a request: {error}");
+                        // Without a notify the requestor waits out its own timeout; answer it as refused.
+                        let _ = refuse(&conn, &req);
                     }
                     conn.flush().map_err(err)?;
                 }
@@ -289,6 +291,22 @@ fn run(
         let _ = abort_transfers(&conn, &mut pending);
     }
     outcome.map(|_| ())
+}
+
+/// Sends a SelectionNotify with property NONE, so a failed request is refused at once.
+fn refuse(conn: &RustConnection, req: &SelectionRequestEvent) -> Result<(), String> {
+    let notify = SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: req.time,
+        requestor: req.requestor,
+        selection: req.selection,
+        target: req.target,
+        property: NONE,
+    };
+    conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify)
+        .map(|_| ())
+        .map_err(err)
 }
 
 fn answer(
