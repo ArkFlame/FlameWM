@@ -48,7 +48,13 @@ pub(crate) fn emit_results(scenario: &str, results: &[(String, bool, String)], j
     if json {
         let items: Vec<String> = results
             .iter()
-            .map(|(n, ok, d)| format!("{{\"name\":{n:?},\"pass\":{ok},\"detail\":{d:?}}}"))
+            .map(|(n, ok, d)| {
+                format!(
+                    "{{\"name\":{},\"pass\":{ok},\"detail\":{}}}",
+                    json_str(n),
+                    json_str(d)
+                )
+            })
             .collect();
         println!(
             "{{\"scenario\":\"{scenario}\",\"pass\":{pass},\"checks\":[{}]}}",
@@ -61,4 +67,14 @@ pub(crate) fn emit_results(scenario: &str, results: &[(String, bool, String)], j
         println!("CANARY_{scenario} pass={pass} checks={}", results.len());
     }
     pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_str;
+
+    #[test]
+    fn json_str_uses_json_escapes_for_control_characters() {
+        assert_eq!(json_str("a\u{1b}\"b"), "\"a\\u001b\\\"b\"");
+    }
 }
