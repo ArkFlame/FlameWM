@@ -127,12 +127,12 @@ impl IconThemeIndex {
 
     #[must_use]
     pub fn load(theme_dir: &Path) -> Option<Self> {
+        use std::io::Read as _;
         let name = theme_dir
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default();
         // Theme dirs can be user-writable: bound the read so a huge file cannot exhaust memory.
-        use std::io::Read as _;
         let mut bytes = Vec::new();
         fs::File::open(theme_dir.join("index.theme"))
             .ok()?
