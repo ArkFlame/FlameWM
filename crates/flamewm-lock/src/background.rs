@@ -65,6 +65,9 @@ pub fn reference_navy(w: u32, h: u32) -> Vec<u8> {
     let (wu, hu) = (w as usize, h as usize);
     let s = layout::fit(w, h).s;
     let (wf, hf) = (f64::from(w), f64::from(h));
+    if wu == 0 || hu == 0 {
+        return Vec::new();
+    }
 
     // Per-column and per-row squared distance terms, normalised by radius,
     // so the inner loop is an add and a polynomial with no exp().
@@ -83,9 +86,6 @@ pub fn reference_navy(w: u32, h: u32) -> Vec<u8> {
         })
         .collect();
 
-    if wu == 0 || hu == 0 {
-        return Vec::new();
-    }
     let mut out = vec![0u8; wu * hu * 4];
     for (y, out_row) in out.chunks_exact_mut(wu * 4).enumerate() {
         let t = if hu > 1 {

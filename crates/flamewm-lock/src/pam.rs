@@ -240,7 +240,7 @@ impl DynamicPam {
             library: self,
             handle: ptr::null_mut(),
             user: CString::new(username).map_err(|error| error.to_string())?,
-            answers,
+            _answers: answers,
             conv,
         })
     }
@@ -284,8 +284,9 @@ struct LibPamSession<'a> {
     library: &'a DynamicPam,
     handle: *mut c_void,
     user: CString,
-    // Boxed so the addresses handed to libpam stay stable across moves.
-    answers: Box<Answers>,
+    // Boxed so the addresses handed to libpam stay stable across moves. Read only through
+    // `appdata_ptr`; the field keeps the allocation alive and wipes it on drop.
+    _answers: Box<Answers>,
     conv: Box<PamConv>,
 }
 
@@ -320,7 +321,6 @@ impl PamSession for LibPamSession<'_> {
             unsafe { (self.library.end)(self.handle, status) };
             self.handle = ptr::null_mut();
         }
-        let _ = &self.answers;
     }
 }
 

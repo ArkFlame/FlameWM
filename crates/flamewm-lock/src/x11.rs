@@ -153,6 +153,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 type DpmsEnableFn = unsafe extern "C" fn(*mut Display) -> c_int;
@@ -186,6 +187,8 @@ impl Dpms {
             let force_level = dlsym(handle, c"DPMSForceLevel".as_ptr());
             let info = dlsym(handle, c"DPMSInfo".as_ptr());
             if enable.is_null() || force_level.is_null() || info.is_null() {
+                // Nothing was resolved, so the handle has no users: release it.
+                dlclose(handle);
                 return None;
             }
             Some(Self {
