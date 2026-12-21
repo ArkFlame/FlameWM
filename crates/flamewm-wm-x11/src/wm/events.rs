@@ -5,7 +5,7 @@ use super::*;
 use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
 /// Most `_NET_WM_STATE` atoms read back from a client (EWMH defines about 15).
-const MAX_WM_STATE_ATOMS: u32 = 64;
+const MAX_WM_STATE_ATOMS: u32 = 1024;
 
 thread_local! {
     /// A root desktop-metadata `PropertyNotify` was seen in this event-batch drain.
@@ -709,7 +709,7 @@ impl<C: Connection> Wm<'_, C> {
             WindowKind::Dock => return self.map_dock(event.window),
             WindowKind::Normal | WindowKind::Utility => {}
         }
-        self.manage(event.window, &geometry, false, kind)
+        self.manage(event.window, &geometry, false, kind, false)
     }
 
     /// `MapNotify` without a preceding `MapRequest` arrives for windows the WM
@@ -763,7 +763,7 @@ impl<C: Connection> Wm<'_, C> {
             .insert(window, types);
         if matches!(kind, WindowKind::Normal | WindowKind::Utility) {
             let geometry = self.conn.get_geometry(window)?.reply()?;
-            return self.manage(window, &geometry, false, kind);
+            return self.manage(window, &geometry, false, kind, true);
         }
         Ok(())
     }
@@ -1181,7 +1181,8 @@ impl<C: Connection> Wm<'_, C> {
     /// The `_NET_WM_STATE` atoms `client` currently carries.
     pub(super) fn read_net_wm_state(&self, client: Window) -> Result<Vec<Atom>, ReplyError> {
         // EWMH defines about 15 states; a client can grow the property to tens of MiB and it is
-        // re-read on every notify, so only a bounded prefix is read.
+        // re-read on every notify, so only a bounded prefix is read. The cap is generous enough
+        // that a real list is never truncated before `update_demands_attention` rewrites it.
         let reply = self
             .conn
             .get_property(

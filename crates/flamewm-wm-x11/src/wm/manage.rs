@@ -167,7 +167,7 @@ impl<C: Connection> Wm<'_, C> {
                     let Some(geometry) = geometry else {
                         continue;
                     };
-                    self.manage(window, &geometry, true, kind)
+                    self.manage(window, &geometry, true, kind, true)
                 }
             };
             // A client destroyed after the tree query is skipped; the scan keeps going.
@@ -390,6 +390,7 @@ impl<C: Connection> Wm<'_, C> {
         geometry: &GetGeometryReply,
         adopt: bool,
         kind: WindowKind,
+        was_mapped: bool,
     ) -> Result<(), ReplyOrIdError> {
         if self.clients.contains_key(&window) {
             self.conn.map_window(window)?;
@@ -767,7 +768,9 @@ impl<C: Connection> Wm<'_, C> {
             transient_for,
             minimized: false,
             sticky: false,
-            ignore_unmap: 1,
+            // ReparentWindow emits UnmapNotify only for a window that was mapped; an unmapped
+            // MapRequest adoption must not leave a stale count to swallow the first real unmap.
+            ignore_unmap: u8::from(was_mapped),
             // Initialized Unmapped; every later change goes through
             // `window_ops::set_frame_mapped`.
             frame_map: FrameMap::Unmapped,
