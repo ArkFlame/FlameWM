@@ -124,11 +124,12 @@ pub(super) fn resume_device(
 
 /// Builds device, GBM, EGL, renderer and outputs again from the descriptor logind handed back.
 ///
-/// Ordering invariant: every fallible step runs before the state the compositor reads is given up.
-/// The replacement notifier is registered and the outputs are rescanned first; only after the scan
-/// succeeds is the old notifier token removed, the new one stored, and `paused` cleared. A failure
-/// anywhere leaves `paused` set and the old notifier registered, and schedules one budgeted retry
-/// that rebuilds again from a duplicate of the same descriptor (see `arm_rebuild_retry`).
+/// Ordering invariant: the replacement notifier is registered first. The old notifier token is
+/// removed, the new one stored and `paused` cleared only after the connector scan succeeds. The
+/// device, GBM, renderer and outputs are torn down and swapped before the scan, so a scan failure
+/// leaves them rebuilt but empty with `paused` still set (nothing reads them while paused), the
+/// old notifier registered, and one budgeted retry scheduled that rebuilds everything again from
+/// a duplicate of the same descriptor (see `arm_rebuild_retry`).
 pub(super) fn rebuild(
     state: &mut State,
     drm: &Rc<RefCell<Drm>>,
@@ -164,8 +165,8 @@ fn rebuild_attempt(
     crate::dmabuf::refresh_feedback(state, &renderer);
 
     let mut d = drm.borrow_mut();
-    // Registered before any teardown: a failure here leaves the outputs, the pause and the old
-    // notifier exactly as they were. The old token is removed only once the scan has succeeded.
+    // The notifier is registered before any teardown. The old token is removed only once the scan
+    // has succeeded; the outputs and device are swapped earlier and stay empty while `paused`.
     let handle = d.handle.clone();
     let again = Rc::clone(drm);
     let token = handle.insert_source(notifier, move |event, metadata, state| {
