@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn an_unused_key_is_ignored() {
         let mapper = mapper();
-        // Space has no meaning in a password field's control set here.
+        // Space is printable text, not a control key, so it reaches the password buffer as a character.
         assert_eq!(to_key(&mapper, 65), Some(Key::Char(' ')));
         // An unmapped keycode must not panic or invent a character.
         assert_eq!(to_key(&mapper, 200), None);
