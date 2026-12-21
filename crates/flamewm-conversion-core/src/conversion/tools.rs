@@ -249,55 +249,125 @@ pub(super) fn extract_provider(path: &Path) -> Option<&'static str> {
 /// Lists the archive (names, then entry kinds) without extracting it, and refuses it when
 /// `validate_listing` does. Uses `unzip -Z` (zipinfo) for zip and `tar -t` for tar.gz.
 fn check_archive_listing(provider: &str, program: &str, source: &Path) -> Result<(), String> {
-    let (names_args, kinds_args): (&[&str], &[&str]) = if provider == "unzip" {
-        (&["-Z1"], &["-Zl"])
+    let (format, names_args, kinds_args): (ListingFormat, &[&str], &[&str]) = if provider == "unzip"
+    {
+        (ListingFormat::Zip, &["-Z1"], &["-Zl"])
     } else {
-        (&["-tzf"], &["-tvzf"])
+        (ListingFormat::Tar, &["-tzf"], &["-tvzf"])
     };
     let names = listing_output(program, names_args, source)?;
     let kinds = listing_output(program, kinds_args, source)?;
-    validate_listing(&names, &kinds)
+    validate_listing(format, &names, &kinds)
 }
 
+/// Runs one listing under the extraction timeout; a timeout kills the whole process group.
 fn listing_output(program: &str, args: &[&str], source: &Path) -> Result<String, String> {
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .arg(source)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|err| format!("list archive: {err}"))?;
-    if !output.status.success() {
-        return Err(format!("archive listing failed: {}", output.status));
+        .stdin(std::process::Stdio::null());
+    let (status, stdout) = output_with_timeout(command, MEDIA_TIMEOUT)?;
+    if !status.success() {
+        return Err(format!("archive listing failed: {status}"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Entry and total-size caps applied to any listed archive before extraction starts.
+const MAX_LISTED_ENTRIES: usize = 100_000;
+const MAX_LISTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListingFormat {
+    /// `tar -tzf` names and `tar -tvzf` lines: `mode owner/group size date time name`.
+    Tar,
+    /// `unzip -Z1` names and `zipinfo -l` lines, with an `Archive:`/`Zip file size:` header
+    /// and a `N files, M bytes uncompressed` footer.
+    Zip,
+}
+
+/// Name check shared by both formats. Refuses absolute, drive-prefixed and `..` parts, splitting
+/// on both `/` and `\` so a Windows-style `..\x` in a zip cannot slip through on Linux.
+fn unsafe_entry_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    matches!(bytes.first(), Some(b'/' | b'\\'))
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+        || name
+            .split(|c: char| c == '/' || c == '\\')
+            .any(|part| part == "..")
+}
+
+/// Byte count from a zip footer such as `4 files, 3 bytes uncompressed, ...`.
+fn zip_footer_bytes(line: &str) -> Result<u64, String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words
+        .windows(2)
+        .position(|pair| pair[0] == "bytes" && pair[1].starts_with("uncompressed"))
+        .and_then(|index| index.checked_sub(1).and_then(|prev| words.get(prev)))
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| "zip size footer unreadable: refused".to_owned())
 }
 
 /// Pure check of an archive listing. `names` has one entry name per line; `kinds` has one
-/// verbose line per entry whose first byte is the type (`-` file, `d` dir, `l` symlink,
-/// `h` hard link, `b`/`c` device, `p` FIFO, `s` socket, `?` unknown). Rejects `..`, root or
-/// drive-prefixed names, and every link or special node. Header and footer lines of zipinfo
-/// start with `A` or a digit, so they never match.
-pub(super) fn validate_listing(names: &str, kinds: &str) -> Result<(), String> {
+/// verbose line per entry. Every line that is not a known entry, header or footer is refused,
+/// so an unexpected layout fails closed. Entry lines start with `-` (file) or `d` (folder).
+/// Any other first byte (`l` link, `h` hard link, `b`/`c` device, `p` FIFO, `s` socket, `?`)
+/// is refused. Also refuses unsafe names, more than [`MAX_LISTED_ENTRIES`] entries, and a total
+/// size over [`MAX_LISTED_BYTES`].
+pub(super) fn validate_listing(
+    format: ListingFormat,
+    names: &str,
+    kinds: &str,
+) -> Result<(), String> {
+    let mut entries = 0usize;
     for line in names.lines() {
-        let unsafe_name = std::path::Path::new(line).components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        });
-        if unsafe_name {
+        entries += 1;
+        if entries > MAX_LISTED_ENTRIES {
+            return Err("archive holds too many entries: refused".to_owned());
+        }
+        if unsafe_entry_name(line) {
             return Err(format!("archive entry escapes its folder: {line}"));
         }
     }
+    let mut kind_lines = 0usize;
+    let mut total: u64 = 0;
+    let mut zip_total = None;
     for line in kinds.lines() {
-        if matches!(
-            line.as_bytes().first(),
-            Some(b'l' | b'h' | b'b' | b'c' | b'p' | b's' | b'?')
-        ) {
-            return Err("archive holds a link or special file: refused".to_owned());
+        if format == ListingFormat::Zip {
+            if line.starts_with("Archive:") || line.starts_with("Zip file size:") {
+                continue;
+            }
+            if line.contains("bytes uncompressed") {
+                if zip_total.replace(zip_footer_bytes(line)?).is_some() {
+                    return Err("zip listing has two size footers: refused".to_owned());
+                }
+                continue;
+            }
         }
+        if !matches!(line.as_bytes().first(), Some(b'-' | b'd')) {
+            return Err(format!("archive holds a link or special entry: refused ({line})"));
+        }
+        kind_lines += 1;
+        if format == ListingFormat::Tar {
+            let size = line
+                .split_whitespace()
+                .nth(2)
+                .and_then(|field| field.parse::<u64>().ok())
+                .ok_or("tar listing size unreadable: refused")?;
+            total = total
+                .checked_add(size)
+                .ok_or("archive size overflows: refused")?;
+        }
+    }
+    if format == ListingFormat::Zip {
+        total = zip_total.ok_or("zip listing has no size footer: refused")?;
+    }
+    if kind_lines != entries {
+        return Err("archive listing does not match its entries: refused".to_owned());
+    }
+    if total > MAX_LISTED_BYTES {
+        return Err("archive is too large when extracted: refused".to_owned());
     }
     Ok(())
 }
@@ -514,37 +584,88 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod listing_tests {
-    use super::validate_listing;
+    use super::{validate_listing, ListingFormat::{Tar, Zip}};
 
-    #[test]
-    fn plain_files_and_folders_pass() {
-        let names = "pkg/\npkg/readme.txt\npkg/sub/a b.txt\n";
-        let kinds = "drwxr-xr-x u/g 0 2026-01-01 pkg/\n-rw-r--r-- u/g 3 2026-01-01 pkg/readme.txt\n";
-        assert!(validate_listing(names, kinds).is_ok());
+    // Real `tar -tvzf` / `tar -tzf` lines (GNU tar 1.35, default escape quoting).
+    const TAR_DIR: &str = "drwxrwxr-x linsaftw/linsaftw 0 2026-12-21 04:15 pkg/";
+    const TAR_FILE: &str = "-rw-rw-r-- linsaftw/linsaftw 2 2026-12-21 04:15 pkg/readme.txt";
+    const TAR_SPACED: &str = "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 pkg/sub/a -> b.txt";
+    const TAR_LINK: &str = "lrwxrwxrwx linsaftw/linsaftw 0 2026-12-21 04:15 pkg/link -> /etc";
+    const TAR_HARD: &str = "hrw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/readme.txt link to pkg/hard.txt";
+    const TAR_FIFO: &str = "prw-rw-r-- linsaftw/linsaftw 0 2026-12-21 04:15 pkg/fifo";
+
+    // Real `unzip -Z1` / `zipinfo -l` output (Info-ZIP 3.0).
+    const ZIP_HEADER: &str = "Archive:  good.zip";
+    const ZIP_SIZE: &str = "Zip file size: 625 bytes, number of entries: 4";
+    const ZIP_DIR: &str = "drwxrwxr-x  3.0 unx        0 bx        0 stor 26-Dec-21 04:15 pkg/";
+    const ZIP_FILE: &str = "-rw-rw-r--  3.0 unx        2 tx        2 stor 26-Dec-21 04:15 pkg/readme.txt";
+    const ZIP_FOOTER: &str = "4 files, 3 bytes uncompressed, 3 bytes compressed:  0.0%";
+    const ZIP_LINK: &str = "lrwxrwxrwx  3.0 unx        4 bx        4 stor 26-Dec-21 04:15 pkg/link";
+
+    fn tar(names: &[&str], kinds: &[&str]) -> Result<(), String> {
+        let names = names.join("\n");
+        let kinds = kinds.join("\n");
+        validate_listing(Tar, &names, &kinds)
     }
 
     #[test]
-    fn parent_and_absolute_names_are_refused() {
-        let kinds = "-rw-r--r-- u/g 1 x\n";
-        assert!(validate_listing("../escape.txt\n", kinds).is_err());
-        assert!(validate_listing("a/../../escape.txt\n", kinds).is_err());
-        assert!(validate_listing("/etc/passwd\n", kinds).is_err());
-        assert!(validate_listing("..\n", kinds).is_err());
-        assert!(validate_listing("ok/..hidden/file\n", kinds).is_ok());
+    fn real_tar_listing_passes() {
+        assert!(tar(&["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"],
+            &[TAR_DIR, TAR_FILE, TAR_SPACED, "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"]).is_ok());
+        assert!(tar(&["ok/..hidden/file"], &["-rw-r--r-- u/g 1 2026 ok/..hidden/file"]).is_ok());
     }
 
     #[test]
-    fn symlink_and_hardlink_entries_are_refused() {
-        let names = "link\nlink/escape.txt\n";
-        assert!(validate_listing(names, "lrwxrwxrwx u/g 0 link -> /etc\n").is_err());
-        assert!(validate_listing("x\n", "hrw-r--r-- u/g 0 x link to /etc/passwd\n").is_err());
-        assert!(validate_listing("dev\n", "crw-r--r-- u/g 1, 3 dev\n").is_err());
-        assert!(validate_listing("fifo\n", "prw-r--r-- u/g 0 fifo\n").is_err());
+    fn unsafe_names_are_refused_for_both_formats() {
+        for name in ["../x", "a/../../x", "/etc/passwd", "..", "..\\x", "a\\..\\x", "C:evil", "\\\\srv\\x"] {
+            assert!(tar(&[name], &[TAR_FILE]).is_err(), "tar {name}");
+            assert!(validate_listing(Zip, name, ZIP_FILE).is_err(), "zip {name}");
+        }
     }
 
     #[test]
-    fn zipinfo_header_and_footer_lines_do_not_trip_the_check() {
-        let kinds = "Archive:  ok.zip\n-rw-r--r--  3.0 unx 1 t- defX 26 file.txt\n1 file, 1 bytes\n";
-        assert!(validate_listing("file.txt\n", kinds).is_ok());
+    fn tar_links_and_specials_are_refused() {
+        for kind in [TAR_LINK, TAR_HARD, TAR_FIFO, "crw-r--r-- u/g 1, 3 2026-12-21 04:15 dev"] {
+            assert!(tar(&["x"], &[kind]).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn zip_symlink_and_unknown_lines_are_refused() {
+        assert!(validate_listing(Zip, "pkg/link\n", &format!("{ZIP_HEADER}\n{ZIP_LINK}\n{ZIP_FOOTER}")).is_err());
+        assert!(validate_listing(Zip, "x\n", &format!("{ZIP_HEADER}\n?rw-r--r--  3.0 unx 1 tx\n{ZIP_FOOTER}")).is_err());
+        assert!(validate_listing(Zip, "x\n", &format!("{ZIP_HEADER}\nweird line\n{ZIP_FOOTER}")).is_err());
+    }
+
+    #[test]
+    fn real_zip_listing_passes() {
+        let names = "pkg/\npkg/readme.txt\n";
+        let kinds = format!("{ZIP_HEADER}\n{ZIP_SIZE}\n{ZIP_DIR}\n{ZIP_FILE}\n{ZIP_FOOTER}\n");
+        assert!(validate_listing(Zip, names, &kinds).is_ok());
+    }
+
+    #[test]
+    fn zip_without_footer_is_refused() {
+        let kinds = format!("{ZIP_HEADER}\n{ZIP_FILE}\n");
+        assert!(validate_listing(Zip, "pkg/readme.txt\n", &kinds).is_err());
+    }
+
+    #[test]
+    fn name_and_entry_counts_must_agree() {
+        assert!(tar(&["a", "b"], &[TAR_FILE]).is_err());
+        assert!(tar(&["a"], &[TAR_FILE, TAR_FILE]).is_err());
+    }
+
+    #[test]
+    fn unreadable_tar_size_is_refused() {
+        assert!(tar(&["x"], &["-rw-r--r-- u/g size x"]).is_err());
+    }
+
+    #[test]
+    fn total_size_and_entry_caps_are_enforced() {
+        let big = "-rw-r--r-- u/g 3000000000 2026-01-01 00:00 a";
+        assert!(tar(&["a", "b"], &[big, big]).is_err());
+        let many = vec!["x"; super::MAX_LISTED_ENTRIES + 1].join("\n");
+        assert!(validate_listing(Tar, &many, "").is_err());
     }
 }

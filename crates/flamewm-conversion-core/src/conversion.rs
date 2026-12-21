@@ -23,6 +23,8 @@ const MAX_DOCUMENT_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 /// Audio and video transcodes take minutes for long sources; the stalled-child
 /// guard still stops a hung ffmpeg, and the timeout kills its process group.
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Largest `tar -tv` / `zipinfo -l` listing read before an archive is refused (about 100k entries).
+const LISTING_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// First and largest wait between two `try_wait` checks of a converter child.
 const CONVERTER_POLL_FIRST: Duration = Duration::from_millis(5);
 const CONVERTER_POLL_MAX: Duration = Duration::from_millis(200);
@@ -136,6 +138,50 @@ fn wait_for_converter_with_timeout(
     let mut child = command
         .spawn()
         .map_err(|err| format!("run ImageMagick: {err}"))?;
+    wait_child_with_timeout(&mut child, timeout)
+}
+
+/// Runs a listing tool under the same group, cancel and timeout rules as converters and
+/// returns its stdout. The pipe is drained on a thread so a large listing cannot block the child.
+pub(super) fn output_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>), String> {
+    command
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("list archive: {err}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("archive listing has no stdout")?;
+    let reader = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        // One byte past the cap tells an oversized listing apart from an exact fit.
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(stdout, LISTING_MAX_BYTES + 1),
+            &mut buffer,
+        )
+        .map(|_| buffer)
+    });
+    let status = wait_child_with_timeout(&mut child, timeout)?;
+    let buffer = reader
+        .join()
+        .map_err(|_| "archive listing reader panicked".to_owned())?
+        .map_err(|err| format!("read archive listing: {err}"))?;
+    if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > LISTING_MAX_BYTES {
+        return Err("archive listing is too large: refused".to_owned());
+    }
+    Ok((status, buffer))
+}
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<ExitStatus, String> {
     let started = Instant::now();
     let epoch = CANCEL_EPOCH.load(Ordering::Acquire);
     // Short first waits keep a quick tool's latency low; the wait doubles to a cap so a
@@ -145,12 +191,12 @@ fn wait_for_converter_with_timeout(
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if CANCEL_EPOCH.load(Ordering::Acquire) != epoch => {
-                terminate_converter(&mut child);
+                terminate_converter(child);
                 let _ = child.wait();
                 return Err("conversion cancelled".to_owned());
             }
             Ok(None) if started.elapsed() >= timeout => {
-                terminate_converter(&mut child);
+                terminate_converter(child);
                 let _ = child.wait();
                 return Err("image conversion timed out".to_owned());
             }
@@ -159,7 +205,7 @@ fn wait_for_converter_with_timeout(
                 wait = (wait * 2).min(CONVERTER_POLL_MAX);
             }
             Err(err) => {
-                terminate_converter(&mut child);
+                terminate_converter(child);
                 let _ = child.wait();
                 return Err(format!("wait for ImageMagick: {err}"));
             }
