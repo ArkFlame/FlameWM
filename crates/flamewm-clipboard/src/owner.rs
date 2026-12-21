@@ -293,7 +293,7 @@ fn run(
     outcome.map(|_| ())
 }
 
-/// Sends a SelectionNotify with property NONE, so a failed request is refused at once.
+/// Sends a `SelectionNotify` with property NONE, so a failed request is refused at once.
 fn refuse(conn: &RustConnection, req: &SelectionRequestEvent) -> Result<(), String> {
     let notify = SelectionNotifyEvent {
         response_type: SELECTION_NOTIFY_EVENT,
