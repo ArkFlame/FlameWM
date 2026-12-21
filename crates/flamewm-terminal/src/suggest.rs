@@ -113,7 +113,7 @@ impl Trie {
         let id = if let Some(id) = self.nodes[node].exact {
             let command = &mut self.commands[id];
             command.rank = Rank {
-                count: command.rank.count + uses,
+                count: command.rank.count.saturating_add(uses),
                 seq,
             };
             id
@@ -315,7 +315,8 @@ fn compact_lines(text: &str) -> String {
             continue;
         }
         if let Some(entry) = totals.get_mut(&*command) {
-            entry.0 += uses;
+            // A hand-edited store can carry huge counts; saturate instead of overflowing.
+            entry.0 = entry.0.saturating_add(uses);
             entry.1 = index;
         } else {
             totals.insert(command.into_owned(), (uses, index));
@@ -950,6 +951,14 @@ mod tests {
         assert_eq!(trie.best_extension("g"), Some("git commit -m \"test\""));
         assert_eq!(trie.best_extension("git s"), Some("git stash"));
         assert_eq!(trie.best_extension("x"), None);
+    }
+
+    #[test]
+    fn trie_saturates_huge_use_counts_instead_of_overflowing() {
+        let mut trie = Trie::default();
+        trie.add("make", u64::MAX, 1);
+        trie.add("make", 5, 2);
+        assert_eq!(trie.uses("make"), Some(u64::MAX));
     }
 
     #[test]
