@@ -342,3 +342,14 @@ fn slider_move_on_a_muted_row_unmutes_once_per_interval() {
     assert!(unmute_before_volume(&mut snapshot, 0).is_none());
     assert!(snapshot.audio_unmute_sent.is_none());
 }
+
+#[test]
+fn unmute_gate_claims_each_row_once_within_retry_window() {
+    let mut sent = None;
+    assert!(unmute_gate_open(&mut sent, "endpoint:sink:1"));
+    // A repeat for the same row inside the window is refused (no unmute storm)...
+    assert!(!unmute_gate_open(&mut sent, "endpoint:sink:1"));
+    // ...but a different row is claimed independently and replaces the record.
+    assert!(unmute_gate_open(&mut sent, "endpoint:sink:2"));
+    assert!(matches!(&sent, Some((id, _)) if id == "endpoint:sink:2"));
+}

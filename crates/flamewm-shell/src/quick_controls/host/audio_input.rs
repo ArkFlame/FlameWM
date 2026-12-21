@@ -181,20 +181,49 @@ pub(crate) fn unmute_before_volume(
         snapshot.audio_unmute_sent = None;
         return None;
     }
-    let recently_sent = matches!(
-        &snapshot.audio_unmute_sent,
-        Some((id, sent_at)) if *id == row.id && sent_at.elapsed() < AUDIO_UNMUTE_RETRY
-    );
-    if recently_sent {
+    if !unmute_gate_open(&mut snapshot.audio_unmute_sent, &row.id) {
         return None;
     }
-    snapshot.audio_unmute_sent = Some((row.id.clone(), std::time::Instant::now()));
     crate::taskbar::status::audio::system_action_for_row(
         &snapshot.system,
         &row.id,
         None,
         Some(false),
     )
+}
+
+/// Claims the unmute slot for `row_id`: true when no unmute went out for it within
+/// [`AUDIO_UNMUTE_RETRY`], and records the send. Shared by slider, key and wheel paths.
+pub(crate) fn unmute_gate_open(
+    sent: &mut Option<(String, std::time::Instant)>,
+    row_id: &str,
+) -> bool {
+    let recently_sent = matches!(
+        sent.as_ref(),
+        Some((id, sent_at)) if id.as_str() == row_id && sent_at.elapsed() < AUDIO_UNMUTE_RETRY
+    );
+    if recently_sent {
+        return false;
+    }
+    *sent = Some((row_id.to_owned(), std::time::Instant::now()));
+    true
+}
+
+/// Volume hotkeys and wheel ticks write the default sink: when it is muted, unmute it once
+/// (same gate as the slider) so the volume write is audible. `None` when unmuted or gated.
+pub fn default_sink_unmute(
+    system: &flamewm_api::system::SystemSnapshot,
+    sent: &mut Option<(String, std::time::Instant)>,
+) -> Option<flamewm_control_core::ControlRequest> {
+    let row = crate::taskbar::status::audio::default_endpoint_row(&system.audio)?;
+    if !row.muted {
+        *sent = None;
+        return None;
+    }
+    if !unmute_gate_open(sent, &row.id) {
+        return None;
+    }
+    crate::taskbar::status::audio::system_action_for_row(system, &row.id, None, Some(false))
 }
 
 /// Pointer x on the slider track -> snapped percent under the current cap.

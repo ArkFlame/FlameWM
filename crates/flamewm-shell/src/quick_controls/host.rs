@@ -76,6 +76,7 @@ mod weather_network;
 use weather_network::*;
 mod audio_input;
 use audio_input::*;
+pub use audio_input::default_sink_unmute;
 mod surfaces;
 pub use surfaces::*;
 #[cfg(test)]

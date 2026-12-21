@@ -153,6 +153,13 @@ impl ShellLoop {
                     cap,
                     up,
                 ) {
+                    // A muted default sink is unmuted once before the wheel write (slider rule).
+                    if let Some(unmute) = flamewm_shell::quick_controls::host::default_sink_unmute(
+                        &snapshot.system,
+                        &mut self.wheel_unmute_sent,
+                    ) {
+                        self.submit(unmute);
+                    }
                     self.submit(request);
                 }
             }

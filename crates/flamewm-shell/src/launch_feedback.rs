@@ -339,7 +339,8 @@ impl LaunchFeedback {
             if let Some((_, icon, _)) = &self.requested {
                 // The taskbar and Start already decoded this icon into the shared cache: a hit
                 // reuses that Arc, so the badge keeps the same colours and holds no private copy.
-                ready = shared_icon_raster(icon, side, side);
+                ready = shared_icon_raster(icon, side, side)
+                    .or_else(|| shared_icon_downscaled(icon, side));
                 if ready.is_none() {
                     if let Some(loader) = &mut self.loader {
                         loader.request(IconTarget::TaskSlot(0), icon, side, side);
@@ -587,6 +588,91 @@ fn updated_launch_key(
         None
     } else {
         Some((id.to_owned(), icon.to_owned(), side))
+    }
+}
+
+/// Box-filter downscale of straight RGBA8 to `dst_w x dst_h`. Colour is averaged premultiplied by
+/// alpha, so transparent pixels do not darken edges; the result is straight alpha again. `None`
+/// unless the target is strictly smaller on both axes and the buffer matches the source size.
+fn downscale_rgba8_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    if dst_w == 0 || dst_h == 0 || dst_w >= src_w || dst_h >= src_h {
+        return None;
+    }
+    let (sw, sh) = (src_w as usize, src_h as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if src.len() != sw * sh * 4 {
+        return None;
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1);
+            let (mut sum_r, mut sum_g, mut sum_b, mut sum_a) = (0u64, 0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * sw + x) * 4;
+                    let a = u64::from(src[i + 3]);
+                    sum_r += u64::from(src[i]) * a;
+                    sum_g += u64::from(src[i + 1]) * a;
+                    sum_b += u64::from(src[i + 2]) * a;
+                    sum_a += a;
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            let o = (dy * dw + dx) * 4;
+            if sum_a > 0 {
+                out[o] = ((sum_r + sum_a / 2) / sum_a) as u8;
+                out[o + 1] = ((sum_g + sum_a / 2) / sum_a) as u8;
+                out[o + 2] = ((sum_b + sum_a / 2) / sum_a) as u8;
+            }
+            out[o + 3] = ((sum_a + count / 2) / count) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// Badge raster when the exact size is not cached: the taskbar's larger raster of the same icon,
+/// box-downscaled to `side`. The large entry stays shared; only the small badge copy is new.
+fn shared_icon_downscaled(name: &str, side: u32) -> Option<IconRaster> {
+    [32u32, 48, 64].into_iter().filter(|&s| s > side).find_map(|s| {
+        let src = shared_icon_raster(name, s, s)?;
+        let pixels = downscale_rgba8_box(&src.pixels, src.width, src.height, side, side)?;
+        Some(IconRaster {
+            source: src.source,
+            width: side,
+            height: side,
+            pixels: std::sync::Arc::from(pixels),
+        })
+    })
+}
+
+#[cfg(test)]
+mod downscale_tests {
+    use super::downscale_rgba8_box;
+
+    #[test]
+    fn box_downscale_averages_premultiplied_colour_and_alpha() {
+        // Red and blue opaque, two transparent pixels: colour comes only from the opaque pair.
+        let src = [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+        let out = downscale_rgba8_box(&src, 2, 2, 1, 1).expect("downscale");
+        assert_eq!(out, vec![128, 0, 128, 128]);
+    }
+
+    #[test]
+    fn box_downscale_refuses_upscale_and_bad_buffers() {
+        let src = [0u8; 16];
+        assert!(downscale_rgba8_box(&src, 2, 2, 2, 2).is_none());
+        assert!(downscale_rgba8_box(&src, 2, 2, 4, 1).is_none());
+        assert!(downscale_rgba8_box(&src[..8], 2, 2, 1, 1).is_none());
     }
 }
 

@@ -592,6 +592,14 @@ pub fn route_helper_event(
             _ => {}
         }
         if let Some(request) = helper_control_request(action, snapshot) {
+            // Volume hotkeys write the default sink: unmute a muted sink first (slider rule).
+            if matches!(action, "volume.up" | "volume.down") {
+                if let Some(unmute) =
+                    default_sink_unmute(&snapshot.system, &mut snapshot.audio_unmute_sent)
+                {
+                    crate::control_actions::enqueue_action(dispatcher, unmute);
+                }
+            }
             if let Some(label) = network_action_label(action) {
                 snapshot.network_action_error = None;
                 crate::control_actions::enqueue_network_action(dispatcher, label, request);

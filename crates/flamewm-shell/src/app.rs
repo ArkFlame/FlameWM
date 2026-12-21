@@ -237,6 +237,8 @@ pub(crate) struct ShellLoop {
     pub(crate) quick_audio_open: bool,
     /// Kind of the quick-control popup currently open, if any.
     pub(crate) quick_kind_open: Option<flamewm_shell::quick_controls::QuickControlKind>,
+    /// Unmute gate for wheel ticks on a muted default sink (the slider's one-per-second rule).
+    pub(crate) wheel_unmute_sent: Option<(String, Instant)>,
     /// Group closed by the latest outside-press dismissal; consumes its opener.
     pub(crate) dismiss_latch: Option<crate::entry::event_router::DismissLatch>,
     /// One-shot: task-slot icons re-requested once the loader exists.
@@ -405,6 +407,7 @@ impl ShellLoop {
             task_progress_gate: progress_gate::ProgressPaintGate::default(),
             task_progress_deadline: None,
             task_icon_prime_armed: true,
+            wheel_unmute_sent: None,
             game_mode: flamewm_shell::game_mode::GameMode::default(),
             tray: None,
             icon_geometry: IconGeometryTracker::default(),
