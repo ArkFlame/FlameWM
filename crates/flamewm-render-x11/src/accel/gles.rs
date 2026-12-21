@@ -648,7 +648,8 @@ pub(crate) fn downscale_factor(sigma: f32) -> i32 {
 #[must_use]
 pub(crate) fn gaussian_weights(sigma: f32) -> Vec<f32> {
     let sigma = sigma.max(0.1);
-    let taps = ((sigma * 3.0).ceil() as usize + 1).clamp(1, MAX_TAPS);
+    // `as usize` saturates for an infinite sigma; a plain `+ 1` would overflow there.
+    let taps = ((sigma * 3.0).ceil() as usize).saturating_add(1).clamp(1, MAX_TAPS);
     let mut weights: Vec<f32> = (0..taps)
         .map(|offset| (-((offset * offset) as f32) / (2.0 * sigma * sigma)).exp())
         .collect();
