@@ -1156,7 +1156,7 @@ fn stage_and_move(
             rollback_moved(&mut moved);
             return Err(err.into());
         }
-        if let Err(err) = fs::rename(&src, &target) {
+        if let Err(err) = rename_no_replace(&src, &target, is_dir) {
             rollback_moved(&mut moved);
             return Err(err.into());
         }
@@ -1186,6 +1186,38 @@ fn stage_and_move(
 /// precheck proved absent and a rename actually created, so no pre-existing
 /// data can be deleted; each path is drained once, keeping the work bounded by
 /// the number of top-level items.
+/// Moves `src` to `target` without replacing an existing `target`. Files use `hard_link` (fails
+/// atomically with `AlreadyExists`) then unlink, mirroring `publish_no_replace` in
+/// `flamewm-remote-fs/src/client.rs`. Directories have no atomic no-replace rename in std, so they
+/// re-check immediately before `rename`; the residual window is one syscall wide.
+fn rename_no_replace(src: &Path, target: &Path, is_dir: bool) -> io::Result<()> {
+    let exists = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        )
+    };
+    if is_dir {
+        if fs::symlink_metadata(target).is_ok() {
+            return Err(exists());
+        }
+        return fs::rename(src, target);
+    }
+    match fs::hard_link(src, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(exists()),
+        Err(_) => {
+            if fs::symlink_metadata(target).is_ok() {
+                return Err(exists());
+            }
+            fs::rename(src, target)
+        }
+    }
+}
+
 fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>) {
     for (path, is_dir) in moved.drain(..).rev() {
         let _ = if is_dir {
@@ -1345,4 +1377,31 @@ fn create_with(
         entries_total: totals.entries,
     });
     Ok(summary)
+}
+
+#[cfg(test)]
+mod no_replace_tests {
+    use super::rename_no_replace;
+    use crate::tests::Scratch;
+    use std::fs;
+
+    #[test]
+    fn rename_no_replace_keeps_existing_target_and_moves_into_free_slot() {
+        let scratch = Scratch::new("rename-no-replace");
+        let dir = scratch.path();
+        let src = dir.join("src.txt");
+        let target = dir.join("target.txt");
+        fs::write(&src, b"new").expect("src");
+        fs::write(&target, b"old").expect("target");
+
+        let err = rename_no_replace(&src, &target, false).expect_err("must not replace");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).expect("target kept"), b"old");
+        assert_eq!(fs::read(&src).expect("src kept"), b"new");
+
+        let free = dir.join("free.txt");
+        rename_no_replace(&src, &free, false).expect("free slot");
+        assert_eq!(fs::read(&free).expect("moved"), b"new");
+        assert!(fs::symlink_metadata(&src).is_err());
+    }
 }

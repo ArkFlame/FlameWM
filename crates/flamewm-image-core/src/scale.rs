@@ -29,6 +29,10 @@ pub fn scale_rgba(
     if width == 0 || height == 0 || source.width == 0 || source.height == 0 {
         return None;
     }
+    // Same decode budget as `check_size_limits`: a caller-chosen target cannot allocate past it.
+    if u64::from(width) * u64::from(height) > crate::MAX_DECODE_PIXELS {
+        return None;
+    }
     let pixel_count = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
@@ -226,6 +230,9 @@ pub fn scale_rgb_to_rgba_area(
     if rgb.len() != src_w.checked_mul(src_h)?.checked_mul(3)? {
         return None;
     }
+    if u64::from(width) * u64::from(height) > crate::MAX_DECODE_PIXELS {
+        return None;
+    }
     let pixel_count = target_w.checked_mul(target_h)?.checked_mul(4)?;
     let mut pixels = vec![0u8; pixel_count];
     let x_taps = TapTable::new(src_w, target_w);
@@ -282,6 +289,13 @@ mod tests {
 
     fn fixture_rgba() -> RgbaImage {
         RgbaImage::from_rgba8(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]).unwrap()
+    }
+
+    #[test]
+    fn scale_refuses_targets_past_decode_budget_without_allocating() {
+        // 20_000 x 20_000 = 4e8 pixels, above the 1e8 budget; must return None before the allocation.
+        assert!(scale_rgba(&fixture_rgba(), 20_000, 20_000, ScaleFilter::Area).is_none());
+        assert!(scale_rgba(&fixture_rgba(), 4, 4, ScaleFilter::Area).is_some());
     }
 
     /// The per-pixel bilinear this module shipped before the column mapping was hoisted.
