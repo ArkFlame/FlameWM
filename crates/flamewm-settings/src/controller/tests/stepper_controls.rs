@@ -160,10 +160,11 @@ fn floating_margin_stepper_clamps_at_its_maximum_and_writes_an_integer() {
         )
         .expect("margin up at maximum");
 
+    // A step already at the maximum writes nothing (cd160aa45); the value never exceeds 32.
     let written = written_values(&requests, "taskbarFloatingMargin");
     assert_eq!(
         written,
-        vec![SettingValue::Integer(32)],
+        Vec::<SettingValue>::new(),
         "32 is the maximum, never 33"
     );
     assert_eq!(document.texts["taskbar-floating-margin-value"], "32");

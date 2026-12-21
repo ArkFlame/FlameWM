@@ -102,10 +102,11 @@ fn accessibility_toggles_write_booleans() {
 #[test]
 fn text_scale_steps_write_integer_five_percent_steps_within_100_to_200() {
     for (start, action, expected, label) in [
-        (100, "settings.text-scale.up", 105, "105%"),
-        (105, "settings.text-scale.down", 100, "100%"),
-        (100, "settings.text-scale.down", 100, "100%"),
-        (198, "settings.text-scale.up", 200, "200%"),
+        (100, "settings.text-scale.up", Some(105), "105%"),
+        (105, "settings.text-scale.down", Some(100), "100%"),
+        // A step already at the bound writes nothing (cd160aa45); the label stays correct.
+        (100, "settings.text-scale.down", None, "100%"),
+        (198, "settings.text-scale.up", Some(200), "200%"),
     ] {
         let (requests, mut transport) = recording_transport();
         transport.responses.extend([
@@ -117,7 +118,7 @@ fn text_scale_steps_write_integer_five_percent_steps_within_100_to_200() {
             Ok(ControlResponse::Settings(accessibility_snapshot(
                 2,
                 "textScalePercent",
-                SettingValue::Integer(expected),
+                SettingValue::Integer(expected.unwrap_or(start)),
             ))),
         ]);
         let mut application = settings_application(transport);
@@ -128,7 +129,10 @@ fn text_scale_steps_write_integer_five_percent_steps_within_100_to_200() {
         let written = written_values(&requests, "textScalePercent");
         assert_eq!(
             written,
-            vec![SettingValue::Integer(expected)],
+            expected
+                .map(SettingValue::Integer)
+                .into_iter()
+                .collect::<Vec<_>>(),
             "{action} from {start}"
         );
         application.sync(&mut document).expect("sync label");
