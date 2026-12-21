@@ -147,6 +147,9 @@ fn emit_rule_block(
     Ok(())
 }
 
+/// Upper bound on the full selectors one nested selector list resolves into.
+const MAX_RESOLVED_SELECTORS: usize = 4096;
+
 /// Turns a selector list in a nested prelude into full selectors: `&` is replaced by each parent
 /// selector, otherwise the nested selector is a descendant of each parent.
 fn resolve_selectors(prelude: &str, parents: Option<&[String]>) -> Result<Vec<String>, String> {
@@ -155,6 +158,14 @@ fn resolve_selectors(prelude: &str, parents: Option<&[String]>) -> Result<Vec<St
         let selector = selector.trim();
         if selector.is_empty() {
             return Err("empty CSS selector".to_string());
+        }
+        // Each nested list multiplies its parents' selectors; cap the product before it is built.
+        if let Some(parents) = parents {
+            if result.len() + parents.len() > MAX_RESOLVED_SELECTORS {
+                return Err(format!(
+                    "nested CSS selector list expands to more than {MAX_RESOLVED_SELECTORS} selectors"
+                ));
+            }
         }
         match (selector.contains('&'), parents) {
             (true, None) => {
@@ -178,6 +189,13 @@ const MAX_PSEUDO_ALTERNATIVES: usize = 64;
 /// Expands `:is(...)` and `:where(...)` into plain selectors. Each alternative yields the text to
 /// match and the text used for specificity: `:is` keeps its argument's specificity, `:where` adds none.
 fn expand_pseudo(selector: &str) -> Result<Vec<(String, String)>, String> {
+    expand_pseudo_at(selector, 0)
+}
+
+/// Deepest chain of `:is()`/`:where()` (nested or following one another) that expansion recurses through.
+const MAX_PSEUDO_DEPTH: usize = 16;
+
+fn expand_pseudo_at(selector: &str, depth: usize) -> Result<Vec<(String, String)>, String> {
     let found = [(":is(", false), (":where(", true)]
         .into_iter()
         .filter_map(|(pattern, zero)| selector.find(pattern).map(|at| (at, pattern.len(), zero)))
@@ -185,6 +203,11 @@ fn expand_pseudo(selector: &str) -> Result<Vec<(String, String)>, String> {
     let Some((at, pattern_len, is_where)) = found else {
         return Ok(vec![(selector.to_string(), selector.to_string())]);
     };
+    if depth >= MAX_PSEUDO_DEPTH {
+        return Err(format!(
+            "pseudo-class nesting in '{selector}' is deeper than {MAX_PSEUDO_DEPTH} levels"
+        ));
+    }
     let open = at + pattern_len - 1;
     let close = find_matching_paren(selector, open)?;
     let args = &selector[open + 1..close];
@@ -198,9 +221,9 @@ fn expand_pseudo(selector: &str) -> Result<Vec<(String, String)>, String> {
         if argument.is_empty() {
             return Err(format!("empty selector in pseudo-class list '{selector}'"));
         }
-        arguments.extend(expand_pseudo(argument)?);
+        arguments.extend(expand_pseudo_at(argument, depth + 1)?);
     }
-    let suffixes = expand_pseudo(&selector[close + 1..])?;
+    let suffixes = expand_pseudo_at(&selector[close + 1..], depth + 1)?;
     // The product can be huge for a long argument list; the expansion itself stops at the cap below.
     let mut result = Vec::with_capacity(
         arguments

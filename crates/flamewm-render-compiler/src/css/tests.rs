@@ -134,3 +134,26 @@ fn is_where_error_cases_are_rejected() {
         "81 alternatives exceed the bound"
     );
 }
+
+#[test]
+fn hostile_selector_growth_is_bounded() {
+    // Specificity counts saturate instead of overflowing u16.
+    let chain = ".a".repeat(70_000);
+    let rules = parse_stylesheet(&format!("{chain} {{ width: 1px; }}")).unwrap();
+    assert_eq!(rules[0].selector.specificity.1, u16::MAX);
+
+    // Deeply chained `:is()` is rejected before the expansion recursion grows unbounded.
+    let deep = format!("{}.a{}", ":is(".repeat(40), ")".repeat(40));
+    assert!(parse_stylesheet(&format!("{deep} {{ width: 1px; }}")).is_err());
+
+    // Each nested list multiplies its parents: 8^5 resolved selectors exceed the cap.
+    let list = (0..8)
+        .map(|i| format!(".a{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut css = String::from("width: 1px;");
+    for _ in 0..6 {
+        css = format!("{list} {{ {css} }}");
+    }
+    assert!(parse_stylesheet(&css).is_err());
+}

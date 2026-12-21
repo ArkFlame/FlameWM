@@ -250,7 +250,7 @@ fn parse_compound(input: &str) -> Result<ParsedCompound, String> {
         match prefix {
             '.' => {
                 classes.push(value.to_string());
-                class_like += 1;
+                class_like = class_like.saturating_add(1);
             }
             '#' => {
                 if id.replace(value.to_string()).is_some() {
@@ -259,7 +259,7 @@ fn parse_compound(input: &str) -> Result<ParsedCompound, String> {
                 ids += 1;
             }
             ':' => {
-                class_like += 1;
+                class_like = class_like.saturating_add(1);
                 state = match value {
                     "hover" => PseudoState::Hover,
                     "active" => PseudoState::Active,
