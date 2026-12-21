@@ -43,6 +43,25 @@ fn unmaximize_target_is_none_when_not_maximized_or_not_floating_restore() {
     );
 }
 
+/// A toggle during a running maximize flight lands that flight (`cancel`) before it starts
+/// the inverse flight, so the second toggle is not absorbed as a repeat of the first.
+#[test]
+fn toggle_during_maximize_flight_lands_it_before_the_inverse_flight() {
+    let t0 = std::time::Instant::now();
+    let mut animator = Animator::new(
+        true,
+        Settings {
+            maximize: crate::animation::Style::MagicLamp,
+            ..Settings::DEFAULT
+        },
+    );
+    assert_eq!(animator.start(7, Effect::Maximize, t0), Begin::Started);
+    assert_eq!(animator.cancel(7), Some(Effect::Maximize));
+    assert_eq!(animator.running(7), None);
+    assert_eq!(animator.start(7, Effect::Unmaximize, t0), Begin::Started);
+    assert_eq!(animator.running(7), Some(Effect::Unmaximize));
+}
+
 #[test]
 fn expected_unmap_is_consumed_exactly_once() {
     let mut ignore = 1u8;

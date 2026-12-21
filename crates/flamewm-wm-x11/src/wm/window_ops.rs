@@ -611,6 +611,16 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn toggle_maximize(&mut self, client: Window) -> Result<(), ReplyError> {
+        // A toggle during a running maximize/unmaximize flight must invert that flight's landing.
+        // The state is not committed until the flight ends, so reading it now would repeat the
+        // in-flight effect, which begin_transition absorbs. Land the flight first, then toggle.
+        if matches!(
+            self.animator.running(client),
+            Some(Effect::Maximize | Effect::Unmaximize)
+        ) && let Some(landed) = self.animator.cancel(client)
+        {
+            self.finish_transition(client, landed)?;
+        }
         let effect = self.clients.get(&client).and_then(|state| {
             if state.is_maximized() {
                 unmaximize_target(&state.placement).map(|_| Effect::Unmaximize)
