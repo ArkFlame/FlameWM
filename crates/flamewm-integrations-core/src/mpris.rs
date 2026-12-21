@@ -233,6 +233,6 @@ mod tests {
         let snapshot = controller.snapshot();
         assert_eq!(snapshot.generation, controller.generation());
         assert_eq!(snapshot.availability, ServiceAvailability::Unavailable);
-        assert!(snapshot.active_bus_name.is_empty());
+        assert_eq!(snapshot.active_bus_name, "");
     }
 }
