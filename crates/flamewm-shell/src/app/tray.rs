@@ -122,6 +122,8 @@ impl ShellLoop {
                 return false;
             }
         }
+        let surfaces = &self.surfaces;
+        host.retain_panels(|panel| surfaces.panel_handles().any(|live| live == panel));
         true
     }
 }

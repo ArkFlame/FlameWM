@@ -740,6 +740,12 @@ impl TrayHost {
         self.project_into(paint, document, loader, icon_device_px(scale))
     }
 
+    /// Drops the applied-state record of every panel `live` rejects, so a removed panel's entry
+    /// does not outlive it. Call after a full pass over the live panels.
+    pub fn retain_panels(&self, mut live: impl FnMut(SurfaceHandle) -> bool) {
+        self.paints.borrow_mut().retain(|panel, _| live(*panel));
+    }
+
     /// Drops every panel's applied-state record. Call when panel documents are rebuilt from the
     /// template (resync), so the next projection rewrites every slot.
     pub fn forget_panel_documents(&self) {
