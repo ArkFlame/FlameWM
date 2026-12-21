@@ -174,10 +174,14 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
 const CAP_MARKER: &str = "CAP reached 1MiB, dropping further lines";
 
 fn append_line(path: &std::path::Path, text: &str) {
+    // O_NOFOLLOW: a symlink planted at the log name is refused instead of written through.
+    // Linux value 0o400000 (x86_64 and aarch64), matching the other literal flags in this workspace.
+    const O_NOFOLLOW: i32 = 0o400_000;
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
         .open(path)
     {
         let _ = writeln!(f, "{text}");
@@ -248,7 +252,21 @@ pub fn emit(id: DebugEventId, cooldown: Duration, message: impl FnOnce() -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{debug_dir_for, enabled_for, file_for_process};
+    use super::{append_line, debug_dir_for, enabled_for, file_for_process};
+
+    #[test]
+    fn append_line_refuses_a_symlinked_log_name() {
+        let dir = std::env::temp_dir().join(format!("flamewm-nofollow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "").expect("write target");
+        let link = dir.join("wm.log");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        append_line(&link, "must not reach the target");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
     use std::ffi::OsString;
     use std::fs;
 
