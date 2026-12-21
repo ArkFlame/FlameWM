@@ -45,8 +45,18 @@ pub struct CommandIntent {
 pub fn open_path(path: &Path) -> CommandIntent {
     CommandIntent {
         program: "xdg-open".to_owned(),
-        argv: vec![path.to_string_lossy().into_owned()],
+        argv: vec![guard_open_arg(&path.to_string_lossy())],
         cwd: None,
+    }
+}
+
+/// A leading `-` would be read as an option by `xdg-open`; `./` keeps the same file.
+/// Absolute paths (the normal case) never start with `-` and pass through unchanged.
+fn guard_open_arg(arg: &str) -> String {
+    if arg.starts_with('-') {
+        format!("./{arg}")
+    } else {
+        arg.to_owned()
     }
 }
 
@@ -379,6 +389,15 @@ mod tests {
                 EntryMenuAction::Properties,
                 EntryMenuAction::Delete
             ]
+        );
+    }
+
+    #[test]
+    fn open_path_never_passes_dash_leading_argument_as_option() {
+        assert_eq!(open_path(Path::new("-rf")).argv, vec!["./-rf".to_owned()]);
+        assert_eq!(
+            open_path(Path::new("/home/u/-x")).argv,
+            vec!["/home/u/-x".to_owned()]
         );
     }
 
