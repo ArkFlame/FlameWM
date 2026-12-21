@@ -381,6 +381,8 @@ pub const LOCK_CONFIRM_DEADLINE: Duration = Duration::from_millis(250);
 pub struct PendingLock {
     locker: SessionLocker,
     awaiting: LockPresentation,
+    /// The calloop deadline timer; removed when the request is confirmed or replaced.
+    deadline: Option<smithay::reexports::calloop::RegistrationToken>,
 }
 
 /// Which outputs still owe a presented frame, and how many. Pure, so the ordering rules are tested
@@ -431,15 +433,28 @@ impl State {
             locker.lock();
             return;
         }
-        self.pending_lock = Some(PendingLock { locker, awaiting });
         let inserted = self.loop_handle.insert_source(
             smithay::reexports::calloop::timer::Timer::from_duration(LOCK_CONFIRM_DEADLINE),
             |_, (), state| {
-                state.confirm_pending_lock();
+                // This timer is the one firing, and `Drop` unregisters it: take the request
+                // without removing the source again.
+                if let Some(pending) = state.pending_lock.take() {
+                    pending.locker.lock();
+                }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
         );
-        if inserted.is_err() {
+        let armed = inserted.is_ok();
+        // A replaced request's deadline must not confirm the new lock early.
+        let old = self.pending_lock.replace(PendingLock {
+            locker,
+            awaiting,
+            deadline: inserted.ok(),
+        });
+        if let Some(token) = old.and_then(|old| old.deadline) {
+            self.loop_handle.remove(token);
+        }
+        if !armed {
             // No timer, no deadline: answer now rather than risk an unconfirmed lock.
             self.confirm_pending_lock();
         }
@@ -471,6 +486,9 @@ impl State {
     /// Sends `locked` for the held request, if any. Idempotent.
     pub fn confirm_pending_lock(&mut self) {
         if let Some(pending) = self.pending_lock.take() {
+            if let Some(token) = pending.deadline {
+                self.loop_handle.remove(token);
+            }
             pending.locker.lock();
         }
     }
