@@ -135,16 +135,22 @@ impl LockLoop {
             // clear an already-empty cache.
             self.frame_pacer.set_running(false);
             // Unlock returns before settle_display, so a DPMS retry left armed here would
-            // stay past-due in the reactor (zero-timeout dispatch) with no consumer.
-            self.display_on_pending = false;
+            // stay past-due in the reactor (zero-timeout dispatch) with no consumer. A
+            // pending power-on is therefore attempted once now: the session must not stay dark.
+            if std::mem::take(&mut self.display_on_pending)
+                && !self.session.borrow_mut().set_display_power(true)
+            {
+                eprintln!("flamewm-lock: unlocked; display power on refused");
+            }
             self.set_display_retry_deadline(None);
+            // The password was accepted: a teardown failure must not make `run()` fail, because a
+            // supervisor reading a nonzero exit relocks the session the user just opened.
             let destroyed = self.destroy_surfaces(runtime);
             // The surfaces and their copied pixels are gone (destroy_surfaces attempts every
             // surface before returning its first error); release the decoded source rasters
-            // whether that error occurred, so they are not kept alive after unlock. The error
-            // still propagates below, and the release is a cheap cache clear.
+            // whether that error occurred, so they are not kept alive after unlock.
             crate::document::release_wallpaper_caches();
-            destroyed?;
+            log_after_unlock("destroy lock surfaces", destroyed);
             return Ok(());
         }
         let verdicts = std::mem::take(&mut *self.visibility_inbox.borrow_mut());

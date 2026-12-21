@@ -50,7 +50,7 @@ use self::change::{
 };
 use self::control_watch::watch_control_signals;
 use self::preview_mode::preview_loop;
-use self::steps::{keep_lock_step, settle};
+use self::steps::{keep_lock_step, log_after_unlock, settle};
 use self::surface::{
     create_lock_surface, create_lock_surface_cheap, overlay_config, restore_surface_backgrounds,
     show_raised, update_animated_backgrounds,
