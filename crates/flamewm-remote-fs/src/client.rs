@@ -810,7 +810,13 @@ fn download_job(
         Err(_) => None,
     };
     let part = part_name(local);
-    let mut file = File::create(&part)?;
+    // The part name is predictable: drop any leftover (or planted symlink) first, then create
+    // exclusively so the write can never follow a link out of the destination directory.
+    let _ = std::fs::remove_file(&part);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)?;
     let mut proc = sh.transport.spawn(&key, &shell::cat(&path), false)?;
     let mut done = 0u64;
     let mut last = Instant::now();
