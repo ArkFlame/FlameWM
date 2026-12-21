@@ -300,6 +300,7 @@ pub fn state_path() -> FlameResult<PathBuf> {
 const MAX_STORE_BYTES: u64 = 1024 * 1024;
 
 pub fn load(path: &Path) -> FlameResult<WidgetStore> {
+    use std::io::Read;
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -307,7 +308,6 @@ pub fn load(path: &Path) -> FlameResult<WidgetStore> {
         }
         Err(error) => return Err(io_error("read desktop widgets", error)),
     };
-    use std::io::Read;
     let mut text = String::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_string(&mut text)
