@@ -475,6 +475,12 @@ impl Props {
         self.configures.borrow_mut().remove(&window);
     }
 
+    /// Drops the cached `_GTK_FRAME_EXTENTS` verdict when the XID leaves the scene. Only docks are
+    /// watched, so a managed window's verdict would otherwise outlive it and apply to an XID reuse.
+    fn forget_gtk_extents(&self, window: X11Window) {
+        self.gtk_extents.borrow_mut().remove(&window);
+    }
+
     /// Drain queued watched X11 property events; values are fetched by the compositor callback.
     fn drain_strut_events(&mut self) -> Result<HashSet<X11Window>, Box<dyn Error>> {
         // Most drains see only managed-window property events, so the set is allocated on the
@@ -2176,6 +2182,7 @@ impl State {
             props.forget_focus();
             props.forget_configure(wid);
             props.forget_fullscreen(wid);
+            props.forget_gtk_extents(wid);
         }
         // A popup grab rooted on this window can never be dismissed by a key once the window is gone:
         // end the chain now, as `toplevel_destroyed` does for a native root.
