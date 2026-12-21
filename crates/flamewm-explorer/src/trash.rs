@@ -35,6 +35,7 @@ impl TrashEntry {
 
 /// Percent-decodes a `Path=` value. Returns `None` for malformed escapes or invalid UTF-8.
 #[must_use]
+#[cfg(test)]
 pub fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(flamewm_api::uri::percent_decode_bytes(raw.as_bytes())?).ok()
 }

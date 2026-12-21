@@ -1212,19 +1212,12 @@ pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     let mut file=OpenOptions::new().append(true).create(true).open(dest)?;
     writeln!(file,"{sep}{uri}")
 }
+/// Parses a `file://` URI into a path, byte-preserving (non-UTF-8 escapes survive).
 fn unescape_uri(raw:&str)->Option<PathBuf>{
     use std::os::unix::ffi::OsStringExt;
     let raw=raw.strip_prefix("file://")?;
-    let mut result=Vec::with_capacity(raw.len());
-    let mut bytes=raw.bytes();
-    while let Some(b)=bytes.next() {
-        if b==b'%' {
-            let c=bytes.next()?;let d=bytes.next()?;
-            let digit=|v:u8| -> Option<u8> {match v {b'0'..=b'9'=>Some(v-b'0'),b'a'..=b'f'=>Some(v-b'a'+10),b'A'..=b'F'=>Some(v-b'A'+10),_=>None}};
-            result.push(digit(c)?*16+digit(d)?);
-        } else {result.push(b);}
-    }
-    Some(PathBuf::from(std::ffi::OsString::from_vec(result)))
+    let bytes=flamewm_api::uri::percent_decode_bytes(raw.as_bytes())?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 fn favorite(name:&str,path:PathBuf,icon:&'static str)->Place {
     Place{name:name.into(),path,removable:false,group:PlaceGroup::Places,icon,device:None}

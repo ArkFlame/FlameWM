@@ -54,10 +54,6 @@ pub fn file_uri(path: &Path) -> String {
     )
 }
 
-fn decode_file_uri(raw: &str) -> Option<PathBuf> {
-    crate::trash::percent_decode(raw.strip_prefix("file://")?).map(PathBuf::from)
-}
-
 /// Parses a GTK `bookmarks` file. Non-`file://` and malformed lines are ignored.
 #[must_use]
 pub fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
@@ -67,7 +63,8 @@ pub fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
                 Some((uri, label)) => (uri, Some(sanitize_label(label)).filter(|l| !l.is_empty())),
                 None => (line, None),
             };
-            let path = decode_file_uri(uri.trim())?;
+            // Byte-level decode: a non-UTF-8 path written by `add_bookmark` must still parse.
+            let path = crate::unescape_uri(uri.trim())?;
             path.is_absolute().then_some(Bookmark { path, label })
         })
         .take(MAX_BOOKMARKS)
@@ -210,5 +207,17 @@ mod tests {
         assert!(save_bookmarks(&file, &items).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_bookmark_round_trips_through_add_format_and_parse() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xFF dir"));
+        let line = format!("{} Odd", file_uri(&path));
+        assert_eq!(line, "file:///tmp/caf%FF%20dir Odd");
+        let parsed = parse_bookmarks(&line);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, path);
+        assert_eq!(parsed[0].label.as_deref(), Some("Odd"));
     }
 }
