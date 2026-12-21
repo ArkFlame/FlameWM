@@ -338,7 +338,12 @@ struct SystemSpawner;
 impl DirectorySpawner for SystemSpawner {
     fn spawn_explorer(&mut self, binary: &Path, directory: &Path) -> FlameResult<()> {
         let mut command = Command::new(binary);
-        command.arg(directory);
+        // A relative name starting with `-` would be read by the explorer as an option.
+        if directory.as_os_str().as_encoded_bytes().first() == Some(&b'-') {
+            command.arg(Path::new(".").join(directory));
+        } else {
+            command.arg(directory);
+        }
         spawn_with_startup(
             &mut command,
             "FlameWM Explorer",
