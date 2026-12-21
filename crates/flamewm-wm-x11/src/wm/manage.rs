@@ -901,7 +901,12 @@ impl<C: Connection> Wm<'_, C> {
         window: Window,
         restore_to_root: bool,
     ) -> Result<(), ReplyError> {
-        self.end_keyboard_grab(Some(window))?;
+        // A race error from the teardown requests below must not skip the bookkeeping: the
+        // `DestroyNotify` is the only cleanup chance, so the first error is reported last.
+        let mut first_error: Option<ReplyError> = None;
+        if let Err(error) = self.end_keyboard_grab(Some(window)) {
+            first_error.get_or_insert(error);
+        }
         // Remember the normal (non-snapped, non-maximized) frame for the next window of this app.
         if let Some(client) = self.clients.get(&window) {
             let rect = client.placement.floating_restore.to_legacy();
@@ -939,14 +944,16 @@ impl<C: Connection> Wm<'_, C> {
             interaction_aborted = true;
             let (next, commit) = interaction::step(&controller, FrameEvent::Cancel);
             self.store_controller(window, &next);
-            self.execute_effects(window, &commit)?;
+            if let Err(error) = self.execute_effects(window, &commit) {
+                first_error.get_or_insert(error);
+            }
         }
         // A bypassed frame goes back under redirection before its record and frame are dropped.
         self.restore_frame_redirect(window);
         let Some(client) = self.clients.remove(&window) else {
             // Never managed (or already torn down): a session seeded before manage must not outlive it.
             self.sessions.remove(&window);
-            return Ok(());
+            return first_error.map_or(Ok(()), Err);
         };
         self.xres.forget(window);
         self.deferred_icon_jobs.remove(&window);
@@ -1007,14 +1014,18 @@ impl<C: Connection> Wm<'_, C> {
         let _ = self.set_wm_state(window, WM_STATE_WITHDRAWN);
         self.mark_windows();
         self.request_client_list_publish();
-        self.publish_active()?;
+        if let Err(error) = self.publish_active() {
+            first_error.get_or_insert(error);
+        }
         // Closing the focused window hands focus to the most recently used normal window that is
         // still visible here, as `focus_monitor` does; otherwise input would stay on the root
         // until the next click. Hover-focus modes are unaffected: this only runs on a close.
         if was_active && let Some(next) = self.next_focus_candidate(window) {
-            self.focus(next)?;
+            if let Err(error) = self.focus(next) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
