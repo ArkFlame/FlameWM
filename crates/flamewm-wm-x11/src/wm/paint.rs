@@ -153,8 +153,11 @@ impl<C: Connection> Wm<'_, C> {
             // The ring host decides the client mask and the client inset: settle it before
             // re-placing the client, because a changed outline width moves the client window edge.
             let _ = self.refresh_outline_overlay(client);
-            self.apply_frame_geometry(client)?;
-            self.paint_chrome(client)?;
+            // A client destroyed after the snapshot above fails its frame requests with BadWindow.
+            super::ignore_destroyed_window_race(
+                self.apply_frame_geometry(client)
+                    .and_then(|()| self.paint_chrome(client)),
+            )?;
         }
         if let Some(renderer) = self.renderer.as_ref() {
             renderer
@@ -206,10 +209,12 @@ impl<C: Connection> Wm<'_, C> {
                     }
                 }
             }
-            self.apply_frame_geometry(client)?;
-            self.layout_input_children(client)?;
-            self.set_frame_extents(client)?;
-            self.paint_chrome(client)?;
+            super::ignore_destroyed_window_race(
+                self.apply_frame_geometry(client)
+                    .and_then(|()| self.layout_input_children(client))
+                    .and_then(|()| self.set_frame_extents(client))
+                    .and_then(|()| self.paint_chrome(client)),
+            )?;
         }
         self.mark_windows();
         Ok(())
@@ -361,8 +366,10 @@ impl<C: Connection> Wm<'_, C> {
             self.chrome_runtimes.entry(client).or_default().invalidate();
             let _ = self.refresh_outline_overlay(client);
             // A tuned width moves the client window edge as well as the ring band.
-            self.apply_frame_geometry(client)?;
-            self.paint_chrome(client)?;
+            super::ignore_destroyed_window_race(
+                self.apply_frame_geometry(client)
+                    .and_then(|()| self.paint_chrome(client)),
+            )?;
         }
         if let Some(renderer) = self.renderer.as_ref() {
             renderer
