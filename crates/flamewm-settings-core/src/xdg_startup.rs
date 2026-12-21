@@ -5,7 +5,9 @@
 use std::fs;
 use std::io;
 
-use crate::xdg_applications::{ApplicationSettings, atomic_write, invalid, set_value, value};
+use crate::xdg_applications::{
+    ApplicationSettings, atomic_write, invalid, lock_for_update, locked_base_text, set_value, value,
+};
 
 /// Start delay in seconds, as GNOME-style autostart launchers read it.
 pub const DELAY_KEY: &str = "X-GNOME-Autostart-Delay";
@@ -141,14 +143,17 @@ impl ApplicationSettings {
         if startup_delay(&entry.text) == seconds {
             return Ok(());
         }
-        let text = set_value(
-            &entry.text,
-            "Desktop Entry",
-            DELAY_KEY,
-            &seconds.to_string(),
-        )
-        .map_err(invalid)?;
-        atomic_write(&self.config_home()?.join("autostart").join(id), &text)
+        let path = self.config_home()?.join("autostart").join(id);
+        // Re-read under the lock: a concurrent edit to the user's copy is kept, and the delay is
+        // not overwritten with a stale snapshot.
+        let _lock = lock_for_update(&path)?;
+        let base = locked_base_text(&path, &entry.text)?;
+        if startup_delay(&base) == seconds {
+            return Ok(());
+        }
+        let text = set_value(&base, "Desktop Entry", DELAY_KEY, &seconds.to_string())
+            .map_err(invalid)?;
+        atomic_write(&path, &text)
     }
 }
 

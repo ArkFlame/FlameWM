@@ -11,6 +11,8 @@ flamewm-api = { path = "../flamewm-api" }
 flamewm-applications = { path = "../flamewm-applications" }
 flamewm-control-core = { path = "../flamewm-control-core" }
 flamewm-ui-core = { path = "../flamewm-ui-core" }
+# Existing workspace crate (no new package): flock serialises read-modify-write of user config files.
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

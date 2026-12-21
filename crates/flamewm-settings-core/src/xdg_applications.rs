@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(test)]
@@ -13,6 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use flamewm_applications::ApplicationCatalog;
+use rustix::fs::{FlockOperation, flock};
 
 #[cfg(test)]
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -130,8 +132,11 @@ impl ApplicationSettings {
             .into_iter()
             .find(|entry| entry.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "autostart entry not found"))?;
+        let path = self.config_home()?.join("autostart").join(id);
+        let _lock = lock_for_update(&path)?;
+        let base = locked_base_text(&path, &entry.text)?;
         let text = set_value(
-            &entry.text,
+            &base,
             "Desktop Entry",
             "Hidden",
             if enabled { "false" } else { "true" },
@@ -149,7 +154,7 @@ impl ApplicationSettings {
         } else {
             text
         };
-        atomic_write(&self.config_home()?.join("autostart").join(id), &text)
+        atomic_write(&path, &text)
     }
 
     /// Install a supplied desktop entry without replacing an existing entry.
@@ -335,6 +340,8 @@ impl ApplicationSettings {
         }
         let path = self.default_write_path(mime)?;
         refuse_symlink(&path)?;
+        // Held across the whole read-merge-write loop so no other writer's edit is overwritten.
+        let _lock = lock_for_update(&path)?;
         let expected = format!("{id};");
         for _ in 0..3 {
             let text = match read_capped(&path) {
@@ -902,6 +909,43 @@ fn refuse_symlink(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Exclusive advisory lock on the sibling `<name>.lock` file, held until the returned handle drops.
+/// Serialises read-modify-write cycles of one config file across processes (settings app, shell,
+/// WM), so a concurrent writer's change to another key is merged instead of lost. The lock file
+/// is opened `O_NOFOLLOW` with mode `0600`, so a planted symlink cannot redirect the lock.
+pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
+    let mut lock_name = path
+        .file_name()
+        .ok_or_else(|| invalid("config path must name a file"))?
+        .to_os_string();
+    lock_name.push(".lock");
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    // O_NOFOLLOW is 0o400000 on Linux (x86_64 and aarch64), as in flamewm-api's O_NONBLOCK literal.
+    const O_NOFOLLOW: i32 = 0o400_000;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(path.with_file_name(lock_name))?;
+    flock(&file, FlockOperation::LockExclusive)?;
+    Ok(file)
+}
+
+/// Text to edit while holding [`lock_for_update`]: the user's current copy when it exists, else the
+/// `fallback` listed earlier (a system entry being overridden for the first time).
+pub(crate) fn locked_base_text(path: &Path, fallback: &str) -> io::Result<String> {
+    match read_capped(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(fallback.to_owned()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn atomic_write(path: &Path, text: &str) -> io::Result<()> {
     // The lowest-level owner skips an identical rewrite and keeps the crash-safe
     // temp+fsync+rename path, so this is a thin delegation with no duplicate compare.
@@ -1149,6 +1193,19 @@ fn query_filetype(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_for_update_creates_private_sibling_and_base_falls_back_when_absent() {
+        let dir = std::env::temp_dir().join(format!("flamewm-lock-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("entry.desktop");
+        let guard = lock_for_update(&target).unwrap();
+        let meta = fs::metadata(dir.join("entry.desktop.lock")).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o600);
+        drop(guard);
+        assert_eq!(locked_base_text(&target, "fallback").unwrap(), "fallback");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn isolated_home_runtime_round_trip() {
