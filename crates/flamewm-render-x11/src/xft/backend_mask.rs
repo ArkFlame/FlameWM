@@ -17,11 +17,13 @@ impl XftBackend {
             .iter()
             .map(|spec| {
                 let (advance, _) = unsafe { self.measure_text(spec.size, spec.weight, spec.text) };
-                let width =
-                    ((advance.ceil().max(1.0) as u32).saturating_add(spec.pad * 2 + 8)).min(1024);
+                let pad2 = spec.pad.saturating_mul(2);
+                let width = (advance.ceil().max(1.0) as u32)
+                    .saturating_add(pad2.saturating_add(8))
+                    .min(1024);
                 let height = ((spec.size.max(1.0).ceil() as u32)
                     .saturating_mul(2)
-                    .saturating_add(spec.pad * 2))
+                    .saturating_add(pad2))
                 .min(192);
                 (width, height)
             })
@@ -140,7 +142,7 @@ impl XftBackend {
                     let runs = unsafe { self.face_runs(key, font, spec.text) };
                     let baseline =
                         band_top as c_int + spec.pad as c_int + spec.size.ceil() as c_int;
-                    let mut pen = (spec.pad + 4) as f32;
+                    let mut pen = spec.pad.saturating_add(4) as f32;
                     for run in &runs {
                         let bytes = &spec.text.as_bytes()[run.start..run.end];
                         unsafe {
@@ -182,12 +184,15 @@ impl XftBackend {
                     if head.bits_per_pixel != 8 {
                         return Err("text shadow A8 image is not 8 bits per pixel".to_string());
                     }
-                    let row_bytes = head.bytes_per_line as usize;
+                    let row_bytes = usize::try_from(head.bytes_per_line).unwrap_or(0);
+                    let Some(data_len) = row_bytes.checked_mul(total_height as usize) else {
+                        return Err("text shadow A8 image size overflows".to_string());
+                    };
+                    if row_bytes < total_width as usize || head.data.is_null() {
+                        return Err("text shadow A8 image rows are too short".to_string());
+                    }
                     let data = unsafe {
-                        std::slice::from_raw_parts(
-                            head.data as *const u8,
-                            row_bytes * total_height as usize,
-                        )
+                        std::slice::from_raw_parts(head.data as *const u8, data_len)
                     };
                     Ok(dims
                         .iter()
@@ -196,7 +201,9 @@ impl XftBackend {
                             let mut bytes = vec![0u8; width as usize * height as usize];
                             for (y, row) in bytes.chunks_exact_mut(width as usize).enumerate() {
                                 let start = (top as usize + y) * row_bytes;
-                                row.copy_from_slice(&data[start..start + width as usize]);
+                                if let Some(src) = data.get(start..start + width as usize) {
+                                    row.copy_from_slice(src);
+                                }
                             }
                             AlphaMask {
                                 width,
