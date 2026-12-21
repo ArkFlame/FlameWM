@@ -298,7 +298,8 @@ fn grid_after(origin: u64, step: u64, now: u64) -> u64 {
     if origin > now {
         return origin;
     }
-    let k = (now - origin) / step + 1;
+    // `step` is a period (>= 1 ns by `period_ns`); the guard keeps the divide total on any input.
+    let k = ((now - origin) / step.max(1)).saturating_add(1);
     origin.saturating_add(k.saturating_mul(step))
 }
 

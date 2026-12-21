@@ -227,7 +227,7 @@ const ONE_MICROSECOND_NS: u64 = 1_000;
 
 fn round_div(numerator: u64, denominator: u64) -> u64 {
     // Round-half-up, matching std::round on the non-negative quotients KWin feeds it.
-    (numerator + denominator / 2) / denominator
+    numerator.saturating_add(denominator / 2) / denominator.max(1)
 }
 
 /// Port of `RenderLoopPrivate::scheduleRepaint`. The outer
