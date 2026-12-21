@@ -90,9 +90,9 @@ impl WmEventPump {
 
 /// Error-aware collapse of one buffered run. Motion runs keep the latest motion;
 /// configure runs merge same-window requests; every other event is emitted
-/// untouched. Drain errors abort the run and propagate: an absorbed prefix is
-/// kept in the returned `PumpedEvent` and no lookahead is stashed on the error
-/// path, so a release is never crossed.
+/// untouched. Drain errors abort the run and propagate as `Err`: the absorbed
+/// prefix is discarded with it (no `PumpedEvent` is returned), and no lookahead
+/// is stashed on the error path, so a release is never crossed.
 pub fn collapse_motions_result<E>(
     first: Event,
     drain: &mut dyn FnMut() -> Result<Option<Event>, E>,
