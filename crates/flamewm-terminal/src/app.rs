@@ -91,6 +91,8 @@ pub struct Pane {
     last_click: Option<(Instant, usize, usize, u8)>,
     /// Text of this pane's last mouse selection.
     pub selection_text: String,
+    /// Scrollback drop count the selection was last checked against. A drop renumbers every absolute line index.
+    selection_drops: u64,
     /// Grid size last given to the PTY, so an unchanged layout does not signal the child again.
     size: (usize, usize),
     /// Test seam: pins the prompt check, which otherwise needs a line-editing shell on a live PTY.
@@ -439,6 +441,7 @@ impl App {
             drag_pointer: None,
             last_click: None,
             selection_text: String::new(),
+            selection_drops: 0,
             size: (cols.max(1), rows.max(1)),
             #[cfg(test)]
             prompt: None,

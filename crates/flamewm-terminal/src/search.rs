@@ -52,9 +52,21 @@ const MAX_MATCHES: usize = 100_000;
 
 /// Appends the non-overlapping matches of `needle` in one already-folded line, at `line_index`.
 fn scan(folded: &[char], needle: &[char], line_index: usize, matches: &mut Vec<Match>) {
+    // `find_in` never passes an empty needle, so the first char is always present.
+    let Some(&first) = needle.first() else {
+        return;
+    };
     let len = needle.len();
     let mut col = 0;
     while col + len <= folded.len() && matches.len() < MAX_MATCHES {
+        // Jump to the next cell whose char can start a match; candidates end at `folded.len() - len`.
+        let Some(offset) = folded[col..=folded.len() - len]
+            .iter()
+            .position(|&c| c == first)
+        else {
+            break;
+        };
+        col += offset;
         if folded[col..col + len] == needle[..] {
             matches.push(Match {
                 line: line_index,

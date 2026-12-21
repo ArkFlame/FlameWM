@@ -87,6 +87,20 @@ fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
     out
 }
 
+impl super::Pane {
+    /// Clears the selection and drag anchor when the capped scrollback dropped lines since the last check. Dropped
+    /// lines renumber every absolute index the selection holds, so the span would otherwise point at other text.
+    pub(super) fn sync_selection_with_scrollback(&mut self) {
+        let drops = self.session.screen.scrollback_drops();
+        if drops == self.selection_drops {
+            return;
+        }
+        self.selection_drops = drops;
+        self.selection = None;
+        self.drag_anchor = None;
+    }
+}
+
 impl App {
     /// Selects the focused pane's currently visible rows, respecting its scrollback viewport.
     pub(super) fn select_all_visible(&mut self) {
@@ -117,6 +131,7 @@ impl App {
         let Some(pane) = self.pane_mut(id) else {
             return false;
         };
+        pane.sync_selection_with_scrollback();
         let Some(span) = pane.selection else {
             return false;
         };
@@ -180,6 +195,8 @@ impl App {
     /// Makes `span` the pane's selection, copies its text, and publishes it on PRIMARY for middle-click.
     pub(super) fn select_span(&mut self, id: u64, span: Span) {
         if let Some(pane) = self.pane_mut(id) {
+            // Sync first so the fresh span is not dropped by a stale drop count in the next step.
+            pane.sync_selection_with_scrollback();
             pane.selection = Some(span);
         }
         if !self.copy_selection_in(id) {

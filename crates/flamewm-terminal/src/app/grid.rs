@@ -297,6 +297,7 @@ impl App {
                 let Some(pane) = tab.root.pane_mut(id) else {
                     continue;
                 };
+                pane.sync_selection_with_scrollback();
                 let options = GridOptions {
                     view_offset: pane.view_offset,
                     selection: pane.selection,
