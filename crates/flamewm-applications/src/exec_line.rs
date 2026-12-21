@@ -64,21 +64,6 @@ pub fn tokenize_exec(exec: &str) -> FlameResult<Vec<String>> {
     Ok(result)
 }
 
-#[cfg(test)]
-mod tokenize_tests {
-    use super::tokenize_exec;
-
-    #[test]
-    fn quoted_empty_string_is_kept_as_an_argument() {
-        assert_eq!(
-            tokenize_exec(r#"env "" cmd"#).unwrap(),
-            vec!["env", "", "cmd"]
-        );
-        assert_eq!(tokenize_exec("app ''").unwrap(), vec!["app", ""]);
-        assert_eq!(tokenize_exec("  app   x  ").unwrap(), vec!["app", "x"]);
-        assert!(tokenize_exec("   ").is_err());
-    }
-}
 
 pub fn expand_exec(
     exec: &str,
@@ -159,4 +144,20 @@ pub(super) fn expand_exec_tokens(
     }
     argv.extend(options.extra_args.iter().cloned());
     Ok(argv)
+}
+
+#[cfg(test)]
+mod tokenize_tests {
+    use super::tokenize_exec;
+
+    #[test]
+    fn quoted_empty_string_is_kept_as_an_argument() {
+        assert_eq!(
+            tokenize_exec(r#"env "" cmd"#).unwrap(),
+            vec!["env", "", "cmd"]
+        );
+        assert_eq!(tokenize_exec("app ''").unwrap(), vec!["app", ""]);
+        assert_eq!(tokenize_exec("  app   x  ").unwrap(), vec!["app", "x"]);
+        assert!(tokenize_exec("   ").is_err());
+    }
 }

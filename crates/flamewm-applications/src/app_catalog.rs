@@ -734,31 +734,6 @@ pub fn flatpak_export_application_dirs(user_data_home: Option<&Path>) -> Vec<Pat
         .collect()
 }
 
-#[cfg(test)]
-mod flatpak_export_tests {
-    use super::*;
-
-    #[test]
-    fn flatpak_exports_include_system_and_user_roots() {
-        let dirs = flatpak_export_application_dirs(Some(Path::new("/home/u/.local/share")));
-        assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-                PathBuf::from("/home/u/.local/share/flatpak/exports/share/applications"),
-            ]
-        );
-    }
-
-    #[test]
-    fn flatpak_exports_without_home_keep_only_system_root() {
-        let dirs = flatpak_export_application_dirs(None);
-        assert_eq!(
-            dirs,
-            vec![PathBuf::from("/var/lib/flatpak/exports/share/applications")]
-        );
-    }
-}
 
 /// Entries that differ between two catalog snapshots, keyed by desktop id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1083,28 +1058,6 @@ impl SharedApplicationCatalog {
     }
 }
 
-#[cfg(test)]
-mod shared_revision_tests {
-    use super::*;
-
-    #[test]
-    fn revision_starts_at_zero_and_bumps_on_replace() {
-        let shared = SharedApplicationCatalog::new(ApplicationCatalog::default());
-        assert_eq!(shared.revision(), 0);
-        // Rescans either publish a new snapshot (bump) or keep the old one (no bump); the counter
-        // must never move backwards.
-        let before = shared.revision();
-        let _ = shared.rescan_from_dirs(&[]);
-        assert!(shared.revision() >= before);
-    }
-
-    #[test]
-    fn unchanged_revision_needs_no_refetch() {
-        assert!(!crate::app_catalog::revision_refetch_needed(Some(7), 7));
-        assert!(crate::app_catalog::revision_refetch_needed(Some(7), 8));
-        assert!(crate::app_catalog::revision_refetch_needed(None, 0));
-    }
-}
 
 /// True when a reader that last fetched the catalog at `seen` must fetch again for `current`.
 #[must_use]
@@ -1854,5 +1807,54 @@ mod discovery_cache_tests {
             .into_iter()
             .map(|app| app.name)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod flatpak_export_tests {
+    use super::*;
+
+    #[test]
+    fn flatpak_exports_include_system_and_user_roots() {
+        let dirs = flatpak_export_application_dirs(Some(Path::new("/home/u/.local/share")));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+                PathBuf::from("/home/u/.local/share/flatpak/exports/share/applications"),
+            ]
+        );
+    }
+
+    #[test]
+    fn flatpak_exports_without_home_keep_only_system_root() {
+        let dirs = flatpak_export_application_dirs(None);
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/var/lib/flatpak/exports/share/applications")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod shared_revision_tests {
+    use super::*;
+
+    #[test]
+    fn revision_starts_at_zero_and_bumps_on_replace() {
+        let shared = SharedApplicationCatalog::new(ApplicationCatalog::default());
+        assert_eq!(shared.revision(), 0);
+        // Rescans either publish a new snapshot (bump) or keep the old one (no bump); the counter
+        // must never move backwards.
+        let before = shared.revision();
+        let _ = shared.rescan_from_dirs(&[]);
+        assert!(shared.revision() >= before);
+    }
+
+    #[test]
+    fn unchanged_revision_needs_no_refetch() {
+        assert!(!crate::app_catalog::revision_refetch_needed(Some(7), 7));
+        assert!(crate::app_catalog::revision_refetch_needed(Some(7), 8));
+        assert!(crate::app_catalog::revision_refetch_needed(None, 0));
     }
 }
