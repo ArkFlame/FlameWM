@@ -621,7 +621,7 @@ mod bench {
                             );
                         }
                         None => {
-                            assert!(!shown, "row {row} slot {slot} must be hidden (stale cell)")
+                            assert!(!shown, "row {row} slot {slot} must be hidden (stale cell)");
                         }
                     }
                 }
@@ -832,11 +832,11 @@ mod bench {
     /// text write per tick, nothing else.
     #[test]
     fn spinner_cell_writes_one_text_node_per_tick() {
+        const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
         let mut h = Harness::new(120, 40);
         h.fill_rows();
         h.frame();
         h.check();
-        const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
         for tick in 0..100 {
             let glyph = SPINNER[tick % 4];
             h.feed(format!("\x1b[40;1H{glyph}").as_bytes());
@@ -951,6 +951,7 @@ mod bench {
     /// Random cell writes, colours and scrolls: after every frame the shadow document equals the screen.
     #[test]
     fn random_edits_keep_the_shadow_document_equal_to_the_screen() {
+        const WORDS: [&str; 5] = ["ab", "x", " ", "hello", "█"];
         let mut h = Harness::new(60, 20);
         let mut seed = 0x2545_f491_u32;
         let mut next = move || {
@@ -959,7 +960,6 @@ mod bench {
             seed ^= seed << 5;
             seed as usize
         };
-        const WORDS: [&str; 5] = ["ab", "x", " ", "hello", "█"];
         for step in 0..400 {
             let mut bytes = Vec::new();
             for _ in 0..1 + next() % 4 {

@@ -587,15 +587,13 @@ fn sample_until_exit(child: &mut Child, grace: Duration) -> bool {
     // inside it.
     let mut pause = HANGUP_POLL;
     while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            // An error is not evidence of exit; keep the child alive through
-            // the grace period so the caller kills it before the final wait.
-            Ok(None) | Err(_) => {
-                std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
+        if let Ok(Some(_)) = child.try_wait() {
+            return true;
         }
+        // An error is not evidence of exit; keep the child alive through
+        // the grace period so the caller kills it before the final wait.
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
     false
 }
