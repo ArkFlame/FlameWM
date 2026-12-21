@@ -132,11 +132,8 @@ fn foreign_parent_in(path: &Path, home: Option<&Path>, uid: u32) -> Option<(Path
 }
 
 fn ensure_user_dir_for(path: &Path, mode: u32, uid: u32) -> io::Result<()> {
-    if let Some((parent, owner)) = foreign_parent_in(
-        path,
-        std::env::var_os("HOME").as_deref().map(Path::new),
-        uid,
-    ) {
+    let home = crate::paths::home_dir();
+    if let Some((parent, owner)) = foreign_parent_in(path, home.as_deref(), uid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             foreign_message(&parent, owner),
