@@ -177,7 +177,8 @@ struct Dpms {
 impl Dpms {
     /// Resolves the DPMS calls, or `None` when libXext or the symbols are absent.
     fn load() -> Option<Self> {
-        // SAFETY: plain C library lookups with NUL-terminated names; the handle is never closed.
+        // SAFETY: plain C library lookups with NUL-terminated names; the handle stays open only
+        // when every symbol resolved.
         unsafe {
             let handle = dlopen(c"libXext.so.6".as_ptr(), RTLD_NOW);
             if handle.is_null() {
@@ -188,6 +189,7 @@ impl Dpms {
             let info = dlsym(handle, c"DPMSInfo".as_ptr());
             if enable.is_null() || force_level.is_null() || info.is_null() {
                 // Nothing was resolved, so the handle has no users: release it.
+                // SAFETY: `handle` came from a successful dlopen and is not used after this.
                 dlclose(handle);
                 return None;
             }

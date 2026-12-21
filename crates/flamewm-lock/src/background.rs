@@ -63,11 +63,11 @@ fn gradient_at(t: f64) -> [f64; 3] {
 #[must_use]
 pub fn reference_navy(w: u32, h: u32) -> Vec<u8> {
     let (wu, hu) = (w as usize, h as usize);
-    let s = layout::fit(w, h).s;
-    let (wf, hf) = (f64::from(w), f64::from(h));
     if wu == 0 || hu == 0 {
         return Vec::new();
     }
+    let s = layout::fit(w, h).s;
+    let (wf, hf) = (f64::from(w), f64::from(h));
 
     // Per-column and per-row squared distance terms, normalised by radius,
     // so the inner loop is an add and a polynomial with no exp().
