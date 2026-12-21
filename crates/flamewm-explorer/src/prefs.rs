@@ -129,7 +129,7 @@ pub fn save_recent(dir: &Path, recent: &[String]) -> io::Result<()> {
         .take(crate::remote::RECENT_LIMIT)
         .cloned()
         .collect();
-    write_atomic(dir, &render_with_recent(&prefs, &kept))
+    atomic_write_text(&prefs_path(dir), &render_with_recent(&prefs, &kept))
 }
 
 #[must_use]
