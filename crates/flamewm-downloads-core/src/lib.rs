@@ -232,6 +232,10 @@ const MAX_NOTICE_BYTES: u64 = 4 * 1024;
 #[must_use]
 pub fn load_notice(path: &Path) -> NoticeLatch {
     let read = || -> io::Result<String> {
+        // A planted FIFO or device would block `open` forever on the UI thread; only regular files.
+        if !fs::metadata(path)?.is_file() {
+            return Err(io::Error::other("notice latch is not a regular file"));
+        }
         let file = File::open(path)?;
         if file.metadata()?.len() > MAX_NOTICE_BYTES {
             return Err(io::Error::other("notice latch too large"));

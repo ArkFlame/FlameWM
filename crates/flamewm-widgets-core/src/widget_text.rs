@@ -236,22 +236,25 @@ fn tag_name(tag: &str) -> String {
     }
 }
 
-fn apply(stack: &[(String, TagChange)], base: SpanStyle) -> SpanStyle {
-    stack.iter().fold(base, |mut style, (_, change)| {
-        match *change {
-            TagChange::Color(rgb) => style.color = Some(rgb),
-            TagChange::Background(rgb) => style.background = Some(rgb),
-            TagChange::Bold => style.bold = true,
-        }
-        style
-    })
+/// Style after one more open tag. Applied incrementally so a long run of unclosed tags costs O(1)
+/// per tag instead of re-folding the whole open-tag stack at every flush (quadratic on templates).
+fn with_change(mut style: SpanStyle, change: TagChange) -> SpanStyle {
+    match change {
+        TagChange::Color(rgb) => style.color = Some(rgb),
+        TagChange::Background(rgb) => style.background = Some(rgb),
+        TagChange::Bold => style.bold = true,
+    }
+    style
 }
 
 #[must_use]
 pub fn parse_markup(template: &str, base: SpanStyle) -> Vec<Vec<Span>> {
     let template = template.replace("\\n", "\n");
     let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
-    let mut stack: Vec<(String, TagChange)> = Vec::new();
+    // `stack` holds open-tag names for closing; `styles[i]` is the style after `stack[..=i]`.
+    let mut stack: Vec<String> = Vec::new();
+    let mut styles: Vec<SpanStyle> = Vec::new();
+    let current = |styles: &[SpanStyle]| styles.last().copied().unwrap_or(base);
     let mut text = String::new();
     let mut rest = template.as_str();
     let flush = |lines: &mut Vec<Vec<Span>>, text: &mut String, style: SpanStyle| {
@@ -270,7 +273,7 @@ pub fn parse_markup(template: &str, base: SpanStyle) -> Vec<Vec<Span>> {
     };
     while let Some(ch) = rest.chars().next() {
         if ch == '\n' {
-            flush(&mut lines, &mut text, apply(&stack, base));
+            flush(&mut lines, &mut text, current(&styles));
             lines.push(Vec::new());
             rest = &rest[1..];
             continue;
@@ -282,20 +285,24 @@ pub fn parse_markup(template: &str, base: SpanStyle) -> Vec<Vec<Span>> {
             if !inner.contains('<') && !inner.is_empty() {
                 if let Some(name) = inner.strip_prefix('/') {
                     let name = tag_name(name);
-                    if let Some(position) = stack.iter().rposition(|(open, _)| *open == name) {
-                        flush(&mut lines, &mut text, apply(&stack, base));
+                    if let Some(position) = stack.iter().rposition(|open| *open == name) {
+                        flush(&mut lines, &mut text, current(&styles));
                         stack.truncate(position);
+                        styles.truncate(position);
                         rest = &rest[end + 1..];
                         continue;
                     }
                 } else if tag_name(inner) == "reset" {
-                    flush(&mut lines, &mut text, apply(&stack, base));
+                    flush(&mut lines, &mut text, current(&styles));
                     stack.clear();
+                    styles.clear();
                     rest = &rest[end + 1..];
                     continue;
                 } else if let Some(change) = tag_change(inner) {
-                    flush(&mut lines, &mut text, apply(&stack, base));
-                    stack.push((tag_name(inner), change));
+                    let next = with_change(current(&styles), change);
+                    flush(&mut lines, &mut text, current(&styles));
+                    stack.push(tag_name(inner));
+                    styles.push(next);
                     rest = &rest[end + 1..];
                     continue;
                 }
@@ -304,7 +311,7 @@ pub fn parse_markup(template: &str, base: SpanStyle) -> Vec<Vec<Span>> {
         text.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
-    flush(&mut lines, &mut text, apply(&stack, base));
+    flush(&mut lines, &mut text, current(&styles));
     lines
 }
 
