@@ -80,7 +80,8 @@ impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
         if let Some(entry) = self.entries.get_mut(&key) {
             let old = std::mem::replace(&mut entry.0, value);
             entry.1 = stamp;
-            self.order.push_back((key.clone(), stamp));
+            // The key is not needed after this branch, so move it instead of cloning.
+            self.order.push_back((key, stamp));
             self.compact();
             return Some(old);
         }

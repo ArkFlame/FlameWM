@@ -29,6 +29,22 @@ pub(crate) fn press_dismisses_grab(
     grab_active && pressed && !inside_popup_tree
 }
 
+/// Titles of the shell's Start rail and flyout (`runtime/lifecycle.rs` in flamewm-shell). A press
+/// on one of them belongs to Start and never dismisses it.
+const SHELL_START_TITLES: [&str; 2] = ["FlameWM start", "FlameWM start flyout"];
+
+/// A press outside the shell's Start surfaces asks the shell to close Start. Native Wayland
+/// clients never reach the shell's X11 surfaces, so the shell cannot see these presses itself.
+/// `target_title` is the X11 title of the window under the pointer, `None` for the desktop or
+/// a native client. Releases and locked sessions never dismiss.
+pub(crate) fn press_dismisses_shell_start(
+    pressed: bool,
+    session_locked: bool,
+    target_title: Option<&str>,
+) -> bool {
+    pressed && !session_locked && !target_title.is_some_and(|t| SHELL_START_TITLES.contains(&t))
+}
+
 /// Whether any live popup other than `except` is still tracked under `root`.
 fn has_live_popups(root: &WlSurface, except: Option<&WlSurface>) -> bool {
     PopupManager::popups_for_surface(root)
@@ -62,6 +78,22 @@ impl State {
         let inside = focus.is_some_and(|surface| in_popup_tree(&state.root, surface));
         if press_dismisses_grab(true, pressed, inside) {
             self.dismiss_popup_grab();
+        }
+    }
+
+    /// Records a press that the shell must treat as an outside click on its Start surfaces. The
+    /// control loop drains the flag into one `TransientDismissRequested` signal; the press itself
+    /// is not consumed here.
+    pub(crate) fn note_shell_dismiss_press(&mut self, pressed: bool, focus: Option<&WlSurface>) {
+        if !pressed {
+            return;
+        }
+        let title = focus
+            .and_then(|surface| self.window_for_surface(surface))
+            .and_then(|id| self.x11_window(id))
+            .map(|window| window.title());
+        if press_dismisses_shell_start(pressed, self.session_locked, title.as_deref()) {
+            self.shell_dismiss_pending = true;
         }
     }
 
@@ -148,11 +180,42 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::press_dismisses_grab;
+    use super::{press_dismisses_grab, press_dismisses_shell_start};
 
     #[test]
     fn outside_press_under_grab_dismisses() {
         assert!(press_dismisses_grab(true, true, false));
+    }
+
+    #[test]
+    fn press_on_client_window_or_desktop_dismisses_shell_start() {
+        assert!(press_dismisses_shell_start(true, false, Some("Terminal")));
+        assert!(press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM panel")
+        ));
+        assert!(press_dismisses_shell_start(true, false, None));
+    }
+
+    #[test]
+    fn press_on_start_rail_or_flyout_keeps_start() {
+        assert!(!press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM start")
+        ));
+        assert!(!press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM start flyout")
+        ));
+    }
+
+    #[test]
+    fn release_or_locked_session_never_dismisses_shell_start() {
+        assert!(!press_dismisses_shell_start(false, false, None));
+        assert!(!press_dismisses_shell_start(true, true, None));
     }
 
     #[test]

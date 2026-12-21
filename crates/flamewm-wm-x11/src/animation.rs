@@ -540,9 +540,10 @@ impl Animator {
     /// returned as `(client, effect)` so the caller can apply each end state exactly once.
     pub fn apply_settings(&mut self, settings: Settings) -> Vec<(u32, Effect)> {
         self.settings = settings;
-        self.timeline.set_enabled(self.timeline_enabled());
+        let enabled = self.timeline_enabled();
+        self.timeline.set_enabled(enabled);
         self.timeline.set_speed(settings.speed);
-        if self.timeline_enabled() {
+        if enabled {
             Vec::new()
         } else {
             self.cancel_all()

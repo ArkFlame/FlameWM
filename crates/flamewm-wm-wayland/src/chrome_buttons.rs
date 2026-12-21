@@ -103,12 +103,12 @@ pub(crate) fn paint_control(
             );
         }
     }
+    let e = edge as usize;
+    if e == 0 {
+        return;
+    }
     if let Some(glyph) = glyph_pixels(role, edge, colors.glyph.0) {
         let glyph: &[u8] = &glyph;
-        let e = edge as usize;
-        if e == 0 {
-            return;
-        }
         // Row-major chunks give the column and row directly; the old index walk divided and took
         // the remainder by the edge length for every painted pixel.
         for (row, line) in glyph.chunks(e * 4).enumerate() {
@@ -142,14 +142,22 @@ fn paint_disk(
     alpha: u8,
 ) {
     let e = edge as usize;
-    for (index, coverage) in disk_coverage(edge).iter().copied().enumerate() {
-        if coverage == 0 {
+    if e == 0 {
+        return;
+    }
+    // Row-major chunks give each pixel's column and row without a div/mod per painted pixel.
+    for (row, line) in disk_coverage(edge).chunks(e).enumerate() {
+        let y = origin.1 + row as i32;
+        if y < 0 || y >= height as i32 {
             continue;
         }
-        let a = ((u32::from(coverage) * u32::from(alpha) + 127) / 255) as u8;
-        let x = origin.0 + (index % e) as i32;
-        let y = origin.1 + (index / e) as i32;
-        put(pixels, width, height, x, y, rgb, a);
+        for (col, &coverage) in line.iter().enumerate() {
+            if coverage == 0 {
+                continue;
+            }
+            let a = ((u32::from(coverage) * u32::from(alpha) + 127) / 255) as u8;
+            put(pixels, width, height, origin.0 + col as i32, y, rgb, a);
+        }
     }
 }
 
@@ -188,17 +196,19 @@ fn paint_rounded_rect(
     let (hw, hh) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
     let (cx, cy) = (x0 as f32 + hw, y0 as f32 + hh);
     for y in y0.max(0)..y1.min(height as i32) {
+        // Everything that depends only on the row is computed once per row, not per pixel.
+        let py = y as f32 + 0.5 - cy;
+        let (r_left, r_right) = if py < 0.0 {
+            (radii[0], radii[1])
+        } else {
+            (radii[3], radii[2])
+        };
+        let qy_base = py.abs() - hh;
         for x in x0.max(0)..x1.min(width as i32) {
             let px = x as f32 + 0.5 - cx;
-            let py = y as f32 + 0.5 - cy;
-            let r = match (px < 0.0, py < 0.0) {
-                (true, true) => radii[0],
-                (false, true) => radii[1],
-                (false, false) => radii[2],
-                (true, false) => radii[3],
-            };
+            let r = if px < 0.0 { r_left } else { r_right };
             let qx = px.abs() - (hw - r);
-            let qy = py.abs() - (hh - r);
+            let qy = qy_base + r;
             let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
             let distance = outside + qx.max(qy).min(0.0) - r;
             let coverage = (0.5 - distance).clamp(0.0, 1.0);
@@ -239,16 +249,25 @@ pub(crate) fn glyph_colors_for(ink: flamewm_skin::palette::Palette) -> Vec<u32> 
 /// the titlebar ink changes; repeated calls find the entries cached and do no work.
 pub(crate) fn prewarm_glyphs(edge: u32) {
     let ink = titlebar_ink();
+    // One colour list for every role: it depends only on the ink, not on the role.
+    let colors = glyph_colors_for(ink);
     for role in [
         WindowControlRole::Minimize,
         WindowControlRole::Maximize,
         WindowControlRole::Restore,
         WindowControlRole::Close,
     ] {
-        for rgb in glyph_colors_for(ink) {
+        for &rgb in &colors {
             let _ = glyph_pixels(role, edge, rgb);
         }
     }
+}
+
+/// `packaged_root` resolved once: it probes the executable's install root and asset directory,
+/// and every glyph cache miss would otherwise repeat that filesystem probe.
+fn packaged_root_cached() -> &'static std::path::Path {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(packaged_root).as_path()
 }
 
 /// Breeze control glyph rasterised in `rgb` (cached per role, edge and colour).
@@ -261,14 +280,16 @@ fn glyph_pixels(role: WindowControlRole, edge: u32, rgb: u32) -> Option<std::syn
     const CACHE_LIMIT: usize = 128;
     let key = (role as u8, edge, rgb);
     let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-    if cache.len() >= CACHE_LIMIT {
+    // Only a miss can grow the cache: clearing on a hit at the limit would evict the very
+    // entry being asked for and re-rasterise it on every frame.
+    if !cache.contains_key(&key) && cache.len() >= CACHE_LIMIT {
         cache.clear();
     }
     cache
         .entry(key)
         .or_insert_with(|| {
             let rel = role.icon_role().source().path;
-            let bytes = std::fs::read(packaged_root().join(rel)).ok()?;
+            let bytes = std::fs::read(packaged_root_cached().join(rel)).ok()?;
             let mut scheme = flamewm_image_core::SvgColorScheme::flame_default();
             scheme.text = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255];
             flamewm_image_core::svg::render_with_color_scheme(&bytes, edge, edge, &scheme)

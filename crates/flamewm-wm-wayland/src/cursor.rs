@@ -153,13 +153,15 @@ pub fn choose_cursor_path(
     override_value: Option<&str>,
     cursor_plane: bool,
 ) -> (CursorPath, &'static str) {
-    let forced = override_value.map(|value| value.trim().to_ascii_lowercase());
-    match (forced.as_deref(), cursor_plane) {
-        (Some("software"), _) => (CursorPath::Software, "env-override"),
-        (Some("hardware"), true) => (CursorPath::Hardware, "env-override"),
-        (Some("hardware"), false) => (CursorPath::Hardware, "env-override-no-cursor-plane"),
-        (_, true) => (CursorPath::Hardware, "cursor-plane"),
-        (_, false) => (CursorPath::Software, "no-cursor-plane"),
+    let forced = override_value.map(str::trim);
+    // Case-insensitive without the per-call lowercase `String` the match used to allocate.
+    let is = |word: &str| forced.is_some_and(|value| value.eq_ignore_ascii_case(word));
+    match (is("software"), is("hardware"), cursor_plane) {
+        (true, _, _) => (CursorPath::Software, "env-override"),
+        (_, true, true) => (CursorPath::Hardware, "env-override"),
+        (_, true, false) => (CursorPath::Hardware, "env-override-no-cursor-plane"),
+        (_, _, true) => (CursorPath::Hardware, "cursor-plane"),
+        (_, _, false) => (CursorPath::Software, "no-cursor-plane"),
     }
 }
 
@@ -171,10 +173,11 @@ pub const PREFER_HW_CURSOR_ENV: &str = "FLAMEWM_PREFER_HW_CURSOR";
 /// Parses [`PREFER_HW_CURSOR_ENV`]. Anything other than an affirmative word keeps the default.
 #[allow(dead_code)]
 pub fn prefer_hw_cursor_enabled(value: Option<&str>) -> bool {
-    matches!(
-        value.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "on" | "yes")
-    )
+    value.map(str::trim).is_some_and(|word| {
+        ["1", "true", "on", "yes"]
+            .iter()
+            .any(|accepted| word.eq_ignore_ascii_case(accepted))
+    })
 }
 
 /// Opt-in decision: treat a probe refusal as hardware when the cursor plane exists but cannot take the
@@ -304,16 +307,19 @@ impl Cursors {
     /// Shapes already cached are skipped, so calling it again is cheap.
     pub fn prewarm(&mut self) {
         let mut missing = 0usize;
+        // Split borrows so one entry lookup both tests and fills the cache.
+        let Self {
+            named,
+            themes,
+            size,
+            ..
+        } = self;
         for &icon in PREWARM_SHAPES {
-            if self.named.contains_key(&icon) {
-                continue;
+            if let std::collections::hash_map::Entry::Vacant(slot) = named.entry(icon) {
+                let loaded = themes.iter().find_map(|theme| load(theme, icon, *size));
+                missing += usize::from(loaded.is_none());
+                slot.insert(loaded);
             }
-            let loaded = self
-                .themes
-                .iter()
-                .find_map(|theme| load(theme, icon, self.size));
-            missing += usize::from(loaded.is_none());
-            self.named.insert(icon, loaded);
         }
         if missing > 0 {
             eprintln!(
@@ -506,7 +512,11 @@ fn decode_frame(data: &[u8], size: u32) -> Option<Frame> {
         i32::try_from(image.width).ok()?,
         i32::try_from(image.height).ok()?,
     );
-    let bytes = image.width as usize * image.height as usize * 4;
+    // Width and height come from the cursor file: an overflowing pixel count must be a
+    // rejected frame, not a wrapped length that lets a tiny buffer pass as a huge image.
+    let bytes = (image.width as usize)
+        .checked_mul(image.height as usize)?
+        .checked_mul(4)?;
     if width == 0 || height == 0 || image.pixels_rgba.len() < bytes {
         return None;
     }
@@ -575,7 +585,11 @@ pub fn saved_appearance() -> (Option<String>, u32) {
 /// Resolves the session cursor theme exactly as the X11 session does and exports it, so `XWayland`,
 /// the X11 clients and this compositor share it. Must run before any thread or child starts.
 pub fn export_session_theme(saved_theme: Option<&str>, saved_size: u32) {
-    let existing: BTreeMap<String, String> = std::env::vars().collect();
+    // `vars()` panics when any entry is not valid Unicode; a cursor theme lookup only needs
+    // the UTF-8 entries, so a stray non-UTF-8 variable is skipped instead of aborting startup.
+    let existing: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     let home = existing
         .get("HOME")
         .filter(|home| !home.is_empty())

@@ -1,6 +1,7 @@
 //! Theme directory walking and inheritance reads.
 
 use super::*;
+use std::os::unix::ffi::OsStrExt;
 
 /// Mirrors `themes::import::MAX_DEPTH`; bounds walks through symlinked dirs.
 pub(super) const THEME_WALK_MAX_DEPTH: usize = 32;
@@ -84,6 +85,8 @@ pub(super) fn walk_theme_dir(
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
+        // One prefix strip per directory instead of one per file entry.
+        let rel = dir.strip_prefix(base).unwrap_or(Path::new(""));
         for item in read.flatten() {
             let path = item.path();
             // The dirent already carries the type; stat only symlinks (they may point at dirs).
@@ -94,7 +97,7 @@ pub(super) fn walk_theme_dir(
             if is_dir {
                 // A theme's top-level cursors/ holds X cursors (hundreds of extensionless symlinks),
                 // never icons; walking it costs one stat per entry at startup.
-                if depth == 0 && item.file_name().to_string_lossy().starts_with("cursors") {
+                if depth == 0 && item.file_name().as_bytes().starts_with(b"cursors") {
                     continue;
                 }
                 if depth + 1 > THEME_WALK_MAX_DEPTH {
@@ -107,7 +110,6 @@ pub(super) fn walk_theme_dir(
                 }
                 continue;
             }
-            let rel = dir.strip_prefix(base).unwrap_or(Path::new(""));
             files.push(theme_rank, directory_rank, rel, &dir, &item.file_name());
         }
     }

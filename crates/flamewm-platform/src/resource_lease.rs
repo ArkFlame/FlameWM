@@ -200,19 +200,22 @@ pub fn reconcile_stale(
     destroyed_units: &[UnitId],
     current_session_token: u64,
 ) -> Vec<ReconcileAction> {
+    // Membership sets once instead of a linear scan of both lists per lease.
+    let live: std::collections::BTreeSet<&UnitId> = live_units.iter().collect();
+    let destroyed: std::collections::BTreeSet<&UnitId> = destroyed_units.iter().collect();
     table
         .leases
         .iter()
         .map(|lease| {
             if lease.session_token == current_session_token {
                 ReconcileAction::Yield(lease.clone())
-            } else if live_units.contains(&lease.unit) {
-                if destroyed_units.contains(&lease.unit) {
+            } else if live.contains(&lease.unit) {
+                if destroyed.contains(&lease.unit) {
                     ReconcileAction::Yield(lease.clone())
                 } else {
                     ReconcileAction::Restore(lease.clone())
                 }
-            } else if destroyed_units.contains(&lease.unit) {
+            } else if destroyed.contains(&lease.unit) {
                 ReconcileAction::Drop(lease.clone())
             } else {
                 ReconcileAction::Yield(lease.clone())
@@ -244,21 +247,24 @@ fn valid_component(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn encode_component(value: &str) -> String {
-    use std::fmt::Write;
-    let mut encoded = String::new();
+/// Appends one percent-encoded component to `encoded`.
+fn push_component(encoded: &mut String, value: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/') {
             encoded.push(char::from(byte));
         } else {
-            let _ = write!(encoded, "%{byte:02X}");
+            // Direct hex digits: no formatting machinery for the rare escaped byte.
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
     }
-    encoded
 }
 
 fn decode_component(value: &str) -> Option<String> {
-    let mut decoded = Vec::new();
+    // A decoded component is never longer than its encoded form.
+    let mut decoded = Vec::with_capacity(value.len());
     let mut bytes = value.bytes();
     while let Some(byte) = bytes.next() {
         if byte == b'%' {
@@ -275,11 +281,14 @@ fn decode_component(value: &str) -> Option<String> {
     valid_component(&decoded).then_some(decoded)
 }
 
-fn encode_value(value: &Value) -> String {
+fn push_value(encoded: &mut String, value: &Value) {
     match value {
-        Value::Unset => "unset".into(),
-        Value::Inherited => "inherited".into(),
-        Value::U64(number) => number.to_string(),
+        Value::Unset => encoded.push_str("unset"),
+        Value::Inherited => encoded.push_str("inherited"),
+        Value::U64(number) => {
+            use std::fmt::Write;
+            let _ = write!(encoded, "{number}");
+        }
     }
 }
 
@@ -299,16 +308,15 @@ fn decode_number(value: &str) -> Option<u64> {
 }
 
 /// Encodes the member incarnation trailer as `m=pid:start,...` in lowercase hexadecimal.
-fn encode_members(members: &[MemberIdentity]) -> String {
+fn push_members(encoded: &mut String, members: &[MemberIdentity]) {
     use std::fmt::Write;
-    let mut encoded = String::from("m=");
+    encoded.push_str("m=");
     for (index, member) in members.iter().enumerate() {
         if index > 0 {
             encoded.push(',');
         }
         let _ = write!(encoded, "{:x}:{:x}", member.pid, member.start_time);
     }
-    encoded
 }
 
 /// Decodes a non-empty member incarnation trailer.
@@ -351,22 +359,34 @@ pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
         Property::IoWeight => "io_weight",
     };
     let version = if lease.members.is_empty() { "v1" } else { "v2" };
-    let mut line = format!(
-        "{version} {}:{}:{}:{} {} {} {} {} {} {}",
-        encode_component(&unit.manager),
-        encode_component(&unit.unit),
-        encode_component(&unit.cgroup_identity),
-        unit.generation,
-        property,
-        encode_value(&lease.original),
-        encode_value(&lease.applied),
-        lease.generation,
-        lease.session_token,
-        lease.applied_at_ms,
-    );
+    // One bounded buffer: components and values append in place instead of each allocating a
+    // temporary `String` that `format!` then copies.
+    let mut line = String::with_capacity(MAX_LEASE_LINE_BYTES);
+    line.push_str(version);
+    line.push(' ');
+    push_component(&mut line, &unit.manager);
+    line.push(':');
+    push_component(&mut line, &unit.unit);
+    line.push(':');
+    push_component(&mut line, &unit.cgroup_identity);
+    {
+        use std::fmt::Write;
+        let _ = write!(line, ":{} {property} ", unit.generation);
+    }
+    push_value(&mut line, &lease.original);
+    line.push(' ');
+    push_value(&mut line, &lease.applied);
+    {
+        use std::fmt::Write;
+        let _ = write!(
+            line,
+            " {} {} {}",
+            lease.generation, lease.session_token, lease.applied_at_ms
+        );
+    }
     if !lease.members.is_empty() {
         line.push(' ');
-        line.push_str(&encode_members(&lease.members));
+        push_members(&mut line, &lease.members);
     }
     (line.len() <= MAX_LEASE_LINE_BYTES).then_some(line)
 }

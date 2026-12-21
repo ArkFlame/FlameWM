@@ -224,7 +224,7 @@ mod icon_wait_tests {
 }
 /// Append one diagnostics failure record when the notification daemon cannot start. Notifications
 /// are the only lost capability: the shell, panel, dock and window management keep running.
-fn record_notifications_unavailable(cause: impl std::fmt::Display) {
+fn record_notifications_unavailable(cause: String) {
     use flamewm_session_core::diagnostics::{
         append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
     };
@@ -238,7 +238,7 @@ fn record_notifications_unavailable(cause: impl std::fmt::Display) {
     let record = FailureRecord::at_now(
         "notifications",
         FailureCode::SubsystemError,
-        cause.to_string(),
+        cause,
         BlastRadius::new(
             ["session", "shell", "wm", "panel", "dock"],
             ["notifications", "notification_center"],
@@ -404,7 +404,7 @@ impl NotificationHost {
         // alongside the other fd sources. It stays idle until a toast asks for an icon.
         let icons = IconLoader::spawn(icon_root.clone(), String::new());
         let defaults = SettingsSnapshot::new(0);
-        let backdrop = Some(settings_projection::surface_backdrop_percents(&defaults));
+        let backdrop = settings_projection::surface_backdrop_percents(&defaults);
         // The toast root is projected with the same defaults, so it is never an opaque CSS card
         // before the first settings snapshot arrives.
         if let Err(error) = runtime.with_document(surface, |document| {
@@ -414,10 +414,7 @@ impl NotificationHost {
                 "flamewm-shell: notification toast default projection failed (nonfatal): {error:?}"
             );
         }
-        if let Err(error) = runtime.set_popup_backdrop(
-            surface,
-            Some(settings_projection::surface_backdrop_percents(&defaults)),
-        ) {
+        if let Err(error) = runtime.set_popup_backdrop(surface, Some(backdrop)) {
             eprintln!("flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}");
         }
         Ok(Some(Self {
@@ -428,7 +425,7 @@ impl NotificationHost {
             center_position: (center_x, center_y),
             center_open: false,
             center_view: notification_center::CenterView::default(),
-            backdrop,
+            backdrop: Some(backdrop),
             settings_projected: None,
             center_revision: None,
             center_active: Vec::new(),
@@ -612,8 +609,8 @@ impl NotificationHost {
             && event.action.phase == flamewm_ui_x11::ActionPhase::Press
             && event.action.action == "__flamewm.ui.key"
         {
-            let payload = event.action.text.clone().unwrap_or_default();
-            return self.center_key(&payload, runtime);
+            let payload = event.action.text.as_deref().unwrap_or_default();
+            return self.center_key(payload, runtime);
         }
         if event.action.phase != flamewm_ui_x11::ActionPhase::Release || !event.action.inside {
             return false;
@@ -636,6 +633,13 @@ impl NotificationHost {
             return true;
         }
         if event.action.action == notification_center::OPEN_ACTION {
+            // Secondary belongs to the tray context menu: let the shell router open it.
+            if !notification_center::opens_center_on_release(
+                &event.action.action,
+                event.action.button,
+            ) {
+                return false;
+            }
             // The bell release that closed the centre by outside press is the same click.
             if !notification_center::latch_consumes_open(&mut self.closed_by_press, Instant::now())
             {
@@ -646,7 +650,7 @@ impl NotificationHost {
         if event.surface != self.surface {
             return false;
         }
-        if let Some(notification) = self.visible.clone() {
+        if let Some(notification) = self.visible.as_ref() {
             // Body click invokes `default` when the client sent one, else dismisses.
             let outcome = match event.action.action.as_str() {
                 // Secondary release dismisses the card, like the centre's dismiss control.
@@ -757,14 +761,18 @@ impl NotificationHost {
                 },
             )
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
-        let settings = self
-            .settings_projected
-            .clone()
-            .unwrap_or_else(|| SettingsSnapshot::new(0));
+        let defaults;
+        let settings = match &self.settings_projected {
+            Some(settings) => settings,
+            None => {
+                defaults = SettingsSnapshot::new(0);
+                &defaults
+            }
+        };
         if let Err(error) = runtime.with_document(center, |document| {
             settings_projection::project(
                 document,
-                &settings,
+                settings,
                 settings_projection::SurfaceKind::NotificationCenter,
             )
         }) {
@@ -806,7 +814,7 @@ impl NotificationHost {
                 self.provider.set_dnd(enabled);
             }
             Command::ToggleGroupMute(index) => {
-                if let Some(group) = self.center_view.groups.get(index).cloned() {
+                if let Some(group) = self.center_view.groups.get(index) {
                     if !self.provider.set_app_muted(&group.app_name, !group.muted) {
                         eprintln!("flamewm-shell: notification mute list is full");
                     }
@@ -1094,6 +1102,10 @@ impl NotificationHost {
         center: SurfaceHandle,
         nodes: &[notification_center::Node],
     ) -> Result<(), String> {
+        use std::fmt::Write as _;
+        // Reused across meter rows so the fill id and aria value allocate nothing per row.
+        let mut fill_id = String::new();
+        let mut number = String::new();
         runtime
             .with_document(center, |document| {
                 for node in nodes {
@@ -1110,8 +1122,13 @@ impl NotificationHost {
                                 let width = notification_center::CENTER_METER_WIDTH
                                     * f32::from(*value)
                                     / 100.0;
-                                document.size(&format!("{id}-fill"), width, 4.0)?;
-                                document.attribute(id, "aria-valuenow", &value.to_string())?;
+                                fill_id.clear();
+                                fill_id.push_str(id);
+                                fill_id.push_str("-fill");
+                                document.size(&fill_id, width, 4.0)?;
+                                number.clear();
+                                let _ = write!(number, "{value}");
+                                document.attribute(id, "aria-valuenow", &number)?;
                             }
                         }
                     }

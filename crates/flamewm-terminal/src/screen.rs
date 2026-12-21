@@ -238,14 +238,13 @@ impl Screen {
         out.clear();
         let all = std::mem::take(&mut self.dirty_all);
         // Collect the per-row list even behind `All`: a scroll reuses the shifted rows, and the rows edited in the
-        // same batch must still be rebuilt at their new positions.
-        out.extend(
-            self.dirty_rows
-                .iter()
-                .enumerate()
-                .filter_map(|(row, dirty)| dirty.then_some(row)),
-        );
-        self.dirty_rows.fill(false);
+        // same batch must still be rebuilt at their new positions. One pass both collects and clears the bitmap.
+        for (row, dirty) in self.dirty_rows.iter_mut().enumerate() {
+            if *dirty {
+                *dirty = false;
+                out.push(row);
+            }
+        }
         all
     }
 

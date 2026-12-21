@@ -129,7 +129,10 @@ impl LayoutResult {
     pub fn hit_test_action(&self, document: &RuntimeDocument, x: f32, y: f32) -> Option<u32> {
         for index in self.z_order.iter().copied().rev() {
             let index = index as usize;
-            let node = &document.document.nodes[index];
+            // A z-order retained from another document must not panic the hit test.
+            let Some(node) = document.document.nodes.get(index) else {
+                continue;
+            };
             if node.action.is_empty() {
                 continue;
             }

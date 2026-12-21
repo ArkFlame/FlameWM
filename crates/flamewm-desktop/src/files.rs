@@ -51,7 +51,7 @@ pub(crate) fn create_shortcut(state: &mut DesktopState) -> Result<(), String> {
 fn create_shortcut_entry(source: &Path, directory: &Path) -> Result<(), String> {
     let file_name = source
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| name.to_string_lossy())
         .ok_or_else(|| "shortcut source has no file name".to_owned())?;
     let destination = shortcut_destination(directory, &file_name);
     if source.extension().and_then(|value| value.to_str()) == Some("desktop") {
@@ -182,9 +182,10 @@ impl TrashJobs {
                         .extend(finished);
                     // A full wake pipe still leaves the earlier byte pending, and the drain that byte
                     // triggers reports every finished outcome, so a lost write cannot hide a result.
-                    if let Ok(mut writer) = wake.try_clone() {
-                        let _ = writer.write(&[1]);
-                    }
+                    // `&UnixStream` is itself a writer: write through the shared handle instead of
+                    // duplicating the fd on every job.
+                    let mut writer = &*wake;
+                    let _ = writer.write(&[1]);
                 });
             })
             .map(|_| ())

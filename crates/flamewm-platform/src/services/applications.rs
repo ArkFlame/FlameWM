@@ -61,6 +61,17 @@ impl ApplicationService {
 }
 
 fn contains(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    // The common case is ASCII text searched on every keystroke: match case-insensitively in
+    // place instead of allocating a lowercased copy per field per application.
+    if text.is_ascii() && needle.is_ascii() {
+        return text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    }
     text.to_lowercase().contains(needle)
 }
 

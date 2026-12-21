@@ -71,7 +71,7 @@ impl OwnerPin {
 pub fn name_owner(pump: &BusPump, name: &str) -> Option<String> {
     let call = Message::new_method_call(DBUS_SERVICE, DBUS_ROOT, DBUS_INTERFACE, "GetNameOwner")
         .ok()?
-        .append1(name.to_owned());
+        .append1(name);
     pump.call(call, OWNER_LOOKUP_TIMEOUT)
         .ok()?
         .read1::<String>()

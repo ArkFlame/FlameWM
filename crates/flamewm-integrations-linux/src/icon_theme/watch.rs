@@ -11,6 +11,7 @@
 //! metadata is read: no descriptor is held per watched directory.
 
 use super::*;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -136,7 +137,7 @@ fn stamped(path: PathBuf) -> (PathBuf, Stamp) {
 pub(super) fn child_dirs(dir: &Path, listings: Option<&DirListings>) -> Vec<PathBuf> {
     dir_items(dir, listings)
         .iter()
-        .filter(|item| item.is_dir && !item.name.to_string_lossy().starts_with("cursors"))
+        .filter(|item| item.is_dir && !item.name.as_bytes().starts_with(b"cursors"))
         .map(|item| item.path.clone())
         .collect()
 }

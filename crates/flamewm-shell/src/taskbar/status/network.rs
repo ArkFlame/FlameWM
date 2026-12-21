@@ -178,10 +178,7 @@ pub fn project_visible_rows(
     // A non-empty needle makes `matches_needle` lowercase (allocate) every
     // label it tests, so filter once and slice the window out of the matched
     // references instead of paying that allocation in a second full pass.
-    let matched: Vec<&NetworkAccessPointSnapshot> = network
-        .access_points
-        .iter()
-        .filter(|access_point| !is_connected_path(network, &access_point.path))
+    let matched: Vec<&NetworkAccessPointSnapshot> = available_access_points(network)
         .filter(|access_point| {
             flamewm_shell_core::status::NetworkQuery::matches_needle(
                 &needle,
@@ -251,15 +248,35 @@ pub fn page_count(snapshot: &NetworkSnapshot) -> usize {
 }
 
 /// Access points shown in the Available slots: every scanned AP except the
-/// connected one, which has its own `#network-connected` container. Keyed by
-/// AP path, so a duplicate SSID of the connected AP stays listed.
+/// connected network. The connected AP has its own `#network-connected` container,
+/// and every other AP that shares its SSID (other BSSIDs of the same network) is
+/// the same network, so it is hidden too. This is the single filter behind the
+/// slots, paging and popover rows; the full AP list stays in the snapshot.
 pub fn available_access_points(
     snapshot: &NetworkSnapshot,
 ) -> impl Iterator<Item = &flamewm_api::system::NetworkAccessPointSnapshot> {
+    let active_ssid = active_ssid(snapshot);
+    snapshot.access_points.iter().filter(move |access_point| {
+        !is_connected_path(snapshot, &access_point.path)
+            && !(!active_ssid.is_empty() && access_point.ssid_bytes == active_ssid)
+    })
+}
+
+/// Raw SSID bytes of the connected network, or empty when nothing is connected
+/// or the SSID is unknown. Read from the active AP, or from the network label
+/// when the active AP is missing from the scan (the connected-row fallback).
+/// Empty never matches, so hidden (zero-length SSID) APs are not collapsed.
+fn active_ssid(snapshot: &NetworkSnapshot) -> &[u8] {
+    if snapshot.active_access_point_path.is_empty() {
+        return &[];
+    }
     snapshot
         .access_points
         .iter()
-        .filter(move |access_point| !is_connected_path(snapshot, &access_point.path))
+        .find(|access_point| access_point.path == snapshot.active_access_point_path)
+        .map_or(snapshot.label.as_bytes(), |access_point| {
+            access_point.ssid_bytes.as_slice()
+        })
 }
 
 /// True when `path` is the connected access-point object path. Keyed by AP
@@ -500,6 +517,7 @@ mod tests {
             .map(|path| NetworkAccessPointSnapshot {
                 path: (*path).to_owned(),
                 ssid: "FlameNet".to_owned(),
+                ssid_bytes: b"FlameNet".to_vec(),
                 strength_percent: 60,
                 secured: true,
                 known: true,
@@ -510,18 +528,80 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_ssids_yield_one_connected_row_and_keep_the_other_available() {
+    fn duplicate_ssids_yield_one_connected_row_and_hide_the_same_network() {
         let snapshot = duplicate_ssid_snapshot("/nm/ap/2");
         let query = flamewm_shell_core::status::NetworkQuery::default();
-        let rows = project_visible_rows(&snapshot, &query, 0);
-        // Keyed by path: the connected /nm/ap/2 is not an Available row, and the
-        // same-SSID /nm/ap/1 is still listed as Available.
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].path, "/nm/ap/1");
-        assert!(rows.iter().all(|row| !row.connected));
+        // /nm/ap/1 is another BSSID of the connected FlameNet: same network, not listed.
+        assert!(project_visible_rows(&snapshot, &query, 0).is_empty());
         let header = connected_row(&snapshot).expect("connected row");
         assert_eq!(header.path, "/nm/ap/2");
         assert!(header.connected);
+    }
+
+    fn ap(path: &str, ssid: &str) -> NetworkAccessPointSnapshot {
+        NetworkAccessPointSnapshot {
+            path: path.to_owned(),
+            ssid: ssid.to_owned(),
+            ssid_bytes: ssid.as_bytes().to_vec(),
+            strength_percent: 50,
+            ..NetworkAccessPointSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn connected_network_filter_excludes_connected_and_same_ssid_only() {
+        let mut network = NetworkSnapshot {
+            active_access_point_path: "/nm/ap/1".to_owned(),
+            access_points: vec![
+                ap("/nm/ap/1", "Home"),
+                ap("/nm/ap/2", "Home"),
+                ap("/nm/ap/3", "Cafe"),
+                ap("/nm/ap/4", "Office"),
+            ],
+            ..NetworkSnapshot::default()
+        };
+        let paths: Vec<&str> = available_access_points(&network)
+            .map(|access_point| access_point.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/nm/ap/3", "/nm/ap/4"]);
+        assert_eq!(page_count(&network), 1);
+
+        // Nothing connected: nothing excluded, even with duplicate SSIDs.
+        network.active_access_point_path.clear();
+        assert_eq!(available_access_points(&network).count(), 4);
+
+        // Hidden (zero-length SSID) connected AP must not collapse other hidden APs.
+        network.active_access_point_path = "/nm/ap/1".to_owned();
+        network.access_points = vec![
+            ap("/nm/ap/1", ""),
+            ap("/nm/ap/2", ""),
+            ap("/nm/ap/3", "Cafe"),
+        ];
+        let paths: Vec<&str> = available_access_points(&network)
+            .map(|access_point| access_point.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/nm/ap/2", "/nm/ap/3"]);
+
+        // Wired or unknown connection (no active AP path): no SSID-based exclusion.
+        network.active_access_point_path.clear();
+        network.label = "Home".to_owned();
+        assert_eq!(available_access_points(&network).count(), 3);
+    }
+
+    #[test]
+    fn absent_connected_ap_hides_same_ssid_rows_by_label() {
+        let mut network = NetworkSnapshot {
+            active_access_point_path: "/nm/ap/9".to_owned(),
+            label: "Home".to_owned(),
+            access_points: vec![ap("/nm/ap/1", "Home"), ap("/nm/ap/2", "Cafe")],
+            ..NetworkSnapshot::default()
+        };
+        let paths: Vec<&str> = available_access_points(&network)
+            .map(|access_point| access_point.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/nm/ap/2"]);
+        network.label.clear();
+        assert_eq!(available_access_points(&network).count(), 2);
     }
 
     #[test]
@@ -597,14 +677,15 @@ mod tests {
     }
 
     #[test]
-    fn connected_ap_is_excluded_from_available_slots_but_duplicate_ssid_stays() {
-        let snapshot = duplicate_ssid_snapshot("/nm/ap/2");
+    fn connected_ap_and_same_ssid_are_absent_from_available_slots() {
+        let mut snapshot = duplicate_ssid_snapshot("/nm/ap/2");
+        snapshot.network.access_points.push(ap("/nm/ap/3", "Other"));
         let query = flamewm_shell_core::status::NetworkQuery::default();
         let rows = project_visible_rows(&snapshot, &query, 0);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].path, "/nm/ap/1");
+        assert_eq!(rows[0].path, "/nm/ap/3");
         assert_eq!(rows[0].slot, 0);
-        assert_eq!(rows[0].label, "FlameNet");
+        assert_eq!(rows[0].label, "Other");
         assert!(!rows[0].connected);
         assert_eq!(
             connected_row(&snapshot).expect("connected").path,

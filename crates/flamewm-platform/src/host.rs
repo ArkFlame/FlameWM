@@ -40,7 +40,7 @@ use crate::services::weather::WeatherFeedService;
 use crate::services::windows::WindowService;
 use crate::services::workspaces::{WorkspaceService, count_store_path};
 use crate::shortcuts::ShortcutRegistry;
-use crate::system::{SystemActionHandler, SystemService};
+use crate::system::{AUDIO_RAISE_MAXIMUM_KEY, SystemActionHandler, SystemService};
 
 /// Process composition root for `FlameWM` product state.
 ///
@@ -143,6 +143,7 @@ impl<E: EnginePorts> PlatformHost<E> {
             self.settings
                 .load_text(&crate::settings::ConfigStore::serialize(&loaded.settings))?;
         }
+        self.sync_volume_cap();
         self.windows.refresh(&self.engine)?;
         self.displays.refresh(&mut self.engine)?;
         self.seed_persisted_shell_scales()?;
@@ -481,6 +482,13 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.settings.snapshot()
     }
 
+    /// Pushes the committed "raise maximum volume" value into the system service, the one
+    /// authority every volume write (UI, keys, IPC) is clamped against.
+    fn sync_volume_cap(&mut self) {
+        let raise = setting_bool(&self.settings.snapshot(), AUDIO_RAISE_MAXIMUM_KEY, false);
+        self.system.set_raise_maximum_volume(raise);
+    }
+
     /// Writes debounced settings state to disk before returning.
     pub fn flush_settings(&self) -> FlameResult<()> {
         self.settings.flush()
@@ -493,11 +501,16 @@ impl<E: EnginePorts> PlatformHost<E> {
         // Validate scale values before any side effect so an invalid scale rejects the whole transaction.
         validate_requested_scales(transaction)?;
         let effects = SettingEffects::for_transaction(transaction);
-        let scales_before = self.settings.current().per_output_scale.clone();
+        // Only a scale-changing transaction needs the before map; cloning it for every settings
+        // edit was pure overhead.
+        let scales_before = effects
+            .shell_scales
+            .then(|| self.settings.current().per_output_scale.clone());
         let snapshot = self.settings.apply(&mut self.engine, transaction)?;
+        self.sync_volume_cap();
         // Settings are now committed; push the resulting per-output scales into the display snapshot.
-        let scales_after = self.settings.current().per_output_scale.clone();
-        if effects.shell_scales {
+        if let Some(scales_before) = scales_before {
+            let scales_after = self.settings.current().per_output_scale.clone();
             self.sync_runtime_shell_scales(&scales_before, &scales_after);
             // Panel thickness is derived from the display scale at sync time, so re-run the
             // startup reconcile for outputs once scales have moved.

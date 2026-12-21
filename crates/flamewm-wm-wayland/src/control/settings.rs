@@ -375,7 +375,10 @@ pub(super) fn chrome_settings(snapshot: &flamewm_api::settings::SettingsSnapshot
     /// Upper bound `ProductSettings::validate` enforces for `windowMargin`.
     const MAX_WINDOW_MARGIN: i64 = 32;
 
-    let defaults = ProductSettings::default();
+    // The defaults are fixed for the process: build them once instead of allocating every
+    // default string on each settings sync.
+    static DEFAULTS: std::sync::OnceLock<ProductSettings> = std::sync::OnceLock::new();
+    let defaults = DEFAULTS.get_or_init(ProductSettings::default);
     let titlebars = match snapshot.values.get("titlebars") {
         Some(SettingValue::Boolean(value)) => *value,
         _ => defaults.titlebars,

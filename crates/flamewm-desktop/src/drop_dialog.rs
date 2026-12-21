@@ -696,12 +696,12 @@ fn project(
     let confirm = view.page == Page::Confirm;
     let acknowledge = view.page == Page::Acknowledge;
     let progress = view.page == Page::Progress;
-    document.text("drop-confirm-title", view.title.clone())?;
-    document.text("drop-confirm-names", view.names.clone())?;
-    document.text("drop-confirm-route", view.route.clone())?;
-    document.text("drop-confirm-status", view.status.clone())?;
+    document.text_ref("drop-confirm-title", &view.title)?;
+    document.text_ref("drop-confirm-names", &view.names)?;
+    document.text_ref("drop-confirm-route", &view.route)?;
+    document.text_ref("drop-confirm-status", &view.status)?;
     for (index, id) in ERROR_IDS.iter().enumerate() {
-        document.text(id, view.errors.get(index).cloned().unwrap_or_default())?;
+        document.text_ref(id, view.errors.get(index).map_or("", String::as_str))?;
         document.visible(id, acknowledge && index < view.errors.len())?;
     }
     document.text(
@@ -785,9 +785,9 @@ impl DropJobs {
                     });
                     // A full wake pipe still leaves an earlier byte pending, and draining reads
                     // every finished run, so a lost write cannot hide a result.
-                    if let Ok(mut writer) = wake.try_clone() {
-                        let _ = writer.write(&[1]);
-                    }
+                    // `&UnixStream` is itself a writer: no fd duplication per run.
+                    let mut writer = &*wake;
+                    let _ = writer.write(&[1]);
                 });
             })
             .map(|_| ())

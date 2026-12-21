@@ -53,10 +53,10 @@ struct GestureIndex {
 
 impl GestureIndex {
     /// Indexes `rects` by position. A new index has no basis, so its first step is a full pass.
-    fn new(rects: &[Rect]) -> Self {
+    fn new(rects: impl IntoIterator<Item = Rect>) -> Self {
         let mut buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-        for (index, rect) in rects.iter().enumerate() {
-            for key in bucket_keys(*rect) {
+        for (index, rect) in rects.into_iter().enumerate() {
+            for key in bucket_keys(rect) {
                 buckets.entry(key).or_default().push(index as u32);
             }
         }
@@ -103,8 +103,9 @@ fn bucket_keys(rect: Rect) -> impl Iterator<Item = (i32, i32)> {
 
 /// Freezes `(slot, id, rect)` entries into items that share one spatial index.
 fn freeze(entries: Vec<(&'static str, String, Rect)>) -> Vec<RubberItem> {
-    let rects: Vec<Rect> = entries.iter().map(|entry| entry.2).collect();
-    let gesture = Rc::new(GestureIndex::new(&rects));
+    // Index straight from the entries: collecting the rects first allocated a second Vec of
+    // every item rect on each snapshot.
+    let gesture = Rc::new(GestureIndex::new(entries.iter().map(|entry| entry.2)));
     entries
         .into_iter()
         .map(|(slot, id, rect)| RubberItem {

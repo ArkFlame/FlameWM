@@ -67,7 +67,10 @@ impl ExplorerApp {
                 return;
             }
         };
-        if path.file_name().map(|n| n.to_string_lossy().into_owned()) == Some(name.clone()) {
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().as_ref() == name.as_str())
+        {
             self.activity = None;
             self.model.status = "Name unchanged".into();
             return;

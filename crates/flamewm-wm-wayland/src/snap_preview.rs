@@ -45,10 +45,12 @@ pub(crate) type Piece = (i32, i32, i32, i32);
 /// Appends `a` minus `b` to `out` as at most four disjoint pieces (top, bottom, left, right bands
 /// of `a`). Appends nothing when `a` is degenerate; never allocates on its own.
 fn subtract_into(a: Piece, b: Piece, out: &mut Vec<Piece>) {
-    let (ax0, ay0, ax1, ay1) = (a.0, a.1, a.0 + a.2, a.1 + a.3);
+    // Reject a degenerate rect before its far edge is computed: `a.0 + a.2` can overflow for a
+    // rect near the coordinate limit even when its size is zero or negative.
     if a.2 <= 0 || a.3 <= 0 {
         return;
     }
+    let (ax0, ay0, ax1, ay1) = (a.0, a.1, a.0 + a.2, a.1 + a.3);
     if b.2 <= 0 || b.3 <= 0 {
         out.push(a);
         return;

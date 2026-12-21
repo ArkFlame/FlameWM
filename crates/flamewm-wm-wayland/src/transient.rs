@@ -51,7 +51,10 @@ pub fn descendant_close_order(root: u64, edges: &[(u64, u64)]) -> Vec<u64> {
         let kids: &[u64] = children.get(&id).map(Vec::as_slice).unwrap_or_default();
         if next < kids.len() {
             let child = kids[next];
-            stack.last_mut().unwrap().1 += 1;
+            // `stack` is non-empty: `last()` above returned an entry.
+            if let Some(top) = stack.last_mut() {
+                top.1 += 1;
+            }
             if seen.insert(child) {
                 stack.push((child, 0));
             }

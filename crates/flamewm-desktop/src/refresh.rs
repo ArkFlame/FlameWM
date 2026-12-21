@@ -190,9 +190,9 @@ pub(crate) fn request_wallpaper(
     monitors: &[Rect],
 ) -> Result<u64, wallpaper_loader::LoaderClosed> {
     let source = wallpaper_loader::source_for_settings(
-        &setting_text(snapshot, "wallpaperMode"),
-        &setting_text(snapshot, "wallpaper"),
-        &setting_text(snapshot, "wallpaperColor"),
+        setting_text(snapshot, "wallpaperMode"),
+        setting_text(snapshot, "wallpaper"),
+        setting_text(snapshot, "wallpaperColor"),
     );
     match source {
         wallpaper_loader::WallpaperSource::Solid(rgb) => loader.request_solid(rgb),
@@ -200,7 +200,7 @@ pub(crate) fn request_wallpaper(
             let share = setting_bool(snapshot, "shareWallpaper", false);
             loader.request_layout(
                 path,
-                wallpaper_fit::parse(&setting_text(snapshot, "wallpaperFit")),
+                wallpaper_fit::parse(setting_text(snapshot, "wallpaperFit")),
                 monitors,
                 share,
             )
@@ -407,7 +407,7 @@ fn sync_cursor_theme_at(state: &mut DesktopState, now: std::time::Instant) {
     let requested = setting_text(&state.settings, "cursorTheme");
     let Some(theme) = flamewm_session_core::cursor_theme_reload(
         state.applied_cursor_theme.as_deref(),
-        &requested,
+        requested,
         search_path,
     ) else {
         state.cursor_theme_failure = None;

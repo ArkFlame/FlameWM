@@ -220,12 +220,14 @@ impl RuntimeDocument {
         self.scroll_offsets.get(&index).copied().unwrap_or_default()
     }
 
-    pub fn apply_scroll_delta(
+    /// Stores the offset after `delta` when it changed and returns it; `None` means the clamped
+    /// offset is unchanged, so nothing was stored or touched.
+    fn advance_scroll(
         &mut self,
         index: u32,
         delta: ScrollDelta,
         max: (f32, f32),
-    ) -> ScrollState {
+    ) -> Option<ScrollState> {
         let cur = self.scroll_offset(index);
         let next = ScrollState {
             offset_x: cur.offset_x + delta.dx,
@@ -233,12 +235,26 @@ impl RuntimeDocument {
         }
         .clamped(max.0, max.1);
         if next == cur {
-            return cur;
+            return None;
         }
         self.scroll_offsets.insert(index, next);
         self.touch_light();
-        self.mark_dirty(SurfaceDamage::Full);
-        next
+        Some(next)
+    }
+
+    pub fn apply_scroll_delta(
+        &mut self,
+        index: u32,
+        delta: ScrollDelta,
+        max: (f32, f32),
+    ) -> ScrollState {
+        match self.advance_scroll(index, delta, max) {
+            Some(next) => {
+                self.mark_dirty(SurfaceDamage::Full);
+                next
+            }
+            None => self.scroll_offset(index),
+        }
     }
 
     /// Scroll of a container whose content clips to `viewport`: only that rect can change
@@ -253,19 +269,13 @@ impl RuntimeDocument {
         max: (f32, f32),
         viewport: Rect,
     ) -> ScrollState {
-        let cur = self.scroll_offset(index);
-        let next = ScrollState {
-            offset_x: cur.offset_x + delta.dx,
-            offset_y: cur.offset_y + delta.dy,
+        match self.advance_scroll(index, delta, max) {
+            Some(next) => {
+                self.mark_dirty(SurfaceDamage::Region(viewport));
+                next
+            }
+            None => self.scroll_offset(index),
         }
-        .clamped(max.0, max.1);
-        if next == cur {
-            return cur;
-        }
-        self.scroll_offsets.insert(index, next);
-        self.touch_light();
-        self.mark_dirty(SurfaceDamage::Region(viewport));
-        next
     }
 
     pub fn set_scroll_offset(
@@ -314,65 +324,66 @@ impl InteractionState {
     }
 }
 
+/// Which interaction restyle a `*_moves_layout` query inspects.
+#[derive(Clone, Copy)]
+enum RestyleSlot {
+    Hover,
+    Focus,
+    Active,
+}
+
 impl RuntimeDocument {
+    /// Whether moving the `slot` interaction from `previous` to `next` changes the box or text
+    /// measure of either node. Restyles resolve inside layout, so such a move must relayout; a
+    /// colour, opacity, shadow or cursor restyle returns false and keeps the retained layout.
+    ///
+    /// A cached interaction index can outlive the document it named (a surface swaps its
+    /// document while the index survives until the next pointer event): an out-of-range index
+    /// names no node, so no restyle applies to it and it cannot move the layout.
+    fn restyle_moves_layout(
+        &self,
+        previous: Option<u32>,
+        next: Option<u32>,
+        slot: RestyleSlot,
+    ) -> bool {
+        [previous, next].into_iter().flatten().any(|index| {
+            self.document
+                .nodes
+                .get(index as usize)
+                .and_then(|node| {
+                    let restyle = match slot {
+                        RestyleSlot::Hover => node.hover_style.as_deref(),
+                        RestyleSlot::Focus => node.focus_style.as_deref(),
+                        RestyleSlot::Active => node.active_style.as_deref(),
+                    };
+                    restyle.map(|restyle| node.style.layout_differs(restyle))
+                })
+                .unwrap_or(false)
+        })
+    }
+
     /// Whether moving the hover from `previous` to `next` changes the box or text measure of
     /// either node. Hover restyles resolve inside layout, so such a move must relayout. A colour,
     /// opacity, shadow or cursor hover returns false and keeps the retained layout.
     #[must_use]
     pub fn hover_moves_layout(&self, previous: Option<u32>, next: Option<u32>) -> bool {
-        // The cached hover index can outlive the document it named (a surface swaps its document
-        // while the hover index survives until the next pointer event): an out-of-range index
-        // names no node, so no hover style applies to it and it cannot move the layout.
-        [previous, next].into_iter().flatten().any(|index| {
-            self.document
-                .nodes
-                .get(index as usize)
-                .and_then(|node| {
-                    node.hover_style
-                        .as_deref()
-                        .map(|hover| node.style.layout_differs(hover))
-                })
-                .unwrap_or(false)
-        })
+        self.restyle_moves_layout(previous, next, RestyleSlot::Hover)
     }
 
     /// Whether moving keyboard focus from `previous` to `next` changes the box or text measure
     /// of either node. `:focus-visible` restyles resolve inside layout, so such a move must
     /// relayout. A colour, opacity, shadow or cursor focus returns false and keeps the retained
-    /// layout. The same out-of-range rule as [`Self::hover_moves_layout`] applies: a cached
-    /// index that outlived its document names no node and cannot move the layout.
+    /// layout.
     #[must_use]
     pub fn focus_moves_layout(&self, previous: Option<u32>, next: Option<u32>) -> bool {
-        [previous, next].into_iter().flatten().any(|index| {
-            self.document
-                .nodes
-                .get(index as usize)
-                .and_then(|node| {
-                    node.focus_style
-                        .as_deref()
-                        .map(|focus| node.style.layout_differs(focus))
-                })
-                .unwrap_or(false)
-        })
+        self.restyle_moves_layout(previous, next, RestyleSlot::Focus)
     }
 
     /// Whether pressing or releasing from `previous` to `next` changes the box or text measure
     /// of either node. `:active` restyles resolve inside layout, so such a move must relayout.
     /// A colour, opacity, shadow or cursor active returns false and keeps the retained layout.
-    /// The same out-of-range rule as [`Self::hover_moves_layout`] applies: a cached index that
-    /// outlived its document names no node and cannot move the layout.
     #[must_use]
     pub fn active_moves_layout(&self, previous: Option<u32>, next: Option<u32>) -> bool {
-        [previous, next].into_iter().flatten().any(|index| {
-            self.document
-                .nodes
-                .get(index as usize)
-                .and_then(|node| {
-                    node.active_style
-                        .as_deref()
-                        .map(|active| node.style.layout_differs(active))
-                })
-                .unwrap_or(false)
-        })
+        self.restyle_moves_layout(previous, next, RestyleSlot::Active)
     }
 }

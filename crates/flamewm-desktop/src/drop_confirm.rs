@@ -71,16 +71,21 @@ pub const fn run_for_choice(choice: DropChoice) -> Option<bool> {
 /// empty string.
 #[must_use]
 pub fn summarize_names(names: &[String], shown: usize) -> String {
-    let head = names
-        .iter()
-        .take(shown)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    match names.len().saturating_sub(shown) {
-        0 => head,
-        more => format!("{head} and {more} more"),
+    use std::fmt::Write as _;
+    // Build the one result string directly: the old path cloned the shown names into a
+    // temporary Vec, joined it, then formatted a second string for the remainder.
+    let mut summary = String::new();
+    for (index, name) in names.iter().take(shown).enumerate() {
+        if index > 0 {
+            summary.push_str(", ");
+        }
+        summary.push_str(name);
     }
+    let more = names.len().saturating_sub(shown);
+    if more > 0 {
+        let _ = write!(summary, " and {more} more");
+    }
+    summary
 }
 
 /// Sources whose file name already exists in `directory`. A collision asks keep-both or replace

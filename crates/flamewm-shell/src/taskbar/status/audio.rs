@@ -15,9 +15,6 @@ use super::ceil_div;
 /// Rows materialized by the audio popup template on each paged view.
 pub const AUDIO_SLOT_COUNT: usize = AUDIO_POPUP_ROWS;
 
-/// One explicit boost press on a mixer row, in percent.
-pub const AUDIO_BOOST_STEP: u8 = 10;
-
 /// Rows materialized by the Audio Volume popup template (`audio-slot-1..4`).
 pub const AUDIO_POPUP_ROWS: usize = 4;
 /// Vertical pitch of one popup row group, including its 8px CSS bottom margin.
@@ -833,22 +830,11 @@ impl RowSource {
     }
 }
 
-/// True for input (source) endpoint rows: `endpoint:source:<id>`.
+/// Slider cap for one row: every row, microphones included, follows the shared
+/// "raise maximum volume" switch (100 off, 150 on).
 #[must_use]
-pub fn row_is_input(row: &RowSource) -> bool {
-    row.id.starts_with("endpoint:source:")
-}
-
-/// Slider cap for one row: input devices allow the full explicit boost range
-/// ([`MAX_VOLUME_PERCENT`]) so a microphone can be raised above 100% without
-/// enabling the output "raise maximum" switch; every other row keeps that switch.
-#[must_use]
-pub fn row_max_percent(settings: AudioSettings, row: &RowSource) -> u8 {
-    if row_is_input(row) {
-        MAX_VOLUME_PERCENT
-    } else {
-        settings.max_percent()
-    }
+pub fn row_max_percent(settings: AudioSettings, _row: &RowSource) -> u8 {
+    settings.max_percent()
 }
 
 /// Slider spec for one row at `value` under its own cap.
@@ -864,22 +850,6 @@ pub fn row_slider_spec(
         1.0,
         f32::from(value),
     )
-}
-
-/// One explicit boost press: raise the row by [`AUDIO_BOOST_STEP`], capped at
-/// [`MAX_VOLUME_PERCENT`]. `None` when the row is already at or above the
-/// accepted maximum or audio is unavailable, so a clamped press sends nothing
-/// (and a boost can never turn into a decrease).
-#[must_use]
-pub fn boost_request(snapshot: &SystemSnapshot, row: &RowSource) -> Option<ControlRequest> {
-    if row.volume_percent >= MAX_VOLUME_PERCENT {
-        return None;
-    }
-    let percent = row
-        .volume_percent
-        .saturating_add(AUDIO_BOOST_STEP)
-        .min(MAX_VOLUME_PERCENT);
-    system_action_for_row(snapshot, &row.id, Some(percent), None)
 }
 
 #[must_use]

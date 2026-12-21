@@ -117,11 +117,12 @@ impl<'a, 'b> Engine<'a, 'b> {
             );
         }
         if node.kind == NodeKind::Image {
-            let asset = node
+            let (natural_w, natural_h) = node
                 .image
-                .and_then(|asset| self.document.document.assets.get(asset as usize));
-            let natural_w = asset.map(|asset| asset.width as f32).unwrap_or(0.0);
-            let natural_h = asset.map(|asset| asset.height as f32).unwrap_or(0.0);
+                .and_then(|asset| self.document.document.assets.get(asset as usize))
+                .map_or((0.0, 0.0), |asset| {
+                    (asset.width as f32, asset.height as f32)
+                });
             let width = style.width.resolve(avail_w).unwrap_or(natural_w);
             let height = style.height.resolve(avail_h).unwrap_or(natural_h);
             return (
@@ -139,10 +140,16 @@ impl<'a, 'b> Engine<'a, 'b> {
             style.max_width,
             avail_w,
         );
-        let inner_w = box_w.max(style.padding.horizontal()) - style.padding.horizontal();
-        let inner_h =
-            explicit_h.unwrap_or(avail_h).max(style.padding.vertical()) - style.padding.vertical();
-        let (content_w, content_h) = self.flow_extent(index, style, inner_w, inner_h);
+        // A box with both dimensions explicit reads neither content extent below, so the
+        // subtree is not measured at all in that case.
+        let (content_w, content_h) = if explicit_w.is_some() && explicit_h.is_some() {
+            (0.0, 0.0)
+        } else {
+            let inner_w = box_w.max(style.padding.horizontal()) - style.padding.horizontal();
+            let inner_h = explicit_h.unwrap_or(avail_h).max(style.padding.vertical())
+                - style.padding.vertical();
+            self.flow_extent(index, style, inner_w, inner_h)
+        };
 
         let width = explicit_w.unwrap_or(content_w + style.padding.horizontal());
         let height = explicit_h.unwrap_or(content_h + style.padding.vertical());
@@ -262,10 +269,12 @@ impl<'a, 'b> Engine<'a, 'b> {
         let mut width = explicit_width.unwrap_or(measured.0.min(avail_w));
         width = clamp_length(width, style.min_width, style.max_width, avail_w);
         let provisional_height = height.unwrap_or(measured.1.min(avail_h));
+        let padding_h = style.padding.horizontal();
+        let padding_v = style.padding.vertical();
         let content_x = x + style.padding.left;
         let content_y = y + style.padding.top;
-        let content_w = (width - style.padding.horizontal()).max(0.0);
-        let content_h = (provisional_height - style.padding.vertical()).max(0.0);
+        let content_w = (width - padding_h).max(0.0);
+        let content_h = (provisional_height - padding_v).max(0.0);
 
         self.boxes[index as usize].rect = Rect {
             x,
@@ -285,7 +294,7 @@ impl<'a, 'b> Engine<'a, 'b> {
         };
 
         if height.is_none() {
-            height = Some(consumed.1 + style.padding.vertical());
+            height = Some(consumed.1 + padding_v);
         }
         let final_height = clamp_length(
             height.unwrap_or(0.0),
@@ -300,7 +309,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             content_x,
             content_y,
             content_w,
-            (final_height - style.padding.vertical()).max(0.0),
+            (final_height - padding_v).max(0.0),
         );
         (width, final_height)
     }
@@ -416,18 +425,25 @@ impl<'a, 'b> Engine<'a, 'b> {
         // Flex shrink (CSS default 1): when the items overflow the line, scroll containers give up
         // size down to their automatic minimum of 0 (CSS Flexbox 4.5), in proportion to their size.
         // Other items keep their content size as the minimum.
-        let margins_total: f32 = bases.iter().map(|base| base.3).sum();
-        let content_total: f32 =
-            bases.iter().map(|base| base.1).sum::<f32>() + margins_total + gap_total;
+        // One scan accumulates the three sums below. Each sum keeps the exact f32 addition
+        // order of its former `Iterator::sum`, so the layout is bit-identical.
+        let mut margins_total = 0.0f32;
+        let mut content_sum = 0.0f32;
+        let mut shrinkable = 0.0f32;
+        for base in &bases {
+            margins_total += base.3;
+            content_sum += base.1;
+            if base.4 {
+                shrinkable += base.1;
+            }
+        }
+        let content_total = content_sum + margins_total + gap_total;
         let deficit = content_total - main_available;
-        if deficit > 0.0 {
-            let shrinkable: f32 = bases.iter().filter(|base| base.4).map(|base| base.1).sum();
-            if shrinkable > 0.0 {
-                let take = deficit.min(shrinkable);
-                for base in bases.iter_mut() {
-                    if base.4 {
-                        base.1 -= take * base.1 / shrinkable;
-                    }
+        if deficit > 0.0 && shrinkable > 0.0 {
+            let take = deficit.min(shrinkable);
+            for base in bases.iter_mut() {
+                if base.4 {
+                    base.1 -= take * base.1 / shrinkable;
                 }
             }
         }

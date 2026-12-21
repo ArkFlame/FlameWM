@@ -432,7 +432,9 @@ fn wallpaper_worker(
 }
 
 fn is_default_wallpaper(path: &Path) -> bool {
-    path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty()
+    // A lossy conversion of a non-UTF-8 path is never whitespace-only, so `to_str` is exact
+    // here and allocates nothing.
+    path.as_os_str().is_empty() || path.to_str().is_some_and(|text| text.trim().is_empty())
 }
 
 fn load_wallpaper(

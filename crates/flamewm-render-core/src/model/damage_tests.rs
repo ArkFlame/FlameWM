@@ -237,11 +237,260 @@ fn moved_overlay_damages_both_old_and_new_boxes() {
 }
 
 #[test]
-fn structural_change_stays_full() {
+fn hiding_an_isolated_overlay_damages_only_its_own_box() {
     let mut doc = scene(0.0);
     let old = prime(&mut doc);
     doc.set_visible("overlay", false).expect("hide");
+    let result = damage(&mut doc, &old);
+    assert!(
+        !matches!(result, SurfaceDamage::Full | SurfaceDamage::None),
+        "a run that disappears repaints its own band, got {result:?}"
+    );
+}
+
+/// Area of `rect` covered by the damage parts (parts are disjoint, so the sum is exact).
+fn covered_area(damage: &SurfaceDamage, rect: Rect) -> f32 {
+    let overlap = |a: Rect| {
+        let w = (a.x + a.width).min(rect.x + rect.width) - a.x.max(rect.x);
+        let h = (a.y + a.height).min(rect.y + rect.height) - a.y.max(rect.y);
+        if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+    };
+    match damage {
+        SurfaceDamage::Region(part) => overlap(*part),
+        SurfaceDamage::Regions(set) => set.as_slice().iter().map(|&part| overlap(part)).sum(),
+        SurfaceDamage::None | SurfaceDamage::Full => 0.0,
+    }
+}
+
+/// Asserts that the whole pixel footprint of `rect` lies inside the damage.
+fn assert_covers(damage: &SurfaceDamage, rect: Rect, what: &str) {
+    let rect = outward(rect);
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let got = covered_area(damage, rect);
+    assert!(
+        got >= rect.width * rect.height,
+        "{what}: {rect:?} only {got} px covered by {damage:?}"
+    );
+}
+
+/// Asserts that every box that changed between `old` and `new` is damaged at both places.
+fn assert_covers_changed_boxes(damage: &SurfaceDamage, old: &LayoutResult, new: &LayoutResult) {
+    for (index, (before, after)) in old.boxes.iter().zip(&new.boxes).enumerate() {
+        if before != after {
+            assert_covers(damage, before.rect, &format!("node {index} old box"));
+            assert_covers(damage, after.rect, &format!("node {index} new box"));
+        }
+    }
+}
+
+fn build_scene(nodes: Vec<CompiledNode>) -> RuntimeDocument {
+    RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes,
+    })
+    .expect("scene validates")
+}
+
+/// root(0) -> panel(1), overlay(2) absolute at (10,10) 50x40 holding only the text node 3.
+fn isolated_text_overlay_scene() -> RuntimeDocument {
+    let root = Style {
+        width: Length::Px(VIEW_W),
+        height: Length::Px(VIEW_H),
+        ..Style::default()
+    };
+    let panel = Style {
+        width: Length::Px(300.0),
+        height: Length::Px(200.0),
+        ..Style::default()
+    };
+    let overlay = Style {
+        position: Position::Absolute,
+        left: Length::Px(10.0),
+        top: Length::Px(10.0),
+        width: Length::Px(50.0),
+        height: Length::Px(40.0),
+        ..Style::default()
+    };
+    build_scene(vec![
+        node(NodeKind::Element, "root", "", None, Some(1), None, root),
+        node(
+            NodeKind::Element,
+            "panel",
+            "",
+            Some(0),
+            None,
+            Some(2),
+            panel,
+        ),
+        node(
+            NodeKind::Element,
+            "overlay",
+            "",
+            Some(0),
+            Some(3),
+            None,
+            overlay,
+        ),
+        node(
+            NodeKind::Text,
+            "",
+            "hi",
+            Some(2),
+            None,
+            None,
+            Style::default(),
+        ),
+    ])
+}
+
+/// root(0) -> panel(1), overlay(2) absolute at (10,10) 50x40 holding the absolute element chip(4).
+fn overlay_with_element_child_scene() -> RuntimeDocument {
+    let root = Style {
+        width: Length::Px(VIEW_W),
+        height: Length::Px(VIEW_H),
+        ..Style::default()
+    };
+    let panel = Style {
+        width: Length::Px(300.0),
+        height: Length::Px(200.0),
+        ..Style::default()
+    };
+    let overlay = Style {
+        position: Position::Absolute,
+        left: Length::Px(10.0),
+        top: Length::Px(10.0),
+        width: Length::Px(50.0),
+        height: Length::Px(40.0),
+        ..Style::default()
+    };
+    let chip = Style {
+        position: Position::Absolute,
+        left: Length::Px(5.0),
+        top: Length::Px(5.0),
+        width: Length::Px(20.0),
+        height: Length::Px(10.0),
+        ..Style::default()
+    };
+    build_scene(vec![
+        node(NodeKind::Element, "root", "", None, Some(1), None, root),
+        node(
+            NodeKind::Element,
+            "panel",
+            "",
+            Some(0),
+            None,
+            Some(2),
+            panel,
+        ),
+        node(
+            NodeKind::Element,
+            "overlay",
+            "",
+            Some(0),
+            Some(3),
+            None,
+            overlay,
+        ),
+        node(NodeKind::Element, "chip", "", Some(2), None, None, chip),
+    ])
+}
+
+#[test]
+fn group_opacity_damages_subtree_boxes_without_full_latch() {
+    let mut doc = scene(0.0);
+    let old = prime(&mut doc);
+    let layout_revision = doc.layout_revision();
+    doc.set_group_opacity("panel", 0.5).expect("opacity");
+    assert_eq!(
+        doc.layout_revision(),
+        layout_revision,
+        "opacity is paint-only"
+    );
+    let result = damage(&mut doc, &old);
+    assert!(
+        !matches!(result, SurfaceDamage::Full | SurfaceDamage::None),
+        "subtree opacity must stay node-scoped, got {result:?}"
+    );
+    // Panel (1) and its text child (3) both change alpha: both boxes must be repainted.
+    assert_covers(&result, old.boxes[1].rect, "panel");
+    assert_covers(&result, old.boxes[3].rect, "panel text");
+    // Repaint stays inside the panel's 300x200 box (no halo, no border), not the 800x600 viewport.
+    assert!(covered_area(&result, viewport()) <= 300.0 * 200.0);
+}
+
+#[test]
+fn border_radius_is_node_scoped_paint_damage() {
+    let mut doc = scene(0.0);
+    let old = prime(&mut doc);
+    let layout_revision = doc.layout_revision();
+    doc.set_border_radius("panel", 8.0).expect("radius");
+    assert_eq!(
+        doc.layout_revision(),
+        layout_revision,
+        "radius is not a layout input"
+    );
+    let result = damage(&mut doc, &old);
+    assert!(
+        !matches!(result, SurfaceDamage::Full | SurfaceDamage::None),
+        "corner radius must stay node-scoped, got {result:?}"
+    );
+    assert_covers(&result, old.boxes[1].rect, "panel corners");
+    assert_covers(&result, old.boxes[3].rect, "panel text");
+}
+
+#[test]
+fn isolated_font_weight_patches_without_full_latch() {
+    let mut doc = isolated_text_overlay_scene();
+    let old = prime(&mut doc);
+    doc.set_font_weight("overlay", 700).expect("weight");
+    let new = layout(&doc);
+    let result = doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport());
+    assert!(
+        !matches!(result, SurfaceDamage::Full | SurfaceDamage::None),
+        "isolated text weight must patch its own box, got {result:?}"
+    );
+    assert_covers_changed_boxes(&result, &old, &new);
+    assert_covers(&result, old.boxes[2].rect, "overlay box");
+}
+
+#[test]
+fn non_isolated_font_weight_keeps_full_damage() {
+    let mut doc = scene(0.0);
+    let old = prime(&mut doc);
+    doc.set_font_weight("panel", 700).expect("weight");
     assert_eq!(damage(&mut doc, &old), SurfaceDamage::Full);
+}
+
+#[test]
+fn hiding_and_showing_absolute_owner_with_element_child_covers_changed_boxes() {
+    let mut doc = overlay_with_element_child_scene();
+    let shown = prime(&mut doc);
+    doc.set_visible("overlay", false).expect("hide");
+    let hidden = layout(&doc);
+    let result =
+        doc.take_incremental_damage(&shown, &hidden, InteractionState::default(), viewport());
+    assert!(
+        !matches!(result, SurfaceDamage::Full | SurfaceDamage::None),
+        "hiding an absolute owner must stay node-scoped, got {result:?}"
+    );
+    assert_covers_changed_boxes(&result, &shown, &hidden);
+    assert_covers(&result, shown.boxes[3].rect, "chip hidden");
+
+    doc.set_visible("overlay", true).expect("show");
+    let back = layout(&doc);
+    let result =
+        doc.take_incremental_damage(&hidden, &back, InteractionState::default(), viewport());
+    assert!(
+        !matches!(result, SurfaceDamage::Full | SurfaceDamage::None),
+        "showing an absolute owner must stay node-scoped, got {result:?}"
+    );
+    assert_covers_changed_boxes(&result, &hidden, &back);
+    assert_covers(&result, back.boxes[3].rect, "chip shown");
 }
 
 #[test]
@@ -1073,4 +1322,20 @@ fn coalesce_bands_compacts_in_place_after_merge_then_wider_band() {
         ]
     );
     assert_eq!(covered_pixels(&bands), covered_pixels(&rects));
+}
+
+#[test]
+fn recolouring_an_isolated_text_box_damages_only_that_box() {
+    let mut doc = scene(0.0);
+    let old = prime(&mut doc);
+    doc.set_foreground_color(
+        "overlay",
+        crate::model::style::ColorValue::Literal(crate::model::Color::rgb(255, 0, 0)),
+    )
+    .expect("recolour");
+    let result = damage(&mut doc, &old);
+    assert!(
+        matches!(result, SurfaceDamage::Region(_) | SurfaceDamage::Regions(_)),
+        "a colour change repaints its own box, got {result:?}"
+    );
 }

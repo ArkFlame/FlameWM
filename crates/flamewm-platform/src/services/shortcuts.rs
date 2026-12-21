@@ -78,6 +78,12 @@ impl ShortcutService {
         }
     }
 
+    /// One action's binding without cloning the whole registry.
+    #[must_use]
+    pub fn binding(&self, action: &str) -> Option<&KeyBinding> {
+        self.registry.binding(action)
+    }
+
     pub fn set_binding<P: ShortcutPort>(
         &mut self,
         port: &mut P,

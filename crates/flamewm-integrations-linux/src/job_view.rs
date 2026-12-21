@@ -168,7 +168,7 @@ impl KioJobViewProvider {
         let rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append1(rule.to_owned());
+            .append1(rule);
         let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable("cannot watch D-Bus owner changes"));
@@ -211,7 +211,7 @@ impl KioJobClient {
             "requestView",
         )
         .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-        .append1(entry.to_owned());
+        .append1(entry);
         let reply = self
             .raw_call(call)
             .map_err(|error| map_bus_error("KIO requestView", error))?;

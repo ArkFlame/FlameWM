@@ -24,7 +24,12 @@ pub(crate) fn presentation_mean(presentation: &WallpaperPresentation) -> u32 {
 pub(crate) fn raster_mean(raster: &WallpaperRaster) -> u32 {
     let (width, height) = (raster.width as usize, raster.height as usize);
     let pixels = raster.pixels.as_slice();
-    if width == 0 || height == 0 || pixels.len() < width * height * 4 {
+    // Checked multiplication: a malformed raster with huge dimensions must not wrap the
+    // required-length product and then index past the real buffer.
+    let Some(expected) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+        return 0;
+    };
+    if width == 0 || height == 0 || pixels.len() < expected {
         return 0;
     }
     let mut sums = [0_u64; 3];

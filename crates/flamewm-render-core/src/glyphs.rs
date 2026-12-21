@@ -522,7 +522,13 @@ fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    // No stdout pipe means no way to read the answer: reap the child instead of leaving it
+    // running behind a dropped handle.
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stdout.read_to_string(&mut text);
@@ -535,7 +541,13 @@ fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
+            Ok(Some(_)) => return None,
+            Err(_) => {
+                // Unknown child state: never leave the process behind.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
@@ -749,16 +761,15 @@ fn find_font() -> Option<Font> {
     }
 
     let user = user_font_dir();
-    let roots: Vec<std::path::PathBuf> = FONT_DIRS
+    let mut found = Vec::new();
+    // Chain the roots into the walk directly: no temporary Vec of existing roots.
+    for root in FONT_DIRS
         .iter()
         .map(std::path::PathBuf::from)
         .chain(user)
         .filter(|root| root.exists())
-        .collect();
-
-    let mut found = Vec::new();
-    for root in &roots {
-        collect(root, 4, &mut found);
+    {
+        collect(&root, 4, &mut found);
     }
 
     // Candidate order still wins over root order, exactly as the per-candidate walk did.

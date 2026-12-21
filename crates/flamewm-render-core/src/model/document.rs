@@ -683,10 +683,12 @@ impl RuntimeDocument {
     /// Starts this document's change counters past `previous`, so revision-keyed caches cannot
     /// match a document that replaced `previous` in the same window.
     pub fn continue_counters_from(&mut self, previous: &Self) {
-        self.revision = previous.revision + 1;
-        self.layout_revision = previous.layout_revision + 1;
-        self.geometry_revision = previous.geometry_revision + 1;
-        self.font_revision = previous.font_revision + 1;
+        // Wrapping like every other counter bump: a u64::MAX predecessor must not panic a
+        // debug build.
+        self.revision = previous.revision.wrapping_add(1);
+        self.layout_revision = previous.layout_revision.wrapping_add(1);
+        self.geometry_revision = previous.geometry_revision.wrapping_add(1);
+        self.font_revision = previous.font_revision.wrapping_add(1);
         // The counters now belong to a different document; drop any memo computed for the old one.
         *self.layout_memo.get_mut() = None;
         *self.layout_font_state.get_mut() = None;
@@ -953,38 +955,58 @@ impl RuntimeDocument {
     }
 
     pub fn set_text(&mut self, id: &str, text: impl Into<String>) -> Result<(), String> {
-        self.set_text_ref(id, &text.into())
+        let text = text.into();
+        let target = self.text_target(id)?;
+        if self.text_at(target) == text {
+            return Ok(());
+        }
+        // The caller's buffer moves into the override: no second copy of the text.
+        self.text_overrides.insert(target, text);
+        self.touch_text(target);
+        Ok(())
     }
 
     /// Like `set_text`, but compares before allocating: an unchanged text costs no allocation and
     /// no dirty marking, and only a real change copies `text` into the document.
     pub fn set_text_ref(&mut self, id: &str, text: &str) -> Result<(), String> {
-        let index = self.require_node(id)?;
-        let target = if self.document.nodes[index as usize].kind == NodeKind::Text {
-            index
-        } else {
-            let first = self.document.nodes[index as usize]
-                .first_child
-                .ok_or_else(|| format!("node '{id}' has no text child"))?;
-            let child = &self.document.nodes[first as usize];
-            if child.kind != NodeKind::Text || child.next_sibling.is_some() {
-                return Err(format!("node '{id}' is not a single-text-node element"));
-            }
-            first
-        };
-        let current: &str = self
-            .text_overrides
-            .get(&target)
-            .map(String::as_str)
-            .unwrap_or(&self.document.nodes[target as usize].text);
-        if current == text {
+        let target = self.text_target(id)?;
+        if self.text_at(target) == text {
             return Ok(());
         }
         self.text_overrides.insert(target, text.to_owned());
+        self.touch_text(target);
+        Ok(())
+    }
+
+    /// Text node a `set_text*` call writes: `id` itself when it is text, else its single text child.
+    fn text_target(&self, id: &str) -> Result<u32, String> {
+        let index = self.require_node(id)?;
+        if self.document.nodes[index as usize].kind == NodeKind::Text {
+            return Ok(index);
+        }
+        let first = self.document.nodes[index as usize]
+            .first_child
+            .ok_or_else(|| format!("node '{id}' has no text child"))?;
+        let child = &self.document.nodes[first as usize];
+        if child.kind != NodeKind::Text || child.next_sibling.is_some() {
+            return Err(format!("node '{id}' is not a single-text-node element"));
+        }
+        Ok(first)
+    }
+
+    /// Current effective text of `target`: the override when set, else the compiled text.
+    fn text_at(&self, target: u32) -> &str {
+        self.text_overrides
+            .get(&target)
+            .map(String::as_str)
+            .unwrap_or(&self.document.nodes[target as usize].text)
+    }
+
+    /// Marks a changed text node: patch its isolated box when provable, else invalidate layout.
+    fn touch_text(&mut self, target: u32) {
         if !self.touch_isolated_box(target, DirtyReason::Text) {
             self.touch_node(target, DirtyReason::Text, true);
         }
-        Ok(())
     }
 
     /// Sets accessibility attribute `name` (lowercase ASCII letters, digits and `-`, for example
@@ -1026,12 +1048,19 @@ impl RuntimeDocument {
         } else {
             self.hidden_nodes.insert(index);
         }
-        // An isolated absolute box only shows or hides its own subtree: patch the retained layout.
-        // The repaint stays whole, exactly as before.
-        if self.touch_isolated_box(index, DirtyReason::Geometry) {
-            self.dirty.full = true;
-        } else {
-            self.touch();
+        // An isolated absolute box only shows or hides its own subtree: patch the retained layout and
+        // record just that node, so a run appearing or disappearing repaints its own band instead of
+        // the whole surface (a one-cell animation used to flip a run's visibility and repaint everything).
+        // An absolute element with element children is not a text-only box, so it cannot patch. It
+        // still moves no sibling: tracking it as `Layout` lets the full compute run while
+        // `resolve_node_damage` damages the owner's old and new boxes and every descendant box that
+        // changed (display:none gives them default boxes). Any non-absolute node keeps the full latch.
+        if !self.touch_isolated_box(index, DirtyReason::Geometry) {
+            if self.geometry_is_isolated(index) {
+                self.touch_node(index, DirtyReason::Layout, true);
+            } else {
+                self.touch();
+            }
         }
         Ok(())
     }
@@ -1369,7 +1398,9 @@ impl RuntimeDocument {
     }
 
     pub fn is_visible(&self, index: u32) -> bool {
-        !self.hidden_nodes.contains(&index)
+        // Asked for every node of every layout and paint pass; hashing the index is wasted
+        // work while nothing is hidden, which is the normal case.
+        self.hidden_nodes.is_empty() || !self.hidden_nodes.contains(&index)
     }
 
     pub fn is_effectively_visible(&self, mut index: u32) -> bool {

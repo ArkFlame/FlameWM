@@ -10,10 +10,14 @@ pub struct AppIdentityInput {
 
 #[must_use]
 pub fn normalize_identity(raw: &str) -> String {
-    raw.chars()
-        .filter(|character| !character.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
+    // Lowercasing never grows an ASCII id; reserve the input length up front.
+    let mut normalized = String::with_capacity(raw.len());
+    normalized.extend(
+        raw.chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase),
+    );
+    normalized
 }
 
 #[must_use]

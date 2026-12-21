@@ -214,7 +214,7 @@ pub enum ContextMenuKind {
     },
     /// Taskbar background (Secondary on `taskbar.surface`); one settings row.
     Taskbar,
-    /// Status indicator (Secondary on a tray button); one "Disable indicator" row.
+    /// Status indicator (Secondary on a tray button); one "Disable icon" row.
     /// `indicator` is the stable id from `taskbar::status::indicator_for_action`.
     StatusIndicator {
         indicator: String,
@@ -773,6 +773,16 @@ fn create_panel_surface(
         .apply_output_scale(panel, panel_ui_scale(placement.output.shell_scale_percent))
         .map(|_| ())
         .map_err(|error| format!("panel ui scale: {error:?}"));
+    // The gradient fade image defaults to the Start logo across the whole bar; hide it before
+    // any frame can paint it (the settings/gradient passes show it only when needed).
+    let scale = scale.and_then(|()| {
+        match runtime.with_document(panel, |document| {
+            crate::settings_projection::hide_taskbar_gradient_until_projected(document)
+        }) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("panel gradient default: {error:?}")),
+        }
+    });
     let mut cleanup_error = None;
     finish_scaled_surface(panel, scale, |panel| {
         cleanup_error = runtime

@@ -978,6 +978,29 @@ fn dock_backdrop_uses_dock_opacity_and_blur_only_while_custom() {
     );
 }
 
+/// The startup hide must not swallow the gradient logo: solid fill hides it on every projection,
+/// gradient leaves visibility to the gradient pass (which shows it once the ramp is built).
+#[test]
+fn taskbar_gradient_logo_visibility_follows_fill_mode() {
+    let mut doc = RecordingDoc::default();
+    project(
+        &mut doc,
+        &snapshot_with("taskbar.fill", "solid"),
+        SurfaceKind::Panel,
+    )
+    .expect("solid panel projection");
+    assert_eq!(doc.visible.get("taskbar-gradient"), Some(&false));
+
+    let mut doc = RecordingDoc::default();
+    project(
+        &mut doc,
+        &snapshot_with("taskbar.fill", "gradient"),
+        SurfaceKind::Panel,
+    )
+    .expect("gradient panel projection");
+    assert_eq!(doc.visible.get("taskbar-gradient"), None);
+}
+
 fn snapshot_with(key: &str, value: &str) -> SettingsSnapshot {
     let mut snapshot = SettingsSnapshot::new(1);
     snapshot

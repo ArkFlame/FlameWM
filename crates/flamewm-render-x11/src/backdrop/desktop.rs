@@ -205,6 +205,11 @@ unsafe fn root_cardinals_by_atom(display: *mut Display, atom: Atom, max_words: u
         )
     };
     if status != 0 || data.is_null() {
+        // A failed request can still hand back an allocated buffer; free it like the
+        // success path so an X error never leaks server-side property storage.
+        if !data.is_null() {
+            unsafe { XFree(data.cast()) };
+        }
         return Vec::new();
     }
     let words: Vec<u32> = if actual_format == 32 {

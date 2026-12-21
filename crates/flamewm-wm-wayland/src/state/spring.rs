@@ -64,6 +64,12 @@ impl Spring {
     pub fn position_at_secs(&self, t: f64) -> f64 {
         let beta = self.params.damping / (2.0 * self.params.mass);
         let omega0 = (self.params.stiffness / self.params.mass).sqrt();
+        self.position_at_with(t, beta, omega0)
+    }
+
+    /// [`Self::position_at_secs`] with the two constants already derived: a settle-time scan calls
+    /// it thousands of times, so the square roots are computed once instead of per sample.
+    fn position_at_with(&self, t: f64, beta: f64, omega0: f64) -> f64 {
         let x0 = self.from - self.to;
         let v0 = self.initial_velocity;
         let envelope = (-beta * t).exp();
@@ -105,9 +111,12 @@ impl Spring {
     pub fn settle_time(&self) -> Duration {
         let mut last_outside: Option<f64> = None;
         let steps = (SETTLE_SEARCH_CAP.as_secs_f64() / SCAN_STEP_SECS).ceil() as u64;
+        // Loop-invariant constants of the closed form: derived once for the whole scan.
+        let beta = self.params.damping / (2.0 * self.params.mass);
+        let omega0 = (self.params.stiffness / self.params.mass).sqrt();
         for i in 0..=steps {
             let t = i as f64 * SCAN_STEP_SECS;
-            if (self.position_at_secs(t) - self.to).abs() > self.params.epsilon {
+            if (self.position_at_with(t, beta, omega0) - self.to).abs() > self.params.epsilon {
                 last_outside = Some(t);
             }
         }

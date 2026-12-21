@@ -1,8 +1,25 @@
 //! Compositor-state mirror: builds the engine's read snapshot and pushes settings into the model.
 
 use super::*;
+use std::collections::HashMap;
 
-pub(super) fn toplevel_metadata(state: &State, id: WindowId) -> (String, String) {
+/// Index of each X11 window in `State::x11`. The mirror touches every managed window, and the X11
+/// side is a `Vec`, so a scan per window was quadratic in an XWayland-heavy session; one index
+/// makes each lookup constant.
+fn x11_index(state: &State) -> HashMap<WindowId, usize> {
+    state
+        .x11
+        .iter()
+        .enumerate()
+        .map(|(index, (id, _))| (*id, index))
+        .collect()
+}
+
+pub(super) fn toplevel_metadata(
+    state: &State,
+    x11: &HashMap<WindowId, usize>,
+    id: WindowId,
+) -> (String, String) {
     if let Some(top) = state.toplevel(id) {
         return compositor::with_states(top.wl_surface(), |states| {
             states
@@ -20,11 +37,9 @@ pub(super) fn toplevel_metadata(state: &State, id: WindowId) -> (String, String)
                 .unwrap_or_default()
         });
     }
-    state
-        .x11
-        .iter()
-        .find(|(wid, _)| *wid == id)
-        .map(|(_, window)| (window.title(), window.class()))
+    x11.get(&id)
+        .map(|index| &state.x11[*index].1)
+        .map(|window| (window.title(), window.class()))
         .unwrap_or_default()
 }
 
@@ -67,7 +82,12 @@ pub(super) enum MirrorScope {
 
 /// Compares the live state against `prev` without building or cloning a snapshot. `false` only
 /// means a rebuild is needed; it never means the mirror changed.
-pub(super) fn mirror_matches(prev: &Mirror, state: &State, scope: MirrorScope) -> bool {
+pub(super) fn mirror_matches(
+    prev: &Mirror,
+    state: &State,
+    x11: &HashMap<WindowId, usize>,
+    scope: MirrorScope,
+) -> bool {
     let full = scope == MirrorScope::Full;
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     let scalars = prev.output == to_api_rect(state.output_rect())
@@ -92,6 +112,7 @@ pub(super) fn mirror_matches(prev: &Mirror, state: &State, scope: MirrorScope) -
                     && snap.workspace.index == window.workspace as i32
                     && toplevel_metadata_matches(
                         state,
+                        x11,
                         window.id,
                         &snap.title,
                         snap.app_id.as_str(),
@@ -103,7 +124,13 @@ pub(super) fn mirror_matches(prev: &Mirror, state: &State, scope: MirrorScope) -
 }
 
 /// Non-allocating twin of `toplevel_metadata`: true when the live title and app id equal the given ones.
-fn toplevel_metadata_matches(state: &State, id: WindowId, title: &str, app_id: &str) -> bool {
+fn toplevel_metadata_matches(
+    state: &State,
+    x11: &HashMap<WindowId, usize>,
+    id: WindowId,
+    title: &str,
+    app_id: &str,
+) -> bool {
     if let Some(top) = state.toplevel(id) {
         return compositor::with_states(top.wl_surface(), |states| {
             states.data_map.get::<XdgToplevelSurfaceData>().map_or(
@@ -118,11 +145,9 @@ fn toplevel_metadata_matches(state: &State, id: WindowId, title: &str, app_id: &
             )
         });
     }
-    state
-        .x11
-        .iter()
-        .find(|(wid, _)| *wid == id)
-        .map_or(title.is_empty() && app_id.is_empty(), |(_, window)| {
+    x11.get(&id)
+        .map_or(title.is_empty() && app_id.is_empty(), |index| {
+            let window = &state.x11[*index].1;
             window.title() == title && window.class() == app_id
         })
 }
@@ -168,12 +193,13 @@ pub(super) const fn mirror_plan(full: bool, presenting: bool, structural: bool) 
 /// point instead of the change.
 pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     let focused = state.focused;
+    let x11 = x11_index(state);
     let windows = state
         .model
         .managed()
         .iter()
         .map(|window| {
-            let (title, app_id) = toplevel_metadata(state, window.id);
+            let (title, app_id) = toplevel_metadata(state, &x11, window.id);
             let window_state = window_state_of(window.minimized, window.mode);
             WindowSnapshot {
                 reference: WindowRef {
@@ -224,11 +250,12 @@ impl Service {
         // unchanged mirror costs one scan and no build. While a fullscreen client presents, geometry
         // and pointer changes are deferred; identity changes still rebuild at once.
         let plan = {
+            let x11 = x11_index(state);
             let previous = self.mirror.borrow();
-            let full = mirror_matches(&previous, state, MirrorScope::Full);
+            let full = mirror_matches(&previous, state, &x11, MirrorScope::Full);
             let presenting = !full && fullscreen_presenting(state);
             let structural =
-                presenting && mirror_matches(&previous, state, MirrorScope::Structural);
+                presenting && mirror_matches(&previous, state, &x11, MirrorScope::Structural);
             mirror_plan(full, presenting, structural)
         };
         if plan != MirrorPlan::Rebuild {
@@ -280,9 +307,28 @@ impl Service {
         // The workspace topology is a product decision persisted beside the settings file, and X11
         // already honours it. Adopting it here is what makes the pager's cells match the session
         // instead of a compiled-in default.
-        if let Some(count) = self.host.borrow().workspace_count() {
+        // The count file is a sibling of settings and is asked for on every turn: stat it first
+        // and only re-read it when the stamp moved (the same change signal the scale uses).
+        let count_path = flamewm_platform::services::workspaces::count_store_path(&settings_path());
+        let count_stamp = std::fs::metadata(&count_path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let count = match self.workspace_count_cache.get() {
+            Some((cached_stamp, count)) if cached_stamp == count_stamp => count,
+            _ => {
+                let count = self.host.borrow().workspace_count();
+                self.workspace_count_cache.set(Some((count_stamp, count)));
+                count
+            }
+        };
+        if let Some(count) = count {
+            let before = state.model.workspace_count();
             let moved = state.model.set_count(count);
-            state.request_redraw();
+            // The count is read on every turn: repaint only when it really moved, not for an
+            // unchanged file value.
+            if state.model.workspace_count() != before {
+                state.request_redraw();
+            }
             if moved {
                 state.refocus();
             }

@@ -58,6 +58,9 @@ pub(crate) fn layer_keyboard_on_commit(
 /// Whether a layer may pin the keyboard: exclusive on Top or Overlay and actually mapped. A client
 /// that detaches its buffer keeps its layer role, and smithay keeps the role until destroy, so the
 /// role alone never proves a visible layer.
+// The live call sites test `grabs_keyboard` first (so the layer-map scan is skipped); this keeps the
+// combined predicate as one tested definition.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pins_keyboard(
     interactivity: KeyboardInteractivity,
     layer: WlrLayer,
@@ -94,11 +97,15 @@ impl State {
                 .buffer
                 .is_some()
         });
+        // A detached buffer is unmapped whatever the layer map says: skip the output lookup and
+        // the map scan in that case.
+        if !has_buffer {
+            return false;
+        }
         let out = self.output_handle_of(surface);
-        let in_map = layer_map_for_output(&out)
+        layer_map_for_output(&out)
             .layers()
-            .any(|layer| layer.layer_surface().wl_surface() == surface);
-        in_map && has_buffer
+            .any(|layer| layer.layer_surface().wl_surface() == surface)
     }
 
     /// The newest live, mapped layer that holds the keyboard exclusively, if any.
@@ -110,7 +117,9 @@ impl State {
             .find_map(|layer| {
                 let surface = layer.wl_surface();
                 let (interactivity, kind) = layer_keyboard_state(&layer);
-                pins_keyboard(interactivity, kind, self.layer_is_mapped(surface))
+                // `pins_keyboard` is `mapped && grabs_keyboard`: test the cheap tier rule first so
+                // the layer-map scan runs only for a layer that could pin at all.
+                (grabs_keyboard(interactivity, kind) && self.layer_is_mapped(surface))
                     .then(|| surface.clone())
             })
     }

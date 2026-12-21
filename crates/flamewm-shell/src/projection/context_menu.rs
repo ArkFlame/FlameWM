@@ -40,11 +40,18 @@ pub fn project_context_menu(
     ] {
         document.visible(id, false)?;
     }
+    // One id buffer for the whole projection: every row id is rewritten in place instead of
+    // allocating a fresh String per row on each menu projection.
+    let mut id = String::new();
     for index in 0..crate::tray_host::TRAY_MENU_ROWS {
-        document.visible(&format!("context-tray-{index}"), false)?;
+        id.clear();
+        let _ = write!(id, "context-tray-{index}");
+        document.visible(&id, false)?;
     }
     for index in 0..TASK_OVERFLOW_MENU_ROWS {
-        document.visible(&format!("context-overflow-{index}"), false)?;
+        id.clear();
+        let _ = write!(id, "context-overflow-{index}");
+        document.visible(&id, false)?;
     }
     let Some(state) = state else {
         return Ok(());
@@ -61,10 +68,10 @@ pub fn project_context_menu(
                         flamewm_ui_core::MenuEntry::Action { id, .. } => Some(id),
                         _ => None,
                     });
-                for (row, id) in actions.enumerate() {
-                    let element = format!("context-workspace-{id}");
-                    document.visible(&element, true)?;
-                    mark_menu_row(document, &element, overflow_highlight == Some(row))?;
+                for (row, mut id) in actions.enumerate() {
+                    id.insert_str(0, "context-workspace-");
+                    document.visible(&id, true)?;
+                    mark_menu_row(document, &id, overflow_highlight == Some(row))?;
                 }
             }
         }
@@ -73,9 +80,10 @@ pub fn project_context_menu(
                 .iter()
                 .enumerate()
             {
-                let element = format!("context-{}", menu_row.id);
-                document.visible(&element, true)?;
-                mark_menu_row(document, &element, overflow_highlight == Some(row))?;
+                id.clear();
+                let _ = write!(id, "context-{}", menu_row.id);
+                document.visible(&id, true)?;
+                mark_menu_row(document, &id, overflow_highlight == Some(row))?;
             }
         }
         crate::ContextMenuKind::StatusIndicator { .. } => {
@@ -83,18 +91,19 @@ pub fn project_context_menu(
                 .iter()
                 .enumerate()
             {
-                let element = format!("context-{}", menu_row.id);
-                document.visible(&element, true)?;
-                mark_menu_row(document, &element, overflow_highlight == Some(row))?;
+                id.clear();
+                let _ = write!(id, "context-{}", menu_row.id);
+                document.visible(&id, true)?;
+                mark_menu_row(document, &id, overflow_highlight == Some(row))?;
             }
         }
         crate::ContextMenuKind::StatusDisableConfirm { .. } => {
             // The prompt spans two row heights of the menu; the surface is sized
             // for four rows (the prompt plus Cancel and Ok), so the text wraps
             // inside the card instead of clipping.
-            document.text(
+            document.text_ref(
                 crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID,
-                crate::taskbar::status::DISABLE_CONFIRM_TEXT.to_owned(),
+                crate::taskbar::status::DISABLE_CONFIRM_TEXT,
             )?;
             document.size(
                 crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID,
@@ -118,8 +127,12 @@ pub fn project_context_menu(
         crate::ContextMenuKind::TaskOverflow { entries } => {
             for (index, state) in entries.iter().take(TASK_OVERFLOW_MENU_ROWS).enumerate() {
                 let label = crate::projection::task_label(snapshot, state);
-                let id = format!("context-overflow-{index}");
-                document.text(&format!("{id}-label"), label.to_owned())?;
+                id.clear();
+                let _ = write!(id, "context-overflow-{index}");
+                let base = id.len();
+                id.push_str("-label");
+                document.text_ref(&id, label)?;
+                id.truncate(base);
                 document.visible(&id, true)?;
                 // WAI-ARIA APG menu button: one active item, roving tabindex.
                 mark_menu_row(document, &id, overflow_highlight == Some(index))?;
@@ -131,10 +144,14 @@ pub fn project_context_menu(
                 .take(crate::tray_host::TRAY_MENU_ROWS)
                 .enumerate()
             {
-                document.text(&format!("context-tray-{index}-label"), row.label.clone())?;
-                let element = format!("context-tray-{index}");
-                document.visible(&element, true)?;
-                mark_menu_row(document, &element, overflow_highlight == Some(index))?;
+                id.clear();
+                let _ = write!(id, "context-tray-{index}");
+                let base = id.len();
+                id.push_str("-label");
+                document.text_ref(&id, &row.label)?;
+                id.truncate(base);
+                document.visible(&id, true)?;
+                mark_menu_row(document, &id, overflow_highlight == Some(index))?;
             }
         }
         crate::ContextMenuKind::StartApp(app) => {

@@ -124,8 +124,8 @@ pub(super) fn theme_dir(root: &Path, theme: &str) -> Option<PathBuf> {
     }
     fs::read_dir(root).ok()?.flatten().find_map(|entry| {
         let name = entry.file_name();
-        (name.to_string_lossy().eq_ignore_ascii_case(theme) && entry.path().is_dir())
-            .then(|| entry.path())
+        let path = entry.path();
+        (name.to_string_lossy().eq_ignore_ascii_case(theme) && path.is_dir()).then_some(path)
     })
 }
 

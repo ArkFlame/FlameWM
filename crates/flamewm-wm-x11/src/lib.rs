@@ -268,12 +268,14 @@ impl X11Desktop {
             .into_iter()
             .zip(type_cookies)
             .filter_map(|(window, cookie)| {
+                // Membership check without collecting the whole atom list per window.
                 let is_dock = cookie
                     .and_then(|cookie| cookie.reply().ok())
-                    .map_or_else(Vec::new, |reply| {
-                        reply.value32().map_or_else(Vec::new, Iterator::collect)
-                    })
-                    .contains(&dock_atom);
+                    .is_some_and(|reply| {
+                        reply
+                            .value32()
+                            .is_some_and(|mut atoms| atoms.any(|atom| atom == dock_atom))
+                    });
                 // Identity is advisory, not a liveness gate: a freshly
                 // mapped client may not have set WM_CLASS/_NET_WM_NAME yet,
                 // and a dead window must not linger. Liveness is proven by

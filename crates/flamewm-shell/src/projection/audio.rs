@@ -156,11 +156,10 @@ pub fn project_audio_full(
         slot_id.truncate(base);
         slot_id.push_str("-value");
         document.text_ref(&slot_id, &value)?;
-        for (suffix, visible) in [("-mute-icon-on", row.muted), ("-mute-icon-off", !row.muted)] {
-            slot_id.truncate(base);
-            slot_id.push_str(suffix);
-            document.visible(&slot_id, visible)?;
-        }
+        // The row's own icon is the mute toggle; the red strike over it follows the mute state.
+        slot_id.truncate(base);
+        slot_id.push_str("-mute-slash");
+        document.visible(&slot_id, row.muted)?;
         slot_id.truncate(base);
         slot_id.push_str("-fill");
         document.size(
@@ -579,21 +578,10 @@ mod audio_template_tests {
             recorded.widths.get("audio-slot-2-fill").copied(),
             16.0 + 334.0 * 0.4,
         );
+        assert_eq!(recorded.visible.get("audio-slot-2-mute-slash"), Some(&true));
         assert_eq!(
-            recorded.visible.get("audio-slot-2-mute-icon-on"),
-            Some(&true)
-        );
-        assert_eq!(
-            recorded.visible.get("audio-slot-2-mute-icon-off"),
+            recorded.visible.get("audio-slot-1-mute-slash"),
             Some(&false)
-        );
-        assert_eq!(
-            recorded.visible.get("audio-slot-1-mute-icon-on"),
-            Some(&false)
-        );
-        assert_eq!(
-            recorded.visible.get("audio-slot-1-mute-icon-off"),
-            Some(&true)
         );
         assert_eq!(recorded.visible.get("audio-slot-1-icon-app"), Some(&false));
         // Output rows keep the volume icon; the source (microphone) row swaps to the input icon.
@@ -692,14 +680,7 @@ mod audio_template_tests {
         let recorded = fixture(AudioTab::Applications, false);
         assert_eq!(text(&recorded, "audio-slot-1-label"), "Firefox");
         assert_eq!(text(&recorded, "audio-slot-2-label"), "Spotify");
-        assert_eq!(
-            recorded.visible.get("audio-slot-2-mute-icon-on"),
-            Some(&true)
-        );
-        assert_eq!(
-            recorded.visible.get("audio-slot-2-mute-icon-off"),
-            Some(&false)
-        );
+        assert_eq!(recorded.visible.get("audio-slot-2-mute-slash"), Some(&true));
         assert_eq!(recorded.visible.get("audio-slot-1-icon-app"), Some(&true));
         assert_eq!(recorded.visible.get("audio-slot-1-icon-out"), Some(&false));
         // The stream's own title is the secondary line, so it never replaces the app name.
@@ -965,7 +946,12 @@ mod audio_template_tests {
             let thumb = layout_rect(document, &format!("audio-slot-{n}-thumb"));
             let value = layout_rect(document, &format!("audio-slot-{n}-value"));
             let label = layout_rect(document, &format!("audio-slot-{n}-label"));
-            let mute = layout_rect(document, &format!("audio-slot-{n}-mute"));
+            // The row's visible icon (output, input or app stream) is the mute toggle.
+            let mute = ["out", "in", "app"]
+                .into_iter()
+                .map(|kind| layout_rect(document, &format!("audio-slot-{n}-icon-{kind}")))
+                .find(|rect| rect.2 > 0.0)
+                .expect("one row icon is laid out");
             let group = layout_rect(document, &format!("audio-slot-{n}"));
 
             // Knob centre is inset by half a knob: X + d/2 + fraction * (W - d).
@@ -1015,7 +1001,7 @@ mod audio_template_tests {
             );
             assert!(
                 inside(mute, group),
-                "slot {n}: mute button {mute:?} is outside row {group:?}"
+                "slot {n}: mute icon {mute:?} is outside row {group:?}"
             );
         }
     }

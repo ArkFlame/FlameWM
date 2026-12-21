@@ -411,7 +411,9 @@ fn nested_window_attributes() -> WindowAttributes {
 fn explicit_window_size() -> Option<(u32, u32)> {
     let width = std::env::var("FLAMEWM_WAYLAND_WIDTH").ok()?.parse().ok()?;
     let height = std::env::var("FLAMEWM_WAYLAND_HEIGHT").ok()?.parse().ok()?;
-    Some((width, height))
+    // A zero edge is not a usable content size: fall back to the development default instead
+    // of asking winit for a degenerate window.
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 #[cfg(test)]

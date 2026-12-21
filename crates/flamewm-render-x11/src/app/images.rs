@@ -6,7 +6,7 @@
 
 use std::sync::Once;
 
-use super::color::rgb_to_pixel;
+use super::color::ChannelMask;
 use super::*;
 use flamewm_render_core::ImageTreatment;
 
@@ -233,23 +233,22 @@ pub(crate) unsafe fn upload_opaque_argb32_image(
         )?
     };
     let head = unsafe { &*(ximage as *const XImageHead) };
-    for (index, &word) in argb.iter().enumerate() {
-        let color = rgb_to_pixel(
-            ((word >> 16) & 255) as u8,
-            ((word >> 8) & 255) as u8,
-            (word & 255) as u8,
-            head.red_mask as u64,
-            head.green_mask as u64,
-            head.blue_mask as u64,
-        );
-        unsafe {
-            XPutPixel(
-                ximage,
-                (index % width as usize) as i32,
-                (index / width as usize) as i32,
-                color as _,
-            )
-        };
+    // The three channel geometries are constant for the whole image: resolve them once and
+    // walk rows so x/y come from the loop counters instead of a div/rem per pixel.
+    let (red, green, blue) = (
+        ChannelMask::new(head.red_mask as u64),
+        ChannelMask::new(head.green_mask as u64),
+        ChannelMask::new(head.blue_mask as u64),
+    );
+    if width > 0 {
+        for (y, row) in argb.chunks(width as usize).enumerate() {
+            for (x, &word) in row.iter().enumerate() {
+                let color = red.scale(((word >> 16) & 255) as u8)
+                    | green.scale(((word >> 8) & 255) as u8)
+                    | blue.scale((word & 255) as u8);
+                unsafe { XPutPixel(ximage, x as i32, y as i32, color as _) };
+            }
+        }
     }
     let gc = unsafe { XCreateGC(display, pixmap, 0, ptr::null_mut()) };
     if gc.is_null() {
@@ -558,6 +557,12 @@ impl X11App {
             )?
         };
         let head = unsafe { &*(ximage as *const XImageHead) };
+        // Masks are constant across the image; resolve their bit geometry once, not per pixel.
+        let (red, green, blue) = (
+            ChannelMask::new(head.red_mask as u64),
+            ChannelMask::new(head.green_mask as u64),
+            ChannelMask::new(head.blue_mask as u64),
+        );
         // The source and destination extents usually match an icon's own size: skip two u64
         // divisions per pixel then, since the scaled index is exactly the identity.
         let same_size = width == src_width && height == src_height;
@@ -574,14 +579,9 @@ impl X11App {
                     ((x as u64 * src_width as u64) / width as u64) as u32
                 };
                 let offset = ((sy as usize * src_width as usize) + sx as usize) * 4;
-                let pixel = rgb_to_pixel(
-                    pixels[offset],
-                    pixels[offset + 1],
-                    pixels[offset + 2],
-                    head.red_mask as u64,
-                    head.green_mask as u64,
-                    head.blue_mask as u64,
-                );
+                let pixel = red.scale(pixels[offset])
+                    | green.scale(pixels[offset + 1])
+                    | blue.scale(pixels[offset + 2]);
                 unsafe { XPutPixel(ximage, x as i32, y as i32, pixel as _) };
             }
         }

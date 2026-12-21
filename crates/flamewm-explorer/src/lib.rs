@@ -1127,6 +1127,25 @@ pub fn fill_sidebar_rows(rows:&mut Vec<SidebarRow>, places:&[Place]) {
         }
     }
 }
+/// The sidebar row at `slot`, computed in place: a click or a drag hit-test needs one row and
+/// should not allocate the whole list.
+#[must_use]
+pub fn sidebar_row_at(places:&[Place], slot:usize)->Option<SidebarRow> {
+    let mut row=0;
+    for group in [PlaceGroup::Places,PlaceGroup::Devices,PlaceGroup::Network,PlaceGroup::Pinned] {
+        let mut heading=false;
+        for (index,place) in places.iter().enumerate() {
+            if place.group!=group {continue;}
+            if !heading {
+                if row==slot {return Some(SidebarRow::Heading(group.heading()));}
+                row+=1; heading=true;
+            }
+            if row==slot {return Some(SidebarRow::Place(index));}
+            row+=1;
+        }
+    }
+    None
+}
 /// The real home directory when `$HOME` is absolute, non-empty and an existing directory.
 #[must_use]
 pub fn home_dir_opt() -> Option<PathBuf> {
@@ -1443,7 +1462,7 @@ pub fn parse_address(text:&str, home:&Path)->Result<AddressTarget,String> {
         if remote::is_remote_scheme(scheme) {
             return flamewm_remote_fs::Url::parse(trimmed).map(AddressTarget::Remote).map_err(|e|e.to_string());
         }
-        if ["sftp","ssh","smb","ftp","ftps","dav","davs","mtp","nfs"].contains(&scheme.to_ascii_lowercase().as_str())
+        if ["sftp","ssh","smb","ftp","ftps","dav","davs","mtp","nfs"].iter().any(|scheme_name|scheme_name.eq_ignore_ascii_case(scheme))
             && !tail.is_empty() && !tail.chars().any(char::is_whitespace) {
             return Ok(AddressTarget::ExternalUri(trimmed.to_owned()));
         }
@@ -1453,9 +1472,12 @@ pub fn parse_address(text:&str, home:&Path)->Result<AddressTarget,String> {
     Err("Enter an absolute path, ~/path, or supported remote URL".into())
 }
 #[must_use] pub fn is_archive(path:&Path)->bool {
-    let name=path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    // Compare the tail case-insensitively instead of lowercasing the whole name: this runs on
+    // every menu offer and open, and the lowercase copy is a full allocation.
+    let name=path.file_name().unwrap_or_default().to_string_lossy();
     [".zip",".7z",".rar",".tar",".tar.gz",".tgz",".tar.bz2",".tbz2",".tar.xz",".txz",".tar.zst",".jar",".deb"]
-        .iter().any(|suffix|name.ends_with(suffix))
+        .iter().any(|suffix|name.len()>=suffix.len()
+            && name.get(name.len()-suffix.len()..).is_some_and(|tail|tail.eq_ignore_ascii_case(suffix)))
 }
 #[cfg(test)]
 #[rustfmt::skip]
@@ -1539,6 +1561,54 @@ impl TextField {
     pub fn move_caret(&mut self, to: usize) {
         self.selection = None;
         self.caret = to.min(self.len());
+    }
+    /// The selected text, if any.
+    #[must_use] pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection.filter(|(a, b)| a != b)?;
+        let (lo, hi) = (a.min(b).min(self.len()), a.max(b).min(self.len()));
+        Some(self.text[self.byte_at(lo)..self.byte_at(hi)].to_string())
+    }
+    /// Removes and returns the selection (cut).
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        self.remove_selection();
+        Some(text)
+    }
+    /// Moves the caret to `to`, extending the selection from the anchor (Shift+arrows, mouse drag).
+    pub fn extend_to(&mut self, to: usize) {
+        let to = to.min(self.len());
+        let anchor = match self.selection {
+            Some((a, b)) if a != b => if self.caret == b { a } else { b },
+            _ => self.caret,
+        };
+        self.caret = to;
+        self.selection = (anchor != to).then_some((anchor.min(to), anchor.max(to)));
+    }
+    /// Char index of the start of the word before `from`.
+    #[must_use] pub fn word_left(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = from.min(chars.len());
+        while i > 0 && !chars[i - 1].is_alphanumeric() { i -= 1; }
+        while i > 0 && chars[i - 1].is_alphanumeric() { i -= 1; }
+        i
+    }
+    /// Char index of the end of the word after `from`.
+    #[must_use] pub fn word_right(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = from.min(chars.len());
+        while i < chars.len() && !chars[i].is_alphanumeric() { i += 1; }
+        while i < chars.len() && chars[i].is_alphanumeric() { i += 1; }
+        i
+    }
+    /// Text before the selection (or the caret, with a `|`), the selection, and the rest, for split rendering.
+    #[must_use] pub fn parts(&self) -> (String, String, String) {
+        if let Some((a, b)) = self.selection.filter(|(a, b)| a != b) {
+            let (lo, hi) = (a.min(b).min(self.len()), a.max(b).min(self.len()));
+            let (f, t) = (self.byte_at(lo), self.byte_at(hi));
+            return (self.text[..f].to_string(), self.text[f..t].to_string(), self.text[t..].to_string());
+        }
+        let at = self.byte_at(self.caret);
+        (format!("{}|", &self.text[..at]), String::new(), self.text[at..].to_string())
     }
     /// The text with a `|` at the caret.
     #[must_use] pub fn display(&self) -> String {

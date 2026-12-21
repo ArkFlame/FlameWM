@@ -307,6 +307,25 @@ fn take_attempt(used: &mut u32, max: u32) -> bool {
     true
 }
 
+/// Parses a comma-separated script spec (`FLAMEWM_WAYLAND_SCRIPT_DRAG` / `_MOVE`) into its seven
+/// numbers. Unparseable fields are skipped and anything but exactly seven values disables the
+/// script, matching the inline parsing both scripts used to carry.
+fn parse_script_spec(value: &str) -> Option<[f64; 7]> {
+    let mut spec = [0.0; 7];
+    let mut len = 0;
+    for field in value.split(',') {
+        let Ok(parsed) = field.trim().parse::<f64>() else {
+            continue;
+        };
+        if len == spec.len() {
+            return None; // more than seven values: the old length check rejected it too
+        }
+        spec[len] = parsed;
+        len += 1;
+    }
+    (len == spec.len()).then_some(spec)
+}
+
 /// Runs the compositor and returns its exit code.
 fn run() -> Result<i32, Box<dyn Error>> {
     // Before any thread or child exists: XWayland, the session clients and the compositor's own
@@ -609,13 +628,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // inert when unset and is read only here, so the tty backend never runs it.
     if let Some(spec) = std::env::var("FLAMEWM_WAYLAND_SCRIPT_DRAG")
         .ok()
-        .and_then(|value| {
-            let n: Vec<f64> = value
-                .split(',')
-                .filter_map(|v| v.trim().parse().ok())
-                .collect();
-            (n.len() == 7).then_some(n)
-        })
+        .as_deref()
+        .and_then(parse_script_spec)
     {
         let (x0, y0, x1, y1) = (spec[0], spec[1], spec[2], spec[3]);
         let steps = spec[4].max(1.0) as u32;
@@ -662,13 +676,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // content). Inert when unset; read only here, so the tty backend never runs it.
     if let Some(spec) = std::env::var("FLAMEWM_WAYLAND_SCRIPT_MOVE")
         .ok()
-        .and_then(|value| {
-            let n: Vec<f64> = value
-                .split(',')
-                .filter_map(|v| v.trim().parse().ok())
-                .collect();
-            (n.len() == 7).then_some(n)
-        })
+        .as_deref()
+        .and_then(parse_script_spec)
     {
         let (x0, y0, x1, y1) = (spec[0], spec[1], spec[2], spec[3]);
         let steps = spec[4].max(1.0) as u32;

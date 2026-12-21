@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use super::TASK_LINE_IDLE;
 use super::*;
 
-const TASK_SLOT_COUNT: usize = 8;
+const TASK_SLOT_COUNT: usize = 24;
 /// Bar height in CSS px used when the panel snapshot carries no logical size.
 /// Matches the `.taskbar` height in ui/shell/flamewm.css.
 const TASKBAR_DEFAULT_HEIGHT: f32 = 44.0;
@@ -18,7 +18,7 @@ const TASK_SLOT_WIDTH: f32 = 42.0;
 /// (74) and a tray budget of six buttons. shortcut: fixed budget, not measured; revisit when the
 /// `#tray-group` and `#clock` widths are read back from the document.
 const TASK_CHROME_RESERVED_PX: f32 = 44.0 + 51.0 + 74.0 + 6.0 * TRAY_BUTTON_WIDTH;
-/// Cells that can fit: the eight task slots plus the overflow cell.
+/// Cells that can fit: every task slot plus the overflow cell.
 const TASK_CELL_CAPACITY_MAX: usize = TASK_SLOT_COUNT + 1;
 /// Effective `.underline` track width, heights and bottom inset in CSS px from
 /// `ui/shell/flamewm.css` (the later same-specificity rule wins: 24 px wide, 2 px above the slot
@@ -119,6 +119,24 @@ fn effective_scale_percent(scale_percent: u16) -> u16 {
     (crate::runtime::panel_ui_scale(scale_percent) * 100.0).round() as u16
 }
 
+/// Packs a UI colour into the ARGB word shared by the projection statics.
+fn pack_argb(color: UiColor) -> u32 {
+    (u32::from(color.a) << 24)
+        | (u32::from(color.r) << 16)
+        | (u32::from(color.g) << 8)
+        | u32::from(color.b)
+}
+
+/// Unpacks one ARGB word written by [`pack_argb`].
+fn unpack_argb(packed: u32) -> UiColor {
+    UiColor {
+        a: (packed >> 24) as u8,
+        r: (packed >> 16) as u8,
+        g: (packed >> 8) as u8,
+        b: packed as u8,
+    }
+}
+
 /// Maps the panel's logical (settings) height to the CSS height of the bar.
 /// A zero logical size falls back to the stylesheet default so 100% output
 /// stays identical to the 44px layout.
@@ -129,11 +147,7 @@ static TASK_ACCENT_ARGB: std::sync::atomic::AtomicU32 =
 
 /// Records the accent colour the focused task underline uses from the next task projection on.
 pub fn set_task_accent(color: UiColor) {
-    let packed = (u32::from(color.a) << 24)
-        | (u32::from(color.r) << 16)
-        | (u32::from(color.g) << 8)
-        | u32::from(color.b);
-    TASK_ACCENT_ARGB.store(packed, std::sync::atomic::Ordering::Relaxed);
+    TASK_ACCENT_ARGB.store(pack_argb(color), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Status-line tint for a task whose window missed its ping: the existing `--c-ef4048` fixed tone
@@ -161,21 +175,11 @@ static START_HEADER_ARGB: std::sync::atomic::AtomicU32 =
 
 /// Records the Start section-letter ink from the next Start projection on.
 pub(crate) fn set_start_header_ink(color: UiColor) {
-    let packed = (u32::from(color.a) << 24)
-        | (u32::from(color.r) << 16)
-        | (u32::from(color.g) << 8)
-        | u32::from(color.b);
-    START_HEADER_ARGB.store(packed, std::sync::atomic::Ordering::Relaxed);
+    START_HEADER_ARGB.store(pack_argb(color), std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn task_accent() -> UiColor {
-    let packed = TASK_ACCENT_ARGB.load(std::sync::atomic::Ordering::Relaxed);
-    UiColor {
-        a: (packed >> 24) as u8,
-        r: (packed >> 16) as u8,
-        g: (packed >> 8) as u8,
-        b: packed as u8,
-    }
+    unpack_argb(TASK_ACCENT_ARGB.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Surface fill each separate-mode element capsule paints, fed by the settings projection.
@@ -185,21 +189,11 @@ static TASKBAR_SURFACE_ARGB: std::sync::atomic::AtomicU32 =
 
 /// Records the surface fill used by the separate-taskbar capsules.
 pub fn set_taskbar_surface(color: UiColor) {
-    let packed = (u32::from(color.a) << 24)
-        | (u32::from(color.r) << 16)
-        | (u32::from(color.g) << 8)
-        | u32::from(color.b);
-    TASKBAR_SURFACE_ARGB.store(packed, std::sync::atomic::Ordering::Relaxed);
+    TASKBAR_SURFACE_ARGB.store(pack_argb(color), std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn taskbar_surface() -> UiColor {
-    let packed = TASKBAR_SURFACE_ARGB.load(std::sync::atomic::Ordering::Relaxed);
-    UiColor {
-        a: (packed >> 24) as u8,
-        r: (packed >> 16) as u8,
-        g: (packed >> 8) as u8,
-        b: packed as u8,
-    }
+    unpack_argb(TASKBAR_SURFACE_ARGB.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Shared inner contour applied to the separate-panel capsules.
@@ -208,23 +202,13 @@ static TASKBAR_BORDER_ARGB: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0x3fff_ffff);
 
 pub(crate) fn set_taskbar_border(color: UiColor) {
-    let packed = (u32::from(color.a) << 24)
-        | (u32::from(color.r) << 16)
-        | (u32::from(color.g) << 8)
-        | u32::from(color.b);
-    TASKBAR_BORDER_ARGB.store(packed, std::sync::atomic::Ordering::Relaxed);
+    TASKBAR_BORDER_ARGB.store(pack_argb(color), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Current separate-capsule contour colour; part of the panel geometry key so a border change
 /// invalidates the retained geometry pass.
 pub(crate) fn taskbar_border() -> UiColor {
-    let packed = TASKBAR_BORDER_ARGB.load(std::sync::atomic::Ordering::Relaxed);
-    UiColor {
-        a: (packed >> 24) as u8,
-        r: (packed >> 16) as u8,
-        g: (packed >> 8) as u8,
-        b: packed as u8,
-    }
+    unpack_argb(TASKBAR_BORDER_ARGB.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Same 8px rounding the taskbar elements use on hover (`ui/shell/flamewm.css`), so a
@@ -284,8 +268,8 @@ pub(crate) fn project_element_backgrounds(
     document.border("workspace-pager", contour(items.workspaces))?;
     document.corner_radius("workspace-pager", ELEMENT_RADIUS)?;
     document.node_backdrop("workspace-pager", capsule_blur(items.workspaces))?;
-    let slots = if items.separate && rendered_slots > 0 {
-        taskbar_surface()
+    let slots = if rendered_slots > 0 {
+        fill
     } else {
         TRANSPARENT_FILL
     };
@@ -438,14 +422,11 @@ pub(crate) fn workspace_pager_visible(
     items.workspaces && snapshot.is_some_and(|workspaces| workspaces.count > 1)
 }
 
-/// Pager columns, box and cell visibility for the live snapshot; no labels or
-/// fills (the `PanelsChanged` geometry pass uses this alone).
-pub(crate) fn project_pager_visibility(
-    document: &mut impl UiDocumentAccess,
+/// Occupied pager cells for `snapshot`: derived from the workspace indices instead of building
+/// every `WorkspaceView` (labels and names). Shared by the geometry-only and full pager passes.
+fn pager_shown(
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
-) -> Result<(), String> {
-    // Geometry only needs the occupied cells: derive them from the workspace
-    // indices instead of building every `WorkspaceView` (labels and names).
+) -> [bool; PAGER_CELLS + 1] {
     let mut shown = [false; PAGER_CELLS + 1];
     if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) {
         for index in 0..snapshot.count {
@@ -456,7 +437,16 @@ pub(crate) fn project_pager_visibility(
             }
         }
     }
-    project_pager_layout(document, snapshot, &shown)
+    shown
+}
+
+/// Pager columns, box and cell visibility for the live snapshot; no labels or
+/// fills (the `PanelsChanged` geometry pass uses this alone).
+pub(crate) fn project_pager_visibility(
+    document: &mut impl UiDocumentAccess,
+    snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
+) -> Result<(), String> {
+    project_pager_layout(document, snapshot, &pager_shown(snapshot))
 }
 
 /// Pager pass: columns, box, cell visibility, labels and fills.
@@ -472,18 +462,8 @@ pub(crate) fn project_pager(
     // every pass allocated a label `String`, a name `String` (cloned, or a
     // fresh `vec![String::new(); count]`) and the views `Vec`, while this
     // pass only ever read the index-derived label (`index + 1`), `active`
-    // and `occupied`. Two reused buffers replace all of that.
-    let mut shown = [false; PAGER_CELLS + 1];
-    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) {
-        for index in 0..snapshot.count {
-            if let Some(cell) = pager_cell(index, snapshot.count) {
-                if let Some(slot) = shown.get_mut(cell) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-    project_pager_layout(document, snapshot, &shown)?;
+    // and `occupied`.
+    project_pager_layout(document, snapshot, &pager_shown(snapshot))?;
     let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) else {
         return Ok(());
     };
@@ -706,7 +686,7 @@ pub struct PanelView<'a> {
 }
 
 impl PanelView<'_> {
-    /// Root ids of the eight task slots, in slot order. Shared by the sync
+    /// Root ids of the task slots, in slot order. Shared by the sync
     /// projection, the async geometry pass and the icon-geometry publisher, so
     /// none of them formats a slot id per output/slot.
     pub(crate) const TASK_SLOT_IDS: [&'static str; TASK_SLOT_COUNT] = [
@@ -718,6 +698,22 @@ impl PanelView<'_> {
         "task-slot-6",
         "task-slot-7",
         "task-slot-8",
+        "task-slot-9",
+        "task-slot-10",
+        "task-slot-11",
+        "task-slot-12",
+        "task-slot-13",
+        "task-slot-14",
+        "task-slot-15",
+        "task-slot-16",
+        "task-slot-17",
+        "task-slot-18",
+        "task-slot-19",
+        "task-slot-20",
+        "task-slot-21",
+        "task-slot-22",
+        "task-slot-23",
+        "task-slot-24",
     ];
 }
 
@@ -900,6 +896,8 @@ pub(crate) fn project_panel(
     // One borrowed index for the whole pass: the eight slots no longer rescan
     // the desktop application list to resolve their labels.
     let app_names = app_name_index(snapshot);
+    // Loop-invariant: the output scale cannot change between slots.
+    let icon_px = task_icon_device_px(view.output);
     let (mut icon_id, mut label_id, mut line_id, mut progress_id) =
         (String::new(), String::new(), String::new(), String::new());
     for (index, slot_id) in PanelView::TASK_SLOT_IDS.iter().enumerate() {
@@ -925,8 +923,11 @@ pub(crate) fn project_panel(
         )?;
         if let Some(state) = states.get(index) {
             let label = task_label_from_index(&app_names, state);
-            let px = task_icon_device_px(view.output);
-            let icon = resolve_icon(icon_resolver, &state.icon_name, IconSize::new(px, px))?;
+            let icon = resolve_icon(
+                icon_resolver,
+                &state.icon_name,
+                IconSize::new(icon_px, icon_px),
+            )?;
             document.image_rgb8(&icon_id, icon)?;
             document.text_ref(&label_id, label)?;
             document.visible(&line_id, state.running)?;
@@ -1182,14 +1183,15 @@ mod task_overflow_tests {
     }
 
     #[test]
-    fn split_keeps_eight_slots_and_counts_the_rest() {
+    fn split_keeps_all_slots_and_counts_the_rest() {
+        // Stale literal 8 replaced: TASK_SLOT_COUNT is 24 now (shared slot table).
         assert_eq!(
             task_slot_split(TASK_SLOT_COUNT, true, TASK_CELL_CAPACITY_MAX),
-            (8, 0)
+            (TASK_SLOT_COUNT, 0)
         );
         assert_eq!(
             task_slot_split(TASK_SLOT_COUNT + 3, true, TASK_CELL_CAPACITY_MAX),
-            (8, 3)
+            (TASK_SLOT_COUNT, 3)
         );
         assert_eq!(
             task_slot_split(TASK_SLOT_COUNT + 3, false, TASK_CELL_CAPACITY_MAX),

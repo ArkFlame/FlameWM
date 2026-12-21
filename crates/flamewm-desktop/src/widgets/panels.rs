@@ -132,8 +132,9 @@ pub(crate) fn place_config(
     state: &mut DesktopState,
     work_area: Rect,
 ) -> Result<(), String> {
-    let Some(widget) = selected_widget(state).and_then(|id| state.widgets.store.get(id).cloned())
-    else {
+    // Borrow the widget: every later use of it is read-only, and the menu rect push happens
+    // after its last use, so the per-placement clone of the template and value map is not needed.
+    let Some(widget) = selected_widget(state).and_then(|id| state.widgets.store.get(id)) else {
         state.menu = None;
         return Ok(());
     };
@@ -194,14 +195,13 @@ pub(crate) fn widget_menu_rows(
     };
     let custom = widget.kind == WidgetKind::Custom;
     document.visible("widget-row-edit", custom)?;
-    document.text(
+    document.text_ref(
         "widget-row-lock-label",
         if widget.locked {
             "Unlock Position"
         } else {
             "Lock Position"
-        }
-        .to_owned(),
+        },
     )?;
     Ok(if custom { 5 } else { 4 })
 }

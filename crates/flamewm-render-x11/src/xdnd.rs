@@ -64,16 +64,25 @@ pub fn decode_enter(data: [i64; 5]) -> Enter {
     }
 }
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Appends one percent-encoded byte without allocating a temporary `String`.
+fn push_percent_encoded(out: &mut Vec<u8>, byte: u8) {
+    out.push(b'%');
+    out.push(HEX[usize::from(byte >> 4)]);
+    out.push(HEX[usize::from(byte & 0xf)]);
+}
+
 /// Encodes `paths` as RFC 2483 `text/uri-list`: one `file://` URI per CRLF-terminated line.
 pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(paths.len() * 32);
     for path in paths {
         out.extend_from_slice(b"file://");
         for &byte in path.as_os_str().as_bytes() {
             if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
                 out.push(byte);
             } else {
-                out.extend_from_slice(format!("%{byte:02X}").as_bytes());
+                push_percent_encoded(&mut out, byte);
             }
         }
         out.extend_from_slice(b"\r\n");
@@ -139,14 +148,26 @@ pub enum Offer {
 /// Best offer in priority order: `text/uri-list`, Ark service+path, `text/plain`.
 /// `XDS` (XdndDirectSave0) is intentionally absent: its X wiring is not complete.
 pub fn choose_offer(offered: &[u64], atoms: &FormatAtoms) -> Option<Offer> {
-    if offered.contains(&atoms.uri_list) {
-        Some(Offer::Paths(atoms.uri_list))
-    } else if offered.contains(&atoms.ark_service) && offered.contains(&atoms.ark_path) {
+    let mut ark = (false, false);
+    let mut plain = false;
+    for &atom in offered {
+        if atom == atoms.uri_list {
+            return Some(Offer::Paths(atoms.uri_list));
+        }
+        if atom == atoms.ark_service {
+            ark.0 = true;
+        } else if atom == atoms.ark_path {
+            ark.1 = true;
+        } else if atom == atoms.text_plain {
+            plain = true;
+        }
+    }
+    if ark.0 && ark.1 {
         Some(Offer::Ark {
             service: atoms.ark_service,
             path: atoms.ark_path,
         })
-    } else if offered.contains(&atoms.text_plain) {
+    } else if plain {
         Some(Offer::Paths(atoms.text_plain))
     } else {
         None
@@ -267,7 +288,9 @@ pub fn direct_save_uri(dir: &std::path::Path, name: &str) -> Option<String> {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
             uri.push(byte as char);
         } else {
-            uri.push_str(&format!("%{byte:02X}"));
+            uri.push('%');
+            uri.push(HEX[usize::from(byte >> 4)] as char);
+            uri.push(HEX[usize::from(byte & 0xf)] as char);
         }
     }
     Some(uri)

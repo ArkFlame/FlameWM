@@ -9,6 +9,13 @@ pub const DEFAULT_ACCENT: &str = flamewm_api::settings::DEFAULT_ACCENT;
 /// `stable_settings!` row for `ProductSettings::start_favorites`.
 pub const START_FAVORITES_KEY: &str = "startFavorites";
 
+/// The shared immutable default settings. Readers that only need defaults (validation,
+/// serialization, `effective()`) reuse one instance instead of rebuilding the full table.
+pub(crate) fn default_settings() -> &'static ProductSettings {
+    static DEFAULTS: std::sync::OnceLock<ProductSettings> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(ProductSettings::default)
+}
+
 impl ProductSettings {
     #[must_use]
     pub fn resource_scheduler_prefs(&self) -> ResourceSchedulerPrefs {

@@ -97,10 +97,10 @@ impl ShellLoop {
     }
 
     fn activate_drag_hover_slot(&mut self, slot: usize) {
-        let Some(output) = self.drag_hover_output.clone() else {
+        let Some(output) = self.drag_hover_output.as_ref() else {
             return;
         };
-        if let Some(requests) = self.shell.task_hover_activation_requests(slot, &output) {
+        if let Some(requests) = self.shell.task_hover_activation_requests(slot, output) {
             for request in requests {
                 self.submit(request);
             }

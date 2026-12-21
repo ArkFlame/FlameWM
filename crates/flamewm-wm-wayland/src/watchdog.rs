@@ -478,11 +478,18 @@ pub fn futex_groups(threads: &[ThreadSnapshot]) -> Vec<(u64, Vec<u64>)> {
 
 /// One line per shared futex word, listing the waiting tids.
 pub fn format_futex_group(uaddr: u64, tids: &[u64]) -> String {
-    let waiters: Vec<String> = tids.iter().map(u64::to_string).collect();
-    format!(
-        "FLAMEWM-WATCHDOG futex uaddr=0x{uaddr:x} waiters={}",
-        waiters.join(",")
-    )
+    use std::fmt::Write as _;
+
+    // Written in place: the previous `Vec<String>` plus `join` allocated one String per waiter.
+    let mut line = String::with_capacity(40 + tids.len() * 6);
+    let _ = write!(line, "FLAMEWM-WATCHDOG futex uaddr=0x{uaddr:x} waiters=");
+    for (index, tid) in tids.iter().enumerate() {
+        if index > 0 {
+            line.push(',');
+        }
+        let _ = write!(line, "{tid}");
+    }
+    line
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
@@ -583,11 +590,7 @@ fn abort_frozen(stale_ms: u64, limit_ms: u64) -> ! {
 fn current_tid() -> u64 {
     std::fs::read_link("/proc/thread-self")
         .ok()
-        .and_then(|link| {
-            link.file_name()
-                .and_then(|name| name.to_str().map(str::to_owned))
-        })
-        .and_then(|name| name.parse::<u64>().ok())
+        .and_then(|link| link.file_name()?.to_str()?.parse::<u64>().ok())
         .unwrap_or(0)
 }
 

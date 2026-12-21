@@ -145,6 +145,44 @@ pub(crate) fn key_base(last: Option<&(String, u8)>, row_id: &str, projected: u8)
     }
 }
 
+/// Minimum gap between two unmute writes for the same row: a drag that has not yet seen its row
+/// report unmuted sends at most one unmute per interval instead of one per pointer motion.
+const AUDIO_UNMUTE_RETRY: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Moving a muted row's slider unmutes it. Returns the unmute write for the row in `slot`
+/// when it is muted and no unmute went out for it within [`AUDIO_UNMUTE_RETRY`].
+pub(crate) fn unmute_before_volume(
+    snapshot: &mut QuickControlSnapshot,
+    slot: usize,
+) -> Option<ControlRequest> {
+    let row = crate::taskbar::status::audio::visible_rows(
+        &snapshot.system.audio,
+        &snapshot.applications,
+        snapshot.audio_tab,
+        snapshot.audio_scroll_offset,
+    )
+    .into_iter()
+    .nth(slot)?;
+    if !row.muted {
+        snapshot.audio_unmute_sent = None;
+        return None;
+    }
+    let recently_sent = matches!(
+        &snapshot.audio_unmute_sent,
+        Some((id, sent_at)) if *id == row.id && sent_at.elapsed() < AUDIO_UNMUTE_RETRY
+    );
+    if recently_sent {
+        return None;
+    }
+    snapshot.audio_unmute_sent = Some((row.id.clone(), std::time::Instant::now()));
+    crate::taskbar::status::audio::system_action_for_row(
+        &snapshot.system,
+        &row.id,
+        None,
+        Some(false),
+    )
+}
+
 /// Pointer x on the slider track -> snapped percent under the current cap.
 pub(crate) fn audio_pointer_request(
     snapshot: &QuickControlSnapshot,
@@ -373,9 +411,6 @@ pub(crate) fn helper_control_request(
     let command = action.rsplit('.').next()?;
     if command == "default" {
         return crate::taskbar::status::audio::default_output_request(system, &row.id);
-    }
-    if command == "boost" {
-        return crate::taskbar::status::audio::boost_request(system, &row);
     }
     let cap = crate::taskbar::status::audio::row_max_percent(snapshot.audio_settings, &row);
     let (percent, muted) = match command {

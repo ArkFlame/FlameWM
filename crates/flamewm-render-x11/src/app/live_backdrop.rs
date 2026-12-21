@@ -1037,18 +1037,24 @@ impl LiveScene {
                 store_stack(&mut self.cache, stack)
             }
         };
-        if !stack.contains(&self.own_top) {
-            self.own_top = window;
-            loop {
-                let (_, parent) = unsafe { query_tree(display, self.own_top) };
-                if parent == 0 || parent == self.root {
-                    break;
+        // One scan for the common case (the cached top-level ancestor is still in the
+        // stack); only a stale/absent ancestor falls back to walking the parent chain.
+        let position = match stack.iter().position(|w| *w == self.own_top) {
+            Some(position) => position,
+            None => {
+                self.own_top = window;
+                loop {
+                    let (_, parent) = unsafe { query_tree(display, self.own_top) };
+                    if parent == 0 || parent == self.root {
+                        break;
+                    }
+                    self.own_top = parent;
                 }
-                self.own_top = parent;
+                let Some(position) = stack.iter().position(|w| *w == self.own_top) else {
+                    return;
+                };
+                position
             }
-        }
-        let Some(position) = stack.iter().position(|w| *w == self.own_top) else {
-            return;
         };
         for &candidate in stack[..position].iter().filter(|w| frames.contains(w)) {
             let Some(outer) = (unsafe { self.frame_rect(display, candidate) }) else {
@@ -1076,45 +1082,49 @@ impl LiveScene {
             return;
         };
         let frame_size = (frame.rect.2, frame.rect.3);
-        if self
+        // Resolve the cached picture once: the create branch below inserts instead of
+        // re-looking-up the entry it just built.
+        let cached = self
             .named
             .get(&frame.window)
-            .is_none_or(|named| named.size != frame_size)
-        {
-            if let Some(old) = self.named.remove(&frame.window) {
-                unsafe { self.free_named(display, old) };
+            .filter(|named| named.size == frame_size)
+            .map(|named| named.picture);
+        let picture = match cached {
+            Some(picture) => picture,
+            None => {
+                if let Some(old) = self.named.remove(&frame.window) {
+                    unsafe { self.free_named(display, old) };
+                }
+                // TOCTOU: recheck before naming; a lock published since compose's first check must
+                // not materialize this covered window's pixels.
+                if unsafe { self.session_locked(display, true) } {
+                    unsafe { self.drop_named(display) };
+                    self.forget_composed();
+                    return;
+                }
+                // SAFETY: the WM redirects every listed frame, so naming its pixmap is valid; a frame
+                // destroyed meanwhile yields an X error that the protocol handler ignores.
+                let pixmap = unsafe { (self.extensions.name_window_pixmap)(display, frame.window) };
+                if pixmap == 0 {
+                    return;
+                }
+                let Ok(picture) = (unsafe {
+                    self.api
+                        .create_standard_picture(display, pixmap, PICT_STANDARD_RGB_24)
+                }) else {
+                    unsafe { crate::native::xresource::free_pixmap_raw(display, pixmap) };
+                    return;
+                };
+                self.named.insert(
+                    frame.window,
+                    NamedFrame {
+                        size: frame_size,
+                        pixmap,
+                        picture,
+                    },
+                );
+                picture
             }
-            // TOCTOU: recheck before naming; a lock published since compose's first check must
-            // not materialize this covered window's pixels.
-            if unsafe { self.session_locked(display, true) } {
-                unsafe { self.drop_named(display) };
-                self.forget_composed();
-                return;
-            }
-            // SAFETY: the WM redirects every listed frame, so naming its pixmap is valid; a frame
-            // destroyed meanwhile yields an X error that the protocol handler ignores.
-            let pixmap = unsafe { (self.extensions.name_window_pixmap)(display, frame.window) };
-            if pixmap == 0 {
-                return;
-            }
-            let Ok(picture) = (unsafe {
-                self.api
-                    .create_standard_picture(display, pixmap, PICT_STANDARD_RGB_24)
-            }) else {
-                unsafe { crate::native::xresource::free_pixmap_raw(display, pixmap) };
-                return;
-            };
-            self.named.insert(
-                frame.window,
-                NamedFrame {
-                    size: frame_size,
-                    pixmap,
-                    picture,
-                },
-            );
-        }
-        let Some(picture) = self.named.get(&frame.window).map(|named| named.picture) else {
-            return;
         };
         unsafe {
             self.scale_into(

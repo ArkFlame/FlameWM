@@ -11,6 +11,16 @@ fn decode_panel() -> flamewm_ui_x11::UiDocument {
     flamewm_ui_x11::decode_document(PANEL_ARTIFACT).expect("panel artifact must decode")
 }
 
+/// Panel with no window tasks: the projection hides every task slot, so the 24 slot
+/// buttons (42 px each) must not claim the bar before the test lays out pager and clock.
+fn decode_panel_without_tasks() -> flamewm_ui_x11::UiDocument {
+    let mut doc = decode_panel();
+    for slot in PanelView::TASK_SLOT_IDS {
+        doc.visible(slot, false).expect("task slot hides");
+    }
+    doc
+}
+
 // Every separated-mode capsule shares one top edge (the bar's 1 px border) and one
 // border-box height; the start capsule is square; children fill the inner box.
 // MUTATION: restore `height:100%` on `.capsule` or `.tray-group` (resolves against the
@@ -241,7 +251,7 @@ fn every_projected_panel_clock_and_pager_target_is_writable() {
 fn panel_clock_pager_tray_lay_out_inside_scaled_window() {
     let _scale = taskbar_scale::test_lock();
     taskbar_scale::set_factor(1.0);
-    let mut document = decode_panel();
+    let mut document = decode_panel_without_tasks();
     // Live panel: 1350x90 device px window, 125% output scale, logical 72.
     let output = flamewm_api::OutputId::new("HDMI-1");
     let mut snapshot = crate::ShellSnapshot::default();
@@ -357,7 +367,7 @@ fn single_workspace_has_no_pager_capsule_and_multiple_workspaces_restore_it() {
 
     // Reproject both transitions into the same document. The empty pager
     // must not leave a separate-mode glass outline or a layout gap.
-    let mut document = decode_panel();
+    let mut document = decode_panel_without_tasks();
     for (snapshot, expected) in [(&single, false), (&multiple, true), (&single, false)] {
         project_pager(&mut document, Some(snapshot)).expect("pager projects");
         document
@@ -390,7 +400,7 @@ fn pager_cells_follow_the_two_row_workspace_topology() {
     let _scale = taskbar_scale::test_lock();
     taskbar_scale::set_factor(1.0);
     let viewport = (1080.0, 72.0);
-    let mut document = decode_panel();
+    let mut document = decode_panel_without_tasks();
     document
         .visible("workspace-pager", true)
         .expect("pager node projects");
@@ -888,6 +898,35 @@ fn usage_cell_needs_a_login_and_a_wide_bar() {
             box_width(&document, "tray-usage", viewport) > 0.0,
             expected,
             "usage={usage} fits={fits}"
+        );
+    }
+}
+
+// `#taskbar-gradient` is a full-bar `<img>` whose src is the Start logo SVG. The template draws it
+// stretched over the whole bar until a projection hides it, so creation must hide it first.
+// MUTATION: make `hide_taskbar_gradient_until_projected` a no-op or drop its call in create_panel_surface.
+#[test]
+fn taskbar_gradient_logo_is_hidden_at_creation_in_both_templates() {
+    let artifacts: [&[u8]; 2] = [
+        PANEL_ARTIFACT,
+        include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-panel-vertical.rwr")),
+    ];
+    for artifact in artifacts {
+        let mut doc =
+            flamewm_ui_x11::decode_document(artifact).expect("panel artifact must decode");
+        let painted = |doc: &flamewm_ui_x11::UiDocument| {
+            doc.layout_box_by_id("taskbar-gradient", (1350.0, 44.0))
+                .is_some_and(|(_, _, w, h)| w > 0.0 && h > 0.0)
+        };
+        assert!(
+            painted(&doc),
+            "template draws the logo over the bar before creation hides it"
+        );
+        crate::settings_projection::hide_taskbar_gradient_until_projected(&mut doc)
+            .expect("gradient hides");
+        assert!(
+            !painted(&doc),
+            "gradient logo still paints after creation hides it"
         );
     }
 }

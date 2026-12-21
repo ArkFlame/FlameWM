@@ -103,6 +103,10 @@ pub(crate) fn apply_at(
 
 /// Uploads one combined ramp to every crtc: invert and warmth are a single per-channel function.
 fn upload(conn: &RustConnection, crtcs: &[u32], state: Applied) {
+    // Crtcs of one screen almost always share a ramp size, so each distinct ramp is built once
+    // and reused instead of recomputed per crtc.
+    let mut cached_size = 0;
+    let mut cached: Option<(Vec<u16>, Vec<u16>, Vec<u16>)> = None;
     for &crtc in crtcs {
         let Ok(size) = gamma_size(conn, crtc) else {
             continue;
@@ -111,10 +115,17 @@ fn upload(conn: &RustConnection, crtcs: &[u32], state: Applied) {
             // A virtual or nested server may report no ramp; the filter simply cannot apply there.
             continue;
         }
-        let (red, green, blue) =
-            flamewm_api::blue_light::gamma_ramp(size, state.intensity, state.invert);
+        if cached.is_none() || cached_size != size {
+            let (red, green, blue) =
+                flamewm_api::blue_light::gamma_ramp(size, state.intensity, state.invert);
+            cached = Some((red, green, blue));
+            cached_size = size;
+        }
+        let Some((red, green, blue)) = cached.as_ref() else {
+            continue;
+        };
         let uploaded = conn
-            .randr_set_crtc_gamma(crtc, &red, &green, &blue)
+            .randr_set_crtc_gamma(crtc, red, green, blue)
             .map_err(x11rb::errors::ReplyError::ConnectionError);
         let uploaded = uploaded.and_then(x11rb::cookie::VoidCookie::check);
         if let Err(error) = uploaded {
@@ -179,7 +190,7 @@ pub(crate) fn crtcs_for_root(
     root: Window,
 ) -> Result<Vec<u32>, x11rb::errors::ReplyError> {
     let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
-    let mut crtcs = Vec::new();
+    let mut crtcs = Vec::with_capacity(resources.outputs.len());
     for output in resources.outputs {
         let Ok(info) = conn
             .randr_get_output_info(output, resources.config_timestamp)?

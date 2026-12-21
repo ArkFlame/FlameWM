@@ -36,10 +36,17 @@ fn covered(desktop: Rect, outputs: &[Rect]) -> bool {
     {
         return true;
     }
+    // With one output the check above was exhaustive: it does not cover, so nothing can.
+    // Returning here keeps the split below (and its allocations) for real multi-output rows.
+    if outputs.len() == 1 {
+        return false;
+    }
     let mut remaining = vec![desktop];
+    // Two buffers swapped per output: the split allocates once instead of once per output.
+    let mut next = Vec::new();
     for output in outputs {
-        let mut next = Vec::new();
-        for rect in remaining {
+        next.clear();
+        for &rect in &remaining {
             let left = rect.x.max(output.x);
             let top = rect.y.max(output.y);
             let right = (rect.x + rect.w).min(output.x + output.w);
@@ -59,7 +66,7 @@ fn covered(desktop: Rect, outputs: &[Rect]) -> bool {
                 }
             }
         }
-        remaining = next;
+        std::mem::swap(&mut remaining, &mut next);
     }
     remaining.is_empty()
 }
@@ -148,16 +155,19 @@ pub(super) fn update(state: &State) {
             let index = cache
                 .iter()
                 .position(|desktop| desktop.surface.window_id() == entry.surface.window_id());
-            let desktop = if let Some(index) = index {
-                &mut cache[index]
-            } else {
-                cache.push(Desktop {
-                    surface: entry.surface.clone(),
-                    hidden: false,
-                    was_minimized: entry.surface.is_minimized(),
-                });
-                cache.last_mut().unwrap()
+            let index = match index {
+                Some(index) => index,
+                None => {
+                    cache.push(Desktop {
+                        surface: entry.surface.clone(),
+                        hidden: false,
+                        was_minimized: entry.surface.is_minimized(),
+                    });
+                    // Just pushed: the last index is valid.
+                    cache.len() - 1
+                }
             };
+            let desktop = &mut cache[index];
             if desktop.hidden != hidden
                 && entry
                     .surface

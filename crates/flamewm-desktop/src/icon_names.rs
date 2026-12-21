@@ -26,7 +26,19 @@ pub fn launcher_icon_name(kind: DesktopItemKind, icon_override: Option<&str>) ->
 #[must_use]
 pub fn file_icon_name(path: &std::path::Path) -> &'static str {
     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("");
-    match extension.to_ascii_lowercase().as_str() {
+    // Lowercase into a stack buffer: every known extension is at most 8 bytes, and a longer
+    // one matches no arm, so the match needs no heap String per icon lookup.
+    let mut lowered = [0_u8; 8];
+    let extension = match extension.as_bytes() {
+        bytes if bytes.len() <= lowered.len() => {
+            for (dst, src) in lowered.iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&lowered[..bytes.len()]).unwrap_or("")
+        }
+        _ => "",
+    };
+    match extension {
         "png" => "image-png",
         "jpg" | "jpeg" => "image-jpeg",
         "webp" => "image-webp",

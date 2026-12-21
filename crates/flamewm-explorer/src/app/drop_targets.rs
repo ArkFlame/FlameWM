@@ -10,15 +10,14 @@ impl ExplorerApp {
     pub(crate) fn refresh_drop_zones(&mut self, doc: &impl UiDocumentAccess) {
         let viewport = self.window;
         self.drop_zones.clear();
-        for (slot, row) in sidebar_rows(&self.places)
-            .iter()
-            .enumerate()
-            .take(SIDEBAR_SLOTS)
-        {
+        for slot in 0..SIDEBAR_SLOTS {
+            let Some(row) = flamewm_explorer::sidebar_row_at(&self.places, slot) else {
+                break;
+            };
             let SidebarRow::Place(index) = row else {
                 continue;
             };
-            let Some(place) = self.places.get(*index) else {
+            let Some(place) = self.places.get(index) else {
                 continue;
             };
             // An unmounted device has no folder to drop into; its row offers only the mount button.
@@ -82,10 +81,8 @@ impl ExplorerApp {
             return;
         };
         let ticker = spawn_frame_ticker(SPRING_OPEN_DELAY, move || {
-            if tx.send(WorkerResult::SpringLoadDue { generation }).is_ok()
-                && let Ok(mut wake) = wake.try_clone()
-            {
-                let _ = wake.write_all(&[1]);
+            if tx.send(WorkerResult::SpringLoadDue { generation }).is_ok() {
+                let _ = (&wake).write_all(&[1]);
             }
             false
         });

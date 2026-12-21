@@ -444,7 +444,13 @@ fn sha256_hex(data: &[u8]) -> String {
     for block in tail[..tail_len].as_chunks::<64>().0 {
         sha256_compress(&mut state, block);
     }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+    // One pre-sized buffer instead of eight temporary `format!` strings.
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
 }
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {

@@ -184,7 +184,7 @@ where
     // One owner for the helper's lifecycle: kill handle, stale-kill guard and cookie. The timers,
     // the external cancel and the pipe callback all share this `Rc`.
     let auth = Rc::new(ActiveAuth {
-        cookie: cookie.clone(),
+        cookie,
         kill: pipe.kill_handle()?,
         finished: Cell::new(false),
     });

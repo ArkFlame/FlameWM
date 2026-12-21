@@ -518,8 +518,26 @@ fn layout_styled_uncached(
     let size = font_size.max(0.0);
     let line_h = line_height(size);
     let avail_ok = avail_width.is_finite() && avail_width > 0.0;
+    // Normalize CRLF and lone CR in one pass into one buffer: the two chained `replace`s
+    // allocated (and scanned) twice whenever the text contained any carriage return.
     let normalized: Cow<str> = if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        let mut out = String::with_capacity(text.len());
+        let mut after_cr = false;
+        for character in text.chars() {
+            match character {
+                '\r' => {
+                    out.push('\n');
+                    after_cr = true;
+                }
+                // The LF of a CRLF pair was already emitted as the CR's newline.
+                '\n' if after_cr => after_cr = false,
+                _ => {
+                    out.push(character);
+                    after_cr = false;
+                }
+            }
+        }
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(text)
     };
@@ -535,7 +553,7 @@ fn layout_styled_uncached(
             if overflow == TextOverflow::Ellipsis && avail_ok {
                 push_ellipsized(&mut lines, &collapsed, size, avail_width, weight);
             } else {
-                push_measured(&mut lines, collapsed.into_owned(), size, weight);
+                push_measured(&mut lines, &collapsed, size, weight);
             }
         } else if break_anywhere {
             push_chunks(&mut lines, &collapsed, size, avail_width, weight);
@@ -550,8 +568,11 @@ fn layout_styled_uncached(
                 if !current.is_empty() {
                     lines.push(TextLine {
                         width: *current_w,
-                        text: Arc::from(std::mem::take(current)),
+                        text: Arc::from(current.as_str()),
                     });
+                    // Clear instead of take: the paragraph buffer keeps its capacity for the
+                    // next line instead of regrowing from zero.
+                    current.clear();
                 }
                 *current_w = 0.0;
             };
@@ -604,7 +625,7 @@ fn layout_styled_uncached(
 /// width (the exact string paint draws) fits `avail`. Nothing fits: pushes an empty line.
 fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail: f32, weight: u16) {
     if fits(text_width(text, font_size, weight), avail) {
-        push_measured(lines, text.to_owned(), font_size, weight);
+        push_measured(lines, text, font_size, weight);
         return;
     }
     // Byte offsets of char boundaries, ascending; `cuts[k]` keeps `k` leading chars.
@@ -634,15 +655,17 @@ fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail:
             let mut out = String::with_capacity(cut + ELLIPSIS.len_utf8());
             out.push_str(text[..cut].trim_end_matches(' '));
             out.push(ELLIPSIS);
-            push_measured(lines, out, font_size, weight);
+            push_measured(lines, &out, font_size, weight);
         }
         None => lines.push(TextLine::default()),
     }
 }
 
-fn push_measured(lines: &mut Vec<TextLine>, text: String, font_size: f32, weight: u16) {
+/// Measures `text` and stores it as one line. Takes the text by reference so the caller does
+/// not build an intermediate `String` that `Arc::from` would copy again.
+fn push_measured(lines: &mut Vec<TextLine>, text: &str, font_size: f32, weight: u16) {
     lines.push(TextLine {
-        width: text_width(&text, font_size, weight),
+        width: text_width(text, font_size, weight),
         text: Arc::from(text),
     });
 }
@@ -657,9 +680,6 @@ fn push_chunks(
     avail_width: f32,
     weight: u16,
 ) {
-    // Byte offset of every char boundary plus the end: `cuts[k]` is char `k`'s first byte.
-    let mut cuts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    cuts.push(text.len());
     // Without a backend measure the caret model and the line measure are the same render-core
     // shaping, so one set of caret positions decides every split. A backend measure (Xft) rounds each
     // whole-string call and need not agree with that model by a fraction of a pixel: a
@@ -671,29 +691,35 @@ fn push_chunks(
         .then(|| glyphs::shared_caret_positions(text, font_size))
         .flatten();
     let usable = avail_width.is_finite() && avail_width > 0.0;
-    let chars = cuts.len() - 1;
+    // The walk itself carries the byte offset of the current char, so no boundary table is
+    // collected: `start`/`start_byte` describe the chunk being filled and slicing stays O(1).
+    let estimate = char_width(font_size);
     let mut start = 0usize;
-    for end in 1..=chars {
+    let mut start_byte = 0usize;
+    for (offset, (byte, character)) in text.char_indices().enumerate() {
+        let end = offset + 1;
+        let end_byte = byte + character.len_utf8();
         let width = match &boundaries {
             Some(boundaries) => boundaries[end] - boundaries[start],
-            None if has_backend => text_width(&text[cuts[start]..cuts[end]], font_size, weight),
-            None => end as f32 * char_width(font_size) - start as f32 * char_width(font_size),
+            None if has_backend => text_width(&text[start_byte..end_byte], font_size, weight),
+            None => end as f32 * estimate - start as f32 * estimate,
         };
         let fit = usable && fits(width, avail_width);
         if !fit && end - start > 1 {
-            let chunk = text[cuts[start]..cuts[end - 1]].to_owned();
-            push_measured(lines, chunk, font_size, weight);
+            push_measured(lines, &text[start_byte..byte], font_size, weight);
             start = end - 1;
+            start_byte = byte;
         } else if !fit {
             // One char wider than the available width still gets its own line.
-            let chunk = text[cuts[start]..cuts[end]].to_owned();
-            push_measured(lines, chunk, font_size, weight);
+            push_measured(lines, &text[start_byte..end_byte], font_size, weight);
             start = end;
+            start_byte = end_byte;
         }
     }
-    if start < chars {
-        let chunk = text[cuts[start]..].to_owned();
-        push_measured(lines, chunk, font_size, weight);
+    // `start_byte` is the first byte of char `start`; a non-empty tail exists exactly when it
+    // has not reached the end of the run.
+    if start_byte < text.len() {
+        push_measured(lines, &text[start_byte..], font_size, weight);
     }
 }
 
@@ -701,12 +727,23 @@ fn push_chunks(
 /// untouched when it already is the collapsed form, so laying out unchanged text allocates
 /// nothing here.
 fn collapse_whitespace(input: &str) -> Cow<'_, str> {
+    // Leading and trailing spaces are O(1) checks; one byte pass then covers doubled and
+    // non-space whitespace, instead of up to three full scans of a string that needs no
+    // collapsing at all.
+    let bytes = input.as_bytes();
+    let mut previous_space = false;
     let needs_collapse = input.starts_with(' ')
         || input.ends_with(' ')
-        || input.contains("  ")
-        || input
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() && byte != b' ');
+        || bytes.iter().any(|&byte| {
+            if byte == b' ' {
+                let doubled = previous_space;
+                previous_space = true;
+                doubled
+            } else {
+                previous_space = false;
+                byte.is_ascii_whitespace()
+            }
+        });
     if !needs_collapse {
         return Cow::Borrowed(input);
     }

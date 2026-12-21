@@ -813,6 +813,68 @@ mod tests {
         assert_eq!(cache.rebuilt, 0, "an unchanged screen rebuilds nothing");
     }
 
+    /// A TUI spinner that rewrites a few cells of the bottom-left row every tick must touch only that row: one dirty
+    /// mark, one rebuilt row and unchanged allocations for every other row.
+    #[test]
+    fn bottom_left_spinner_rebuilds_only_the_spinner_row() {
+        let p = palette();
+        let mut screen = Screen::new(20, 6, 100);
+        let mut cache = RunCache::default();
+        let options = opts(false);
+        feed(
+            &mut screen,
+            b"header\r\nline1\r\nline2\r\nline3\r\nline4\r\nstatus",
+        );
+        let mut before: Vec<Row> = cache.update(&mut screen, &p, &options).to_vec();
+        assert_eq!(cache.rebuilt, 6, "the first frame builds every row");
+        let spinner = ['|', '/', '-', '\\'];
+        for (tick, glyph) in spinner.iter().cycle().take(8).enumerate() {
+            let seq = format!("\x1b[{};1H{glyph}", screen.rows());
+            feed(&mut screen, seq.as_bytes());
+            assert_eq!(
+                screen.pending_dirty_rows(),
+                1,
+                "one row dirty per spinner tick"
+            );
+            let after = cache.update(&mut screen, &p, &options).to_vec();
+            assert_eq!(cache.rebuilt, 1, "only the spinner row is re-projected");
+            let bottom = screen.rows() - 1;
+            for row in 0..bottom {
+                assert!(
+                    Arc::ptr_eq(&before[row], &after[row]),
+                    "row {row} kept its allocation at tick {tick}"
+                );
+            }
+            assert!(
+                !Arc::ptr_eq(&before[bottom], &after[bottom]),
+                "the spinner row is rebuilt"
+            );
+            before = after;
+        }
+    }
+
+    /// Toggling the cursor on and off (blink) damages only the cursor's row, not the grid.
+    #[test]
+    fn cursor_blink_rebuilds_only_the_cursor_row() {
+        let p = palette();
+        let mut screen = Screen::new(20, 6, 100);
+        let mut cache = RunCache::default();
+        feed(&mut screen, b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        let mut options = opts(true);
+        let before = cache.update(&mut screen, &p, &options).to_vec();
+        assert_eq!(cache.rebuilt, 6);
+        let mut shown = true;
+        for _ in 0..4 {
+            shown = !shown;
+            options.cursor = shown;
+            let after = cache.update(&mut screen, &p, &options).to_vec();
+            assert_eq!(cache.rebuilt, 1, "blink only rebuilds the cursor row");
+            for row in 0..5 {
+                assert!(Arc::ptr_eq(&before[row], &after[row]));
+            }
+        }
+    }
+
     #[test]
     fn unchanged_rows_are_shared_allocations() {
         let p = palette();

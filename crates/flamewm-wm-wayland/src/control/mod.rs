@@ -180,6 +180,9 @@ pub struct Service {
     /// Settings file mtime last read for the output scale; Settings writes the scale without a
     /// revision bump, so this stamp is what tells the compositor a scale was saved.
     scale_stamp: std::cell::Cell<Option<std::time::SystemTime>>,
+    /// `(stamp, count)` last observed for the persisted workspace topology. The count lives in
+    /// its own file and is asked for on every turn, so an unchanged file must not be re-read.
+    workspace_count_cache: std::cell::Cell<Option<(Option<std::time::SystemTime>, Option<usize>)>>,
     /// When the settings file was last stat'ed for the output scale. A pointer-moving compositor
     /// dispatches many times per second; without this bound each turn issued a `stat`.
     scale_checked_at: std::cell::Cell<Option<Instant>>,

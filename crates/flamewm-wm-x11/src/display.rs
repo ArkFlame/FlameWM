@@ -138,7 +138,7 @@ impl DisplayPort for X11Desktop {
         // A multi-output server can have connected but disabled CRTCs. Only a
         // genuinely single RandR output may use Xephyr's CRTC=0 fallback.
         let single_randr_output = output_ids.len() == 1;
-        let mut outputs = Vec::new();
+        let mut outputs = Vec::with_capacity(output_ids.len());
         for (output, cookie) in output_ids.into_iter().zip(output_cookies) {
             let info = cookie.reply().map_err(FlameError::io)?;
             // X lists any output scanning out from a CRTC as a monitor, even when the
@@ -178,9 +178,11 @@ impl DisplayPort for X11Desktop {
             // ownership MUST NOT treat it as another active display. Xephyr's
             // single-output CRTC=0 compatibility is handled above only when
             // a reported mode exactly matches the real root resolution.
+            // One lossy decode of the connector name shared by the id and the connector.
+            let connector_name = String::from_utf8_lossy(&info.name).into_owned();
             outputs.push(OutputSnapshot {
-                id: OutputId::new(String::from_utf8_lossy(&info.name).into_owned()),
-                connector: String::from_utf8_lossy(&info.name).into_owned(),
+                id: OutputId::new(connector_name.clone()),
+                connector: connector_name,
                 edid_identity: String::new(),
                 connected: true,
                 primary: output == primary_output,

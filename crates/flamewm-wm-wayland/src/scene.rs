@@ -105,13 +105,16 @@ impl<K: Eq + Hash + Clone> PrimaryOutputs<K> {
             },
         );
         if self.homes.len() > MAX_PRIMARY_OUTPUTS {
-            let lru = self
+            // The map is past the bound, so a minimum exists; if it somehow did not, the cache
+            // simply keeps one extra entry until the next insert instead of panicking.
+            if let Some(lru) = self
                 .homes
                 .iter()
                 .min_by_key(|(_, home)| home.last_used)
                 .map(|(key, _)| key.clone())
-                .expect("a map past the bound has a home");
-            self.homes.remove(&lru);
+            {
+                self.homes.remove(&lru);
+            }
         }
         output
     }
@@ -256,7 +259,8 @@ pub(crate) fn covering_fullscreen(state: &State, output: &Output) -> Option<Wind
 /// `covering_fullscreen` without the `xwayland_occlusion::update` side effect: pure, allocation-free, and
 /// safe to call per output, per layer or inside a `RefCell` borrow. Same predicate as the walk's cover.
 pub(crate) fn fullscreen_cover_on(state: &State, output: &Output) -> Option<WindowId> {
-    let output_rect = state.output_rect_on(&output.name());
+    // The handle lookup avoids `Output::name`'s `String` clone on this per-walk path.
+    let output_rect = state.output_rect_of_handle(output);
     // One pass over the stack, topmost first, with the same visibility filter as
     // `visible_top_first_iter` (not minimised, current workspace). Reading the window it already
     // holds avoids the per-id `get` scan, which made this O(windows^2) on every pointer motion.
@@ -489,7 +493,9 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
 /// Every scene owner in front-to-back order, for painting. Pointer hit-testing uses
 /// `walk_front_to_back` instead, so it never builds this list.
 pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
-    let mut out = Vec::new();
+    // Most owners are unmanaged surfaces and managed windows; the hint saves the growth
+    // reallocations on every call.
+    let mut out = Vec::with_capacity(state.unmanaged.len() + state.model.managed().len() + 8);
     walk_front_to_back::<()>(state, |item| {
         out.push(item);
         None
@@ -563,7 +569,8 @@ pub(crate) fn fullscreen_top_on<'a>(
     // Default: only a requested fullscreen is a scanout candidate. A borderless (implied-cover)
     // placement is admitted only behind FLAMEWM_SCANOUT_BORDERLESS_COVER, when its rect equals the
     // output and no move/resize grab is active. The decision lives in scanout_overlay_veto.
-    let output_rect = state.output_rect_on(&output.name());
+    // Handle lookup: no `Output::name` allocation on the DRM paint hot path.
+    let output_rect = state.output_rect_of_handle(output);
     crate::scanout_overlay_veto::scanout_candidate(
         crate::scanout_overlay_veto::borderless_cover_opt_in(),
         window.mode,

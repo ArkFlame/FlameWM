@@ -44,9 +44,21 @@ pub(crate) fn is_own_temp(name: &std::ffi::OsStr, pid: u32) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    let suffix = format!(".{pid}.");
-    name.rsplit_once(".tmp")
-        .is_some_and(|(stem, _)| stem.contains(&suffix))
+    // Exact `<file>.<pid>.<sequence>.tmp` shape written by `temp_name`. Parsing it (instead of a
+    // substring test) never matches an unrelated file that merely has `.tmp` and the pid inside.
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((stem, sequence)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    if sequence.is_empty() || !sequence.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some((file, owner)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    !file.is_empty() && owner.parse::<u32>() == Ok(pid)
 }
 
 /// Build the single-line notice for a failed write. Pure: no printing, no IO.

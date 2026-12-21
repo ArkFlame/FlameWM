@@ -92,10 +92,12 @@ impl GpuBlur {
                     }
                     if width > 0 && height > 0 {
                         // Coverage expands to RGBA so the mask shares the RGBA texture upload.
-                        let expanded: Vec<u8> = mask
-                            .iter()
-                            .flat_map(|&coverage| [0, 0, 0, coverage])
-                            .collect();
+                        // Reserve the exact size: `flat_map(..).collect()` has no upper size hint
+                        // and would regrow the buffer several times for a large glyph mask.
+                        let mut expanded = Vec::with_capacity(mask.len() * 4);
+                        for &coverage in mask {
+                            expanded.extend_from_slice(&[0, 0, 0, coverage]);
+                        }
                         let color = color.map(|channel| f32::from(channel) / 255.0);
                         // SAFETY: forwarded from this function's contract.
                         unsafe {

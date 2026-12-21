@@ -50,7 +50,7 @@ fn convert_ids() -> Rc<Vec<String>> {
 impl ExplorerApp {
     /// Opens the "Convert to" picker for `path`, or reports why the file cannot be converted.
     pub(crate) fn open_convert_picker(&mut self, path: PathBuf) {
-        if offered_formats(&path).is_empty() {
+        if picker_labels(&path).is_empty() {
             self.model.status = "No conversions for this file".into();
             return;
         }

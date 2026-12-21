@@ -95,12 +95,13 @@ const NATIVE_SUFFIXES: &[&str] = &[
 /// Whether the native extractor can open `path`, judged by its file name.
 #[must_use]
 pub fn is_native_archive(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    NATIVE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    NATIVE_SUFFIXES.iter().any(|suffix| {
+        name.len() >= suffix.len()
+            && name
+                .get(name.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    })
 }
 
 /// Top-level names an archive writes, from its raw entry paths (the first normal component).
@@ -124,10 +125,14 @@ pub fn extract_here_destination(archive: &Path, dir: &Path, top_level: &[OsStrin
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let lower = name.to_ascii_lowercase();
     let cut = NATIVE_SUFFIXES
         .iter()
-        .filter(|suffix| lower.ends_with(*suffix))
+        .filter(|suffix| {
+            name.len() >= suffix.len()
+                && name
+                    .get(name.len() - suffix.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        })
         .map(|suffix| suffix.len())
         .max()
         .unwrap_or(0);

@@ -64,7 +64,7 @@ impl WorkspacePlanner {
         Ok(WorkspacePlan {
             kind: WorkspacePlanKind::Activate,
             expected_revision: snapshot.revision,
-            new_revision: snapshot.revision + 1,
+            new_revision: snapshot.revision.saturating_add(1),
             old_count: snapshot.count,
             new_count: snapshot.count,
             requested_index: index,
@@ -105,7 +105,7 @@ impl WorkspacePlanner {
         let plan = WorkspacePlan {
             kind: WorkspacePlanKind::Insert,
             expected_revision: snapshot.revision,
-            new_revision: snapshot.revision + 1,
+            new_revision: snapshot.revision.saturating_add(1),
             old_count: snapshot.count,
             new_count,
             requested_index: insert_index,
@@ -139,16 +139,20 @@ impl WorkspacePlanner {
 
         let mut names = normalized_names(snapshot);
         names.remove(index);
+        // Read the mapping before it moves into the plan: cloning the whole vector only to
+        // index two entries was the largest allocation in this planner.
+        let new_active = old_to_new[snapshot.active_index];
+        let new_last = snapshot.last_index.map(|old| old_to_new[old]);
         let plan = WorkspacePlan {
             kind: WorkspacePlanKind::Remove,
             expected_revision: snapshot.revision,
-            new_revision: snapshot.revision + 1,
+            new_revision: snapshot.revision.saturating_add(1),
             old_count: snapshot.count,
             new_count,
             requested_index: index,
-            old_to_new: old_to_new.clone(),
-            new_active: old_to_new[snapshot.active_index],
-            new_last: snapshot.last_index.map(|old| old_to_new[old]),
+            old_to_new,
+            new_active,
+            new_last,
             new_names: names,
         };
         plan.validate()?;

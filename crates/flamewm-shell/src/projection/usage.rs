@@ -54,6 +54,11 @@ pub fn project_usage(
     snapshots: &[ProviderSnapshot],
     now: i64,
 ) -> Result<(), String> {
+    use std::fmt::Write as _;
+    // One id and one value buffer for the whole row loop: the fixed per-provider node ids and
+    // the percent text are rewritten in place instead of allocating a String per node.
+    let mut id = String::with_capacity(32);
+    let mut number = String::new();
     let mut any_shown = false;
     for provider in UsageProvider::ALL {
         let slug = slug(provider);
@@ -62,25 +67,37 @@ pub fn project_usage(
             .find(|snapshot| snapshot.provider == provider)
             .map(|snapshot| &snapshot.state);
         let shown = matches!(state, Some(s) if !matches!(s, ProviderState::NotConfigured));
-        document.visible(&format!("usage-row-{slug}"), shown)?;
+        id.clear();
+        let _ = write!(id, "usage-row-{slug}");
+        document.visible(&id, shown)?;
         any_shown |= shown;
         let (percent, caption) = row_values(state, now);
         let value = percent.unwrap_or(0.0);
-        document.text(
-            &format!("usage-{slug}-percent"),
-            percent.map_or_else(|| "--".to_owned(), |p| format!("{p:.0}%")),
-        )?;
+        id.clear();
+        let _ = write!(id, "usage-{slug}-percent");
+        number.clear();
+        match percent {
+            Some(p) => {
+                let _ = write!(number, "{p:.0}%");
+            }
+            None => number.push_str("--"),
+        }
+        document.text_ref(&id, &number)?;
+        id.clear();
+        let _ = write!(id, "usage-{slug}-fill");
         document.size(
-            &format!("usage-{slug}-fill"),
+            &id,
             USAGE_TRACK_WIDTH * (value as f32) / 100.0,
             USAGE_FILL_HEIGHT,
         )?;
-        document.attribute(
-            &format!("usage-{slug}-track"),
-            "aria-valuenow",
-            &format!("{value:.0}"),
-        )?;
-        document.text(&format!("usage-{slug}-reset"), caption)?;
+        id.clear();
+        let _ = write!(id, "usage-{slug}-track");
+        number.clear();
+        let _ = write!(number, "{value:.0}");
+        document.attribute(&id, "aria-valuenow", &number)?;
+        id.clear();
+        let _ = write!(id, "usage-{slug}-reset");
+        document.text(&id, caption)?;
     }
     let updated = snapshots.iter().filter_map(|s| s.updated_at).max();
     let line = match updated.and_then(|t| Local.timestamp_opt(t, 0).single()) {

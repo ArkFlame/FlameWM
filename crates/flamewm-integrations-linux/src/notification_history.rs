@@ -276,17 +276,27 @@ impl NotificationHistory {
     #[must_use]
     pub fn groups(&self) -> Vec<HistoryGroup> {
         let mut groups: Vec<HistoryGroup> = Vec::new();
+        // Maps an application name to its group position, so grouping is one pass instead of
+        // rescanning every earlier group per entry.
+        let mut positions: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for entry in self.entries.iter().rev() {
             let app = entry.view.app_name.as_str();
-            if let Some(group) = groups.iter_mut().find(|group| group.app_name == app) {
-                group.entries.push(entry.seq);
-            } else {
-                groups.push(HistoryGroup {
-                    app_name: app.to_owned(),
-                    newest_seq: entry.seq,
-                    entries: vec![entry.seq],
-                    muted: self.muted_apps.contains(app),
-                });
+            match positions.get(app).copied() {
+                Some(position) => {
+                    if let Some(group) = groups.get_mut(position) {
+                        group.entries.push(entry.seq);
+                    }
+                }
+                None => {
+                    positions.insert(app, groups.len());
+                    groups.push(HistoryGroup {
+                        app_name: app.to_owned(),
+                        newest_seq: entry.seq,
+                        entries: vec![entry.seq],
+                        muted: self.muted_apps.contains(app),
+                    });
+                }
             }
         }
         groups
@@ -326,7 +336,7 @@ impl NotificationHistory {
         out.push_str(if self.dnd { "dnd\t1\n" } else { "dnd\t0\n" });
         for app in &self.muted_apps {
             out.push_str("mute\t");
-            out.push_str(&escape(app, MAX_PERSISTED_MUTE_CHARS));
+            push_escaped(&mut out, app, MAX_PERSISTED_MUTE_CHARS);
             out.push('\n');
         }
         for entry in &self.entries {
@@ -361,8 +371,17 @@ impl NotificationHistory {
         let mut dropped = false;
         let mut entry_lines = 0;
         for line in lines {
-            let fields: Vec<&str> = line.splitn(8, '\t').collect();
-            match fields.as_slice() {
+            // Stack buffer instead of a heap `Vec` for every line of a file that can hold
+            // thousands of them. `splitn(8, ..)` yields at most eight fields.
+            let mut fields = [""; 8];
+            let mut count = 0;
+            for field in line.splitn(8, '\t') {
+                if let Some(slot) = fields.get_mut(count) {
+                    *slot = field;
+                    count += 1;
+                }
+            }
+            match &fields[..count] {
                 ["dnd", value] => history.dnd = *value == "1",
                 ["mute", app] => {
                     let app_name = unescape(app);
@@ -689,15 +708,14 @@ fn run_writer(slot: &LatestSlot<String>, path: &Path, retry: Duration) {
 }
 
 fn push_entry_line(out: &mut String, entry: &HistoryEntry) {
+    use std::fmt::Write as _;
     out.push_str("entry\t");
-    out.push_str(&entry.seq.to_string());
-    out.push('\t');
-    out.push_str(&entry.received_at_ms.to_string());
-    out.push('\t');
+    // Writing into `out` directly avoids a temporary `String` per number.
+    let _ = write!(out, "{}\t{}\t", entry.seq, entry.received_at_ms);
     out.push_str(urgency_code(entry.view.urgency));
     for field in [&entry.view.app_name, &entry.view.summary, &entry.view.body] {
         out.push('\t');
-        out.push_str(&escape(field, MAX_PERSISTED_TEXT_CHARS));
+        push_escaped(out, field, MAX_PERSISTED_TEXT_CHARS);
     }
     out.push('\n');
 }
@@ -720,7 +738,7 @@ fn parse_urgency(code: &str) -> Option<NotificationUrgency> {
 }
 
 /// Truncates `value` in place to at most `MAX_PERSISTED_TEXT_CHARS` characters, on a character
-/// boundary. This is the same prefix [`escape`] persists, so the retained field and the counted
+/// boundary. This is the same prefix [`push_escaped`] persists, so the retained field and the counted
 /// persisted bytes match exactly (escaping is applied to the same characters either way).
 fn truncate_persisted(value: &mut String) {
     if let Some((end, _)) = value.char_indices().nth(MAX_PERSISTED_TEXT_CHARS) {
@@ -728,8 +746,8 @@ fn truncate_persisted(value: &mut String) {
     }
 }
 
-fn escape(value: &str, cap: usize) -> String {
-    let mut out = String::new();
+/// Appends `value` escaped and capped into `out`, without an intermediate `String`.
+fn push_escaped(out: &mut String, value: &str, cap: usize) {
     for ch in value.chars().take(cap) {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -739,7 +757,6 @@ fn escape(value: &str, cap: usize) -> String {
             other => out.push(other),
         }
     }
-    out
 }
 
 fn unescape(value: &str) -> String {

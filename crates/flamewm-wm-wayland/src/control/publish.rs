@@ -110,13 +110,28 @@ impl Service {
         // generation the cache last matched is current, the window scan is skipped entirely: a quiet
         // turn costs one counter read instead of a pass over every window.
         let generation = self.mirror_generation.get();
-        if self.published_windows_generation.get() != Some(generation) && self.publish_windows() {
-            self.published_windows_generation.set(Some(generation));
+        // The panels snapshot is reconciled once per turn, after both publishes: each of them used
+        // to refresh the window cache and emit on its own, so one turn could do that work three
+        // times. A moved window or workspace list needs the refresh; anything else only needs the
+        // cheap key check (a Panels.SetEdge/SetSize/Pin moves that snapshot alone).
+        let mut panels_moved = false;
+        if self.published_windows_generation.get() != Some(generation) {
+            match self.publish_windows() {
+                Some(sent) => {
+                    panels_moved = true;
+                    if sent {
+                        self.published_windows_generation.set(Some(generation));
+                    }
+                }
+                None => {}
+            }
         }
-        self.publish_workspaces();
-        // Cheap per-turn check: a Panels.SetEdge/SetSize/Pin changes only the panels snapshot. The
-        // revision and the lock are read first, so a quiet turn skips the snapshot copy entirely.
-        self.publish_panels_if_moved();
+        panels_moved |= self.publish_workspaces();
+        if panels_moved {
+            self.publish_panels();
+        } else {
+            self.publish_panels_if_moved();
+        }
     }
 
     /// Re-emits `ResourceStatus` when the runner stored a new verdict. `after_dispatch` runs on every
@@ -144,27 +159,34 @@ impl Service {
         }
     }
 
-    /// Announces the windows when the bus view of them moved. Returns `true` when the cache matches
-    /// the mirror afterwards, and `false` when a failed send restored the previous cache.
-    fn publish_windows(&self) -> bool {
+    /// Announces the windows when the bus view of them moved.
+    ///
+    /// `None` when nothing moved; otherwise `Some(sent)`, where `sent` is `true` when the cache
+    /// matches the mirror afterwards and `false` when a failed send restored the previous cache.
+    fn publish_windows(&self) -> Option<bool> {
         // Compare through the mirror first: cloning every window snapshot on each quiet turn was
         // pure allocation, and the published copy is only needed once a change is known.
         // While the session is locked the bus sees blank titles and app ids; the comparison is
         // against that same redacted view, so unlock is one change that resends the real names.
         let locked = self.mirror.borrow().session_locked;
-        // Unlocked, compare without cloning: the copy only exists once a locked view is compared.
-        let changed = {
-            let mirror = self.mirror.borrow();
-            if locked {
-                *self.published.borrow() != windows_for_bus(&mirror.windows, true)
-            } else {
-                *self.published.borrow() != mirror.windows
+        // Build the bus view at most once per change. Unlocked, compare without cloning: the copy
+        // only exists once a change is known. Locked, the redacted view is both the comparison
+        // value and the payload, so it is built once instead of twice.
+        let windows = if locked {
+            let redacted = windows_for_bus(&self.mirror.borrow().windows, true);
+            if *self.published.borrow() == redacted {
+                return None;
             }
+            redacted
+        } else {
+            {
+                let mirror = self.mirror.borrow();
+                if *self.published.borrow() == mirror.windows {
+                    return None;
+                }
+            }
+            self.mirror.borrow().windows.clone()
         };
-        if !changed {
-            return true;
-        }
-        let windows = windows_for_bus(&self.mirror.borrow().windows, locked);
         let revision = windows
             .iter()
             .map(|window| window.state_generation)
@@ -184,8 +206,7 @@ impl Service {
             }
         };
         restore_on_error(&self.published, before, sent);
-        self.publish_panels();
-        sent
+        Some(sent)
     }
 
     /// Announces the workspace topology/active pair the way the X11 runtime does.
@@ -193,12 +214,13 @@ impl Service {
     /// Without this the pager keeps the snapshot it read at bootstrap: clicking a workspace queues a
     /// switch, the compositor switches, and no client is ever told, so the click looks like a no-op.
     /// `last_index` is `None` because the compositor has no "previous workspace" source of its own.
-    pub(super) fn publish_workspaces(&self) {
+    /// Returns whether the snapshot moved (so the caller reconciles the panels once).
+    pub(super) fn publish_workspaces(&self) -> bool {
         // Every workspace field is derived from the mirror, so a cache that matched this generation
         // needs no occupancy pass (one `Vec` per turn) and no field comparison.
         let generation = self.mirror_generation.get();
         if self.published_workspaces_generation.get() == Some(generation) {
-            return;
+            return false;
         }
         let (revision, count, active_index, occupancy) = {
             let mirror = self.mirror.borrow();
@@ -224,7 +246,7 @@ impl Service {
             });
         if unchanged {
             self.published_workspaces_generation.set(Some(generation));
-            return;
+            return false;
         }
         let snapshot = WorkspaceSnapshot {
             revision,
@@ -234,8 +256,12 @@ impl Service {
             names: (1..=count).map(|index| index.to_string()).collect(),
             occupancy,
         };
-        let before = self.published_workspaces.borrow().clone();
-        *self.published_workspaces.borrow_mut() = Some(snapshot.clone());
+        // Move the previous snapshot out instead of deep-cloning it: it is only needed to
+        // restore the cache when a signal fails.
+        let before = {
+            let mut slot = self.published_workspaces.borrow_mut();
+            std::mem::replace(&mut *slot, Some(snapshot.clone()))
+        };
         // Move the snapshot into its signal instead of cloning it a second time: the published
         // copy above is the only duplicate the comparison needs.
         let mut sent = true;
@@ -257,8 +283,9 @@ impl Service {
         if sent {
             self.published_workspaces_generation.set(Some(generation));
         }
-        // The task strip shows the active workspace's windows, so it moves with the pager.
-        self.publish_panels();
+        // The task strip shows the active workspace's windows, so it moves with the pager; the
+        // caller reconciles the panels once for this turn.
+        true
     }
 
     /// The taskbar task strip is reconciled from the platform window cache. The X11 runtime refreshes

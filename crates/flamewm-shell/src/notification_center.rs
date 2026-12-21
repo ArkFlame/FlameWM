@@ -39,6 +39,15 @@ pub fn is_secondary_dismiss(action: &str, button: u32) -> bool {
             == flamewm_ui_x11::PointerButton::Secondary
 }
 
+/// True when a release on the bell opens the centre. Only non-secondary buttons do: a secondary
+/// release belongs to the tray context menu (the shared "Disable icon" row).
+#[must_use]
+pub fn opens_center_on_release(action: &str, button: u32) -> bool {
+    action == OPEN_ACTION
+        && flamewm_ui_x11::PointerButton::from_raw_x(button)
+            != flamewm_ui_x11::PointerButton::Secondary
+}
+
 /// Body action of a toast card; a primary release invokes `default` or dismisses.
 pub const DISMISS_ACTION: &str = "notification.dismiss";
 
@@ -669,10 +678,11 @@ pub enum KeyAction {
 /// Delete dismisses the focused row, Ctrl+Shift+Delete clears all, and Enter invokes `default`.
 #[must_use]
 pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Option<KeyAction> {
-    if let Some(next) = crate::focus_keys::list_focus_after(payload, focus, item_count(view)) {
+    let count = item_count(view);
+    if let Some(next) = crate::focus_keys::list_focus_after(payload, focus, count) {
         return Some(KeyAction::Focus(next));
     }
-    if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, item_count(view)) {
+    if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, count) {
         return Some(KeyAction::Focus(next));
     }
     let (modifiers, key) = crate::launcher::parse_typed_key(payload)?;
@@ -685,7 +695,7 @@ pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Opt
     if key == "Delete" && !modifiers.is_empty() {
         return None;
     }
-    let index = focus.filter(|index| *index < item_count(view))?;
+    let index = focus.filter(|index| *index < count)?;
     let (group, item) = item_at(view, index)?;
     match key {
         "Delete" => Some(KeyAction::Dismiss { group, item }),
@@ -773,6 +783,14 @@ mod tests {
         assert!(!is_secondary_dismiss(DISMISS_ACTION, 2));
         assert!(!is_secondary_dismiss("notification.action.1", 3));
         assert!(!is_secondary_dismiss(OPEN_ACTION, 3));
+    }
+
+    #[test]
+    fn bell_release_opens_the_centre_except_on_secondary() {
+        assert!(opens_center_on_release(OPEN_ACTION, 1));
+        assert!(opens_center_on_release(OPEN_ACTION, 0));
+        assert!(!opens_center_on_release(OPEN_ACTION, 3));
+        assert!(!opens_center_on_release(DISMISS_ACTION, 1));
     }
 
     #[test]

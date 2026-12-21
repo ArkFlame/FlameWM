@@ -379,7 +379,7 @@ impl NotificationProvider {
         let flags = session_name_request_policy().flags();
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append2(NOTIFICATIONS_SERVICE.to_owned(), flags);
+            .append2(NOTIFICATIONS_SERVICE, flags);
         let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable(
@@ -416,7 +416,7 @@ impl NotificationProvider {
     fn add_match(&self, rule: &str) -> FlameResult<()> {
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append1(rule.to_owned());
+            .append1(rule);
         let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable("cannot watch D-Bus owner changes"));
@@ -434,7 +434,7 @@ impl NotificationProvider {
         }
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "ReleaseName")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append1(NOTIFICATIONS_SERVICE.to_owned());
+            .append1(NOTIFICATIONS_SERVICE);
         let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable(

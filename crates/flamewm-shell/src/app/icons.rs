@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn icon_geometry_slot_ids_match_the_shared_slot_table() {
         let ids = crate::projection::PanelView::TASK_SLOT_IDS;
-        assert_eq!(ids.len(), 8);
+        assert_eq!(ids.len(), crate::async_projection::TASK_SLOT_COUNT);
         for (index, id) in ids.iter().enumerate() {
             assert_eq!(*id, format!("task-slot-{}", index + 1));
         }

@@ -65,6 +65,23 @@ pub fn plan_sweep(
     session_token: u64,
 ) -> SweepPlan {
     let same_boot = !boot_id.is_empty() && journal_boot == Some(boot_id);
+    // Index both inputs once: scanning them per lease made the sweep quadratic.
+    let live_tokens: std::collections::BTreeSet<u64> =
+        live_session_tokens.iter().copied().collect();
+    let mut observed_by_unit: std::collections::BTreeMap<&UnitId, Option<&UnitObservation>> =
+        std::collections::BTreeMap::new();
+    for entry in observed {
+        match observed_by_unit.entry(&entry.unit) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(Some(entry));
+            }
+            // More than one observation for a unit is ambiguous, exactly as the former
+            // `matches.next().is_some()` check treated it.
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                slot.insert(None);
+            }
+        }
+    }
     let decisions = resource_lease::reconcile_stale(table, &[], &[], 0)
         .into_iter()
         .map(|action| {
@@ -75,15 +92,14 @@ pub fn plan_sweep(
             };
             if !same_boot
                 || lease.session_token != session_token
-                || live_session_tokens.contains(&lease.session_token)
+                || live_tokens.contains(&lease.session_token)
             {
                 return SweepDecision::Retain(lease);
             }
-            let mut matches = observed.iter().filter(|entry| entry.unit == lease.unit);
-            let Some(observation) = matches.next() else {
+            let Some(observation) = observed_by_unit.get(&lease.unit).copied().flatten() else {
                 return SweepDecision::Retain(lease);
             };
-            if matches.next().is_some() || observation.boot_id != boot_id {
+            if observation.boot_id != boot_id {
                 return SweepDecision::Retain(lease);
             }
             match &observation.state {

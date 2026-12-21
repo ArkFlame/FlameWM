@@ -14,6 +14,9 @@ use crate::view::{Row, Run};
 #[derive(Clone, Copy, Default)]
 struct SlotState {
     /// False until the node has been written, so the first write sets every property.
+    written: bool,
+    /// Whether the node is shown. A hidden node keeps its written properties, so showing it again writes only what
+    /// changed since it was hidden.
     visible: bool,
     pos: (f32, f32),
     size: (f32, f32),
@@ -87,20 +90,30 @@ fn prev_slot_eq(prev: &[Run], slots: usize, slot: usize, expected: &Run) -> bool
         && head.bg == expected.bg
         && head.bold == expected.bold
         && expected.shape.is_none()
-        && {
-            // Compare the concatenated tail text against the merged run without allocating it.
-            let mut rest = expected.text.as_str();
-            prev[slots - 1..]
-                .iter()
-                .all(|run| match rest.strip_prefix(run.text.as_str()) {
-                    Some(next) => {
-                        rest = next;
-                        true
-                    }
-                    None => false,
-                })
-                && rest.is_empty()
-        }
+        && tail_text_eq(&prev[slots - 1..], &expected.text)
+}
+
+/// Whether slot `slot` of `prev` shows the same text as `expected` under the same tail merge as [`fit`]. Geometry and
+/// style are ignored, so a colour-only change leaves the node's text untouched.
+fn prev_slot_text_eq(prev: &[Run], slots: usize, slot: usize, expected: &Run) -> bool {
+    if prev.len() <= slots || slot + 1 < slots {
+        return prev.get(slot).is_some_and(|run| run.text == expected.text);
+    }
+    tail_text_eq(&prev[slots - 1..], &expected.text)
+}
+
+/// Whether the runs' texts, concatenated in order, spell `text`. Compares without allocating the joined string.
+fn tail_text_eq(runs: &[Run], text: &str) -> bool {
+    let mut rest = text;
+    runs.iter()
+        .all(|run| match rest.strip_prefix(run.text.as_str()) {
+            Some(next) => {
+                rest = next;
+                true
+            }
+            None => false,
+        })
+        && rest.is_empty()
 }
 
 impl App {
@@ -112,36 +125,8 @@ impl App {
         let frame = self.frame();
         let pool = self.pool();
         let cell = (self.cell_w, self.cell_h);
-        let ui = &mut self.ui;
         let layout = (self.cols, self.grid_rows, cell);
-        let full_projection = ui.full_projection
-            || ui.rows.len() != pool.rows
-            || ui.slots.len() != pool.rows * pool.runs
-            || ui.layout != Some(layout);
-        let mut dirty_rows = std::mem::take(&mut ui.dirty_rows);
-        dirty_rows.clear();
-        if full_projection {
-            dirty_rows.extend(0..pool.rows);
-        } else {
-            for (index, previous) in ui.rows.iter().enumerate().take(pool.rows) {
-                let changed = match (previous.as_ref(), frame.get(index)) {
-                    (Some(previous), Some(row)) => {
-                        !Arc::ptr_eq(previous, row) && previous[..] != row[..]
-                    }
-                    (Some(previous), None) => !previous.is_empty(),
-                    (None, _) => true,
-                };
-                if changed {
-                    dirty_rows.push(index);
-                }
-            }
-        }
-        let written = ui.project_dirty_rows(doc, pool, cell, &frame, &dirty_rows);
-        ui.dirty_rows = dirty_rows;
-        if written.is_ok() {
-            ui.full_projection = false;
-            ui.layout = Some(layout);
-        }
+        let written = self.ui.project_frame(doc, pool, cell, layout, &frame);
         // Give the row buffer back: the next frame clears and refills it instead of allocating a new one.
         self.frame_rows = frame;
         written
@@ -197,9 +182,53 @@ struct RunWrite<'a> {
     id: &'a str,
     run: &'a Run,
     row: usize,
+    /// The node already shows `run.text`, so the text write is skipped.
+    text_same: bool,
 }
 
 impl UiCache {
+    /// Writes one frame, touching only the rows whose handle or contents changed since the last call. A row with the
+    /// same allocation costs one pointer compare; a frame with no changed row writes nothing. `layout` is the grid
+    /// size and cell geometry, and a change to it reprojects every row.
+    pub fn project_frame(
+        &mut self,
+        doc: &mut impl UiDocumentAccess,
+        pool: Pool,
+        cell: (f32, f32),
+        layout: (usize, usize, (f32, f32)),
+        frame: &[Row],
+    ) -> Result<(), String> {
+        let full_projection = self.full_projection
+            || self.rows.len() != pool.rows
+            || self.slots.len() != pool.rows * pool.runs
+            || self.layout != Some(layout);
+        let mut dirty_rows = std::mem::take(&mut self.dirty_rows);
+        dirty_rows.clear();
+        if full_projection {
+            dirty_rows.extend(0..pool.rows);
+        } else {
+            for (index, previous) in self.rows.iter().enumerate().take(pool.rows) {
+                let changed = match (previous.as_ref(), frame.get(index)) {
+                    (Some(previous), Some(row)) => {
+                        !Arc::ptr_eq(previous, row) && previous[..] != row[..]
+                    }
+                    (Some(previous), None) => !previous.is_empty(),
+                    (None, _) => true,
+                };
+                if changed {
+                    dirty_rows.push(index);
+                }
+            }
+        }
+        let written = self.project_dirty_rows(doc, pool, cell, frame, &dirty_rows);
+        self.dirty_rows = dirty_rows;
+        if written.is_ok() {
+            self.full_projection = false;
+            self.layout = Some(layout);
+        }
+        written
+    }
+
     /// Writes every pooled row; retained for direct projection callers.
     pub fn project_rows(
         &mut self,
@@ -292,30 +321,44 @@ impl UiCache {
             return Ok(());
         }
         let fitted = fit(runs, pool.runs);
-        // `None` (never written) must write every slot, including the hidden ones.
+        // `None` (never written) must write every slot, including the hidden ones. A row that was written
+        // before only ever showed slots up to its previous or new run count; slots past both are already hidden,
+        // so a rebuilt row with a few runs does not scan the whole pool.
         let prev_runs = previous.as_deref();
+        let slot_count = match prev_runs {
+            Some(prev) => prev.len().max(fitted.len()).min(pool.runs),
+            None => pool.runs,
+        };
         // One id buffer per row: a row formats an id per slot, not an allocation per slot.
         let mut id = String::new();
         let base = row * pool.runs;
-        for slot in 0..pool.runs {
+        for slot in 0..slot_count {
             // Compare against the previous row under the same merge, without allocating its fitted form.
             if prev_runs.is_some_and(|prev| slot_matches(prev, &fitted, pool.runs, slot)) {
                 continue;
             }
             run_id_into(&mut id, row, slot);
             if let Some(run) = fitted.get(slot) {
+                // The node already shows this text when the previous row showed it in this slot and the node is shown.
+                let text_same = self.slots[base + slot].visible
+                    && prev_runs.is_some_and(|prev| prev_slot_text_eq(prev, pool.runs, slot, run));
                 Self::write_run(
                     doc,
                     cell,
                     font_size,
-                    RunWrite { id: &id, run, row },
+                    RunWrite {
+                        id: &id,
+                        run,
+                        row,
+                        text_same,
+                    },
                     &mut self.text,
                     &mut self.slots[base + slot],
                 )?;
             } else {
                 doc.visible(&id, false)?;
-                // Forget the written attributes, so showing this node again sets all of them.
-                self.slots[base + slot] = SlotState::default();
+                // The node keeps its written properties, so showing it again writes only what changed.
+                self.slots[base + slot].visible = false;
             }
         }
         self.rows[row] = Some(runs.clone());
@@ -330,20 +373,27 @@ impl UiCache {
         text: &mut String,
         state: &mut SlotState,
     ) -> Result<(), String> {
-        let RunWrite { id, run, row } = target;
-        // nowrap collapses ASCII spaces, so cells are written as no-break spaces to keep their width.
-        text.clear();
-        if run.text.as_bytes().contains(&b' ') {
-            text.extend(
-                run.text
-                    .chars()
-                    .map(|c| if c == ' ' { '\u{a0}' } else { c }),
-            );
-        } else {
-            // No space to convert: copy the bytes instead of decoding and re-encoding every character.
-            text.push_str(&run.text);
+        let RunWrite {
+            id,
+            run,
+            row,
+            text_same,
+        } = target;
+        if !text_same {
+            // nowrap collapses ASCII spaces, so cells are written as no-break spaces to keep their width.
+            text.clear();
+            if run.text.as_bytes().contains(&b' ') {
+                text.extend(
+                    run.text
+                        .chars()
+                        .map(|c| if c == ' ' { '\u{a0}' } else { c }),
+                );
+            } else {
+                // No space to convert: copy the bytes instead of decoding and re-encoding every character.
+                text.push_str(&run.text);
+            }
+            doc.text_ref(id, text)?;
         }
-        doc.text_ref(id, text)?;
         let (cell_w, cell_h) = cell;
         let (x, y, w, h) = match run.shape {
             Some(arm) => (
@@ -360,8 +410,8 @@ impl UiCache {
             ),
         };
         let weight = if run.bold { 700 } else { 400 };
-        // A node that was never written (or was hidden) needs every property.
-        if !state.visible {
+        // A node that was never written needs every property.
+        if !state.written {
             doc.position(id, x, y)?;
             doc.size(id, w, h)?;
             // Lazy font-size: only the nodes actually shown carry their own override. Hidden pool slots,
@@ -374,6 +424,7 @@ impl UiCache {
             }
             doc.font_weight(id, weight)?;
             *state = SlotState {
+                written: true,
                 visible: true,
                 pos: (x, y),
                 size: (w, h),
@@ -382,6 +433,11 @@ impl UiCache {
                 bold: run.bold,
             };
             return doc.visible(id, true);
+        }
+        // A hidden node keeps the properties it was last written with, so only its visibility is set here.
+        if !state.visible {
+            doc.visible(id, true)?;
+            state.visible = true;
         }
         // A counter ticking or a log line scrolling keeps the box and style, so only the text above is written.
         if state.pos != (x, y) {
@@ -510,17 +566,74 @@ mod bench {
     use crate::themes::builtin_themes;
     use crate::view::{GridOptions, RunCache};
 
-    /// Counts every document setter call; `texts` counts node text writes (projected run nodes).
+    /// Counts every document setter call; `texts` counts node text writes (projected run nodes). The `*_by_id`
+    /// maps keep the last value written per node, so a test can check what the document shows (a shadow document).
     #[derive(Default)]
     struct Recorder {
         calls: usize,
         texts: usize,
+        text_by_id: std::collections::HashMap<String, String>,
+        visible_by_id: std::collections::HashMap<String, bool>,
+        pos_by_id: std::collections::HashMap<String, (f32, f32)>,
+        fg_by_id: std::collections::HashMap<String, UiColor>,
+    }
+
+    impl Recorder {
+        /// Zeroes the call counters before one frame, keeping the shadow state.
+        fn reset_counts(&mut self) {
+            self.calls = 0;
+            self.texts = 0;
+        }
+
+        /// Checks that the shadow document shows exactly `frame` (up to the pool's slots): every run is a visible node
+        /// with its text, column and colour, and every other slot of the pool is hidden.
+        fn assert_shows(&self, frame: &[Row], pool: Pool, cell: (f32, f32)) {
+            let mut id = String::new();
+            for row in 0..pool.rows {
+                let fitted = frame
+                    .get(row)
+                    .map_or(Cow::Owned(Vec::new()), |runs| fit(runs, pool.runs));
+                for slot in 0..pool.runs {
+                    run_id_into(&mut id, row, slot);
+                    let shown = self.visible_by_id.get(&id).copied().unwrap_or(false);
+                    match fitted.get(slot) {
+                        Some(run) => {
+                            assert!(shown, "row {row} slot {slot} must be visible");
+                            let expected: String = run
+                                .text
+                                .chars()
+                                .map(|c| if c == ' ' { '\u{a0}' } else { c })
+                                .collect();
+                            assert_eq!(
+                                self.text_by_id.get(&id),
+                                Some(&expected),
+                                "row {row} slot {slot} text"
+                            );
+                            assert_eq!(
+                                self.pos_by_id.get(&id).copied(),
+                                Some((run.col as f32 * cell.0, row as f32 * cell.1)),
+                                "row {row} slot {slot} position"
+                            );
+                            assert_eq!(
+                                self.fg_by_id.get(&id).copied(),
+                                Some(UiColor::from_rgb(run.fg, 255)),
+                                "row {row} slot {slot} colour"
+                            );
+                        }
+                        None => {
+                            assert!(!shown, "row {row} slot {slot} must be hidden (stale cell)")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     impl UiDocumentAccess for Recorder {
-        fn text(&mut self, _: &str, _: String) -> Result<(), String> {
+        fn text(&mut self, id: &str, text: String) -> Result<(), String> {
             self.calls += 1;
             self.texts += 1;
+            self.text_by_id.insert(id.to_owned(), text);
             Ok(())
         }
         fn image_rgb8(&mut self, _: &str, _: RuntimeImage) -> Result<(), String> {
@@ -531,16 +644,18 @@ mod bench {
             self.calls += 1;
             Ok(())
         }
-        fn visible(&mut self, _: &str, _: bool) -> Result<(), String> {
+        fn visible(&mut self, id: &str, visible: bool) -> Result<(), String> {
             self.calls += 1;
+            self.visible_by_id.insert(id.to_owned(), visible);
             Ok(())
         }
         fn toggle(&mut self, _: &str, _: &str, _: bool) -> Result<(), String> {
             self.calls += 1;
             Ok(())
         }
-        fn position(&mut self, _: &str, _: f32, _: f32) -> Result<(), String> {
+        fn position(&mut self, id: &str, x: f32, y: f32) -> Result<(), String> {
             self.calls += 1;
+            self.pos_by_id.insert(id.to_owned(), (x, y));
             Ok(())
         }
         fn size(&mut self, _: &str, _: f32, _: f32) -> Result<(), String> {
@@ -555,8 +670,9 @@ mod bench {
             self.calls += 1;
             Ok(())
         }
-        fn foreground(&mut self, _: &str, _: UiColor) -> Result<(), String> {
+        fn foreground(&mut self, id: &str, color: UiColor) -> Result<(), String> {
             self.calls += 1;
+            self.fg_by_id.insert(id.to_owned(), color);
             Ok(())
         }
         fn background_clear(&mut self, _: &str) -> Result<(), String> {
@@ -642,6 +758,223 @@ mod bench {
         ui.project_rows(&mut doc, crate::pool::TIERS[2], (8.0, 16.0), &rows)
             .expect("project");
         assert_eq!(doc.texts, 1, "one edited run projects one text node");
+    }
+
+    const WRITE_POOL: Pool = crate::pool::TIERS[1];
+    const WRITE_CELL: (f32, f32) = (8.0, 16.0);
+
+    /// A screen with its run cache and projected document, driven the way `App::project` drives them.
+    struct Harness {
+        palette: crate::themes::Palette,
+        options: GridOptions,
+        screen: Screen,
+        parser: Parser,
+        cache: RunCache,
+        ui: UiCache,
+        doc: Recorder,
+        /// The frame rows of the last `frame` call, for checking what the document shows.
+        last: Vec<Row>,
+    }
+
+    impl Harness {
+        fn new(cols: usize, rows: usize) -> Self {
+            Self {
+                palette: builtin_themes()[0].palette.clone(),
+                options: GridOptions {
+                    view_offset: 0,
+                    selection: None,
+                    cursor: false,
+                    cursor_shape: CursorShape::Block,
+                },
+                screen: Screen::new(cols, rows, 1000),
+                parser: Parser::new(),
+                cache: RunCache::default(),
+                ui: UiCache::default(),
+                doc: Recorder::default(),
+                last: Vec::new(),
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            self.parser.advance(bytes, &mut self.screen);
+        }
+
+        /// Writes every row's static text, so each row is one run.
+        fn fill_rows(&mut self) {
+            let mut bytes = Vec::new();
+            for row in 1..=self.screen.rows() {
+                bytes.extend(format!("\x1b[{row};1Hstatic line {row:02} with some text").bytes());
+            }
+            self.feed(&bytes);
+        }
+
+        /// Projects the current screen as one frame. Returns the rows written, i.e. the changed rows.
+        fn frame(&mut self) -> usize {
+            self.doc.reset_counts();
+            self.last = self
+                .cache
+                .update(&mut self.screen, &self.palette, &self.options)
+                .to_vec();
+            let layout = (self.screen.cols(), self.screen.rows(), WRITE_CELL);
+            self.ui
+                .project_frame(&mut self.doc, WRITE_POOL, WRITE_CELL, layout, &self.last)
+                .expect("project");
+            self.ui.dirty_rows.len()
+        }
+
+        /// The shadow document shows exactly the last frame: no stale text, position, colour or visibility.
+        fn check(&self) {
+            self.doc.assert_shows(&self.last, WRITE_POOL, WRITE_CELL);
+        }
+    }
+
+    /// A TUI spinner rewriting one cell of the bottom-left corner of a static 120x40 screen: one row projected and one
+    /// text write per tick, nothing else.
+    #[test]
+    fn spinner_cell_writes_one_text_node_per_tick() {
+        let mut h = Harness::new(120, 40);
+        h.fill_rows();
+        h.frame();
+        h.check();
+        const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
+        for tick in 0..100 {
+            let glyph = SPINNER[tick % 4];
+            h.feed(format!("\x1b[40;1H{glyph}").as_bytes());
+            assert_eq!(
+                h.frame(),
+                1,
+                "tick {tick}: only the spinner row is projected"
+            );
+            assert_eq!(
+                h.cache.rebuilt, 1,
+                "tick {tick}: only the spinner row is rebuilt"
+            );
+            assert_eq!(
+                (h.doc.calls, h.doc.texts),
+                (1, 1),
+                "tick {tick}: one text write and nothing else"
+            );
+        }
+        h.check();
+    }
+
+    /// Rewriting cells with the glyphs they already hold, and a full repaint with identical text, writes nothing.
+    #[test]
+    fn same_glyph_rewrite_writes_nothing() {
+        let mut h = Harness::new(120, 40);
+        h.fill_rows();
+        h.frame();
+        h.feed(b"\x1b[40;1Hs");
+        assert_eq!(h.frame(), 0, "a same-glyph write dirties no row");
+        assert_eq!((h.doc.calls, h.cache.rebuilt), (0, 0));
+        h.fill_rows();
+        assert_eq!(h.frame(), 0, "an identical full repaint dirties no row");
+        assert_eq!((h.doc.calls, h.cache.rebuilt), (0, 0));
+        h.check();
+    }
+
+    /// A colour pulse on one cell writes only the foreground of its run: the text and geometry stay as they are.
+    #[test]
+    fn colour_only_pulse_writes_only_the_foreground() {
+        let mut h = Harness::new(120, 40);
+        h.fill_rows();
+        h.frame();
+        // The first pulse splits row 40 into two runs; later pulses only recolour the first one.
+        h.feed(b"\x1b[40;1H\x1b[31ms\x1b[39m");
+        h.frame();
+        for tick in 0..60 {
+            let colour = 32 + tick % 5;
+            h.feed(format!("\x1b[40;1H\x1b[{colour}ms\x1b[39m").as_bytes());
+            assert_eq!(
+                h.frame(),
+                1,
+                "tick {tick}: only the pulsing row is projected"
+            );
+            assert_eq!(
+                (h.doc.calls, h.doc.texts),
+                (1, 0),
+                "tick {tick}: only the foreground is written"
+            );
+        }
+        h.check();
+    }
+
+    /// A coloured word appearing inside a row adds two runs to that row only; removing it again hides them and
+    /// restores the text of the first run.
+    #[test]
+    fn run_appearing_and_disappearing_touches_only_its_row() {
+        let mut h = Harness::new(120, 40);
+        h.fill_rows();
+        h.frame();
+        // Row 40 becomes three runs. The first run shrinks (text and size); the two new nodes need every property once.
+        h.feed(b"\x1b[40;8H\x1b[31mX\x1b[39m");
+        assert_eq!(h.frame(), 1, "only the changed row is projected");
+        assert_eq!((h.doc.calls, h.doc.texts), (18, 3));
+        h.check();
+        // Writing the original glyph back merges the runs: the two extra nodes are hidden and nothing else is written.
+        h.feed(b"\x1b[40;8Hl");
+        assert_eq!(h.frame(), 1, "only the changed row is projected");
+        assert_eq!(
+            (h.doc.calls, h.doc.texts),
+            (4, 1),
+            "text, size and two hides"
+        );
+        h.check();
+    }
+
+    /// Full clear, full-screen scroll, resize and the alternate screen each leave the document showing the screen:
+    /// every affected row is rewritten and no stale cell survives.
+    #[test]
+    fn clears_scrolls_resizes_and_alt_screen_leave_no_stale_cells() {
+        let mut h = Harness::new(120, 40);
+        h.fill_rows();
+        h.frame();
+        h.feed(b"\x1b[2J");
+        assert_eq!(h.frame(), 40, "a full clear rewrites every row");
+        h.check();
+        h.fill_rows();
+        h.frame();
+        h.feed(b"\x1b[40;1H\n");
+        assert_eq!(h.frame(), 40, "a full-screen scroll moves every row");
+        h.check();
+        h.screen.resize(100, 30);
+        h.frame();
+        h.check();
+        h.feed(b"\x1b[?1049h\x1b[1;1HALT");
+        h.frame();
+        h.check();
+        h.feed(b"\x1b[?1049l");
+        h.frame();
+        h.check();
+    }
+
+    /// Random cell writes, colours and scrolls: after every frame the shadow document equals the screen.
+    #[test]
+    fn random_edits_keep_the_shadow_document_equal_to_the_screen() {
+        let mut h = Harness::new(60, 20);
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        const WORDS: [&str; 5] = ["ab", "x", " ", "hello", "█"];
+        for step in 0..400 {
+            let mut bytes = Vec::new();
+            for _ in 0..1 + next() % 4 {
+                let (row, col) = (next() % 20 + 1, next() % 60 + 1);
+                let colour = 30 + next() % 8;
+                let word = WORDS[next() % WORDS.len()];
+                bytes.extend(format!("\x1b[{row};{col}H\x1b[{colour}m{word}\x1b[0m").bytes());
+            }
+            if step % 37 == 0 {
+                bytes.extend(b"\x1b[20;1H\n");
+            }
+            h.feed(&bytes);
+            h.frame();
+            h.check();
+        }
     }
 
     /// Stage timing breakdown of the terminal pipeline, best of 5 per stage. Not a pass/fail check:

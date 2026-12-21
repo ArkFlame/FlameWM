@@ -119,11 +119,19 @@ impl RuntimeDocument {
 
     /// Runtime progress fill of a node, if any.
     pub fn progress_fill(&self, index: u32) -> Option<ProgressFill> {
+        // Asked for every element node on every paint; the table is usually empty.
+        if self.progress_fills.is_empty() {
+            return None;
+        }
         self.progress_fills.get(&index).copied()
     }
 
     /// Blur percent requested for a node's backdrop, if any.
     pub fn node_backdrop_blur(&self, index: u32) -> Option<u8> {
+        // Asked for every element node on every paint; the table is usually empty.
+        if self.node_backdrops.is_empty() {
+            return None;
+        }
         self.node_backdrops.get(&index).copied()
     }
 
@@ -134,10 +142,14 @@ impl RuntimeDocument {
         }
         // Panel geometry may be projected on every settings/reconcile tick.
         // Unchanged shape values must not invalidate the retained scene.
-        let entry = self.override_entry(id)?;
+        // Paint-only: the radius is not a layout input (no box or content changes), and it only
+        // shapes this node's fill, border and clip of its children. Those pixels all lie inside the
+        // node's subtree boxes, so the subtree is damaged and the layout memo stays valid.
+        let index = self.require_node(id)?;
+        let entry = self.style_overrides.entry(index).or_default();
         if entry.border_radius != Some(radius) {
             entry.border_radius = Some(radius);
-            self.touch();
+            self.touch_subtree_paint(index);
         }
         Ok(())
     }
@@ -185,7 +197,9 @@ impl RuntimeDocument {
     /// the same request is a no-op and never runs `fc-match` again.
     pub fn set_text_family(&mut self, id: &str, family: Option<&str>) -> Result<(), String> {
         let index = self.require_node(id)?;
-        let requested = family.map_or("", str::trim).to_string();
+        // Trimmed request borrowed until the slot actually changes: a repeated set is a
+        // no-op without allocating a new name.
+        let requested = family.map_or("", str::trim);
         if self
             .text_families
             .get(&index)
@@ -193,7 +207,7 @@ impl RuntimeDocument {
         {
             return Ok(());
         }
-        let resolved = crate::glyphs::FamilyId::resolve(&requested);
+        let resolved = crate::glyphs::FamilyId::resolve(requested);
         let had_family = self
             .text_families
             .get(&index)
@@ -208,7 +222,7 @@ impl RuntimeDocument {
         self.text_families.insert(
             index,
             TextFamilySlot {
-                requested,
+                requested: requested.to_owned(),
                 family: resolved,
             },
         );
@@ -251,7 +265,7 @@ impl RuntimeDocument {
     pub fn set_foreground_color(&mut self, id: &str, color: ColorValue) -> Result<(), String> {
         let index = self.require_node(id)?;
         if self.set_override_and_mirror(index, |style| &mut style.color, color) {
-            self.touch_paint();
+            self.touch_text_paint(index);
         }
         Ok(())
     }
@@ -272,7 +286,7 @@ impl RuntimeDocument {
             .is_some_and(|style| style.color.take().is_some());
         self.prune_style_override(index);
         if changed {
-            self.touch_paint();
+            self.touch_text_paint(index);
         }
         Ok(())
     }
@@ -344,8 +358,10 @@ impl RuntimeDocument {
         } else {
             self.group_opacity.insert(index, value) != Some(value)
         };
+        // Opacity multiplies paint alpha of the subtree only: no box or layout input changes, so
+        // damage exactly the subtree's boxes (see `touch_subtree_paint`, which falls back to full).
         if changed {
-            self.touch();
+            self.touch_subtree_paint(index);
         }
         Ok(())
     }
@@ -359,6 +375,11 @@ impl RuntimeDocument {
         let mut node = Some(index);
         while let Some(current) = node {
             factor *= self.group_opacity.get(&current).copied().unwrap_or(1.0);
+            // Factors are finite 0..=1, so once the product is zero every ancestor step
+            // would only multiply it by more finite values: stop walking.
+            if factor == 0.0 {
+                break;
+            }
             node = self.document.nodes[current as usize].parent;
         }
         factor
@@ -368,10 +389,10 @@ impl RuntimeDocument {
         let weight = weight.clamp(100, 900);
         let index = self.require_node(id)?;
         if self.set_override_and_mirror(index, |style| &mut style.font_weight, weight) {
-            // The weight only re-measures this element's own text when it is an isolated box.
-            if self.touch_isolated_box(index, DirtyReason::Text) {
-                self.dirty.full = true;
-            } else {
+            // The weight only re-measures this element's own text when it is an isolated box. That
+            // patch records the owner's old and new boxes like `set_text` does, so no latch is needed;
+            // any other shape recomputes the layout and damages through `touch`.
+            if !self.touch_isolated_box(index, DirtyReason::Text) {
                 self.touch();
             }
         }
@@ -564,6 +585,10 @@ impl RuntimeDocument {
     }
 
     pub fn text_for(&self, index: u32) -> &str {
+        // Per text node of every pass; skip hashing while nothing overrides.
+        if self.text_overrides.is_empty() {
+            return &*self.document.nodes[index as usize].text;
+        }
         self.text_overrides
             .get(&index)
             .map(String::as_str)

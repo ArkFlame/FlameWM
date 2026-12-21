@@ -10,9 +10,27 @@ pub(super) fn slot_number(action: &str) -> Option<usize> {
         .filter(|slot| (1..=MAX_WIDGETS).contains(slot))
 }
 
-pub(super) fn slot_widget(state: &DesktopState, action: &str) -> Option<Widget> {
+/// The few widget fields an action needs, copied instead of cloning the whole `Widget` (its
+/// template string and value map) on every pointer event.
+#[derive(Clone, Copy)]
+pub(super) struct SlotWidget {
+    pub(super) id: u32,
+    pub(super) locked: bool,
+    pub(super) rect: Rect,
+}
+
+pub(super) fn slot_widget(state: &DesktopState, action: &str) -> Option<SlotWidget> {
     let slot = slot_number(action)?;
-    state.widgets.store.widgets().get(slot - 1).cloned()
+    state
+        .widgets
+        .store
+        .widgets()
+        .get(slot - 1)
+        .map(|widget| SlotWidget {
+            id: widget.id,
+            locked: widget.locked,
+            rect: widget.rect,
+        })
 }
 
 pub(crate) fn is_widget_action(action: &str) -> bool {
@@ -304,22 +322,27 @@ pub(crate) fn handle_text_input(
     if text == "\u{8}" || text == "\u{7f}" {
         edit.buffer.pop();
     } else {
+        // Count once and increment: re-counting the buffer per inserted char made a paste
+        // quadratic in the template length.
+        let mut chars = edit.buffer.chars().count();
         for ch in text
             .chars()
             .map(|ch| if ch == '\r' { '\n' } else { ch })
             .filter(|ch| *ch == '\n' || !ch.is_control())
         {
-            if edit.buffer.chars().count() >= MAX_TEMPLATE_CHARS {
+            if chars >= MAX_TEMPLATE_CHARS {
                 break;
             }
             edit.buffer.push(ch);
+            chars += 1;
         }
     }
     sync_widgets(document, state)
 }
 
 pub(super) fn media_action(control: &str, state: &mut DesktopState) {
-    let snapshot = state.widgets.media.clone();
+    // Borrow the snapshot: `mpris` is a disjoint field, so no copy of the media strings is needed.
+    let snapshot = &state.widgets.media;
     if snapshot.active_bus_name.is_empty() {
         return;
     }

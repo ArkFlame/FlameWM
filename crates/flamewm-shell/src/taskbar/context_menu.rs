@@ -157,7 +157,7 @@ pub const STATUS_CONFIRM_OK_ID: &str = "context-confirm-ok";
 pub fn status_indicator_menu() -> Vec<MenuRow> {
     vec![MenuRow {
         id: STATUS_ROW_DISABLE,
-        label: "Disable indicator",
+        label: "Disable icon",
         icon: Some("edit-delete"),
         enabled: true,
         visible: true,
@@ -165,7 +165,7 @@ pub fn status_indicator_menu() -> Vec<MenuRow> {
     }]
 }
 
-/// The one settings write a confirmed "Disable indicator" makes: exactly one
+/// The one settings write a confirmed "Disable icon" makes: exactly one
 /// change, the indicator's own key, set off. Unknown indicator ids have no key
 /// and produce no request, so they can never be hidden.
 #[must_use]
@@ -274,7 +274,7 @@ mod taskbar_menu_tests {
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
         // Pin, unpin, close, favorite add/remove, Properties, workspace x3, settings, task manager,
-        // plus the V30 status-indicator rows: Disable indicator, Cancel and Ok.
+        // plus the V30 status-indicator rows: Disable icon, Cancel and Ok.
         assert_eq!(rows.len(), 14);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
@@ -392,9 +392,20 @@ mod taskbar_menu_tests {
     fn status_menu_is_one_disable_row_and_confirms_one_write() {
         let rows = status_indicator_menu();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].label, "Disable indicator");
+        assert_eq!(rows[0].label, "Disable icon");
         assert_eq!(rows[0].id, STATUS_ROW_DISABLE);
         assert_eq!(format!("context-{}", rows[0].id), "context-status-disable");
+
+        let request = disable_request("notifications", 7).expect("bell is settings-backed");
+        let flamewm_control_core::ControlRequest::ApplySettings(transaction) = request else {
+            panic!("expected a settings write");
+        };
+        assert_eq!(transaction.changes.len(), 1);
+        assert_eq!(transaction.changes[0].key, "taskbarShowNotifications");
+        assert_eq!(
+            transaction.changes[0].value,
+            Some(SettingValue::Boolean(false))
+        );
 
         let request = disable_request("weather", 7).expect("weather is settings-backed");
         let flamewm_control_core::ControlRequest::ApplySettings(transaction) = request else {

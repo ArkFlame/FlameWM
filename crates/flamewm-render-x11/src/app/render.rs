@@ -13,7 +13,7 @@ pub(crate) use self::shape::StaticShapeKey;
 #[cfg(test)]
 use self::shape::{fixed_shape_unchanged, shape_needs_apply, static_shape_key};
 
-use super::clip::{Visible, intersect, visible_under};
+use super::clip::{Visible, intersect, stack_bounds, visible_under};
 use super::paranoid_damage;
 
 /// Picture clip for a partly visible fill: the visible part, cut to the active region paint
@@ -158,27 +158,9 @@ impl X11App {
             }
             return;
         }
-        let mut region = self.clip_stack[0];
-        for rect in self.clip_stack.iter().skip(1) {
-            let x1 = region.x.max(rect.x);
-            let y1 = region.y.max(rect.y);
-            let x2 = (region.x + region.width).min(rect.x + rect.width);
-            let y2 = (region.y + region.height).min(rect.y + rect.height);
-            region = Rect {
-                x: x1,
-                y: y1,
-                width: (x2 - x1).max(0.0),
-                height: (y2 - y1).max(0.0),
-            };
-        }
-        if region.width <= 0.0 || region.height <= 0.0 {
-            region = Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            };
-        }
+        // One shared intersection (the same helper every primitive uses) instead of a
+        // second hand-rolled fold; an empty intersection is the zero clip below.
+        let region = stack_bounds(&self.clip_stack).unwrap_or_default();
         let rect = XRectangle {
             x: region.x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
             y: region.y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,

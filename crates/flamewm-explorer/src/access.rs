@@ -240,6 +240,22 @@ pub fn unlock_owned_tree(path: &Path) -> io::Result<()> {
 }
 
 fn unlock_tree(path: &Path, uid: u32, top: bool) -> io::Result<()> {
+    // Iterative: a deeply nested tree must not exhaust the stack.
+    let mut pending = match unlock_entry(path, uid, top)? {
+        Some(children) => children,
+        None => return Ok(()),
+    };
+    while let Some(path) = pending.pop() {
+        // Errors below the top entry are ignored, as the recursive version did.
+        if let Ok(Some(children)) = unlock_entry(&path, uid, false) {
+            pending.extend(children);
+        }
+    }
+    Ok(())
+}
+
+/// Unlocks one owned entry and returns its subdirectories, still to visit.
+fn unlock_entry(path: &Path, uid: u32, top: bool) -> io::Result<Option<Vec<PathBuf>>> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || meta.uid() != uid {
         return if top {
@@ -248,7 +264,7 @@ fn unlock_tree(path: &Path, uid: u32, top: bool) -> io::Result<()> {
                 "not owned by you",
             ))
         } else {
-            Ok(())
+            Ok(None)
         };
     }
     let mode = meta.permissions().mode();
@@ -256,14 +272,11 @@ fn unlock_tree(path: &Path, uid: u32, top: bool) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))
             .or_else(|e| if top { Err(e) } else { Ok(()) })?;
     }
-    if meta.is_dir()
-        && let Ok(entries) = fs::read_dir(path)
-    {
-        for entry in entries.flatten() {
-            let _ = unlock_tree(&entry.path(), uid, false);
-        }
-    }
-    Ok(())
+    Ok(meta
+        .is_dir()
+        .then(|| fs::read_dir(path))
+        .and_then(Result::ok)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect()))
 }
 
 /// Command line for a polkit fix. The path is an argument, never a shell string.
@@ -315,14 +328,30 @@ pub fn run_pkexec(fix: Fix, path: &Path) -> Result<String, String> {
 /// characters flattened and the text bounded. The exit code names the two documented cases: 126
 /// when authorization was refused or cancelled, 127 when pkexec or the command could not run.
 fn pkexec_failure(code: Option<i32>, stderr: &[u8]) -> String {
-    let detail: String = String::from_utf8_lossy(stderr)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let detail: String = detail.chars().take(240).collect();
+    // One pass: control characters and whitespace collapse to single spaces, capped at 240 chars.
+    let lossy = String::from_utf8_lossy(stderr);
+    let mut detail = String::with_capacity(240.min(lossy.len()));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for c in lossy.chars() {
+        if c.is_whitespace() || c.is_control() {
+            pending_space = !detail.is_empty();
+            continue;
+        }
+        if pending_space {
+            if count == 240 {
+                break;
+            }
+            detail.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == 240 {
+            break;
+        }
+        detail.push(c);
+        count += 1;
+    }
     let cause = match code {
         Some(126) => Some("authentication was cancelled or not permitted"),
         Some(127) => Some("pkexec or the command was not found"),

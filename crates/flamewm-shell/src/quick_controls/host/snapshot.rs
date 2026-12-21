@@ -27,6 +27,8 @@ pub struct QuickControlSnapshot {
     pub network_focus: Option<usize>,
     /// Row id and percent of the last key-driven slider request; cleared with the focus.
     pub audio_key_base: Option<(String, u8)>,
+    /// Row id and time of the last unmute sent before a slider write, so a drag unmutes once.
+    pub audio_unmute_sent: Option<(String, std::time::Instant)>,
     pub network_query: NetworkQuery,
     pub network_scroll_offset: u32,
     pub network_secret_masked_len: usize,
@@ -83,6 +85,7 @@ impl QuickControlSnapshot {
             power_focus: None,
             network_focus: None,
             audio_key_base: None,
+            audio_unmute_sent: None,
             network_query: NetworkQuery::default(),
             network_scroll_offset: 0,
             calendar: crate::calendar::CalendarState::for_today(crate::projection::local_date()),

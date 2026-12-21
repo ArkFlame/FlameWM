@@ -4,10 +4,12 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 pub(crate) use flamewm_api::settings::{setting_bool, setting_integer, setting_percent};
 use flamewm_ui_x11::{UiColor, UiDocumentAccess};
 
-pub(crate) fn setting_text(snapshot: &SettingsSnapshot, key: &str) -> String {
+/// Borrows a text setting. Callers only read it (to resolve another setting or build a request),
+/// so returning a slice avoids one `String` allocation per read on the settings path.
+pub(crate) fn setting_text<'a>(snapshot: &'a SettingsSnapshot, key: &str) -> &'a str {
     match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
+        Some(SettingValue::Text(value)) => value,
+        _ => "",
     }
 }
 
@@ -19,8 +21,8 @@ pub(crate) fn icon_theme_changed(previous: &str, snapshot: &SettingsSnapshot) ->
 /// The `iconTheme` the desktop applies: the Breeze family follows `appearance`.
 pub(crate) fn resolved_icon_theme(snapshot: &SettingsSnapshot) -> String {
     flamewm_integrations_linux::icons::resolve_icon_theme(
-        &setting_text(snapshot, "iconTheme"),
-        &setting_text(snapshot, "appearance"),
+        setting_text(snapshot, "iconTheme"),
+        setting_text(snapshot, "appearance"),
     )
 }
 
@@ -77,17 +79,23 @@ pub(crate) const DESKTOP_CONSUMED_GROUPS: [&str; 6] =
     ["accent", "outline", "surface", "cursor", "fonts", "items"];
 
 /// Every key whose effective value can change a desktop projection, wallpaper keys included.
-pub(crate) fn desktop_consumed_keys() -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = DESKTOP_CONSUMED_KEYS.to_vec();
-    keys.extend(DESKTOP_WALLPAPER_KEYS);
-    for group in flamewm_api::settings_groups::SWITCH_GROUPS
-        .iter()
-        .filter(|group| DESKTOP_CONSUMED_GROUPS.contains(&group.name))
-    {
-        keys.push(group.switch);
-        keys.extend(group.members.iter().map(|(member, _)| *member));
-    }
-    keys
+pub(crate) fn desktop_consumed_keys() -> &'static [&'static str] {
+    // Built once: the settings signal re-runs the change check on every slider motion, and
+    // rebuilding the same list there allocated a Vec per signal. The set is static.
+    static KEYS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys: Vec<&'static str> = DESKTOP_CONSUMED_KEYS.to_vec();
+        keys.extend(DESKTOP_WALLPAPER_KEYS);
+        for group in flamewm_api::settings_groups::SWITCH_GROUPS
+            .iter()
+            .filter(|group| DESKTOP_CONSUMED_GROUPS.contains(&group.name))
+        {
+            keys.push(group.switch);
+            keys.extend(group.members.iter().map(|(member, _)| *member));
+        }
+        keys
+    })
+    .as_slice()
 }
 
 /// True when any key in `keys` resolves to a different effective value in `previous` and `next`.
@@ -116,7 +124,7 @@ pub(crate) fn desktop_visual_settings_changed(
     previous: &SettingsSnapshot,
     next: &SettingsSnapshot,
 ) -> bool {
-    effective_keys_changed(previous, next, &desktop_consumed_keys())
+    effective_keys_changed(previous, next, desktop_consumed_keys())
 }
 
 pub(crate) fn desktop_entry_scale(snapshot: &SettingsSnapshot) -> u16 {
@@ -154,22 +162,19 @@ pub(crate) fn accent_color(snapshot: &SettingsSnapshot) -> UiColor {
 }
 
 /// Accent-derived token values for the desktop; `accentOpacity` scales them like the shell does.
-pub(crate) fn accent_token_values(snapshot: &SettingsSnapshot) -> Vec<(&'static str, UiColor)> {
+pub(crate) fn accent_token_values(snapshot: &SettingsSnapshot) -> [(&'static str, UiColor); 8] {
     let accent = accent_color(snapshot);
     let opacity = percent_alpha(setting_percent(snapshot, "accentOpacity", 100));
-    ACCENT_TOKEN_ALPHAS
-        .into_iter()
-        .map(|(name, alpha)| {
-            let scaled = ((u16::from(alpha) * u16::from(opacity)) / 255) as u8;
-            (
-                name,
-                UiColor {
-                    a: scaled,
-                    ..accent
-                },
-            )
-        })
-        .collect()
+    ACCENT_TOKEN_ALPHAS.map(|(name, alpha)| {
+        let scaled = ((u16::from(alpha) * u16::from(opacity)) / 255) as u8;
+        (
+            name,
+            UiColor {
+                a: scaled,
+                ..accent
+            },
+        )
+    })
 }
 
 pub(crate) fn project_accent_tokens(

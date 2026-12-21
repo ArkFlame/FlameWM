@@ -28,7 +28,7 @@ impl ProductSettings {
     /// off never loses data and turning it back on restores them. Idempotent.
     #[must_use]
     pub fn effective(&self) -> Self {
-        let defaults = Self::default();
+        let defaults = default_settings();
         let mut effective = self.clone();
         for group in flamewm_api::settings_groups::SWITCH_GROUPS {
             let switch_on = stable_setting(group.switch)
@@ -38,7 +38,7 @@ impl ProductSettings {
             }
             for (member, _) in group.members {
                 if let Some(row) = stable_setting(member) {
-                    let reset = (row.set)(&mut effective, &defaults, None, member);
+                    let reset = (row.set)(&mut effective, defaults, None, member);
                     debug_assert!(reset.is_ok(), "{member} resets to its default");
                 }
             }
@@ -100,14 +100,13 @@ pub struct ConfigStore {
 
 /// True when `switch` is a group switch and one of its members holds a non-default stored value.
 fn switch_guards_custom_values(snapshot: &ProductSettings, switch: &str) -> bool {
-    let defaults = ProductSettings::default();
+    let defaults = default_settings();
     flamewm_api::settings_groups::SWITCH_GROUPS
         .iter()
         .find(|group| group.switch == switch)
         .is_some_and(|group| {
             group.members.iter().any(|(member, _)| {
-                stable_setting(member)
-                    .is_some_and(|row| (row.get)(snapshot) != (row.get)(&defaults))
+                stable_setting(member).is_some_and(|row| (row.get)(snapshot) != (row.get)(defaults))
             })
         })
 }
@@ -212,7 +211,7 @@ fn legacy_wallpaper_mode(snapshot: &ProductSettings) -> BackgroundMode {
 fn legacy_lock_background_mode(snapshot: &ProductSettings) -> BackgroundMode {
     if !snapshot.lock_background_image.is_empty() {
         BackgroundMode::Custom
-    } else if snapshot.lock_background_color != ProductSettings::default().lock_background_color {
+    } else if snapshot.lock_background_color != default_settings().lock_background_color {
         BackgroundMode::Solid
     } else {
         BackgroundMode::Default

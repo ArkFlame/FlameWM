@@ -56,3 +56,23 @@ fn rename_selection_picks_stem_for_files_only() {
     assert_eq!(rename_selection("photos.2024", true), (0, 11));
     assert_eq!(rename_selection("é.txt", false), (0, 1));
 }
+
+#[test]
+fn shift_extension_cut_and_words() {
+    let mut f = TextField::default();
+    f.set("hello big world".into());
+    f.move_caret(5);
+    f.extend_to(9);
+    assert_eq!(f.selected_text().as_deref(), Some(" big"));
+    f.extend_to(2);
+    assert_eq!(f.selected_text().as_deref(), Some("llo"));
+    assert_eq!(f.word_left(15), 10);
+    assert_eq!(f.word_right(0), 5);
+    assert_eq!(f.cut_selection().as_deref(), Some("llo"));
+    assert_eq!(f.text, "he big world");
+    let (a, b, c) = f.parts();
+    assert_eq!(
+        (a.as_str(), b.as_str(), c.as_str()),
+        ("he|", "", " big world")
+    );
+}

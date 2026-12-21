@@ -120,7 +120,8 @@ fn row_inset(width: u32, height: u32, radius: u32, row: u32) -> u32 {
 
 /// Device x range `[start, end)` of `rect`'s rounded outline on device row `y`.
 pub fn hole_row_span(rect: RoundedRect, y: i32) -> Option<(i32, i32)> {
-    let row = u32::try_from(y - rect.y)
+    // i64 difference: `y - rect.y` can overflow i32 for extreme origins.
+    let row = u32::try_from(i64::from(y) - i64::from(rect.y))
         .ok()
         .filter(|row| *row < rect.height)?;
     let inset = row_inset(rect.width, rect.height, rect.radius, row) as i32;
@@ -210,14 +211,19 @@ pub fn fill_rounded_rect_cpu(
     let covered = (row_end.saturating_sub(row_start) as usize) * outer.width as usize;
     let alpha = f32::from(color[3]) / 255.0;
     let luts = (translucent && covered >= BLEND_LUT_MIN_PIXELS).then(|| blend_luts(color, alpha));
+    let frame_width = i64::from(width);
     for row in row_start..row_end {
         let y = outer.y + row as i32;
-        let inset = row_inset(outer.width, outer.height, outer.radius, row) as i32;
-        let start = (outer.x + inset).max(0);
-        let end = (outer.x + outer.width as i32 - inset).min(width as i32);
+        let inset = i64::from(row_inset(outer.width, outer.height, outer.radius, row));
+        // i64 edges: extreme origins cannot overflow the i32 arithmetic, and both ends are
+        // clamped into the frame before they index the row.
+        let start = (i64::from(outer.x) + inset).clamp(0, frame_width);
+        let end = (i64::from(outer.x) + i64::from(outer.width) - inset).clamp(0, frame_width);
         let (hole_start, hole_end) = hole
             .and_then(|hole| hole_row_span(hole, y))
-            .unwrap_or((end, end));
+            .map_or((end, end), |(first, last)| {
+                (i64::from(first), i64::from(last))
+            });
         let row_base = y as usize * width as usize * 4;
         for (from, to) in [(start, hole_start.min(end)), (hole_end.max(start), end)] {
             if from < to {

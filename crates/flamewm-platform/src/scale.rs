@@ -71,11 +71,27 @@ pub fn effective_scale(percent: u16) -> u16 {
 /// Rounds only for non-authoritative visual previews; never use for settings writes.
 #[must_use]
 pub fn nearest_supported_scale(percent: u16) -> u16 {
-    SCALE_BUCKETS
-        .iter()
-        .copied()
-        .min_by_key(|bucket| bucket.abs_diff(percent))
-        .unwrap_or(100)
+    // The bucket table is sorted: binary search then compare the two neighbours, keeping the
+    // lower bucket on a tie (the former linear min_by_key returned the first minimum).
+    match SCALE_BUCKETS.binary_search(&percent) {
+        Ok(index) => SCALE_BUCKETS[index],
+        Err(index) => {
+            let lower = index.checked_sub(1).map(|lower| SCALE_BUCKETS[lower]);
+            let upper = SCALE_BUCKETS.get(index).copied();
+            match (lower, upper) {
+                (Some(lower), Some(upper)) => {
+                    if percent - lower <= upper - percent {
+                        lower
+                    } else {
+                        upper
+                    }
+                }
+                (Some(lower), None) => lower,
+                (None, Some(upper)) => upper,
+                (None, None) => 100,
+            }
+        }
+    }
 }
 
 #[must_use]

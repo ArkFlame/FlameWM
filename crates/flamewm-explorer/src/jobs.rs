@@ -129,7 +129,10 @@ impl Journal {
 
 /// Short noun phrase for status text, for example "move of report.pdf".
 #[must_use] pub fn describe(entry: &Undo) -> String {
-    let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // Borrowed lossy name: one formatting buffer instead of an owned String per name.
+    fn name(path: &Path) -> std::borrow::Cow<'_, str> {
+        path.file_name().unwrap_or_default().to_string_lossy()
+    }
     match entry {
         Undo::Moved { to, .. } => format!("move of {}", name(to)),
         Undo::Created { path } => format!("new folder {}", name(path)),
@@ -362,12 +365,16 @@ fn copy_tree(from: &Path, to: &Path, cancel: &CancellationToken, sink: &mut impl
     let chunk = copy_chunk(from, to);
     let mut buffer = Vec::new();
     let mut totals = Totals::default();
-    copy_tree_with(from, to, cancel, sink, &mut buffer, &mut totals, chunk)?;
+    copy_tree_with(from, to, cancel, sink, &mut buffer, &mut totals, chunk, 0)?;
     Ok(totals)
 }
 
 fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
-    sink: &mut impl TransferSink, buffer: &mut Vec<u8>, totals: &mut Totals, chunk: usize) -> io::Result<()> {
+    sink: &mut impl TransferSink, buffer: &mut Vec<u8>, totals: &mut Totals, chunk: usize,
+    depth: usize) -> io::Result<()> {
+    // Same bound the counting pass applies: recursion depth stays bounded, so a hostile tree
+    // cannot overflow the worker stack.
+    if depth > MAX_COUNT_DEPTH { return Err(io::Error::other("tree too large or too deep to transfer")); }
     if cancel.is_cancelled() { return Err(cancelled()); }
     let meta = fs::symlink_metadata(from)?;
     totals.items += 1;
@@ -383,7 +390,7 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
             let child = child?;
             from_child.push(child.file_name());
             to_child.push(child.file_name());
-            copy_tree_with(&from_child, &to_child, cancel, sink, buffer, totals, chunk)?;
+            copy_tree_with(&from_child, &to_child, cancel, sink, buffer, totals, chunk, depth + 1)?;
             from_child.pop();
             to_child.pop();
         }
@@ -614,9 +621,15 @@ fn count_meta(path: &Path, meta: &fs::Metadata, depth: usize, cancel: &Cancellat
     if meta.is_dir() {
         match fs::read_dir(path) {
             Ok(children) => {
+                // One path buffer per level, reused across every child instead of a fresh PathBuf.
+                let mut child_path = path.to_path_buf();
                 for child in children {
                     match child {
-                        Ok(child) => count_into(&child.path(), depth + 1, cancel, totals)?,
+                        Ok(child) => {
+                            child_path.push(child.file_name());
+                            count_into(&child_path, depth + 1, cancel, totals)?;
+                            child_path.pop();
+                        }
                         Err(_) => totals.errors += 1,
                     }
                 }
@@ -742,14 +755,14 @@ fn type_mismatch(source: &Path, dest: &Path) -> io::Error {
 /// Merges the children of directory `from` into the existing directory `to`.
 /// Per-child errors are recorded and the walk continues; cancellation stops it.
 fn merge_children(from: &Path, to: &Path, move_it: bool, conflict: Conflict,
-    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport) -> io::Result<()> {
+    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport, depth: usize) -> io::Result<()> {
     for child in fs::read_dir(from)? {
         if cancel.is_cancelled() { report.cancelled = true; break; }
         let source = match child {
             Ok(child) => child.path(),
             Err(error) => { report.record(from, Err(error)); continue; }
         };
-        if let Err(error) = merge_entry(&source, to, move_it, conflict, cancel, sink, report) {
+        if let Err(error) = merge_entry(&source, to, move_it, conflict, cancel, sink, report, depth) {
             if cancel.is_cancelled() { report.cancelled = true; break; }
             report.record(&source, Err(error));
         }
@@ -759,13 +772,13 @@ fn merge_children(from: &Path, to: &Path, move_it: bool, conflict: Conflict,
 
 /// Places one child of a merged folder into `into`, resolving its collision by `plan_collision`.
 fn merge_entry(source: &Path, into: &Path, move_it: bool, conflict: Conflict,
-    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport) -> io::Result<()> {
+    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport, depth: usize) -> io::Result<()> {
     let name = source.file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
     let mut dest = into.join(name);
     let mut replace = false;
     match plan_collision(entry_kind(source), entry_kind(&dest), conflict) {
-        Collision::Merge => return merge_directory(source, &dest, move_it, conflict, cancel, sink, report),
+        Collision::Merge => return merge_directory(source, &dest, move_it, conflict, cancel, sink, report, depth + 1),
         Collision::Place => {}
         Collision::KeepBoth => dest = destination_for(source, into),
         Collision::ReplaceFile => replace = true,
@@ -796,8 +809,13 @@ fn merge_entry(source: &Path, into: &Path, move_it: bool, conflict: Conflict,
 /// source folder is removed only after every child was handled; anything skipped
 /// or failed stays in the source on purpose.
 fn merge_directory(from: &Path, to: &Path, move_it: bool, conflict: Conflict,
-    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport) -> io::Result<()> {
-    merge_children(from, to, move_it, conflict, cancel, sink, report)?;
+    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport, depth: usize) -> io::Result<()> {
+    // Same bound as the count pass and the copy walk: a merge recurses through nested
+    // destination folders, so an arbitrarily deep tree must not overflow the stack.
+    if depth > MAX_COUNT_DEPTH {
+        return Err(io::Error::other("tree too large or too deep to transfer"));
+    }
+    merge_children(from, to, move_it, conflict, cancel, sink, report, depth)?;
     if move_it && !report.cancelled {
         match fs::remove_dir(from) {
             Ok(()) => {}
@@ -845,7 +863,7 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
         Collision::TypeMismatch => return Err(type_mismatch(source, &dest)),
         Collision::Merge => {
             let mut report = BatchReport::default();
-            if let Err(error) = merge_directory(source, &dest, move_it, conflict, cancel, sink, &mut report) {
+            if let Err(error) = merge_directory(source, &dest, move_it, conflict, cancel, sink, &mut report, 0) {
                 report.record(source, Err(error));
             }
             return Ok(Step::Merged(report));

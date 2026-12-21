@@ -917,6 +917,10 @@ fn blend_over(dst: CoveragePixel, src: CoveragePixel) -> CoveragePixel {
 
 struct CoverageBuffer {
     region: PixelRegion,
+    /// The region's exclusive right/bottom edges, resolved once: `blend` runs per covered
+    /// pixel and used to recompute both saturating adds every time.
+    right: i32,
+    bottom: i32,
     pixels: Vec<CoveragePixel>,
 }
 
@@ -924,14 +928,14 @@ impl CoverageBuffer {
     fn new(region: PixelRegion) -> Self {
         Self {
             region,
+            right: region.x.saturating_add(region.width as i32),
+            bottom: region.y.saturating_add(region.height as i32),
             pixels: vec![[0u8; 4]; region.area() as usize],
         }
     }
 
     fn blend(&mut self, x: i32, y: i32, src: CoveragePixel) {
-        let right = self.region.x.saturating_add(self.region.width as i32);
-        let bottom = self.region.y.saturating_add(self.region.height as i32);
-        if x < self.region.x || y < self.region.y || x >= right || y >= bottom {
+        if x < self.region.x || y < self.region.y || x >= self.right || y >= self.bottom {
             return;
         }
         let index = (y - self.region.y) as usize * self.region.width as usize
@@ -1031,16 +1035,21 @@ fn rasterize_coverage(
                 };
                 for row in 0..height {
                     fill_row_runs_into(&mut runs, width, height, radius, row);
+                    // The row's device y and its clip test are the same for every column of
+                    // the row, so resolve them once instead of per pixel.
+                    let py = y.saturating_add(row as i32);
+                    if let Some((_, top, _, bottom)) = fill_clip
+                        && (py < top || py >= bottom)
+                    {
+                        continue;
+                    }
                     for (start, len, coverage) in runs.iter().copied() {
                         let src = premultiply(*color, coverage);
                         for col in start..start.saturating_add(len) {
                             let px = x.saturating_add(col as i32);
-                            let py = y.saturating_add(row as i32);
                             let visible = match fill_clip {
                                 None => true,
-                                Some((left, top, right, bottom)) => {
-                                    px >= left && px < right && py >= top && py < bottom
-                                }
+                                Some((left, _, right, _)) => px >= left && px < right,
                             };
                             if visible {
                                 buffer.blend(px, py, src);
@@ -1073,16 +1082,20 @@ fn rasterize_coverage(
                 let clip = clip_pixel_bounds(&clips);
                 for row in 0..height {
                     stroke_row_runs_into(&mut runs, width_px, height, radius, thickness, row);
+                    // Same row-invariant hoist as the fill arm above.
+                    let py = y.saturating_add(row as i32);
+                    if let Some((_, top, _, bottom)) = clip
+                        && (py < top || py >= bottom)
+                    {
+                        continue;
+                    }
                     for (start, len, coverage) in runs.iter().copied() {
                         let src = premultiply(*color, coverage);
                         for col in start..start.saturating_add(len) {
                             let px = x.saturating_add(col as i32);
-                            let py = y.saturating_add(row as i32);
                             let visible = match clip {
                                 None => true,
-                                Some((left, top, right, bottom)) => {
-                                    px >= left && px < right && py >= top && py < bottom
-                                }
+                                Some((left, _, right, _)) => px >= left && px < right,
                             };
                             if visible {
                                 buffer.blend(px, py, src);

@@ -134,12 +134,19 @@ impl<E: EnginePorts> PlatformHost<E> {
         percent: u16,
     ) -> FlameResult<()> {
         let keys = self.engine.scale_keys(output, index);
-        let prior = self.settings.current().per_output_scale.clone();
+        // Keep only the prior values of the affected keys, not a copy of the whole scale table.
+        let mut prior = {
+            let scales = &self.settings.current().per_output_scale;
+            keys.iter()
+                .map(|key| scales.get(key).copied())
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
         let settings = &mut self.settings;
         persist_scale_keys(
             &keys,
             percent,
-            |key| prior.get(key).copied(),
+            |_| prior.next().unwrap_or(None),
             |key, value| settings.persist_scale(key, value),
         )
     }
@@ -163,7 +170,7 @@ impl<E: EnginePorts> PlatformHost<E> {
 fn persist_scale_keys(
     keys: &[String],
     percent: u16,
-    prior: impl Fn(&str) -> Option<u16>,
+    mut prior: impl FnMut(&str) -> Option<u16>,
     mut write: impl FnMut(&str, Option<u16>) -> FlameResult<()>,
 ) -> FlameResult<()> {
     let mut written: Vec<(&String, Option<u16>)> = Vec::with_capacity(keys.len());

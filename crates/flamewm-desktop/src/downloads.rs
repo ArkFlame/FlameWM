@@ -526,9 +526,9 @@ impl Organizer {
         if self.next_prune.is_none_or(|due| now >= due) {
             let started = Instant::now();
             let mut gone = Vec::new();
-            let mut cursor = self.prune_cursor.clone();
             let mut complete = true;
-            let start = match cursor.as_deref() {
+            let mut last_checked: Option<&str> = None;
+            let start = match self.prune_cursor.as_deref() {
                 Some(last) => std::ops::Bound::Excluded(last),
                 None => std::ops::Bound::Unbounded,
             };
@@ -545,8 +545,10 @@ impl Organizer {
                 if fs::symlink_metadata(self.dir.join(name)).is_err() {
                     gone.push(name.clone());
                 }
-                cursor = Some(name.clone());
+                last_checked = Some(name);
             }
+            // Resume after the last checked name: only that one is copied, not every entry.
+            let cursor = last_checked.map(str::to_owned);
             for name in gone {
                 self.ignored.remove(&name);
             }

@@ -3,14 +3,28 @@
 use super::*;
 
 impl WaylandDesktop {
-    pub(super) fn window(&self, window: WindowRef) -> FlameResult<WindowSnapshot> {
+    /// Runs `read` on the mirror's snapshot for `window`, or reports it unmanaged. Callers that
+    /// only validate pass a no-op, so they do not clone the whole snapshot.
+    fn with_window<T>(
+        &self,
+        window: WindowRef,
+        read: impl FnOnce(&WindowSnapshot) -> T,
+    ) -> FlameResult<T> {
         self.mirror
             .borrow()
             .windows
             .iter()
             .find(|candidate| candidate.reference.id == window.id)
-            .cloned()
+            .map(read)
             .ok_or_else(|| FlameError::new(ErrorCode::NotFound, "window is not managed"))
+    }
+
+    fn require_window(&self, window: WindowRef) -> FlameResult<()> {
+        self.with_window(window, |_| ())
+    }
+
+    pub(super) fn window(&self, window: WindowRef) -> FlameResult<WindowSnapshot> {
+        self.with_window(window, Clone::clone)
     }
 
     pub(super) fn queue(&self, command: Command) -> FlameResult<()> {
@@ -33,27 +47,27 @@ impl WindowPort for WaylandDesktop {
     }
 
     fn activate(&mut self, window: WindowRef) -> FlameResult<()> {
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::Activate(window.id))
     }
 
     fn minimize(&mut self, window: WindowRef) -> FlameResult<()> {
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::Minimize(window.id))
     }
 
     fn maximize(&mut self, window: WindowRef) -> FlameResult<()> {
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::Maximize(window.id))
     }
 
     fn restore(&mut self, window: WindowRef) -> FlameResult<()> {
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::Restore(window.id))
     }
 
     fn close(&mut self, window: WindowRef) -> FlameResult<()> {
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::Close(window.id))
     }
 
@@ -63,7 +77,7 @@ impl WindowPort for WaylandDesktop {
         if !geometry.is_valid() {
             return Err(FlameError::invalid("window geometry is invalid"));
         }
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::SetGeometry(
             window.id,
             crate::model::Rect::new(geometry.x, geometry.y, geometry.width, geometry.height),
@@ -75,7 +89,7 @@ impl WindowPort for WaylandDesktop {
     }
 
     fn output(&self, window: WindowRef) -> FlameResult<OutputId> {
-        self.window(window).map(|snapshot| snapshot.output)
+        self.with_window(window, |snapshot| snapshot.output.clone())
     }
 }
 
@@ -99,7 +113,7 @@ impl WorkspacePort for WaylandDesktop {
     }
 
     fn move_window_to_workspace(&mut self, window: WindowRef, target: usize) -> FlameResult<()> {
-        self.window(window)?;
+        self.require_window(window)?;
         self.queue(Command::MoveToWorkspace(window.id, target))
     }
 
@@ -111,7 +125,7 @@ impl WorkspacePort for WaylandDesktop {
     ) -> FlameResult<()> {
         // One command, so the window and the active workspace never disagree: both mutations
         // happen in the same turn and nothing is rendered between them.
-        self.window(window)?;
+        self.require_window(window)?;
         let _ = expected_revision;
         self.queue(Command::SwitchWithWindow {
             id: window.id,

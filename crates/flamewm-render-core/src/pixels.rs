@@ -91,9 +91,12 @@ impl RoundedRect {
     #[must_use]
     pub fn inset(self, thickness: u32) -> Self {
         let double = thickness.saturating_mul(2);
+        // `as i32` would wrap a thickness past i32::MAX into a negative inset that moves the
+        // edge outward; saturate instead so a huge stroke only ever shrinks the rect.
+        let inset = i32::try_from(thickness).unwrap_or(i32::MAX);
         Self {
-            x: self.x.saturating_add(thickness as i32),
-            y: self.y.saturating_add(thickness as i32),
+            x: self.x.saturating_add(inset),
+            y: self.y.saturating_add(inset),
             width: self.width.saturating_sub(double),
             height: self.height.saturating_sub(double),
             radius: self.radius.saturating_sub(thickness),
@@ -446,14 +449,15 @@ pub fn composite_cpu(
     if source_len != rect_width as usize * rect_height as usize * stride {
         return Err("blend source does not match its size".to_owned());
     }
-    // Columns of the rectangle that land inside the frame, shared by every row.
-    let col_start = (-(x.min(0)) as i64).min(i64::from(rect_width)) as u32;
-    let col_end = (i64::from(width) - i64::from(x)).clamp(0, i64::from(rect_width)) as u32;
+    // Columns of the rectangle that land inside the frame, shared by every row. Kept in i64:
+    // negating `x` and adding it back can overflow i32 at the extremes.
+    let col_start = (-i64::from(x.min(0))).min(i64::from(rect_width));
+    let col_end = (i64::from(width) - i64::from(x)).clamp(0, i64::from(rect_width));
     if col_start >= col_end {
         return Ok(());
     }
     let span = (col_end - col_start) as usize;
-    let frame_x = (x + col_start as i32) as usize;
+    let frame_x = (i64::from(x) + col_start) as usize;
     // The blended alpha depends only on the colour alpha and the 8-bit coverage, so a large mask
     // builds its table once per op instead of once per row or per pixel. A glyph-sized mask costs
     // fewer evaluations than the 256-entry table, so it computes the same alpha inline.
@@ -464,8 +468,9 @@ pub fn composite_cpu(
         _ => None,
     };
     for row in 0..rect_height {
-        let frame_y = y + row as i32;
-        if !(0..height as i32).contains(&frame_y) {
+        // i64 row position: `y + row` and `height as i32` overflow for extreme values.
+        let frame_y = i64::from(y) + i64::from(row);
+        if !(0..i64::from(height)).contains(&frame_y) {
             continue;
         }
         let src_index = row as usize * rect_width as usize + col_start as usize;
@@ -924,6 +929,8 @@ pub(crate) fn apply_ops_copied<B: PixelBackend + ?Sized>(
     let stride = width as usize * 4;
     let row_bytes = sub_w as usize * 4;
     frame.clear();
+    // One exact reservation instead of the geometric regrowth of the row-by-row copy.
+    frame.reserve(row_bytes * sub_h as usize);
     for row in y0 as usize..y1 as usize {
         let start = row * stride + x0 as usize * 4;
         frame.extend_from_slice(&pixels[start..start + row_bytes]);

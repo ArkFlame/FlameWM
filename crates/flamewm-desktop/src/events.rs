@@ -455,7 +455,10 @@ pub(crate) fn handle_item(
             // Threshold transition: capture icon+label once, then project the
             // ghost; canonical desktop-item-N nodes stay untouched.
             if state.drag_ghost.is_none() {
-                let (output, cell) = projected_cells(state)[index].clone();
+                // Reuse the per-sync projection when it still matches instead of projecting the
+                // whole model again for one cell.
+                let cells = ProjectedCellsCache::cells_current(state);
+                let (output, cell) = (&*cells)[index].clone();
                 let origin = grid_for_output(state, &output).cell_to_pixel(cell);
                 let icon_override =
                     launcher_icon(state, item.kind, &item.path).map(std::borrow::Cow::into_owned);
@@ -516,12 +519,11 @@ pub(crate) fn open_item(state: &DesktopState, index: usize) -> Result<(), String
     let Some(item) = state.model.items().nth(index) else {
         return Ok(());
     };
-    let outcome = open_item_inner(state, item.kind, &item.path);
-    if let Err(error) = &outcome {
+    if let Err(error) = open_item_inner(state, item.kind, &item.path) {
         // Double-click/open boundary: spawn intent failure is logged and
         // counted; the event loop stays alive. Child exit after a successful
         // spawn is not a Flame error and never reaches this path.
-        report_action_failure("open item", error.clone());
+        report_action_failure("open item", error);
         spawn_failure_counter().increment();
     }
     Ok(())

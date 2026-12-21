@@ -152,12 +152,26 @@ pub struct SystemService {
     pulse_backoff: ReconnectBackoff,
     action_handler: Option<SystemActionHandler>,
     pending_audio: Option<PendingAudioTarget>,
+    /// Mirror of the shared "raise maximum volume" setting. `false` (the default) caps every
+    /// volume write at 100%, so no path can exceed the cap the setting allows.
+    raise_maximum_volume: bool,
 }
 
 impl SystemService {
     #[must_use]
     pub fn snapshot(&self) -> &SystemSnapshot {
         &self.snapshot
+    }
+
+    /// Keeps the write cap in step with the shared setting; called on every settings commit.
+    pub fn set_raise_maximum_volume(&mut self, raise: bool) {
+        self.raise_maximum_volume = raise;
+    }
+
+    /// Highest volume a write may carry right now: 150 with the setting on, else 100.
+    #[must_use]
+    pub fn volume_cap(&self) -> u8 {
+        volume_cap_percent(self.raise_maximum_volume)
     }
 
     /// Change counter of the whole snapshot. It moves only when a stored field changes, so a
@@ -260,14 +274,20 @@ impl SystemService {
         if !bypasses_revision_fence(&action) && expected_revision != self.snapshot.revision {
             return Err(FlameError::stale("stale system snapshot revision"));
         }
+        // The cap is enforced here, on every writer (slider, keys, wheel, IPC): a write above
+        // it is clamped to it, so a 130% request with the setting off lands at 100%.
+        let mut action = action;
+        if let SystemAction::SetVolume(volume) = &mut action {
+            if volume.percent > MAX_VOLUME_PERCENT {
+                return Err(FlameError::new(
+                    ErrorCode::InvalidArgument,
+                    "audio volume must be in 0..=150",
+                ));
+            }
+            volume.percent = volume.percent.min(self.volume_cap());
+        }
         match &action {
             SystemAction::SetVolume(action) => {
-                if action.percent > MAX_VOLUME_PERCENT {
-                    return Err(FlameError::new(
-                        ErrorCode::InvalidArgument,
-                        "audio volume must be in 0..=150",
-                    ));
-                }
                 self.validate_audio_generation(action.generation, action.server_generation)?;
             }
             SystemAction::SetMute(action) => {
@@ -1156,8 +1176,54 @@ mod media_key_tests {
     }
 
     #[test]
+    fn set_volume_above_the_cap_is_clamped_by_perform_action() {
+        let (mut service, seen) = service_with(vec![sink(2, true, 50, false)]);
+        let revision = service.snapshot().revision;
+        let write = |service: &SystemService, percent: u8| {
+            SystemAction::SetVolume(AudioVolumeAction {
+                target: AudioTarget::Endpoint {
+                    id: 2,
+                    kind: AudioEndpointKind::Sink,
+                },
+                percent,
+                generation: service.snapshot().audio.generation,
+                server_generation: service.snapshot().audio.server_generation,
+            })
+        };
+        // Setting off (the default): 130 lands at the 100 cap.
+        let action = write(&service, 130);
+        service
+            .perform_action(action, revision)
+            .expect("clamped write");
+        assert!(matches!(
+            seen.borrow().last(),
+            Some(SystemAction::SetVolume(AudioVolumeAction {
+                percent: 100,
+                ..
+            }))
+        ));
+        // Setting on: the same 130 is allowed, and 151 is still rejected outright.
+        service.set_raise_maximum_volume(true);
+        assert_eq!(service.volume_cap(), 150);
+        let action = write(&service, 130);
+        service
+            .perform_action(action, revision)
+            .expect("write up to 150");
+        assert!(matches!(
+            seen.borrow().last(),
+            Some(SystemAction::SetVolume(AudioVolumeAction {
+                percent: 130,
+                ..
+            }))
+        ));
+        let action = write(&service, 151);
+        assert!(service.perform_action(action, revision).is_err());
+    }
+
+    #[test]
     fn volume_up_reaches_150_with_raise_maximum() {
         let (mut service, seen) = service_with(vec![sink(2, true, 148, false)]);
+        service.set_raise_maximum_volume(true);
         service
             .media_audio_key(MediaAudioKey::VolumeUp, volume_cap_percent(true))
             .expect("dispatch");

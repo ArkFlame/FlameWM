@@ -21,11 +21,10 @@ impl<E: EnginePorts> PlatformHost<E> {
         let checkpoint = self.shortcuts.checkpoint();
         self.shortcuts
             .set_binding(&mut self.engine, action, binding, expected_revision)?;
+        // One lookup instead of cloning the whole binding map to read a single entry.
         let persisted = self
             .shortcuts
-            .snapshot()
-            .bindings
-            .get(action)
+            .binding(action)
             .and_then(|entry| entry.0.clone())
             .unwrap_or_default();
         self.persist_shortcut(checkpoint, action, Some(&persisted))

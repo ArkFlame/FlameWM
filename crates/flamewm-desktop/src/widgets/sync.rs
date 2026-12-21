@@ -477,8 +477,8 @@ fn sync_graph(
     if graph_matches(graph.as_ref(), prefix, width, height, series) {
         return Ok(());
     }
-    let id = format!("widget-{}-{prefix}-image", slot + 1);
-    document.size(&id, width as f32, height as f32)?;
+    let id = NodeId::new(format_args!("{}-{prefix}-image", widget_id(slot)));
+    document.size(id.as_str(), width as f32, height as f32)?;
     let key = GraphKey {
         prefix,
         width,
@@ -489,9 +489,9 @@ fn sync_graph(
             .collect(),
     };
     document.image_rgba8(
-        &id,
+        id.as_str(),
         RuntimeImage {
-            source: format!("{id}-{width}x{height}"),
+            source: format!("{}-{width}x{height}", id.as_str()),
             width,
             height,
             pixels: history_pixels(width, height, series),
@@ -577,10 +577,7 @@ pub(super) fn sync_calendar(
     let month = usize::from(time.month.clamp(1, 12)) - 1;
     let month_id = NodeId::new(format_args!("{id}-cal-month"));
     document.visible(month_id.as_str(), widget.flag("showMonth"))?;
-    document.text(
-        month_id.as_str(),
-        flamewm_api::format::MONTH_NAMES[month].to_uppercase(),
-    )?;
+    document.text_ref(month_id.as_str(), month_name_upper(month))?;
     document.foreground(month_id.as_str(), text)?;
     for (column, initial) in WEEKDAY_INITIALS.iter().enumerate() {
         let cell = NodeId::new(format_args!("{id}-cal-wd-{column}"));
@@ -603,6 +600,14 @@ pub(super) fn sync_calendar(
         }
     }
     Ok(())
+}
+
+/// Uppercase month name, built once: the calendar sync runs on every widget tick and used to
+/// allocate a fresh uppercase string each time.
+fn month_name_upper(month: usize) -> &'static str {
+    static NAMES: std::sync::OnceLock<[String; 12]> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| flamewm_api::format::MONTH_NAMES.map(str::to_uppercase));
+    &names[month.min(11)]
 }
 
 pub(super) fn sync_media(

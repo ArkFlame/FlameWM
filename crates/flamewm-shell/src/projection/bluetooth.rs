@@ -18,17 +18,14 @@ pub fn project_bluetooth(
             Shown::Failed(reason) => (reason.as_str(), "OK"),
             _ => unreachable!(),
         };
-        document.text("bluetooth-message", message.to_owned())?;
-        document.text("bluetooth-status", String::new())?;
-        document.text("bluetooth-details", String::new())?;
-        document.text("bluetooth-label", String::new())?;
-        document.text("bluetooth-entry", String::new())?;
-        document.text(
-            "bluetooth-error",
-            dialog.error().unwrap_or_default().to_owned(),
-        )?;
-        document.text("bluetooth-accept", accept.to_owned())?;
-        document.text("bluetooth-reject", "Cancel".to_owned())?;
+        document.text_ref("bluetooth-message", message)?;
+        document.text_ref("bluetooth-status", "")?;
+        document.text_ref("bluetooth-details", "")?;
+        document.text_ref("bluetooth-label", "")?;
+        document.text_ref("bluetooth-entry", "")?;
+        document.text_ref("bluetooth-error", dialog.error().unwrap_or_default())?;
+        document.text_ref("bluetooth-accept", accept)?;
+        document.text_ref("bluetooth-reject", "Cancel")?;
         for id in BUTTON_IDS {
             document.border_clear(id)?;
         }
@@ -42,7 +39,7 @@ pub fn project_bluetooth(
     };
     let card = describe(kind);
     document.text("bluetooth-message", card.message)?;
-    document.text(
+    document.text_ref(
         "bluetooth-status",
         match dialog.state() {
             PairingState::Idle => "",
@@ -51,21 +48,17 @@ pub fn project_bluetooth(
             PairingState::EnterPin => "Enter PIN or passkey",
             PairingState::Failed(_) => "Failed",
             PairingState::Cancelled => "Cancelled",
-        }
-        .to_owned(),
+        },
     )?;
     document.text("bluetooth-details", card.details)?;
-    document.text("bluetooth-label", card.entry.to_owned())?;
+    document.text_ref("bluetooth-label", card.entry)?;
     document.text(
         "bluetooth-entry",
         "*".repeat(dialog.typed().chars().count()),
     )?;
-    document.text(
-        "bluetooth-error",
-        dialog.error().unwrap_or_default().to_owned(),
-    )?;
-    document.text("bluetooth-accept", card.accept.to_owned())?;
-    document.text("bluetooth-reject", card.reject.to_owned())?;
+    document.text_ref("bluetooth-error", dialog.error().unwrap_or_default())?;
+    document.text_ref("bluetooth-accept", card.accept)?;
+    document.text_ref("bluetooth-reject", card.reject)?;
     for (id, ringed) in BUTTON_IDS.iter().zip(button_focus_ring(dialog.focus())) {
         paint_focus_ring(document, id, ringed)?;
     }

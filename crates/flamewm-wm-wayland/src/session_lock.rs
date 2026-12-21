@@ -148,13 +148,16 @@ impl State {
     /// opaque meanwhile, so a stale size is never a privacy leak.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn resize_lock_surfaces(&mut self) {
-        let wanted: Vec<_> = self
+        // The size read and the pending-state write both need only `&self` (the lock surface
+        // uses interior mutability), so the list is walked in place: no scratch `Vec` and no
+        // cloned surface handles per output.
+        for locked in self
             .locked_outputs
             .iter()
             .filter(|locked| locked.surface.alive())
-            .map(|locked| (locked.surface.clone(), self.lock_size_for(&locked._output)))
-            .collect();
-        for (surface, size) in wanted {
+        {
+            let size = self.lock_size_for(&locked._output);
+            let surface = &locked.surface;
             let changed = surface.with_pending_state(|state| {
                 let changed = state.size != Some(size);
                 state.size = Some(size);

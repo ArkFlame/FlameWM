@@ -8,8 +8,9 @@
 //! `InterfacesRemoved` signals. Agent prompts and the quick-controls row are not implemented
 //! (see `docs/backlog/bluetooth.md`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use dbus::{Message, MessageType};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
 
+use crate::bluetooth_power::{self, PowerIntent, StartupPowerRestore};
 use crate::mpris::retry_delay;
 
 pub use flamewm_api::system::BluetoothDeviceOp as DeviceOp;
@@ -301,10 +303,8 @@ pub(crate) fn device_name(items: &[MessageItem]) -> Option<String> {
     let Some(MessageItem::Dict(dict)) = items.first() else {
         return None;
     };
-    let values = named_values(dict);
     let text = |key: &str| {
-        values
-            .iter()
+        named_values(dict)
             .find(|(name, _)| *name == key)
             .and_then(|(_, value)| match value {
                 MessageItem::Str(text) => {
@@ -331,23 +331,43 @@ struct DeviceEntry {
 }
 
 impl DeviceEntry {
-    fn apply(&mut self, key: &str, value: &MessageItem) {
+    /// Applies one property and reports whether it actually changed the entry, so
+    /// callers need no whole-entry clone to detect a change.
+    fn apply(&mut self, key: &str, value: &MessageItem) -> bool {
         match (key, value) {
             // An empty string is a reset to the invalidated default (`None`),
             // matching `device_name`; storing `Some("")` would mask a real
             // `Name` behind an empty `Alias` in snapshots.
             ("Alias", MessageItem::Str(text)) => {
                 let sanitized = sanitize_device_name(text);
-                self.alias = (!sanitized.is_empty()).then_some(sanitized);
+                let next = (!sanitized.is_empty()).then_some(sanitized);
+                let changed = self.alias != next;
+                self.alias = next;
+                changed
             }
             ("Name", MessageItem::Str(text)) => {
                 let sanitized = sanitize_device_name(text);
-                self.name = (!sanitized.is_empty()).then_some(sanitized);
+                let next = (!sanitized.is_empty()).then_some(sanitized);
+                let changed = self.name != next;
+                self.name = next;
+                changed
             }
-            ("Paired", MessageItem::Bool(on)) => self.paired = *on,
-            ("Trusted", MessageItem::Bool(on)) => self.trusted = *on,
-            ("Connected", MessageItem::Bool(on)) => self.connected = *on,
-            _ => {}
+            ("Paired", MessageItem::Bool(on)) => {
+                let changed = self.paired != *on;
+                self.paired = *on;
+                changed
+            }
+            ("Trusted", MessageItem::Bool(on)) => {
+                let changed = self.trusted != *on;
+                self.trusted = *on;
+                changed
+            }
+            ("Connected", MessageItem::Bool(on)) => {
+                let changed = self.connected != *on;
+                self.connected = *on;
+                changed
+            }
+            _ => false,
         }
     }
 }
@@ -391,13 +411,11 @@ fn dict_slice(item: &MessageItem) -> Option<&Dict> {
 }
 
 /// Property name / unwrapped value pairs of an `a{sv}` dict. Non-string keys are skipped.
-fn named_values(dict: &Dict) -> Vec<(&str, &MessageItem)> {
-    dict.iter()
-        .filter_map(|(key, value)| match key {
-            MessageItem::Str(name) => Some((name.as_str(), unwrap_variant(value))),
-            _ => None,
-        })
-        .collect()
+fn named_values(dict: &Dict) -> impl Iterator<Item = (&str, &MessageItem)> {
+    dict.iter().filter_map(|(key, value)| match key {
+        MessageItem::Str(name) => Some((name.as_str(), unwrap_variant(value))),
+        _ => None,
+    })
 }
 
 fn device_visible(entry: &DeviceEntry) -> bool {
@@ -557,18 +575,17 @@ impl BluetoothState {
         } else if interface == DEVICE_INTERFACE && self.is_device(path) {
             let existed = self.devices.contains_key(path);
             let entry = self.devices.entry(path.to_owned()).or_default();
-            let before = entry.clone();
+            let was_visible = existed && device_visible(entry);
+            let mut dirty = false;
             for (key, value) in named_values(changed) {
-                entry.apply(key, value);
+                dirty |= entry.apply(key, value);
             }
-            if !existed && !create_default && *entry == before {
+            let visible = device_visible(entry);
+            if !existed && !create_default && !dirty {
                 self.devices.remove(path);
                 return;
             }
-            if (!existed && device_visible(entry))
-                || device_visible(entry) != device_visible(&before)
-                || { device_visible(entry) && *entry != before }
-            {
+            if (!existed && visible) || visible != was_visible || (visible && dirty) {
                 self.bump();
             }
         }
@@ -626,14 +643,14 @@ impl BluetoothState {
     /// Applies `PropertiesChanged`, `InterfacesAdded` or `InterfacesRemoved`. Returns `false`
     /// for any other signal, which is left for the default handler.
     fn apply_signal(&mut self, message: &Message) -> bool {
+        if message.msg_type() != MessageType::Signal {
+            return false;
+        }
         let items = message.get_items();
         let object = message.path();
         let object = object.as_deref();
         let interface = message.interface();
         let member = message.member();
-        if message.msg_type() != MessageType::Signal {
-            return false;
-        }
         match (interface.as_deref(), member.as_deref()) {
             (Some(PROPERTIES_INTERFACE), Some("PropertiesChanged")) => {
                 if let (
@@ -680,21 +697,21 @@ impl BluetoothState {
                         let Some(entry) = self.devices.get_mut(path) else {
                             return true;
                         };
-                        let before = entry.clone();
+                        let mut changed = false;
                         for item in invalidated.iter() {
                             let MessageItem::Str(name) = item else {
                                 continue;
                             };
-                            match name.as_str() {
-                                "Alias" => entry.alias = None,
-                                "Name" => entry.name = None,
-                                "Paired" => entry.paired = false,
-                                "Trusted" => entry.trusted = false,
-                                "Connected" => entry.connected = false,
-                                _ => {}
-                            }
+                            changed |= match name.as_str() {
+                                "Alias" => entry.alias.take().is_some(),
+                                "Name" => entry.name.take().is_some(),
+                                "Paired" => std::mem::take(&mut entry.paired),
+                                "Trusted" => std::mem::take(&mut entry.trusted),
+                                "Connected" => std::mem::take(&mut entry.connected),
+                                _ => false,
+                            };
                         }
-                        if *entry != before && self.revision == revision_before {
+                        if changed && self.revision == revision_before {
                             self.bump();
                         }
                     }
@@ -767,8 +784,8 @@ impl BluetoothState {
                 if let (MessageItem::Str(interface), Some(props)) = (interface, dict_slice(props))
                     && interface == ADAPTER_INTERFACE
                 {
-                    let powered = named_values(props).iter().any(|(key, value)| {
-                        *key == "Powered" && matches!(value, MessageItem::Bool(true))
+                    let powered = named_values(props).any(|(key, value)| {
+                        key == "Powered" && matches!(value, MessageItem::Bool(true))
                     });
                     let path: &str = path;
                     adapters.push((path, powered));
@@ -813,8 +830,9 @@ impl BluetoothState {
         if message.msg_type() == MessageType::MethodReturn {
             // Replace content field by field so the revision and cache survive the swap.
             let next = Self::from_managed_objects(&self.adapter_path, &message.get_items())?;
-            self.discovering = next.discovering.clone();
-            if !self.same_view(&next) {
+            let same_view = self.same_view(&next);
+            self.discovering = next.discovering;
+            if !same_view {
                 self.adapter_path = next.adapter_path;
                 self.available = next.available;
                 self.powered = next.powered;
@@ -864,9 +882,10 @@ impl BluetoothState {
                     address: address_from_path(path),
                     name: entry
                         .alias
-                        .clone()
-                        .or_else(|| entry.name.clone())
-                        .unwrap_or_default(),
+                        .as_deref()
+                        .or(entry.name.as_deref())
+                        .unwrap_or_default()
+                        .to_owned(),
                     paired: entry.paired,
                     trusted: entry.trusted,
                     connected: entry.connected,
@@ -920,11 +939,17 @@ pub struct BluetoothDeviceControl {
     state: RefCell<BluetoothState>,
     dormant: DormantWatch,
     rfkill_blocked: bool,
+    /// Persisted explicit user choice, read once at connect; `None` leaves the system default.
+    power_intent: Option<PowerIntent>,
+    power_store: Option<PathBuf>,
+    power_restore: RefCell<StartupPowerRestore>,
+    user_power_toggled: Cell<bool>,
 }
 
 impl BluetoothDeviceControl {
     pub fn connect() -> FlameResult<Self> {
         let dormant = DormantWatch::new()?;
+        let power_store = bluetooth_power::state_path();
         let pump = BusPump::connect(BusKind::System).ok();
         let absent = pump.is_none();
         let control = Self {
@@ -936,6 +961,10 @@ impl BluetoothDeviceControl {
             state: RefCell::new(BluetoothState::new(adapter_object(DEFAULT_ADAPTER))),
             dormant,
             rfkill_blocked: adapter_rfkill_blocked(DEFAULT_ADAPTER),
+            power_intent: power_store.as_deref().and_then(bluetooth_power::load),
+            power_store,
+            power_restore: RefCell::new(StartupPowerRestore::default()),
+            user_power_toggled: Cell::new(false),
         };
         if let Err(error) = control.subscribe() {
             eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
@@ -1092,7 +1121,26 @@ impl BluetoothDeviceControl {
             // The match rules survive a daemon restart on the bus; only the object list is stale.
             self.request_objects()?;
         }
+        self.restore_startup_power();
         Ok(count)
+    }
+
+    /// Applies a persisted "off" once, on the first adapter observation. BlueZ `AutoEnable` powers
+    /// the adapter on at boot; this undoes it only when the user chose off and has not toggled since.
+    fn restore_startup_power(&self) {
+        let (available, powered) = {
+            let state = self.state.borrow();
+            (state.available, state.powered)
+        };
+        let due = self.power_restore.borrow_mut().power_off_due(
+            self.power_intent,
+            available,
+            powered,
+            self.user_power_toggled.get(),
+        );
+        if due && let Err(error) = self.request_power(false) {
+            eprintln!("flamewm-integrations-linux: bluetooth restore power-off failed: {error}");
+        }
     }
 
     /// Sends one operation and returns its serial. The reply is consumed by `on_ready`.
@@ -1189,8 +1237,24 @@ impl BluetoothDeviceControl {
         self.set_discovering(false).map(|_| ())
     }
 
-    /// Requests the default adapter's power state; observed `Powered` remains signal-authoritative.
+    /// User-explicit power request (quick controls, control protocol). Persists the choice so the
+    /// next session restores it; observed `Powered` remains signal-authoritative.
     pub fn set_powered(&self, powered: bool) -> FlameResult<()> {
+        self.user_power_toggled.set(true);
+        if let Some(path) = &self.power_store
+            && let Err(error) = bluetooth_power::save(path, PowerIntent::from_powered(powered))
+        {
+            eprintln!("flamewm-integrations-linux: bluetooth power choice not saved: {error}");
+        }
+        self.request_power(powered)
+    }
+
+    /// Non-persisted power request for airplane mode, which restores its own saved state.
+    pub fn set_powered_transient(&self, powered: bool) -> FlameResult<()> {
+        self.request_power(powered)
+    }
+
+    fn request_power(&self, powered: bool) -> FlameResult<()> {
         // Powering off ends any session this facade started; stop it explicitly first.
         if !powered {
             let _ = self.set_discovering(false);
@@ -1557,6 +1621,10 @@ mod tests {
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
             rfkill_blocked: false,
+            power_intent: None,
+            power_store: None,
+            power_restore: RefCell::new(StartupPowerRestore::default()),
+            user_power_toggled: Cell::new(false),
         };
         assert!(
             control
@@ -1575,6 +1643,10 @@ mod tests {
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
             rfkill_blocked: false,
+            power_intent: None,
+            power_store: None,
+            power_restore: RefCell::new(StartupPowerRestore::default()),
+            user_power_toggled: Cell::new(false),
         };
         let action = flamewm_api::system::BluetoothDeviceAction::new(DeviceOp::Pair, MAC)
             .expect("valid address");
@@ -1589,6 +1661,10 @@ mod tests {
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant: DormantWatch::new().expect("pair"),
             rfkill_blocked: false,
+            power_intent: None,
+            power_store: None,
+            power_restore: RefCell::new(StartupPowerRestore::default()),
+            user_power_toggled: Cell::new(false),
         }
     }
 

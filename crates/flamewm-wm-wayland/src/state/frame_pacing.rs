@@ -269,8 +269,10 @@ impl RenderTimeJournal {
             // `max` then `min` never panics when a caller passes a sub-millisecond vblank.
             .max(MIN_RENDER_ESTIMATE)
             .min(cap);
-        if low_power && cap > Duration::from_micros(1) {
-            estimate = estimate.max(cap.checked_sub(Duration::from_micros(1)).unwrap());
+        if low_power {
+            // Saturating: a sub-microsecond cap leaves the estimate unchanged instead of
+            // underflowing (the old guard had to special-case it).
+            estimate = estimate.max(cap.saturating_sub(Duration::from_micros(1)));
         }
         Some(estimate)
     }
@@ -571,8 +573,9 @@ impl FlipFifo {
     /// The oldest flip retires (its vblank presented it).
     pub fn pop_oldest(&mut self) -> Option<FlipSlot> {
         let first = self.oldest()?;
-        self.slots.copy_within(1.., 0);
-        self.slots[FLIP_FIFO_DEPTH - 1] = None;
+        // Shift only the live entries; the slots past `len` are already `None`.
+        self.slots.copy_within(1..self.len, 0);
+        self.slots[self.len - 1] = None;
         self.len -= 1;
         Some(first)
     }

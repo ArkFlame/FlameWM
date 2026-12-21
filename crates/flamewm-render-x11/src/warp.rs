@@ -87,12 +87,26 @@ pub unsafe fn upload_warp_source(
     let pixmap = unsafe { upload_pixmap_depth(display, capture, 24) }?;
     // SAFETY: `display` and `pixmap` are live; the picture is owned by the returned source.
     match unsafe { api.create_standard_picture(display, pixmap, PICT_STANDARD_RGB_24) } {
-        Ok(picture) => Ok(WarpSource {
-            pixmap,
-            picture,
-            width: capture.width,
-            height: capture.height,
-        }),
+        Ok(picture) => {
+            // Set the filter once here instead of on every warp frame: the picture's filter
+            // persists on the server for the lifetime of the picture.
+            if api.capabilities().picture_filter
+                && let Err(error) = unsafe { api.set_bilinear_filter(display, picture) }
+            {
+                // SAFETY: both ids were created above and are not used again.
+                unsafe {
+                    api.free_picture(display, picture);
+                    crate::native::xresource::free_pixmap_raw(display, pixmap);
+                }
+                return Err(error);
+            }
+            Ok(WarpSource {
+                pixmap,
+                picture,
+                width: capture.width,
+                height: capture.height,
+            })
+        }
         Err(error) => {
             // SAFETY: `pixmap` was created above and is not used again.
             unsafe { crate::native::xresource::free_pixmap_raw(display, pixmap) };
@@ -160,10 +174,6 @@ unsafe fn paint_bands(
     bands: &[LampBand],
     origin: (f64, f64),
 ) -> Result<(), String> {
-    if api.capabilities().picture_filter {
-        // SAFETY: `source` is a live picture on `display`.
-        unsafe { api.set_bilinear_filter(display, source) }?;
-    }
     for band in bands {
         let Some((rect, matrix)) = band_transform(band, origin) else {
             continue;

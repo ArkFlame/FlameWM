@@ -30,6 +30,16 @@ pub const fn ring_alpha(opacity: u8, coverage: u8) -> u8 {
 /// One strip of the ring: `(x, y, width, height, rgba)`, positioned from the frame origin.
 pub type OutlineStrip = (u32, u32, u32, u32, Vec<u8>);
 
+/// Whether pixel `(x, y)` lies on the plain `thickness`-wide rectangular border of a
+/// `width` x `height` rect. Written without `x + thickness`, whose u32 sum can overflow for an
+/// extreme width; the saturated form is the exact mathematical test.
+fn on_rect_border(width: u32, height: u32, thickness: u32, x: u32, y: u32) -> bool {
+    x < thickness
+        || y < thickness
+        || x >= width.saturating_sub(thickness)
+        || y >= height.saturating_sub(thickness)
+}
+
 /// Whether a point is inside the rounded rectangle `w` x `h` with corner `radius`.
 fn inside_rounded(px: f32, py: f32, w: f32, h: f32, radius: f32) -> bool {
     if px < 0.0 || py < 0.0 || px >= w || py >= h {
@@ -58,9 +68,11 @@ pub fn ring_coverage(width: u32, height: u32, radius: u32, thickness: u32, x: u3
     let radius = radius.min(half);
     if radius <= 1 {
         // A plain rectangular border `thickness` px wide: every outermost pixel, nothing else.
-        let border =
-            x < thickness || y < thickness || x + thickness >= width || y + thickness >= height;
-        return if border { 255 } else { 0 };
+        return if on_rect_border(width, height, thickness, x, y) {
+            255
+        } else {
+            0
+        };
     }
     let (w, h) = (width as f32, height as f32);
     let (outer, inner) = (radius as f32, radius.saturating_sub(thickness) as f32);
@@ -122,9 +134,11 @@ pub fn ring_coverage_sdf(
     }
     let radius = radius.min(half);
     if radius <= 1 {
-        let border =
-            x < thickness || y < thickness || x + thickness >= width || y + thickness >= height;
-        return if border { 255 } else { 0 };
+        return if on_rect_border(width, height, thickness, x, y) {
+            255
+        } else {
+            0
+        };
     }
     let (w, h) = (width as f32, height as f32);
     let (outer, inner) = (radius as f32, radius.saturating_sub(thickness) as f32);
@@ -393,6 +407,8 @@ fn strip_rgba(
     (x0, y0, w, h): (u32, u32, u32, u32),
 ) -> Vec<u8> {
     let mut out = vec![0_u8; w as usize * h as usize * 4];
+    // The colour bytes are loop-invariant: split them once, not once per painted pixel.
+    let (r, g, b) = ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
     for y in 0..h {
         for x in 0..w {
             let coverage = ring_coverage(width, height, radius, thickness, x0 + x, y0 + y);
@@ -400,12 +416,7 @@ fn strip_rgba(
                 continue;
             }
             let at = ((y as usize * w as usize) + x as usize) * 4;
-            out[at..at + 4].copy_from_slice(&[
-                (rgb >> 16) as u8,
-                (rgb >> 8) as u8,
-                rgb as u8,
-                ring_alpha(alpha, coverage),
-            ]);
+            out[at..at + 4].copy_from_slice(&[r, g, b, ring_alpha(alpha, coverage)]);
         }
     }
     out

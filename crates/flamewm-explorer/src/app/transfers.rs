@@ -262,22 +262,22 @@ impl ExplorerApp {
         if !drag.dragging {
             return false;
         }
+        // One hit-test for the whole release: the remote decision, the destination and both
+        // branches used to run the same scan up to three times.
+        let target = self.drop_target_at(e.x, e.y);
         if remote::is_remote(&drag.source)
             || remote::is_remote(self.model.tab().path())
-            || self
-                .drop_target_at(e.x, e.y)
-                .is_some_and(|folder| remote::is_remote(&folder))
+            || target.as_deref().is_some_and(remote::is_remote)
         {
             // Remote drags copy (no moves); the drop folder may be local or remote.
-            let Some(destination) = self.drop_target_at(e.x, e.y) else {
+            let Some(destination) = target.as_ref() else {
                 self.model.status = "Drop cancelled (choose a folder)".into();
                 return true;
             };
-            let sources: Vec<PathBuf> = self
-                .drag_files(&drag)
-                .into_iter()
-                .filter(|s| s.parent() != Some(destination.as_path()))
-                .collect();
+            // Filter in place: collecting into a second Vec doubled the allocation.
+            let mut sources = self.drag_files(&drag);
+            sources.retain(|s| s.parent() != Some(destination.as_path()));
+            let destination = destination.clone();
             self.last_click = None;
             self.context = None;
             self.confirm_remote_copy(sources, destination);
@@ -285,7 +285,7 @@ impl ExplorerApp {
         }
         self.last_click = None;
         self.context = None;
-        let Some(destination) = self.drop_target_at(e.x, e.y) else {
+        let Some(destination) = target else {
             self.model.status = "Drop cancelled (choose a folder)".into();
             return true;
         };
@@ -925,5 +925,55 @@ impl ExplorerApp {
                 }
             }
         }
+    }
+}
+
+impl ExplorerApp {
+    /// Ctrl+C / Ctrl+X in an active text field: the selection goes to the system clipboard (cut also removes it).
+    pub(crate) fn field_copy(&mut self, cut: bool) {
+        let text = if cut {
+            self.field.cut_selection()
+        } else {
+            self.field.selected_text()
+        };
+        let Some(text) = text else { return };
+        aux_pool().submit(move || match Clipboard::connect() {
+            Ok(clipboard) => {
+                if let Err(error) = clipboard.set_text(&text) {
+                    eprintln!("flamewm-explorer: text clipboard unavailable: {error}");
+                }
+            }
+            Err(error) => eprintln!("flamewm-explorer: system clipboard unavailable: {error}"),
+        });
+    }
+
+    /// Ctrl+V in an active text field: reads the clipboard text off the UI thread; `FieldPaste` inserts it.
+    pub(crate) fn request_field_paste(&mut self) {
+        let Some((tx, mut wake)) = self
+            .events
+            .as_ref()
+            .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+        else {
+            return;
+        };
+        aux_pool().submit(move || {
+            let text = Clipboard::connect()
+                .ok()
+                .and_then(|clipboard| clipboard.get_text().ok().flatten());
+            if let Some(text) = text
+                && tx.send(WorkerResult::FieldPaste(text)).is_ok()
+            {
+                let _ = wake.write_all(&[1]);
+            }
+        });
+    }
+
+    /// Inserts pasted text into the active field as one line.
+    pub(crate) fn apply_field_paste(&mut self, text: &str) {
+        if self.edit.is_none() {
+            return;
+        }
+        let line: String = text.chars().filter(|c| !c.is_control()).collect();
+        self.field.insert(&line);
     }
 }

@@ -25,7 +25,7 @@ pub const MAX_CAPTURE_PIXELS: u64 = 3840 * 2160;
 const MAX_UPLOAD_STAGING_BYTES: usize = 4 * 1024 * 1024;
 
 fn upload_strip_height(width: u32, height: u32) -> u32 {
-    let bytes_per_row = width as usize * 4;
+    let bytes_per_row = (width as usize).saturating_mul(4).max(1);
     (MAX_UPLOAD_STAGING_BYTES / bytes_per_row)
         .max(1)
         .min(height as usize) as u32
@@ -243,6 +243,9 @@ fn embed_subrect_argb(
     check_capture_size(width, height).ok()?;
     let row_bytes = cw as usize * 4;
     if pixels.len() != row_bytes * ch as usize {
+        return None;
+    }
+    if vx.checked_add(cw)? > width || vy.checked_add(ch)? > height {
         return None;
     }
     let mut argb = vec![0u8; width as usize * height as usize * 4];

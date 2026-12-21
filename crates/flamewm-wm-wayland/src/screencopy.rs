@@ -550,10 +550,12 @@ pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]
             fail(live);
             return;
         }
+        // One capture instant for every frame of this readback: they all show the same pixels,
+        // and the clock read must not be repeated per queued client.
+        let (hi, lo, nsec) = timestamp();
         for copy in live {
             match write_buffer(&copy.buffer, width, height, xrgb.as_slice()) {
                 Ok(()) => {
-                    let (hi, lo, nsec) = timestamp();
                     copy.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
                     if copy.with_damage {
                         let (x, y, damage_width, damage_height) = full_damage(width, height);

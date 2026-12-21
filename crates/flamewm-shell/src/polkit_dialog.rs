@@ -328,9 +328,9 @@ impl PolkitDialog {
     /// User pressed cancel on the active prompt. Returns its cookie so the caller can finish it
     /// on the agent side. The password is wiped when the model drops.
     pub fn cancel(&mut self) -> Option<String> {
-        let model = self.active.take()?;
+        let mut model = self.active.take()?;
         self.active = self.pending.pop_front();
-        Some(model.cookie.clone())
+        Some(std::mem::take(&mut model.cookie))
     }
 
     /// Submits the active prompt's answer.

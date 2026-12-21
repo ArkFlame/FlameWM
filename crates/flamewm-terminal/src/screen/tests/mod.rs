@@ -410,3 +410,72 @@ fn throughput_probe() {
         );
     }
 }
+
+/// Takes dirty rows as `(all, rows)`; the renderer receives both the wholesale flag and the per-row list.
+fn take_dirty(screen: &mut Screen) -> (bool, Vec<usize>) {
+    let mut rows = Vec::new();
+    let all = screen.take_dirty_into(&mut rows);
+    (all, rows)
+}
+
+/// Writes a distinct non-blank label into every row so a full-screen operation must dirty every row.
+fn fill_all_rows(screen: &mut Screen) {
+    let mut bytes = Vec::new();
+    for row in 1..=screen.rows() {
+        bytes.extend_from_slice(format!("\x1b[{row};1Hrow {row}").as_bytes());
+    }
+    feed(screen, &bytes);
+}
+
+#[test]
+fn a_full_screen_scroll_marks_the_window_dirty() {
+    let mut screen = Screen::new(10, 4, 100);
+    fill_all_rows(&mut screen);
+    let _ = take_dirty(&mut screen);
+    // Linefeed on the bottom row scrolls the full live grid into scrollback.
+    feed(&mut screen, b"\x1b[4;1H\n");
+    let (all, _) = take_dirty(&mut screen);
+    assert!(
+        all,
+        "a scroll moves every visible line and dirties the window"
+    );
+    assert_eq!(screen.take_scroll_shift(), 1);
+}
+
+#[test]
+fn a_full_clear_dirties_every_row() {
+    let mut screen = Screen::new(10, 4, 100);
+    fill_all_rows(&mut screen);
+    let _ = take_dirty(&mut screen);
+    feed(&mut screen, b"\x1b[2J");
+    let (all, rows) = take_dirty(&mut screen);
+    assert!(
+        all || rows == (0..4).collect::<Vec<_>>(),
+        "a full clear must dirty every row, got all={all} rows={rows:?}"
+    );
+}
+
+#[test]
+fn a_resize_dirties_every_row() {
+    let mut screen = Screen::new(10, 4, 100);
+    fill_all_rows(&mut screen);
+    let _ = take_dirty(&mut screen);
+    screen.resize(12, 4);
+    let (all, _) = take_dirty(&mut screen);
+    assert!(all, "a resize remaps the grid and dirties every row");
+}
+
+#[test]
+fn an_alt_screen_switch_dirties_every_row() {
+    let mut screen = Screen::new(10, 4, 100);
+    fill_all_rows(&mut screen);
+    let _ = take_dirty(&mut screen);
+    feed(&mut screen, b"\x1b[?1049h");
+    let (all, _) = take_dirty(&mut screen);
+    assert!(all, "entering the alternate screen replaces every row");
+    feed(&mut screen, b"alt");
+    let _ = take_dirty(&mut screen);
+    feed(&mut screen, b"\x1b[?1049l");
+    let (all, _) = take_dirty(&mut screen);
+    assert!(all, "leaving the alternate screen restores every row");
+}

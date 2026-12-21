@@ -17,10 +17,11 @@ pub(super) fn project_task_rows(
                 flamewm_ui_core::MenuEntry::Action { id, .. } => Some(id),
                 _ => None,
             });
-    for (index, row) in actions.enumerate() {
-        let element = format!("context-task-{row}");
-        document.visible(&element, true)?;
-        super::context_menu::mark_menu_row(document, &element, highlight == Some(index))?;
+    for (index, mut row) in actions.enumerate() {
+        // The entry's own id String is reused for the element id: no second allocation per row.
+        row.insert_str(0, "context-task-");
+        document.visible(&row, true)?;
+        super::context_menu::mark_menu_row(document, &row, highlight == Some(index))?;
     }
     Ok(())
 }

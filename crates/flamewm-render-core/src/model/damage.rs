@@ -262,19 +262,22 @@ pub fn choose_damage_strategy(input: DamageCostInput<'_>) -> DamageStrategy {
         return DamageStrategy::CursorOnly(rect);
     }
     let costs = estimate_damage_cost(metrics, input.estimated_draw_cost);
+    // Both fractions are divisions; compute them once for the three rules below.
+    let overlap_fraction = metrics.overlap_fraction();
+    let total_fraction = metrics.total_fraction();
     // Many overlapping rects covering most of the output pay the clip and replay cost hundreds of
     // times; one outward bound covers every pixel they touch.
     if metrics.rect_count >= DAMAGE_MERGE_RECT_LIMIT
-        && metrics.overlap_fraction() >= DAMAGE_OVERLAP_FRACTION
-        && metrics.total_fraction() >= DAMAGE_MERGE_AREA_FRACTION
+        && overlap_fraction >= DAMAGE_OVERLAP_FRACTION
+        && total_fraction >= DAMAGE_MERGE_AREA_FRACTION
     {
         return DamageStrategy::MergedRegion(coalesced_bound(input.rects, metrics.merged_rect));
     }
     // Sparse few-rect damage stays precise even when its bound is large: two opposite-corner
     // changes must not repaint the space between them.
     if metrics.rect_count <= DAMAGE_SPARSE_RECT_LIMIT
-        && metrics.overlap_fraction() <= DAMAGE_OVERLAP_FRACTION
-        && metrics.total_fraction() <= DAMAGE_FULL_AREA_FRACTION
+        && overlap_fraction <= DAMAGE_OVERLAP_FRACTION
+        && total_fraction <= DAMAGE_FULL_AREA_FRACTION
     {
         return DamageStrategy::PreciseRegions;
     }
@@ -287,8 +290,8 @@ pub fn choose_damage_strategy(input: DamageCostInput<'_>) -> DamageStrategy {
         metrics.merged_area_px.saturating_sub(metrics.total_area_px) as f32
             / metrics.merged_area_px as f32
     };
-    if metrics.overlap_fraction() <= DAMAGE_OVERLAP_FRACTION
-        && metrics.total_fraction() <= DAMAGE_FULL_AREA_FRACTION
+    if overlap_fraction <= DAMAGE_OVERLAP_FRACTION
+        && total_fraction <= DAMAGE_FULL_AREA_FRACTION
         && gap_fraction >= DAMAGE_MERGE_GAP_FRACTION
     {
         return DamageStrategy::Batched;
@@ -598,18 +601,17 @@ fn explained_by_flow_sibling(
 /// that merely overlap or touch in x are left separate: a bounding rect would paint empty space.
 #[must_use]
 pub fn coalesce_bands(rects: &[Rect]) -> Vec<Rect> {
-    let mut sorted: Vec<Rect> = rects
-        .iter()
-        .copied()
-        .filter(|rect| {
-            rect.x.is_finite()
-                && rect.y.is_finite()
-                && rect.width.is_finite()
-                && rect.height.is_finite()
-                && rect.width > 0.0
-                && rect.height > 0.0
-        })
-        .collect();
+    // Every input rect can survive the filter, so reserve them all: one allocation for the
+    // band sort instead of geometric regrowth.
+    let mut sorted: Vec<Rect> = Vec::with_capacity(rects.len());
+    sorted.extend(rects.iter().copied().filter(|rect| {
+        rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+            && rect.width > 0.0
+            && rect.height > 0.0
+    }));
     // Four keys determine all rect fields, so distinct rects never compare Equal.
     sorted.sort_unstable_by(|a, b| {
         a.y.total_cmp(&b.y)
@@ -846,6 +848,60 @@ impl RuntimeDocument {
             child = node.next_sibling;
         }
         Some(owner)
+    }
+
+    /// Paint-only change of a node's inherited text colour. A text-only isolated element repaints inside
+    /// its own box, so the damage is that node alone; any other shape keeps the whole-surface repaint.
+    pub(super) fn touch_text_paint(&mut self, index: u32) {
+        if self.isolated_box_owner(index) == Some(index) {
+            self.touch_node(index, DirtyReason::Paint, false);
+        } else {
+            self.touch_paint();
+        }
+    }
+
+    /// Paint-only change that reaches `index` and every descendant (group opacity, corner clip).
+    /// Boxes do not move, so each node of the subtree is damaged in place with `Paint`; the layout
+    /// revision and memo stay valid. A subtree past `DAMAGE_DIRTY_NODE_LIMIT` takes the full path.
+    pub(super) fn touch_subtree_paint(&mut self, index: u32) {
+        let fits = {
+            let nodes = &self.document.nodes;
+            let dirty = &mut self.dirty.nodes;
+            let mut visited = 0usize;
+            let mut current = index;
+            'walk: loop {
+                visited += 1;
+                if visited > DAMAGE_DIRTY_NODE_LIMIT {
+                    break 'walk false;
+                }
+                // Keep a stronger reason already recorded for this node (Geometry/Layout).
+                dirty.entry(current).or_insert(DirtyReason::Paint);
+                if let Some(child) = nodes[current as usize].first_child {
+                    current = child;
+                    continue;
+                }
+                // Pre-order walk without a stack: climb until a next sibling exists.
+                loop {
+                    if current == index {
+                        break 'walk true;
+                    }
+                    if let Some(next) = nodes[current as usize].next_sibling {
+                        current = next;
+                        break;
+                    }
+                    match nodes[current as usize].parent {
+                        Some(parent) => current = parent,
+                        None => break 'walk false,
+                    }
+                }
+            }
+        };
+        if !fits {
+            self.touch();
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.pending_damage = self.pending_damage.merge(SurfaceDamage::Full);
     }
 
     /// Records a layout-affecting change of `index` as a patch of its isolated box owner instead

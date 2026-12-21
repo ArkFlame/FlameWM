@@ -154,19 +154,19 @@ impl ConfigStore {
         }
         // Files without a group switch migrate: a group holding any non-default member is switched on.
         // Clean groups stay off. A file that names its switch keeps the stated value.
+        let defaults = default_settings();
         for group in flamewm_api::settings_groups::SWITCH_GROUPS {
             if seen_keys.contains(group.switch) {
                 continue;
             }
-            let defaults = ProductSettings::default();
             let custom = group.members.iter().any(|(member, _)| {
                 stable_setting(member)
-                    .is_some_and(|row| (row.get)(&snapshot) != (row.get)(&defaults))
+                    .is_some_and(|row| (row.get)(&snapshot) != (row.get)(defaults))
             });
             if let Some(row) = stable_setting(group.switch) {
                 (row.set)(
                     &mut snapshot,
-                    &defaults,
+                    defaults,
                     Some(&SettingValue::Boolean(custom)),
                     group.switch,
                 )?;
@@ -185,12 +185,8 @@ impl ConfigStore {
         }
         // Files clamp an out-of-range edge-snap distance instead of rejecting the whole file.
         snapshot.edge_snap_threshold_px = snapshot.edge_snap_threshold_px.clamp(4, 64);
-        let mut clamped_any = false;
-        if clamp_ranges {
-            let before = snapshot.clone();
-            snapshot.clamp_ranges();
-            clamped_any = before != snapshot;
-        }
+        // `clamp_ranges` reports whether it changed anything, so no full snapshot copy is needed.
+        let clamped_any = clamp_ranges && snapshot.clamp_ranges();
         snapshot.validate()?;
         migrate_legacy_acceleration(&mut snapshot, has_render_backend);
         Ok((snapshot, clamped_any))

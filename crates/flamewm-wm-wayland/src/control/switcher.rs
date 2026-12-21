@@ -2,7 +2,7 @@
 
 use super::*;
 use flamewm_api::switcher::SwitcherThumb;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Most previews kept across opens. Matches `MAX_THUMBS` in the X11 path
@@ -12,6 +12,9 @@ const THUMB_CAP: usize = 24;
 /// Previews captured eagerly at open. Every other window is captured lazily, when it becomes the
 /// highlighted entry, so a long list costs no readbacks it never shows.
 const EAGER_CAPTURES: usize = 4;
+
+/// Below this many entries a linear scan beats building an id index (and allocating it).
+const INDEX_THRESHOLD: usize = 8;
 
 /// Sentinel entry for the virtual Desktop row. It is appended after every real window, has no
 /// preview and no capture, and selecting it reveals the desktop (`reveal_desktop`) instead of
@@ -42,7 +45,8 @@ pub(super) struct ThumbCache {
     /// Oldest capture first, with its capture time. A repeat `store` for a window moves it to the back.
     slots: VecDeque<(WindowId, Instant, SwitcherThumb)>,
     /// Windows whose preview this open already sent, so later publishes send a reference only.
-    announced: Vec<WindowId>,
+    /// A set: membership is the only question asked, and a list made each publish quadratic.
+    announced: HashSet<WindowId>,
     /// Set while the session is locked: no pixels may be stored or published.
     locked: bool,
 }
@@ -50,6 +54,13 @@ pub(super) struct ThumbCache {
 /// Process-wide preview generations. Unique across opens, so the shell's pixel cache never serves
 /// one window's pixels for another window of a later open.
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The shared empty pixel buffer a reference publish carries: an `Arc` clone instead of a fresh
+/// allocation for every entry on every publish.
+fn empty_pixels() -> std::sync::Arc<Vec<u8>> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<u8>>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(Vec::new())))
+}
 
 impl ThumbCache {
     /// Drops every pre-lock preview and blocks captures and publishes until `unlock`.
@@ -80,7 +91,7 @@ impl ThumbCache {
                 NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         }
         self.slots.retain(|(known, _, _)| *known != id);
-        self.announced.retain(|known| *known != id);
+        self.announced.remove(&id);
         if self.slots.len() == THUMB_CAP {
             self.slots.pop_front();
         }
@@ -115,10 +126,10 @@ impl ThumbCache {
                 width: thumb.width,
                 height: thumb.height,
                 generation: thumb.generation,
-                rgba: std::sync::Arc::new(Vec::new()),
+                rgba: empty_pixels(),
             });
         }
-        self.announced.push(id);
+        self.announced.insert(id);
         Some(thumb.clone())
     }
 }
@@ -530,7 +541,9 @@ impl Service {
         };
         let thumbs = self.thumbs.borrow();
         let highlighted = switcher.order.get(switcher.selected).copied();
-        for id in std::mem::take(&mut switcher.dirty) {
+        // Pop in place instead of `mem::take`: that allocated a fresh Vec on every run just to
+        // move the one surviving highlighted id back.
+        while let Some(id) = switcher.dirty.pop() {
             // A window that is no longer highlighted drops its refresh; highlight queues it again.
             if Some(id) != highlighted {
                 continue;
@@ -551,9 +564,11 @@ impl Service {
         let Some(switcher) = slot.as_mut() else {
             return;
         };
-        let before = switcher.order.clone();
+        // `prune_gone` only ever removes entries, so an unchanged length means unchanged order:
+        // no need to clone the whole list on every dispatch while the switcher is open.
+        let before = switcher.order.len();
         prune_gone(switcher, |id| id == DESKTOP_ENTRY || exists(id));
-        if switcher.order == before {
+        if switcher.order.len() == before {
             return;
         }
         if !switcher_has_window(&switcher.order) {
@@ -621,26 +636,46 @@ impl Service {
         let signal = match view {
             Some((order, selected, thumbs)) => {
                 let windows = self.mirror.borrow();
+                let active = i32::try_from(windows.active_workspace).unwrap_or(-1);
+                // Index the mirror once: the switcher order names the same windows, so a scan per
+                // entry made this quadratic, and `active` is the same for every entry.
+                let by_id: std::collections::HashMap<_, _> = if order.len() >= INDEX_THRESHOLD {
+                    windows
+                        .windows
+                        .iter()
+                        .map(|window| (window.reference.id, window))
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let window_of = |id: &WindowId| {
+                    if by_id.is_empty() {
+                        windows
+                            .windows
+                            .iter()
+                            .find(|window| window.reference.id == *id)
+                    } else {
+                        by_id.get(id).copied()
+                    }
+                };
                 let entries = order
                     .iter()
                     .zip(thumbs)
                     .map(|(id, thumb)| {
-                        let active = i32::try_from(windows.active_workspace).unwrap_or(-1);
                         let (title, app_id, minimised, other_workspace) = if *id == DESKTOP_ENTRY {
                             (DESKTOP_TITLE.to_owned(), String::new(), false, false)
                         } else {
-                            windows
-                                .windows
-                                .iter()
-                                .find(|window| window.reference.id == *id)
-                                .map_or((String::new(), String::new(), false, false), |window| {
+                            window_of(id).map_or(
+                                (String::new(), String::new(), false, false),
+                                |window| {
                                     (
                                         window.title.clone(),
                                         window.app_id.as_str().to_owned(),
                                         window.state == WindowState::Minimized,
                                         !window.sticky && window.workspace.index != active,
                                     )
-                                })
+                                },
+                            )
                         };
                         SwitcherEntry {
                             title,

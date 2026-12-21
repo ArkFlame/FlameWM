@@ -181,6 +181,15 @@ fn longs(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
+/// First `c_long` of a format-32 property, read in place. Callers that only need the
+/// leading word (XdndAware version) avoid `longs`' whole-list allocation.
+fn first_long(bytes: &[u8]) -> Option<u64> {
+    const WIDTH: usize = std::mem::size_of::<c_long>();
+    let mut raw = [0u8; WIDTH];
+    raw.copy_from_slice(bytes.get(..WIDTH)?);
+    Some(c_long::from_ne_bytes(raw) as u64)
+}
+
 /// Reads a property, optionally deleting it. Returns `(type, format, bytes)`.
 ///
 /// # Safety
@@ -745,9 +754,7 @@ impl X11App {
                 .find_map(|&window| {
                     read_property(self.display, window, aware, false)
                         .and_then(|(_, format, bytes)| {
-                            (format == 32)
-                                .then(|| longs(&bytes).first().copied())
-                                .flatten()
+                            (format == 32).then(|| first_long(&bytes)).flatten()
                         })
                         .map(|version| (window, version))
                 })

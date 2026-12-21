@@ -163,3 +163,23 @@ fn shift_tab_moves_back_and_space_activates_the_focused_button() {
     assert!(app.dialog.is_none());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn field_menu_offers_only_text_commands() {
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    app.begin_edit(EditMode::Path, "/usr".into(), None);
+    app.context_field = true;
+    app.context = Some((10.0, 10.0));
+    let offered = |app: &ExplorerApp, item: &str| app.menu_item_enabled(item, None, false, false, false);
+    assert!(!offered(&app, "cut"));
+    assert!(!offered(&app, "copy"));
+    assert!(offered(&app, "paste"));
+    assert!(offered(&app, "selectall"));
+    assert!(!offered(&app, "rename"));
+    assert!(!offered(&app, "trash"));
+    app.field.select_all();
+    assert!(offered(&app, "cut"));
+    assert!(offered(&app, "copy"));
+    app.field.set(String::new());
+    assert!(!offered(&app, "selectall"));
+}

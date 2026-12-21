@@ -320,3 +320,25 @@ fn pointer_drag_to_track_end_is_capped_at_100_or_150() {
         Some(75)
     );
 }
+
+#[test]
+fn slider_move_on_a_muted_row_unmutes_once_per_interval() {
+    let mut snapshot = quick(AudioTab::Devices, false);
+    std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints[0].muted = true;
+    let unmute = unmute_before_volume(&mut snapshot, 0);
+    assert!(matches!(
+        unmute,
+        Some(ControlRequest::SystemAction {
+            action: SystemAction::SetMute(flamewm_api::system::AudioMuteAction {
+                muted: false,
+                ..
+            }),
+            ..
+        })
+    ));
+    // Further drag writes before the row reports unmuted send no storm of unmutes.
+    assert!(unmute_before_volume(&mut snapshot, 0).is_none());
+    std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints[0].muted = false;
+    assert!(unmute_before_volume(&mut snapshot, 0).is_none());
+    assert!(snapshot.audio_unmute_sent.is_none());
+}

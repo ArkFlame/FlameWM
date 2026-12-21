@@ -79,8 +79,9 @@ pub(crate) fn first_difference(
     rect: PixelRegion,
 ) -> Option<(u32, u32, u32, u32)> {
     let (x0, y0) = (rect.x as u32, rect.y as u32);
-    for y in y0..y0 + rect.height {
-        for x in x0..x0 + rect.width {
+    // Saturating ends: a rect at the coordinate limit must not wrap and re-enter the frame.
+    for y in y0..y0.saturating_add(rect.height) {
+        for x in x0..x0.saturating_add(rect.width) {
             let i = y as usize * w as usize + x as usize;
             match (expected.get(i), actual.get(i)) {
                 (Some(e), Some(a)) if e == a => {}
@@ -165,22 +166,30 @@ impl X11App {
         let head = unsafe { &*(image as *const XImageHead) };
         let stride = head.bytes_per_line as usize;
         let row_bytes = w as usize * 4;
-        let mut bytes = Vec::with_capacity(row_bytes * h as usize);
+        // A short or negative stride would make every row read past its own line (and the last
+        // one past the image allocation), so reject it before any row slice is built.
+        if head.data.is_null() || head.bytes_per_line <= 0 || stride < row_bytes {
+            unsafe { XDestroyImage(image) };
+            return Err("XGetImage of backbuffer has an invalid stride".to_string());
+        }
+        // Decode row by row straight into words: the old path copied every row into a byte
+        // buffer and then walked it again, holding both the bytes and the words at peak.
+        let mut words = Vec::with_capacity(w as usize * h as usize);
         for row in 0..h as usize {
             // SAFETY: each row lies inside the image data (stride * height bytes).
             let line = unsafe {
                 std::slice::from_raw_parts(head.data.add(row * stride) as *const u8, row_bytes)
             };
-            bytes.extend_from_slice(line);
+            words.extend(
+                line.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px| u32::from_ne_bytes([px[0], px[1], px[2], px[3]])),
+            );
         }
         // SAFETY: matches the XGetImage above.
         unsafe { XDestroyImage(image) };
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|px| u32::from_ne_bytes([px[0], px[1], px[2], px[3]]))
-            .collect())
+        Ok(words)
     }
 
     /// Paranoid check after a full repaint: `region` is the frame the region repaint produced, and

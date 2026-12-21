@@ -17,9 +17,8 @@ impl ExplorerApp {
         let path = self.selected()?;
         self.model
             .tab()
-            .entries
-            .iter()
-            .any(|entry| entry.path == path && entry.directory)
+            .entry_for_path(&path)
+            .is_some_and(|entry| entry.directory)
             .then_some(path)
     }
 
@@ -651,9 +650,8 @@ impl ExplorerApp {
             if self
                 .model
                 .tab()
-                .entries
-                .iter()
-                .any(|entry| entry.path == path && entry.directory)
+                .entry_for_path(path)
+                .is_some_and(|entry| entry.directory)
             {
                 self.navigate(path.to_path_buf());
             } else {
@@ -665,9 +663,7 @@ impl ExplorerApp {
         let listed = self
             .model
             .tab()
-            .entries
-            .iter()
-            .find(|entry| entry.path == path)
+            .entry_for_path(path)
             .map(|entry| entry.directory);
         if listed.unwrap_or_else(|| crate::probe::is_dir(path)) {
             self.navigate(path.to_path_buf());
@@ -716,8 +712,7 @@ impl ExplorerApp {
     }
 
     pub(crate) fn tab_shows(&self, url: &RemoteUrl) -> bool {
-        remote::url_of(self.model.tab().path())
-            .is_some_and(|tab| tab.to_string() == url.to_string())
+        remote::url_of(self.model.tab().path()).is_some_and(|tab| tab == *url)
     }
 
     pub(crate) fn selected_files(&self) -> Vec<PathBuf> {

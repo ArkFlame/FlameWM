@@ -27,11 +27,13 @@ fn set_icons(
     active: Option<WeatherCondition>,
     shown: bool,
 ) -> Result<(), String> {
+    // One buffer for the whole condition sweep: the id is rewritten in place, not reallocated.
+    let mut id = String::with_capacity(prefix.len() + 24);
     for condition in WeatherCondition::ALL {
-        document.visible(
-            &format!("{prefix}{}", icon_suffix(condition)),
-            shown && active == Some(condition),
-        )?;
+        id.clear();
+        id.push_str(prefix);
+        id.push_str(icon_suffix(condition));
+        document.visible(&id, shown && active == Some(condition))?;
     }
     Ok(())
 }
@@ -43,8 +45,11 @@ fn set_icon_tints(
     active: WeatherCondition,
     tint: Option<&'static str>,
 ) -> Result<(), String> {
+    let mut id = String::with_capacity(32);
     for condition in WeatherCondition::ALL {
-        let id = format!("tray-weather-{}", icon_suffix(condition));
+        id.clear();
+        id.push_str("tray-weather-");
+        id.push_str(icon_suffix(condition));
         match tint.filter(|_| condition == active) {
             Some(name) => document.foreground_variable(&id, name)?,
             None => document.foreground_clear(&id)?,
@@ -116,25 +121,23 @@ pub fn project_weather_popup(
     document.text_ref("weather-condition", condition_label(view.condition))?;
     document.text("weather-state", view.status)?;
     set_icons(document, "weather-icon-", Some(view.condition), true)?;
+    // One id buffer for the day and result rows: each id is written twice (text + visibility)
+    // from the same buffer instead of formatting it twice per row.
+    let mut id = String::with_capacity(32);
     for row in 1..=WEATHER_DAY_ROWS {
         let day = view.days.get(row - 1);
         let shown = day.is_some() && !picker;
-        document.text_ref(
-            &format!("weather-day-{row}-name"),
-            day.map_or("", |d| d.weekday),
-        )?;
-        document.visible(&format!("weather-day-{row}-name"), shown)?;
-        document.text_ref(
-            &format!("weather-day-{row}-range"),
-            day.map_or("", |d| d.range.as_str()),
-        )?;
-        document.visible(&format!("weather-day-{row}-range"), shown)?;
-        set_icons(
-            document,
-            &format!("weather-day-{row}-icon-"),
-            day.map(|d| d.condition),
-            shown,
-        )?;
+        id.clear();
+        let _ = write!(id, "weather-day-{row}-name");
+        document.text_ref(&id, day.map_or("", |d| d.weekday))?;
+        document.visible(&id, shown)?;
+        id.clear();
+        let _ = write!(id, "weather-day-{row}-range");
+        document.text_ref(&id, day.map_or("", |d| d.range.as_str()))?;
+        document.visible(&id, shown)?;
+        id.clear();
+        let _ = write!(id, "weather-day-{row}-icon-");
+        set_icons(document, &id, day.map(|d| d.condition), shown)?;
     }
     document.visible("weather-offline-veil", offline_dimmed(state))?;
     document.background("weather-offline-veil", UiColor { a: 160, ..veil })?;
@@ -142,18 +145,23 @@ pub fn project_weather_popup(
     document.visible("weather-search-placeholder", search.query.is_empty())?;
     for row in 1..=WEATHER_RESULT_ROWS {
         let location = search.results.get(row - 1).filter(|_| picker);
-        document.text(
-            &format!("weather-result-{row}"),
-            location.map_or_else(String::new, |l| place_name(&l.name, l.country.as_deref())),
-        )?;
-        document.visible(&format!("weather-result-{row}"), location.is_some())?;
+        id.clear();
+        let _ = write!(id, "weather-result-{row}");
+        match location {
+            Some(location) => document.text_ref(
+                &id,
+                &place_name(&location.name, location.country.as_deref()),
+            )?,
+            None => document.text_ref(&id, "")?,
+        }
+        document.visible(&id, location.is_some())?;
     }
     let status = if picker && search.results.is_empty() {
         search_status_text(search.status)
     } else {
         ""
     };
-    document.text("weather-search-status", status.to_owned())?;
+    document.text_ref("weather-search-status", status)?;
     document.visible("weather-search-status", !status.is_empty())?;
     document.text_ref(
         "weather-attribution",

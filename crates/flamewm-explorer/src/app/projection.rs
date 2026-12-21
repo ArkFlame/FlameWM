@@ -1,5 +1,29 @@
 use super::super::*;
 
+/// Document ids of one inline text field span (`<base>-text`, `-pre`, `-sel`, `-post`), built once.
+struct FieldSpanIds {
+    text: String,
+    pre: String,
+    sel: String,
+    post: String,
+}
+
+impl FieldSpanIds {
+    fn new(base: &str) -> Self {
+        Self {
+            text: format!("{base}-text"),
+            pre: format!("{base}-pre"),
+            sel: format!("{base}-sel"),
+            post: format!("{base}-post"),
+        }
+    }
+}
+
+static ADDRESS_FIELD: std::sync::LazyLock<FieldSpanIds> =
+    std::sync::LazyLock::new(|| FieldSpanIds::new("address"));
+static SEARCH_FIELD: std::sync::LazyLock<FieldSpanIds> =
+    std::sync::LazyLock::new(|| FieldSpanIds::new("search"));
+
 /// Rubber-band edge strips in ui/explorer/explorer.html: top, right, bottom, left.
 const EDGE_IDS: [&str; 4] = [
     "selection-top",
@@ -128,6 +152,10 @@ const DIALOG_LINE_CHARS: usize = 140;
 const PREVIEW_IMAGE_EDGE: u32 = 456;
 
 fn clip_dialog_line(text: String) -> String {
+    // chars().count() is at most the byte length: a line this short cannot need clipping.
+    if text.len() <= DIALOG_LINE_CHARS {
+        return text;
+    }
     if text.chars().count() <= DIALOG_LINE_CHARS {
         return text;
     }
@@ -544,6 +572,9 @@ static EMPTY_LABELS: RowLabels = RowLabels {
 struct MenuKey {
     context_place: Option<usize>,
     context_on_entry: bool,
+    /// Menu opened on the active path/search field; its offers depend on the field's selection and text.
+    context_field: bool,
+    field_state: (bool, bool),
     selected: Option<PathBuf>,
     many: bool,
     in_trash: bool,
@@ -679,12 +710,16 @@ impl ExplorerApp {
             .context_place
             .and_then(|i| self.places.get(i))
             .map(|p| (p.removable, p.mounted(), p.group));
+        let context_field = self.context_field && self.edit.is_some();
+        let field_state = (self.field.has_selection(), !self.field.text.is_empty());
         MENU_ENABLED.with(|cell| {
             let mut cell = cell.borrow_mut();
             let stale = match cell.as_ref() {
                 Some((cached, _)) => {
                     cached.context_place != self.context_place
                         || cached.context_on_entry != self.context_on_entry
+                        || cached.context_field != context_field
+                        || cached.field_state != field_state
                         || cached.selected.as_deref() != selected
                         || cached.many != many
                         || cached.in_trash != in_trash
@@ -705,6 +740,8 @@ impl ExplorerApp {
                     MenuKey {
                         context_place: self.context_place,
                         context_on_entry: self.context_on_entry,
+                        context_field,
+                        field_state,
                         selected: selected.map(Path::to_path_buf),
                         many,
                         in_trash,
@@ -725,7 +762,7 @@ impl ExplorerApp {
         })
     }
     /// One context-menu entry's offer state; the arms cover the sidebar, entry and background menus.
-    fn menu_item_enabled(
+    pub(crate) fn menu_item_enabled(
         &self,
         item: &str,
         selected: Option<&Path>,
@@ -733,6 +770,15 @@ impl ExplorerApp {
         in_trash: bool,
         searching: bool,
     ) -> bool {
+        if self.context_field && self.edit.is_some() {
+            // Path/search field menu: text commands only.
+            return match item {
+                "cut" | "copy" => self.field.has_selection(),
+                "paste" => true,
+                "selectall" => !self.field.text.is_empty(),
+                _ => false,
+            };
+        }
         if self.context_place.is_some() {
             // Sidebar menu: bookmarks can be renamed or removed, mounted devices unmounted or ejected.
             match item {
@@ -880,35 +926,22 @@ impl ExplorerApp {
             }
             _ => self.project_crumbs(&mut *doc, &[], 0, &ids)?,
         }
-        doc.visible(
-            "address-text",
+        self.project_field_parts(
+            doc,
+            &ADDRESS_FIELD,
+            matches!(self.edit, Some(EditMode::Path)),
             crumbs.as_ref().is_none_or(|crumbs| crumbs.is_empty()),
-        )?;
-        doc.background(
-            "address-text",
-            if matches!(self.edit, Some(EditMode::Path)) && self.field.has_selection() {
-                self.theme.selection_fill()
-            } else {
-                self.theme.clear()
-            },
         )?;
         // Toolbar fields have fixed widths (the layout engine cannot shrink them): drop the path bar first, then search, so they never overlap.
         doc.visible("address", self.window.0 >= 480.0)?;
         doc.visible("search-toggle", self.window.0 >= 400.0)?;
         // The field shows only the query: a plain placeholder when empty, and the clear button while a search is active.
         match self.edit {
-            Some(EditMode::Search) => doc.text_ref("search-text", &self.field.display())?,
+            Some(EditMode::Search) => {}
             _ if self.search_rows.is_some() => doc.text_ref("search-text", &self.search_text)?,
             _ => doc.text_ref("search-text", "Search")?,
         }
-        doc.background(
-            "search-text",
-            if matches!(self.edit, Some(EditMode::Search)) && self.field.has_selection() {
-                self.theme.selection_fill()
-            } else {
-                self.theme.clear()
-            },
-        )?;
+        self.project_field_parts(doc, &SEARCH_FIELD, matches!(self.edit, Some(EditMode::Search)), true)?;
         doc.visible("search-clear", self.search_rows.is_some())?;
         doc.text_ref("menu-connect-label", "Connect to Server…")?;
         doc.text_ref(
@@ -1240,6 +1273,34 @@ impl ExplorerApp {
         }
         CHROME_KEY.with(|key| key.set(Some(chrome)));
         Ok(())
+    }
+
+    /// Writes an active text field as three adjacent spans (before the selection or caret, the selection, the
+    /// rest), so only the selected range carries the selection fill. `base` is `address` or `search`.
+    /// Writes one inline text field span. The ids are static (`FieldSpanIds`), so an idle field
+    /// costs only the compare-first visibility writes, with no per-frame id formatting.
+    fn project_field_parts(
+        &self,
+        doc: &mut impl UiDocumentAccess,
+        field: &FieldSpanIds,
+        active: bool,
+        idle_text_visible: bool,
+    ) -> Result<(), String> {
+        doc.visible(&field.text, !active && idle_text_visible)?;
+        if !active {
+            for id in [&field.pre, &field.sel, &field.post] {
+                doc.visible(id, false)?;
+            }
+            return Ok(());
+        }
+        let (pre, sel, post) = self.field.parts();
+        doc.text_ref(&field.pre, &pre)?;
+        doc.text_ref(&field.sel, &sel)?;
+        doc.text_ref(&field.post, &post)?;
+        doc.background(&field.sel, self.theme.selection_fill())?;
+        doc.visible(&field.pre, true)?;
+        doc.visible(&field.sel, !sel.is_empty())?;
+        doc.visible(&field.post, true)
     }
 
     /// Leading crumbs folded into the "…" slot: 0 shows every crumb; `fold > 0` hides slots
@@ -1909,11 +1970,14 @@ impl ExplorerApp {
         )?;
         let ids = IdTables::get();
         doc.text("dialog-title", title)?;
-        for (i, line) in
-            (0..DIALOG_LINE_SLOTS).zip(lines.into_iter().chain(std::iter::repeat(String::new())))
-        {
-            doc.visible(&ids.dialog_lines[i], i < shown)?;
-            doc.text(&ids.dialog_lines[i], clip_dialog_line(line))?;
+        let mut lines = lines.into_iter();
+        for (i, id) in ids.dialog_lines.iter().enumerate() {
+            let line = lines.next();
+            doc.visible(id, line.is_some())?;
+            // Hidden slots show nothing, so their text is not rewritten on every projection.
+            if let Some(line) = line {
+                doc.text(id, clip_dialog_line(line))?;
+            }
         }
         for (i, label) in buttons.iter().enumerate() {
             doc.visible(&ids.dialog_buttons[i], label.is_some())?;
@@ -2097,13 +2161,17 @@ impl ExplorerApp {
             // Nonselectable section summary: only sections that actually have
             // rows are named, so "Default app" disappears when no valid default
             // exists and "More apps" disappears until it is expanded.
-            let sections = chooser
-                .group_counts()
-                .into_iter()
-                .filter(|(_, count)| *count > 0)
-                .map(|(group, count)| format!("{} ({count})", group.title()))
-                .collect::<Vec<_>>()
-                .join(" · ");
+            // One buffer instead of a Vec of formatted parts joined into a second String.
+            let mut sections = String::new();
+            for (group, count) in chooser.group_counts() {
+                if count == 0 {
+                    continue;
+                }
+                if !sections.is_empty() {
+                    sections.push_str(" · ");
+                }
+                let _ = std::fmt::write(&mut sections, format_args!("{} ({count})", group.title()));
+            }
             doc.visible("openwith-section", !sections.is_empty())?;
             doc.text("openwith-section", sections)?;
             let (choices, overscan) = chooser.page_choices_with_overscan();

@@ -24,10 +24,14 @@ pub(crate) fn resolve_env_override(
 
 /// Software GL drivers (llvmpipe/softpipe/swrast) are the second fallback stage, not a hard stop.
 pub(crate) fn is_software_renderer(renderer: &str) -> bool {
-    let lower = renderer.to_ascii_lowercase();
-    ["llvmpipe", "softpipe", "swrast"]
-        .iter()
-        .any(|marker| lower.contains(marker))
+    // Byte windows with ASCII case folding match the old lowercase-then-contains result
+    // without allocating a copy of the renderer name on every call.
+    let haystack = renderer.as_bytes();
+    ["llvmpipe", "softpipe", "swrast"].iter().any(|marker| {
+        haystack
+            .windows(marker.len())
+            .any(|window| window.eq_ignore_ascii_case(marker.as_bytes()))
+    })
 }
 
 /// Applies the requested acceleration. An effective change starts a new generation, which

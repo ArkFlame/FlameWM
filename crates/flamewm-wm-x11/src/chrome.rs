@@ -797,22 +797,34 @@ pub fn composite_control_backplates(
     titlebar_height: u16,
     plates: &[ControlBackplate],
 ) {
+    let width = i32::try_from(titlebar_width).unwrap_or(i32::MAX);
+    let stride = titlebar_width as usize * 4;
     for plate in plates {
-        for y in 0..usize::from(plate.height) {
+        let plate_w = usize::from(plate.width);
+        if plate_w == 0 {
+            continue;
+        }
+        for (y, row) in plate
+            .coverage
+            .chunks_exact(plate_w)
+            .take(usize::from(plate.height))
+            .enumerate()
+        {
             let py = plate.y + y as i32;
             if py < 0 || py >= i32::from(titlebar_height) {
                 continue;
             }
-            for x in 0..usize::from(plate.width) {
+            let row_base = py as usize * stride;
+            for (x, coverage) in row.iter().copied().enumerate() {
                 let px = plate.x + x as i32;
-                if px < 0 || px >= i32::try_from(titlebar_width).unwrap_or(i32::MAX) {
+                if px < 0 || px >= width {
                     continue;
                 }
-                let coverage = u16::from(plate.coverage[y * usize::from(plate.width) + x]);
+                let coverage = u16::from(coverage);
                 if coverage == 0 {
                     continue;
                 }
-                let dest = (py as usize * titlebar_width as usize + px as usize) * 4;
+                let dest = row_base + px as usize * 4;
                 if dest + 3 >= titlebar_pixels.len() {
                     continue;
                 }

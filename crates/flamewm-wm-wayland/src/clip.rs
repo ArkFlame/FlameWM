@@ -289,6 +289,11 @@ impl RoundedSurfaceElement {
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
     ) -> Option<Geometry> {
+        // An empty source has no pixels to clip, and the shader's src_size divisor would
+        // produce infinities: let the inner element draw its nothing instead.
+        if src.size.w <= 0.0 || src.size.h <= 0.0 {
+            return None;
+        }
         let WaylandSurfaceTexture::Texture(texture) = self.inner.texture() else {
             return None;
         };
@@ -306,9 +311,7 @@ impl RoundedSurfaceElement {
 /// testable without a GPU: Firefox paints its own, larger corner radius and still reports the full
 /// rectangle opaque; honoring that region writes transparent black over the windows beneath in the
 /// band between the client's arc and the compositor's smaller arc.
-fn suppress_client_opaque_region(
-    _client: &OpaqueRegions<i32, Physical>,
-) -> OpaqueRegions<i32, Physical> {
+fn suppress_client_opaque_region() -> OpaqueRegions<i32, Physical> {
     OpaqueRegions::default()
 }
 
@@ -350,8 +353,10 @@ impl Element for RoundedSurfaceElement {
     /// as transparent black over the windows beneath. Clipping the region to the compositor's corner
     /// squares cannot see those pixels, so the element reports no opaque region and every pixel
     /// blends, as a translucent popup does.
-    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        suppress_client_opaque_region(&self.inner.opaque_regions(scale))
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        // Never ask the client for its region: the policy discards it anyway, and building it
+        // walks the surface's opaque rectangles on every draw.
+        suppress_client_opaque_region()
     }
 
     fn alpha(&self) -> f32 {
@@ -495,14 +500,14 @@ mod tests {
     /// pixel; a full-rectangle opaque region would punch transparent holes in the windows below.
     #[test]
     fn rounded_surface_drops_the_clients_full_rectangle_opaque_region() {
-        let full = Rectangle::new((0, 0).into(), (1200, 800).into());
+        let full = Rectangle::<i32, Physical>::new((0, 0).into(), (1200, 800).into());
         let client = OpaqueRegions::from_slice(&[full]);
         assert_eq!(
             client.len(),
             1,
             "the client did declare an opaque rectangle"
         );
-        let effective = suppress_client_opaque_region(&client);
+        let effective = suppress_client_opaque_region();
         assert!(
             effective.is_empty(),
             "every pixel must blend through the client's own corners"

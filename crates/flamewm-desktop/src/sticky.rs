@@ -345,9 +345,10 @@ pub(crate) fn clamp_notes_to_work_area(state: &mut DesktopState) {
         .notes()
         .iter()
         .filter_map(|note| {
-            let mut clamped_note = note.clone();
-            clamped_note.clamp_to_work_area(work_area);
-            (clamped_note.rect != note.rect).then(|| (note.id.clone(), clamped_note.rect))
+            // Clamp the rect alone: `clamp_to_work_area` only assigns `rect.clamp_inside`, and
+            // cloning the whole note copied its text just to compare one rect.
+            let clamped = note.rect.clamp_inside(work_area);
+            (clamped != note.rect).then(|| (note.id.clone(), clamped))
         })
         .collect();
     if clamped.is_empty() {
@@ -366,17 +367,6 @@ pub(crate) fn flush_now(state: &DesktopState) {
     {
         eprintln!("desktop: sticky notes flush failed: {error:?}; pending save kept");
     }
-}
-
-fn visible_sticky_notes(state: &DesktopState) -> Vec<StickyNote> {
-    state
-        .sticky
-        .store
-        .notes_for_workspace(state.workspace.active_index())
-        .into_iter()
-        .take(STICKY_SLOTS)
-        .cloned()
-        .collect()
 }
 
 pub(crate) fn sync_sticky(
@@ -540,15 +530,26 @@ mod edit_actions {
             let workspace = state.workspace.active_index();
             let count = state.sticky.store.count_for_workspace(workspace);
             if count < STICKY_SLOTS {
-                let id = format!("sticky-{workspace}-{}", count + 1);
-                state.sticky.store.create(StickyNote::new(
+                // Ids are `sticky-{workspace}-{n}` and the store rejects duplicates. Deriving n
+                // from the count reused a surviving note's id after a delete, so the create was
+                // silently dropped; take the first free suffix instead.
+                let mut number = count + 1;
+                let id = loop {
+                    let candidate = format!("sticky-{workspace}-{number}");
+                    if state.sticky.store.get(&candidate).is_none() {
+                        break candidate;
+                    }
+                    number += 1;
+                };
+                if state.sticky.store.create(StickyNote::new(
                     id,
                     OutputId::new("default"),
                     workspace,
                     anchor.x,
                     anchor.y,
-                ));
-                schedule_persist(state);
+                )) {
+                    schedule_persist(state);
+                }
             }
         }
     }
@@ -609,9 +610,9 @@ pub(crate) fn handle_text_input(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
-    let Some(note_id) = state.sticky.edit.as_ref().map(|edit| edit.note_id.clone()) else {
+    if state.sticky.edit.is_none() {
         return Ok(());
-    };
+    }
     if action.text.as_deref() == Some("") {
         state.sticky.edit = None;
         return sync_sticky(document, state);
@@ -638,7 +639,14 @@ pub(crate) fn handle_text_input(
             edit.buffer.push(ch);
         }
     }
-    state.sticky.store.set_text(&note_id, edit.buffer.clone());
+    // Mirror the buffer into the store without copying it: `store` and `edit` are disjoint
+    // fields of the sticky state, so the borrow of the edit stays valid.
+    if let Some(edit) = state.sticky.edit.as_ref() {
+        state
+            .sticky
+            .store
+            .set_text(&edit.note_id, edit.buffer.as_str());
+    }
     sticky_edit_counter().increment();
     schedule_persist(state);
     sync_sticky(document, state)
@@ -776,7 +784,16 @@ fn apply_move_event(
 
 fn slot_note(state: &DesktopState, action: &UiActionEvent) -> Option<StickyNote> {
     let position = slot_number(&action.action)?.checked_sub(1)?;
-    visible_sticky_notes(state).into_iter().nth(position)
+    // Clone only the note under the pointer; cloning the whole visible list copied every
+    // note's text for one lookup.
+    state
+        .sticky
+        .store
+        .notes_for_workspace(state.workspace.active_index())
+        .into_iter()
+        .take(STICKY_SLOTS)
+        .nth(position)
+        .cloned()
 }
 
 fn open_context_menu(

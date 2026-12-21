@@ -952,7 +952,7 @@ impl ShellLoop {
             return Ok(());
         }
         if let Some(indicator) = crate::taskbar::status::indicator_for_action(action) {
-            // Status indicator: Secondary opens the one-row "Disable indicator" menu
+            // Status indicator: Secondary opens the one-row "Disable icon" menu
             // at the pointer, like every other panel right-click.
             let Some(pointer) = self.surfaces.root_pointer_for_output(
                 runtime,

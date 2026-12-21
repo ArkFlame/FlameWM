@@ -31,25 +31,28 @@ impl IconThemeIndex {
             if current.is_empty() {
                 continue;
             }
-            if let Some((key, value)) = line.split_once('=') {
-                sections
-                    .entry(current.clone())
-                    .or_default()
-                    .insert(key.trim().to_owned(), value.trim().to_owned());
+            if let Some((key, value)) = line.split_once('=')
+                && let Some(section) = sections.get_mut(&current)
+            {
+                section.insert(key.trim().to_owned(), value.trim().to_owned());
             }
         }
-        let header = sections.get("Icon Theme").cloned().unwrap_or_default();
+        // Borrow the header section instead of cloning its whole key map.
+        let empty = HashMap::new();
+        let header = sections.get("Icon Theme").unwrap_or(&empty);
         let directories = split_list(header.get("Directories").map_or("", String::as_str));
         let inherits = split_list(header.get("Inherits").map_or("", String::as_str));
-        let mut dirs: HashMap<String, _> = directories
-            .iter()
-            .filter_map(|dir| Some((dir.clone(), parse_dir(sections.get(dir.as_str())?))))
-            .collect();
-        // Same data addressable by rank: lookup never hashes a dir name.
-        let dir_entries: Vec<Option<IconDir>> = directories
-            .iter()
-            .map(|dir| sections.get(dir.as_str()).map(parse_dir))
-            .collect();
+        // One parse per directory feeds both views: by name and by rank (lookup never hashes a
+        // dir name).
+        let mut dirs: HashMap<String, IconDir> = HashMap::new();
+        let mut dir_entries: Vec<Option<IconDir>> = Vec::with_capacity(directories.len());
+        for dir in &directories {
+            let entry = sections.get(dir.as_str()).map(parse_dir);
+            if let Some(entry) = &entry {
+                dirs.insert(dir.clone(), entry.clone());
+            }
+            dir_entries.push(entry);
+        }
         // ScaledDirectories entries share the same section format.
         for dir in header
             .get("ScaledDirectories")
@@ -163,9 +166,11 @@ pub(super) fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Splits `foo.png` -> `(foo, png)`; bare `foo` -> `None` (caller treats as
-/// base with no explicit ext). Never yields a double extension.
-pub(super) fn split_icon_filename(name: &str) -> Option<(String, String)> {
+/// Splits `foo.png` -> `(foo, png)`, borrowing both halves of `name`; bare
+/// `foo` -> `None` (caller treats as base with no explicit ext). Never yields a
+/// double extension. Callers own what they keep, so a rejected name allocates
+/// nothing.
+pub(super) fn split_icon_filename(name: &str) -> Option<(&str, &str)> {
     let (base, ext) = name.rsplit_once('.')?;
     if base.is_empty() || ext.is_empty() {
         return None;
@@ -173,5 +178,5 @@ pub(super) fn split_icon_filename(name: &str) -> Option<(String, String)> {
     if !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    Some((base.to_owned(), ext.to_ascii_lowercase()))
+    Some((base, ext))
 }

@@ -121,18 +121,21 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
     system.network.wifi_enabled = true;
     system.network.active_access_point_path = "/ap/4".to_owned();
     system.network.access_points = (0..10)
-        .map(|index| NetworkAccessPointSnapshot {
-            path: format!("/ap/{index}"),
-            ssid: if matches!(index, 1 | 3 | 4 | 6 | 7 | 8 | 9) {
+        .map(|index| {
+            let ssid = if matches!(index, 1 | 3 | 4 | 6 | 7 | 8 | 9) {
                 format!("match-{index}")
             } else {
                 format!("other-{index}")
-            },
-            strength_percent: 50,
-            secured: false,
-            known: true,
-            ssid_bytes: b"ap".to_vec(),
-            ..NetworkAccessPointSnapshot::default()
+            };
+            NetworkAccessPointSnapshot {
+                path: format!("/ap/{index}"),
+                ssid_bytes: ssid.as_bytes().to_vec(),
+                ssid,
+                strength_percent: 50,
+                secured: false,
+                known: true,
+                ..NetworkAccessPointSnapshot::default()
+            }
         })
         .collect();
     let quick = QuickControlSnapshot {

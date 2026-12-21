@@ -530,7 +530,7 @@ impl OsdController {
             return Ok(());
         };
         runtime.with_document(surface, |document| {
-            document.text("osd-workspace", label.clone())
+            document.text_ref("osd-workspace", &label)
         })?;
         runtime.redraw(surface)?;
         self.workspace_label = Some(label);
@@ -692,7 +692,7 @@ fn paint_workspace(document: &mut impl UiDocumentAccess, label: &str) -> Result<
     document.visible("osd-fill", false)?;
     document.visible("osd-text", false)?;
     document.visible("osd-workspace", true)?;
-    document.text("osd-workspace", label.to_owned())
+    document.text_ref("osd-workspace", label)
 }
 
 /// Level card. `previous` is the level of the last painted level card, or `None` after a fresh

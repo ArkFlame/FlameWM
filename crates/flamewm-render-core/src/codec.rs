@@ -21,7 +21,24 @@ pub fn encode(document: &CompiledDocument) -> Result<Vec<u8>, String> {
 /// these gates.
 fn encode_version(document: &CompiledDocument, version: u16) -> Result<Vec<u8>, String> {
     document.validate()?;
-    let mut writer = Writer { bytes: Vec::new() };
+    // Lower bound of the wire size from the same minima the decoder enforces: the fixed
+    // header, each table entry's smallest encoding, and 164 bytes per node. Reserving it
+    // keeps the dominant asset pixels from being copied through repeated reallocations.
+    let capacity = 32
+        + document
+            .variables
+            .iter()
+            .map(|variable| 8 + variable.name.len())
+            .sum::<usize>()
+        + document
+            .assets
+            .iter()
+            .map(|asset| 16 + asset.source.len() + asset.pixels.len())
+            .sum::<usize>()
+        + document.nodes.len() * 164;
+    let mut writer = Writer {
+        bytes: Vec::with_capacity(capacity),
+    };
     writer.bytes.extend_from_slice(&FORMAT_MAGIC);
     writer.u16(version);
     writer.u16(0);
@@ -159,9 +176,12 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
         let start = reader.cursor;
         let raw = reader.take(byte_count)?;
         let pixels = if bytes_per_pixel == 3 {
-            let mut rgba = Vec::with_capacity(raw.len() / 3 * 4);
-            for rgb in raw.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            // One exact allocation filled per pixel, instead of a capacity check and a
+            // four-byte extend for every pixel of the legacy RGB8 payload.
+            let mut rgba = vec![0u8; raw.len() / 3 * 4];
+            for (rgb, pixel) in raw.as_chunks::<3>().0.iter().zip(rgba.chunks_exact_mut(4)) {
+                pixel[..3].copy_from_slice(rgb);
+                pixel[3] = 255;
             }
             Cow::Owned(rgba)
         } else if let Some(static_bytes) = borrow {

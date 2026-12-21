@@ -206,7 +206,7 @@ pub(crate) fn sync_menu(
                 let _project = context_open_project_point().start();
                 blank_context_menu(state.sticky.store.enabled())
             };
-            let visible: BTreeSet<&str> = rows.iter().map(|action| blank_row_id(*action)).collect();
+
             // The blank menu is a DropdownMenu popup window: it stacks above normal windows, which
             // the desktop window (kept below them) cannot do. Same desktop-px rect as before, so
             // `menu_rects` and outside-press dismissal are unchanged.
@@ -231,7 +231,9 @@ pub(crate) fn sync_menu(
                 |popup_document| {
                     hide_other_popup_roots(popup_document, "desktop-menu")?;
                     for id in BLANK_ROW_IDS {
-                        popup_document.visible(id, visible.contains(id))?;
+                        // Six rows: a linear scan beats building a set on every open.
+                        let shown = rows.iter().any(|action| blank_row_id(*action) == id);
+                        popup_document.visible(id, shown)?;
                     }
                     popup_document.position("desktop-menu", 0.0, 0.0)?;
                     popup_document.size(
@@ -263,11 +265,7 @@ pub(crate) fn sync_menu(
                 let _project = context_open_project_point().start();
                 plan_entry_menu(menu_bounds, menu_anchor, is_trash, convertible)
             };
-            let visible: BTreeSet<&str> = plan
-                .rows
-                .iter()
-                .map(|action| entry_row_id(*action))
-                .collect();
+            let rows = &plan.rows;
             let placed = plan.rect;
             let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
@@ -288,7 +286,9 @@ pub(crate) fn sync_menu(
                 |popup_document| {
                     hide_other_popup_roots(popup_document, "desktop-entry-menu")?;
                     for id in ENTRY_ROW_IDS {
-                        popup_document.visible(id, visible.contains(id))?;
+                        // Six rows: a linear scan beats building a set on every open.
+                        let shown = rows.iter().any(|action| entry_row_id(*action) == id);
+                        popup_document.visible(id, shown)?;
                     }
                     popup_document.position("desktop-entry-menu", 0.0, 0.0)?;
                     popup_document.size(

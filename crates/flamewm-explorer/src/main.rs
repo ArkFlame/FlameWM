@@ -70,7 +70,7 @@ const REMOTE_ACTIONS: [&str; 7] = [
     "rename",
     "newfolder",
 ];
-const MENU_ITEMS: [&str; 28] = [
+const MENU_ITEMS: [&str; 29] = [
     "connect",
     "showtype",
     "open",
@@ -80,6 +80,7 @@ const MENU_ITEMS: [&str; 28] = [
     "cut",
     "copy",
     "paste",
+    "selectall",
     "rename",
     "duplicate",
     "newfolder",
@@ -610,6 +611,8 @@ enum WorkerResult {
     DeviceDone(Result<String, String>),
     /// Paste decision from the system clipboard read; `None` means nothing to paste.
     PasteResolved(Option<(Vec<PathBuf>, bool)>),
+    /// Clipboard text read for Ctrl+V in an active text field.
+    FieldPaste(String),
     /// Outcome of "Fix permissions" (recursive owner unlock) run on the aux pool.
     PermissionsFixed {
         path: PathBuf,
@@ -953,6 +956,12 @@ struct ExplorerApp {
     watched: Option<PathBuf>,
     device_watch: Option<DeviceWatch>,
     context_place: Option<usize>,
+    /// The open context menu was summoned on the active path/search field: it offers only text commands.
+    context_field: bool,
+    /// A left press in the active text field is held: pointer motion extends the selection.
+    field_drag: bool,
+    /// Previous left press in the active text field, for double-click word selection.
+    field_click: Option<Instant>,
     trash_base: Option<PathBuf>,
     /// Latest sidebar rebuild requested; a worker result with an older id is ignored.
     places_gen: u64,

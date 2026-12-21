@@ -100,31 +100,40 @@ fn ap_adapter_label(
     network: &flamewm_api::system::NetworkSnapshot,
     ap_path: &str,
 ) -> Option<String> {
-    fn label_of(ap: &flamewm_api::system::NetworkAccessPointSnapshot) -> String {
+    fn label(ap: &flamewm_api::system::NetworkAccessPointSnapshot) -> &str {
         if ap.interface.is_empty() {
-            ap.device_path
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+            ap.device_path.rsplit('/').next().unwrap_or_default()
         } else {
-            ap.interface.clone()
+            ap.interface.as_str()
         }
     }
-    let devices = network
-        .access_points
-        .iter()
-        .map(label_of)
-        .filter(|label| !label.is_empty())
-        .collect::<std::collections::BTreeSet<_>>();
-    if devices.len() <= 1 {
+    // Two distinct non-empty device labels, found by borrowed comparison: the previous
+    // BTreeSet allocated one String per access point on every call.
+    let mut first: Option<&str> = None;
+    let mut multiple = false;
+    for ap in &network.access_points {
+        let current = label(ap);
+        if current.is_empty() {
+            continue;
+        }
+        match first {
+            None => first = Some(current),
+            Some(existing) if existing != current => {
+                multiple = true;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    if !multiple {
         return None;
     }
     let label = network
         .access_points
         .iter()
         .find(|ap| ap.path == ap_path)
-        .map_or_else(String::new, label_of);
+        .map(label)
+        .unwrap_or_default();
     (!label.is_empty()).then(|| format!("device {label}"))
 }
 
@@ -418,7 +427,9 @@ pub fn project_network_full(
         document.visible("network-secret", false)?;
         document.visible("network-saved-empty", false)?;
         for index in 0..8 {
-            document.visible(&format!("network-saved-row-{}", index + 1), false)?;
+            slot_id.clear();
+            let _ = write!(slot_id, "network-saved-row-{}", index + 1);
+            document.visible(&slot_id, false)?;
         }
     }
     // `NetworkView::visible` is the availability matrix: hidden only when Unavailable,

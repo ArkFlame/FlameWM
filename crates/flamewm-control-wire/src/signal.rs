@@ -89,6 +89,9 @@ pub enum ControlSignal {
     /// `PrepareForSleep(false)`: the machine resumed from sleep. Published once per resume, never
     /// for the prepare edge.
     SessionResumed,
+    /// The WM saw a pointer press outside the shell's Start surfaces (a client window or the
+    /// desktop). The shell closes its transient Start flyout; the press itself is still delivered.
+    TransientDismissRequested,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +175,11 @@ pub fn encode_signal(signal: &ControlSignal) -> WireSignal {
         ControlSignal::LauncherToggleRequested => WireSignal {
             interface: IFACE_ROOT.to_owned(),
             member: "LauncherToggleRequested".to_owned(),
+            args: Vec::new(),
+        },
+        ControlSignal::TransientDismissRequested => WireSignal {
+            interface: IFACE_ROOT.to_owned(),
+            member: "TransientDismissRequested".to_owned(),
             args: Vec::new(),
         },
         ControlSignal::ClipboardHistoryRequested => WireSignal {
@@ -344,6 +352,10 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
         (IFACE_ROOT, "StartMenuToggleRequested") => {
             expect_arity(call, 0)?;
             Ok(ControlSignal::StartMenuToggleRequested)
+        }
+        (IFACE_ROOT, "TransientDismissRequested") => {
+            expect_arity(call, 0)?;
+            Ok(ControlSignal::TransientDismissRequested)
         }
         (IFACE_ROOT, "LauncherToggleRequested") => {
             expect_arity(call, 0)?;

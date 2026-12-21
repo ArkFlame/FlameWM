@@ -76,7 +76,14 @@ fn read_raster_bytes(path: &Path) -> Result<Vec<u8>, RasterError> {
         message,
     };
     let file = fs::File::open(path).map_err(|error| io_error(error.to_string()))?;
-    let mut bytes = Vec::new();
+    // Multi-MB icons are read whole: reserve the known size (capped) once instead of letting
+    // `read_to_end` grow and copy the buffer repeatedly.
+    let hint = file
+        .metadata()
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+        .min(MAX_ICON_FILE_BYTES);
+    let mut bytes = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
     file.take(MAX_ICON_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| io_error(error.to_string()))?;

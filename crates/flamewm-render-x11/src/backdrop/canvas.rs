@@ -74,8 +74,8 @@ impl BlurredCanvas {
             width.div_ceil(BLUR_DOWNSCALE),
             height.div_ceil(BLUR_DOWNSCALE),
         );
-        (width > 0 && height > 0 && small.len() == (small_w * small_h * 4) as usize).then_some(
-            Self {
+        (width > 0 && height > 0 && small.len() == small_w as usize * small_h as usize * 4)
+            .then_some(Self {
                 width,
                 height,
                 pixels: CanvasPixels::Scaled {
@@ -83,8 +83,7 @@ impl BlurredCanvas {
                     small_w,
                     small_h,
                 },
-            },
-        )
+            })
     }
 
     /// The stored small image, when this canvas keeps one.

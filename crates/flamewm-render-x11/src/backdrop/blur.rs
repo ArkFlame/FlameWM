@@ -165,7 +165,7 @@ pub(super) fn bilinear_argb_words(
     // table held. The integers match `bilinear_word` exactly.
     let mut lines: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
     let mut line_rows: [Option<u32>; 2] = [None, None];
-    let mut words = Vec::with_capacity((width * height) as usize);
+    let mut words = Vec::with_capacity(width as usize * height as usize);
     for &(r0, r1, wy) in &rows {
         for row in [r0, r1] {
             let row = row as u32;

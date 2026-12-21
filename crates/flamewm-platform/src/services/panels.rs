@@ -58,7 +58,10 @@ impl PanelService {
     }
 
     pub fn sync_outputs(&mut self, displays: &DisplaySnapshot) -> bool {
-        let before_manager = self.manager.clone();
+        // Detect a change from the mutation counters instead of cloning the whole panel map
+        // (ids, rects and taskbar frames) just to compare it afterwards.
+        let generation_before = self.manager.generation();
+        let primary_before = self.manager.primary_output().cloned();
         let connected = displays
             .outputs
             .iter()
@@ -107,7 +110,9 @@ impl PanelService {
             .map(|output| output.id.clone());
         self.manager.set_primary_output(primary);
 
-        let changed = self.manager != before_manager;
+        // Every panel mutation bumps the manager generation and primary has its own compare.
+        let changed = self.manager.generation() != generation_before
+            || self.manager.primary_output() != primary_before.as_ref();
         if changed {
             self.bump_revision();
         }
@@ -166,28 +171,40 @@ impl PanelService {
     /// the settings service. Panel geometry and its revision remain owned here.
     pub fn reconcile_taskbar_height(&mut self, logical_size: u16) -> bool {
         self.reconcile_panels(|panel| {
-            panel.set_logical_size(logical_size);
+            panel.logical_size != logical_size && panel.set_logical_size(logical_size)
         })
     }
 
     /// Reconcile every live output with the persisted taskbar style, margin and radius.
     pub fn reconcile_taskbar_frame(&mut self, frame: TaskbarFrame) -> bool {
-        self.reconcile_panels(|panel| panel.frame = frame)
+        self.reconcile_panels(|panel| {
+            if panel.frame == frame {
+                false
+            } else {
+                panel.frame = frame;
+                true
+            }
+        })
     }
 
     /// Reconcile every live output with `taskbar.enabled`. False drops the taskbar's reserve.
     pub fn reconcile_taskbar_enabled(&mut self, enabled: bool) -> bool {
-        self.reconcile_panels(|panel| panel.taskbar_enabled = enabled)
+        self.reconcile_panels(|panel| {
+            if panel.taskbar_enabled == enabled {
+                false
+            } else {
+                panel.taskbar_enabled = enabled;
+                true
+            }
+        })
     }
 
-    fn reconcile_panels(&mut self, mut apply: impl FnMut(&mut OutputPanel)) -> bool {
-        let before = self.manager.clone();
-        for output in self.manager.outputs() {
-            if let Some(panel) = self.manager.panel_mut(&output) {
-                apply(panel);
-            }
+    fn reconcile_panels(&mut self, mut apply: impl FnMut(&mut OutputPanel) -> bool) -> bool {
+        // Each applier reports its own change, so no full copy of the panel map is needed.
+        let mut changed = false;
+        for panel in self.manager.panels_mut() {
+            changed |= apply(panel);
         }
-        let changed = self.manager != before;
         if changed {
             self.bump_revision();
         }

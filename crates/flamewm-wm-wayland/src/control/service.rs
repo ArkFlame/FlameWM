@@ -1,6 +1,6 @@
 //! `Service` lifecycle: bus connection, one bus turn per loop wake, and the post-dispatch hooks.
 
-use super::settings::{output_scale_to_apply, saved_shell_scales};
+use super::settings::{output_scale_to_apply, shell_scales_at};
 use super::*;
 use flamewm_api::clipboard::ClipboardRequest;
 use flamewm_api::resource_status::StatusPublisher;
@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 const MAX_BUS_PASSES_PER_TURN: usize = 8;
 /// Wall-clock budget for one bus turn, so the compositor thread returns to rendering and input.
 const BUS_TURN_BUDGET: Duration = Duration::from_millis(4);
+/// How often `after_dispatch` may stat the settings file for a saved output scale. Pointer motion
+/// dispatches many times per second; a saved scale still lands within this window.
+const SCALE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Bound on audio snapshots queued between drains. Each entry is a complete snapshot, so the
+/// newest supersedes the older ones; the cap keeps a stalled drain from growing the queue.
+const AUDIO_QUEUE_CAP: usize = 32;
 
 /// Runs `pass` until it reports no traffic, or until `max_passes` or `budget` is spent. Returns
 /// `(busy, capped)`; `capped` means work may remain and the caller must rely on its wake source.
@@ -97,6 +103,11 @@ impl Service {
                 let wake = ping.clone();
                 match AudioHelper::connect(move |snapshot| {
                     if let Ok(mut pending) = queue.lock() {
+                        if pending.len() >= AUDIO_QUEUE_CAP {
+                            // Drop the oldest full snapshots; the newest state is what matters.
+                            let excess = pending.len() - AUDIO_QUEUE_CAP;
+                            pending.drain(..=excess);
+                        }
                         pending.push(snapshot);
                     }
                     // Wake the compositor's loop; no polling thread and no busy turn.
@@ -238,6 +249,7 @@ impl Service {
             popup_focus: RefCell::new(None),
             switcher: RefCell::new(None),
             scale_stamp: std::cell::Cell::new(None),
+            workspace_count_cache: std::cell::Cell::new(None),
             scale_checked_at: std::cell::Cell::new(None),
             thumbs: RefCell::new(ThumbCache::default()),
             started: Instant::now(),
@@ -268,24 +280,30 @@ impl Service {
         if self
             .scale_checked_at
             .get()
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+            .is_some_and(|last| now.duration_since(last) < SCALE_CHECK_INTERVAL)
         {
             return;
         }
         self.scale_checked_at.set(Some(now));
-        let stamp = std::fs::metadata(settings_path())
+        // One path resolution for both the stat and the parse it may trigger.
+        let path = settings_path();
+        let stamp = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok();
-        let last = self.scale_stamp.replace(stamp);
+        let last = self.scale_stamp.get();
         let applied = (state.output_scale() * 100.0).round() as u16;
         let Some(percent) = output_scale_to_apply(stamp, last, applied, || {
-            saved_shell_scales().get(super::OUTPUT_NAME).copied()
+            shell_scales_at(&path).get(super::OUTPUT_NAME).copied()
         }) else {
+            self.scale_stamp.set(stamp);
             return;
         };
         let Some(mode) = state.output.current_mode() else {
+            // Nothing to scale yet: keep the old stamp so the next bounded check retries the
+            // saved scale instead of losing it until the settings file changes again.
             return;
         };
+        self.scale_stamp.set(stamp);
         let before = crate::presentation_scale::scale_snapshot(state);
         state.output.change_current_state(
             None,
@@ -374,7 +392,7 @@ impl Service {
             // outline scopes the paint to each changed outline piece; an unknown one (first frame,
             // output or desktop-origin change) keeps the whole-ring cursor repaint. The band lives in
             // the cursor slice, so no `mirror_dirty` is owed: it is not part of the shell snapshot.
-            match marquee_repaint(&damage) {
+            match marquee_repaint(damage) {
                 MarqueeRepaint::None => {}
                 MarqueeRepaint::Cursor => state.request_cursor_paint(),
                 MarqueeRepaint::Scoped(pieces) => state.request_paint_in_rects(&pieces),
@@ -420,6 +438,13 @@ impl Service {
         }
         self.sync_resource_status();
         self.focus_new_popup(state);
+        if std::mem::take(&mut state.shell_dismiss_pending)
+            && let Err(error) = self
+                .server
+                .emit_signal_owned(flamewm_control_wire::ControlSignal::TransientDismissRequested)
+        {
+            eprintln!("flamewm-wayland: shell dismiss signal failed: {error}");
+        }
         self.finish_switcher_if_released(state);
         // Runs on every loop dispatch, input included: the bus wake alone never fires for a settings
         // file write, and an idle compositor has no timer.
@@ -446,10 +471,12 @@ impl Service {
     /// bus costs no wakeups. Called after every dispatch; a fired source removes itself and the next
     /// call re-arms it if the outbound queue is still not empty.
     pub(super) fn sync_write_watch(&self, state: &State) {
-        let wants = self.server.watch().events.contains(FdEvents::WRITABLE);
+        // One watch read per call: it locks the bus pump, and the arming branch used it twice.
+        let watch = self.server.watch();
+        let wants = watch.events.contains(FdEvents::WRITABLE);
         match (wants, self.write_watch.get()) {
             (true, None) => {
-                let fd = self.server.watch().fd;
+                let fd = watch.fd;
                 let source = Generic::new(
                     flamewm_reactor::BorrowedRawFd(fd),
                     Interest::WRITE,
@@ -486,12 +513,13 @@ enum MarqueeRepaint {
     Scoped(Vec<(i32, i32, i32, i32)>),
 }
 
-fn marquee_repaint(damage: &crate::marquee::MarqueeDamage) -> MarqueeRepaint {
+fn marquee_repaint(damage: crate::marquee::MarqueeDamage) -> MarqueeRepaint {
     match damage {
         crate::marquee::MarqueeDamage::None => MarqueeRepaint::None,
         crate::marquee::MarqueeDamage::Whole => MarqueeRepaint::Cursor,
         crate::marquee::MarqueeDamage::Edges(pieces) if pieces.is_empty() => MarqueeRepaint::None,
-        crate::marquee::MarqueeDamage::Edges(pieces) => MarqueeRepaint::Scoped(pieces.clone()),
+        // The caller drops the damage after this, so the edge list moves instead of being cloned.
+        crate::marquee::MarqueeDamage::Edges(pieces) => MarqueeRepaint::Scoped(pieces),
     }
 }
 
@@ -504,19 +532,19 @@ mod marquee_repaint_tests {
     /// the cursor-slice paint, and a repeat is nothing.
     #[test]
     fn marquee_changes_pick_the_narrowest_repaint() {
-        assert_eq!(marquee_repaint(&MarqueeDamage::None), MarqueeRepaint::None);
+        assert_eq!(marquee_repaint(MarqueeDamage::None), MarqueeRepaint::None);
         assert_eq!(
-            marquee_repaint(&MarqueeDamage::Whole),
+            marquee_repaint(MarqueeDamage::Whole),
             MarqueeRepaint::Cursor,
             "first show/move/resize/hide with no old outline"
         );
         assert_eq!(
-            marquee_repaint(&MarqueeDamage::Edges(vec![(1, 2, 3, 4), (5, 6, 7, 8)])),
+            marquee_repaint(MarqueeDamage::Edges(vec![(1, 2, 3, 4), (5, 6, 7, 8)])),
             MarqueeRepaint::Scoped(vec![(1, 2, 3, 4), (5, 6, 7, 8)]),
             "each exact edge piece is its own damage"
         );
         assert_eq!(
-            marquee_repaint(&MarqueeDamage::Edges(Vec::new())),
+            marquee_repaint(MarqueeDamage::Edges(Vec::new())),
             MarqueeRepaint::None,
             "no edges left to paint"
         );

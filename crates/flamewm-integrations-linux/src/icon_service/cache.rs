@@ -95,12 +95,13 @@ pub(super) struct ResultCache {
 }
 
 impl ResultCache {
-    fn touch(&mut self, key: &Arc<IconKey>) {
+    /// Takes the key by value: the recency order keeps it, so no second `Arc` clone is needed.
+    fn touch(&mut self, key: Arc<IconKey>) {
         self.clock += 1;
-        if let Some(old) = self.stamp.insert(Arc::clone(key), self.clock) {
+        if let Some(old) = self.stamp.insert(Arc::clone(&key), self.clock) {
             self.order.remove(&old);
         }
-        self.order.insert(self.clock, Arc::clone(key));
+        self.order.insert(self.clock, key);
     }
 
     pub(super) fn insert(&mut self, key: Arc<IconKey>, value: Result<Rgba8Raster, IconError>) {
@@ -108,7 +109,7 @@ impl ResultCache {
         if let Some(replaced) = self.entries.insert(Arc::clone(&key), value) {
             self.bytes -= result_memory(&replaced);
         }
-        self.touch(&key);
+        self.touch(key);
     }
 
     /// Returns a clone of the cached result and marks it most recently used.
@@ -116,7 +117,7 @@ impl ResultCache {
         let (shared_key, value) = self.entries.get_key_value(key)?;
         let shared_key = Arc::clone(shared_key);
         let value = value.clone();
-        self.touch(&shared_key);
+        self.touch(shared_key);
         Some(value)
     }
 

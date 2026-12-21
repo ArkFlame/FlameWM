@@ -9,7 +9,9 @@ use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
 use crate::services::settings_persist::SettingsWriter;
 use crate::services::shortcuts::effective_registry;
-use crate::settings::{ConfigStore, ProductSettings, STABLE_SETTINGS, stable_setting};
+use crate::settings::{
+    ConfigStore, ProductSettings, STABLE_SETTINGS, default_settings, stable_setting,
+};
 
 /// Longest output id or action id taken from a dynamic `scale.<id>` / `hotkey.<id>` key.
 const MAX_DYNAMIC_KEY_BYTES: usize = 128;
@@ -331,7 +333,7 @@ fn apply_change(
     value: Option<&SettingValue>,
 ) -> FlameResult<()> {
     if let Some(row) = stable_setting(key) {
-        return (row.set)(settings, &ProductSettings::default(), value, key);
+        return (row.set)(settings, default_settings(), value, key);
     }
     if key.starts_with("scale.") {
         let output = key.trim_start_matches("scale.");
@@ -387,13 +389,13 @@ fn apply_change(
 
 fn reset_section(settings: &mut ProductSettings, section: &str) -> FlameResult<()> {
     let section = section.to_ascii_lowercase();
-    let defaults = ProductSettings::default();
+    let defaults = default_settings();
     match section.as_str() {
         "displays" => settings.per_output_scale.clear(),
         "hotkeys" => settings.hotkeys.clear(),
         _ if STABLE_SETTINGS.iter().any(|row| row.section == section) => {
             for row in STABLE_SETTINGS.iter().filter(|row| row.section == section) {
-                (row.set)(settings, &defaults, None, row.key)?;
+                (row.set)(settings, defaults, None, row.key)?;
             }
         }
         _ => {

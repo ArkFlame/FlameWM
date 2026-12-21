@@ -98,6 +98,7 @@ impl State {
         // An outside press closes an open popup chain. The press is not consumed: it still runs the
         // normal titlebar, resize and client handling below.
         self.popup_grab_on_button(pressed, press_focus.as_ref());
+        self.note_shell_dismiss_press(pressed, press_focus.as_ref());
         if pressed {
             self.focus_layer_on_press(press_focus.as_ref());
         }

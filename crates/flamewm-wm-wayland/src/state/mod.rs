@@ -697,6 +697,9 @@ pub struct State {
     pub popups: PopupManager,
     /// Explicit xdg popup grab in force (keyboard capture and outside-press dismissal), if any.
     pub popup_grab: Option<crate::popup_grab::PopupGrabState>,
+    /// Set by a press outside the shell's Start surfaces; the control loop drains it into one
+    /// `TransientDismissRequested` signal.
+    pub shell_dismiss_pending: bool,
     pub seat: Seat<State>,
     pub output: Output,
     /// Global of `output`; kept so the primary output can be replaced under its real backend name.
@@ -1031,6 +1034,7 @@ impl State {
             active_shortcuts_inhibitor: None,
             popups: PopupManager::default(),
             popup_grab: None,
+            shell_dismiss_pending: false,
             seat,
             output,
             output_size: Size::from((1280, 800)),
@@ -1176,7 +1180,9 @@ impl State {
     /// the old global is withdrawn and a new one created; backends call this before any client can
     /// have bound the output. A no-op when the name already matches.
     pub fn rename_primary_output(&mut self, name: &str, model: &str, size_mm: (i32, i32)) {
-        if self.output.name() == name {
+        // `primary_name` is the cached copy of `output.name()` (updated below on every rename), so
+        // the no-op check costs no `Output` lock and no `String` clone.
+        if self.primary_name == name {
             return;
         }
         let output = Output::new(
@@ -1248,10 +1254,13 @@ impl State {
     }
 
     pub fn toplevel(&self, id: WindowId) -> Option<&ToplevelSurface> {
+        // `toplevels` is kept sorted by id: ids come from the monotonic `alloc_id`, entries are
+        // appended in that order and only ever removed, so a binary search replaces the linear
+        // scan this runs on every commit and every scene walk.
         self.toplevels
-            .iter()
-            .find(|(wid, _)| *wid == id)
-            .map(|(_, surface)| surface)
+            .binary_search_by_key(&id, |(wid, _)| *wid)
+            .ok()
+            .map(|index| &self.toplevels[index].1)
     }
 
     /// The client's declared `xdg_toplevel` `(min, max)` sizes, `(0, 0)` per axis when it set none.
@@ -1925,18 +1934,25 @@ impl State {
     }
 
     fn apply_geometry_with(&mut self, id: WindowId, force: bool) -> bool {
-        let Some(managed) = self.model.get(id).cloned() else {
+        let Some(managed) = self.model.get(id) else {
             self.geometry_txn.forget(id);
             return false;
         };
+        // Copy the few fields used below instead of cloning the whole `Managed` (which owns its
+        // output name): the borrow also has to end before `settle_fullscreen` takes `&mut self`.
+        let mode = managed.mode;
+        let rect = managed.rect;
+        let client_side = managed.client_side;
+        let fullscreen_pending = managed.fullscreen_phase == crate::model::FullscreenPhase::Pending;
+        let advertised = managed.fullscreen_advertised();
         let activated = self.focused == Some(id);
         if let Some(window) = self.x11_window(id).cloned() {
             let _ = window.set_activated(activated);
-            let maximized = managed.mode == Mode::Maximized;
+            let maximized = mode == Mode::Maximized;
             if window.is_maximized() != maximized {
                 let _ = window.set_maximized(maximized);
             }
-            let fullscreen = managed.mode == Mode::Fullscreen;
+            let fullscreen = mode == Mode::Fullscreen;
             if window.is_fullscreen() != fullscreen {
                 let _ = window.set_fullscreen(fullscreen);
             }
@@ -1947,14 +1963,12 @@ impl State {
             // stretch fills the output. Every other X11 window takes the managed rect.
             let size = x11_target_size(
                 fullscreen,
-                managed.fullscreen_phase == crate::model::FullscreenPhase::Pending,
+                fullscreen_pending,
                 (current.size.w, current.size.h),
-                (managed.rect.w, managed.rect.h),
+                (rect.w, rect.h),
             );
-            let target = Rectangle::<i32, Logical>::new(
-                Point::from((managed.rect.x, managed.rect.y)),
-                Size::from(size),
-            );
+            let target =
+                Rectangle::<i32, Logical>::new(Point::from((rect.x, rect.y)), Size::from(size));
             // ConfigureWindow is an X round trip: a focus-only update (activated) leaves the
             // geometry untouched and must not send it again.
             if current != target {
@@ -1970,13 +1984,12 @@ impl State {
         };
         // Only an explicit request is advertised as xdg `fullscreen`; a borderless placement fills
         // the output without that state.
-        let fullscreen = managed.fullscreen_advertised();
         let key = GeometryKey::new(
-            (managed.rect.w, managed.rect.h),
+            (rect.w, rect.h),
             activated,
-            managed.mode == Mode::Maximized,
-            fullscreen,
-            managed.client_side,
+            mode == Mode::Maximized,
+            advertised,
+            client_side,
         );
         // Smithay still sends the mandatory initial configure; afterwards an identical key is a
         // duplicate round trip, even when several callers apply the same model change in one turn.
@@ -1988,18 +2001,18 @@ impl State {
             return false;
         }
         surface.with_pending_state(|state| {
-            state.size = Some(Size::from((managed.rect.w, managed.rect.h)));
-            state.decoration_mode = Some(decoration_mode_for(managed.client_side));
+            state.size = Some(Size::from((rect.w, rect.h)));
+            state.decoration_mode = Some(decoration_mode_for(client_side));
             set_state(&mut state.states, xdg_toplevel::State::Activated, activated);
             set_state(
                 &mut state.states,
                 xdg_toplevel::State::Maximized,
-                managed.mode == Mode::Maximized,
+                mode == Mode::Maximized,
             );
             set_state(
                 &mut state.states,
                 xdg_toplevel::State::Fullscreen,
-                fullscreen,
+                advertised,
             );
         });
         // A forced answer sends its configure even when Smithay has nothing pending, so the client

@@ -189,7 +189,7 @@ impl ShellRuntime {
         );
     }
 
-    /// Secondary on one tray status button: the one-row "Disable indicator" menu.
+    /// Secondary on one tray status button: the one-row "Disable icon" menu.
     pub fn open_status_context_at_scoped(
         &mut self,
         indicator: String,

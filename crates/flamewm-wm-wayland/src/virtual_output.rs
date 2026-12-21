@@ -130,10 +130,10 @@ pub(crate) fn install_from_env(state: &mut State) {
         added.push((output, global));
     }
 
-    let outputs: Vec<Output> = added.iter().map(|(out, _)| out.clone()).collect();
-    // Move the globals into the thread-local so they live until the loop thread exits.
+    // Adopt the new outputs into the layout first: the globals then move into the thread-local,
+    // where they live until the loop thread exits.
+    sync_layout(state, &added);
     VIRTUAL.with(|v| *v.borrow_mut() = added);
-    sync_layout(state, &outputs);
     eprintln!(
         "flamewm-wayland: virtual outputs enabled ({VIRTUAL_OUTPUTS_ENV}={count}): {}",
         state.layout_outputs.join(",")
@@ -143,7 +143,7 @@ pub(crate) fn install_from_env(state: &mut State) {
 /// Makes the WM layout state include the newly advertised outputs, the way
 /// `debug_outputs::sync_layout` / `drm::outputs::sync_pointer_layout` do for their outputs: names,
 /// pointer rects (for hit testing and clamping), scales and surface homes all stay in step.
-fn sync_layout(state: &mut State, added: &[Output]) {
+fn sync_layout(state: &mut State, added: &[(Output, GlobalId)]) {
     let primary = state.output.name();
     if state.layout_outputs.is_empty() {
         state.layout_outputs.push(primary.clone());
@@ -152,7 +152,7 @@ fn sync_layout(state: &mut State, added: &[Output]) {
             .output_scales
             .push((primary.clone(), state.output_scale()));
     }
-    for out in added {
+    for (out, _) in added {
         let location = out.current_location();
         let size = out
             .current_mode()
@@ -170,7 +170,7 @@ fn sync_layout(state: &mut State, added: &[Output]) {
     // resolves to its own handle instead of falling back to the primary.
     debug_assert_eq!(state.layout_outputs.len(), state.output_handles.len() + 1);
     let names_start = state.layout_outputs.len() - added.len();
-    for (name, out) in state.layout_outputs[names_start..].iter().zip(added.iter()) {
+    for (name, (out, _)) in state.layout_outputs[names_start..].iter().zip(added) {
         debug_assert_eq!(name, &out.name());
     }
     let mut live = state.layout_outputs.clone();

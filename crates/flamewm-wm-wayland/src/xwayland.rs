@@ -618,14 +618,18 @@ impl Props {
         Ok(())
     }
 
-    fn read32(&self, window: X11Window, property: Atom, ty: AtomEnum) -> Vec<u32> {
-        PROPERTY_READS.hit();
+    /// One property reply, or `None` on a connection or protocol error.
+    fn property_reply(
+        &self,
+        window: X11Window,
+        property: Atom,
+        ty: AtomEnum,
+        len: u32,
+    ) -> Option<GetPropertyReply> {
         self.conn
-            .get_property(false, window, property, ty, 0, 64)
+            .get_property(false, window, property, ty, 0, len)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| reply.value32().map(std::iter::Iterator::collect))
-            .unwrap_or_default()
     }
 
     /// Reads several 32-bit properties in one pipelined batch. Every request is queued before
@@ -660,11 +664,10 @@ impl Props {
         if live && let Some(cached) = self.gtk_extents.borrow().get(&window).copied() {
             return cached;
         }
+        PROPERTY_READS.hit();
         let nonzero = self
-            .read32(window, self.gtk_frame_extents, AtomEnum::CARDINAL)
-            .iter()
-            .take(4)
-            .any(|edge| *edge != 0);
+            .property_reply(window, self.gtk_frame_extents, AtomEnum::CARDINAL, 64)
+            .is_some_and(|reply| reply_u32_iter(Some(&reply)).take(4).any(|edge| edge != 0));
         if live {
             self.gtk_extents.borrow_mut().insert(window, nonzero);
         }
@@ -713,11 +716,10 @@ impl Props {
         ]
         .map(|cookie| cookie.and_then(|cookie| cookie.reply().ok()));
         let [state, gtk, material, name, legacy, types] = replies;
-        let fullscreen = reply_u32s(state.as_ref()).contains(&self.fullscreen);
-        let gtk_nonzero = reply_u32s(gtk.as_ref())
-            .iter()
-            .take(4)
-            .any(|edge| *edge != 0);
+        // `state` and `gtk` are only tested, so they are scanned in the reply instead of being
+        // collected into a `Vec` first.
+        let fullscreen = reply_u32_iter(state.as_ref()).any(|value| value == self.fullscreen);
+        let gtk_nonzero = reply_u32_iter(gtk.as_ref()).take(4).any(|edge| edge != 0);
         let material = parse_window_material(&reply_u32s(material.as_ref()));
         let types = reply_u32s(types.as_ref());
         let kind = self.kind_of_types(&types);
@@ -772,14 +774,19 @@ impl Props {
 
     /// Strut, corner radius and floating band of every Dock, in one pipelined batch: four
     /// property requests per dock but a single round trip for all of them.
-    fn dock_properties(&self, docks: &[X11Window]) -> Vec<DockStrutRow> {
-        let mut requests = Vec::with_capacity(docks.len() * 4);
-        for &xid in docks {
-            requests.push((xid, self.strut_partial, AtomEnum::CARDINAL));
-            requests.push((xid, self.strut, AtomEnum::CARDINAL));
-            requests.push((xid, self.corner_radius, AtomEnum::CARDINAL));
-            requests.push((xid, self.dock_band, AtomEnum::CARDINAL));
-        }
+    fn dock_properties(&self, docks: impl IntoIterator<Item = X11Window>) -> Vec<DockStrutRow> {
+        // Four requests per dock, built straight from the id stream: no intermediate id `Vec`.
+        let requests: Vec<_> = docks
+            .into_iter()
+            .flat_map(|xid| {
+                [
+                    (xid, self.strut_partial, AtomEnum::CARDINAL),
+                    (xid, self.strut, AtomEnum::CARDINAL),
+                    (xid, self.corner_radius, AtomEnum::CARDINAL),
+                    (xid, self.dock_band, AtomEnum::CARDINAL),
+                ]
+            })
+            .collect();
         self.read32_many(&requests)
             .as_chunks::<4>()
             .0
@@ -822,11 +829,18 @@ struct WindowFacts {
 type FullscreenRecord = (fullscreen::Intent, (i32, i32));
 type DockStrutRow = (Option<[i32; 4]>, u32, Option<[u32; 4]>);
 
+/// The 32-bit values of a property reply, borrowed: a caller that only tests or scans them pays
+/// no `Vec` allocation.
+fn reply_u32_iter(reply: Option<&GetPropertyReply>) -> impl Iterator<Item = u32> + '_ {
+    reply
+        .and_then(|reply| reply.value32())
+        .into_iter()
+        .flatten()
+}
+
 /// The 32-bit values of a property reply; a missing or non-32-bit reply reads as empty.
 fn reply_u32s(reply: Option<&GetPropertyReply>) -> Vec<u32> {
-    reply
-        .and_then(|reply| reply.value32().map(std::iter::Iterator::collect))
-        .unwrap_or_default()
+    reply_u32_iter(reply).collect()
 }
 
 /// Reservation from the `_NET_WM_STRUT_PARTIAL` and `_NET_WM_STRUT` values: the partial list wins
@@ -1205,10 +1219,12 @@ impl State {
     }
 
     pub fn x11_window(&self, id: WindowId) -> Option<&X11Surface> {
+        // `x11` is kept sorted by id: entries are appended with the monotonic `alloc_id` and
+        // removals preserve order, so a binary search beats the linear scan used per commit.
         self.x11
-            .iter()
-            .find(|(wid, _)| *wid == id)
-            .map(|(_, window)| window)
+            .binary_search_by_key(&id, |(wid, _)| *wid)
+            .ok()
+            .map(|index| &self.x11[index].1)
     }
 
     /// The stretch a fullscreen X11 window needs: its client size (the mode the game set) against
@@ -1872,7 +1888,7 @@ impl State {
         // the corner radius (desktop surfaces carry no backdrop at all).
         let (strut, corner_radius, dock_band) = match (kind, self.props.as_ref()) {
             (Kind::Dock, Some(props)) => props
-                .dock_properties(&[wid])
+                .dock_properties([wid])
                 .pop()
                 .unwrap_or((None, 0, None)),
             (Kind::Desktop, _) => (None, 0, None),
@@ -1986,9 +2002,8 @@ impl State {
         let Some(props) = self.props.as_ref() else {
             return;
         };
-        let xids: Vec<X11Window> = tracked.iter().map(|(_, xid)| *xid).collect();
         // One pipelined batch for every dock: four requests each, one round trip in total.
-        let updates = props.dock_properties(&xids);
+        let updates = props.dock_properties(tracked.iter().map(|(_, xid)| *xid));
         let mut changed = false;
         let mut repaint = false;
         for ((index, _), (strut, corner_radius, dock_band)) in tracked.into_iter().zip(updates) {
@@ -2061,9 +2076,10 @@ impl State {
                 .filter(|entry| entry.below)
                 .map(|entry| entry.surface.window_id()),
             model.visible_top_first_iter().rev().filter_map(move |id| {
-                x11.iter()
-                    .find(|(managed, _)| *managed == id)
-                    .map(|(_, window)| window.window_id())
+                // `x11` is sorted by id, so the per-window lookup is a binary search.
+                x11.binary_search_by_key(&id, |(managed, _)| *managed)
+                    .ok()
+                    .map(|index| x11[index].1.window_id())
             }),
             unmanaged
                 .iter()
@@ -2108,13 +2124,19 @@ impl State {
                 .as_ref()
                 .and_then(|stack| stack.last().copied())
         });
-        let surfaces: HashMap<X11Window, &X11Surface> = self
-            .unmanaged
-            .iter()
-            .map(|entry| &entry.surface)
-            .chain(self.x11.iter().map(|(_, window)| window))
-            .map(|surface| (surface.window_id(), surface))
-            .collect();
+        let surfaces: HashMap<X11Window, &X11Surface> = {
+            // Exact size known: no rehash while the per-restack map is built.
+            let mut map =
+                HashMap::with_capacity(self.unmanaged.len().saturating_add(self.x11.len()));
+            map.extend(
+                self.unmanaged
+                    .iter()
+                    .map(|entry| &entry.surface)
+                    .chain(self.x11.iter().map(|(_, window)| window))
+                    .map(|surface| (surface.window_id(), surface)),
+            );
+            map
+        };
         let mut synced = true;
         for xid in order.iter().copied() {
             let Some(surface) = surfaces.get(&xid) else {

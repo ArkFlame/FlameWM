@@ -384,22 +384,31 @@ pub fn outline_blits(
                 0,
             );
             let content_rows = titlebar_h.saturating_sub(y) as usize * w as usize;
-            for (index, (pixel, material)) in rgba
+            // Row-major counters instead of a division and a remainder per pixel: the strip is a
+            // dense `w x h` block, so the position is just the running column and row.
+            // `content_rows` is a whole number of strip rows, so the skipped prefix ends at
+            // column 0 of row `titlebar_h - y`.
+            let mut column = 0;
+            let mut row = titlebar_h.saturating_sub(y);
+            for (pixel, material) in rgba
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
                 .zip(base.as_chunks::<4>().0.iter())
-                .enumerate()
                 .skip(content_rows)
             {
+                let (local_x, local_y) = (x + column, y + row);
+                column += 1;
+                if column == w {
+                    column = 0;
+                    row += 1;
+                }
                 if pixel[3] == 0 {
                     continue;
                 }
                 // Prefer the client's own edge pixel: the ring then blends over the window's final
                 // pixels, exactly like the Wayland overlay does, without a compositing manager.
                 // Strip-local indices are mapped back into frame coordinates first.
-                let local_x = x + (index % w as usize) as u32;
-                let local_y = y + index as u32 / w;
                 let client_px = client_edges.and_then(|edges| {
                     let row = local_y.saturating_sub(titlebar_h) as usize;
                     if local_x == 0 {

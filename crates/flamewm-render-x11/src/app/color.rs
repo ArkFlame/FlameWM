@@ -56,26 +56,40 @@ impl X11App {
         Ok(xcolor.pixel as u64)
     }
 }
-pub(crate) fn rgb_to_pixel(
-    r: u8,
-    g: u8,
-    b: u8,
-    red_mask: u64,
-    green_mask: u64,
-    blue_mask: u64,
-) -> u64 {
-    channel_to_mask(r, red_mask) | channel_to_mask(g, green_mask) | channel_to_mask(b, blue_mask)
+/// One channel mask with its shift and normalized maximum resolved once. Per-pixel loops
+/// (image uploads) reuse the same three masks for a whole frame, so deriving the geometry
+/// per call wasted a `trailing_zeros` and a shift on every pixel.
+#[derive(Clone, Copy)]
+pub(crate) struct ChannelMask {
+    mask: u64,
+    shift: u32,
+    max: u64,
 }
 
-pub(crate) fn channel_to_mask(value: u8, mask: u64) -> u64 {
-    if mask == 0 {
-        return 0;
+impl ChannelMask {
+    pub(crate) fn new(mask: u64) -> Self {
+        if mask == 0 {
+            return Self {
+                mask,
+                shift: 0,
+                max: 0,
+            };
+        }
+        let shift = mask.trailing_zeros();
+        Self {
+            mask,
+            shift,
+            max: mask >> shift,
+        }
     }
-    let shift = mask.trailing_zeros();
-    let normalized = mask >> shift;
-    let max = normalized;
-    let scaled = ((value as u128 * max as u128) + 127) / 255;
-    ((scaled as u64) << shift) & mask
+
+    pub(crate) fn scale(self, value: u8) -> u64 {
+        if self.mask == 0 {
+            return 0;
+        }
+        let scaled = ((value as u128 * self.max as u128) + 127) / 255;
+        ((scaled as u64) << self.shift) & self.mask
+    }
 }
 
 #[cfg(test)]
@@ -84,9 +98,14 @@ mod tests {
 
     #[test]
     fn packs_rgb_into_common_truecolor_masks() {
+        let (red, green, blue) = (
+            ChannelMask::new(0x00ff_0000),
+            ChannelMask::new(0x0000_ff00),
+            ChannelMask::new(0x0000_00ff),
+        );
         assert_eq!(
-            rgb_to_pixel(0x12, 0x34, 0x56, 0x00ff0000, 0x0000ff00, 0x000000ff),
-            0x00123456
+            red.scale(0x12) | green.scale(0x34) | blue.scale(0x56),
+            0x0012_3456
         );
     }
 

@@ -33,5 +33,5 @@ pub use panel::*;
 pub use start_view::*;
 pub use task_slots::*;
 
-pub const TASK_SLOT_COUNT: usize = 8;
+pub const TASK_SLOT_COUNT: usize = 24;
 pub const START_APP_SLOT_COUNT: usize = 8;

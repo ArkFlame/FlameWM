@@ -332,11 +332,21 @@ pub(super) struct PanelLayoutGate {
 impl PanelLayoutGate {
     /// True when the snapshot changes the layout key (or is the first one seen).
     pub(super) fn observe(&mut self, snapshot: &PanelsSnapshot) -> bool {
-        let key = panel_layout_key(snapshot);
-        if self.last.as_ref() == Some(&key) {
+        // Compare against the stored key in place: task-strip churn re-sends the whole snapshot
+        // many times per second, and building a fresh key Vec before the compare allocated on
+        // every one of those unchanged signals.
+        let unchanged = self.last.as_ref().is_some_and(|last| {
+            let mut live = snapshot.panels.iter().filter(|panel| panel.visible);
+            last.iter().all(|(output, edge, rect)| {
+                live.next().is_some_and(|panel| {
+                    panel.output == *output && panel.edge == *edge && panel.geometry == *rect
+                })
+            }) && live.next().is_none()
+        });
+        if unchanged {
             return false;
         }
-        self.last = Some(key);
+        self.last = Some(panel_layout_key(snapshot));
         true
     }
 }
@@ -352,7 +362,7 @@ fn panel_geometries() -> Result<Vec<(OutputId, Rect)>, String> {
             .map(|(output, _, geometry)| (output, geometry))
             .collect()),
         Ok(response) => Err(format!("GetPanels returned {response:?}")),
-        Err(error) => Err(error.message.clone()),
+        Err(error) => Err(error.message),
     }
 }
 

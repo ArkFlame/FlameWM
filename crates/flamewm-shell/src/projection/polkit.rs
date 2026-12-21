@@ -13,18 +13,22 @@ pub fn project_polkit(
     document: &mut impl UiDocumentAccess,
     model: &DialogModel,
 ) -> Result<(), String> {
-    document.text("polkit-message", model.message.clone())?;
-    let details = model
-        .details
-        .iter()
-        .map(|(key, value)| format!("{key}: {value}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    document.text_ref("polkit-message", &model.message)?;
+    // One buffer for every detail row: no per-row String and no intermediate Vec to join.
+    let mut details = String::new();
+    for (key, value) in &model.details {
+        if !details.is_empty() {
+            details.push('\n');
+        }
+        let _ = write!(details, "{key}: {value}");
+    }
     document.text("polkit-details", details)?;
+    let mut id = String::with_capacity(24);
     for index in 0..IDENTITY_SLOTS {
-        let id = format!("polkit-identity-{index}");
+        id.clear();
+        let _ = write!(id, "polkit-identity-{index}");
         if let Some(choice) = model.identities.get(index) {
-            document.text(&id, choice.label.clone())?;
+            document.text_ref(&id, &choice.label)?;
             document.visible(&id, true)?;
             paint_active_tab(document, &id, index == model.selected)?;
         } else {
@@ -32,7 +36,7 @@ pub fn project_polkit(
         }
     }
     document.text("polkit-password", "*".repeat(model.password.len()))?;
-    document.text("polkit-error", model.error.clone().unwrap_or_default())
+    document.text_ref("polkit-error", model.error.as_deref().unwrap_or(""))
 }
 
 #[cfg(test)]

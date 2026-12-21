@@ -1103,8 +1103,16 @@ pub(crate) fn can_fast_path(facts: FastPathFacts) -> bool {
 #[allow(dead_code)] // Wired by the output wake scoping; the decision is unit-tested here.
 pub(crate) fn wake_overlaps(output: (i32, i32, i32, i32), bounds: &[(i32, i32, i32, i32)]) -> bool {
     let (ox, oy, ow, oh) = output;
+    // Saturating sums, like `rects_overlap`: an extreme rect must not overflow in debug builds.
     bounds.iter().any(|&(x, y, w, h)| {
-        w > 0 && h > 0 && ow > 0 && oh > 0 && x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
+        w > 0
+            && h > 0
+            && ow > 0
+            && oh > 0
+            && x < ox.saturating_add(ow)
+            && ox < x.saturating_add(w)
+            && y < oy.saturating_add(oh)
+            && oy < y.saturating_add(h)
     })
 }
 
@@ -1125,7 +1133,13 @@ pub(crate) fn overflow_wake_bounds(rect: (i32, i32, i32, i32)) -> (i32, i32, i32
         return rect;
     }
     let m = CLIENT_OVERFLOW_MARGIN;
-    (x - m, y - m, w + 2 * m, h + 2 * m)
+    // Saturating: the margin must not wrap a rect that sits near the coordinate limit.
+    (
+        x.saturating_sub(m),
+        y.saturating_sub(m),
+        w.saturating_add(2 * m),
+        h.saturating_add(2 * m),
+    )
 }
 
 /// Env gate for scoped pixel and decoration paints. Opt-in: only `FLAMEWM_SCOPED_PIXEL_PAINT=1` enables it.
@@ -1144,12 +1158,19 @@ pub(crate) fn scoped_pixel_paint_enabled() -> bool {
 /// Physical scene rect a window's client pixels may touch: its rect scaled to physical px and grown by
 /// [`CLIENT_OVERFLOW_MARGIN`] on every side, so shadows and blur halos fall inside it.
 pub(crate) fn scoped_window_rect((x, y, w, h): (i32, i32, i32, i32), scale: f64) -> SceneRect {
+    // The far edge is summed in f64: `x + w` could overflow i32 first, and every i32 is exact
+    // in f64, so the result is identical without the overflow.
     let x0 = (f64::from(x) * scale).round() as i32;
     let y0 = (f64::from(y) * scale).round() as i32;
-    let x1 = (f64::from(x + w) * scale).round() as i32;
-    let y1 = (f64::from(y + h) * scale).round() as i32;
+    let x1 = ((f64::from(x) + f64::from(w)) * scale).round() as i32;
+    let y1 = ((f64::from(y) + f64::from(h)) * scale).round() as i32;
     let m = CLIENT_OVERFLOW_MARGIN;
-    (x0 - m, y0 - m, (x1 - x0) + 2 * m, (y1 - y0) + 2 * m)
+    (
+        x0.saturating_sub(m),
+        y0.saturating_sub(m),
+        x1.saturating_sub(x0).saturating_add(2 * m),
+        y1.saturating_sub(y0).saturating_add(2 * m),
+    )
 }
 
 /// Damage for one scene invalidation. Only `SurfaceLocalPixels` and `Decoration` of a window with area may

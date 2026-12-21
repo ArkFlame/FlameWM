@@ -140,15 +140,25 @@ pub(crate) fn capture_drawable_rect(
     );
     let byte_order = head.byte_order as u32;
     let bits_per_pixel = head.bits_per_pixel as u32;
+    // XImage fields come from the server: a negative stride cast to usize would describe a
+    // multi-gigabyte slice over a small allocation, so validate before building any slice.
+    if head.bytes_per_line <= 0 || head.data.is_null() {
+        unsafe { XDestroyImage(image) };
+        capture_log("invalid-stride");
+        return Err("backdrop capture produced an invalid XImage stride".to_string());
+    }
     let bytes_per_line = head.bytes_per_line as usize;
+    let data_len = match bytes_per_line.checked_mul(height_px as usize) {
+        Some(len) => len,
+        None => {
+            unsafe { XDestroyImage(image) };
+            capture_log("image-size-overflow");
+            return Err("backdrop capture image size overflow".to_string());
+        }
+    };
     // XImage data is owned by the XImage; copy out row by row honoring
     // bytes_per_line, bits_per_pixel, and server byte order.
-    let data = unsafe {
-        std::slice::from_raw_parts(
-            head.data as *const u8,
-            bytes_per_line.saturating_mul(height_px as usize),
-        )
-    };
+    let data = unsafe { std::slice::from_raw_parts(head.data as *const u8, data_len) };
     let bytes_per_pixel = match bits_per_pixel {
         24 | 32 => 4usize,
         16 => 2usize,
@@ -159,7 +169,15 @@ pub(crate) fn capture_drawable_rect(
         }
     };
     let row_out_len = (width_px as usize) * 4;
-    let mut pixels = vec![0u8; row_out_len * (height_px as usize)];
+    let out_len = match row_out_len.checked_mul(height_px as usize) {
+        Some(len) => len,
+        None => {
+            unsafe { XDestroyImage(image) };
+            capture_log("output-size-overflow");
+            return Err("backdrop capture output size overflow".to_string());
+        }
+    };
+    let mut pixels = vec![0u8; out_len];
     let plain_bgrx = bytes_per_pixel == 4
         && byte_order == 0
         && (red_mask, green_mask, blue_mask) == (0xff_0000, 0xff_00, 0xff)

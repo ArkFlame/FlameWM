@@ -198,13 +198,21 @@ impl Samples {
 
 /// Current `/proc/uptime` in centiseconds, truncated like the sampler's whole-second floor. Read
 /// on every arm of an uptime-only card, so the deadline follows the kernel clock across suspend.
+thread_local! {
+    /// Reused read buffer: `uptime_centiseconds` runs on every arm of an uptime-only card.
+    static UPTIME_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 pub(super) fn uptime_centiseconds() -> Option<u64> {
-    let mut text = String::new();
-    fs::File::open("/proc/uptime")
-        .and_then(|mut file| file.read_to_string(&mut text))
-        .ok()?;
-    let seconds = text.split_whitespace().next()?.parse::<f64>().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 100.0) as u64)
+    UPTIME_TEXT.with(|buffer| {
+        let mut text = buffer.borrow_mut();
+        text.clear();
+        fs::File::open("/proc/uptime")
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .ok()?;
+        let seconds = text.split_whitespace().next()?.parse::<f64>().ok()?;
+        (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 100.0) as u64)
+    })
 }
 
 /// Milliseconds until `format_uptime` next renders different text. Below one day the text is

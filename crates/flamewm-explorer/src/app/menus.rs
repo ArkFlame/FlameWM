@@ -124,7 +124,7 @@ impl ExplorerApp {
             "all" => {
                 if let Some(chooser) = self.chooser.as_mut() {
                     chooser.show_every_app();
-                    chooser.page = chooser.page.min(chooser.page_count() - 1);
+                    chooser.page = chooser.page.min(chooser.page_count().saturating_sub(1));
                 }
             }
             "prev" => {
@@ -134,7 +134,7 @@ impl ExplorerApp {
             }
             "next" => {
                 if let Some(chooser) = self.chooser.as_mut() {
-                    chooser.page = (chooser.page + 1).min(chooser.page_count() - 1);
+                    chooser.page = (chooser.page + 1).min(chooser.page_count().saturating_sub(1));
                 }
             }
             _ => {
@@ -315,6 +315,19 @@ impl ExplorerApp {
     }
 
     pub(crate) fn action_menu(&mut self, cmd: &str) {
+        // The path/search field's menu runs text commands and keeps the edit open.
+        if self.context_field && self.edit.is_some() {
+            self.context = None;
+            self.context_field = false;
+            match cmd {
+                "cut" => self.field_copy(true),
+                "copy" => self.field_copy(false),
+                "paste" => self.request_field_paste(),
+                "selectall" => self.field.select_all(),
+                _ => {}
+            }
+            return;
+        }
         if remote::is_remote(self.model.tab().path()) && !REMOTE_ACTIONS.contains(&cmd) {
             self.model.status = "Not available in remote folders yet".into();
             self.context = None;
@@ -378,11 +391,13 @@ impl ExplorerApp {
             }
             "copy_path" => {
                 if !paths.is_empty() {
-                    let text = paths
-                        .iter()
-                        .map(|path| path.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let mut text = String::new();
+                    for path in &paths {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&path.to_string_lossy());
+                    }
                     self.model.status = format!("Copied {} path(s)", paths.len());
                     aux_pool().submit(move || match Clipboard::connect() {
                         Ok(clipboard) => {
@@ -424,9 +439,8 @@ impl ExplorerApp {
                     let folder = self
                         .model
                         .tab()
-                        .entries
-                        .iter()
-                        .any(|entry| entry.path == path && entry.directory);
+                        .entry_for_path(&path)
+                        .is_some_and(|entry| entry.directory);
                     let select = flamewm_explorer::rename_selection(&name, folder);
                     self.rename_target = Some(path);
                     self.begin_edit(EditMode::Rename, name, Some(select));

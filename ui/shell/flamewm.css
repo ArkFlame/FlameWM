@@ -141,8 +141,8 @@ input { cursor:text; }
 .task-slot .underline { background:transparent; }
 .task-overflow { width:42px; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text); font-size:12px; padding:0px; border:0px; background:transparent; cursor:default; }
 .task-slot.running .underline { background:var(--c-87919b); }
-.task-slot.focused .underline { height:3px; background:var(--accent); }
-.underline { position:absolute; left:7px; bottom:0px; width:28px; height:2px; }
+.task-slot.focused .underline { height:4px; background:var(--accent); }
+.underline { position:absolute; left:7px; bottom:0px; width:28px; height:3px; border-radius:3px; }
 .task-progress { position:absolute; left:0px; top:0px; height:100%; width:0px; border-radius:var(--r-md); background:var(--accent-soft); }
 .browser-line { background:var(--c-87919b); }.settings-line { background:var(--c-87919b); }.terminal-line { background:var(--c-87919b); }
 .show-desktop { width:10px; height:100%; box-sizing:border-box; display:flex; align-items:center; justify-content:flex-start; background:transparent; }
@@ -285,7 +285,7 @@ input { cursor:text; }
 .compact-context { width:205px; }
 .menu-value { flex-grow:1; display:flex; justify-content:flex-end; color:var(--c-aeb9cc); }
 .sticky-menu-settings { width:195px; display:flex; flex-direction:column; }
-.underline { left:9px; bottom:2px; width:24px; height:2px; border-radius:2px; background:var(--c-87919b); }
+.underline { left:9px; bottom:2px; width:24px; height:3px; border-radius:3px; background:var(--c-87919b); }
 
 /* J6 symbolic shell controls: recolor monochrome glyphs with inherited foreground. */
 .symbolic-icon { -flamewm-image-treatment: symbolic; }
@@ -328,8 +328,8 @@ input { cursor:text; }
 .panel-vertical .capsule { align-items:center; justify-content:center; }
 .panel-vertical .task-button, .panel-vertical .task-slot, .panel-vertical .task-overflow { width:100%; height:42px; }
 .panel-vertical .task-button img, .panel-vertical .task-slot-icon { margin:0px; }
-.panel-vertical .underline { left:0px; bottom:auto; top:7px; width:2px; height:28px; }
-.panel-vertical .task-slot.focused .underline { width:3px; height:28px; }
+.panel-vertical .underline { left:0px; bottom:auto; top:7px; width:3px; border-radius:3px; height:28px; }
+.panel-vertical .task-slot.focused .underline { width:4px; height:28px; }
 .panel-vertical .task-progress { left:0px; top:0px; width:100%; height:0px; }
 .panel-vertical .taskbar-spacer { flex-grow:1; width:100%; height:auto; }
 .panel-vertical .workspace-pager { display:none; }

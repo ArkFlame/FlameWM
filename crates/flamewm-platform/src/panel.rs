@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use flamewm_api::{OutputId, PanelEdge, Point, Rect};
 
-use crate::scale::is_supported_scale;
+use crate::scale::{effective_scale, scale_value};
 
 pub const DEFAULT_PANEL_LOGICAL_SIZE: u16 = 44;
 pub const MIN_PANEL_LOGICAL_SIZE: u16 = 34;
@@ -18,16 +18,8 @@ pub struct Strut {
 
 #[must_use]
 pub fn logical_to_physical(logical: u16, scale_percent: u16) -> i32 {
-    let scale = effective_scale(scale_percent);
-    ((u32::from(logical) * u32::from(scale) + 50) / 100) as i32
-}
-
-fn effective_scale(scale_percent: u16) -> u16 {
-    if is_supported_scale(scale_percent) {
-        scale_percent
-    } else {
-        100
-    }
+    // One rounding owner with the rest of the shell (`crate::scale`), in i64 so no input overflows.
+    scale_value(i32::from(logical), scale_percent)
 }
 
 /// Taskbar layout from `taskbarStyle`, `taskbarFloatingMargin` and `taskbarFloatingRadius`.
@@ -262,11 +254,20 @@ impl PanelManager {
     }
 
     pub fn upsert_output(&mut self, panel: OutputPanel) {
-        let changed = self.panels.get(&panel.output) != Some(&panel);
-        if changed {
-            self.panels.insert(panel.output.clone(), panel);
-            self.generation += 1;
+        match self.panels.get_mut(&panel.output) {
+            Some(existing) => {
+                if *existing == panel {
+                    return;
+                }
+                // Reuse the stored key: only a brand-new panel needs its id clone.
+                *existing = panel;
+            }
+            None => {
+                let output = panel.output.clone();
+                self.panels.insert(output, panel);
+            }
         }
+        self.generation = self.generation.saturating_add(1);
     }
 
     pub fn remove_output(&mut self, output: &OutputId) -> bool {
@@ -282,7 +283,7 @@ impl PanelManager {
         if self.primary_output.as_ref() == Some(output) {
             self.primary_output = None;
         }
-        self.generation += 1;
+        self.generation = self.generation.saturating_add(1);
         true
     }
 
@@ -340,6 +341,11 @@ impl PanelManager {
         self.panels.values()
     }
 
+    /// Mutable panels without materializing the key list first.
+    pub fn panels_mut(&mut self) -> impl Iterator<Item = &mut OutputPanel> {
+        self.panels.values_mut()
+    }
+
     #[must_use]
     pub fn primary_output(&self) -> Option<&OutputId> {
         self.primary_output.as_ref()
@@ -385,6 +391,7 @@ impl StartController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scale::is_supported_scale;
 
     fn id(value: &str) -> OutputId {
         OutputId::new(value)

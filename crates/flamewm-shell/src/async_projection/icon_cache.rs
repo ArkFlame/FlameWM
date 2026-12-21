@@ -207,6 +207,12 @@ pub(super) fn cached_image(name: &str, w: u32, h: u32) -> Option<IconRaster> {
     icon_cache().lock().ok()?.get(name, (w, h))
 }
 
+/// Shared-cache lookup for other shell surfaces (launch badge). A hit clones the `Arc` pixel
+/// handle the taskbar and Start already hold, so the caller never keeps a private decoded copy.
+pub fn shared_icon_raster(name: &str, w: u32, h: u32) -> Option<IconRaster> {
+    cached_image(name, w, h)
+}
+
 #[cfg(test)]
 pub(super) fn cached_contains(name: &str, w: u32, h: u32) -> bool {
     icon_cache()

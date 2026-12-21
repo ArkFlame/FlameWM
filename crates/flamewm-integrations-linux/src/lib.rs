@@ -25,6 +25,7 @@ pub mod background;
 pub mod backlight;
 pub mod bluetooth;
 pub mod bluetooth_agent;
+pub mod bluetooth_power;
 pub mod device_watch;
 pub mod icon_service;
 pub mod icon_theme;
@@ -396,7 +397,7 @@ impl LinuxIntegrationRuntime {
                     self.network_manager
                         .perform_action(SystemAction::SetWifiEnabled(wifi), network)
                 },
-                |powered| self.bluetooth.set_powered(powered),
+                |powered| self.bluetooth.set_powered_transient(powered),
             ),
             SystemAction::SetWifiEnabled(_)
             | SystemAction::ConnectKnown { .. }

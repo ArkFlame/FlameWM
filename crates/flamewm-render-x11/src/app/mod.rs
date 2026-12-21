@@ -330,6 +330,8 @@ pub(crate) struct X11App {
     pub(crate) backbuffer: Pixmap,
     pub(crate) gc: GC,
     pub(crate) colormap: Colormap,
+    /// `colormap` was created for this surface (ARGB32 composited path), so Drop frees it.
+    owns_colormap: bool,
     pub(crate) colors: HashMap<Color, u64>,
     images: HashMap<ImageCacheKey, CachedImage>,
     pub(crate) allocator: X11ResourceAllocator,
@@ -557,6 +559,10 @@ impl X11App {
         crate::xlib::return_large_frees_to_system();
         let screen = unsafe { XDefaultScreen(display) };
         let root = unsafe { XRootWindow(display, screen) };
+        // Validate the title before any X resource is created: the error path must not
+        // leak a colormap/window it cannot reach its cleanup block for.
+        let title = CString::new(config.title.as_str())
+            .map_err(|_| "window title contains NUL".to_string())?;
         // A requested size larger than the screen (a small or scaled display) would only fail the
         // root-bounded backbuffer below, so the window starts at most screen-sized.
         let (root_w, root_h) = display_extent(display, screen);
@@ -689,8 +695,6 @@ impl X11App {
         unsafe {
             XSelectInput(display, window, event_mask);
         }
-        let title = CString::new(config.title.as_str())
-            .map_err(|_| "window title contains NUL".to_string())?;
         unsafe {
             XStoreName(display, window, title.as_ptr());
         }
@@ -928,6 +932,7 @@ impl X11App {
             backbuffer,
             gc,
             colormap,
+            owns_colormap: owns_argb_colormap,
             colors: HashMap::new(),
             images: HashMap::new(),
             allocator,
@@ -1669,6 +1674,11 @@ impl Drop for X11App {
             }
             if self.window != 0 {
                 XDestroyWindow(self.display, self.window);
+            }
+            // The ARGB32 composited path created its own colormap (the default one is not
+            // ours to free); nothing else releases it once the window is gone.
+            if self.owns_colormap {
+                XFreeColormap(self.display, self.colormap);
             }
         }
     }

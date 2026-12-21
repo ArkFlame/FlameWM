@@ -113,11 +113,19 @@ impl TaskStrip {
     pub fn reconcile_live_borrowed(&mut self, live: &[(&DesktopAppId, WindowRef)]) -> bool {
         let mut changed = false;
         let debug = debug_tasks();
+        // One index for both passes below: scanning `live` per entry made reconcile
+        // O(entries x live windows) on every window-list change.
+        let mut live_by_id: std::collections::HashMap<u64, (&DesktopAppId, WindowRef)> =
+            std::collections::HashMap::with_capacity(live.len());
+        for &(app, window) in live {
+            // First occurrence wins, matching the former `iter().find`.
+            live_by_id.entry(window.id).or_insert((app, window));
+        }
         let stale: Vec<WindowRef> = self
             .entries
             .iter()
             .filter_map(TaskEntry::represented_window)
-            .filter(|window| !live.iter().any(|(_, current)| current.id == window.id))
+            .filter(|window| !live_by_id.contains_key(&window.id))
             .collect();
         for window in stale {
             if debug {
@@ -139,25 +147,24 @@ impl TaskStrip {
             let Some(window) = entry.represented_window() else {
                 continue;
             };
-            let Some((app, current)) = live.iter().find(|(_, current)| current.id == window.id)
-            else {
+            let Some(&(app, current)) = live_by_id.get(&window.id) else {
                 continue;
             };
-            if entry.app != **app {
+            if entry.app != *app {
                 match entry.kind {
                     TaskEntryKind::Window { .. } => {
-                        entry.app = (**app).clone();
+                        entry.app = app.clone();
                         changed = true;
                     }
-                    TaskEntryKind::Pinned { window: Some(_) } => detached.push(*current),
+                    TaskEntryKind::Pinned { window: Some(_) } => detached.push(current),
                     TaskEntryKind::Pinned { window: None } => {}
                 }
             }
             match &mut entry.kind {
                 TaskEntryKind::Pinned { window: Some(slot) }
                 | TaskEntryKind::Window { window: slot } => {
-                    if *slot != *current {
-                        *slot = *current;
+                    if *slot != current {
+                        *slot = current;
                         changed = true;
                     }
                 }
@@ -180,13 +187,22 @@ impl TaskStrip {
     /// Add a live window, borrowing the app id and cloning it only when the
     /// entry is new (the common reconcile case already has an entry).
     pub fn add_window_borrowed(&mut self, app: &DesktopAppId, window: WindowRef) -> bool {
-        if self.window_index(window).is_some() {
-            return false;
+        // One pass finds both facts this needs: whether the window is already
+        // represented and whether a pinned slot can adopt it.
+        let mut empty_pinned_slot = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.represented_window() == Some(window) {
+                return false;
+            }
+            if empty_pinned_slot.is_none()
+                && entry.app == *app
+                && matches!(entry.kind, TaskEntryKind::Pinned { window: None })
+            {
+                empty_pinned_slot = Some(index);
+            }
         }
-        if let Some(slot) = self.entries.iter_mut().find(|entry| {
-            entry.app == *app && matches!(entry.kind, TaskEntryKind::Pinned { window: None })
-        }) {
-            slot.set_pinned_window(window);
+        if let Some(index) = empty_pinned_slot {
+            self.entries[index].set_pinned_window(window);
             return true;
         }
         self.entries.push(TaskEntry::window(app.clone(), window));

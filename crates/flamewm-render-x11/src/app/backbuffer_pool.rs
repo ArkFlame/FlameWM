@@ -14,7 +14,9 @@ fn fit_axis(current: u32, need: u32, root: u32) -> u32 {
     if need <= current {
         return current;
     }
-    (need + HEADROOM).min(root).max(need)
+    // Saturating: a window already at the coordinate limit keeps its size instead of
+    // wrapping the headroom addition back to a tiny capacity.
+    need.saturating_add(HEADROOM).min(root).max(need)
 }
 
 /// Capacity after a window of `need` is presented. Grow-only per axis: an axis already large
@@ -42,8 +44,8 @@ pub(crate) fn settled_capacity(
     let oversize = current.0 > need.0.saturating_mul(2) || current.1 > need.1.saturating_mul(2);
     oversize.then(|| {
         (
-            (need.0 + HEADROOM).min(root.0).max(need.0),
-            (need.1 + HEADROOM).min(root.1).max(need.1),
+            need.0.saturating_add(HEADROOM).min(root.0).max(need.0),
+            need.1.saturating_add(HEADROOM).min(root.1).max(need.1),
         )
     })
 }

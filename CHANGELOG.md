@@ -1,3 +1,17 @@
+## 0.2.57 — taskbar, explorer input, terminal repaint, audio, network
+
+- Taskbar: the "+N" overflow cell appears only when the next entry does not fit (24 task slots instead of 8). The running/focused indicator is a rounded pill.
+- Startup: the Start logo no longer paints across the whole taskbar before the first projection.
+- Launch feedback badge reads the shared icon cache (real colours, no private copy).
+- Start menu closes when clicking another window or the desktop (Wayland compositor signal; X11 unchanged).
+- Explorer text fields: real sub-range selection, Shift/Ctrl+arrows, Ctrl+C/X/V with the system clipboard, mouse caret/drag/double-click, right-click Cut/Copy/Paste/Select All menu.
+- Render: hiding/showing runs, text colour, border radius, group opacity and font weight record node-scoped damage instead of repainting the whole surface (terminal animations repaint only the affected rows); terminal colour-only changes no longer rewrite text.
+- Audio: "Raise maximum volume" off caps volume at 100% on every path (mic included); the row icon toggles mute with a red strike; moving the slider unmutes; the + and mute buttons are gone.
+- Network list hides the connected network and the redundant Connected/Networks titles.
+- Notification bell: right click opens a "Disable icon" menu, left click opens the panel.
+- Bluetooth: an explicit off choice persists across reboots (restored once at startup).
+- Partial optimization sweep across several crates (compile-checked and unit-tested, not profiled).
+
 ## 0.2.56 — Start menu: flyout after keyboard use, new apps
 
 - The category flyout no longer stays empty after navigating with the arrow keys: a rail hover is
@@ -67,7 +81,7 @@ not be executed are listed as such and are not claimed as verified.
 - The battery popup no longer carries a microphone control or a CPU-usage item,
   with their battery-only projection, keyboard stops and styles removed.
   Brightness, charge state, percentage and time estimate remain.
-- Right-clicking a supported status indicator offers "Disable indicator" and a
+- Right-clicking a supported status indicator offers "Disable icon" and a
   confirmation with Cancel and Ok. Cancel writes nothing; Ok persists exactly
   that indicator through the stable `taskbarShow*` settings, hides it at once,
   survives a restart, and the Settings taskbar toggles re-enable it immediately.

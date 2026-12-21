@@ -145,6 +145,28 @@ fn audio_drag_write(
     }
 }
 
+/// Slider write for the row in `slot`: a volume request on a muted row unmutes it first, so the
+/// slide is audible. Other requests (mute toggles, defaults) pass through untouched.
+fn audio_volume_write(
+    snapshot: &mut QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+    slot: usize,
+    request: Option<ControlRequest>,
+) {
+    let volume_write = request
+        .as_ref()
+        .is_some_and(|request| crate::taskbar::status::audio::pending_volume(request).is_some());
+    let unmute = if volume_write {
+        unmute_before_volume(snapshot, slot)
+    } else {
+        None
+    };
+    if let Some(unmute) = unmute {
+        crate::control_actions::enqueue_action(dispatcher, unmute);
+    }
+    audio_drag_write(snapshot, dispatcher, request);
+}
+
 /// Sends the held drag value, if any. Runs on release, on every path that ends the drag or
 /// closes the audio popup, so the final pointer value always reaches the backend.
 pub(crate) fn audio_drag_flush(
@@ -370,6 +392,14 @@ pub fn route_helper_event(
         if let Some(payload) = event.action.text.as_deref() {
             let focus_before = snapshot.audio_focus_slot;
             if let Some(request) = audio_key_request(snapshot, payload) {
+                let volume_write =
+                    crate::taskbar::status::audio::pending_volume(&request).is_some();
+                let unmute = focus_before
+                    .filter(|_| volume_write)
+                    .and_then(|slot| unmute_before_volume(snapshot, slot));
+                if let Some(unmute) = unmute {
+                    crate::control_actions::enqueue_action(dispatcher, unmute);
+                }
                 crate::control_actions::enqueue_action(dispatcher, request);
             }
             // Slider and mute keys change nothing projected until the backend ack (which sets
@@ -409,13 +439,13 @@ pub fn route_helper_event(
             if let Some((slot, "set")) = audio_slot_command(action) {
                 snapshot.audio_drag_slot = Some(slot);
                 let request = audio_pointer_request(snapshot, slot, event.action.x);
-                audio_drag_write(snapshot, dispatcher, request);
+                audio_volume_write(snapshot, dispatcher, slot, request);
             }
         }
         ActionPhase::Motion => {
             if let Some(slot) = snapshot.audio_drag_slot {
                 let request = audio_pointer_request(snapshot, slot, event.action.x);
-                audio_drag_write(snapshot, dispatcher, request);
+                audio_volume_write(snapshot, dispatcher, slot, request);
             }
         }
         ActionPhase::Release => {

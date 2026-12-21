@@ -239,10 +239,23 @@ stable_settings! {
 
 #[must_use]
 pub(crate) fn stable_setting(key: &str) -> Option<&'static StableSetting> {
+    // One indexed owner of the table: parse, serialize and apply look up every key, and a linear
+    // scan over the whole table per key makes those paths quadratic in the table size.
+    static INDEX: std::sync::OnceLock<
+        std::collections::BTreeMap<&'static str, &'static StableSetting>,
+    > = std::sync::OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut index = std::collections::BTreeMap::new();
+        for row in STABLE_SETTINGS {
+            // Keep the first row for a repeated key, matching the former linear scan.
+            index.entry(row.key).or_insert(row);
+        }
+        index
+    });
     let key = if key == "wallpaperShare" {
         "shareWallpaper"
     } else {
         key
     };
-    STABLE_SETTINGS.iter().find(|row| row.key == key)
+    index.get(key).copied()
 }

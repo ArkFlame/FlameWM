@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use flamewm_api::display::{DisplaySnapshot, OutputSnapshot};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_applications::launch_feedback::{Counters, Fragments, Sequences};
+use flamewm_shell::async_projection::{note_icon_result, shared_icon_raster, IconRaster};
 use flamewm_shell::game_mode::{GameMode, GameModeEdge};
 use flamewm_shell::icon_loader::{IconLoader, IconTarget, GENERIC_APP_ICON};
 use flamewm_ui_x11::{
-    decode_document, RuntimeImage, StartupX11Event, StartupX11Observer, SurfaceConfig,
-    SurfaceHandle, SurfaceInputMode, SurfaceRole, SurfaceRuntime, UiBackendError, UiDocumentAccess,
-    UiTemplate,
+    decode_document, StartupX11Event, StartupX11Observer, SurfaceConfig, SurfaceHandle,
+    SurfaceInputMode, SurfaceRole, SurfaceRuntime, UiBackendError, UiDocumentAccess, UiTemplate,
 };
 
 const ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-launch-feedback.rwr"));
@@ -302,6 +302,7 @@ impl LaunchFeedback {
             self.hide(runtime)?;
             return Ok(expiry);
         };
+        let mut ready: Option<IconRaster> = None;
         if let Some(key) = replacement {
             self.requested = Some(key);
             self.painted = None;
@@ -335,8 +336,15 @@ impl LaunchFeedback {
             if self.loader.is_none() {
                 self.loader = IconLoader::spawn(self.loader_root.clone(), self.icon_theme.clone());
             }
-            if let (Some(loader), Some((_, icon, _))) = (&mut self.loader, &self.requested) {
-                loader.request(IconTarget::TaskSlot(0), icon, side, side);
+            if let Some((_, icon, _)) = &self.requested {
+                // The taskbar and Start already decoded this icon into the shared cache: a hit
+                // reuses that Arc, so the badge keeps the same colours and holds no private copy.
+                ready = shared_icon_raster(icon, side, side);
+                if ready.is_none() {
+                    if let Some(loader) = &mut self.loader {
+                        loader.request(IconTarget::TaskSlot(0), icon, side, side);
+                    }
+                }
             }
         }
         // Queries are paced by the poll deadline above; draining the loader needs no pointer.
@@ -369,28 +377,40 @@ impl LaunchFeedback {
             let Some(raster) = result.raster else {
                 continue;
             };
+            // Publish the decoded icon under its shared key (moves the Arc, no pixel copy) so the
+            // taskbar and later badges reuse it; the badge paints from the same handle.
+            let raster = IconRaster::from(raster);
+            note_icon_result(&result.name, result.width, result.height, raster.clone());
+            ready = Some(raster);
+        }
+        if let Some(raster) = ready {
             let surface = self.surface(runtime)?;
-            let image = RuntimeImage::from(raster);
             // XShape clips the 24-bit overlay at real PNG/SVG alpha boundaries, so
             // pixels outside the app glyph reveal the desktop instead of opaque black.
-            let Some(shape) = alpha_shape_spans(&image.pixels, image.width, image.height) else {
+            let Some(shape) = alpha_shape_spans(&raster.pixels, raster.width, raster.height) else {
                 // Fully transparent glyph: nothing to draw for this launch. Unmap the badge
                 // rather than keep dots or a square; it stays concealed until the key changes.
-                self.painted = self.requested.clone();
+                self.painted.clone_from(&self.requested);
                 self.concealed = true;
                 self.hide(runtime)?;
                 return Ok(expiry);
             };
             runtime.set_surface_shape_mask(surface, Some(shape))?;
             runtime.with_document(surface, |doc| {
-                doc.image_rgba8("launch-icon", image)?;
+                doc.image_rgba8_shared_slice(
+                    "launch-icon",
+                    raster.source.to_string(),
+                    raster.width,
+                    raster.height,
+                    raster.pixels.clone(),
+                )?;
                 doc.visible("launch-icon", true)?;
                 for id in DOT_IDS {
                     doc.visible(id, false)?;
                 }
                 Ok(())
             })?;
-            self.painted = self.requested.clone();
+            self.painted.clone_from(&self.requested);
             icon_ready = true;
         }
         let surface = self.surface(runtime)?;
@@ -657,6 +677,32 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn badge_icon_keeps_colours_and_shares_the_cached_pixels() {
+        // 2x1 opaque icon: red and blue. The badge must keep both colours and read the same
+        // Arc the shared cache holds, not a private copy.
+        let key = "flamewm-test-launch-badge-colours";
+        let raster = flamewm_integrations_linux::icons::Rgba8Raster {
+            source: std::sync::Arc::from(key),
+            width: 2,
+            height: 1,
+            pixels: std::sync::Arc::from(vec![255_u8, 0, 0, 255, 0, 0, 255, 255]),
+            origin: flamewm_integrations_linux::icons::IconOrigin::PackagedFallback,
+            fallback_reason: None,
+        };
+        note_icon_result(key, 16, 16, raster);
+        let hit = shared_icon_raster(key, 16, 16).expect("cached badge icon");
+        assert_eq!(hit.pixels.as_ref(), &[255, 0, 0, 255, 0, 0, 255, 255]);
+        let colours: std::collections::BTreeSet<[u8; 3]> = hit
+            .pixels
+            .chunks_exact(4)
+            .map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert_eq!(colours.len(), 2, "multi-colour icon must stay multi-colour");
+        let again = shared_icon_raster(key, 16, 16).expect("second lookup");
+        assert!(std::sync::Arc::ptr_eq(&hit.pixels, &again.pixels));
+    }
+
     #[test]
     fn same_app_overlapping_launch_uses_inflight_icon_result() {
         // A first launch's result is reusable by a second launch with the

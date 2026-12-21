@@ -33,6 +33,15 @@ pub(crate) const CHOOSER_PAGES_H: f32 = 35.0;
 pub(crate) const CHOOSER_ACTIONS_H: f32 = 85.0;
 const CHOOSER_ROW_H: f32 = 40.0;
 
+/// Wheel notches arrive as the render layer's "scroll" action; text is "dx,dy" with dy<0 for up.
+fn wheel_dy(e: &UiActionEvent) -> f32 {
+    e.text
+        .as_deref()
+        .and_then(|t| t.split_once(','))
+        .and_then(|(_, dy)| dy.parse::<f32>().ok())
+        .unwrap_or(0.0)
+}
+
 /// Window-space geometry of the chooser dialog and its app list area.
 pub(crate) struct ChooserLayout {
     pub(crate) x: f32,
@@ -255,7 +264,7 @@ impl ExplorerApp {
                     self.chooser_set_page(if e.y < track_top + thumb_top {
                         page.saturating_sub(1)
                     } else {
-                        (page + 1).min(total - 1)
+                        (page + 1).min(total.saturating_sub(1))
                     });
                 }
             }
@@ -358,6 +367,7 @@ impl ExplorerApp {
         self.last_click = None;
         self.context_on_entry = true;
         self.context_place = None;
+        self.context_field = false;
         self.context = Some((x, y));
         self.menu_overflow = false;
         self.context_scroll = 0;
@@ -460,12 +470,7 @@ impl ExplorerApp {
                 return;
             }
             if action == "scroll" {
-                let dy = e
-                    .text
-                    .as_deref()
-                    .and_then(|t| t.split_once(','))
-                    .and_then(|(_, dy)| dy.parse::<f32>().ok())
-                    .unwrap_or(0.0);
+                let dy = wheel_dy(e);
                 self.chooser_wheel(dy);
                 return;
             }
@@ -496,12 +501,7 @@ impl ExplorerApp {
         }
         // An open context menu takes the wheel so rows that do not fit the window can be reached.
         if action == "scroll" && self.context.is_some() {
-            let dy = e
-                .text
-                .as_deref()
-                .and_then(|t| t.split_once(','))
-                .and_then(|(_, dy)| dy.parse::<f32>().ok())
-                .unwrap_or(0.0);
+            let dy = wheel_dy(e);
             if dy > 0.0 {
                 self.context_scroll = self.context_scroll.saturating_add(1);
             } else if dy < 0.0 {
@@ -539,6 +539,53 @@ impl ExplorerApp {
             {
                 self.edit = None;
                 self.context_place = None;
+            }
+        }
+        // Mouse in the active path/search field. The field has no node-rect API, so its text origin is
+        // derived from the toolbar layout (`ui/explorer/explorer.css`): the address field starts after
+        // back, forward, up, refresh (4x30px tools, 6px gaps), a 1px separator and two 6px gaps, i.e.
+        // x=167; the search field is 150px wide, 196px from the window's right edge (10px toolbar
+        // padding, 30px menu button, 6px gap). Its text starts 34px in: 1px border, 9px padding, 16px
+        // icon, 8px gap. Char advance uses an average of 7px for the 13px UI font (no text measurer in
+        // this crate), so caret placement is approximate until measured.
+        if matches!(e.phase, UiActionPhase::Release) {
+            self.field_drag = false;
+        }
+        if matches!(self.edit, Some(EditMode::Path | EditMode::Search)) {
+            const ADDRESS_TEXT_X: f32 = 167.0 + 34.0;
+            const SEARCH_TEXT_FROM_RIGHT: f32 = 196.0 - 34.0;
+            const CHAR_ADVANCE: f32 = 7.0;
+            let origin = match self.edit {
+                Some(EditMode::Search) => self.window.0 - SEARCH_TEXT_FROM_RIGHT,
+                _ => ADDRESS_TEXT_X,
+            };
+            let at = (((e.x - origin) / CHAR_ADVANCE).round().max(0.0)) as usize;
+            let in_field = matches!(
+                (&self.edit, action),
+                (Some(EditMode::Path), "explorer.address") | (Some(EditMode::Search), "explorer.search")
+            );
+            if matches!(e.phase, UiActionPhase::Motion) && self.field_drag {
+                self.field.extend_to(at);
+                return;
+            }
+            if matches!(e.phase, UiActionPhase::Press) && e.button == 1 && in_field {
+                let now = Instant::now();
+                let double = self
+                    .field_click
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+                if double {
+                    // Double-click selects the word under the pointer; the next click starts a new window.
+                    let end = self.field.word_right(at);
+                    let start = self.field.word_left(end);
+                    self.field.move_caret(start);
+                    self.field.extend_to(end);
+                    self.field_click = None;
+                } else {
+                    self.field.move_caret(at);
+                    self.field_click = Some(now);
+                }
+                self.field_drag = true;
+                return;
             }
         }
         if let Some(slot) = action
@@ -590,12 +637,7 @@ impl ExplorerApp {
         }
         // Wheel notches arrive as the render layer's "scroll" action; text is "dx,dy" with dy<0 for up.
         if action == "scroll" {
-            let dy = e
-                .text
-                .as_deref()
-                .and_then(|t| t.split_once(','))
-                .and_then(|(_, dy)| dy.parse::<f32>().ok())
-                .unwrap_or(0.0);
+            let dy = wheel_dy(e);
             if e.inside && dy != 0.0 && (SIDEBAR_WIDTH..self.window.0).contains(&e.x) {
                 let rows = self.visible_rows();
                 self.model
@@ -607,6 +649,7 @@ impl ExplorerApp {
         if action == "explorer.surface" {
             if e.button == 3 && e.phase == UiActionPhase::Press && e.inside {
                 self.context_on_entry = false;
+                self.context_field = false;
                 self.context = Some((e.x, e.y));
                 self.menu_overflow = false;
                 self.context_scroll = 0;
@@ -666,12 +709,28 @@ impl ExplorerApp {
             return;
         }
         if e.phase == UiActionPhase::Press && e.button == 3 && e.inside {
+            // Right-click on the path or search field: activate it like a left click, then open the text menu.
+            if matches!(action, "explorer.address" | "explorer.search") {
+                if action == "explorer.address" {
+                    self.begin_path_edit();
+                } else if !matches!(self.edit, Some(EditMode::Search)) {
+                    let text = self.model.tab().search.clone();
+                    self.begin_edit(EditMode::Search, text, None);
+                }
+                self.context_on_entry = false;
+                self.context_field = true;
+                self.context_place = None;
+                self.context = Some((e.x, e.y));
+                self.menu_overflow = false;
+                self.context_scroll = 0;
+                return;
+            }
             if let Some(slot) = action
                 .strip_prefix("explorer.row.")
                 .and_then(|v| v.parse::<usize>().ok())
             {
-                if let Some(entry) = self.row_entry(slot).cloned() {
-                    self.open_entry_context(entry.path, e.x, e.y);
+                if let Some(path) = self.row_entry(slot).map(|entry| entry.path.clone()) {
+                    self.open_entry_context(path, e.x, e.y);
                 }
                 return;
             }
@@ -679,9 +738,11 @@ impl ExplorerApp {
                 .strip_prefix("explorer.place.")
                 .and_then(|v| v.parse::<usize>().ok())
             {
-                if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied()
+                if let Some(SidebarRow::Place(index)) =
+                    flamewm_explorer::sidebar_row_at(&self.places, row)
                 {
                     self.context_on_entry = false;
+                    self.context_field = false;
                     self.context_place = Some(index);
                     self.context = Some((e.x, e.y));
                     self.menu_overflow = false;
@@ -714,9 +775,11 @@ impl ExplorerApp {
             .strip_prefix("explorer.row.")
             .and_then(|v| v.parse::<usize>().ok())
         {
-            if let Some(entry) = self.row_entry(slot).cloned() {
-                let path = entry.path;
-                if e.button == 2 && entry.directory && self.model.tabs.len() < 5 {
+            if let Some((path, directory)) = self
+                .row_entry(slot)
+                .map(|entry| (entry.path.clone(), entry.directory))
+            {
+                if e.button == 2 && directory && self.model.tabs.len() < 5 {
                     self.model.new_tab_at(path);
                     self.clear_search(); // search hits belong to the tab that ran it
                     self.scan();
@@ -764,7 +827,8 @@ impl ExplorerApp {
             .and_then(|v| v.parse::<usize>().ok())
         {
             // `row` is a sidebar slot; headings have no place and ignore clicks.
-            if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied()
+            if let Some(SidebarRow::Place(index)) =
+                flamewm_explorer::sidebar_row_at(&self.places, row)
                 && e.button == 1
             {
                 self.activate_place(index);
@@ -775,7 +839,9 @@ impl ExplorerApp {
             .strip_prefix("explorer.placeact.")
             .and_then(|v| v.parse::<usize>().ok())
         {
-            if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied() {
+            if let Some(SidebarRow::Place(index)) =
+                flamewm_explorer::sidebar_row_at(&self.places, row)
+            {
                 self.place_button(index);
             }
             return;
@@ -840,6 +906,7 @@ impl ExplorerApp {
                     self.menu_overflow = false;
                 } else {
                     self.context_on_entry = false;
+                    self.context_field = false;
                     self.menu_overflow = true;
                     self.context_scroll = 0;
                     self.context = Some((self.window.0 - 8.0, 53.0));
@@ -872,9 +939,11 @@ impl ExplorerApp {
                 }
             }
         }
-        if let Some(path) = self.job_path.clone()
-            && let Err(error) = client.set_percent(&path, snapshot.percent())
-        {
+        let failure = match self.job_path.as_ref() {
+            Some(path) => client.set_percent(path, snapshot.percent()).err(),
+            None => None,
+        };
+        if let Some(error) = failure {
             eprintln!("flamewm-explorer: task progress update failed: {error}");
             self.job_path = None;
             return;
@@ -1036,27 +1105,22 @@ impl ExplorerApp {
                     if let (Some(letter), true, Some(chooser)) =
                         (letter, plain, self.chooser.as_mut())
                     {
-                        let visible = chooser_visible(chooser)
-                            .into_iter()
-                            .map(|index| (index, &chooser.apps[index]))
-                            .collect::<Vec<_>>();
+                        let visible = chooser_visible(chooser);
                         let start = visible
                             .iter()
-                            .position(|(index, _)| Some(*index) == chooser.selected)
+                            .position(|&index| Some(index) == chooser.selected)
                             .map_or(0, |position| position + 1);
                         let next = (0..visible.len())
                             .map(|offset| (start + offset) % visible.len())
                             .find(|&position| {
-                                visible[position]
-                                    .1
+                                chooser.apps[visible[position]]
                                     .entry
                                     .name()
                                     .to_lowercase()
                                     .starts_with(letter)
                             });
                         if let Some(next) = next {
-                            let target = visible[next].0;
-                            chooser.selected = Some(target);
+                            chooser.selected = Some(visible[next]);
                             chooser.page = next / CHOICE_ROWS;
                         }
                     }
@@ -1104,6 +1168,51 @@ impl ExplorerApp {
             if ctrl && name == "a" {
                 self.field.select_all();
                 return;
+            }
+            if ctrl && matches!(name, "c" | "x" | "v" | "insert") {
+                match name {
+                    "c" | "insert" => self.field_copy(false),
+                    "x" => self.field_copy(true),
+                    _ => self.request_field_paste(),
+                }
+                return;
+            }
+            if shift && name == "insert" {
+                self.request_field_paste();
+                return;
+            }
+            let extend = shift;
+            match name {
+                "left" | "right" if ctrl => {
+                    let to = if name == "left" {
+                        self.field.word_left(self.field.caret)
+                    } else {
+                        self.field.word_right(self.field.caret)
+                    };
+                    if extend {
+                        self.field.extend_to(to);
+                    } else {
+                        self.field.move_caret(to);
+                    }
+                    return;
+                }
+                "left" | "right" | "keysym(0xff50)" | "keysym(0xff57)" if extend => {
+                    let to = match name {
+                        "left" => self.field.caret.saturating_sub(1),
+                        "right" => self.field.caret + 1,
+                        "keysym(0xff50)" => 0,
+                        _ => usize::MAX,
+                    };
+                    self.field.extend_to(to);
+                    return;
+                }
+                // A selection collapses to its edge, as in any text input.
+                "left" | "right" if self.field.has_selection() => {
+                    let (a, b) = self.field.selection.unwrap_or_default();
+                    self.field.move_caret(if name == "left" { a.min(b) } else { a.max(b) });
+                    return;
+                }
+                _ => {}
             }
             match name {
                 "tab" if matches!(edit, EditMode::Path) => self.complete_from_listing(),
@@ -1762,7 +1871,7 @@ impl ExplorerApp {
                         probe_generation: open_generation,
                         prompt: slot,
                     }) = self.dialog.as_mut()
-                        && open.to_string() == url.to_string()
+                        && *open == url
                         && *open_generation == generation
                     {
                         *slot = Some(prompt);
@@ -1790,7 +1899,7 @@ impl ExplorerApp {
                             url: open,
                             probe_generation: open_generation,
                             ..
-                        }) if open.to_string() == url.to_string()
+                        }) if *open == url
                             && *open_generation == generation
                     );
                     if open_for_url {
@@ -2025,6 +2134,7 @@ impl ExplorerApp {
                 }
             }
             WorkerResult::PasteResolved(resolved) => self.apply_paste(resolved),
+            WorkerResult::FieldPaste(text) => self.apply_field_paste(&text),
             WorkerResult::PermissionsFixed {
                 path,
                 origin,

@@ -300,14 +300,20 @@ pub fn emit_scroll_chrome(
         return;
     }
     let content = layout.content_extent(index);
-    let offset = scroll(index);
-    let metrics = LR::scroll_metrics(viewport, content, offset);
     commands.push(PaintCommand::PushClip { rect: viewport });
     if style.hide_scrollbars {
         commands.push(PaintCommand::PopClip);
         return;
     }
-    if scrollbar_visible(style.overflow_x, viewport.width, content.width) {
+    let shows_x = scrollbar_visible(style.overflow_x, viewport.width, content.width);
+    let shows_y = scrollbar_visible(style.overflow_y, viewport.height, content.height);
+    if !shows_x && !shows_y {
+        // No scrollbar this frame: skip the offset lookup and the thumb geometry.
+        commands.push(PaintCommand::PopClip);
+        return;
+    }
+    let metrics = LR::scroll_metrics(viewport, content, scroll(index));
+    if shows_x {
         let track = Rect {
             x: viewport.x,
             y: viewport.y + viewport.height - 8.0,
@@ -325,7 +331,7 @@ pub fn emit_scroll_chrome(
             });
         }
     }
-    if scrollbar_visible(style.overflow_y, viewport.height, content.height) {
+    if shows_y {
         let track = Rect {
             x: viewport.x + viewport.width - 8.0,
             y: viewport.y,

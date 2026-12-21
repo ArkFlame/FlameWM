@@ -144,14 +144,19 @@ impl IconFileBuilder {
             return;
         };
         // Only supported extensions are indexed (both for indexed and walked themes).
-        let Some(format_rank) = IconLookupIndex::EXTENSIONS.iter().position(|e| *e == ext) else {
+        let Some(format_rank) = IconLookupIndex::EXTENSIONS
+            .iter()
+            .position(|e| e.eq_ignore_ascii_case(ext))
+        else {
             return;
         };
         let meta = IconDirMeta {
             theme_rank: u32::try_from(theme_rank).unwrap_or(u32::MAX),
             directory_rank: u32::try_from(directory_rank).unwrap_or(u32::MAX),
         };
-        let raw_name = file_name.to_str().is_none();
+        // `to_string_lossy` is owned exactly when the name is not valid UTF-8; reusing that
+        // answer avoids a second UTF-8 validation of the name.
+        let raw_name = matches!(&lossy, std::borrow::Cow::Owned(_));
         let rel_id = if let Some(&id) = self.rel_ids.get(rel) {
             id
         } else {
@@ -159,11 +164,11 @@ impl IconFileBuilder {
             self.rel_ids.insert(rel.to_path_buf(), id);
             id
         };
-        let name_id = if let Some(&id) = self.name_ids.get(base.as_str()) {
+        let name_id = if let Some(&id) = self.name_ids.get(base) {
             id
         } else {
             let id = self.name_ids.len() as u32;
-            self.name_ids.insert(base.as_str().into(), id);
+            self.name_ids.insert(base.into(), id);
             id
         };
         let raw_path;

@@ -80,8 +80,10 @@ pub(crate) fn apply_pager_cells(display: *mut Display, window: Window, cells: &[
         unsafe { XDeleteProperty(display, window, property) };
         return;
     }
-    let flat: Vec<u64> = cells.iter().flat_map(|cell| cell.iter().copied()).collect();
-    let data = flat.as_ptr() as *const u8;
+    // `[[u64; 4]]` is already the flat CARDINAL list Xlib reads for format 32 (arrays have no
+    // padding between elements), so the property can be written straight from `cells` instead
+    // of collecting a copy.
+    let data = cells.as_ptr() as *const u8;
     unsafe {
         replace_property(
             display,
@@ -90,7 +92,7 @@ pub(crate) fn apply_pager_cells(display: *mut Display, window: Window, cells: &[
             XA_CARDINAL,
             32,
             data,
-            flat.len() as c_int,
+            (cells.len() * 4) as c_int,
         )
     };
 }

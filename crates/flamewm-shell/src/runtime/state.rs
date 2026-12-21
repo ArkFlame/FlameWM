@@ -104,6 +104,11 @@ impl ShellRuntime {
                     interaction: None,
                 });
             }
+            // The WM saw a press outside the Start surfaces. The same close transaction as an
+            // outside click; idempotent when Start is already closed.
+            ControlSignal::TransientDismissRequested => {
+                self.controls.push_back(ShellControl::CloseStart);
+            }
             // Same shape as the Start toggle: one queued control per request.
             ControlSignal::ClipboardHistoryRequested => {
                 self.controls.push_back(ShellControl::ToggleClipboard {

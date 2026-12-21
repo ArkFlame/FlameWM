@@ -324,7 +324,6 @@ impl X11Desktop {
 }
 
 /// Root-level desktop context shared by every window snapshot in one WM turn.
-#[derive(Clone)]
 struct RootContext {
     display: DisplaySnapshot,
     workspace: WorkspaceSnapshot,
@@ -335,7 +334,8 @@ thread_local! {
     // The WM loop is single-threaded, so one slot per thread is the whole cache. It is
     // cleared at every turn start and by every desktop mutation, so a read can only be
     // reused by window queries made within the same turn and before the next change.
-    static ROOT_CONTEXT: RefCell<Option<RootContext>> = const { RefCell::new(None) };
+    // Shared by `Rc` so a cache hit hands out a pointer instead of copying the snapshots.
+    static ROOT_CONTEXT: RefCell<Option<Rc<RootContext>>> = const { RefCell::new(None) };
 }
 
 /// Drops the cached root context. Called once per reactor turn by the WM loop.
@@ -347,12 +347,12 @@ fn invalidate_root_context() {
     ROOT_CONTEXT.with(|slot| slot.borrow_mut().take());
 }
 
-fn cached_root_context() -> Option<RootContext> {
+fn cached_root_context() -> Option<Rc<RootContext>> {
     ROOT_CONTEXT.with(|slot| slot.borrow().clone())
 }
 
-fn store_root_context(context: &RootContext) {
-    ROOT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+fn store_root_context(context: Rc<RootContext>) {
+    ROOT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context));
 }
 
 impl X11Desktop {
@@ -366,12 +366,12 @@ impl X11Desktop {
     }
 
     /// Returns the root context, reusing this turn's cached read when one exists.
-    fn root_context(&self) -> FlameResult<RootContext> {
+    fn root_context(&self) -> FlameResult<Rc<RootContext>> {
         if let Some(context) = cached_root_context() {
             return Ok(context);
         }
-        let context = self.read_root_context()?;
-        store_root_context(&context);
+        let context = Rc::new(self.read_root_context()?);
+        store_root_context(Rc::clone(&context));
         Ok(context)
     }
 }
@@ -379,28 +379,24 @@ impl X11Desktop {
 impl WindowPort for X11Desktop {
     fn get(&self, reference: WindowRef) -> FlameResult<flamewm_api::window::WindowSnapshot> {
         let window = self.check_window(reference)?;
-        let RootContext {
-            display,
-            workspace,
-            active,
-        } = self.root_context()?;
+        let context = self.root_context()?;
         let queried = self.query_window(window)?;
         let located = self.locate_window(queried)?;
-        self.finish_window(located, &display, &workspace, active)
-            .map_err(WindowSnapshotError::into_error)
+        self.finish_window(
+            located,
+            &context.display,
+            &context.workspace,
+            context.active,
+        )
+        .map_err(WindowSnapshotError::into_error)
     }
     fn snapshot(&self) -> FlameResult<Vec<flamewm_api::window::WindowSnapshot>> {
         let windows = self.managed_windows()?;
         // Root-level context is read once per snapshot, not once per window (the old
         // per-window get() re-scanned managed_windows and re-read the root each time).
         // A snapshot is always a fresh read, so it refreshes the turn cache for get().
-        let context = self.read_root_context()?;
-        store_root_context(&context);
-        let RootContext {
-            display,
-            workspace,
-            active,
-        } = context;
+        let context = Rc::new(self.read_root_context()?);
+        store_root_context(Rc::clone(&context));
         // Batched across windows: every window's tree and property requests are sent before
         // the first tree reply is read (stage 1 collects fully), and every geometry request
         // is sent before the first geometry reply. A snapshot costs about two round trips
@@ -421,7 +417,12 @@ impl WindowPort for X11Desktop {
                 Err(WindowSnapshotError::Skip(_)) => continue,
                 Err(error) => return Err(error.into_error()),
             };
-            match self.finish_window(located, &display, &workspace, active) {
+            match self.finish_window(
+                located,
+                &context.display,
+                &context.workspace,
+                context.active,
+            ) {
                 Ok(snapshot) => snapshots.push(snapshot),
                 Err(WindowSnapshotError::Skip(_)) => {}
                 Err(error) => return Err(error.into_error()),
@@ -869,7 +870,7 @@ mod root_context_cache_tests {
     fn stored_context_is_reused_until_invalidated() {
         clear();
         assert!(cached_root_context().is_none());
-        store_root_context(&context(Some(7)));
+        store_root_context(Rc::new(context(Some(7))));
         assert_eq!(cached_root_context().map(|c| c.active), Some(Some(7)));
         invalidate_root_context();
         assert!(cached_root_context().is_none());
@@ -878,7 +879,7 @@ mod root_context_cache_tests {
     #[test]
     fn turn_start_drops_the_previous_turn_read() {
         clear();
-        store_root_context(&context(Some(3)));
+        store_root_context(Rc::new(context(Some(3))));
         begin_root_turn();
         assert!(cached_root_context().is_none());
     }
@@ -886,8 +887,8 @@ mod root_context_cache_tests {
     #[test]
     fn latest_store_wins_within_a_turn() {
         clear();
-        store_root_context(&context(Some(1)));
-        store_root_context(&context(Some(2)));
+        store_root_context(Rc::new(context(Some(1))));
+        store_root_context(Rc::new(context(Some(2))));
         assert_eq!(cached_root_context().map(|c| c.active), Some(Some(2)));
         clear();
     }

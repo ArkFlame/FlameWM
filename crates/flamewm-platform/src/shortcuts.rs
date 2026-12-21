@@ -572,9 +572,10 @@ impl ShortcutRegistry {
             if other_action == action {
                 return None;
             }
-            binding.0.as_ref().and_then(|value| {
-                (normalize(value).eq_ignore_ascii_case(normalized)).then(|| other_action.clone())
-            })
+            binding
+                .0
+                .as_ref()
+                .and_then(|value| normalized_eq(value, normalized).then(|| other_action.clone()))
         })
     }
 
@@ -592,12 +593,39 @@ impl ShortcutRegistry {
 
 #[must_use]
 pub fn normalize(raw: &str) -> String {
-    raw.trim()
+    // Build the joined form directly; the previous Vec + join allocated twice per call.
+    let mut normalized = String::with_capacity(raw.len());
+    for part in raw
         .split('+')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("+")
+    {
+        if !normalized.is_empty() {
+            normalized.push('+');
+        }
+        normalized.push_str(part);
+    }
+    normalized
+}
+
+/// Case-insensitive comparison of a raw binding with an already-normalized one, without
+/// materializing `normalize(raw)`.
+fn normalized_eq(raw: &str, normalized: &str) -> bool {
+    let mut left = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty());
+    let mut right = normalized
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty());
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Focus actions whose default moved from `Super+arrow` (now tiling) to `Super+Alt+arrow`, with
@@ -614,7 +642,7 @@ const LEGACY_FOCUS_DEFAULTS: [(&str, &str, &str); 4] = [
 pub fn migrate_legacy_focus_hotkeys(persisted: &mut BTreeMap<String, String>) {
     for (action, old, new) in LEGACY_FOCUS_DEFAULTS {
         if let Some(value) = persisted.get_mut(action)
-            && normalize(value).eq_ignore_ascii_case(old)
+            && normalized_eq(value.as_str(), old)
         {
             new.clone_into(value);
         }
@@ -650,23 +678,32 @@ pub fn is_typing_key(key: &str) -> bool {
     matches!(chars.next(), Some(only) if only.is_ascii_graphic()) && chars.next().is_none()
 }
 
+/// Token names that make a chord a command chord (a bare typing key would collide).
+const COMMAND_MODIFIERS: [&str; 8] = [
+    "ctrl", "control", "alt", "super", "meta", "win", "logo", "hyper",
+];
+/// Token names that are modifiers on their own.
+const MODIFIER_NAMES: [&str; 8] = [
+    "ctrl", "shift", "alt", "super", "meta", "hyper", "super_l", "super_r",
+];
+
+fn token_is(token: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| token.eq_ignore_ascii_case(name))
+}
+
 /// True for a binding whose key is one printable character bound without Ctrl, Alt or Super.
 /// Such a binding grabs an ordinary typing key: `d` would toggle its action on every keystroke.
 /// Shift does not count (Shift+d is how you type `D`), and bare modifier keys ("Super") are
 /// not typing keys and are handled by [`is_modifier_only`].
 #[must_use]
 pub fn is_bare_typing_key(normalized: &str) -> bool {
-    let tokens: Vec<&str> = normalized.split('+').map(str::trim).collect();
-    let Some((key, prefix)) = tokens.split_last() else {
-        return false;
+    let Some((prefix, key)) = normalized.rsplit_once('+') else {
+        return is_typing_key(normalized.trim());
     };
-    is_typing_key(key)
-        && !prefix.iter().any(|token| {
-            matches!(
-                token.to_ascii_lowercase().as_str(),
-                "ctrl" | "control" | "alt" | "super" | "meta" | "win" | "logo" | "hyper"
-            )
-        })
+    is_typing_key(key.trim())
+        && !prefix
+            .split('+')
+            .any(|token| token_is(token.trim(), &COMMAND_MODIFIERS))
 }
 
 pub fn validate_binding(normalized: &str) -> FlameResult<()> {
@@ -687,12 +724,9 @@ pub fn validate_binding(normalized: &str) -> FlameResult<()> {
 
 #[must_use]
 pub fn is_modifier_only(normalized: &str) -> bool {
-    normalized.split('+').all(|token| {
-        matches!(
-            token.to_ascii_lowercase().as_str(),
-            "ctrl" | "shift" | "alt" | "super" | "meta" | "hyper" | "super_l" | "super_r"
-        )
-    })
+    normalized
+        .split('+')
+        .all(|token| token_is(token, &MODIFIER_NAMES))
 }
 
 #[cfg(test)]

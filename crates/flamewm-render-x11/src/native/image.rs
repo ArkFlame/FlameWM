@@ -41,7 +41,7 @@ pub fn scale_and_premultiply_into(
             .as_chunks::<4>()
             .0
             .iter()
-            .take((sw as usize) * (sh as usize))
+            .take(sw as usize * sh as usize)
         {
             out.push(premul_word(
                 u32::from(px[0]),
@@ -50,7 +50,7 @@ pub fn scale_and_premultiply_into(
                 u32::from(px[3]),
             ));
         }
-        out.resize((dw as usize) * (dh as usize), 0);
+        out.resize(dw as usize * dh as usize, 0);
         return;
     }
     // Filtered resample in premultiplied space (area-average down, bilinear
@@ -116,28 +116,33 @@ pub fn resample_premultiplied_into(
     pixel: impl Fn(u32, u32) -> (u32, u32, u32, u32),
 ) {
     let (sw, sh, dw, dh) = (src_w.max(1), src_h.max(1), dst_w.max(1), dst_h.max(1));
+    let stride = dw as usize;
+    // Weights depend on one axis index only: compute each once instead of
+    // re-deriving (and re-allocating) them for every pixel.
+    let x_weights: Vec<Vec<(usize, f32)>> = (0..dw).map(|x| axis_weights(sw, dw, x)).collect();
     // Horizontal pass: sw -> dw, rows at source height, premultiplied f32 channels.
-    let mut wide = vec![[0.0f32; 4]; (dw * sh) as usize];
+    let mut wide = vec![[0.0f32; 4]; stride * sh as usize];
     for y in 0..sh {
-        for x in 0..dw {
+        for (x, weights) in x_weights.iter().enumerate() {
             let mut acc = [0.0f32; 4];
-            for (sx, w) in axis_weights(sw, dw, x) {
+            for &(sx, w) in weights {
                 let (a, r, g, b) = pixel(sx as u32, y);
                 acc[0] += w * a as f32;
                 acc[1] += w * r as f32;
                 acc[2] += w * g as f32;
                 acc[3] += w * b as f32;
             }
-            wide[(y * dw + x) as usize] = acc;
+            wide[y as usize * stride + x] = acc;
         }
     }
     out.clear();
-    out.reserve((dw as usize) * (dh as usize));
+    out.reserve(stride * dh as usize);
     for y in 0..dh {
+        let y_weights = axis_weights(sh, dh, y);
         for x in 0..dw {
             let mut acc = [0.0f32; 4];
-            for (sy, w) in axis_weights(sh, dh, y) {
-                let px = wide[(sy as u32 * dw + x) as usize];
+            for &(sy, w) in &y_weights {
+                let px = wide[sy * stride + x as usize];
                 for ch in 0..4 {
                     acc[ch] += w * px[ch];
                 }
@@ -160,25 +165,22 @@ pub fn premultiply_masked_into(
     keep: impl Fn(u32, u32) -> bool,
 ) {
     out.clear();
-    out.reserve(width as usize * height as usize);
+    out.reserve((width as usize).saturating_mul(height as usize));
     for y in 0..height {
         for x in 0..width {
             let off = (y as usize * width as usize + x as usize) * 4;
-            let a = if keep(x, y) {
-                u32::from(src[off + 3])
-            } else {
-                0
+            // A short source must not panic: missing pixels stay transparent.
+            let Some(px) = src.get(off..off + 4) else {
+                out.push(0);
+                continue;
             };
+            let a = if keep(x, y) { u32::from(px[3]) } else { 0 };
             if a == 0 {
                 out.push(0);
                 continue;
             }
             let prem = |c: u32| (c * a + 127) / 255;
-            let (r, g, b) = (
-                u32::from(src[off]),
-                u32::from(src[off + 1]),
-                u32::from(src[off + 2]),
-            );
+            let (r, g, b) = (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]));
             out.push((a << 24) | (prem(r) << 16) | (prem(g) << 8) | prem(b));
         }
     }

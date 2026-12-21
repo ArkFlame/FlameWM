@@ -6,9 +6,14 @@ use super::*;
 /// `foo.png` -> `(owned foo-base, Some("png"))`, `foo` -> borrowed `foo`.
 fn normalize_parts(name: &str) -> (std::borrow::Cow<'_, str>, Option<String>) {
     if let Some((base, ext)) = split_icon_filename(name)
-        && IconLookupIndex::EXTENSIONS.contains(&ext.as_str())
+        && IconLookupIndex::EXTENSIONS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
     {
-        return (std::borrow::Cow::Owned(base), Some(ext));
+        return (
+            std::borrow::Cow::Owned(base.to_owned()),
+            Some(ext.to_ascii_lowercase()),
+        );
     }
     (std::borrow::Cow::Borrowed(name), None)
 }
@@ -323,14 +328,21 @@ impl IconLookupIndex {
                 continue;
             };
             for item in read.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
+                let file_name = item.file_name();
+                let name = file_name.to_string_lossy();
                 let Some((base, ext)) = split_icon_filename(&name) else {
                     continue;
                 };
-                if !Self::EXTENSIONS.contains(&ext.as_str()) {
+                if !Self::EXTENSIONS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(ext))
+                {
                     continue;
                 }
-                pixmaps.entry(base).or_default().push(item.path());
+                pixmaps
+                    .entry(base.to_owned())
+                    .or_default()
+                    .push(item.path());
             }
         }
         IconScan {

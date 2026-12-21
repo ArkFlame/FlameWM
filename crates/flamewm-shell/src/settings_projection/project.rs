@@ -224,6 +224,15 @@ pub(super) fn taskbar_fill(snapshot: &SettingsSnapshot) -> UiColor {
     }
 }
 
+/// Hides the gradient fade image at panel creation. Its template `src` is the Start logo SVG,
+/// which would paint stretched across the whole bar until the first settings projection hides or
+/// shows it. The gradient pass (`apply_taskbar_gradient`) shows it again when the fill needs it.
+pub fn hide_taskbar_gradient_until_projected(
+    document: &mut impl UiDocumentAccess,
+) -> Result<(), String> {
+    document.visible("taskbar-gradient", false)
+}
+
 /// Gradient taskbar fill (`taskbar.fill=gradient`): the bar background goes transparent here.
 /// The fading image is built per panel edge by the shell (`ShellSurfaces::apply_taskbar_gradient`),
 /// because placement is service-owned and absent from settings. Solid hides that image.

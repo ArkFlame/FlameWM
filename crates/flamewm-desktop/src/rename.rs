@@ -116,7 +116,9 @@ pub(crate) fn handle_rename_input(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
-    let text = action.text.clone().unwrap_or_default();
+    // Borrow the action text: this runs per keystroke and the old clone copied the whole
+    // inserted string just to compare and iterate it.
+    let text = action.text.as_deref().unwrap_or_default();
     if text == "\n" || text == "\r" {
         return confirm_rename(document, state);
     }
