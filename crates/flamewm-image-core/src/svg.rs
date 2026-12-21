@@ -21,6 +21,20 @@ pub fn uses_current_color_scheme(bytes: &[u8]) -> bool {
         || contains(bytes, b"current-color-scheme")
 }
 
+/// Largest SVG document parsed at all. Parsing builds a full element tree in memory, so a
+/// multi-hundred-MiB document is refused before roxmltree/usvg touch it.
+pub const MAX_SVG_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+
+fn check_source_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_SVG_SOURCE_BYTES {
+        return Err(format!(
+            "SVG source is {} bytes, above the {MAX_SVG_SOURCE_BYTES} byte limit",
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
 fn finite_size(tree: &resvg::usvg::Tree) -> Result<(f32, f32), String> {
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
@@ -37,6 +51,7 @@ fn finite_size(tree: &resvg::usvg::Tree) -> Result<(f32, f32), String> {
 /// [`render`] and [`render_with_color_scheme`] enforce that budget on their
 /// explicit target before parsing or allocating.
 pub fn natural_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    check_source_bytes(bytes)?;
     let tree = resvg::usvg::Tree::from_data_nested(bytes, &resvg::usvg::Options::default())
         .map_err(|error| error.to_string())?;
     let (width, height) = finite_size(&tree)?;
@@ -190,6 +205,7 @@ fn render_inner(
     scheme: Option<&SvgColorScheme>,
 ) -> Result<RgbaImage, String> {
     check_size_limits(width, height)?;
+    check_source_bytes(bytes)?;
     let tree = cached_tree(bytes, scheme)?;
     let (svg_width, svg_height) = finite_size(&tree)?;
     // Supersample small taskbar/menu SVGs to preserve subpixel edges.
@@ -287,6 +303,15 @@ mod tests {
             sum[2] as f32 / count as f32,
             count,
         )
+    }
+
+    #[test]
+    fn rejects_oversized_source_before_parsing() {
+        let oversized = vec![b' '; MAX_SVG_SOURCE_BYTES + 1];
+        let error = natural_size(&oversized).expect_err("oversized SVG source is refused");
+        assert!(error.contains("byte limit"), "{error}");
+        let error = render(&oversized, 8, 8).expect_err("oversized SVG source is refused");
+        assert!(error.contains("byte limit"), "{error}");
     }
 
     #[test]
