@@ -72,6 +72,12 @@ pub fn window_backdrop(snapshot: &SettingsSnapshot, packaged_root: &Path) -> Win
         Some(SettingValue::Percent(percent)) => (*percent).min(100),
         _ => DEFAULT_BLUR_PERCENT,
     };
+    // One material lookup for both fields: it reads the dev override and settings once.
+    let (opacity_percent, blur_percent) = flamewm_ui_core::glass::window_backdrop_material(
+        snapshot,
+        surface_opacity_percent(snapshot),
+        blur,
+    );
     WindowBackdrop {
         wallpaper: text("wallpaper"),
         fit: if fit.trim().is_empty() {
@@ -80,18 +86,8 @@ pub fn window_backdrop(snapshot: &SettingsSnapshot, packaged_root: &Path) -> Win
             fit
         },
         packaged_root: packaged_root.to_path_buf(),
-        opacity_percent: flamewm_ui_core::glass::window_backdrop_material(
-            snapshot,
-            surface_opacity_percent(snapshot),
-            blur,
-        )
-        .0,
-        blur_percent: flamewm_ui_core::glass::window_backdrop_material(
-            snapshot,
-            surface_opacity_percent(snapshot),
-            blur,
-        )
-        .1,
+        opacity_percent,
+        blur_percent,
     }
 }
 const fn white(alpha: u8) -> UiColor {
