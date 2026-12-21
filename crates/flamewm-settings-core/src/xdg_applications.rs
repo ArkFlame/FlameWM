@@ -903,8 +903,6 @@ pub(crate) fn read_capped(path: &Path) -> io::Result<String> {
 /// WM), so a concurrent writer's change to another key is merged instead of lost. The lock file
 /// is opened `O_NOFOLLOW` with mode `0600`, so a planted symlink cannot redirect the lock.
 pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
-    // O_NOFOLLOW is 0o400000 on Linux (x86_64 and aarch64), as in flamewm-api's O_NONBLOCK literal.
-    const O_NOFOLLOW: i32 = 0o400_000;
     let mut lock_name = path
         .file_name()
         .ok_or_else(|| invalid("config path must name a file"))?
@@ -919,7 +917,7 @@ pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(flamewm_api::safe_config::O_NOFOLLOW)
         .open(path.with_file_name(lock_name))?;
     flock(&file, FlockOperation::LockExclusive)?;
     Ok(file)
