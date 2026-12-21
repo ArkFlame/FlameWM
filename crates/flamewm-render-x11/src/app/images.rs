@@ -716,10 +716,13 @@ fn lru_eviction_plan<K: Copy>(
     max_bytes: usize,
     incoming_bytes: usize,
 ) -> Vec<K> {
-    let mut by_age = entries.to_vec();
-    by_age.sort_by_key(|entry| entry.1);
     let mut count = entries.len();
     let mut bytes = entries.iter().map(|entry| entry.2).sum::<usize>();
+    if count < max_entries && bytes.saturating_add(incoming_bytes) <= max_bytes {
+        return Vec::new();
+    }
+    let mut by_age = entries.to_vec();
+    by_age.sort_by_key(|entry| entry.1);
     let mut evict = Vec::new();
     for (key, _, entry_bytes) in by_age {
         if count < max_entries && bytes.saturating_add(incoming_bytes) <= max_bytes {
