@@ -248,7 +248,19 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// An existing file keeps its permission bits, and a symlink is written through: the link stays
 /// and the file it names is replaced (see [`write_destination`]).
 pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
-    let (target, mode) = write_destination(path)?;
+    write_atomic(path, text, false)
+}
+
+/// Like [`atomic_write_text`], but the file always ends up `0600`, even when an existing file was
+/// loosened to group or world access. Use it for secrets and private state (tokens, chat logs,
+/// usage history) that must never stay readable by other users.
+pub fn atomic_write_private(path: &Path, text: &str) -> io::Result<()> {
+    write_atomic(path, text, true)
+}
+
+fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
+    let (target, existing_mode) = write_destination(path)?;
+    let mode = if private { Some(0o600) } else { existing_mode };
     let Some(file_name) = target.file_name() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -257,11 +269,11 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
     };
     // A group- or world-accessible file is rewritten even when the text is unchanged: every file
     // this writes is created 0600, and config files can hold secrets (API keys).
-    let private = fs::metadata(&target).is_ok_and(|meta| {
+    let owner_only = fs::metadata(&target).is_ok_and(|meta| {
         // No group or world bits: the low six mode bits are all clear.
         meta.mode() & 0o077 == 0
     });
-    if private && matches!(read_text(&target), Ok(current) if current == text) {
+    if owner_only && matches!(read_text(&target), Ok(current) if current == text) {
         return Ok(());
     }
     let parent = target
@@ -486,6 +498,21 @@ mod tests {
 
         let mode = fs::metadata(&path).expect("metadata").permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "a new file is private by default");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_private_tightens_loosened_file_to_0600() {
+        let dir = temp_dir("atomic-write-private");
+        let path = dir.join("token.conf");
+        fs::write(&path, b"old secret").expect("old file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loosened mode");
+
+        atomic_write_private(&path, "new secret").expect("private atomic write");
+
+        assert_eq!(fs::read_to_string(&path).expect("read back"), "new secret");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "a private write forces 0600");
         fs::remove_dir_all(&dir).ok();
     }
 
