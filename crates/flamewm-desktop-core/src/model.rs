@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::{FlameResult, OutputId};
@@ -140,7 +141,7 @@ impl DesktopModel {
         for entry in entries {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            let id = path.to_string_lossy().into_owned();
+            let id = item_id(&path);
             // An entry that vanished between readdir and lstat must not abort the whole rescan.
             let Ok(kind) = classify(&entry) else {
                 continue;
@@ -309,6 +310,16 @@ pub fn first_free(occupied: &BTreeSet<Cell>, grid: GridConfig) -> Cell {
         .unwrap_or(Cell::new(0, 0))
 }
 
+/// Stable identity of a desktop entry. A UTF-8 path keeps its text. Any other path gets a
+/// NUL-prefixed hex of its bytes: NUL cannot occur in a Linux path, so the two forms never
+/// collide, and distinct byte paths stay distinct where `to_string_lossy` merged them.
+fn item_id(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_owned(),
+        None => format!("\0{}", flamewm_api::format::hex(path.as_os_str().as_bytes())),
+    }
+}
+
 fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
     let file_type = entry
         .file_type()
@@ -365,6 +376,33 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(zed_cell, zed);
         assert_ne!(alpha_cell, zed);
+    }
+
+    #[test]
+    fn rescan_keeps_distinct_non_utf8_names_as_distinct_items() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let root = unique_test_root("flamewm-model-non-utf8");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Both names lossy-decode to "a\u{FFFD}"; the filesystem may reject them, so skip then.
+        let first = root.join(OsString::from_vec(b"a\xff".to_vec()));
+        let second = root.join(OsString::from_vec(b"a\xfe".to_vec()));
+        if fs::write(&first, b"").is_err() || fs::write(&second, b"").is_err() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let grid = GridConfig::compute(flamewm_api::Rect::new(0, 0, 1280, 800), 100);
+        let output = OutputId::new("default");
+        let mut model = DesktopModel::default();
+        model.rescan(&root, &output, grid).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(model.items().count(), 2);
+        let ids = model
+            .items()
+            .map(|item| item.id.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 2);
     }
 
     #[test]
