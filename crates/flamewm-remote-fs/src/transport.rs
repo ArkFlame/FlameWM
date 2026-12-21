@@ -519,7 +519,8 @@ impl Transport {
         if let Some(user) = &key.user {
             cmd.arg("-l").arg(user);
         }
-        cmd.arg(&key.host);
+        // `--` ends ssh's option parsing so a host beginning with `-` is never an option.
+        cmd.arg("--").arg(&key.host);
         if let Some(r) = remote {
             cmd.arg(r);
         }
@@ -844,6 +845,7 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking=no")));
         let host_pos = args.iter().position(|a| a == "h.example").unwrap();
         assert_eq!(args[host_pos + 1], "true");
+        assert_eq!(args[host_pos - 1], "--");
     }
 
     #[test]
