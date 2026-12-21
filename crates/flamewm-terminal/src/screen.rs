@@ -89,7 +89,6 @@ pub struct Screen {
     g1_graphics: bool,
     use_g1: bool,
     pub title: Option<String>,
-    pub bell: bool,
     replies: Vec<u8>,
     /// Live-grid rows written since the last `take_dirty`; `dirty_all` covers wholesale changes.
     dirty_rows: Vec<bool>,
@@ -152,7 +151,6 @@ impl Screen {
             g1_graphics: false,
             use_g1: false,
             title: None,
-            bell: false,
             replies: Vec::new(),
             dirty_rows: vec![false; rows],
             dirty_all: true,
@@ -1041,7 +1039,8 @@ impl Perform for Screen {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            0x07 => self.bell = true,
+            // BEL (0x07) is consumed with no visible effect: no visual or audible bell.
+            0x07 => {}
             0x08 => {
                 self.col = self.col.saturating_sub(1);
                 self.wrap_next = false;
