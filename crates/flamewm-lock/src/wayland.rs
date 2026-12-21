@@ -940,7 +940,7 @@ impl Dispatch<WlKeyboard, ()> for LockClient {
         event: wayland_client::protocol::wl_keyboard::Event,
         (): &(),
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         // Collect the keys first: the handler needs `&mut self` for repaint and submit.
         let mut keys = Vec::new();
@@ -952,7 +952,7 @@ impl Dispatch<WlKeyboard, ()> for LockClient {
             return;
         }
         for key in keys {
-            state.apply_key(key, qh);
+            state.apply_key(key);
         }
     }
 }
@@ -969,7 +969,7 @@ impl LockClient {
     }
 
     /// Applies one decoded key: edits the password, submits, or arms a repaint.
-    fn apply_key(&mut self, key: crate::state::Key, qh: &QueueHandle<Self>) {
+    fn apply_key(&mut self, key: crate::state::Key) {
         use crate::state::Effect;
         let now = std::time::Instant::now();
         match self.state.key(key, now) {
@@ -980,7 +980,6 @@ impl LockClient {
                 self.submit();
             }
         }
-        let _ = qh;
     }
 
     /// Marks the lock for repaint once the local minute differs from the one on screen.
