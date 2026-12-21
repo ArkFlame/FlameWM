@@ -133,7 +133,21 @@ pub fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
             options.custom_flags(0o400_000);
         }
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // A pre-existing file owned by another user (the /tmp fallback is shared) must never be
+        // appended to. `/proc/self` is owned by this process's effective uid, so it needs no libc.
+        let owner = fs::metadata("/proc/self")?.uid();
+        if file.metadata()?.uid() != owner {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to append to log not owned by this user: {}", path.display()),
+            ));
+        }
+    }
+    Ok(file)
 }
 
 /// Move `path` to its `.1` sibling when the file has reached the size cap. An existing rotated
