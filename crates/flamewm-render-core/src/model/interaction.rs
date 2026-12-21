@@ -421,9 +421,12 @@ mod scroll_clamp_tests {
             offset_x: 5.0,
             offset_y: 5.0,
         };
-        assert_eq!(finite.clamped(3.0, f32::NAN), ScrollState {
-            offset_x: 3.0,
-            offset_y: 0.0,
-        });
+        assert_eq!(
+            finite.clamped(3.0, f32::NAN),
+            ScrollState {
+                offset_x: 3.0,
+                offset_y: 0.0,
+            }
+        );
     }
 }

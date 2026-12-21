@@ -730,7 +730,9 @@ const MAX_MASK_AREA: usize = 16 * 1024 * 1024;
 fn mask_within_limits(width: usize, height: usize) -> bool {
     width <= MAX_MASK_SIDE
         && height <= MAX_MASK_SIDE
-        && width.checked_mul(height).is_some_and(|area| area <= MAX_MASK_AREA)
+        && width
+            .checked_mul(height)
+            .is_some_and(|area| area <= MAX_MASK_AREA)
 }
 
 /// One line for the single report when the bundled font cannot be parsed: text is skipped.

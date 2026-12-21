@@ -1519,7 +1519,7 @@ mod child_chain_validation_tests {
     fn chain(len: u32, link: bool) -> CompiledDocument {
         let nodes = (0..len)
             .map(|index| {
-                let parent = (link && index > 0).then_some(index - 1);
+                let parent = (link && index > 0).then(|| index - 1);
                 node(parent, (index + 1 < len).then_some(index + 1))
             })
             .collect();

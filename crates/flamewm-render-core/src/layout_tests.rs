@@ -560,8 +560,8 @@ fn childless_patch_matches_full_compute(pill: Style, expect_patch: bool) {
         geometry_node(
             NodeKind::Element,
             Some(1),
-            Some(4),
             Some(3),
+            Some(4),
             "label",
             Style::default(),
         ),

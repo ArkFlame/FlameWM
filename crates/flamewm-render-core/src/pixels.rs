@@ -163,7 +163,9 @@ pub enum PixelOp<'a> {
 /// frame-length check goes through here, so an extreme size is rejected instead of wrapping.
 #[must_use]
 fn rgba_len(width: u32, height: u32) -> Option<usize> {
-    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
 }
 
 /// The clipped rounded fill on the CPU: the fill runs on a copy of the `clip` rows, shifted to the

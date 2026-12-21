@@ -604,7 +604,7 @@ impl RuntimeDocument {
     pub fn text_for(&self, index: u32) -> &str {
         // Per text node of every pass; skip hashing while nothing overrides.
         if self.text_overrides.is_empty() {
-            return &*self.document.nodes[index as usize].text;
+            return &self.document.nodes[index as usize].text;
         }
         self.text_overrides
             .get(&index)

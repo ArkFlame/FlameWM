@@ -192,7 +192,12 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
             // One exact allocation filled per pixel, instead of a capacity check and a
             // four-byte extend for every pixel of the legacy RGB8 payload.
             let mut rgba = vec![0u8; raw.len() / 3 * 4];
-            for (rgb, pixel) in raw.as_chunks::<3>().0.iter().zip(rgba.chunks_exact_mut(4)) {
+            for (rgb, pixel) in raw
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 pixel[..3].copy_from_slice(rgb);
                 pixel[3] = 255;
             }

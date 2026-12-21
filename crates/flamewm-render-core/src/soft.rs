@@ -488,8 +488,16 @@ mod tests {
         .expect("paint");
         assert_eq!(pixel(&pixels, width, 0, 0), [0, 0, 0, 0], "top-left notch");
         assert_eq!(pixel(&pixels, width, 7, 0), [0, 0, 0, 0], "top-right notch");
-        assert_eq!(pixel(&pixels, width, 0, 2), [0, 0, 0, 0], "bottom-left notch");
-        assert_eq!(pixel(&pixels, width, 7, 2), [0, 0, 0, 0], "bottom-right notch");
+        assert_eq!(
+            pixel(&pixels, width, 0, 2),
+            [0, 0, 0, 0],
+            "bottom-left notch"
+        );
+        assert_eq!(
+            pixel(&pixels, width, 7, 2),
+            [0, 0, 0, 0],
+            "bottom-right notch"
+        );
         assert_eq!(pixel(&pixels, width, 1, 0), [255, 255, 255, 255]);
         assert_eq!(pixel(&pixels, width, 0, 1), [255, 255, 255, 255]);
         assert_eq!(pixel(&pixels, width, 6, 2), [255, 255, 255, 255]);
@@ -510,7 +518,13 @@ mod tests {
         // Hole and fill spans on a 1px box keep the full row; a 2px-wide box keeps its row.
         assert_eq!(
             hole_row_span(
-                RoundedRect { x: 4, y: 0, width: 1, height: 1, radius: 1 },
+                RoundedRect {
+                    x: 4,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    radius: 1
+                },
                 0
             ),
             Some((4, 5))
@@ -557,7 +571,10 @@ mod tests {
             [255, 255, 255, 255],
         )
         .expect("fill");
-        assert!(pixels.iter().all(|byte| *byte == 0), "off-frame fill writes nothing");
+        assert!(
+            pixels.iter().all(|byte| *byte == 0),
+            "off-frame fill writes nothing"
+        );
     }
 
     #[test]
