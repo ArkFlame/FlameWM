@@ -97,9 +97,14 @@ pub(super) fn expand_exec_tokens(
                         argv.push(app.icon_name.clone());
                     }
                 }
-                Some('f' | 'u') => {
+                Some(code @ ('f' | 'u')) => {
                     if let Some(value) = options.uris.first() {
-                        output.push_str(value);
+                        // Only a whole-token `%f`/`%u` can start an option; `--x=%f` cannot.
+                        if output.is_empty() && token.as_str() == format!("%{code}") {
+                            output.push_str(&guard_uri_arg(value));
+                        } else {
+                            output.push_str(value);
+                        }
                     }
                 }
                 Some(code @ ('F' | 'U')) => {
@@ -108,7 +113,7 @@ pub(super) fn expand_exec_tokens(
                             "list Exec field code must be standalone",
                         ));
                     }
-                    argv.extend(options.uris.iter().cloned());
+                    argv.extend(options.uris.iter().map(|uri| guard_uri_arg(uri).into_owned()));
                 }
                 // Deprecated by the XDG Desktop Entry spec: must be ignored (removed).
                 Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}

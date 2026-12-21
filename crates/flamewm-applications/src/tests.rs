@@ -328,6 +328,34 @@ fn expand_exec_ignores_deprecated_field_codes() {
 }
 
 #[test]
+fn expand_exec_guards_dash_leading_paths_but_not_uris() {
+    let options = ApplicationLaunchOptions {
+        extra_args: Vec::new(),
+        uris: vec!["-rf".into()],
+    };
+    assert_eq!(
+        expand_exec("prog %f", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "./-rf"]
+    );
+    assert_eq!(
+        expand_exec("prog %U", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "./-rf"]
+    );
+    assert_eq!(
+        expand_exec("prog --file=%f", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "--file=-rf"]
+    );
+    let uri = ApplicationLaunchOptions {
+        extra_args: Vec::new(),
+        uris: vec!["-x://host/p".into()],
+    };
+    assert_eq!(
+        expand_exec("prog %U", &app_with_icon(""), &uri).unwrap(),
+        vec!["prog", "-x://host/p"]
+    );
+}
+
+#[test]
 fn expand_exec_standalone_codes_without_uris_and_percent_literal() {
     let options = ApplicationLaunchOptions::default();
     // Empty icon: %i contributes nothing; %F and %u contribute nothing without uris.

@@ -109,12 +109,22 @@ pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> Flame
     command
         .args(&argv[1..])
         .args(&options.extra_args)
-        .args(&options.uris);
+        .args(options.uris.iter().map(|uri| guard_uri_arg(uri)));
     let icon = std::path::Path::new(program)
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or(program);
     spawn_with_startup(&mut command, program, icon, "", true)
+}
+
+/// A plain path starting with `-` would be parsed as an option by the target app;
+/// `./` makes it a path. URIs (containing `://`) pass through unchanged.
+pub(super) fn guard_uri_arg(uri: &str) -> std::borrow::Cow<'_, str> {
+    if uri.starts_with('-') && !uri.contains("://") {
+        std::borrow::Cow::Owned(format!("./{uri}"))
+    } else {
+        std::borrow::Cow::Borrowed(uri)
+    }
 }
 
 pub(super) fn launch_argv_for_app(
