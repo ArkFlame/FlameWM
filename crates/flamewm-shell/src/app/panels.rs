@@ -615,6 +615,7 @@ impl ShellLoop {
                     .collect();
                 if !created.is_empty() {
                     self.clock_text_cache.clear();
+                    self.weather_tray_retry.forget_projection();
                     for handle in &created {
                         self.task_icon_caches.remove(handle);
                     }
@@ -661,6 +662,7 @@ impl ShellLoop {
                     .collect();
                 if !created.is_empty() {
                     self.clock_text_cache.clear();
+                    self.weather_tray_retry.forget_projection();
                     for handle in &created {
                         self.task_icon_caches.remove(handle);
                     }
@@ -729,6 +731,7 @@ impl ShellLoop {
             .any(|pair| !panels_before.contains(pair));
         if created {
             self.clock_text_cache.clear();
+            self.weather_tray_retry.forget_projection();
         }
         // The geometry scope below drops each panel's retained status-tray
         // state, but this pass has `scope.tray == false` (`changed.system`

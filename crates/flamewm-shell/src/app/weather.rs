@@ -71,6 +71,13 @@ impl WeatherTrayRetry {
         self.projected
     }
 
+    /// Forgets the last projection record so the next tick projects once more. Used when a panel
+    /// document is created from the template: its weather nodes hold template defaults that only
+    /// a weather projection rewrites.
+    pub(crate) fn forget_projection(&mut self) {
+        self.projected = None;
+    }
+
     /// Records the projection inputs just attempted, so an unchanged settings key does not
     /// retrigger a projection on every tick.
     pub(crate) fn mark_projected(&mut self, presentation: TrayPresentation) {
@@ -138,6 +145,9 @@ impl ShellLoop {
             shown,
             tint: flamewm_weather::weather_tint::tint_enabled(self.settings_cache.as_ref()),
         };
+        // `None` means no panel document has been projected since the last reset or panel
+        // creation, so the tray must be written once from the current state.
+        let tray_unprojected = self.weather_tray_retry.projected().is_none();
         let presentation_changed = self
             .weather_tray_retry
             .projected()
@@ -146,12 +156,13 @@ impl ShellLoop {
         // it do not re-attempt, so they cannot push that deadline forward.
         let feed_due =
             self.weather_feed_pending && self.weather_feed_retry_at.is_none_or(|at| now >= at);
-        if !(changed || feed_due || retry_due || presentation_changed) {
+        let tray_due = changed || retry_due || presentation_changed || tray_unprojected;
+        if !(tray_due || feed_due) {
             return;
         }
         let feed = self.weather.feed();
         // A feed-only retry leaves the tray alone: its last projection already matches the data.
-        if changed || retry_due || presentation_changed {
+        if tray_due {
             let units = presentation.units;
             let tint = presentation.tint;
             // All native monitor panels own independent retained documents. A weather
@@ -250,6 +261,21 @@ mod tests {
         assert_eq!(tray_retry_delay(2), Some(Duration::from_secs(8)));
         assert_eq!(tray_retry_delay(3), None);
         assert_eq!(tray_retry_delay(u8::MAX), None);
+    }
+
+    #[test]
+    fn forget_projection_makes_the_tray_unprojected_until_marked_again() {
+        let presentation = TrayPresentation {
+            units: flamewm_weather::weather::TemperatureUnit::Celsius,
+            shown: true,
+            tint: false,
+        };
+        let mut retry = WeatherTrayRetry::default();
+        assert!(retry.projected().is_none());
+        retry.mark_projected(presentation);
+        assert_eq!(retry.projected(), Some(presentation));
+        retry.forget_projection();
+        assert!(retry.projected().is_none());
     }
 
     #[test]
