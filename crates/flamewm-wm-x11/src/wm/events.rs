@@ -145,7 +145,9 @@ impl<C: Connection> Wm<'_, C> {
                 }
                 // A client destroyed before its property is re-read fails the GET with BadWindow:
                 // skip that window instead of aborting the whole event batch.
-                super::ignore_destroyed_window_race(self.handle_property(event.window, event.atom))?;
+                super::ignore_destroyed_window_race(
+                    self.handle_property(event.window, event.atom),
+                )?;
             }
             // The WM owns the client's corner mask; a client that shapes itself must not keep it.
             Event::ShapeNotify(event)
