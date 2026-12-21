@@ -187,9 +187,45 @@ fn decode_svg(
     origin: IconOrigin,
 ) -> Result<Rgb8Raster, RasterError> {
     // SVG renders directly at the requested size; alpha preserved by image-core.
-    let image = flamewm_image_core::svg::render(bytes, size.physical, size.physical)
-        .map_err(|message| invalid_raster_error(path, "SVG", &message))?;
+    // Themeable SVGs (currentColor / ColorScheme-*) need the flame scheme, as every other
+    // SVG-to-RGBA caller does, or they rasterise as a flat default fill.
+    let rendered = if flamewm_image_core::svg::uses_current_color_scheme(bytes) {
+        flamewm_image_core::svg::render_with_color_scheme(
+            bytes,
+            size.physical,
+            size.physical,
+            &flamewm_image_core::SvgColorScheme::flame_default(),
+        )
+    } else {
+        flamewm_image_core::svg::render(bytes, size.physical, size.physical)
+    };
+    let image = rendered.map_err(|message| invalid_raster_error(path, "SVG", &message))?;
     Ok(raster_from_image(path, image, origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_color_svg_rasterises_in_flame_text_colour() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect class="ColorScheme-Text" width="8" height="8" fill="currentColor"/></svg>"#;
+        let size = IconSize {
+            logical: 8,
+            physical: 8,
+        };
+        let raster = decode_svg(
+            Path::new("current-color.svg"),
+            svg,
+            size,
+            IconOrigin::ExplicitPath,
+        )
+        .expect("currentColor svg decodes");
+        let centre = (4 * 8 + 4) * 4;
+        let pixel = &raster.pixels[centre..centre + 4];
+        // flame_default text is #f1f2f3; a flat black fallback would fail this.
+        assert_eq!(pixel, [0xf1, 0xf2, 0xf3, 0xff]);
+    }
 }
 
 fn decode_natural(
