@@ -386,3 +386,15 @@ fn v8_document_decodes_without_focus_style() {
     assert!(decoded.nodes[0].focus_style.is_none());
     assert_eq!(decoded, document);
 }
+
+#[test]
+fn encoder_rejects_counts_the_decoder_would_reject() {
+    let mut document = roundtrip_node(ImageTreatment::Original);
+    document.variables = (0..=65_535)
+        .map(|_| ColorVariable {
+            name: Cow::Borrowed(""),
+            default: Color::TRANSPARENT,
+        })
+        .collect();
+    assert!(super::encode(&document).is_err());
+}

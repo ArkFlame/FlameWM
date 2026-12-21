@@ -10,6 +10,12 @@ mod writer;
 use reader::Reader;
 use writer::Writer;
 
+/// Wire-format count limits shared by the encoder and decoder, so every blob the
+/// encoder accepts decodes. Node indexes are `u32` on the wire; variable indexes are `u16`.
+const MAX_WIRE_VARIABLES: usize = 65_535;
+const MAX_WIRE_ASSETS: usize = 65_535;
+const MAX_WIRE_NODES: usize = 1_000_000;
+
 pub fn encode(document: &CompiledDocument) -> Result<Vec<u8>, String> {
     encode_version(document, FORMAT_VERSION)
 }
@@ -21,6 +27,15 @@ pub fn encode(document: &CompiledDocument) -> Result<Vec<u8>, String> {
 /// these gates.
 fn encode_version(document: &CompiledDocument, version: u16) -> Result<Vec<u8>, String> {
     document.validate()?;
+    if document.variables.len() > MAX_WIRE_VARIABLES {
+        return Err("compiled document has too many variables".to_string());
+    }
+    if document.assets.len() > MAX_WIRE_ASSETS {
+        return Err("compiled document has too many image assets".to_string());
+    }
+    if document.nodes.len() > MAX_WIRE_NODES {
+        return Err("compiled document node count is unreasonable".to_string());
+    }
     // Lower bound of the wire size from the same minima the decoder enforces: the fixed
     // header, each table entry's smallest encoding, and 164 bytes per node. Reserving it
     // keeps the dominant asset pixels from being copied through repeated reallocations.
@@ -126,13 +141,13 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     let asset_count = reader.u32()? as usize;
     let node_count = reader.u32()? as usize;
 
-    if variable_count > 65_535 {
+    if variable_count > MAX_WIRE_VARIABLES {
         return Err("compiled document has too many variables".to_string());
     }
-    if asset_count > 65_535 {
+    if asset_count > MAX_WIRE_ASSETS {
         return Err("compiled document has too many image assets".to_string());
     }
-    if node_count > 1_000_000 {
+    if node_count > MAX_WIRE_NODES {
         return Err("compiled document node count is unreasonable".to_string());
     }
 

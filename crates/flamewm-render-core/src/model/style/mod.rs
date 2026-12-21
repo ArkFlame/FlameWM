@@ -22,12 +22,22 @@ pub enum Length {
     Percent(f32),
 }
 
+/// Clamps a resolved size to `[0, +inf)` and maps NaN and infinities to 0.0,
+/// so non-finite calc results never reach layout. Finite non-negative values are unchanged.
+fn finite_size(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl Length {
     pub fn resolve(self, available: f32) -> Option<f32> {
         match self {
             Self::Auto => None,
-            Self::Px(value) => Some(value.max(0.0)),
-            Self::Percent(value) => Some((available * value).max(0.0)),
+            Self::Px(value) => Some(finite_size(value)),
+            Self::Percent(value) => Some(finite_size(available * value)),
         }
     }
 
@@ -313,5 +323,15 @@ mod length_tests {
         assert_eq!(Length::Percent(-0.5).resolve_offset(200.0), Some(-100.0));
         assert_eq!(Length::Px(-15.0).resolve(200.0), Some(0.0));
         assert_eq!(Length::Auto.resolve_offset(200.0), None);
+    }
+
+    #[test]
+    fn non_finite_sizes_resolve_to_zero() {
+        assert_eq!(Length::Px(f32::INFINITY).resolve(200.0), Some(0.0));
+        assert_eq!(Length::Px(f32::NAN).resolve(200.0), Some(0.0));
+        assert_eq!(Length::Percent(f32::INFINITY).resolve(200.0), Some(0.0));
+        assert_eq!(Length::Percent(50.0).resolve(f32::INFINITY), Some(0.0));
+        assert_eq!(Length::Percent(0.0).resolve(f32::INFINITY), Some(0.0));
+        assert_eq!(Length::Px(12.5).resolve(200.0), Some(12.5));
     }
 }
