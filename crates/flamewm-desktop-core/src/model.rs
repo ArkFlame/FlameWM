@@ -304,7 +304,7 @@ pub fn first_free(occupied: &BTreeSet<Cell>, grid: GridConfig) -> Cell {
     }
     // Grid full: extend the desktop into the first column past the grid, row 0, and keep
     // the first free cell of that column run. `occupied` is finite, so this terminates.
-    (grid.columns.max(0)..)
+    (grid.columns.max(0)..=i32::MAX)
         .map(|column| Cell::new(column, 0))
         .find(|cell| !occupied.contains(cell))
         .unwrap_or(Cell::new(0, 0))
@@ -316,7 +316,10 @@ pub fn first_free(occupied: &BTreeSet<Cell>, grid: GridConfig) -> Cell {
 fn item_id(path: &Path) -> String {
     match path.to_str() {
         Some(text) => text.to_owned(),
-        None => format!("\0{}", flamewm_api::format::hex(path.as_os_str().as_bytes())),
+        None => format!(
+            "\0{}",
+            flamewm_api::format::hex(path.as_os_str().as_bytes())
+        ),
     }
 }
 
