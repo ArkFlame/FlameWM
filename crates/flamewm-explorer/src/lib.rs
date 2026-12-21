@@ -1109,6 +1109,8 @@ pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
 fn unescape_uri(raw:&str)->Option<PathBuf>{
     use std::os::unix::ffi::OsStringExt;
     let raw=raw.strip_prefix("file://")?;
+    // `file://host/path`: only an empty or `localhost` host is this machine; any other host is not a local path.
+    let raw=match raw.find('/') {Some(0)=>raw,Some(end) if &raw[..end]=="localhost"=>&raw[end..],_=>return None};
     let bytes=flamewm_api::uri::percent_decode_bytes(raw.as_bytes())?;
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }

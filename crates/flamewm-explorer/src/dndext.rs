@@ -279,8 +279,35 @@ fn commit(
         if cancel.is_cancelled() {
             return Err(ExtractError::Cancelled);
         }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(raw) => {
+                // A finished non-UTF-8 entry must be published, not skipped: the staging folder is
+                // removed right after, so a skipped name would be deleted. Keep its bytes and number it.
+                let mut to = raw.clone();
+                let mut n = 1_u32;
+                loop {
+                    match rename_into(&entry.path(), &dest.join(&to), false) {
+                        Ok(()) => break,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 =>
+                        {
+                            n += 1;
+                            to = raw.clone();
+                            to.push(format!(" ({n})"));
+                        }
+                        Err(error) => {
+                            return Err(ExtractError::Failed(format!(
+                                "moving {}: {error}",
+                                raw.to_string_lossy()
+                            )));
+                        }
+                    }
+                }
+                created.push(to.to_string_lossy().into_owned());
+                sink.item_done();
+                continue;
+            }
         };
         if !safe_file_name(&name) {
             continue;
