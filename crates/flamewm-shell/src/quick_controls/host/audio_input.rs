@@ -111,12 +111,26 @@ pub(crate) fn audio_key_request(
             .split('+')
             .all(|modifier| modifier.is_empty() || modifier == "Shift")
     {
-        return crate::taskbar::status::audio::system_action_for_row(
+        // Toggle from the state the last `m` asked for while it is still inside the retry gap:
+        // the projected `row.muted` lags one helper round trip, so two quick presses would
+        // otherwise send the same mute twice.
+        let muted_now = match &snapshot.audio_mute_sent {
+            Some((id, target, sent_at))
+                if *id == row.id && sent_at.elapsed() < AUDIO_UNMUTE_RETRY =>
+            {
+                *target
+            }
+            _ => row.muted,
+        };
+        let target = !muted_now;
+        let request = crate::taskbar::status::audio::system_action_for_row(
             &snapshot.system,
             &row.id,
             None,
-            Some(!row.muted),
-        );
+            Some(target),
+        )?;
+        snapshot.audio_mute_sent = Some((row.id, target, std::time::Instant::now()));
+        return Some(request);
     }
     let base = key_base(
         snapshot.audio_key_base.as_ref(),

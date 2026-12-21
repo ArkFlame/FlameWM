@@ -29,6 +29,9 @@ pub struct QuickControlSnapshot {
     pub audio_key_base: Option<(String, u8)>,
     /// Row id and time of the last unmute sent before a slider write, so a drag unmutes once.
     pub audio_unmute_sent: Option<(String, std::time::Instant)>,
+    /// Row id, target mute state and time of the last `m` key write. A second `m` within the
+    /// retry gap toggles from this target, not from the projected state that still lags it.
+    pub audio_mute_sent: Option<(String, bool, std::time::Instant)>,
     pub network_query: NetworkQuery,
     pub network_scroll_offset: u32,
     pub network_secret_masked_len: usize,
@@ -86,6 +89,7 @@ impl QuickControlSnapshot {
             network_focus: None,
             audio_key_base: None,
             audio_unmute_sent: None,
+            audio_mute_sent: None,
             network_query: NetworkQuery::default(),
             network_scroll_offset: 0,
             calendar: crate::calendar::CalendarState::for_today(crate::projection::local_date()),
