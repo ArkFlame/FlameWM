@@ -778,7 +778,17 @@ impl DropJobs {
             .name("flamewm-drop".to_owned())
             .spawn(move || {
                 let _ = flamewm_session_core::diagnostics::guard("desktop-drop", move || {
-                    let results = drop_confirm::run_drop(&directory, &job.sources, job.move_it);
+                    // A panicking run still reports one failure per source, so the dialog never
+                    // waits forever on a job that will not finish.
+                    let results = flamewm_session_core::diagnostics::guard("drop-run", || {
+                        drop_confirm::run_drop(&directory, &job.sources, job.move_it)
+                    })
+                    .unwrap_or_else(|_| {
+                        job.sources
+                            .iter()
+                            .map(|_| Err("drop run failed unexpectedly".to_owned()))
+                            .collect()
+                    });
                     let _ = done.send(JobDone {
                         sources: job.sources,
                         results,
