@@ -874,7 +874,7 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         };
         // A step the output clamp turns into no movement owes no configure, repaint or redraw.
-        let unchanged = state.outer == rect;
+        let unchanged = rect == state.outer;
         state.set_outer(rect);
         state.placement.current = RootRect::from_legacy(rect);
         state.placement.floating_restore = state.placement.current;
