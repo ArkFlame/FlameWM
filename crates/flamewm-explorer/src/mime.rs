@@ -426,6 +426,7 @@ struct AssociationChanges {
 /// a multi-gigabyte file must not be pulled into memory on every association query.
 const MAX_ASSOCIATION_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+#[cfg(test)]
 /// Reads at most [`MAX_ASSOCIATION_FILE_BYTES`] of a regular file as text; `None` otherwise.
 fn read_association_file(path: &Path) -> Option<String> {
     use std::io::Read;
@@ -440,6 +441,7 @@ fn read_association_file(path: &Path) -> Option<String> {
     Some(text)
 }
 
+#[cfg(test)]
 fn parse_association_changes(text: &str, mime: &str) -> AssociationChanges {
     let mut changes = AssociationChanges::default();
     let mut group = "";
