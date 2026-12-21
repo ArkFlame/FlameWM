@@ -404,6 +404,9 @@ pub(crate) fn cycle_value(values: &[i64], current: i64, direction: i8) -> i64 {
 }
 
 pub(crate) fn cycle_text<'a>(values: &'a [&'a str], current: &str) -> &'a str {
+    if values.is_empty() {
+        return "";
+    }
     let index = values
         .iter()
         .position(|value| value.eq_ignore_ascii_case(current))
@@ -430,4 +433,14 @@ pub(crate) fn shortcut_label(owner: &str) -> String {
         .iter()
         .find(|row| row.action == owner)
         .map_or_else(|| owner.to_owned(), |row| row.label.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cycle_text;
+
+    #[test]
+    fn cycle_text_empty_slice_returns_empty_without_panicking() {
+        assert_eq!(cycle_text(&[], "anything"), "");
+    }
 }

@@ -1084,16 +1084,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     let applied = match import_for_setting(self.chooser_target.media_kind(), &path)
                     {
                         Ok(managed) => match self.chooser_target {
+                            // The first write lands before the mode write, so a failed
+                            // mode write is still a partial apply that must resync the UI.
                             ChooserTarget::Wallpaper => self
                                 .client
                                 .set_wallpaper(managed)
                                 .map_err(control_error)
                                 .and_then(|()| {
+                                    wallpaper_changed = true;
                                     self.apply_text("wallpaperMode", "custom".to_owned())
                                 }),
                             ChooserTarget::LockBackground => self
                                 .apply_text("lockBackgroundImage", managed)
                                 .and_then(|()| {
+                                    wallpaper_changed = true;
                                     self.apply_text("lockBackgroundMode", "custom".to_owned())
                                 }),
                             ChooserTarget::Avatar => self.apply_text("avatarImage", managed),
