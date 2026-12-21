@@ -594,7 +594,7 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod listing_tests {
-    use super::{validate_listing, ListingFormat::{Tar, Zip}};
+    use super::{operand, validate_listing, ListingFormat::{Tar, Zip}};
 
     // Real `tar -tvzf` / `tar -tzf` lines (GNU tar 1.35, default escape quoting).
     const TAR_DIR: &str = "drwxrwxr-x linsaftw/linsaftw 0 2026-12-21 04:15 pkg/";
