@@ -293,15 +293,20 @@ impl DesktopDirResolver {
 
 #[must_use]
 pub fn first_free(occupied: &BTreeSet<Cell>, grid: GridConfig) -> Cell {
-    for column in 0..grid.columns {
-        for row in 0..grid.rows {
+    for column in 0..grid.columns.max(0) {
+        for row in 0..grid.rows.max(0) {
             let cell = Cell::new(column, row);
             if !occupied.contains(&cell) {
                 return cell;
             }
         }
     }
-    Cell::new(0, 0)
+    // Grid full: extend the desktop into the first column past the grid, row 0, and keep
+    // the first free cell of that column run. `occupied` is finite, so this terminates.
+    (grid.columns.max(0)..)
+        .map(|column| Cell::new(column, 0))
+        .find(|cell| !occupied.contains(cell))
+        .unwrap_or(Cell::new(0, 0))
 }
 
 fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
@@ -459,5 +464,42 @@ mod tests {
             DesktopDirResolver::resolve(home, Some("XDG_DESKTOP_DIR=\"$(touch /tmp/nope)\"")),
             PathBuf::from("/home/juan/Desktop")
         );
+    }
+}
+
+#[cfg(test)]
+mod first_free_tests {
+    use super::*;
+    use flamewm_api::Rect;
+
+    #[test]
+    fn first_free_extends_past_a_full_grid_without_overlap() {
+        let grid = GridConfig::compute(Rect::new(0, 0, 400, 200), 100);
+        let mut occupied = BTreeSet::new();
+        for column in 0..grid.columns {
+            for row in 0..grid.rows {
+                occupied.insert(Cell::new(column, row));
+            }
+        }
+        let cell = first_free(&occupied, grid);
+        assert_eq!(cell, Cell::new(grid.columns, 0));
+        assert!(!occupied.contains(&cell));
+    }
+
+    #[test]
+    fn first_free_handles_zero_sized_grid_without_panic() {
+        let grid = GridConfig {
+            work_area: Rect::new(0, 0, 0, 0),
+            scale_percent: 100,
+            entry_scale_percent: 100,
+            cell_width: 0,
+            cell_height: 0,
+            columns: 0,
+            rows: 0,
+        };
+        let mut occupied = BTreeSet::new();
+        assert_eq!(first_free(&occupied, grid), Cell::new(0, 0));
+        occupied.insert(Cell::new(0, 0));
+        assert_eq!(first_free(&occupied, grid), Cell::new(1, 0));
     }
 }

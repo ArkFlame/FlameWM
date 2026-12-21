@@ -12,8 +12,8 @@ use flamewm_render_core::ImageTreatment;
 
 static MASK_LOG_ONCE: Once = Once::new();
 
-const MAX_IMAGE_CACHE_ENTRIES: usize = 64;
-const MAX_IMAGE_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 256;
+const MAX_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 fn log_degraded_mask_once(asset_id: u16) {
     MASK_LOG_ONCE.call_once(|| {
@@ -354,7 +354,13 @@ impl X11App {
         while self.images.len() >= MAX_IMAGE_CACHE_ENTRIES
             || cache_bytes.saturating_add(cached.bytes) > MAX_IMAGE_CACHE_BYTES
         {
-            let Some(eviction_key) = self.images.keys().next().copied() else {
+            // Least recently used: smallest stamp. O(n) with n <= MAX_IMAGE_CACHE_ENTRIES.
+            let Some(eviction_key) = self
+                .images
+                .iter()
+                .min_by_key(|(_, image)| image.last_used)
+                .map(|(key, _)| *key)
+            else {
                 break;
             };
             let Some(evicted) = self.images.remove(&eviction_key) else {
@@ -365,6 +371,11 @@ impl X11App {
             unsafe { free_cached_image(display, &mut self.allocator, evicted) };
         }
         let total = cache_bytes.saturating_add(cached.bytes);
+        self.image_use_clock = self.image_use_clock.saturating_add(1);
+        let cached = CachedImage {
+            last_used: self.image_use_clock,
+            ..cached
+        };
         self.images.insert(key, cached);
         // `cache_bytes` already tracks every surviving entry, so the gauge needs no second
         // full scan of the cache after the insert.
@@ -393,8 +404,11 @@ impl X11App {
             a: 255,
         });
         let key = image_cache_key(node, asset_id, width, height, revision, treatment, fg);
-        if let Some(cached) = self.images.get(&key).copied() {
-            return Ok(cached);
+        self.image_use_clock = self.image_use_clock.saturating_add(1);
+        let stamp = self.image_use_clock;
+        if let Some(cached) = self.images.get_mut(&key) {
+            cached.last_used = stamp;
+            return Ok(*cached);
         }
         unsafe { self.evict_node_images(key) };
         if self.xrender.is_some() {
@@ -432,6 +446,7 @@ impl X11App {
                     mask: 0,
                     mask_bytes: 0,
                     bytes: pix_bytes,
+                    last_used: 0,
                 };
                 unsafe { self.insert_cached_image(key, cached) }?;
                 return Ok(cached);
@@ -473,6 +488,7 @@ impl X11App {
             mask,
             mask_bytes,
             bytes: pix_bytes.saturating_add(mask_bytes),
+            last_used: 0,
         };
         unsafe { self.insert_cached_image(key, cached) }?;
         Ok(cached)

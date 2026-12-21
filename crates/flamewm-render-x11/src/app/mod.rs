@@ -91,6 +91,8 @@ struct CachedImage {
     mask: Pixmap,
     mask_bytes: usize,
     bytes: usize,
+    /// `X11App::image_use_clock` stamp of the last insert or hit; smallest is evicted first.
+    last_used: u64,
 }
 
 /// Retained paint cache entry: commands rendered once per document mark;
@@ -334,6 +336,8 @@ pub(crate) struct X11App {
     owns_colormap: bool,
     pub(crate) colors: HashMap<Color, u64>,
     images: HashMap<ImageCacheKey, CachedImage>,
+    /// Monotonic stamp source for `CachedImage::last_used` (LRU eviction order).
+    image_use_clock: u64,
     pub(crate) allocator: X11ResourceAllocator,
     backbuffer_bytes: usize,
     /// Pixel capacity of `backbuffer` (>= window size); see `backbuffer_pool`.
@@ -935,6 +939,7 @@ impl X11App {
             owns_colormap: owns_argb_colormap,
             colors: HashMap::new(),
             images: HashMap::new(),
+            image_use_clock: 0,
             allocator,
             backbuffer_bytes,
             backbuffer_cap: (width, height),
