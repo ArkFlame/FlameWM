@@ -546,7 +546,10 @@ mod tests {
         let link = dir.join("config.conf");
         std::os::unix::fs::symlink(dir.join("missing-target"), &link).expect("symlink");
 
-        assert!(atomic_write_text(&link, "data").is_err(), "dangling link refused");
+        assert!(
+            atomic_write_text(&link, "data").is_err(),
+            "dangling link refused"
+        );
         assert!(
             fs::symlink_metadata(&link)
                 .expect("link metadata")
@@ -554,7 +557,10 @@ mod tests {
                 .is_symlink(),
             "the dangling link must not be replaced"
         );
-        assert!(!dir.join("missing-target").exists(), "nothing created at the target");
+        assert!(
+            !dir.join("missing-target").exists(),
+            "nothing created at the target"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
