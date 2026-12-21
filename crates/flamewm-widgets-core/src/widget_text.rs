@@ -375,8 +375,12 @@ pub fn parse_cpu_times(proc_stat: &str) -> Option<CpuTimes> {
     if values.len() < 4 {
         return None;
     }
-    let total: u64 = values.iter().take(8).sum();
-    let idle = values[3] + values.get(4).copied().unwrap_or(0);
+    // Odd or hostile /proc input must not overflow: saturate instead of panicking in debug builds.
+    let total = values
+        .iter()
+        .take(8)
+        .fold(0u64, |sum, value| sum.saturating_add(*value));
+    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
     Some(CpuTimes {
         busy: total.saturating_sub(idle),
         total,
@@ -390,7 +394,8 @@ pub fn cpu_percent(previous: CpuTimes, current: CpuTimes) -> Option<u8> {
         return None;
     }
     let busy = current.busy.saturating_sub(previous.busy).min(total);
-    Some(((busy * 100 + total / 2) / total) as u8)
+    let percent = busy.saturating_mul(100).saturating_add(total / 2) / total;
+    Some(percent.min(100) as u8)
 }
 
 #[must_use]
@@ -419,7 +424,14 @@ impl MemoryUsage {
     #[must_use]
     pub fn percent(self) -> Option<u8> {
         (self.total_kib > 0)
-            .then(|| ((self.used_kib() * 100 + self.total_kib / 2) / self.total_kib) as u8)
+            .then(|| {
+                let percent = self
+                    .used_kib()
+                    .saturating_mul(100)
+                    .saturating_add(self.total_kib / 2)
+                    / self.total_kib;
+                percent.min(100) as u8
+            })
     }
 }
 
@@ -433,7 +445,11 @@ pub fn parse_meminfo(meminfo: &str) -> Option<MemoryUsage> {
     };
     let total_kib = field("MemTotal")?;
     let available_kib = field("MemAvailable").or_else(|| {
-        Some(field("MemFree")? + field("Buffers").unwrap_or(0) + field("Cached").unwrap_or(0))
+        Some(
+            field("MemFree")?
+                .saturating_add(field("Buffers").unwrap_or(0))
+                .saturating_add(field("Cached").unwrap_or(0)),
+        )
     })?;
     Some(MemoryUsage {
         total_kib,
@@ -531,6 +547,20 @@ mod tests {
         assert_eq!(fitted.len(), MAX_TEMPLATE_LINES);
         assert_eq!(fitted[0].len(), MAX_LINE_SPANS);
         assert_eq!(fitted[0][MAX_LINE_SPANS - 1].text, "5678");
+    }
+
+    #[test]
+    fn hostile_counters_saturate_instead_of_overflowing() {
+        let stat = "cpu  18446744073709551615 18446744073709551615 1 18446744073709551615 0 0 0 0";
+        let times = parse_cpu_times(stat).expect("cpu line");
+        assert_eq!(times.total, u64::MAX);
+        // Idle is saturated too, so every counted jiffy is idle and the busy share is zero.
+        assert_eq!(times.busy, 0);
+        let previous = CpuTimes { busy: 0, total: 0 };
+        assert_eq!(cpu_percent(previous, times), Some(0));
+        let meminfo = "MemTotal: 18446744073709551615 kB\nMemFree: 18446744073709551615 kB\n";
+        let memory = parse_meminfo(meminfo).expect("meminfo");
+        assert!(memory.percent().is_some_and(|percent| percent <= 100));
     }
 
     #[test]
