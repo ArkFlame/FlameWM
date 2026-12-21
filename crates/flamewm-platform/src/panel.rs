@@ -254,18 +254,15 @@ impl PanelManager {
     }
 
     pub fn upsert_output(&mut self, panel: OutputPanel) {
-        match self.panels.get_mut(&panel.output) {
-            Some(existing) => {
-                if *existing == panel {
-                    return;
-                }
-                // Reuse the stored key: only a brand-new panel needs its id clone.
-                *existing = panel;
+        if let Some(existing) = self.panels.get_mut(&panel.output) {
+            if *existing == panel {
+                return;
             }
-            None => {
-                let output = panel.output.clone();
-                self.panels.insert(output, panel);
-            }
+            // Reuse the stored key: only a brand-new panel needs its id clone.
+            *existing = panel;
+        } else {
+            let output = panel.output.clone();
+            self.panels.insert(output, panel);
         }
         self.generation = self.generation.saturating_add(1);
     }

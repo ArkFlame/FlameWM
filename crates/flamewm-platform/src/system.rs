@@ -154,8 +154,14 @@ impl ReconnectBackoff {
 /// True when any audio level in `audio` (main level, endpoint or stream) is above `cap`.
 fn audio_exceeds_cap(audio: &AudioSnapshot, cap: u8) -> bool {
     audio.volume_percent > cap
-        || audio.endpoints.iter().any(|endpoint| endpoint.volume_percent > cap)
-        || audio.streams.iter().any(|stream| stream.volume_percent > cap)
+        || audio
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.volume_percent > cap)
+        || audio
+            .streams
+            .iter()
+            .any(|stream| stream.volume_percent > cap)
 }
 
 /// Clamps every audio level in `audio` to `cap` and returns one `SetVolume(cap)` write per
@@ -701,7 +707,6 @@ impl SystemService {
     }
 }
 
-
 /// Audio writes carry their own `PulseAudio` generation fences, so the
 /// snapshot-wide revision is not required for them. Battery-menu visibility toggles
 /// are idempotent and must not be rejected because power or CPU samples moved the revision.
@@ -847,9 +852,15 @@ mod media_key_tests {
             for current in 0..=u8::MAX {
                 let up = stepped_volume(current, true, cap);
                 assert!(up >= current, "up lowered {current} with cap {cap} to {up}");
-                assert!(up <= cap.max(current), "up overshot {current}/{cap} to {up}");
+                assert!(
+                    up <= cap.max(current),
+                    "up overshot {current}/{cap} to {up}"
+                );
                 let down = stepped_volume(current, false, cap);
-                assert!(down <= current, "down raised {current} with cap {cap} to {down}");
+                assert!(
+                    down <= current,
+                    "down raised {current} with cap {cap} to {down}"
+                );
                 assert!(down <= cap, "down left {down} above cap {cap}");
             }
         }
@@ -860,7 +871,8 @@ mod media_key_tests {
         let cap = volume_cap_percent(false);
         assert_eq!(stepped_volume(98, true, cap), 100);
         assert_eq!(stepped_volume(100, true, cap), 100);
-        assert_eq!(stepped_volume(120, true, cap), 100);
+        // Up never lowers a level already above the cap.
+        assert_eq!(stepped_volume(120, true, cap), 120);
         assert_eq!(stepped_volume(120, false, cap), 100);
         assert_eq!(stepped_volume(60, false, cap), 55);
     }

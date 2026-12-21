@@ -623,8 +623,9 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             let mut service = SettingsService::new(path.clone());
             let mut shortcut_port = UnsupportedShortcutPort;
+            let before = service.snapshot().revision;
             let transaction = SettingsTransaction {
-                expected_revision: service.snapshot().revision,
+                expected_revision: before,
                 changes: vec![flamewm_api::settings::SettingsChange {
                     key: "wallpaper".to_owned(),
                     value: Some(SettingValue::Text(wallpaper.to_owned())),
@@ -636,18 +637,29 @@ mod tests {
                 .apply(&mut shortcut_port, &transaction)
                 .expect("wallpaper-only apply must not require shortcut support");
 
-            assert_eq!(snapshot.revision, 2);
-            assert_eq!(service.current().revision, 2);
+            // Same-value transactions keep revision and file; only a real change bumps both.
+            let expected_revision = if wallpaper.is_empty() {
+                before
+            } else {
+                before + 1
+            };
+            assert_eq!(snapshot.revision, expected_revision);
+            assert_eq!(service.current().revision, expected_revision);
             assert_eq!(service.current().wallpaper, wallpaper);
             assert_eq!(
                 snapshot.values.get("wallpaper"),
                 Some(&SettingValue::Text(wallpaper.to_owned()))
             );
             service.flush().expect("flush debounced wallpaper write");
-            let persisted = std::fs::read_to_string(&path).expect("wallpaper settings persisted");
-            assert!(persisted.contains("revision=2\n"));
-            assert!(persisted.contains(&format!("wallpaper={wallpaper}\n")));
-            std::fs::remove_file(path).expect("remove test settings");
+            if wallpaper.is_empty() {
+                assert!(!path.exists(), "same-value apply must not write the file");
+            } else {
+                let persisted =
+                    std::fs::read_to_string(&path).expect("wallpaper settings persisted");
+                assert!(persisted.contains(&format!("revision={expected_revision}\n")));
+                assert!(persisted.contains(&format!("wallpaper={wallpaper}\n")));
+                std::fs::remove_file(path).expect("remove test settings");
+            }
         }
     }
 
