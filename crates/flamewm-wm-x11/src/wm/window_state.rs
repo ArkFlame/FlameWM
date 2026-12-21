@@ -68,20 +68,24 @@ impl<C: Connection> Wm<'_, C> {
         self.decoration_hints_cache
             .borrow_mut()
             .insert(window, (motif.clone(), gtk.clone()));
-        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref())
+        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref(), None)
     }
 
     fn decoration_from_hints(
         kind: WindowKind,
         motif: Option<&[u32]>,
         gtk: Option<&[u32]>,
+        previous: Option<Decoration>,
     ) -> Decoration {
-        decoration_policy(&DecorationHints {
-            override_redirect: false,
-            kind,
-            motif_decorations: motif.and_then(motif_decorations_field),
-            gtk_frame_extents: gtk.and_then(gtk_frame_extents),
-        })
+        decoration_with_history(
+            &DecorationHints {
+                override_redirect: false,
+                kind,
+                motif_decorations: motif.and_then(motif_decorations_field),
+                gtk_frame_extents: gtk.and_then(gtk_frame_extents),
+            },
+            previous,
+        )
     }
 
     /// Like `read_decoration`, but reuses the payload the notify path already
@@ -94,6 +98,7 @@ impl<C: Connection> Wm<'_, C> {
         kind: WindowKind,
         atom: Atom,
         fresh: Option<Vec<u32>>,
+        previous: Decoration,
     ) -> Decoration {
         let is_motif = atom == self.atoms.motif_wm_hints;
         let other = self.read_cardinals(
@@ -113,7 +118,7 @@ impl<C: Connection> Wm<'_, C> {
         self.decoration_hints_cache
             .borrow_mut()
             .insert(window, (motif.clone(), gtk.clone()));
-        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref())
+        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref(), Some(previous))
     }
 
     /// Fresh raw payload of the notified hint property vs the cached one:
@@ -211,7 +216,7 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         };
         let (old, kind) = (state.decoration, state.kind);
-        let new = self.read_decoration_with_hint(client, kind, atom, fresh);
+        let new = self.read_decoration_with_hint(client, kind, atom, fresh, old);
         self.apply_refreshed_decoration(client, old, new)
     }
 

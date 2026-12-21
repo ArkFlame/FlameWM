@@ -186,6 +186,29 @@ pub fn decoration_policy(hints: &DecorationHints) -> Decoration {
     Decoration::Server
 }
 
+/// [`decoration_policy`] with per-client hysteresis for GTK CSD.
+///
+/// GTK drops its shadow extents to all-zero when a CSD window maximizes or
+/// tiles, while the property itself stays set. A window already classified
+/// `ClientSide` therefore stays `ClientSide` while `_GTK_FRAME_EXTENTS` is
+/// present, even all-zero. Presence of the property is the CSD signal, as in
+/// xfwm4 `client.c:4402-4413`. A never-seen window with zero extents, or a
+/// removed property, resolves to `Server`.
+#[must_use]
+pub fn decoration_with_history(
+    hints: &DecorationHints,
+    previous: Option<Decoration>,
+) -> Decoration {
+    let decoration = decoration_policy(hints);
+    if decoration == Decoration::Server
+        && previous == Some(Decoration::ClientSide)
+        && hints.gtk_frame_extents.is_some()
+    {
+        return Decoration::ClientSide;
+    }
+    decoration
+}
+
 #[cfg(test)]
 mod csd_tests {
     use super::*;
@@ -248,10 +271,50 @@ mod csd_tests {
 
     #[test]
     fn gtk_frame_extents_all_zero_stays_server() {
-        // Negative control: zero extents are not a CSD signal.
+        // Negative control: a never-seen window with zero extents is not CSD.
+        // Hysteresis for an already-ClientSide window lives in
+        // `decoration_with_history`, precedent xfwm4 client.c:4402.
         let mut h = hints(WindowKind::Normal);
         h.gtk_frame_extents = gtk_frame_extents(&[0, 0, 0, 0]);
         assert_eq!(decoration_policy(&h), Decoration::Server);
+        assert_eq!(decoration_with_history(&h, None), Decoration::Server);
+        assert_eq!(
+            decoration_with_history(&h, Some(Decoration::Server)),
+            Decoration::Server
+        );
+    }
+
+    #[test]
+    fn gtk_zero_extents_previously_client_side_stays_client_side() {
+        // GTK keeps the property but zeroes its shadow on maximize: no titlebar.
+        // Precedent: xfwm4 client.c:4402 (property presence = CSD).
+        let mut h = hints(WindowKind::Normal);
+        h.gtk_frame_extents = gtk_frame_extents(&[0, 0, 0, 0]);
+        assert_eq!(
+            decoration_with_history(&h, Some(Decoration::ClientSide)),
+            Decoration::ClientSide
+        );
+    }
+
+    #[test]
+    fn gtk_property_removed_returns_to_server() {
+        let h = hints(WindowKind::Normal);
+        assert_eq!(
+            decoration_with_history(&h, Some(Decoration::ClientSide)),
+            Decoration::Server
+        );
+    }
+
+    #[test]
+    fn history_never_overrides_no_frame_kinds() {
+        // Hysteresis only lifts Server; None (menus, motif zero) is untouched.
+        let mut h = hints(WindowKind::Normal);
+        h.motif_decorations = Some(0);
+        h.gtk_frame_extents = gtk_frame_extents(&[0, 0, 0, 0]);
+        assert_eq!(
+            decoration_with_history(&h, Some(Decoration::ClientSide)),
+            Decoration::None
+        );
     }
 
     #[test]
