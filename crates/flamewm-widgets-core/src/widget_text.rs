@@ -84,9 +84,8 @@ pub struct Placeholders {
 
 impl Placeholders {
     fn lookup<'a>(&'a self, name: &str) -> Option<Cow<'a, str>> {
-        let percent = |value: Option<u8>| {
-            value.map_or_else(|| Cow::Borrowed("--%"), |v| Cow::Owned(format!("{v}%")))
-        };
+        let percent =
+            |value: Option<u8>| value.map_or(Cow::Borrowed("--%"), |v| Cow::Owned(format!("{v}%")));
         Some(match name {
             "username" | "user" => Cow::Borrowed(self.username.as_str()),
             "hostname" | "host" => Cow::Borrowed(self.hostname.as_str()),
