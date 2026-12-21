@@ -988,6 +988,14 @@ impl<C: Connection> Wm<'_, C> {
             self.end_interaction_session(window, false);
         }
         self.sessions.remove(&window);
+        // A pending edge dwell or resize probe for this client must not outlive it: the dwell
+        // deadline would wake the loop for a window that no longer exists.
+        if self.edge_drag.as_ref().is_some_and(|pending| pending.client == window) {
+            self.edge_drag = None;
+        }
+        if self.resize_probe.as_ref().is_some_and(|probe| probe.client == window) {
+            self.resize_probe = None;
+        }
         let was_active = self.active == Some(window);
         if was_active {
             self.active = None;
