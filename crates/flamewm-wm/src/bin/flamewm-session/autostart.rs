@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -167,7 +168,8 @@ fn eligible(entry: &Entry, desktops: &[String]) -> bool {
         && entry.try_exec.as_deref().is_none_or(executable_exists)
 }
 
-fn entries(user: &Path) -> BTreeMap<String, (PathBuf, bool)> {
+// Keyed by the raw file name: two distinct non-UTF-8 names must not collapse into one entry.
+fn entries(user: &Path) -> BTreeMap<OsString, (PathBuf, bool)> {
     let mut result = BTreeMap::new();
     for (dir, is_user) in [
         (PathBuf::from("/etc/xdg/autostart"), false),
@@ -183,7 +185,7 @@ fn entries(user: &Path) -> BTreeMap<String, (PathBuf, bool)> {
                 .is_some_and(|extension| extension == "desktop")
                 && let Some(id) = path.file_name()
             {
-                result.insert(id.to_string_lossy().into_owned(), (path, is_user));
+                result.insert(id.to_os_string(), (path, is_user));
             }
         }
     }
@@ -208,7 +210,8 @@ pub(crate) fn run(home: &Path) {
         .split(':')
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    for (id, (path, _user)) in entries(&user_dir) {
+    for (key, (path, _user)) in entries(&user_dir) {
+        let id = key.to_string_lossy().into_owned();
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
