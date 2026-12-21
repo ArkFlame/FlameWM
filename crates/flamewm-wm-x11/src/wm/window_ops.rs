@@ -848,9 +848,14 @@ impl<C: Connection> Wm<'_, C> {
         let Some(state) = self.clients.get_mut(&client) else {
             return Ok(());
         };
+        // A step the output clamp turns into no movement owes no configure, repaint or redraw.
+        let unchanged = state.outer == rect;
         state.set_outer(rect);
         state.placement.current = RootRect::from_legacy(rect);
         state.placement.floating_restore = state.placement.current;
+        if unchanged {
+            return Ok(());
+        }
         self.apply_frame_geometry(client)?;
         self.paint_chrome(client)?;
         self.mark_windows();

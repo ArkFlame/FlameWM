@@ -154,7 +154,8 @@ pub(super) fn snap_rect(work_area: RootRect, target: SnapTarget) -> RootRect {
 pub(super) fn move_anchor(pointer: RootPoint, rect: RootRect, titlebar_h: i32) -> MoveAnchor {
     let den = rect.w.max(1) as u32;
     let num = pointer.x.saturating_sub(rect.x).clamp(0, rect.w.max(0)) as u32;
-    let vert = pointer.y.saturating_sub(rect.y).clamp(0, titlebar_h);
+    // `clamp` panics when min > max, so a negative titlebar height must not reach it.
+    let vert = pointer.y.saturating_sub(rect.y).clamp(0, titlebar_h.max(0));
     MoveAnchor::new(num, den, vert)
 }
 
