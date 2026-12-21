@@ -115,7 +115,7 @@ impl Recents {
                 text.push('\n');
             }
         }
-        flamewm_api::safe_config::atomic_write_text(path.as_ref(), &text)
+        flamewm_api::safe_config::atomic_write_private(path.as_ref(), &text)
     }
 }
 
