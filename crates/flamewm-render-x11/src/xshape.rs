@@ -219,7 +219,7 @@ fn spans_to_rects(spans: impl IntoIterator<Item = (u32, u32, u32)>) -> Vec<XRect
         };
         // Clip the width so x + width never exceeds i16::MAX; start <= i16::MAX here.
         let width = (end - start)
-            .min(u16::MAX as u32)
+            .min(u32::from(u16::MAX))
             .min(i16::MAX as u32 - start) as u16;
         if width == 0 {
             continue;

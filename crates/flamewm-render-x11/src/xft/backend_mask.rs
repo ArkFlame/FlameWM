@@ -133,8 +133,8 @@ impl XftBackend {
                     let clip = XRectangle {
                         x: 0,
                         y: band_top.min(i16::MAX as u32) as i16,
-                        width: width.min(u16::MAX as u32) as u16,
-                        height: height.min(u16::MAX as u32) as u16,
+                        width: width.min(u32::from(u16::MAX)) as u16,
+                        height: height.min(u32::from(u16::MAX)) as u16,
                     };
                     unsafe { set_clip(draw, 0, 0, &clip, 1) };
                     // Same per-character face split as `draw_glyphs`, so a fallback character is coverage too.

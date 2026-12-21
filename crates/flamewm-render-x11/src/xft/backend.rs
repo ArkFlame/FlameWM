@@ -136,8 +136,8 @@ impl XftBackend {
                 let rect = XRectangle {
                     x: x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                     y: y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    width: width.min(u16::MAX as u32) as u16,
-                    height: height.min(u16::MAX as u32) as u16,
+                    width: width.min(u32::from(u16::MAX)) as u16,
+                    height: height.min(u32::from(u16::MAX)) as u16,
                 };
                 // SAFETY: `self.draw` is live per the contract; `rect` outlives the call.
                 unsafe { set_rects(self.draw, 0, 0, &rect, 1) };

@@ -828,16 +828,16 @@ impl LiveScene {
     }
 
     /// Frames the WM redirects, from the root property; `None` without one. The property is only
-    /// re-read when a root PropertyNotify for it invalidated the cached list. A valid cache is
+    /// re-read when a root `PropertyNotify` for it invalidated the cached list. A valid cache is
     /// returned as a refcounted slice, never as a copied `Vec`.
     unsafe fn redirected_frames(&mut self, display: *mut Display) -> Option<Rc<[Window]>> {
-        if let Some(frames) = cached_frames(&self.cache) {
-            return Some(frames);
-        }
         // Pages of 4096 longs until `bytes_after` reports the end; `long_offset` and `long_length`
         // count 32-bit units, so each page advances by the `nitems` it returned.
         const PAGE_LONGS: std::os::raw::c_long = 4096;
-        const MAX_FRAMES: usize = 65536;
+        const MAX_FRAMES: usize = 65_536;
+        if let Some(frames) = cached_frames(&self.cache) {
+            return Some(frames);
+        }
         let mut frames: Vec<Window> = Vec::new();
         let mut offset: std::os::raw::c_long = 0;
         loop {

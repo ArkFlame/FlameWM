@@ -165,14 +165,14 @@ pub(crate) fn region_ops(
 /// Converts a region to the X wire clip: intersected with the surface and the i16/u16 range before
 /// the casts. `None` means the intersection is empty.
 pub(crate) fn wire_clip_rect(region: PixelRegion, surface: (u32, u32)) -> Option<XRectangle> {
-    const WIRE_MAX: i64 = i16::MAX as i64;
-    let x0 = (region.x as i64).max(0);
-    let y0 = (region.y as i64).max(0);
-    let x1 = (region.x as i64 + region.width as i64)
-        .min(surface.0 as i64)
+    const WIRE_MAX: i64 = i64::from(i16::MAX);
+    let x0 = i64::from(region.x).max(0);
+    let y0 = i64::from(region.y).max(0);
+    let x1 = (i64::from(region.x) + i64::from(region.width))
+        .min(i64::from(surface.0))
         .min(WIRE_MAX);
-    let y1 = (region.y as i64 + region.height as i64)
-        .min(surface.1 as i64)
+    let y1 = (i64::from(region.y) + i64::from(region.height))
+        .min(i64::from(surface.1))
         .min(WIRE_MAX);
     if x1 <= x0 || y1 <= y0 {
         return None;
