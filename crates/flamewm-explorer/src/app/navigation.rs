@@ -330,7 +330,7 @@ impl ExplorerApp {
         }
         let cancel = RemoteCancel::new();
         self.remote_cancel = Some(cancel.clone());
-        self.model.tab_mut().clear_entries();
+        self.model.tab_mut().begin_remote_listing();
         self.model.status = "Loading…".into();
         let path = remote::to_path(&url);
         let events = self.remote.list_dir(&url, &cancel);

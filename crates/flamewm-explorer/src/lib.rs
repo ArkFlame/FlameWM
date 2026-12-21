@@ -313,9 +313,11 @@ pub struct Tab {
     band: Option<BandDrag>,
     /// Bumped whenever a drag changes the applied band rows, so the shell re-projects them.
     pub band_epoch: u64,
+    /// Rows a live remote refresh has streamed so far. They replace `entries` only when it completes.
+    staged: Vec<Entry>,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0 } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new() } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
@@ -415,6 +417,20 @@ impl Tab {
         self.reconcile_selection();
         changed
     }
+    /// Starts a remote listing: a fresh load empties the rows, a live refresh keeps them on screen until
+    /// `finish_staged` applies the complete listing. Staged rows of an older listing are always dropped.
+    pub fn begin_remote_listing(&mut self) {
+        self.staged.clear();
+        if self.streaming { self.clear_entries(); }
+    }
+    /// Stages a streamed chunk of a live refresh; the rows on screen stay as they are.
+    pub fn stage_entries(&mut self, items: Vec<Entry>) { self.staged.extend(items); }
+    /// Ends a remote listing. A complete live refresh is merged into the rows on screen; a failed one drops
+    /// its staged rows so the rows already shown stay. A fresh load has nothing staged and is left alone.
+    pub fn finish_staged(&mut self, sort: view::ColumnSort, complete: bool) {
+        let items = std::mem::take(&mut self.staged);
+        if complete && !self.streaming { self.apply_refresh(items, sort); }
+    }
     /// Drops selected and anchor paths that the listing no longer contains.
     fn reconcile_selection(&mut self) {
         // Resolve each selected path through the maintained path index: one O(1) lookup per path
@@ -466,7 +482,7 @@ impl Tab {
         if let Some(p)=self.path().parent().map(Path::to_path_buf) && p != self.path() { self.visit(p); return true; } false }
     pub fn can_back(&self) -> bool { self.cursor > 0 }
     pub fn can_forward(&self) -> bool { self.cursor + 1 < self.history.len() }
-    fn reset(&mut self) { self.clear_entries(); self.selected_paths.clear(); self.selected=None; self.anchor=None; self.scroll=0; self.search.clear(); self.loading=true; self.streaming=true; self.band=None; }
+    fn reset(&mut self) { self.clear_entries(); self.staged.clear(); self.selected_paths.clear(); self.selected=None; self.anchor=None; self.scroll=0; self.search.clear(); self.loading=true; self.streaming=true; self.band=None; }
     /// Filter once per request, retaining at most the currently rendered page.
     /// Avoid allocating a Vec of every match on each UI projection.
     pub fn select_one(&mut self, path: PathBuf) {
@@ -1025,7 +1041,8 @@ impl Explorer {
     /// Appends one streamed remote chunk when the listing is still the current one.
     pub fn append_listing(&mut self, generation:u64, dir:&Path, items:Vec<Entry>) -> bool {
         if generation!=self.generation || self.tab().path()!=dir || !self.tab().loading { return false; }
-        self.tab_mut().extend_entries(items);
+        let tab=self.tab_mut();
+        if tab.streaming { tab.extend_entries(items); } else { tab.stage_entries(items); }
         true
     }
     /// Adds one sorted batch of a local listing that is still loading. Refresh batches (a live refresh
@@ -1048,10 +1065,12 @@ impl Explorer {
         }
         true
     }
-    /// Ends a streamed remote listing; false when the listing is stale.
-    pub fn finish_listing(&mut self, generation:u64, dir:&Path) -> bool {
+    /// Ends a streamed remote listing; false when the listing is stale. `complete` is false for a failed listing.
+    pub fn finish_listing(&mut self, generation:u64, dir:&Path, sort:view::ColumnSort, complete:bool) -> bool {
         if generation!=self.generation || self.tab().path()!=dir { return false; }
-        self.tab_mut().loading=false;
+        let tab=self.tab_mut();
+        tab.loading=false;
+        tab.finish_staged(sort,complete);
         self.status.clear();
         true
     }

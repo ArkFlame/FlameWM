@@ -1826,7 +1826,7 @@ impl ExplorerApp {
                 path,
                 failure,
             } => {
-                if self.model.finish_listing(generation, &path) {
+                if self.model.finish_listing(generation, &path, self.column_sort, failure.is_none()) {
                     // One full sort for the whole listing if any streamed chunk broke the order.
                     let tab = self.model.tab_mut();
                     if !tab.sorted {
@@ -1848,7 +1848,7 @@ impl ExplorerApp {
                 path,
                 error,
             } => {
-                if self.model.finish_listing(generation, &path) {
+                if self.model.finish_listing(generation, &path, self.column_sort, false) {
                     let tab = self.model.tab_mut();
                     if !tab.sorted {
                         tab.sort_entries(self.column_sort);

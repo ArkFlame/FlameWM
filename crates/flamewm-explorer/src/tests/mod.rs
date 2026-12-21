@@ -223,6 +223,36 @@
         assert_eq!(tab.selected,Some(PathBuf::from("/tmp/b_1")));
         assert_eq!(tab.selected_paths.len(),2);
     }
+    #[test] fn remote_refresh_keeps_rows_until_the_complete_listing_lands() {
+        let mut tab=Tab::new(PathBuf::from("/tmp"));
+        let row=|n:&str|Entry::new(PathBuf::from(format!("/tmp/{n}")),n.to_string(),false,false,0,None);
+        tab.set_entries(vec![row("a"),row("b")]);
+        tab.streaming=false;
+        tab.begin_remote_listing();
+        assert_eq!(tab.entries.len(),2);
+        tab.stage_entries(vec![row("c")]);
+        assert_eq!(tab.entries.len(),2);
+        tab.finish_staged(view::ColumnSort::default(),false);
+        assert_eq!(tab.entries.len(),2);
+        tab.stage_entries(vec![row("c")]);
+        tab.finish_staged(view::ColumnSort::default(),true);
+        assert_eq!(tab.entries.iter().map(|e|e.name.as_str()).collect::<Vec<_>>(),vec!["c"]);
+    }
+    #[test] fn remote_fresh_load_still_clears_rows() {
+        let mut tab=Tab::new(PathBuf::from("/tmp"));
+        tab.set_entries(vec![Entry::new(PathBuf::from("/tmp/a"),"a".into(),false,false,0,None)]);
+        tab.begin_remote_listing();
+        assert!(tab.entries.is_empty());
+    }
+    #[test] fn stale_listing_generation_is_not_applied() {
+        let mut explorer=Explorer::new(PathBuf::from("/tmp/a"));
+        let old=explorer.refresh_generation();
+        let _current=explorer.refresh_generation();
+        let row=Entry::new(PathBuf::from("/tmp/a/x"),"x".into(),false,false,0,None);
+        assert!(!explorer.append_listing(old,Path::new("/tmp/a"),vec![row]));
+        assert!(!explorer.finish_listing(old,Path::new("/tmp/a"),view::ColumnSort::default(),true));
+        assert!(explorer.tab().entries.is_empty());
+    }
     #[test] fn batch_copy_continues_after_conflict_without_overwriting() {
         let base=std::env::temp_dir().join(format!("flamewm-explorer-batch-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let source=base.join("source");let dest=base.join("dest");
