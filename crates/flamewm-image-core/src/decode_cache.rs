@@ -219,9 +219,10 @@ fn source_key(path: &Path, meta: &fs::Metadata) -> Option<MemoryKey> {
         .ok()?
         .as_nanos();
     let (dev, ino, ctime_ns) = file_identity(meta);
-    let path_bytes = path.to_string_lossy();
+    // Hash the exact OS bytes: a lossy form maps distinct non-UTF-8 names onto one key.
+    // For UTF-8 paths the encoded bytes are identical to the old lossy bytes.
     Some(MemoryKey {
-        path_hash: fnv1a(0xcbf2_9ce4_8422_2325, path_bytes.as_bytes()),
+        path_hash: fnv1a(0xcbf2_9ce4_8422_2325, path.as_os_str().as_encoded_bytes()),
         len: meta.len(),
         mtime_ns,
         dev,
@@ -731,5 +732,17 @@ mod tests {
             assert!(!held.contains(&name(index)), "oldest entry survived");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_key_separates_distinct_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let meta = fs::metadata(std::env::temp_dir()).unwrap();
+        let a = PathBuf::from(std::ffi::OsStr::from_bytes(b"/x/a\xff.png"));
+        let b = PathBuf::from(std::ffi::OsStr::from_bytes(b"/x/a\xfe.png"));
+        let key_a = source_key(&a, &meta).unwrap();
+        let key_b = source_key(&b, &meta).unwrap();
+        assert_ne!(key_a.path_hash, key_b.path_hash);
     }
 }
