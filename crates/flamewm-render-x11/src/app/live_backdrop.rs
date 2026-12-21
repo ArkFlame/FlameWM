@@ -498,7 +498,12 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
             if configure.window == ctx.own_top || ctx.frames.contains(&configure.window) {
                 ctx.cache.invalidate_stack();
             }
-            if configure.window == ctx.own_top || !ctx.frames.contains(&configure.window) {
+            // Our own raise or lower moves frames across our layer: the backdrop only ever blurs what is
+            // below us, so a restack of ourselves changes it and is relevant.
+            if configure.window == ctx.own_top {
+                return (true, true);
+            }
+            if !ctx.frames.contains(&configure.window) {
                 return (true, false);
             }
             ctx.cache.invalidate_window(configure.window);
@@ -829,39 +834,52 @@ impl LiveScene {
         if let Some(frames) = cached_frames(&self.cache) {
             return Some(frames);
         }
-        let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
-        let mut data: *mut u8 = std::ptr::null_mut();
-        // SAFETY: out-pointers reference live locals; Xlib allocates `data`, freed below.
-        let status = unsafe {
-            crate::xlib_ext::XGetWindowProperty(
-                display,
-                self.root,
-                self.frames_atom,
-                0,
-                4096,
-                0,
-                XA_WINDOW,
-                &mut actual_type,
-                &mut actual_format,
-                &mut items,
-                &mut after,
-                &mut data,
-            )
-        };
-        if status != 0 || data.is_null() {
-            return None;
-        }
-        let frames = (actual_format == 32).then(|| {
-            // SAFETY: format-32 properties come back as `items` C longs at `data`.
-            unsafe {
-                std::slice::from_raw_parts(data.cast::<std::os::raw::c_long>(), items as usize)
+        // Pages of 4096 longs until `bytes_after` reports the end; `long_offset` and `long_length`
+        // count 32-bit units, so each page advances by the `nitems` it returned.
+        const PAGE_LONGS: std::os::raw::c_long = 4096;
+        const MAX_FRAMES: usize = 65536;
+        let mut frames: Vec<Window> = Vec::new();
+        let mut offset: std::os::raw::c_long = 0;
+        loop {
+            let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
+            let mut data: *mut u8 = std::ptr::null_mut();
+            // SAFETY: out-pointers reference live locals; Xlib allocates `data`, freed below.
+            let status = unsafe {
+                crate::xlib_ext::XGetWindowProperty(
+                    display,
+                    self.root,
+                    self.frames_atom,
+                    offset,
+                    PAGE_LONGS,
+                    0,
+                    XA_WINDOW,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut items,
+                    &mut after,
+                    &mut data,
+                )
+            };
+            if status != 0 || data.is_null() {
+                return None;
             }
-            .iter()
-            .map(|&window| window as Window)
-            .collect()
-        });
-        unsafe { XFree(data.cast()) };
-        frames.map(|frames| store_frames(&mut self.cache, frames))
+            if actual_format != 32 {
+                unsafe { XFree(data.cast()) };
+                return None;
+            }
+            // SAFETY: format-32 properties come back as `items` C longs at `data`.
+            let page = unsafe {
+                std::slice::from_raw_parts(data.cast::<std::os::raw::c_long>(), items as usize)
+            };
+            frames.extend(page.iter().map(|&window| window as Window));
+            unsafe { XFree(data.cast()) };
+            if after == 0 || items == 0 || frames.len() >= MAX_FRAMES {
+                break;
+            }
+            offset += items as std::os::raw::c_long;
+        }
+        frames.truncate(MAX_FRAMES);
+        Some(store_frames(&mut self.cache, frames))
     }
 
     unsafe fn ensure_target(
@@ -1357,7 +1375,8 @@ mod tests {
         assert_eq!(classify_root(UNMAP_NOTIFY, 0x400), (true, true));
         assert_eq!(classify_root(UNMAP_NOTIFY, 0x777), (true, false));
         assert_eq!(classify_root(CONFIGURE_NOTIFY, 0x400), (true, true));
-        assert_eq!(classify_root(CONFIGURE_NOTIFY, 0x500), (true, false));
+        // Our own restack changes which frames sit below us: relevant, and the stack is invalidated.
+        assert_eq!(classify_root(CONFIGURE_NOTIFY, 0x500), (true, true));
     }
 
     #[test]
