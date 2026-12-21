@@ -248,7 +248,7 @@ pub(super) fn extract_provider(path: &Path) -> Option<&'static str> {
 
 /// Lists the archive (names, then entry kinds) without extracting it, and refuses it when
 /// `validate_listing` does. Uses `unzip -Z` (zipinfo) for zip and `tar -t` for tar.gz.
-fn check_archive_listing(provider: &str, program: &str, source: &Path) -> Result<(), String> {
+fn check_archive_listing(provider: &str, program: &Path, source: &Path) -> Result<(), String> {
     let (format, names_args, kinds_args): (ListingFormat, &[&str], &[&str]) = if provider == "unzip"
     {
         (ListingFormat::Zip, &["-Z1"], &["-Zl"])
@@ -261,7 +261,7 @@ fn check_archive_listing(provider: &str, program: &str, source: &Path) -> Result
 }
 
 /// Runs one listing under the extraction timeout; a timeout kills the whole process group.
-fn listing_output(program: &str, args: &[&str], source: &Path) -> Result<String, String> {
+fn listing_output(program: &Path, args: &[&str], source: &Path) -> Result<String, String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -294,7 +294,7 @@ fn unsafe_entry_name(name: &str) -> bool {
     matches!(bytes.first(), Some(b'/' | b'\\'))
         || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
         || name
-            .split(|c: char| c == '/' || c == '\\')
+            .split(['/', '\\'])
             .any(|part| part == "..")
 }
 
@@ -394,7 +394,7 @@ pub(super) fn extract_archive(source: &Path, directory: &Path) -> Result<PathBuf
         .ok_or("archive has no usable base name")?;
     // Refuse before any folder or byte is written: a symlink entry followed by a file through it
     // would make the external tool write outside the destination.
-    check_archive_listing(provider, program, source)?;
+    check_archive_listing(provider, &program, source)?;
     let mut destination = None;
     for attempt in 0..100u32 {
         let candidate = if attempt == 0 {
