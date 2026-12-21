@@ -17,6 +17,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -434,19 +435,30 @@ fn tighten_mode(path: &Path, mode: u32) {
 
 /// Writes through a temp file, fsyncs it, renames over `path`, then fsyncs the directory.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AssistantError> {
-    let tmp = path.with_extension("tmp");
-    {
+    // A unique sibling created with `create_new` (O_EXCL): a fixed `<name>.tmp` could be a planted
+    // symlink followed by `truncate`, or another writer's in-flight file.
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
         tighten_mode(&tmp, 0o600);
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
     }
-    fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }
