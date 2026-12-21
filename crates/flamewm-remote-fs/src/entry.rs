@@ -128,7 +128,9 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry>
     } else {
         (name_raw, None)
     };
-    if name.is_empty() || name == "." || name == ".." {
+    // A basename never holds a separator; one from a hostile listing would escape the directory
+    // when joined onto the listed URL (`dir.join(name)`), so the entry is dropped instead.
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return None;
     }
     Some(Entry {
@@ -215,6 +217,13 @@ mod tests {
         assert_eq!(l.kind, Kind::Symlink);
         assert_eq!(l.name, "current");
         assert_eq!(l.link_target.as_deref(), Some("releases/v2"));
+    }
+
+    #[test]
+    fn rejects_names_with_path_separators() {
+        assert!(parse_ls_numeric("-rw-r--r-- 1 0 0 1 1700000000 ../../etc/passwd").is_none());
+        assert!(parse_ls_numeric("-rw-r--r-- 1 0 0 1 1700000000 a/b").is_none());
+        assert!(parse_ls_numeric("-rw-r--r-- 1 0 0 1 1700000000 ok.txt").is_some());
     }
 
     #[test]
