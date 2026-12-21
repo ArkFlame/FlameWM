@@ -20,14 +20,28 @@ pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 /// Quarantine copies kept per config file; older copies are removed after a new quarantine.
 pub const KEEP_QUARANTINED: usize = 4;
 
-/// Linux `O_NOFOLLOW` for this target. The value is ABI-specific: x86 and x86_64 use `0o400_000`,
-/// arm and aarch64 use `0o100_000` (libc `linux/gnu/b64/aarch64` and `b32/arm`). Other targets get
-/// `0` and rely on the caller's symlink pre-check.
+/// Linux `O_NOFOLLOW` for this target. The value is ABI-specific (libc `linux_like/linux`):
+/// arm, aarch64 and powerpc64 use `0o100_000` (0x8000); x86, x86_64, riscv64, s390x, mips64,
+/// sparc64 and loongarch64 use `0o400_000` (0x20000). Other targets get `0` and rely on the
+/// caller's symlink pre-check.
 pub const O_NOFOLLOW: i32 = if !cfg!(target_os = "linux") {
     0
-} else if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+} else if cfg!(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+)) {
     0o100_000
-} else if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64",
+    target_arch = "loongarch64",
+)) {
     0o400_000
 } else {
     0
