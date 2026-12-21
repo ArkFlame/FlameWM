@@ -139,9 +139,7 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
     }
     // Cached key: `name()` allocates a String, so compute it once per entry, not per comparison.
     // `sort_by_cached_key` is stable, matching the former `sort_by` ordering.
-    entries.sort_by_cached_key(|entry| {
-        (std::cmp::Reverse(entry.deleted.clone()), entry.name())
-    });
+    entries.sort_by_cached_key(|entry| (std::cmp::Reverse(entry.deleted.clone()), entry.name()));
     Ok(entries)
 }
 
@@ -192,7 +190,10 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
         ));
     }
     // A `..` component or NUL in a `Path=` value must not steer the restore elsewhere.
-    let escapes = entry.original.components().any(|c| c == Component::ParentDir);
+    let escapes = entry
+        .original
+        .components()
+        .any(|c| c == Component::ParentDir);
     if escapes || entry.original.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
