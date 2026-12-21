@@ -10,8 +10,6 @@ mod preferences;
 mod scroll;
 mod selection;
 mod tabs;
-#[cfg(test)]
-mod tests;
 
 pub use layout::{Axis, PaneNode, Rect};
 pub use pointer::mouse_report;
@@ -592,3 +590,6 @@ fn usable_dir(dir: &std::path::Path) -> bool {
 fn home_dir() -> Option<PathBuf> {
     flamewm_api::paths::home_dir().filter(|dir| usable_dir(dir))
 }
+
+#[cfg(test)]
+mod tests;
