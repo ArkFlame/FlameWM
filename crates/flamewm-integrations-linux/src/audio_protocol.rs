@@ -174,7 +174,7 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
         u8::from(snapshot.muted),
         escape(&snapshot.sink_name)
     );
-    for endpoint in &snapshot.endpoints {
+    for endpoint in snapshot.endpoints.iter().take(MAX_ENDPOINTS) {
         let _ = writeln!(
             out,
             "endpoint {} {} {} {} {} {} {}",
@@ -502,6 +502,20 @@ mod tests {
                 media_name: Some("x\ny".to_owned()),
             }],
         }
+    }
+
+    #[test]
+    fn encoder_caps_endpoints_to_decoder_limit() {
+        let mut snapshot = sample_snapshot();
+        let endpoint = snapshot.endpoints[0].clone();
+        snapshot.endpoints = vec![endpoint; MAX_ENDPOINTS + 1];
+        let encoded = encode_snapshot(&snapshot);
+        let mut decoder = SnapshotDecoder::default();
+        let mut decoded = None;
+        for line in encoded.lines() {
+            decoded = decoder.push_line(line).expect("capped snapshot decodes");
+        }
+        assert_eq!(decoded.expect("end line").endpoints.len(), MAX_ENDPOINTS);
     }
 
     #[test]
