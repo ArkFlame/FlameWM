@@ -256,3 +256,67 @@ fn start_flyout_labels_and_highlight_hold_under_random_keys() {
         }
     }
 }
+
+/// Count, row list, slot lookup and selectable window must derive from one row set for every
+/// category and query: a count above the rows (or a slot past them) shows as a blank slot.
+/// Written, not run (round 33a build embargo).
+#[test]
+fn start_count_rows_and_slots_agree_across_categories_and_queries() {
+    use crate::projection::{
+        start_application_name_for_slot, start_program_row_at, start_program_row_count,
+        start_program_rows, start_scroll_max, start_selectable_window, ProgramRow,
+    };
+    let mut model = build_model(20);
+    model.view = StartView::Categories;
+    let categories = [
+        StartCategory::All,
+        StartCategory::Favorites,
+        StartCategory::Accessories,
+        StartCategory::Games,
+        StartCategory::System,
+        StartCategory::Power,
+    ];
+    let queries = ["", "app", "app01", "zzz"];
+    for category in categories {
+        for query in queries {
+            let total = start_program_row_count(&model, category, query);
+            let rows = start_program_rows(&model, category, query);
+            assert_eq!(total, rows.len(), "{category:?} {query:?}: count vs rows");
+            assert!(
+                rows.iter().all(ProgramRow::is_selectable),
+                "{category:?} {query:?}: a non-app row reached the list"
+            );
+            for slot in 0..total {
+                assert!(
+                    start_program_row_at(&model, category, query, slot).is_some(),
+                    "{category:?} {query:?}: slot {slot} below the count has no row"
+                );
+                let name = start_application_name_for_slot(&model, category, query, slot);
+                assert!(
+                    name.as_deref().is_some_and(|name| !name.is_empty()),
+                    "{category:?} {query:?}: slot {slot} maps to a blank label"
+                );
+            }
+            assert!(
+                start_application_name_for_slot(&model, category, query, total).is_none(),
+                "{category:?} {query:?}: a slot past the count names an application"
+            );
+            for offset in 0..=start_scroll_max(total) {
+                let window = start_selectable_window(
+                    &model,
+                    category,
+                    query,
+                    offset,
+                    START_APP_SLOT_COUNT,
+                );
+                let expected = total.saturating_sub(offset).min(START_APP_SLOT_COUNT);
+                assert_eq!(
+                    window.len(),
+                    expected,
+                    "{category:?} {query:?} offset {offset}: window length vs visible count"
+                );
+                assert!(window.iter().all(|selectable| *selectable));
+            }
+        }
+    }
+}
