@@ -171,23 +171,30 @@ pub(crate) fn confirm_rename(
         eprintln!("desktop: rename failed: {error:?}; keeping editor open");
         return Ok(());
     }
+    // The file is renamed on disk from here on. The editor must close whatever the follow-up steps
+    // do: keeping it open would leave `source_path` pointing at a file that no longer exists, so a
+    // retry could only fail. Follow-up failures are reported, not retried through the editor.
     state.model.migrate_rename(&rename.source_path, &target);
+    state.rename = None;
+    let mut complete = true;
     if let Err(error) = rescan_desktop(state) {
+        complete = false;
         rename_failure_counter().increment();
-        eprintln!("desktop: rename rescan failed: {error:?}; keeping editor open");
-        return Ok(());
+        eprintln!("desktop: rename rescan failed: {error:?}; the file was renamed");
     }
-    refresh_launchers(state);
+    // `sync_document` below repaints every projection, so the launcher-changed flag is not needed.
+    let _ = refresh_launchers(state);
     if let Err(error) = LayoutStore::persist(&state.layout_path, state.model.positions()) {
+        complete = false;
         rename_failure_counter().increment();
-        eprintln!("desktop: rename persist failed: {error:?}; keeping editor open");
-        return Ok(());
+        eprintln!("desktop: rename persist failed: {error:?}; the file was renamed");
     }
-    rename_success_counter().increment();
+    if complete {
+        rename_success_counter().increment();
+    }
     state.selection.clear();
     state
         .selection
         .select(target.to_string_lossy().into_owned());
-    state.rename = None;
     sync_document(document, state)
 }

@@ -165,28 +165,35 @@ impl TrashJobs {
         std::thread::Builder::new()
             .name("flamewm-desktop-trash".to_owned())
             .spawn(move || {
-                let _ = flamewm_session_core::diagnostics::guard("desktop-trash", move || {
-                    let finished = match work {
-                        TrashWork::MoveToTrash(paths) => paths
-                            .into_iter()
-                            .map(|path| move_entry_to_trash(&path))
-                            .collect(),
-                        TrashWork::EmptyHome => vec![empty_home_trash()],
-                        TrashWork::CreateShortcut { source, directory } => {
-                            vec![create_shortcut_entry(&source, &directory)]
+                // A panicking job must still publish an Err, or the user gets no failure report.
+                let finished = flamewm_session_core::diagnostics::guard(
+                    "desktop-trash",
+                    move || -> Vec<Result<(), String>> {
+                        match work {
+                            TrashWork::MoveToTrash(paths) => paths
+                                .into_iter()
+                                .map(|path| move_entry_to_trash(&path))
+                                .collect(),
+                            TrashWork::EmptyHome => vec![empty_home_trash()],
+                            TrashWork::CreateShortcut { source, directory } => {
+                                vec![create_shortcut_entry(&source, &directory)]
+                            }
                         }
-                    };
-                    results
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .extend(finished);
-                    // A full wake pipe still leaves the earlier byte pending, and the drain that byte
-                    // triggers reports every finished outcome, so a lost write cannot hide a result.
-                    // `&UnixStream` is itself a writer: write through the shared handle instead of
-                    // duplicating the fd on every job.
-                    let mut writer = &*wake;
-                    let _ = writer.write(&[1]);
+                    },
+                )
+                .unwrap_or_else(|record| {
+                    vec![Err(format!("trash job panicked: {}", record.cause))]
                 });
+                results
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(finished);
+                // A full wake pipe still leaves the earlier byte pending, and the drain that byte
+                // triggers reports every finished outcome, so a lost write cannot hide a result.
+                // `&UnixStream` is itself a writer: write through the shared handle instead of
+                // duplicating the fd on every job.
+                let mut writer = &*wake;
+                let _ = writer.write(&[1]);
             })
             .map(|_| ())
             .map_err(|error| format!("start trash worker: {error}"))

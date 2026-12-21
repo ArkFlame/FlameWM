@@ -593,18 +593,29 @@ fn launcher_stamp(path: &Path) -> LauncherStamp {
     }
 }
 
+/// Reads the launcher file once (bounded by `safe_config`'s 256 KiB cap) and parses that text for both
+/// the entry and its localized display name. An unreadable or oversized file is an invalid launcher with
+/// no name, the same outcome the two separate reads gave.
 fn parse_launcher(path: &Path, stamp: LauncherStamp) -> LauncherMeta {
-    match DesktopEntry::from_file(path) {
+    let Ok(text) = flamewm_api::safe_config::read_text(path) else {
+        return LauncherMeta {
+            icon: String::new(),
+            name: String::new(),
+            valid: false,
+            stamp,
+        };
+    };
+    let display = flamewm_applications::desktop_entry_display_name(&text);
+    match DesktopEntry::from_text(path, &text) {
         Ok(Some(entry)) => LauncherMeta {
             icon: entry.icon().to_owned(),
-            name: flamewm_applications::desktop_file_display_name(path)
-                .unwrap_or_else(|| entry.name().to_owned()),
+            name: display.unwrap_or_else(|| entry.name().to_owned()),
             valid: true,
             stamp,
         },
         Ok(None) | Err(_) => LauncherMeta {
             icon: String::new(),
-            name: flamewm_applications::desktop_file_display_name(path).unwrap_or_default(),
+            name: display.unwrap_or_default(),
             valid: false,
             stamp,
         },
