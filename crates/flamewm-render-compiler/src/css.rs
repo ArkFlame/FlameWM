@@ -203,7 +203,13 @@ fn expand_pseudo(selector: &str) -> Result<Vec<(String, String)>, String> {
         arguments.extend(expand_pseudo(argument)?);
     }
     let suffixes = expand_pseudo(&selector[close + 1..])?;
-    let mut result = Vec::with_capacity(arguments.len() * suffixes.len());
+    // The product can be huge for a long argument list; the expansion itself stops at the cap below.
+    let mut result = Vec::with_capacity(
+        arguments
+            .len()
+            .saturating_mul(suffixes.len())
+            .min(MAX_PSEUDO_ALTERNATIVES),
+    );
     for (argument, argument_spec) in &arguments {
         for (suffix, suffix_spec) in &suffixes {
             if result.len() >= MAX_PSEUDO_ALTERNATIVES {
