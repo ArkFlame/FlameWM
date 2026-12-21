@@ -155,6 +155,7 @@ impl State {
             .toplevels
             .iter()
             .map(|(_, top)| top.wl_surface().clone())
+            .chain(self.x11.iter().filter_map(|(_, window)| window.wl_surface()))
             .chain(layers.iter().map(|layer| layer.wl_surface().clone()))
             .collect();
         let mut popups = Vec::new();
