@@ -24,7 +24,19 @@ pub struct DesktopEntry {
 /// Display label for a desktop launcher, localized per [`localized_key_candidates`].
 #[must_use]
 pub fn desktop_file_display_name(path: &Path) -> Option<String> {
-    desktop_file_localized_value(path, "Name")
+    let source = flamewm_api::safe_config::read_text(path).ok()?;
+    desktop_entry_display_name(&source)
+}
+
+/// Display label from already-read `.desktop` text, with the same locale rules as
+/// [`desktop_file_display_name`]. A caller that already holds the file text parses it here and
+/// avoids a second read.
+#[must_use]
+pub fn desktop_entry_display_name(contents: &str) -> Option<String> {
+    let labels = desktop_entry_labels(contents, "Name");
+    let env = |name: &str| std::env::var(name).ok();
+    let locales = locale_preference_from_env(&env);
+    select_localized(&labels, "Name", &locales)
 }
 
 /// Localized `Comment` for the Properties dialog. Same locale rules as the display name.
@@ -163,6 +175,18 @@ impl DesktopEntry {
 
     pub fn from_file_with_id(path: &Path, id: DesktopAppId) -> FlameResult<Option<Self>> {
         parse_desktop_entry(path, id, false)
+    }
+
+    /// Parses already-read `.desktop` text as [`DesktopEntry::from_file`] would parse that file.
+    /// `path` supplies the id and working-directory context; nothing is read from disk.
+    pub fn from_text(path: &Path, text: &str) -> FlameResult<Option<Self>> {
+        if path.file_name().is_none() {
+            return Err(FlameError::invalid("desktop entry path has no file name"));
+        }
+        let Some(parsed) = parse_parsed_desktop_entry(path, desktop_id_for_path(path), text)? else {
+            return Ok(None);
+        };
+        Ok(parsed.entry(false)?.cloned())
     }
 
     #[must_use]
@@ -594,7 +618,16 @@ pub(super) fn read_parsed_desktop_entry(
             ),
         )
     })?;
-    let mut values: BTreeMap<String, String> = desktop_entry_group(&text)
+    parse_parsed_desktop_entry(path, id, &text)
+}
+
+/// Parses already-read entry text. Shared by the disk read and [`DesktopEntry::from_text`].
+pub(super) fn parse_parsed_desktop_entry(
+    path: &Path,
+    id: DesktopAppId,
+    text: &str,
+) -> FlameResult<Option<ParsedDesktopEntry>> {
+    let mut values: BTreeMap<String, String> = desktop_entry_group(text)
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();

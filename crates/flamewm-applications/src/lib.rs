@@ -64,6 +64,26 @@ mod desktop_label_metadata_tests {
         std::fs::remove_file(file).unwrap();
     }
     #[test]
+    fn text_parsers_match_the_file_parsers() {
+        let text = "[Desktop Entry]\nType=Application\nName=Base\nName[xx]=Localized\nIcon=icon-x\nExec=true\n";
+        let file = std::env::temp_dir().join(format!(
+            "flamewm-text-{}-{}.desktop",
+            std::process::id(),
+            "parity"
+        ));
+        std::fs::write(&file, text).unwrap();
+        assert!(desktop_entry_display_name(text).is_some());
+        assert_eq!(
+            desktop_entry_display_name(text),
+            desktop_file_display_name(&file)
+        );
+        let from_text = DesktopEntry::from_text(&file, text).unwrap();
+        let from_file = DesktopEntry::from_file(&file).unwrap();
+        assert_eq!(from_text, from_file);
+        assert!(from_text.is_some());
+        std::fs::remove_file(file).unwrap();
+    }
+    #[test]
     fn ignores_desktop_actions_and_non_desktop_entry_names() {
         let file = std::env::temp_dir().join(format!(
             "flamewm-name-{}-{}.desktop",
