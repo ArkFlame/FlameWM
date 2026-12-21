@@ -127,14 +127,6 @@ fn read_capped(pipe: Option<impl Read>, cap: u64) -> Vec<u8> {
     buf
 }
 
-fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buf);
-    }
-    buf
-}
-
 fn wait_or_cancel(
     child: &mut Child,
     cancel: &CancelToken,
@@ -171,12 +163,16 @@ pub struct Recording {
     reader: Option<JoinHandle<Vec<u8>>>,
 }
 
+/// Longest capture kept: ten minutes of 16 kHz mono S16 PCM (about 19 MB). Later audio is drained
+/// and discarded so the capture command never blocks on a full pipe, and memory stays bounded.
+const MAX_RECORDING_BYTES: u64 = 16_000 * 2 * 60 * 10;
+
 /// Starts a capture command. Stop it with [`Recording::finish`].
 pub fn start_recording(argv: &[String]) -> Result<Recording, AssistantError> {
     let mut child = spawn(argv)?;
     drop(child.stdin.take());
     let mut out = child.stdout.take();
-    let reader = thread::spawn(move || read_all(out.take()));
+    let reader = thread::spawn(move || read_capped(out.take(), MAX_RECORDING_BYTES));
     Ok(Recording {
         child,
         reader: Some(reader),
@@ -390,5 +386,12 @@ mod tests {
         let recording = start_recording(&argv).unwrap();
         thread::sleep(Duration::from_millis(200));
         assert_eq!(recording.finish(), vec![1, -2]);
+    }
+
+    #[test]
+    fn read_capped_keeps_only_the_cap_and_drains_the_rest() {
+        let data = [7u8; 10];
+        assert_eq!(read_capped(Some(&data[..]), 4), vec![7u8; 4]);
+        assert_eq!(read_capped(None::<&[u8]>, 4), Vec::<u8>::new());
     }
 }
