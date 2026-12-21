@@ -3,6 +3,7 @@
 //! retries. Progress and the final state go to `voice/status` beside the voice files, one line each.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -90,9 +91,13 @@ fn write_status(dir: &Path, line: &str) {
 /// The last status line the background setup wrote, trimmed. Empty when none exists.
 #[must_use]
 pub fn read_status(dir: &Path) -> String {
-    fs::read_to_string(dir.join(STATUS_FILE))
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_default()
+    // Bounded: the status is one short line, so a planted or runaway file is read only to the cap.
+    const STATUS_MAX_BYTES: u64 = 4096;
+    let mut text = String::new();
+    if let Ok(file) = fs::File::open(dir.join(STATUS_FILE)) {
+        let _ = Read::take(file, STATUS_MAX_BYTES).read_to_string(&mut text);
+    }
+    text.trim().to_owned()
 }
 
 /// True when speech is on and the voice is not ready, so the assistant should start the background
