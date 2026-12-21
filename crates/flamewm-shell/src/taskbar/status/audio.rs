@@ -105,7 +105,7 @@ impl VisibleRowsKey {
 }
 
 thread_local! {
-    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<(VisibleRowsKey, u32, Vec<RowSource>)>> =
+    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<(VisibleRowsKey, u32, std::rc::Rc<[RowSource]>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -329,13 +329,26 @@ pub fn visible_rows(
     tab: flamewm_shell_core::status::AudioTab,
     scroll_offset: u32,
 ) -> Vec<RowSource> {
+    visible_rows_shared(snapshot, applications, tab, scroll_offset).to_vec()
+}
+
+/// [`visible_rows`] as a shared handle: a repeat projection of unchanged rows copies no id,
+/// label or icon string, only the handle.
+#[must_use]
+pub fn visible_rows_shared(
+    snapshot: &AudioSnapshot,
+    applications: &[DesktopApplication],
+    tab: flamewm_shell_core::status::AudioTab,
+    scroll_offset: u32,
+) -> std::rc::Rc<[RowSource]> {
     let key = VisibleRowsKey::of(snapshot, applications, tab);
     if let Some(rows) = VISIBLE_ROWS_CACHE.with(|cache| {
         cache
             .borrow()
             .as_ref()
             .and_then(|(cached_key, cached_offset, rows)| {
-                (*cached_key == key && *cached_offset == scroll_offset).then(|| rows.clone())
+                (*cached_key == key && *cached_offset == scroll_offset)
+                    .then(|| std::rc::Rc::clone(rows))
             })
     }) {
         return rows;
@@ -350,7 +363,7 @@ pub fn visible_rows(
         scroll_offset,
     );
     let shown = last.saturating_sub(first).min(AUDIO_POPUP_ROWS);
-    let rows: Vec<RowSource> = match tab {
+    let rows: std::rc::Rc<[RowSource]> = match tab {
         AudioTab::Applications => snapshot
             .streams()
             .iter()
@@ -366,7 +379,7 @@ pub fn visible_rows(
             .collect(),
     };
     VISIBLE_ROWS_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((key, scroll_offset, rows.clone()));
+        *cache.borrow_mut() = Some((key, scroll_offset, std::rc::Rc::clone(&rows)));
     });
     rows
 }

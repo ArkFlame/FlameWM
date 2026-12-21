@@ -88,7 +88,7 @@ pub fn project_audio_full(
 
     let devices = tab == flamewm_shell_core::status::AudioTab::Devices;
     // Rows come from the tab-filtered, scroll-windowed list shared with host routing.
-    let rows = crate::taskbar::status::audio::visible_rows(
+    let rows = crate::taskbar::status::audio::visible_rows_shared(
         &snapshot.system.audio,
         applications,
         tab,
@@ -323,7 +323,8 @@ pub fn project_audio_icons(
         return Ok(());
     }
     icons.ensure(packaged_root);
-    let rows = crate::taskbar::status::audio::visible_rows(audio, applications, tab, scroll_offset);
+    let rows =
+        crate::taskbar::status::audio::visible_rows_shared(audio, applications, tab, scroll_offset);
     let mut icon_id = String::with_capacity(24);
     for (slot, row) in rows.iter().enumerate() {
         if row.kind != crate::taskbar::status::audio::AudioRowKind::Stream {
