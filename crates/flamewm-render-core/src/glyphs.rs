@@ -1518,7 +1518,9 @@ mod tests {
                 chunk_split(&long, SHAPED_TEXT_CAP, |left, right| run.kern(left, right)).is_none()
             ),
         }
-        let text = "W".repeat(100);
+        // 20 glyphs at 64 px compose a ~1.1k px wide mask: over SHAPED_MASK_CAP bytes but
+        // under MAX_MASK_SIDE, so the mask is rasterized and must still not be retained.
+        let text = "W".repeat(20);
         let shaped = run.shape(&text).expect("small text");
         let mut coverage = Vec::new();
         run.mask(&text, &mut coverage);

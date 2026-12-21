@@ -23,8 +23,17 @@ fn frame(width: u32, height: u32, seed: u32) -> Vec<u8> {
         .collect()
 }
 
+/// Premultiplied RGBA8 source: every colour channel is at most its alpha, as `BlendImage` requires.
+/// Random bytes are not premultiplied, and the clamp in `blend_image_span` changes their output.
 fn source(width: u32, height: u32, seed: u32) -> Vec<u8> {
-    frame(width, height, seed)
+    let mut bytes = frame(width, height, seed);
+    for pixel in bytes.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        for channel in &mut pixel[..3] {
+            *channel = (*channel).min(alpha);
+        }
+    }
+    bytes
 }
 
 fn run(width: u32, height: u32, ops: &[PixelOp<'_>]) -> u64 {
@@ -179,9 +188,9 @@ fn paint_batches_match_pinned_snapshot() {
         ("fill_rounded_alpha", 0x844387e1651a53f9),
         ("stroke_ring", 0xffe15cbcc9cec601),
         ("blend_mask_partly_outside", 0x840be9497da49cc1),
-        ("blend_image_partly_outside", 0xddbbe4844b454ceb),
-        ("mixed_batch_with_blur", 0x345d7a92e134d31b),
-        ("mixed_batch_no_blur", 0x71d69374dde0c108),
+        ("blend_image_partly_outside", 0x657cd8006d00adbc),
+        ("mixed_batch_with_blur", 0xb6f0dc034dffd6e3),
+        ("mixed_batch_no_blur", 0x2c00e32f0677b6e4),
     ];
     let actual = cases();
     assert_eq!(actual.len(), expected.len(), "snapshot case count");
