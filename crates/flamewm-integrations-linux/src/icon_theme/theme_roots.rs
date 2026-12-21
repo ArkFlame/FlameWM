@@ -115,8 +115,6 @@ pub(crate) fn unique_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
-/// Theme directory under one icon root. Exact name first, then a
-/// case-insensitive match so `Breeze` finds an installed `breeze`.
 /// `true` when a theme-provided relative path (a `Directories=` entry such as `16x16/apps`, or a
 /// theme name) only descends. An absolute path or a `..` component would make `join` leave the
 /// icon root: `join("/x")` discards the base entirely.
@@ -127,6 +125,8 @@ pub(super) fn is_relative_subpath(path: &str) -> bool {
         })
 }
 
+/// Theme directory under one icon root. Exact name first, then a
+/// case-insensitive match so `Breeze` finds an installed `breeze`.
 pub(super) fn theme_dir(root: &Path, theme: &str) -> Option<PathBuf> {
     #[cfg(test)]
     THEME_DIR_CALLS.with(|c| c.set(c.get() + 1));

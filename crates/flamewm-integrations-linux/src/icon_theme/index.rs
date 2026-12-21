@@ -1,5 +1,7 @@
 //! Parsed index.theme model and section helpers.
 
+use std::io::BufRead;
+
 use super::*;
 
 /// Largest `index.theme` read; real themes are a few KiB.
