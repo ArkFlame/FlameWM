@@ -146,6 +146,47 @@ impl ReconnectBackoff {
     }
 }
 
+/// True when any audio level in `audio` (main level, endpoint or stream) is above `cap`.
+fn audio_exceeds_cap(audio: &AudioSnapshot, cap: u8) -> bool {
+    audio.volume_percent > cap
+        || audio.endpoints.iter().any(|endpoint| endpoint.volume_percent > cap)
+        || audio.streams.iter().any(|stream| stream.volume_percent > cap)
+}
+
+/// Clamps every audio level in `audio` to `cap` and returns one `SetVolume(cap)` write per
+/// endpoint or stream that was above it. The writes carry the snapshot's own generations.
+fn clamp_audio_levels(audio: &mut AudioSnapshot, cap: u8) -> Vec<SystemAction> {
+    let (generation, server_generation) = (audio.generation, audio.server_generation);
+    let mut writes = Vec::new();
+    audio.volume_percent = audio.volume_percent.min(cap);
+    for endpoint in &mut audio.endpoints {
+        if endpoint.volume_percent > cap {
+            endpoint.volume_percent = cap;
+            writes.push(SystemAction::SetVolume(AudioVolumeAction {
+                target: AudioTarget::Endpoint {
+                    id: endpoint.id,
+                    kind: endpoint.kind,
+                },
+                percent: cap,
+                generation,
+                server_generation,
+            }));
+        }
+    }
+    for stream in &mut audio.streams {
+        if stream.volume_percent > cap {
+            stream.volume_percent = cap;
+            writes.push(SystemAction::SetVolume(AudioVolumeAction {
+                target: AudioTarget::Stream { id: stream.id },
+                percent: cap,
+                generation,
+                server_generation,
+            }));
+        }
+    }
+    writes
+}
+
 #[derive(Default)]
 pub struct SystemService {
     snapshot: SystemSnapshot,
@@ -166,6 +207,32 @@ impl SystemService {
     /// Keeps the write cap in step with the shared setting; called on every settings commit.
     pub fn set_raise_maximum_volume(&mut self, raise: bool) {
         self.raise_maximum_volume = raise;
+        let cap = self.volume_cap();
+        if !audio_exceeds_cap(&self.snapshot.audio, cap) {
+            return;
+        }
+        // A lowered cap clamps the levels already above it, once: the writes go out before the
+        // snapshot is clamped, and the provider's next report then holds the cap.
+        let mut audio = self.snapshot.audio.clone();
+        let writes = clamp_audio_levels(&mut audio, cap);
+        self.send_cap_writes(writes);
+        self.apply(|s| &mut s.audio, audio);
+    }
+
+    /// Hands clamp writes straight to the provider. `perform_action` is not used here: its no-op
+    /// check compares against the snapshot, which these writes exist to correct. A failed write
+    /// leaves the level above the cap, and the next report clamps it again.
+    fn send_cap_writes(&mut self, writes: Vec<SystemAction>) {
+        if writes.is_empty() {
+            return;
+        }
+        let Some(handler) = self.action_handler.as_mut() else {
+            return;
+        };
+        let snapshot = self.snapshot.clone();
+        for write in writes {
+            let _ = handler(write, snapshot.clone());
+        }
     }
 
     /// Highest volume a write may carry right now: 150 with the setting on, else 100.
@@ -231,7 +298,7 @@ impl SystemService {
         if update.availability == ServiceAvailability::Available {
             self.pulse_backoff.reset();
         }
-        let update = if unavailable {
+        let mut update = if unavailable {
             // Keep generations monotonic for later writes and let apply dedupe repeated reports.
             AudioSnapshot {
                 generation: self.snapshot.audio.generation,
@@ -241,7 +308,11 @@ impl SystemService {
         } else {
             update
         };
+        // A provider level above the cap (set outside this app) is clamped for the UI and written
+        // back once; the provider's following report then carries the cap.
+        let writes = clamp_audio_levels(&mut update, self.volume_cap());
         let changed = self.apply(|s| &mut s.audio, update);
+        self.send_cap_writes(writes);
         self.reconcile_pending_audio();
         changed
     }
@@ -1052,7 +1123,7 @@ mod media_key_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use flamewm_api::system::{AudioEndpointSnapshot, ServiceAvailability};
+    use flamewm_api::system::{AudioEndpointSnapshot, AudioStreamSnapshot, ServiceAvailability};
 
     use super::*;
 
@@ -1071,7 +1142,15 @@ mod media_key_tests {
     fn service_with(
         endpoints: Vec<AudioEndpointSnapshot>,
     ) -> (SystemService, Rc<RefCell<Vec<SystemAction>>>) {
+        service_with_raise(endpoints, false)
+    }
+
+    fn service_with_raise(
+        endpoints: Vec<AudioEndpointSnapshot>,
+        raise: bool,
+    ) -> (SystemService, Rc<RefCell<Vec<SystemAction>>>) {
         let mut service = SystemService::default();
+        service.set_raise_maximum_volume(raise);
         let update = AudioSnapshot {
             availability: ServiceAvailability::Available,
             generation: 4,
@@ -1222,8 +1301,7 @@ mod media_key_tests {
 
     #[test]
     fn volume_up_reaches_150_with_raise_maximum() {
-        let (mut service, seen) = service_with(vec![sink(2, true, 148, false)]);
-        service.set_raise_maximum_volume(true);
+        let (mut service, seen) = service_with_raise(vec![sink(2, true, 148, false)], true);
         service
             .media_audio_key(MediaAudioKey::VolumeUp, volume_cap_percent(true))
             .expect("dispatch");
@@ -1231,6 +1309,52 @@ mod media_key_tests {
             seen.borrow().as_slice(),
             [SystemAction::SetVolume(AudioVolumeAction {
                 percent: 150,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn lowering_the_cap_clamps_over_cap_levels_once_and_the_snapshot_never_exceeds_it() {
+        let (mut service, seen) = service_with_raise(vec![sink(2, true, 130, false)], true);
+        service.set_raise_maximum_volume(false);
+        let write = SystemAction::SetVolume(AudioVolumeAction {
+            target: AudioTarget::Endpoint {
+                id: 2,
+                kind: AudioEndpointKind::Sink,
+            },
+            percent: 100,
+            generation: 4,
+            server_generation: 9,
+        });
+        assert_eq!(seen.borrow().as_slice(), std::slice::from_ref(&write));
+        assert_eq!(service.snapshot().audio.endpoints[0].volume_percent, 100);
+        // Idempotent: a repeated commit with the same cap writes nothing more.
+        service.set_raise_maximum_volume(false);
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn provider_level_above_the_cap_is_clamped_for_the_ui_and_written_back_once() {
+        let (mut service, seen) = service_with(vec![sink(2, true, 40, false)]);
+        let report = AudioSnapshot {
+            availability: ServiceAvailability::Available,
+            generation: 4,
+            server_generation: 9,
+            streams: vec![AudioStreamSnapshot {
+                id: 7,
+                volume_percent: 140,
+                ..AudioStreamSnapshot::default()
+            }],
+            ..AudioSnapshot::default()
+        };
+        assert!(service.update_audio(report));
+        assert_eq!(service.snapshot().audio.streams[0].volume_percent, 100);
+        assert!(matches!(
+            seen.borrow().as_slice(),
+            [SystemAction::SetVolume(AudioVolumeAction {
+                target: AudioTarget::Stream { id: 7 },
+                percent: 100,
                 ..
             })]
         ));
