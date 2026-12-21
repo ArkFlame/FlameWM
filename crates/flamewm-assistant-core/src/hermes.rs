@@ -17,14 +17,22 @@ const BEARER: &str = "flamewm-assistant";
 /// Limit for each probe request. Loopback answers well inside this; a silent port fails fast.
 const PROBE_LIMIT: Duration = Duration::from_millis(300);
 
+/// True for an `http://` loopback base. The host must end at `:`, `/` or the string end, so
+/// `http://localhost.example` is refused.
+fn is_loopback_base(value: &str) -> bool {
+    ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
+        value
+            .strip_prefix(host)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    })
+}
+
 /// The proxy base URL in use: the loopback test hook when set, otherwise `PROXY_BASE_URL`.
 pub fn base_url() -> String {
     std::env::var(BASE_URL_ENV)
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| {
-            value.starts_with("http://127.0.0.1") || value.starts_with("http://localhost")
-        })
+        .filter(|value| is_loopback_base(value))
         .unwrap_or_else(|| PROXY_BASE_URL.to_owned())
 }
 
@@ -123,6 +131,15 @@ mod tests {
         let address = listener.local_addr().expect("address");
         drop(listener);
         format!("http://{address}/v1")
+    }
+
+    #[test]
+    fn loopback_hook_refuses_hosts_that_only_start_with_loopback() {
+        assert!(is_loopback_base("http://127.0.0.1:8645/v1"));
+        assert!(is_loopback_base("http://localhost/v1"));
+        assert!(!is_loopback_base("http://127.0.0.1.evil.example/v1"));
+        assert!(!is_loopback_base("http://localhost.evil.example/v1"));
+        assert!(!is_loopback_base("https://127.0.0.1/v1"));
     }
 
     #[test]

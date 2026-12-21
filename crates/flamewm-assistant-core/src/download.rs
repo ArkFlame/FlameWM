@@ -495,14 +495,14 @@ fn tar_listing(program: &str, flag: &str, archive: &Path) -> Result<String, Assi
         .stdout
         .take()
         .ok_or_else(|| AssistantError::Io(format!("{program} listing has no stdout")))?;
-    let reader = thread::spawn(move || {
+    let reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut buffer = Vec::new();
-        // One byte past the cap tells an oversized listing apart from an exact fit.
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(stdout, LISTING_MAX_BYTES + 1),
-            &mut buffer,
-        )
-        .map(|_| buffer)
+        // One byte past the cap tells an oversized listing apart from an exact fit. The rest is
+        // drained so tar never blocks on a full pipe; the size check after the wait refuses it.
+        let mut limited = std::io::Read::take(stdout, LISTING_MAX_BYTES + 1);
+        std::io::Read::read_to_end(&mut limited, &mut buffer)?;
+        std::io::copy(&mut limited.into_inner(), &mut std::io::sink())?;
+        Ok(buffer)
     });
     let started = std::time::Instant::now();
     let status = loop {

@@ -267,7 +267,14 @@ impl CommandSpeech {
         let file = self
             .scratch
             .join(format!("tts-{}-{}.wav", std::process::id(), self.counter));
-        fs::write(&file, &wav)?;
+        // Unlink any planted entry, then `create_new`: never write through a symlink.
+        let _ = fs::remove_file(&file);
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)?;
+        std::io::Write::write_all(&mut out, &wav)?;
+        drop(out);
         let played = play_file(self.runner.as_mut(), &self.play, &file, token);
         let _ = fs::remove_file(&file);
         played
