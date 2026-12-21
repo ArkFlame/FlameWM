@@ -118,6 +118,7 @@ impl BufferKey {
 /// Identity of one plane. `fstat` runs on the borrowed descriptor: it names the same open file
 /// description a `dup` would, so the result equals `File::metadata` without the dup and close per
 /// plane on every import lookup.
+#[allow(clippy::unnecessary_cast)] // Casts are no-ops on 64-bit targets and needed on 32-bit ones.
 fn plane_id(fd: BorrowedFd<'_>, offset: u32, stride: u32) -> Option<PlaneId> {
     let stat = rustix::fs::fstat(fd).ok()?;
     Some(PlaneId {
