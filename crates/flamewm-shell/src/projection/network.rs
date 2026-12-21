@@ -346,14 +346,24 @@ pub fn project_network_full(
         }
         let profiles = &network.wifi_profiles;
         document.visible("network-saved-empty", profiles.is_empty())?;
+        // Same scratch-buffer scheme as the slot rows above: five ids per saved row, rebuilt
+        // in place instead of five `format!` allocations per row per projection.
+        let mut forget_id = String::with_capacity(32);
+        let mut auto_id = String::with_capacity(32);
         for index in 0..8 {
-            let row_id = format!("network-saved-row-{}", index + 1);
-            let name_id = format!("network-saved-name-{}", index + 1);
-            let status_id = format!("network-saved-status-{}", index + 1);
-            let forget_id = format!("network-saved-forget-{}", index + 1);
-            let auto_id = format!("network-saved-autoconnect-{}", index + 1);
+            slot_id.clear();
+            let _ = write!(slot_id, "network-saved-row-{}", index + 1);
+            name_id.clear();
+            let _ = write!(name_id, "network-saved-name-{}", index + 1);
+            status_id.clear();
+            let _ = write!(status_id, "network-saved-status-{}", index + 1);
+            forget_id.clear();
+            let _ = write!(forget_id, "network-saved-forget-{}", index + 1);
+            auto_id.clear();
+            let _ = write!(auto_id, "network-saved-autoconnect-{}", index + 1);
+            let row_id = slot_id.as_str();
             if let Some(profile) = profiles.get(index) {
-                document.visible(&row_id, true)?;
+                document.visible(row_id, true)?;
                 document.text_ref(&name_id, &profile.id)?;
                 document.text_ref(
                     &status_id,
@@ -393,7 +403,7 @@ pub fn project_network_full(
                     if profile.autoconnect { "true" } else { "false" },
                 )?;
             } else {
-                document.visible(&row_id, false)?;
+                document.visible(row_id, false)?;
                 document.text_ref(&name_id, "")?;
                 document.text_ref(&status_id, "")?;
                 document.text_ref(&forget_id, "Forget")?;
