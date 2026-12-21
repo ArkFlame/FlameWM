@@ -13,11 +13,11 @@ pub fn project_bluetooth(
     dialog: &BluetoothDialog,
 ) -> Result<(), String> {
     if matches!(shown, Shown::Cancelled | Shown::Failed(_)) {
-        let (message, accept) = match shown {
-            Shown::Cancelled => ("Pairing was cancelled.", "OK"),
-            Shown::Failed(reason) => (reason.as_str(), "OK"),
-            _ => unreachable!(),
+        let message = match shown {
+            Shown::Failed(reason) => reason.as_str(),
+            _ => "Pairing was cancelled.",
         };
+        let accept = "OK";
         document.text_ref("bluetooth-message", message)?;
         document.text_ref("bluetooth-status", "")?;
         document.text_ref("bluetooth-details", "")?;
@@ -35,7 +35,7 @@ pub fn project_bluetooth(
     // the preceding prompt's device, entry label, or masked typed value visible on that card.
     let kind = match shown {
         Shown::Prompt { kind, .. } | Shown::Notice(kind) => kind,
-        Shown::Cancelled | Shown::Failed(_) => unreachable!(),
+        Shown::Cancelled | Shown::Failed(_) => return Ok(()),
     };
     let card = describe(kind);
     document.text("bluetooth-message", card.message)?;

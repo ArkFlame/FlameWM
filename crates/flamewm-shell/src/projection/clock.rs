@@ -105,10 +105,12 @@ fn with_clock_texts<R>(
     // touch the document, which must never re-enter this cache's borrow.
     let texts = CLOCK_TEXT_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            *cache = Some((key, std::rc::Rc::new(ClockTexts::format(now, display))));
-        }
-        std::rc::Rc::clone(&cache.as_ref().expect("clock texts just cached").1)
+        let texts = match cache.take() {
+            Some((cached, texts)) if cached == key => texts,
+            _ => std::rc::Rc::new(ClockTexts::format(now, display)),
+        };
+        *cache = Some((key, std::rc::Rc::clone(&texts)));
+        texts
     });
     f(&texts)
 }

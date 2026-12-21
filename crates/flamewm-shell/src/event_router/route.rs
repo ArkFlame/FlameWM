@@ -852,12 +852,11 @@ impl ShellLoop {
         if action == crate::taskbar::status::DISABLE_MENU_ACTION {
             // Replace the open status menu in place; the confirmation keeps the
             // same anchor, output and interaction context.
-            let confirming = self.context_menu.as_ref().is_some_and(|menu| {
+            let confirming = self.context_menu.as_ref().filter(|menu| {
                 matches!(&menu.kind, crate::ContextMenuKind::StatusIndicator { .. })
             });
-            if confirming {
-                let state = self.context_menu.clone().expect("checked above");
-                self.shell.open_status_disable_confirm(&state);
+            if let Some(state) = confirming {
+                self.shell.open_status_disable_confirm(state);
             }
             return Ok(true);
         }
