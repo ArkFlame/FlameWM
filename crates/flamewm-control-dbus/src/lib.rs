@@ -1157,7 +1157,7 @@ fn read_args(message: &Message) -> FlameResult<Vec<WireValue>> {
     let mut iter = Iter::new(message);
     let mut values = Vec::new();
     while iter.arg_type() != ArgType::Invalid {
-        values.push(read_value(&mut iter)?);
+        values.push(read_value(&mut iter, 0)?);
         if !iter.next() {
             break;
         }
@@ -1165,7 +1165,14 @@ fn read_args(message: &Message) -> FlameResult<Vec<WireValue>> {
     Ok(values)
 }
 
-fn read_value(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
+/// libdbus refuses messages nested deeper than 32 levels; cap the decoder the same way so a
+/// hostile container chain cannot exhaust the stack.
+const MAX_VALUE_DEPTH: u32 = 32;
+
+fn read_value(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(FlameError::invalid("D-Bus value nesting too deep"));
+    }
     let value = match iter.arg_type() {
         ArgType::Boolean => iter.get::<bool>().map(WireValue::Bool),
         ArgType::UInt32 => iter.get::<u32>().map(WireValue::U32),
@@ -1174,19 +1181,19 @@ fn read_value(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
         ArgType::Int64 => iter.get::<i64>().map(WireValue::I64),
         ArgType::Double => iter.get::<f64>().map(WireValue::Double),
         ArgType::String => iter.get::<String>().map(WireValue::String),
-        ArgType::Array => return read_array(iter),
+        ArgType::Array => return read_array(iter, depth),
         ArgType::Variant => {
             let mut inner = iter
                 .recurse(ArgType::Variant)
                 .ok_or_else(|| FlameError::invalid("D-Bus variant has no value"))?;
-            return read_value(&mut inner);
+            return read_value(&mut inner, depth + 1);
         }
         _ => None,
     };
     value.ok_or_else(|| FlameError::invalid("unsupported D-Bus value"))
 }
 
-fn read_array(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
+fn read_array(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
     // Borrow the signature through `Deref<str>`: the owned copy is not needed to compare it.
     let signature = iter.signature();
     if &*signature == "ay" {
@@ -1215,7 +1222,7 @@ fn read_array(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
                 .get::<String>()
                 .ok_or_else(|| FlameError::invalid("D-Bus dictionary key must be string"))?;
             pair.next();
-            out.insert(key, read_value(&mut pair)?);
+            out.insert(key, read_value(&mut pair, depth + 1)?);
             if !elements.next() {
                 break;
             }
@@ -1224,7 +1231,7 @@ fn read_array(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
     }
     let mut values = Vec::new();
     while elements.arg_type() != ArgType::Invalid {
-        values.push(read_value(&mut elements)?);
+        values.push(read_value(&mut elements, depth + 1)?);
         if !elements.next() {
             break;
         }
