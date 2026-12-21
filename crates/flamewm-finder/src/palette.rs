@@ -3,6 +3,7 @@
 //! it matches a command, so an absolute path such as `/usr/bin` still searches files.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// One entry of the command list. `id` is what the window matches on to run the command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +92,19 @@ fn filter_text(rest: &str) -> String {
     rest.trim().to_lowercase()
 }
 
+/// Lowercase labels, index-aligned with `COMMANDS`, built once instead of per paint row.
+fn lower_labels() -> &'static [String] {
+    static LABELS: OnceLock<Vec<String>> = OnceLock::new();
+    LABELS.get_or_init(|| {
+        COMMANDS
+            .iter()
+            .map(|command| command.label.to_lowercase())
+            .collect()
+    })
+}
+
+/// `label` must already be lowercase.
 fn matches_all(label: &str, filter: &str) -> bool {
-    let label = label.to_lowercase();
     filter.split_whitespace().all(|term| label.contains(term))
 }
 
@@ -101,7 +113,9 @@ fn matches_all(label: &str, filter: &str) -> bool {
 pub fn command_matches(filter: &str) -> Vec<&'static CommandSpec> {
     COMMANDS
         .iter()
-        .filter(|command| matches_all(command.label, filter))
+        .zip(lower_labels())
+        .filter(|(_, label)| matches_all(label, filter))
+        .map(|(command, _)| command)
         .collect()
 }
 
@@ -112,8 +126,10 @@ pub fn command_matches(filter: &str) -> Vec<&'static CommandSpec> {
 pub fn command_at(filter: &str, position: usize) -> Option<&'static CommandSpec> {
     COMMANDS
         .iter()
-        .filter(|command| matches_all(command.label, filter))
+        .zip(lower_labels())
+        .filter(|(_, label)| matches_all(label, filter))
         .nth(position)
+        .map(|(command, _)| command)
 }
 
 /// How long a folder-existence answer is reused. `@` mode asks on every paint and key; a stat per
