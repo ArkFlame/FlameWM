@@ -242,7 +242,7 @@
         let mut tab=Tab::new(PathBuf::from("/tmp"));
         tab.set_entries(vec![Entry::new(PathBuf::from("/tmp/a"),"a".into(),false,false,0,None)]);
         tab.begin_remote_listing();
-        assert!(tab.entries.is_empty());
+        assert_eq!(tab.entries.len(), 0);
     }
     #[test] fn stale_listing_generation_is_not_applied() {
         let mut explorer=Explorer::new(PathBuf::from("/tmp/a"));
@@ -251,7 +251,7 @@
         let row=Entry::new(PathBuf::from("/tmp/a/x"),"x".into(),false,false,0,None);
         assert!(!explorer.append_listing(old,Path::new("/tmp/a"),vec![row]));
         assert!(!explorer.finish_listing(old,Path::new("/tmp/a"),view::ColumnSort::default(),true));
-        assert!(explorer.tab().entries.is_empty());
+        assert_eq!(explorer.tab().entries.len(), 0);
     }
     #[test] fn batch_copy_continues_after_conflict_without_overwriting() {
         let base=std::env::temp_dir().join(format!("flamewm-explorer-batch-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));

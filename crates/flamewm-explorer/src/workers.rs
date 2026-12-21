@@ -491,6 +491,8 @@ pub(crate) fn scan_worker(
 }
 /// Moves one path to the user's Trash and returns the restorable journal entry.
 pub(crate) fn trash_one(path: &Path) -> std::io::Result<Undo> {
+    // The uid of a running process does not change, so read `/proc/self/status` once per process.
+    static UID: OnceLock<u32> = OnceLock::new();
     let home = home_dir_opt()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home directory"))?;
     // Relative or empty `XDG_DATA_HOME` is ignored (XDG spec); never join it under the cwd.
@@ -499,23 +501,20 @@ pub(crate) fn trash_one(path: &Path) -> std::io::Result<Undo> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"));
-    // The uid of a running process does not change, so read `/proc/self/status` once per process.
-    static UID: OnceLock<u32> = OnceLock::new();
-    let uid = match UID.get() {
-        Some(uid) => *uid,
-        None => {
-            let uid = fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|s| flamewm_desktop_core::trash::current_uid_from_proc(&s))
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "cannot determine current user",
-                    )
-                })?;
-            let _ = UID.set(uid);
-            uid
-        }
+    let uid = if let Some(uid) = UID.get() {
+        *uid
+    } else {
+        let uid = fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| flamewm_desktop_core::trash::current_uid_from_proc(&s))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot determine current user",
+                )
+            })?;
+        let _ = UID.set(uid);
+        uid
     };
     Trash::move_to_trash(path, &home, &data, uid)
         .map(|item| {

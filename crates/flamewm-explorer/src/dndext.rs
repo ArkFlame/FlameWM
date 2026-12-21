@@ -293,7 +293,7 @@ fn commit(
                             if error.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 =>
                         {
                             n += 1;
-                            to = raw.clone();
+                            to.clone_from(&raw);
                             to.push(format!(" ({n})"));
                         }
                         Err(error) => {

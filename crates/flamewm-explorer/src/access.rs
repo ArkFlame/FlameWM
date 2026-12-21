@@ -241,9 +241,8 @@ pub fn unlock_owned_tree(path: &Path) -> io::Result<()> {
 
 fn unlock_tree(path: &Path, uid: u32, top: bool) -> io::Result<()> {
     // Iterative: a deeply nested tree must not exhaust the stack.
-    let mut pending = match unlock_entry(path, uid, top)? {
-        Some(children) => children,
-        None => return Ok(()),
+    let Some(mut pending) = unlock_entry(path, uid, top)? else {
+        return Ok(());
     };
     while let Some(path) = pending.pop() {
         // Errors below the top entry are ignored, as the recursive version did.

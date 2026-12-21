@@ -1971,7 +1971,7 @@ impl ExplorerApp {
         let ids = IdTables::get();
         doc.text("dialog-title", title)?;
         let mut lines = lines.into_iter();
-        for (i, id) in ids.dialog_lines.iter().enumerate() {
+        for id in &ids.dialog_lines {
             let line = lines.next();
             doc.visible(id, line.is_some())?;
             // Hidden slots show nothing, so their text is not rewritten on every projection.

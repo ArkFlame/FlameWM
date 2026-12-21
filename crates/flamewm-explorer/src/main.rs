@@ -35,7 +35,7 @@ use flamewm_explorer::{
     AddressTarget, BatchReport, Entry, Explorer, Place, PlaceGroup, ROW_SLOTS, SidebarRow,
     add_bookmark, display_location, fill_entry_facts_cancellable, fill_entry_facts_in_place,
     fill_sidebar_rows, home_dir, home_dir_opt, is_archive, list_directory_streamed_cancellable,
-    parse_address, prefs, sidebar_rows,
+    parse_address, prefs,
 };
 use flamewm_explorer::{
     archive, places as bookmarks, properties,

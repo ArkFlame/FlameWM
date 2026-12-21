@@ -513,7 +513,7 @@ fn associated_ids(
     let mut declared = Vec::with_capacity(entries.len());
     for entry in entries {
         let supports =
-            read_association_file(&entry.path()).is_some_and(|text| desktop_supports_mime(&text, mime));
+            read_association_file(entry.path()).is_some_and(|text| desktop_supports_mime(&text, mime));
         declared.push(supports);
     }
     for (layer_index, layer) in layers.iter().enumerate() {
