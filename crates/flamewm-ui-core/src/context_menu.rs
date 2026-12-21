@@ -89,11 +89,13 @@ pub fn menu_size(parts: &[MenuPart], measured_min_width: i32, metrics: MenuMetri
             MenuPart::Separator => separators += 1,
         }
     }
+    // Saturating: a huge measured width or padding must clamp, not wrap or panic in debug.
+    let padding2 = metrics.padding.max(0).saturating_mul(2);
     let content = measured_min_width.max(MIN_ROW_WIDTH).max(0);
-    let width = content + 2 * metrics.padding.max(0);
-    let height = 2 * metrics.padding.max(0)
-        + rows * metrics.row_height.max(0)
-        + separators * metrics.separator_height.max(0);
+    let width = content.saturating_add(padding2);
+    let height = padding2
+        .saturating_add(rows.saturating_mul(metrics.row_height.max(0)))
+        .saturating_add(separators.saturating_mul(metrics.separator_height.max(0)));
     Size::new(width.max(1), height.max(1))
 }
 
@@ -505,5 +507,12 @@ mod shared_row_tests {
             .values
             .insert("decoration".into(), SettingValue::Text("squared".into()));
         assert_eq!(menu_surface(&squared).radius, 0);
+    }
+
+    #[test]
+    fn menu_size_saturates_instead_of_overflowing() {
+        let huge = menu_size(&permanent_delete_parts(), i32::MAX, MenuMetrics::canonical());
+        assert_eq!(huge.width, i32::MAX);
+        assert!(huge.height > 0);
     }
 }
