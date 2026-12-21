@@ -37,9 +37,11 @@ pub(crate) fn contains_folded(haystack: &str, needle: &str) -> bool {
     }
     haystack.to_lowercase().contains(needle)
 }
-/// Orders two names the way the former `to_lowercase()` keys did, without allocating for ASCII
-/// names (`name` order is rebuilt after every sample and has to look at every process). Pairs
-/// with non-ASCII text keep the exact `String` comparison by folding both sides.
+/// Orders two names the way the former `to_lowercase()` keys did, without allocating
+/// (`name` order is rebuilt after every sample and has to look at every process). Non-ASCII
+/// names fold per char through `char::to_lowercase`, which is identical to `str::to_lowercase`
+/// except for the context-dependent final sigma rule, so names containing `Σ` keep the `String`
+/// comparison.
 pub(crate) fn folded_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         return a
@@ -47,7 +49,12 @@ pub(crate) fn folded_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             .map(|byte| byte.to_ascii_lowercase())
             .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()));
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
+    if a.contains('Σ') || b.contains('Σ') {
+        return a.to_lowercase().cmp(&b.to_lowercase());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
 }
 /// Matches a PID against `needle` by writing its decimal digits into a stack buffer, so the
 /// search never allocates the `to_string()` of every process.

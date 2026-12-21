@@ -37,6 +37,9 @@ fn name_order_folds_case_without_per_process_strings() {
     assert_eq!(folded_cmp("", "a"), Ordering::Less);
     // Non-ASCII pairs keep the former `to_lowercase()` comparison.
     assert_eq!(folded_cmp("Äpfel", "äpfel"), Ordering::Equal);
+    assert_eq!(folded_cmp("Zé", "zz"), Ordering::Greater);
+    // Final sigma: `to_lowercase` maps word-final Σ to ς, so the fallback must match it.
+    assert_eq!(folded_cmp("ΑΣ", "ας"), Ordering::Equal);
 }
 #[test]
 fn row_text_cache_rebuilds_only_changed_cells() {
