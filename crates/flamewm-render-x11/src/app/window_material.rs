@@ -50,7 +50,9 @@ pub(crate) fn compositor_backdrop_flag(words: &[u32]) -> bool {
 /// # Safety
 /// `display` must be live and `root` must belong to it.
 pub(crate) unsafe fn read_compositor_backdrop(display: *mut Display, root: Window) -> bool {
-    let name = CString::new("_FLAMEWM_COMPOSITOR_BACKDROP").expect("static atom");
+    let Ok(name) = CString::new("_FLAMEWM_COMPOSITOR_BACKDROP") else {
+        return false;
+    };
     // SAFETY: the X display is live for this constructor call.
     let property = unsafe { XInternAtom(display, name.as_ptr(), 1) };
     if property == 0 {
@@ -117,7 +119,9 @@ pub(crate) unsafe fn publish_window_material(
     if *previous == next {
         return;
     }
-    let name = CString::new("_FLAMEWM_WINDOW_MATERIAL").expect("static atom");
+    let Ok(name) = CString::new("_FLAMEWM_WINDOW_MATERIAL") else {
+        return;
+    };
     // SAFETY: the X display is live for this app.
     let property = unsafe { XInternAtom(display, name.as_ptr(), 0) };
     if property == 0 {

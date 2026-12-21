@@ -221,7 +221,9 @@ pub(super) fn drag_entry_frame_x(pointer: RootPoint, width: i32, side: DragEdge)
     match side {
         DragEdge::Right => pointer.x.saturating_sub(grip),
         DragEdge::Left => pointer.x.saturating_sub(width.saturating_sub(grip)),
-        DragEdge::Top | DragEdge::Bottom => unreachable!("vertical transfers preserve x"),
+        // Vertical transfers keep x; callers only pass horizontal sides, but a
+        // stray vertical side must not abort the WM (panic = abort), so keep x.
+        DragEdge::Top | DragEdge::Bottom => pointer.x.saturating_sub(grip),
     }
 }
 
@@ -230,7 +232,8 @@ pub(super) fn drag_entry_frame_x(pointer: RootPoint, width: i32, side: DragEdge)
 pub(super) fn drag_entry_frame_y(pointer: RootPoint, side: DragEdge) -> i32 {
     match side {
         DragEdge::Top | DragEdge::Bottom => pointer.y.saturating_sub(16),
-        DragEdge::Left | DragEdge::Right => unreachable!("horizontal transfers preserve y"),
+        // Horizontal transfers keep y; a stray horizontal side must not abort the WM.
+        DragEdge::Left | DragEdge::Right => pointer.y,
     }
 }
 
