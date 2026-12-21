@@ -47,7 +47,7 @@ pub struct DmabufFrame {
 pub enum DmabufSizeError {
     /// `width`, `height` or `stride` is zero.
     EmptyGeometry,
-    /// A row is narrower than its width in bytes, which no single-plane format allows.
+    /// A row is narrower than `width` pixels of 4 bytes, which no exported format allows.
     StrideBelowWidth { stride: u32, width: u32 },
     /// The fd holds fewer bytes than `stride * height` needs, so a read would run past it.
     FdTooSmall { required: u64, available: u64 },
@@ -58,6 +58,10 @@ pub enum DmabufSizeError {
 pub fn required_dmabuf_bytes(stride: u32, height: u32) -> u64 {
     u64::from(stride) * u64::from(height)
 }
+
+/// Bytes per pixel of every dmabuf format the producer exports (`flamewm-wm-wayland` filters to
+/// the 32-bit ARGB/XRGB 8888 and 2101010 codes, all single-plane).
+const DMABUF_BYTES_PER_PIXEL: u64 = 4;
 
 /// Checks that a buffer of `fd_size` bytes (the size `lseek(fd, 0, SEEK_END)` reports, as
 /// wlroots reads it) can back a frame of `width` x `height` with `stride` bytes per row.
@@ -70,7 +74,11 @@ pub fn validate_dmabuf_size(
     if width == 0 || height == 0 || stride == 0 {
         return Err(DmabufSizeError::EmptyGeometry);
     }
-    if stride < width {
+    // A u32 width times 4 always fits u64; the checked form makes the bound explicit.
+    let min_stride = u64::from(width)
+        .checked_mul(DMABUF_BYTES_PER_PIXEL)
+        .unwrap_or(u64::MAX);
+    if u64::from(stride) < min_stride {
         return Err(DmabufSizeError::StrideBelowWidth { stride, width });
     }
     let required = required_dmabuf_bytes(stride, height);
@@ -145,10 +153,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stride_below_four_bytes_per_pixel_is_refused_and_exact_and_padded_strides_pass() {
+        // 4 px at 4 bytes each is 16 bytes: 15 is short, 16 is exact, 32 is padded.
+        assert_eq!(
+            validate_dmabuf_size(4, 2, 15, 64),
+            Err(DmabufSizeError::StrideBelowWidth {
+                stride: 15,
+                width: 4
+            })
+        );
+        assert_eq!(validate_dmabuf_size(4, 2, 16, 32), Ok(()));
+        assert_eq!(validate_dmabuf_size(4, 2, 32, 64), Ok(()));
+    }
+
+    #[test]
     fn the_largest_geometry_does_not_overflow() {
-        // u32::MAX * u32::MAX needs 64 bits; an fd of zero bytes must be refused, not wrapped.
+        // width * 4 and height * stride need 64 bits; an fd of zero bytes must be refused.
         assert_eq!(
             validate_dmabuf_size(u32::MAX, u32::MAX, u32::MAX, 0),
+            Err(DmabufSizeError::StrideBelowWidth {
+                stride: u32::MAX,
+                width: u32::MAX
+            })
+        );
+        assert_eq!(
+            validate_dmabuf_size(1, u32::MAX, u32::MAX, 0),
             Err(DmabufSizeError::FdTooSmall {
                 required: u64::from(u32::MAX) * u64::from(u32::MAX),
                 available: 0
