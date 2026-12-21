@@ -657,12 +657,11 @@ impl NotificationHost {
             )
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
         let defaults;
-        let settings = match &self.settings_projected {
-            Some(settings) => settings,
-            None => {
-                defaults = SettingsSnapshot::new(0);
-                &defaults
-            }
+        let settings = if let Some(settings) = &self.settings_projected {
+            settings
+        } else {
+            defaults = SettingsSnapshot::new(0);
+            &defaults
         };
         if let Err(error) = runtime.with_document(center, |document| {
             settings_projection::project(

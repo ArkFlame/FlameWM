@@ -246,10 +246,7 @@ impl ShellLoop {
                             // A reply stale by epoch (category/rebuild) is dropped, but its raster is
                             // cached: repaint the bound row now rather than leave the placeholder.
                             async_projection::apply_cached_binding(
-                                document,
-                                res.target,
-                                res.width,
-                                res.height,
+                                document, res.target, res.width, res.height,
                             )
                         }
                     });

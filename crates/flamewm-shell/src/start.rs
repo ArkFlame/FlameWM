@@ -125,7 +125,7 @@ pub fn start_view_on_open(
     }
 }
 
-/// Start's application list: the catalog plus exactly one FlameWM Settings row. Every writer of
+/// Start's application list: the catalog plus exactly one `FlameWM` Settings row. Every writer of
 /// the model (startup, bootstrap, rescans) goes through this so the entry survives a refresh.
 #[must_use]
 pub fn with_settings_entry(mut applications: Vec<DesktopApplication>) -> Vec<DesktopApplication> {

@@ -1326,8 +1326,10 @@ mod tests {
         // A late app id is a window identity change, not geometry: it must
         // invalidate both the content delta and the retained task-cells key.
         assert!(!same_window(&before, &after));
-        let mut snapshot = ShellSnapshot::default();
-        snapshot.windows = vec![before];
+        let mut snapshot = ShellSnapshot {
+            windows: vec![before],
+            ..ShellSnapshot::default()
+        };
         let key = TaskCellsKey::capture(&snapshot, &[], None);
         snapshot.windows = vec![after];
         assert!(!key.matches(&snapshot, &[], None));

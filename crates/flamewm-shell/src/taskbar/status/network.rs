@@ -258,7 +258,7 @@ pub fn available_access_points(
     let active_ssid = active_ssid(snapshot);
     snapshot.access_points.iter().filter(move |access_point| {
         !is_connected_path(snapshot, &access_point.path)
-            && !(!active_ssid.is_empty() && access_point.ssid_bytes == active_ssid)
+            && (active_ssid.is_empty() || access_point.ssid_bytes != active_ssid)
     })
 }
 
@@ -532,7 +532,7 @@ mod tests {
         let snapshot = duplicate_ssid_snapshot("/nm/ap/2");
         let query = flamewm_shell_core::status::NetworkQuery::default();
         // /nm/ap/1 is another BSSID of the connected FlameNet: same network, not listed.
-        assert!(project_visible_rows(&snapshot, &query, 0).is_empty());
+        assert_eq!(project_visible_rows(&snapshot, &query, 0).len(), 0);
         let header = connected_row(&snapshot).expect("connected row");
         assert_eq!(header.path, "/nm/ap/2");
         assert!(header.connected);

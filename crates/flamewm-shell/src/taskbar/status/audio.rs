@@ -104,8 +104,11 @@ impl VisibleRowsKey {
     }
 }
 
+/// Cached visible rows: the key they were built for, the scroll offset, and the shared rows.
+type VisibleRowsEntry = (VisibleRowsKey, u32, std::rc::Rc<[RowSource]>);
+
 thread_local! {
-    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<(VisibleRowsKey, u32, std::rc::Rc<[RowSource]>)>> =
+    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<VisibleRowsEntry>> =
         const { std::cell::RefCell::new(None) };
 }
 

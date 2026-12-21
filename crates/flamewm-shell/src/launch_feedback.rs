@@ -629,10 +629,15 @@ fn downscale_rgba8_box(
             }
             let count = ((y1 - y0) * (x1 - x0)) as u64;
             let o = (dy * dw + dx) * 4;
-            if sum_a > 0 {
-                out[o] = ((sum_r + sum_a / 2) / sum_a) as u8;
-                out[o + 1] = ((sum_g + sum_a / 2) / sum_a) as u8;
-                out[o + 2] = ((sum_b + sum_a / 2) / sum_a) as u8;
+            let half = sum_a / 2;
+            if let (Some(r), Some(g), Some(b)) = (
+                (sum_r + half).checked_div(sum_a),
+                (sum_g + half).checked_div(sum_a),
+                (sum_b + half).checked_div(sum_a),
+            ) {
+                out[o] = r as u8;
+                out[o + 1] = g as u8;
+                out[o + 2] = b as u8;
             }
             out[o + 3] = ((sum_a + count / 2) / count) as u8;
         }
@@ -763,7 +768,9 @@ mod tests {
         assert_eq!(hit.pixels.as_ref(), &[255, 0, 0, 255, 0, 0, 255, 255]);
         let colours: std::collections::BTreeSet<[u8; 3]> = hit
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| [px[0], px[1], px[2]])
             .collect();
         assert_eq!(colours.len(), 2, "multi-colour icon must stay multi-colour");

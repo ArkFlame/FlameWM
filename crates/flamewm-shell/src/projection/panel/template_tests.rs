@@ -176,7 +176,8 @@ fn vertical_task_line_is_centered_on_the_slot_edge_at_every_scale_and_height() {
             taskbar_scale::set_factor(taskbar_scale::scale_for_height(logical));
             let thickness = taskbar_css_height(logical);
             let length = taskbar_css_width(device_height, percent);
-            doc.size("taskbar", thickness, length).expect("taskbar sizes");
+            doc.size("taskbar", thickness, length)
+                .expect("taskbar sizes");
             project_taskbar_metrics(&mut doc, true).expect("metrics project");
             doc.visible("task-slot-1", true).expect("slot visible");
             project_task_line(&mut doc, "task-slot-1-line", false, true).expect("line projects");
