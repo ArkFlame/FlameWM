@@ -79,8 +79,10 @@ impl<C: Connection> Wm<'_, C> {
         let stack = self.stack_entries()?;
         let hide = select_to_hide(&stack);
         self.show_desktop.begin(hide.clone(), self.active);
+        // A window destroyed mid-batch must not abort the rest: the saved set would then be
+        // half-iconified and `_NET_SHOWING_DESKTOP` would never be published.
         for window in hide {
-            self.minimize(window)?;
+            super::ignore_destroyed_window_race(self.minimize(window))?;
         }
         self.set_showing_desktop(true)
     }
@@ -96,7 +98,7 @@ impl<C: Connection> Wm<'_, C> {
         });
         // Bottom-to-top: each restore raises its window, so the top window ends on top.
         for window in targets {
-            self.restore_minimized(window)?;
+            super::ignore_destroyed_window_race(self.restore_minimized(window))?;
         }
         if let Some(window) = active.filter(|window| self.clients.contains_key(window)) {
             // Focus without restacking keeps the restored order intact.

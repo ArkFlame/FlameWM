@@ -301,11 +301,14 @@ impl<C: Connection> Wm<'_, C> {
         if values.next().is_some() {
             return None;
         }
+        // The values are client-controlled CARDINALs: a plain `as i32` wraps values above
+        // i32::MAX to negative coordinates, so saturate instead.
+        let saturate = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         Some(animation::Rect {
-            x: x as i32,
-            y: y as i32,
-            width: width as i32,
-            height: height as i32,
+            x: saturate(x),
+            y: saturate(y),
+            width: saturate(width),
+            height: saturate(height),
         })
     }
 }
