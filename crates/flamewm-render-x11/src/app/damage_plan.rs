@@ -978,8 +978,9 @@ fn clip_pixel_bounds(clips: &[Rect]) -> Option<(i32, i32, i32, i32)> {
     Some((left, top, right, bottom))
 }
 
-/// Rect-local row and column ranges (`[lo, hi)`) of a rect at `(x, y)` that can land inside `region`
-/// and inside the optional clip box `(left, top, right, bottom)`. Everything else is never blended.
+/// Rect-local `((row_lo, row_hi), (col_lo, col_hi))` ranges (`[lo, hi)`) of a rect at `(x, y)` that
+/// can land inside `region` and inside the optional clip box `(left, top, right, bottom)`. Everything
+/// else is never blended.
 /// i64 maths: a huge rect or an extreme origin cannot overflow the bounds.
 fn visible_extent(
     rect: (i32, i32, u32, u32),
@@ -1002,7 +1003,7 @@ fn visible_extent(
         let shift = |edge: i64| (edge - i64::from(origin)).clamp(0, i64::from(len)) as u32;
         (shift(lo), shift(hi))
     };
-    (span(x, left, right, width), span(y, top, bottom, height))
+    (span(y, top, bottom, height), span(x, left, right, width))
 }
 
 /// Rasterizes only the two supported rect primitives into `region`. Every other command is a
@@ -3366,7 +3367,8 @@ mod stroke_coverage_tests {
         if y < top || y >= bottom {
             return 0.0;
         }
-        let (left, right) = if radius <= 1 {
+        // Radius 1 is anti-aliased by the painter too (e95150469); only radius 0 is square.
+        let (left, right) = if radius == 0 {
             (f64::from(rect.x), f64::from(rect.x + rect.width))
         } else {
             let r = f64::from(radius);
