@@ -84,7 +84,9 @@ fn clipped_run(start: i32, len: u32, clip: Rect) -> Option<(i32, u32)> {
 /// Per-sub-scanline left boundary offsets (device px, from the corner row's left)
 /// of a rounded corner, or `None` when `row` is not a rounded corner row.
 fn corner_edges(height: u32, radius: u32, row: u32) -> Option<[f64; EDGE_SAMPLES as usize]> {
-    if radius <= 1 || height == 0 {
+    // Radius 1 is anti-aliased too: the 3px running indicator clamps to radius 1
+    // (`min(h) / 2`), and a square fallback there hid the CSS `border-radius`.
+    if radius == 0 || height == 0 {
         return None;
     }
     let corner_row = row.min(height.saturating_sub(1).saturating_sub(row));
@@ -268,7 +270,7 @@ pub(crate) unsafe fn fill_rounded_rect(
     }
     let radius =
         crate::native::rounded::clamp_radius(width, height, radius.round().max(0.0) as u32);
-    if radius <= 1 {
+    if radius == 0 {
         // SAFETY: validated inputs above.
         return unsafe { fill_box(backend, x, y, width, height, color) };
     }
@@ -525,16 +527,30 @@ mod tests {
 
     #[test]
     fn interior_and_square_rows_are_unchanged() {
-        // Middle rows and radius <= 1 stay one full-width opaque run.
+        // Middle rows and radius 0 stay one full-width opaque run.
         assert_eq!(fill_row_runs(22, 22, 9, 11), vec![(0, 22, 1.0)]);
         assert_eq!(fill_row_runs(22, 22, 0, 0), vec![(0, 22, 1.0)]);
-        assert_eq!(fill_row_runs(22, 22, 1, 0), vec![(0, 22, 1.0)]);
         // A corner row keeps a fully covered interior run.
         let top = fill_row_runs(22, 22, 9, 0);
         assert!(
             top.iter()
                 .any(|&(start, len, c)| c == 1.0 && start <= 11 && start + len >= 11)
         );
+    }
+
+    #[test]
+    fn three_px_indicator_gets_anti_aliased_corners() {
+        // 28x3 radius-1 pill (the taskbar running line): top and bottom rows trim the end
+        // pixel to partial coverage; the middle row and the interior stay fully opaque.
+        let top = fill_row_runs(28, 3, 1, 0);
+        assert_eq!(top.first().map(|r| r.0), Some(0));
+        assert!(top[0].2 > 0.0 && top[0].2 < 1.0, "corner coverage {top:?}");
+        assert!(
+            top.iter()
+                .any(|&(start, len, c)| c == 1.0 && start <= 14 && start + len > 14),
+            "interior not fully covered {top:?}"
+        );
+        assert_eq!(fill_row_runs(28, 3, 1, 1), vec![(0, 28, 1.0)]);
     }
 
     #[test]
