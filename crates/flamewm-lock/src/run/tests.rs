@@ -207,13 +207,13 @@ fn lock_loop_paths_never_propagate_render_errors() {
     ] {
         assert_eq!(body(name).matches(")?").count(), 0, "{name} propagates");
     }
-    // The one tolerated propagation is the destroy after successful authentication. It is
-    // bound first so every surface is attempted, then propagated as `destroyed?`.
+    // Even the post-auth destroy does not propagate: a teardown failure must not make `run()`
+    // fail and relock the session (tick.rs). The result is bound and logged instead.
     let tick = body("fn tick(");
-    assert_eq!(tick.matches('?').count(), 1, "tick propagates");
+    assert_eq!(tick.matches('?').count(), 0, "tick propagates");
     assert!(
-        tick.contains("destroyed?"),
-        "the only propagation is the post-auth destroy"
+        tick.contains("let destroyed = self.destroy_surfaces(runtime);"),
+        "the post-auth destroy must be attempted and logged, not propagated"
     );
 }
 
