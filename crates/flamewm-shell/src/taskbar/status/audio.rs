@@ -614,11 +614,6 @@ pub fn wheel_volume_request(
     // the id back into the same target was two allocations per wheel tick.
     let endpoint = default_endpoint_of_kind(&snapshot.audio, AudioEndpointKind::Sink)?;
     let current = endpoint.volume_percent;
-    // An upward tick must never lower the level: when the live level is above the cap
-    // (raise-maximum was just turned off at 140%), clamping to the cap is a decrease.
-    if up && current >= cap {
-        return None;
-    }
     let percent = flamewm_platform::system::stepped_volume(current, up, cap);
     if percent == current {
         return None;

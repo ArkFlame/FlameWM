@@ -52,10 +52,6 @@ pub fn app_volume_request(
     let streams = snapshot.audio.streams();
     let id = stream_for_app(streams, app_id)?;
     let stream = streams.iter().find(|stream| stream.id == id)?;
-    // An app may sit above the cap; an up notch must not clamp it down to the cap.
-    if up && stream.volume_percent > cap {
-        return None;
-    }
     let percent = stepped_volume(stream.volume_percent, up, cap);
     if percent == stream.volume_percent {
         return None;

@@ -31,10 +31,15 @@ pub enum MediaAudioKey {
 }
 
 /// Returns `current` moved one media-key step up or down, clamped to `0..=cap`.
+/// An up step never lowers a level: a `current` already at or above `cap` is returned as is.
+/// A down step never raises one: its result is at most `current`.
 #[must_use]
 pub fn stepped_volume(current: u8, up: bool, cap: u8) -> u8 {
     let cap = cap.min(MAX_VOLUME_PERCENT);
     if up {
+        if current >= cap {
+            return current;
+        }
         current.saturating_add(MEDIA_VOLUME_STEP).min(cap)
     } else {
         current.saturating_sub(MEDIA_VOLUME_STEP).min(cap)
@@ -1220,6 +1225,29 @@ mod media_key_tests {
         assert_eq!(stepped_volume(150, true, 150), 150);
         assert_eq!(stepped_volume(3, false, 150), 0);
         assert_eq!(stepped_volume(0, false, 150), 0);
+    }
+
+    #[test]
+    fn up_above_the_cap_is_a_no_op_and_down_steps_from_the_current_level() {
+        assert_eq!(stepped_volume(120, true, 100), 120);
+        assert_eq!(stepped_volume(101, true, 100), 101);
+        assert_eq!(stepped_volume(100, true, 100), 100);
+        assert_eq!(stepped_volume(120, false, 100), 100);
+        assert_eq!(stepped_volume(60, false, 100), 55);
+    }
+
+    #[test]
+    fn stepping_up_never_lowers_and_stepping_down_never_raises_for_any_level_and_cap() {
+        for cap in 0..=MAX_VOLUME_PERCENT {
+            for current in 0..=u8::MAX {
+                let up = stepped_volume(current, true, cap);
+                assert!(up >= current, "up lowered {current} with cap {cap} to {up}");
+                assert!(up <= cap.max(current), "up overshot {current}/{cap} to {up}");
+                let down = stepped_volume(current, false, cap);
+                assert!(down <= current, "down raised {current} with cap {cap} to {down}");
+                assert!(down <= cap, "down left {down} above cap {cap}");
+            }
+        }
     }
 
     #[test]
