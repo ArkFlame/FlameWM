@@ -978,6 +978,33 @@ fn clip_pixel_bounds(clips: &[Rect]) -> Option<(i32, i32, i32, i32)> {
     Some((left, top, right, bottom))
 }
 
+/// Rect-local row and column ranges (`[lo, hi)`) of a rect at `(x, y)` that can land inside `region`
+/// and inside the optional clip box `(left, top, right, bottom)`. Everything else is never blended.
+/// i64 maths: a huge rect or an extreme origin cannot overflow the bounds.
+fn visible_extent(
+    rect: (i32, i32, u32, u32),
+    region: PixelRegion,
+    clip: Option<(i32, i32, i32, i32)>,
+) -> ((u32, u32), (u32, u32)) {
+    let (x, y, width, height) = rect;
+    let (mut left, mut top) = (i64::from(region.x), i64::from(region.y));
+    let (mut right, mut bottom) = (
+        left + i64::from(region.width),
+        top + i64::from(region.height),
+    );
+    if let Some((cl, ct, cr, cb)) = clip {
+        left = left.max(i64::from(cl));
+        top = top.max(i64::from(ct));
+        right = right.min(i64::from(cr));
+        bottom = bottom.min(i64::from(cb));
+    }
+    let span = |origin: i32, lo: i64, hi: i64, len: u32| {
+        let shift = |edge: i64| (edge - i64::from(origin)).clamp(0, i64::from(len)) as u32;
+        (shift(lo), shift(hi))
+    };
+    (span(x, left, right, width), span(y, top, bottom, height))
+}
+
 /// Rasterizes only the two supported rect primitives into `region`. Every other command is a
 /// reason to fall back to the caller's full box, because its pixels cannot be predicted here.
 fn rasterize_coverage(
@@ -1026,34 +1053,25 @@ fn rasterize_coverage(
                             Some((
                                 left,
                                 top,
-                                left + part.width.round() as i32,
-                                top + part.height.round() as i32,
+                                left.saturating_add(part.width.round() as i32),
+                                top.saturating_add(part.height.round() as i32),
                             ))
                         }
                         None => continue,
                     }
                 };
-                for row in 0..height {
+                // Rows and columns outside the region or the clip are never blended: skip them before
+                // building their runs, so a huge off-window rect costs its visible part only.
+                let ((row_lo, row_hi), (col_lo, col_hi)) =
+                    visible_extent((x, y, width, height), region, fill_clip);
+                for row in row_lo..row_hi {
                     fill_row_runs_into(&mut runs, width, height, radius, row);
-                    // The row's device y and its clip test are the same for every column of
-                    // the row, so resolve them once instead of per pixel.
-                    let py = y.saturating_add(row as i32);
-                    if let Some((_, top, _, bottom)) = fill_clip
-                        && (py < top || py >= bottom)
-                    {
-                        continue;
-                    }
+                    let py = (i64::from(y) + i64::from(row)) as i32;
                     for (start, len, coverage) in runs.iter().copied() {
                         let src = premultiply(*color, coverage);
-                        for col in start..start.saturating_add(len) {
-                            let px = x.saturating_add(col as i32);
-                            let visible = match fill_clip {
-                                None => true,
-                                Some((left, _, right, _)) => px >= left && px < right,
-                            };
-                            if visible {
-                                buffer.blend(px, py, src);
-                            }
+                        for col in start.max(col_lo)..start.saturating_add(len).min(col_hi) {
+                            let px = (i64::from(x) + i64::from(col)) as i32;
+                            buffer.blend(px, py, src);
                         }
                     }
                 }
@@ -1080,26 +1098,16 @@ fn rasterize_coverage(
                 let radius =
                     clamp_radius(width_px, height, (*radius * scale).round().max(0.0) as u32);
                 let clip = clip_pixel_bounds(&clips);
-                for row in 0..height {
+                let ((row_lo, row_hi), (col_lo, col_hi)) =
+                    visible_extent((x, y, width_px, height), region, clip);
+                for row in row_lo..row_hi {
                     stroke_row_runs_into(&mut runs, width_px, height, radius, thickness, row);
-                    // Same row-invariant hoist as the fill arm above.
-                    let py = y.saturating_add(row as i32);
-                    if let Some((_, top, _, bottom)) = clip
-                        && (py < top || py >= bottom)
-                    {
-                        continue;
-                    }
+                    let py = (i64::from(y) + i64::from(row)) as i32;
                     for (start, len, coverage) in runs.iter().copied() {
                         let src = premultiply(*color, coverage);
-                        for col in start..start.saturating_add(len) {
-                            let px = x.saturating_add(col as i32);
-                            let visible = match clip {
-                                None => true,
-                                Some((left, _, right, _)) => px >= left && px < right,
-                            };
-                            if visible {
-                                buffer.blend(px, py, src);
-                            }
+                        for col in start.max(col_lo)..start.saturating_add(len).min(col_hi) {
+                            let px = (i64::from(x) + i64::from(col)) as i32;
+                            buffer.blend(px, py, src);
                         }
                     }
                 }
@@ -1778,7 +1786,7 @@ pub(crate) fn plan_exact_strip_paint(
 }
 
 /// Smallest region that covers both, for accumulating a damage plan.
-fn merge_region(union: Option<PixelRegion>, bounds: PixelRegion) -> PixelRegion {
+pub(crate) fn merge_region(union: Option<PixelRegion>, bounds: PixelRegion) -> PixelRegion {
     match union {
         None => bounds,
         Some(u) => {
@@ -4650,5 +4658,31 @@ mod node_backdrop_replay_tests {
             VIEW,
             1.0
         ));
+    }
+}
+
+#[cfg(test)]
+mod visible_extent_tests {
+    use super::*;
+
+    #[test]
+    fn huge_rect_clips_to_region_and_clip_box() {
+        let region = PixelRegion {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        let ((rows_lo, rows_hi), (cols_lo, cols_hi)) =
+            visible_extent((0, 0, u32::MAX, u32::MAX), region, None);
+        assert_eq!((rows_lo, rows_hi), (20, 60));
+        assert_eq!((cols_lo, cols_hi), (10, 40));
+        let clip = Some((15, 0, 25, 30));
+        let ((rows_lo, rows_hi), (cols_lo, cols_hi)) =
+            visible_extent((0, 0, 100, 100), region, clip);
+        assert_eq!((rows_lo, rows_hi), (20, 30));
+        assert_eq!((cols_lo, cols_hi), (15, 25));
+        let ((lo, hi), _) = visible_extent((1000, 1000, 5, 5), region, None);
+        assert!(lo >= hi);
     }
 }

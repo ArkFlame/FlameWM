@@ -426,6 +426,13 @@ impl X11App {
                 // the span path entirely, as a clip change does in `diff_region_any_at`.
                 let (mut prev_old_end, mut prev_new_end) = (0usize, 0usize);
                 for (before, after) in old.spans.iter().zip(&spans) {
+                    // Spans must be ordered and disjoint: an overlapping span would make the gap slice
+                    // below reversed (a slice panic). Refuse the span path instead.
+                    if (before.start as usize) < prev_old_end
+                        || (after.start as usize) < prev_new_end
+                    {
+                        return None;
+                    }
                     let gap = super::damage_plan::diff_command_regions_at(
                         &old.commands[prev_old_end..before.start as usize],
                         &fresh[prev_new_end..after.start as usize],
@@ -462,24 +469,9 @@ impl X11App {
                         scale,
                     ) {
                         CommandDiff::Identical => {}
+                        // i64-safe union, the same arithmetic as the planner's `merge_region`.
                         CommandDiff::Changed(Some(next)) => {
-                            region = Some(match region {
-                                None => next,
-                                Some(current) => {
-                                    let x = current.x.min(next.x);
-                                    let y = current.y.min(next.y);
-                                    let right = (current.x + current.width as i32)
-                                        .max(next.x + next.width as i32);
-                                    let bottom = (current.y + current.height as i32)
-                                        .max(next.y + next.height as i32);
-                                    PixelRegion {
-                                        x,
-                                        y,
-                                        width: (right - x) as u32,
-                                        height: (bottom - y) as u32,
-                                    }
-                                }
-                            });
+                            region = Some(super::damage_plan::merge_region(region, next));
                         }
                         CommandDiff::Changed(None) => return None,
                     }

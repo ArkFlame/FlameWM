@@ -214,7 +214,10 @@ pub(crate) fn moved_strips(
             .into_iter()
             .map(|rect| {
                 let (x, y, w, h) = rect;
-                let origin = (new_root.0 + x as i32, new_root.1 + y as i32);
+                let origin = (
+                    new_root.0.saturating_add(x as i32),
+                    new_root.1.saturating_add(y as i32),
+                );
                 (rect, canvas.crop(origin, (w, h)))
             })
             .collect(),
