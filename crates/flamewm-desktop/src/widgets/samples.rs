@@ -42,7 +42,7 @@ pub(super) fn parse_net_dev(text: &str) -> Option<(u64, u64)> {
         let tx = parsed.nth(7);
         if let (Some(rx), Some(tx)) = (rx, tx) {
             let (sum_rx, sum_tx) = totals.unwrap_or((0u64, 0u64));
-            totals = Some((sum_rx + rx, sum_tx + tx));
+            totals = Some((sum_rx.saturating_add(rx), sum_tx.saturating_add(tx)));
         }
     }
     totals
@@ -60,7 +60,7 @@ pub(super) fn scale_rates(history: &VecDeque<u64>) -> VecDeque<u8> {
     let peak = history.iter().copied().max().unwrap_or(0).max(1);
     history
         .iter()
-        .map(|rate| (rate * 100 / peak) as u8)
+        .map(|rate| (u128::from(*rate) * 100 / u128::from(peak)) as u8)
         .collect()
 }
 
@@ -118,7 +118,7 @@ impl Samples {
             let peak = history.iter().copied().max().unwrap_or(0).max(1);
             history.len().hash(&mut hasher);
             for rate in history {
-                ((rate * 100 / peak) as u8).hash(&mut hasher);
+                ((u128::from(*rate) * 100 / u128::from(peak)) as u8).hash(&mut hasher);
             }
         }
         hasher.finish()
