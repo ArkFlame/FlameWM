@@ -474,7 +474,12 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
     let mut written = 0_u64;
     loop {
         if cancel.is_cancelled() { return Err(cancelled()); }
-        let len = input.read(&mut buffer[..])?;
+        // Like `io::copy`: a signal-interrupted read is retried rather than failing the copy.
+        let len = match input.read(&mut buffer[..]) {
+            Ok(len) => len,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if len == 0 { break; }
         output.write_all(&buffer[..len])?;
         sink.bytes(len as u64);
