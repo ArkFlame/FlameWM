@@ -19,6 +19,9 @@ pub fn root_anchor_rect(rect: (i32, i32, u32, u32), root: (u32, u32)) -> (i32, i
     (ax as i32, ay as i32, 1, 1)
 }
 
+/// Largest RGBA buffer `edge_extend_rgba` will allocate (a 8192x8192 window).
+const MAX_EXTEND_BYTES: usize = 8192 * 8192 * 4;
+
 /// Fills a `win_w`x`win_h` RGBA buffer from `src` (`src_w`x`src_h`). Window pixel `(i, j)` reads
 /// source pixel `(i + shift.0, j + shift.1)`, clamped to the source edge, so out-of-source
 /// regions replicate the nearest wallpaper edge and never come out as opaque black.
@@ -31,8 +34,16 @@ pub fn edge_extend_rgba(
     win: (u32, u32),
 ) -> Vec<u8> {
     let (sw, sh) = (i64::from(src_w.max(1)), i64::from(src_h.max(1)));
-    let mut out = vec![0u8; win.0 as usize * win.1 as usize * 4];
-    if src.len() < (sw * sh * 4) as usize {
+    // u32 products overflow on hostile sizes; an oversized window yields no pixels, not a panic.
+    let Some(len) = (win.0 as usize)
+        .checked_mul(win.1 as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&len| len <= MAX_EXTEND_BYTES)
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; len];
+    if win.0 == 0 || src.len() < (sw * sh * 4) as usize {
         return out;
     }
     // The x clamp depends only on the column, not on the row: resolve each column's source

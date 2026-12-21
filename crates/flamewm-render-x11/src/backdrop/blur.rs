@@ -22,8 +22,8 @@ pub fn blurred_argb_words(
     opacity_percent: u8,
     blur_percent: u8,
 ) -> Vec<u32> {
-    if width == 0 || height == 0 {
-        // An empty snapshot has no pixels to blur; the helpers below index `len - 1`.
+    if !snapshot_fits(width, height, rgba.len()) {
+        // An empty snapshot has no pixels to blur; a short one would index past its end below.
         return Vec::new();
     }
     let radius = blur_radius_px(opacity_percent, blur_percent);
@@ -57,7 +57,7 @@ pub(crate) fn blurred_argb_words_borrowed(
     opacity_percent: u8,
     blur_percent: u8,
 ) -> Vec<u32> {
-    if width == 0 || height == 0 {
+    if !snapshot_fits(width, height, rgba.len()) {
         return Vec::new();
     }
     let radius = blur_radius_px(opacity_percent, blur_percent);
@@ -67,6 +67,18 @@ pub(crate) fn blurred_argb_words_borrowed(
         return bilinear_argb_words(&small, small_w, small_h, width, height);
     }
     blurred_argb_words(width, height, rgba.to_vec(), opacity_percent, blur_percent)
+}
+
+/// True when `len` holds at least `width`x`height` RGBA8 pixels and both sides are non-zero.
+/// Computed in `usize` so a hostile size cannot wrap a `u32` product into a false pass.
+fn snapshot_fits(width: u32, height: u32, len: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|need| len >= need)
 }
 
 pub(super) fn opaque_argb_words(rgba: &[u8]) -> Vec<u32> {
@@ -351,6 +363,15 @@ mod tests {
 
     /// The borrowed form must equal the owned form on every branch: empty snapshot, zero radius,
     /// the small-radius copy path and the downscaled path, with odd sizes for the edge blocks.
+    #[test]
+    fn short_or_empty_snapshot_returns_no_words_instead_of_panicking() {
+        assert!(blurred_argb_words(4, 4, vec![0u8; 10], 100, 100).is_empty());
+        assert!(blurred_argb_words_borrowed(4, 4, &[0u8; 10], 100, 100).is_empty());
+        assert!(blurred_argb_words(0, 4, Vec::new(), 100, 100).is_empty());
+        assert!(!snapshot_fits(u32::MAX, u32::MAX, 16));
+        assert_eq!(blurred_argb_words(2, 2, vec![9u8; 16], 100, 0).len(), 4);
+    }
+
     #[test]
     fn borrowed_blur_matches_owned_blur() {
         for (width, height, blur) in [

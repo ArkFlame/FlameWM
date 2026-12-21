@@ -557,4 +557,11 @@ mod edge_extend_tests {
         let out = edge_extend_rgba(&[1, 2], 2, 2, (0, 0), (2, 2));
         assert_eq!(out.len(), 16);
     }
+
+    #[test]
+    fn edge_extend_zero_or_oversized_window_yields_no_panic_or_huge_alloc() {
+        let src = [7u8; 16];
+        assert!(edge_extend_rgba(&src, 2, 2, (0, 0), (0, 4)).is_empty());
+        assert!(edge_extend_rgba(&src, 2, 2, (0, 0), (u32::MAX, u32::MAX)).is_empty());
+    }
 }
