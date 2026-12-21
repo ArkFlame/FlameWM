@@ -465,7 +465,9 @@ pub fn parse_desktop_details_with_locales(text: &str, locales: &[String]) -> Des
             })
             .map(|(raw, value)| (raw.clone(), value.clone()))
             .collect();
-        select_localized(&labels, key, locales).unwrap_or_default()
+        select_localized(&labels, key, locales)
+            .map(|value| unescape_string_value(&value))
+            .unwrap_or_default()
     };
     let actions = list_value(entry.get("Actions"))
         .into_iter()
@@ -485,7 +487,7 @@ pub fn parse_desktop_details_with_locales(text: &str, locales: &[String]) -> Des
     DesktopFileDetails {
         name: localized("Name"),
         comment: localized("Comment"),
-        exec: get("Exec"),
+        exec: unescape_string_value(&get("Exec")),
         try_exec: get("TryExec"),
         icon: get("Icon"),
         terminal: is_true(entry.get("Terminal")),
@@ -695,15 +697,14 @@ fn build_desktop_entry(
     let exec = values.remove("Exec").unwrap_or_default();
     // Spec order: string escapes (\s \n \t \r \\) are decoded first, then the Exec quoting applies.
     let argv = tokenize_exec(&unescape_string_value(&exec))?;
-    if values
-        .get("Name")
-        .is_none_or(|value| value.trim().is_empty())
-    {
+    // The emptiness check runs after unescaping, so `Name=\s` (a single space) is treated as empty.
+    let name = unescape_string_value(&values.remove("Name").unwrap_or_default());
+    if name.trim().is_empty() {
         return Ok(None);
     }
     let app = DesktopApplication {
         id: id.clone(),
-        name: unescape_string_value(&values.remove("Name").unwrap_or_default()),
+        name,
         generic_name: unescape_string_value(&values.remove("GenericName").unwrap_or_default()),
         comment: unescape_string_value(&values.remove("Comment").unwrap_or_default()),
         startup_wm_class: values.remove("StartupWMClass").unwrap_or_default(),
@@ -1167,6 +1168,13 @@ mod bom_tests {
         assert_eq!(entry.application.name, "Esc App");
         assert_eq!(entry.application.argv, vec!["sh", "-c", "echo\\x"]);
     }
+
+    #[test]
+    fn whitespace_only_name_after_unescape_is_skipped() {
+        let text = "[Desktop Entry]\nType=Application\nName=\\s\nExec=true\n";
+        let entry = DesktopEntry::from_text(Path::new("/x.desktop"), text).unwrap();
+        assert!(entry.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1174,6 +1182,16 @@ mod details_tests {
     use super::*;
 
     const SAMPLE: &str = "[Desktop Entry]\r\nType=Application\r\nName=Demo App\r\nComment=Does things\r\nExec=demo --flag %U\r\nTryExec=/no/such/binary\r\nIcon=demo-icon\r\nTerminal=true\r\nNoDisplay=true\r\nCategories=Utility;Network;\r\nPath=/srv/demo\r\nMimeType=text/plain;image/png;\r\nActions=New;Quit;Missing;\r\n\r\n[Desktop Action New]\r\nName=New Window\r\nExec=demo --new\r\n\r\n[Desktop Action Quit]\r\nName=Quit Demo\r\nExec=demo --quit\r\n";
+
+    #[test]
+    fn details_decode_string_escapes_in_name_comment_and_exec() {
+        let d = parse_desktop_details(
+            "[Desktop Entry]\nName=A\\sB\nComment=x\\ny\nExec=sh\\s-c\\s\"echo\\\\\\\\\"\n",
+        );
+        assert_eq!(d.name, "A B");
+        assert_eq!(d.comment, "x\ny");
+        assert_eq!(d.exec, "sh -c \"echo\\\\\"");
+    }
 
     #[test]
     fn details_expose_all_fields_even_when_launcher_filters_hide_the_entry() {

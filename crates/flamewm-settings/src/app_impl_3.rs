@@ -234,7 +234,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             format!("{:.2}x", speed as f64 / 100.0),
         )?;
         let span = (ANIMATION_SPEED_MAX - ANIMATION_SPEED_MIN) as f64;
-        let ratio = (speed - ANIMATION_SPEED_MIN) as f64 / span;
+        // Stored speeds are not range-checked here: saturate so an out-of-range value cannot overflow.
+        let ratio = (speed.saturating_sub(ANIMATION_SPEED_MIN) as f64 / span).clamp(0.0, 1.0);
         let fill = ratio * ANIMATION_SPEED_TRACK_TRAVEL;
         let fill_width = (fill + ANIMATION_SPEED_THUMB / 2.0).min(ANIMATION_SPEED_TRACK_WIDTH);
         document.size(
@@ -257,7 +258,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         slider: &GlassSlider,
         value: i64,
     ) -> Result<(), String> {
-        let ratio = (value - slider.minimum) as f64 / (slider.maximum - slider.minimum) as f64;
+        let ratio = value.saturating_sub(slider.minimum) as f64
+            / (slider.maximum - slider.minimum) as f64;
         let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
         let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
         let label = slider.unit.label(value);
