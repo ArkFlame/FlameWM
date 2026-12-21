@@ -78,7 +78,14 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
     let dest = preference_path().ok_or("XDG config directory unavailable")?;
     let parent = dest.parent().ok_or("invalid config directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let temp = dest.with_extension(format!("tmp-{}", std::process::id()));
+    // Unique per call: a counter alone restarts at 0 in a new process that reuses a pid, so a
+    // stale temp from a crashed run could still collide. Nanoseconds make the name fresh.
+    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let temp = dest.with_extension(format!("tmp-{}-{nanos}-{id}", std::process::id()));
     // Atomic file replacement; do not follow an existing destination symlink.
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;

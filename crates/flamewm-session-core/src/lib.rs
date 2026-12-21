@@ -494,7 +494,14 @@ fn installed_kwallet_generations_uncached() -> (bool, bool) {
 }
 
 fn service_runs(service: &str, daemon: &str) -> bool {
-    std::fs::read_to_string(service).is_ok_and(|text| service_text_runs(&text, daemon))
+    use std::io::Read as _;
+    // Capped: a system service file is a few hundred bytes; a huge one is not read whole.
+    const MAX_SERVICE_BYTES: u64 = 256 * 1024;
+    let mut text = String::new();
+    let read = std::fs::File::open(service).and_then(|file| {
+        file.take(MAX_SERVICE_BYTES).read_to_string(&mut text)
+    });
+    read.is_ok() && service_text_runs(&text, daemon)
 }
 
 /// True only when a D-Bus service file actually launches `daemon`. KDE ships
@@ -876,9 +883,11 @@ pub fn default_paths_from_home(bindir: impl AsRef<Path>, home: impl AsRef<Path>)
 }
 
 /// Apply computed session environment to the current process. Centralizes
-/// the single `std::env::set_var` owner (Rust 2024 marks it `unsafe`
-/// because it races with `getenv` on other threads; call before spawning
-/// threads/children, matching long-standing launcher practice).
+/// the single `std::env::set_var` owner. Rust 2024 marks it `unsafe` because
+/// it races with `getenv` on other threads. The WM calls this at runtime from
+/// its observer loop, after threads exist (Round 114a), so this is a known
+/// unsound-in-principle exception, not a launch-time-only path. Replacing it
+/// with per-child `Command::env` is the safe fix and is not done yet.
 #[allow(unsafe_code)]
 pub fn apply_current_process_env(vars: &std::collections::BTreeMap<String, String>) {
     for (key, value) in vars {
