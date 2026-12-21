@@ -92,12 +92,16 @@ impl State {
             generation: self.mode_lease.generation,
         };
         self.mode_lease.owner = Some(owner);
-        self.mode_lease.pending.push(LeaseRequest::Begin {
-            output: output.to_owned(),
-            owner,
-            want,
-            xwayland,
-        });
+        // Only the drm dispatch drains `pending`. Without that feature nothing consumes it, so a
+        // client toggling fullscreen would grow it without bound: queue only where it is drained.
+        if cfg!(feature = "drm") {
+            self.mode_lease.pending.push(LeaseRequest::Begin {
+                output: output.to_owned(),
+                owner,
+                want,
+                xwayland,
+            });
+        }
         self.request_redraw();
     }
 
@@ -107,9 +111,11 @@ impl State {
         match self.mode_lease.owner {
             Some(owner) if owner.window == window => {
                 self.mode_lease.owner = None;
-                self.mode_lease
-                    .pending
-                    .push(LeaseRequest::Release { owner, reason });
+                if cfg!(feature = "drm") {
+                    self.mode_lease
+                        .pending
+                        .push(LeaseRequest::Release { owner, reason });
+                }
                 self.request_redraw();
             }
             _ => {}
