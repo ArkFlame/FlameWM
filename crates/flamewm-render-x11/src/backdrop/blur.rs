@@ -103,7 +103,7 @@ pub(super) fn box_downscale(
     height: u32,
     factor: u32,
 ) -> (Vec<u8>, u32, u32) {
-    let (w, h, f) = (width as usize, height as usize, factor as usize);
+    let (w, h, f) = (width as usize, height as usize, (factor as usize).max(1));
     let (small_w, small_h) = (w.div_ceil(f), h.div_ceil(f));
     let mut out = vec![0u8; small_w * small_h * 4];
     for (sy, out_row) in out.chunks_exact_mut(small_w * 4).enumerate() {

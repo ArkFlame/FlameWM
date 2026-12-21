@@ -306,7 +306,7 @@ impl X11App {
                         // transparent. The blurred alpha already carries the shadow colour's alpha,
                         // which is the top byte of each premultiplied word.
                         let (min_x, min_y, max_x, max_y) = gpu_frame::shadow_clip(stack);
-                        let row = width as usize;
+                        let row = (width as usize).max(1);
                         let alpha = image
                             .argb
                             .iter()

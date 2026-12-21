@@ -216,8 +216,9 @@ pub(crate) fn raw_press_outside_event(
     Some(outside_release_event(
         surface,
         button,
-        (press.0 - origin.0) as f32 / scale,
-        (press.1 - origin.1) as f32 / scale,
+        // f32 difference: an i32 subtraction can overflow for extreme root coordinates.
+        (press.0 as f32 - origin.0 as f32) / scale,
+        (press.1 as f32 - origin.1 as f32) / scale,
         time_ms,
     ))
 }
