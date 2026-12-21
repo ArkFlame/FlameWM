@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Finite ceiling for a scroll content extent: `f32::MAX / 1024` leaves room for padding and
+/// sums without rounding to infinity, so a scroll offset clamped to it stays a real number.
+const SCROLL_EXTENT_CAP: f32 = f32::MAX / 1024.0;
+
 /// Node and available-size bits -> measured size.
 pub(super) type MeasureMemo = crate::hash::FastMap<(u32, u32, u32), (f32, f32)>;
 
@@ -212,10 +216,11 @@ impl<'a, 'b> Engine<'a, 'b> {
     pub(super) fn scroll_content_extent(&self, index: u32, box_w: f32) -> (f32, f32) {
         let style = self.style(index);
         let inner_w = box_w.max(style.padding.horizontal()) - style.padding.horizontal();
-        let (content_w, content_h) = self.flow_extent(index, &style, inner_w, f32::MAX / 1024.0);
+        let (content_w, content_h) = self.flow_extent(index, &style, inner_w, SCROLL_EXTENT_CAP);
+        // Padding added to a capped extent can round up to infinity; cap the sum as well.
         (
-            content_w + style.padding.horizontal(),
-            content_h + style.padding.vertical(),
+            (content_w + style.padding.horizontal()).min(SCROLL_EXTENT_CAP),
+            (content_h + style.padding.vertical()).min(SCROLL_EXTENT_CAP),
         )
     }
 

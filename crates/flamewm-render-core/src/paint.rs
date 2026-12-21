@@ -111,7 +111,10 @@ pub fn build_paint_commands_with_scroll(
     let mut commands = Vec::with_capacity(layout.z_order.len() * 2);
     for index in layout.z_order.iter().copied() {
         let index = index as usize;
-        let node = &document.document.nodes[index];
+        // A stale z-order entry (index past the node list) is skipped, not a panic.
+        let Some(node) = document.document.nodes.get(index) else {
+            continue;
+        };
         if !document.is_effectively_visible(index as u32) {
             continue;
         }

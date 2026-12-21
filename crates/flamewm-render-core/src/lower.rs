@@ -213,7 +213,13 @@ fn stroke_op(
         outer,
         hole,
         color,
-        clip: (left, top, (right - left) as u32, (bottom - top) as u32),
+        // i64 spans: `right - left` in i32 overflows for edges at opposite ends of the range.
+        clip: (
+            left,
+            top,
+            u32::try_from(i64::from(right) - i64::from(left)).unwrap_or(u32::MAX),
+            u32::try_from(i64::from(bottom) - i64::from(top)).unwrap_or(u32::MAX),
+        ),
     }))
 }
 
