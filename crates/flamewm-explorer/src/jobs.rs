@@ -678,7 +678,8 @@ fn count_meta(path: &Path, meta: &fs::Metadata, depth: usize, cancel: &Cancellat
         }
         handles
             .into_iter()
-            .filter_map(|handle| handle.join().ok())
+            // A panicked counter thread reports one error instead of silently dropping its share of the total.
+            .map(|handle| handle.join().unwrap_or(Totals { errors: 1, ..Totals::default() }))
             .collect::<Vec<Totals>>()
     });
     let mut sum = Totals::default();
