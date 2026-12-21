@@ -541,6 +541,11 @@ impl SwitcherController {
             }),
             Err(_) => None,
         };
+        // A failed paint left the document stale: keep the card dirty so the next tick that
+        // reaches `update` retries. No timer is armed; the caller logs each error rate-limited.
+        if result.is_err() {
+            self.dirty = true;
+        }
         self.frame = Some(frame);
         result
     }

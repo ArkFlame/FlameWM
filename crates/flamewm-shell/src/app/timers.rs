@@ -954,7 +954,10 @@ impl ShellLoop {
             self.switcher
                 .update(runtime, frame, || (output, scale), settings, icons, now)
         {
-            eprintln!("flamewm-shell: window switcher failed (nonfatal): {error:?}");
+            crate::log_limit::emit(
+                "window switcher failed",
+                format_args!("flamewm-shell: window switcher failed (nonfatal): {error:?}"),
+            );
         }
     }
 }
