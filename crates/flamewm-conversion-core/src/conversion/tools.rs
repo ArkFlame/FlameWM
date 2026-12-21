@@ -260,12 +260,22 @@ fn check_archive_listing(provider: &str, program: &Path, source: &Path) -> Resul
     validate_listing(format, &names, &kinds)
 }
 
+/// File operand that a tool cannot mistake for an option: a relative name gets a `./` prefix so
+/// `unzip -Z1 -x.zip` lists the file instead of parsing `-x.zip` as a flag.
+fn operand(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(".").join(path)
+    }
+}
+
 /// Runs one listing under the extraction timeout; a timeout kills the whole process group.
 fn listing_output(program: &Path, args: &[&str], source: &Path) -> Result<String, String> {
     let mut command = Command::new(program);
     command
         .args(args)
-        .arg(source)
+        .arg(operand(source))
         .stdin(std::process::Stdio::null());
     let (status, stdout) = output_with_timeout(command, MEDIA_TIMEOUT)?;
     if !status.success() {
@@ -417,7 +427,7 @@ pub(super) fn extract_archive(source: &Path, directory: &Path) -> Result<PathBuf
     if provider == "unzip" {
         command
             .args(["-q", "-n"])
-            .arg(source)
+            .arg(operand(source))
             .arg("-d")
             .arg(&destination);
     } else {
@@ -518,7 +528,7 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
                 // reservation so zip creates the archive at the reserved name.
                 fs::remove_file(&temp).map_err(|err| format!("reserve zip output: {err}"))?;
                 let mut command = Command::new("zip");
-                command.arg("-q").arg("-j").arg(&temp).arg(source);
+                command.arg("-q").arg("-j").arg(&temp).arg(operand(source));
                 let status = wait_for_converter_with_timeout(command, timeout)?;
                 if !status.success() {
                     return Err(format!("zip failed: {status}"));

@@ -158,14 +158,18 @@ pub(super) fn output_with_timeout(
         .stdout
         .take()
         .ok_or("archive listing has no stdout")?;
-    let reader = thread::spawn(move || {
+    let reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut stdout = stdout;
         let mut buffer = Vec::new();
         // One byte past the cap tells an oversized listing apart from an exact fit.
         std::io::Read::read_to_end(
-            &mut std::io::Read::take(stdout, LISTING_MAX_BYTES + 1),
+            &mut std::io::Read::take(&mut stdout, LISTING_MAX_BYTES + 1),
             &mut buffer,
-        )
-        .map(|_| buffer)
+        )?;
+        // Keep draining past the cap: a child blocked on a full pipe would otherwise
+        // only be reaped at the full timeout instead of exiting at once.
+        std::io::copy(&mut stdout, &mut std::io::sink())?;
+        Ok(buffer)
     });
     let status = wait_child_with_timeout(&mut child, timeout)?;
     let buffer = reader
