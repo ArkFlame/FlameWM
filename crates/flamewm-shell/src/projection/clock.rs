@@ -119,7 +119,9 @@ fn with_clock_texts<R>(
 /// or `H:MM:SS AM/PM` in 12h.
 #[must_use]
 pub fn clock_time_text(display: ClockDisplay, now: DateTime<Local>) -> String {
-    with_clock_texts(now, display, |texts| texts.time.clone())
+    // The per-second tick needs only the time: formatting the title and date too (through
+    // `with_clock_texts`) rebuilds two unused strings each second with seconds shown.
+    now.format(time_pattern(display)).to_string()
 }
 
 /// Panel rebuild paths carry no settings; the settings projection re-applies the
