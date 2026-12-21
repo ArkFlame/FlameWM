@@ -274,6 +274,8 @@ pub struct NetworkManagerProvider {
     state: NetworkManagerProviderState,
     reconcile_pending: bool,
     wifi_devices: BTreeMap<String, WifiDevice>,
+    /// Device paths in the latest `Devices` reply. Property replies for paths outside it are stale.
+    listed_devices: BTreeSet<String>,
     /// Last `RequestScan` sent per wireless device path; bounds repeated scans per adapter.
     scan_requested: BTreeMap<String, Instant>,
     access_points: BTreeMap<String, AccessPointProperties>,
@@ -328,6 +330,7 @@ impl NetworkManagerProvider {
             state: NetworkManagerProviderState::Disconnected,
             reconcile_pending: false,
             wifi_devices: BTreeMap::new(),
+            listed_devices: BTreeSet::new(),
             scan_requested: BTreeMap::new(),
             access_points: BTreeMap::new(),
             wireless_profiles: BTreeMap::new(),
@@ -411,6 +414,7 @@ impl NetworkManagerProvider {
         self.pending.clear();
         self.pending_sent_at.clear();
         self.wifi_devices.clear();
+        self.listed_devices.clear();
         self.scan_requested.clear();
         self.access_points.clear();
         self.wireless_profiles.clear();

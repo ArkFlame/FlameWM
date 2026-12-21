@@ -1119,6 +1119,7 @@ impl NetworkManagerProvider {
                 }
                 let devices = object_paths(&items, "NetworkManager device reply")?;
                 let current = devices.iter().cloned().collect::<BTreeSet<_>>();
+                self.listed_devices.clone_from(&current);
                 // A removed adapter must not stay addressable: drop it and every AP it reported.
                 let before = (self.wifi_devices.len(), self.access_points.len());
                 self.wifi_devices.retain(|path, _| current.contains(path));
@@ -1138,6 +1139,10 @@ impl NetworkManagerProvider {
             }
             PendingRequest::DeviceProperties { generation, device } => {
                 if generation != self.controller.generation() {
+                    return Ok(());
+                }
+                // A Devices reply that dropped this path after the request was queued wins.
+                if !self.listed_devices.contains(&device) {
                     return Ok(());
                 }
                 let properties = parse_device_properties(items.first())?;
