@@ -174,9 +174,9 @@ impl Requests for RequestQueue {
 /// Writes one snapshot block unless it is byte-identical to the last block written. The bytes on
 /// the wire are unchanged; only repeats are dropped, and the client already dedupes them too.
 fn publish(stdout: &Stdout, snapshot: &AudioSnapshot) {
-    let Ok(mut emitter) = stdout.lock() else {
-        return;
-    };
+    // A poisoned lock (a panicked publisher) must not silence every later snapshot: the emitter
+    // holds plain data, so recovering the guard is safe.
+    let mut emitter = stdout.lock().unwrap_or_else(PoisonError::into_inner);
     let block = encode_snapshot(snapshot);
     if emitter.last.as_deref() == Some(block.as_str()) {
         return;
