@@ -326,7 +326,17 @@ impl App {
                 // lines after a triple press. The pointer is recorded even outside the pane, where it auto-scrolls;
                 // the raw row keeps the direction when the pointer is above the grid or past its last row.
                 let drag_row = raw_grid_row.map_or(-1, |row| row as i64);
-                changed |= self.extend_drag(target, drag_row, col);
+                if event.button == 0 {
+                    // No button held: a drag whose release went elsewhere (focus loss keeps the anchor) ends here,
+                    // so a bare pointer move neither extends the selection nor keeps auto-scrolling.
+                    if let Some(pane) = self.pane_mut(target) {
+                        pane.drag_anchor = None;
+                        pane.drag_pointer = None;
+                    }
+                    self.drag_scroll = None;
+                } else {
+                    changed |= self.extend_drag(target, drag_row, col);
+                }
             }
             UiActionPhase::Release => {
                 if let Some(pane) = self.pane_mut(target) {
