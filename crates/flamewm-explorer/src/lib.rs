@@ -1210,34 +1210,38 @@ pub fn copy_entry(from: &Path, to: &Path, cancel: &jobs::CancellationToken,
     sink: &mut impl jobs::TransferSink) -> io::Result<()> {
     jobs::copy_publish(from, to, false, cancel, sink)
 }
+/// `stem` + `middle` + `ext` as one raw name: non-UTF-8 bytes in `stem` or `ext` pass through unchanged.
+fn spliced_name(stem: &[u8], middle: &str, ext: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec([stem, middle.as_bytes(), ext].concat())
+}
 /// Keep-both target: `name (2)`, then `name (3)`, never the source name itself.
 #[must_use] pub fn destination_for(from: &Path, directory: &Path) -> PathBuf {
-    let name = from.file_name().unwrap_or_default().to_string_lossy();
-    let target = directory.join(name.as_ref());
+    use std::os::unix::ffi::OsStrExt;
+    let name = from.file_name().unwrap_or_default();
+    let target = directory.join(name);
     if fs::symlink_metadata(&target).is_err() { return target; }
     for index in 2..=10_000 {
-        let target = directory.join(format!("{name} ({index})"));
+        let target = directory.join(spliced_name(name.as_bytes(), &format!(" ({index})"), &[]));
         if fs::symlink_metadata(&target).is_err() { return target; }
     }
-    directory.join(format!("{name} (overflow)"))
+    directory.join(spliced_name(name.as_bytes(), " (overflow)", &[]))
 }
 /// Duplicate target: `name (copy).ext`, then `name (copy 2).ext`, never the source name itself.
 #[must_use] pub fn duplicate_destination(from: &Path, directory: &Path) -> PathBuf {
-    let name = from.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    use std::os::unix::ffi::OsStrExt;
+    let name = from.file_name().unwrap_or_default();
     let (stem, ext) = match from.extension() {
-        Some(ext) if from.is_file() => {
-            let stem = from.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            (stem, format!(".{}", ext.to_string_lossy()))
-        }
-        _ => (name, String::new()),
+        Some(ext) if from.is_file() => (from.file_stem().unwrap_or_default().as_bytes(), [&b"."[..], ext.as_bytes()].concat()),
+        _ => (name.as_bytes(), Vec::new()),
     };
-    let first = directory.join(format!("{stem} (copy){ext}"));
+    let first = directory.join(spliced_name(stem, " (copy)", &ext));
     if fs::symlink_metadata(&first).is_err() { return first; }
     for index in 2..=10_000 {
-        let target = directory.join(format!("{stem} (copy {index}){ext}"));
+        let target = directory.join(spliced_name(stem, &format!(" (copy {index})"), &ext));
         if fs::symlink_metadata(&target).is_err() { return target; }
     }
-    directory.join(format!("{stem} (copy overflow){ext}"))
+    directory.join(spliced_name(stem, " (copy overflow)", &ext))
 }
 /// Summary of a batch operation; errors remain visible even when other items succeed.
 #[derive(Debug,Default,PartialEq,Eq)]

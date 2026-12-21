@@ -335,14 +335,13 @@ impl ExplorerApp {
         let on_screen = {
             let current = self.model.tab();
             if directory.as_path() == current.path() && !current.loading && !has_hidden {
-                let existing: HashSet<&str> = current
+                // Keyed by the exact OS name (from the path), not the lossy display `name`.
+                let existing: HashSet<&std::ffi::OsStr> = current
                     .entries
                     .iter()
-                    .map(|entry| entry.name.as_str())
+                    .filter_map(|entry| entry.path.file_name())
                     .collect();
-                Some(count_clashes(&sources, |n| {
-                    existing.contains(n.to_string_lossy().as_ref())
-                }))
+                Some(count_clashes(&sources, |n| existing.contains(n)))
             } else {
                 None
             }
