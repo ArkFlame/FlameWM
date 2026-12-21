@@ -217,6 +217,7 @@ impl DmabufExport {
         let token = export.book.lease(locked).map_err(|error| match error {
             LeaseError::Locked => "session is locked".to_owned(),
             LeaseError::NoFrame => format!("no frame published for {name}"),
+            LeaseError::NoSlot => format!("every lease slot for {name} is held"),
         })?;
         let lent = match export.slots.get(token.slot()).and_then(Option::as_ref) {
             Some((buffer, _)) => buffer

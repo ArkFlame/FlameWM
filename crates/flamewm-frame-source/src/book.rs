@@ -58,7 +58,14 @@ pub enum LeaseError {
     Locked,
     /// Nothing has been published since the last invalidation.
     NoFrame,
+    /// The book already holds [`MAX_LIVE_LEASES`] live leases: a consumer is not releasing, and
+    /// the ring must not grow without bound.
+    NoSlot,
 }
+
+/// Upper bound on live leases per book. A healthy consumer holds a handful; past this the
+/// producer is told there is no slot instead of the live list growing forever.
+pub const MAX_LIVE_LEASES: usize = 64;
 
 /// Proof of one live lease on a slot. Opaque: the fields are private, so only [`SlotBook::lease`]
 /// mints one. Ids come from a process-wide counter and are never reused, so a token matches at
@@ -144,6 +151,9 @@ impl SlotBook {
             return Err(LeaseError::Locked);
         }
         let slot = self.current.ok_or(LeaseError::NoFrame)?;
+        if self.live.len() >= MAX_LIVE_LEASES {
+            return Err(LeaseError::NoSlot);
+        }
         let token = LeaseToken {
             slot,
             id: NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed),
@@ -221,6 +231,20 @@ mod tests {
         assert_eq!(book.publish(0, &[], false), Err(PublishError::Busy));
         assert!(book.release(token));
         assert!(book.publish(0, &[], false).is_ok());
+    }
+
+    #[test]
+    fn lease_is_capped_when_consumers_never_release() {
+        let mut book = SlotBook::new(2);
+        book.publish(0, &[], false).unwrap();
+        let mut tokens = Vec::new();
+        for _ in 0..MAX_LIVE_LEASES {
+            tokens.push(book.lease(false).unwrap());
+        }
+        assert_eq!(book.lease(false), Err(LeaseError::NoSlot));
+        assert_eq!(book.leases(0), MAX_LIVE_LEASES as u32);
+        assert!(book.release(tokens.pop().unwrap()));
+        assert!(book.lease(false).is_ok());
     }
 
     #[test]
