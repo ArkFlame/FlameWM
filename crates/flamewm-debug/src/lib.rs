@@ -205,7 +205,7 @@ fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
         let allowed = MAX_FILE_BYTES.saturating_sub(current_len + 1) as usize;
         owned = line
             .char_indices()
-            .take_while(|(i, _)| *i < allowed)
+            .take_while(|(i, c)| i + c.len_utf8() <= allowed)
             .map(|(_, c)| c)
             .collect::<String>();
         text = &owned;
@@ -269,6 +269,24 @@ mod tests {
     }
     use std::ffi::OsString;
     use std::fs;
+
+    /// A single over-long line is truncated on a char boundary so the file never exceeds the cap,
+    /// even when a multi-byte character straddles the limit.
+    #[test]
+    fn write_line_truncation_never_exceeds_the_cap() {
+        let dir = std::env::temp_dir().join(format!("flamewm-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("wm.log");
+        let mut state = super::State::new();
+        let line = "é".repeat(super::MAX_FILE_BYTES as usize);
+        super::write_line(&path, &line, &mut state);
+        let size = fs::metadata(&path).expect("log exists").len();
+        // Text is at most MAX-2 bytes (+ newline), then the CAP marker line (41 bytes + newline).
+        assert!(size <= super::MAX_FILE_BYTES + 41, "size {size}");
+        assert!(state.capped);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
 
     #[test]
     fn debug_dir_and_init_lifecycle() {
