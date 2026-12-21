@@ -1044,10 +1044,15 @@ impl XdgShellHandler for State {
         let frame = crate::transient::center_over_parent(
             as_api(parent.frame()),
             child.rect.w,
-            child.rect.h + band,
+            child.rect.h.saturating_add(band),
             as_api(work),
         );
-        let rect = crate::model::Rect::new(frame.x, frame.y + band, child.rect.w, child.rect.h);
+        let rect = crate::model::Rect::new(
+            frame.x,
+            frame.y.saturating_add(band),
+            child.rect.w,
+            child.rect.h,
+        );
         self.model.set_rect(child_id, rect);
         // Inherit the parent's workspace and output, not the pointer's; the default mode stays
         // `Normal`, so the dialog is floating. Focus raises it above the parent.
