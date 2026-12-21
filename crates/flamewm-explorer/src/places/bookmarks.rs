@@ -149,6 +149,18 @@ pub fn save_bookmarks(file: &Path, items: &[Bookmark]) -> io::Result<()> {
     // Entries this sidebar does not show (`sftp://`, `smb://`, ... added by other GTK apps) are kept
     // verbatim after ours, so editing the visible list never deletes them.
     let foreign: String = match flamewm_api::safe_config::read_text(file) {
+        // Load keeps only MAX_BOOKMARKS of these lines, so rewriting a longer list would drop the rest.
+        Ok(text)
+            if text
+                .lines()
+                .filter(|line| line.trim_start().starts_with("file://"))
+                .count()
+                > MAX_BOOKMARKS =>
+        {
+            return Err(io::Error::other(
+                "bookmarks not rewritten: the file holds more entries than the sidebar keeps",
+            ));
+        }
         Ok(text) => text
             .lines()
             .filter(|line| {
@@ -179,4 +191,24 @@ pub fn save_bookmarks(file: &Path, items: &[Bookmark]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_refuses_to_drop_file_entries_beyond_the_sidebar_cap() {
+        let dir = std::env::temp_dir().join(format!("flamewm-bookmarks-cap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bookmarks");
+        let text: String = (0..=MAX_BOOKMARKS)
+            .map(|i| format!("file:///tmp/b{i}\n"))
+            .collect();
+        fs::write(&file, &text).unwrap();
+        let items = load_bookmarks(&file);
+        assert!(save_bookmarks(&file, &items).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
