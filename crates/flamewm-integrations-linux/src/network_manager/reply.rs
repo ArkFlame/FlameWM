@@ -1392,7 +1392,13 @@ impl NetworkManagerProvider {
                 secret_key,
                 reply,
             } => {
-                self.cancel_secret_context()?;
+                // A failed cancel of the previous context must not drop this reply: log it and
+                // continue, so the new request is still stored or answered below.
+                if let Err(error) = self.cancel_secret_context() {
+                    eprintln!(
+                        "flamewm-integrations-linux: NetworkManager previous secret request cancel failed: {error}"
+                    );
+                }
                 if secret_key.is_empty() {
                     eprintln!(
                         "flamewm-integrations-linux: NetworkManager secret request for {setting_name} had no secret hints; cancelled"

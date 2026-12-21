@@ -556,6 +556,9 @@ impl NetworkManagerProvider {
             now.saturating_duration_since(context.sent_at) >= PENDING_TIMEOUT
         }) {
             self.cancel_secret_context()?;
+            // The agent request is gone, so a saved-profile prompt it opened can no longer
+            // be submitted; a new-network prompt is user-opened and stays.
+            self.clear_saved_prompt();
         }
         let expired: Vec<u32> = self
             .pending_sent_at
