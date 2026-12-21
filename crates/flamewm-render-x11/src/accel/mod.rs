@@ -767,6 +767,9 @@ mod tests {
             assert!(weights.len() <= 33);
             assert!(weights.windows(2).all(|pair| pair[0] >= pair[1]));
         }
+        // An infinite radius must not overflow the tap count (regression: `as usize + 1`).
+        let infinite = gles::gaussian_weights(f32::INFINITY);
+        assert!(!infinite.is_empty() && infinite.len() <= 33);
         assert_eq!(gles::downscale_factor(3.0), 1);
         assert_eq!(gles::downscale_factor(6.0), 2);
         assert_eq!(gles::downscale_factor(12.0), 4);
