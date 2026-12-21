@@ -109,7 +109,7 @@ pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> Flame
     command
         .args(&argv[1..])
         .args(&options.extra_args)
-        .args(options.uris.iter().map(|uri| guard_uri_arg(uri)));
+        .args(options.uris.iter().map(|uri| guard_uri_arg(uri).into_owned()));
     let icon = std::path::Path::new(program)
         .file_name()
         .and_then(|value| value.to_str())
