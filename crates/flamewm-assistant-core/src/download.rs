@@ -1211,7 +1211,9 @@ mod tests {
         drop(file);
         match extract_zstd_tar(&archive, &dir.join("out")) {
             Err(AssistantError::Io(message)) => {
-                assert!(message.contains("--zstd failed"), "{message}");
+                // The corrupt archive is refused by the pre-extraction listing (a0fdbb3d6 /
+                // 7e69bf736), so the tar failure surfaces as a listing failure.
+                assert!(message.contains("listing failed"), "{message}");
             }
             Err(AssistantError::NotConfigured(_)) => eprintln!("skipping: tar not installed"),
             other => panic!("unexpected: {other:?}"),
