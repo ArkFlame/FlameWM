@@ -278,17 +278,34 @@ impl RuntimeDocument {
         self.set_foreground_color(id, ColorValue::Variable(index))
     }
 
+    /// Clears the foreground of `id` and of its direct text children: `set_foreground_color`
+    /// mirrors the colour onto those children, so a clear that left them behind would keep the
+    /// old tint on the glyphs.
     pub fn clear_foreground_color(&mut self, id: &str) -> Result<(), String> {
         let index = self.require_node(id)?;
-        let changed = self
-            .style_overrides
-            .get_mut(&index)
-            .is_some_and(|style| style.color.take().is_some());
-        self.prune_style_override(index);
+        let mut changed = self.take_color_override(index);
+        let mut child = self.document.nodes[index as usize].first_child;
+        while let Some(current) = child {
+            let node = &self.document.nodes[current as usize];
+            child = node.next_sibling;
+            if node.kind == NodeKind::Text {
+                changed |= self.take_color_override(current);
+            }
+        }
         if changed {
             self.touch_text_paint(index);
         }
         Ok(())
+    }
+
+    /// Removes the colour override of one node and drops its entry when it becomes empty.
+    fn take_color_override(&mut self, index: u32) -> bool {
+        let taken = self
+            .style_overrides
+            .get_mut(&index)
+            .is_some_and(|style| style.color.take().is_some());
+        self.prune_style_override(index);
+        taken
     }
 
     pub fn set_overflow(&mut self, id: &str, x: Overflow, y: Overflow) -> Result<(), String> {
