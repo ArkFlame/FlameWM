@@ -194,7 +194,7 @@ use crate::chrome;
 use crate::classifier::{WindowKind, classify};
 use crate::client::ManagedClient;
 use crate::decoration::policy::{
-    Decoration, DecorationHints, decoration_with_history, gtk_frame_extents, motif_decorations_field,
+    Decoration, DecorationHints, decoration_policy, gtk_frame_extents, motif_decorations_field,
 };
 use crate::event_pump::WmEventPump;
 use crate::frame::controller::{ControllerState, FrameEffect, FrameEvent};

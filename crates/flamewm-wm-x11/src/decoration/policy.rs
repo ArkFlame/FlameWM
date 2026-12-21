@@ -5,8 +5,10 @@
 //! 1. override-redirect, or a menu/tooltip/desktop/dock kind: no Flame frame.
 //! 2. `_MOTIF_WM_HINTS` with the decorations flag and `decorations == 0`: no
 //!    Flame frame (the client asked for no decoration at all).
-//! 3. `_GTK_FRAME_EXTENTS` with a nonzero edge: the client draws its own frame
-//!    (GTK3/4 CSD). Flame adds no titlebar, border or resize handles.
+//! 3. `_GTK_FRAME_EXTENTS` present, even all-zero: the client draws its own
+//!    frame (GTK3/4 CSD; GTK zeroes it on maximize/tile). Flame adds no
+//!    titlebar, border or resize handles. Presence is the signal, as in xfwm4
+//!    `client.c:4402-4413`.
 //! 4. Anything else keeps the Flame server frame.
 //!
 //! `WM_CLASS` is never consulted: a per-application list would be a hack, and
@@ -161,6 +163,12 @@ pub fn gtk_frame_extents(values: &[u32]) -> Option<[u32; 4]> {
 /// window kinds (menu/tooltip/desktop/dock), then explicit Motif no-decor,
 /// then GTK CSD extents, else server frame.
 ///
+/// Presence of `_GTK_FRAME_EXTENTS` is the CSD signal, even when all-zero:
+/// GTK keeps the property and zeroes its shadow on maximize/tile, so a
+/// zero-valued property must not flip the window back to a server frame
+/// (xfwm4 `client.c:4402-4413`). A window that never set the property keeps
+/// the server frame.
+///
 /// Motif title-only (`MWM_DECOR_TITLE` without `MWM_DECOR_ALL`/border) keeps
 /// the server titlebar and therefore maps to `Server`. A Motif
 /// `decorations` value of zero with the flag set is the only Motif case that
@@ -177,36 +185,10 @@ pub fn decoration_policy(hints: &DecorationHints) -> Decoration {
     {
         return Decoration::None;
     }
-    if hints
-        .gtk_frame_extents
-        .is_some_and(|extents| extents.iter().any(|edge| *edge != 0))
-    {
+    if hints.gtk_frame_extents.is_some() {
         return Decoration::ClientSide;
     }
     Decoration::Server
-}
-
-/// [`decoration_policy`] with per-client hysteresis for GTK CSD.
-///
-/// GTK drops its shadow extents to all-zero when a CSD window maximizes or
-/// tiles, while the property itself stays set. A window already classified
-/// `ClientSide` therefore stays `ClientSide` while `_GTK_FRAME_EXTENTS` is
-/// present, even all-zero. Presence of the property is the CSD signal, as in
-/// xfwm4 `client.c:4402-4413`. A never-seen window with zero extents, or a
-/// removed property, resolves to `Server`.
-#[must_use]
-pub fn decoration_with_history(
-    hints: &DecorationHints,
-    previous: Option<Decoration>,
-) -> Decoration {
-    let decoration = decoration_policy(hints);
-    if decoration == Decoration::Server
-        && previous == Some(Decoration::ClientSide)
-        && hints.gtk_frame_extents.is_some()
-    {
-        return Decoration::ClientSide;
-    }
-    decoration
 }
 
 #[cfg(test)]
@@ -270,51 +252,30 @@ mod csd_tests {
     }
 
     #[test]
-    fn gtk_frame_extents_all_zero_stays_server() {
-        // Negative control: a never-seen window with zero extents is not CSD.
-        // Hysteresis for an already-ClientSide window lives in
-        // `decoration_with_history`, precedent xfwm4 client.c:4402.
+    fn gtk_frame_extents_all_zero_is_client_side() {
+        // GTK zeroes the shadow on maximize/tile but keeps the property: CSD.
+        // Precedent: xfwm4 client.c:4402-4413 (property presence = CSD).
         let mut h = hints(WindowKind::Normal);
         h.gtk_frame_extents = gtk_frame_extents(&[0, 0, 0, 0]);
-        assert_eq!(decoration_policy(&h), Decoration::Server);
-        assert_eq!(decoration_with_history(&h, None), Decoration::Server);
+        assert_eq!(decoration_policy(&h), Decoration::ClientSide);
+    }
+
+    #[test]
+    fn gtk_property_absent_stays_server() {
+        // Negative control: a window that never set the property keeps its frame.
         assert_eq!(
-            decoration_with_history(&h, Some(Decoration::Server)),
+            decoration_policy(&hints(WindowKind::Normal)),
             Decoration::Server
         );
     }
 
     #[test]
-    fn gtk_zero_extents_previously_client_side_stays_client_side() {
-        // GTK keeps the property but zeroes its shadow on maximize: no titlebar.
-        // Precedent: xfwm4 client.c:4402 (property presence = CSD).
-        let mut h = hints(WindowKind::Normal);
-        h.gtk_frame_extents = gtk_frame_extents(&[0, 0, 0, 0]);
-        assert_eq!(
-            decoration_with_history(&h, Some(Decoration::ClientSide)),
-            Decoration::ClientSide
-        );
-    }
-
-    #[test]
-    fn gtk_property_removed_returns_to_server() {
-        let h = hints(WindowKind::Normal);
-        assert_eq!(
-            decoration_with_history(&h, Some(Decoration::ClientSide)),
-            Decoration::Server
-        );
-    }
-
-    #[test]
-    fn history_never_overrides_no_frame_kinds() {
-        // Hysteresis only lifts Server; None (menus, motif zero) is untouched.
+    fn motif_zero_beats_gtk_zero_extents() {
+        // Explicit Motif no-decoration still removes the frame.
         let mut h = hints(WindowKind::Normal);
         h.motif_decorations = Some(0);
         h.gtk_frame_extents = gtk_frame_extents(&[0, 0, 0, 0]);
-        assert_eq!(
-            decoration_with_history(&h, Some(Decoration::ClientSide)),
-            Decoration::None
-        );
+        assert_eq!(decoration_policy(&h), Decoration::None);
     }
 
     #[test]
@@ -358,9 +319,9 @@ mod csd_tests {
                 Decoration::ClientSide,
             ),
             (
-                "gtk csd extents all zero: no CSD signal, server frame",
+                "gtk csd extents all zero (maximized CSD): property presence is client-side",
                 gtk_hints([0, 0, 0, 0]),
-                Decoration::Server,
+                Decoration::ClientSide,
             ),
             (
                 "gtk csd extents plus motif decorations=0: motif wins",
