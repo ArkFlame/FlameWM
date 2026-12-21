@@ -90,14 +90,32 @@ pub enum Conflict {
     Cancel,
 }
 
-/// Reversible operations recorded after success.
+/// Identity of the entry an undo entry acts on, taken right after the operation
+/// published it. Undo and redo refuse to act when the path now holds another object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId { dev: u64, ino: u64, len: u64, mtime: i64, dir: bool }
+
+impl FileId {
+    /// Identity of the entry at `path` without following symlinks; `None` when its metadata is unreadable.
+    #[must_use] pub fn of(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some(Self { dev: meta.dev(), ino: meta.ino(), len: meta.len(), mtime: meta.mtime(), dir: meta.is_dir() })
+    }
+    /// Directories compare by device and inode only: their mtime changes with their contents.
+    fn is_same_as(&self, now: &Self) -> bool {
+        self.dev == now.dev && self.ino == now.ino && (self.dir || (self.len == now.len && self.mtime == now.mtime))
+    }
+}
+
+/// Reversible operations recorded after success. `id` is the identity of the object at `to`
+/// (or `original` for a trashed item) and is `None` when metadata could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Undo {
-    Moved { from: PathBuf, to: PathBuf },
+    Moved { from: PathBuf, to: PathBuf, id: Option<FileId> },
     Created { path: PathBuf },
-    Trashed { original: PathBuf, stored: PathBuf, info: PathBuf },
+    Trashed { original: PathBuf, stored: PathBuf, info: PathBuf, id: Option<FileId> },
     /// A copy: undo trashes `to`; redo copies `from` to `to` again.
-    Copied { from: PathBuf, to: PathBuf },
+    Copied { from: PathBuf, to: PathBuf, id: Option<FileId> },
 }
 
 /// Bounded undo and redo stacks. A new operation clears redo; undo and redo move entries between the stacks.
@@ -152,42 +170,62 @@ pub fn record(entries: impl IntoIterator<Item = Undo>) {
 
 /// Reverse one journal entry. Every reversal refuses to overwrite.
 pub fn undo(entry: &Undo) -> io::Result<()> {
-    undo_with(entry, &mut |_| Err(io::Error::other("no Trash available")))
+    undo_with(entry, &mut |_| Err(io::Error::other("no Trash available"))).map(drop)
+}
+
+/// Refuses to act on `path` when it no longer holds the object recorded as `recorded`.
+fn ensure_unchanged(path: &Path, recorded: Option<FileId>) -> io::Result<()> {
+    let Some(recorded) = recorded else { return Ok(()) };
+    if FileId::of(path).is_some_and(|now| recorded.is_same_as(&now)) { return Ok(()); }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Err(io::Error::other(format!("{name} was changed or removed since the operation; left as it is")))
 }
 
 /// Reverse one journal entry. `trash` moves a path to the Trash and returns the restorable entry (used for copies).
-pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<()> {
+/// Returns the entry to keep on the redo stack, with the identity it now has.
+pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<Undo> {
     match entry {
-        Undo::Moved { from, to } => {
+        Undo::Moved { from, to, id } => {
+            ensure_unchanged(to, *id)?;
             // A merged move empties and removes its source folder; put the folder back first.
             if let Some(parent) = from.parent() { let _ = fs::create_dir_all(parent); }
             // An undo of a cross-device move needs the copy-then-remove path; move_publish
             // stays a plain no-replace rename unless the rename reports EXDEV.
-            move_publish(to, from, false, &CancellationToken::new(), &mut |_| {})
+            move_publish(to, from, false, &CancellationToken::new(), &mut |_| {})?;
+            Ok(Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(from) })
         }
-        Undo::Created { path } => fs::remove_dir(path),
-        Undo::Trashed { original, stored, info } => {
+        Undo::Created { path } => fs::remove_dir(path).map(|()| entry.clone()),
+        Undo::Trashed { original, stored, info, .. } => {
             // The original folder may be gone since the trash; put it back first.
             if let Some(parent) = original.parent() { let _ = fs::create_dir_all(parent); }
             rename_into(stored, original, false)?;
             let _ = fs::remove_file(info);
-            Ok(())
+            Ok(entry.clone())
         }
-        Undo::Copied { to, .. } => trash(to).map(drop),
+        Undo::Copied { to, id, .. } => {
+            ensure_unchanged(to, *id)?;
+            trash(to).map(|_| entry.clone())
+        }
     }
 }
 
 /// Re-applies an undone entry. Returns the entry to keep on the undo stack (a trashed item gets a new Trash record).
 pub fn redo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<Undo> {
     match entry {
-        Undo::Moved { from, to } => {
+        Undo::Moved { from, to, id } => {
+            ensure_unchanged(from, *id)?;
             // Same EXDEV fallback as undo: a redo may also cross devices.
-            move_publish(from, to, false, &CancellationToken::new(), &mut |_| {}).map(|()| entry.clone())
+            move_publish(from, to, false, &CancellationToken::new(), &mut |_| {})?;
+            Ok(Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(to) })
         }
         Undo::Created { path } => fs::create_dir(path).map(|()| entry.clone()),
-        Undo::Trashed { original, .. } => trash(original),
-        Undo::Copied { from, to } => {
-            copy_publish(from, to, false, &CancellationToken::new(), &mut |_| {}).map(|()| entry.clone())
+        Undo::Trashed { original, id, .. } => {
+            ensure_unchanged(original, *id)?;
+            trash(original)
+        }
+        Undo::Copied { from, to, .. } => {
+            copy_publish(from, to, false, &CancellationToken::new(), &mut |_| {})?;
+            Ok(Undo::Copied { from: from.clone(), to: to.clone(), id: FileId::of(to) })
         }
     }
 }
@@ -795,10 +833,11 @@ fn merge_entry(source: &Path, into: &Path, move_it: bool, conflict: Conflict,
     }
     // A Replace destroyed the entry that was at `dest`; undoing would only empty the destination.
     if !replace {
+        let id = FileId::of(&dest);
         report.undo.push(if move_it {
-            Undo::Moved { from: source.to_path_buf(), to: dest }
+            Undo::Moved { from: source.to_path_buf(), to: dest, id }
         } else {
-            Undo::Copied { from: source.to_path_buf(), to: dest }
+            Undo::Copied { from: source.to_path_buf(), to: dest, id }
         });
     }
     report.completed += 1;
@@ -881,10 +920,13 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
     }
     // A Replace destroyed the entry that was at `dest`, so reversing this step would only empty the
     // destination; a replaced transfer is not journaled.
-    let undo = (!replace).then(|| if move_it {
-        Undo::Moved { from: source.to_path_buf(), to: dest }
-    } else {
-        Undo::Copied { from: source.to_path_buf(), to: dest }
+    let undo = (!replace).then(|| {
+        let id = FileId::of(&dest);
+        if move_it {
+            Undo::Moved { from: source.to_path_buf(), to: dest, id }
+        } else {
+            Undo::Copied { from: source.to_path_buf(), to: dest, id }
+        }
     });
     Ok(Step::Done(undo))
 }
@@ -1287,12 +1329,13 @@ mod tests {
         let mut fake_trash = |path: &Path| -> io::Result<Undo> {
             let stored = trash_dir.join(path.file_name().unwrap());
             fs::rename(path, &stored)?;
-            Ok(Undo::Trashed { original: path.to_path_buf(), stored, info: trash_dir.join("info") })
+            let id = FileId::of(&stored);
+            Ok(Undo::Trashed { original: path.to_path_buf(), stored, info: trash_dir.join("info"), id })
         };
         let report = transfer_batch_with(std::slice::from_ref(&src), &dest_dir, false, Conflict::KeepBoth,
             &CancellationToken::new(), &mut |_| {});
         let copy = dest_dir.join("src.txt");
-        assert_eq!(report.undo, vec![Undo::Copied { from: src.clone(), to: copy.clone() }]);
+        assert_eq!(report.undo, vec![Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) }]);
 
         let mut journal = Journal::default();
         journal.record(report.undo.clone());
@@ -1305,7 +1348,8 @@ mod tests {
         let entry = journal.take_redo().unwrap();
         let next = redo_with(&entry, &mut fake_trash).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"data");
-        assert_eq!(next, entry);
+        // The redo copy is a new object, so the entry carries its fresh identity.
+        assert_eq!(next, Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) });
         journal.push_undo(next);
         assert_eq!(journal.len(), 1);
         assert!(journal.take_redo().is_none());
@@ -1315,7 +1359,7 @@ mod tests {
         assert!(journal.take_redo().is_none());
         journal.record((0..MAX_UNDO + 10).map(|n| Undo::Created { path: scratch.path().join(n.to_string()) }));
         assert_eq!(journal.len(), MAX_UNDO);
-        assert_eq!(describe(&Undo::Copied { from: src, to: copy }), "copy src.txt");
+        assert_eq!(describe(&Undo::Copied { from: src, to: copy, id: None }), "copy src.txt");
     }
 
     #[test]
@@ -1341,10 +1385,46 @@ mod tests {
         fs::create_dir_all(info.parent().unwrap()).unwrap();
         fs::write(&stored, b"t").unwrap();
         fs::write(&info, b"[Trash Info]").unwrap();
-        undo(&Undo::Trashed { original: original.clone(), stored: stored.clone(), info: info.clone() }).unwrap();
+        undo(&Undo::Trashed { original: original.clone(), stored: stored.clone(), info: info.clone(), id: None }).unwrap();
         assert_eq!(fs::read(&original).unwrap(), b"t");
         assert!(!stored.exists());
         assert!(!info.exists());
+    }
+
+    #[test]
+    fn undo_refuses_when_the_recorded_object_was_replaced() {
+        let scratch = Scratch::new("idmismatch");
+        let from = scratch.path().join("a.txt");
+        let to = scratch.path().join("b.txt");
+        let other = scratch.path().join("other.txt");
+        fs::write(&from, b"first").unwrap();
+        fs::rename(&from, &to).unwrap();
+        let entry = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&to) };
+        // Another program puts a different file at the recorded path.
+        fs::write(&other, b"replacement, longer").unwrap();
+        fs::rename(&other, &to).unwrap();
+        let mut no_trash = |_: &Path| -> io::Result<Undo> { Err(io::Error::other("no trash in test")) };
+        assert!(undo_with(&entry, &mut no_trash).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"replacement, longer");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn undo_proceeds_on_matching_identity_and_redo_keeps_tracking_it() {
+        let scratch = Scratch::new("idmatch");
+        let from = scratch.path().join("a.txt");
+        let to = scratch.path().join("b.txt");
+        fs::write(&from, b"data").unwrap();
+        fs::rename(&from, &to).unwrap();
+        let entry = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&to) };
+        let mut no_trash = |_: &Path| -> io::Result<Undo> { Err(io::Error::other("no trash in test")) };
+        let undone = undo_with(&entry, &mut no_trash).unwrap();
+        assert_eq!(fs::read(&from).unwrap(), b"data");
+        assert!(!to.exists());
+        assert_eq!(undone, Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&from) });
+        let redone = redo_with(&undone, &mut no_trash).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"data");
+        assert_eq!(redone, Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&to) });
     }
 
     #[test]

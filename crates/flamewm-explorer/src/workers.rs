@@ -522,10 +522,14 @@ pub(crate) fn trash_one(path: &Path) -> std::io::Result<Undo> {
         }
     };
     Trash::move_to_trash(path, &home, &data, uid)
-        .map(|item| Undo::Trashed {
-            original: item.original,
-            stored: item.stored,
-            info: item.info,
+        .map(|item| {
+            let id = jobs::FileId::of(&item.stored);
+            Undo::Trashed {
+                original: item.original,
+                stored: item.stored,
+                info: item.info,
+                id,
+            }
         })
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
@@ -542,9 +546,9 @@ pub(crate) fn history_step(
             return Err("Nothing to undo".to_owned());
         };
         match jobs::undo_with(&entry, trash) {
-            Ok(()) => {
+            Ok(next) => {
                 let text = format!("Undid: {}", jobs::describe(&entry));
-                journal.push_redo(entry);
+                journal.push_redo(next);
                 Ok(text)
             }
             Err(error) => {
@@ -770,6 +774,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                     jobs::record([Undo::Moved {
                         from: from.clone(),
                         to: to.clone(),
+                        id: jobs::FileId::of(&to),
                     }]);
                 }
                 send_wake(
