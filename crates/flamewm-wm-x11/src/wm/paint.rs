@@ -537,13 +537,9 @@ impl<C: Connection> Wm<'_, C> {
         if self.outline_overlays.contains_key(&client) {
             return Some(spec);
         }
-        let Some(state) = self.clients.get(&client) else {
-            return None;
-        };
+        let state = self.clients.get(&client)?;
         let (frame, outer) = (state.frame, state.outer);
-        let Some(renderer) = self.renderer.as_ref() else {
-            return None;
-        };
+        let renderer = self.renderer.as_ref()?;
         let opened = renderer.borrow().open_outline_overlay(
             u64::from(frame),
             (0, 0),

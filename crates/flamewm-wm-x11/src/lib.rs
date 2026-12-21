@@ -310,22 +310,19 @@ impl X11Desktop {
         // geometry and bindings are keyed by it. Steady state only compares.
         let identity_changed = {
             let mut classes = self.window_classes.borrow_mut();
-            match classes.get_mut(&window) {
-                Some((instance, class)) => {
-                    if instance.as_str() == wm_instance && class.as_str() == wm_class {
-                        false
-                    } else {
-                        instance.clear();
-                        instance.push_str(wm_instance);
-                        class.clear();
-                        class.push_str(wm_class);
-                        true
-                    }
-                }
-                None => {
-                    classes.insert(window, (wm_instance.to_owned(), wm_class.to_owned()));
+            if let Some((instance, class)) = classes.get_mut(&window) {
+                if instance.as_str() == wm_instance && class.as_str() == wm_class {
                     false
+                } else {
+                    instance.clear();
+                    instance.push_str(wm_instance);
+                    class.clear();
+                    class.push_str(wm_class);
+                    true
                 }
+            } else {
+                classes.insert(window, (wm_instance.to_owned(), wm_class.to_owned()));
+                false
             }
         };
         if identity_changed {

@@ -1046,10 +1046,11 @@ impl<C: Connection> Wm<'_, C> {
         // Closing the focused window hands focus to the most recently used normal window that is
         // still visible here, as `focus_monitor` does; otherwise input would stay on the root
         // until the next click. Hover-focus modes are unaffected: this only runs on a close.
-        if was_active && let Some(next) = self.next_focus_candidate(window) {
-            if let Err(error) = self.focus(next) {
-                first_error.get_or_insert(error);
-            }
+        if was_active
+            && let Some(next) = self.next_focus_candidate(window)
+            && let Err(error) = self.focus(next)
+        {
+            first_error.get_or_insert(error);
         }
         first_error.map_or(Ok(()), Err)
     }
