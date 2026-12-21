@@ -271,7 +271,7 @@ fn start_count_rows_and_slots_agree_across_categories_and_queries() {
     let categories = [
         StartCategory::All,
         StartCategory::Favorites,
-        StartCategory::Accessories,
+        StartCategory::Utilities,
         StartCategory::Games,
         StartCategory::System,
         StartCategory::Power,
