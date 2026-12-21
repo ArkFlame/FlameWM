@@ -175,9 +175,9 @@ impl DesktopModel {
                     cell,
                 }
             };
-            let cell = grids
-                .get(&position.output)
-                .map_or(position.cell, |grid| grid.clamp_cell(position.cell));
+            // Already in the grid, or the first-free overflow cell past it. Clamping again here
+            // would fold an overflow entry onto the occupied last column.
+            let cell = position.cell;
             // Rewrite the stored position only when it differs: an unchanged listing then costs no
             // path clone and no map node churn.
             let stored = StoredPosition {
@@ -365,6 +365,27 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(zed_cell, zed);
         assert_ne!(alpha_cell, zed);
+    }
+
+    #[test]
+    fn rescan_overflow_entry_past_full_grid_keeps_its_own_cell() {
+        let root = unique_test_root("flamewm-model-overflow-cell");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+        // 192x96 work area at the 96 px cell: exactly two cells, so "c" overflows.
+        let grid = GridConfig::compute(flamewm_api::Rect::new(0, 0, 192, 96), 100);
+        assert_eq!((grid.columns, grid.rows), (2, 1));
+        let output = OutputId::new("default");
+        let mut model = DesktopModel::default();
+        model.rescan(&root, &output, grid).unwrap();
+        let mut cells: Vec<Cell> = model.items().map(|item| item.cell).collect();
+        let _ = fs::remove_dir_all(&root);
+        cells.sort();
+        cells.dedup();
+        assert_eq!(cells.len(), 3, "overflow entry must not share a cell");
     }
 
     #[test]
