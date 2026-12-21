@@ -180,20 +180,43 @@ impl State {
         let primary_name = self.primary_name.clone();
         for layer in layers {
             layer_map_for_output(out).unmap_layer(&layer);
-            let _ = layer_map_for_output(&primary).map_layer(&layer);
+            // A refused map leaves the layer in no map: its tag still moves to the primary, and the
+            // log names the surface so the lost panel is visible rather than silent.
+            if let Err(error) = layer_map_for_output(&primary).map_layer(&layer) {
+                eprintln!(
+                    "flamewm-wayland: layer surface {} left unmapped after {name} was removed: {error}",
+                    layer.namespace()
+                );
+            }
             self.set_surface_output(layer.wl_surface(), primary_name.clone());
         }
         // Windows homed on the removed output move onto the primary work area, keeping their offset
         // from the removed output.
         let removed = self.output_rect_on(&name);
         let work = self.work_area();
-        let moved: Vec<_> = self
+        let mut moved: Vec<WindowId> = self
             .toplevels
             .iter()
             .filter(|(_, top)| self.output_name_of(top.wl_surface()) == name)
-            .map(|(id, top)| (*id, top.wl_surface().clone()))
+            .map(|(id, _)| *id)
             .collect();
-        for (id, _) in &moved {
+        // X11 windows are placed by geometry and carry no output tag (`output_name_of` reads them as
+        // primary), so the toplevel filter never sees them: one whose centre sits on the removed
+        // output is left and moved like a toplevel.
+        for (id, window) in &self.x11 {
+            let Some(rect) = self.model.get(*id).map(|w| w.rect) else {
+                continue;
+            };
+            let centre_x = f64::from(rect.x) + f64::from(rect.w) / 2.0;
+            let centre_y = f64::from(rect.y) + f64::from(rect.h) / 2.0;
+            if removed.contains(centre_x, centre_y) {
+                if let Some(surface) = window.wl_surface() {
+                    out.leave(&surface);
+                }
+                moved.push(*id);
+            }
+        }
+        for id in &moved {
             // A maximized or snapped window must take the surviving work area's size, not keep the
             // removed output's (migrate_rect preserves w and h and would overflow a smaller primary).
             let placed = self.model.get(*id).map(|w| (w.mode, w.rect));
