@@ -18,12 +18,14 @@ const BEARER: &str = "flamewm-assistant";
 const PROBE_LIMIT: Duration = Duration::from_millis(300);
 
 /// True for an `http://` loopback base. The host must end at `:`, `/` or the string end, so
-/// `http://localhost.example` is refused.
+/// `http://localhost.example` is refused. The authority (up to the first `/`) must not hold `@`,
+/// so `http://localhost:80@evil.example/` (host `evil.example`) is refused.
 pub(crate) fn is_loopback_base(value: &str) -> bool {
     ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
-        value
-            .strip_prefix(host)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+        value.strip_prefix(host).is_some_and(|rest| {
+            let authority_ok = !rest.split('/').next().unwrap_or_default().contains('@');
+            (rest.is_empty() || rest.starts_with([':', '/'])) && authority_ok
+        })
     })
 }
 
@@ -137,6 +139,10 @@ mod tests {
     fn loopback_hook_refuses_hosts_that_only_start_with_loopback() {
         assert!(is_loopback_base("http://127.0.0.1:8645/v1"));
         assert!(is_loopback_base("http://localhost/v1"));
+        assert!(is_loopback_base("http://127.0.0.1:8645/v1"));
+        assert!(is_loopback_base("http://localhost"));
+        assert!(!is_loopback_base("http://localhost:80@evil.example"));
+        assert!(!is_loopback_base("http://127.0.0.1@evil"));
         assert!(!is_loopback_base("http://127.0.0.1.evil.example/v1"));
         assert!(!is_loopback_base("http://localhost.evil.example/v1"));
         assert!(!is_loopback_base("https://127.0.0.1/v1"));

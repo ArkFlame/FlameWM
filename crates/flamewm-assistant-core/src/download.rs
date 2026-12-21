@@ -73,6 +73,7 @@ impl Fetcher for CurlFetcher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => AssistantError::NotConfigured(
@@ -80,47 +81,76 @@ impl Fetcher for CurlFetcher {
                 ),
                 _ => AssistantError::Io(format!("curl: {error}")),
             })?;
-        let mut stderr = child.stderr.take();
-        // Report only when the byte count moved (the first poll always reports), so a stalled transfer
-        // does not wake the consumer ten times a second.
-        let mut last_reported = u64::MAX;
-        // The size is a file stat, not an event: poll while the transfer makes
-        // progress, then widen the interval to a coarse cap so a slow or stalled
-        // download costs a few wakes per second instead of ten. Cancel is still
-        // noticed within one cap.
-        let mut pause = Duration::from_millis(100);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let mut message = String::new();
-                if let Some(pipe) = stderr.as_mut() {
-                    let _ = pipe.read_to_string(&mut message);
-                }
-                let done = file_len(dest);
-                progress(done, expected);
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(AssistantError::Io(format!(
-                    "download failed ({status}): {}",
-                    message.trim()
-                )));
-            }
-            if cancel.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(AssistantError::Cancelled);
-            }
-            let len = file_len(dest);
-            if len != last_reported {
-                last_reported = len;
-                progress(len, expected);
-                pause = Duration::from_millis(100);
-            }
-            thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(400));
+        let stderr = child.stderr.take().map(drain_stderr);
+        let status = supervise(&mut child, dest, expected, progress, cancel)?;
+        let message = stderr.and_then(|pipe| pipe.join().ok()).unwrap_or_default();
+        let done = file_len(dest);
+        progress(done, expected);
+        if status.success() {
+            return Ok(());
         }
+        Err(AssistantError::Io(format!(
+            "download failed ({status}): {}",
+            message.trim()
+        )))
     }
 }
+
+/// Polls curl until it exits. Every path that leaves curl running (cancel, a failed wait) kills and
+/// reaps its process group first, so no curl outlives the call.
+fn supervise(
+    child: &mut std::process::Child,
+    dest: &Path,
+    expected: u64,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &CancelToken,
+) -> Result<std::process::ExitStatus, AssistantError> {
+    // Report only when the byte count moved (the first poll always reports), so a stalled transfer
+    // does not wake the consumer ten times a second.
+    let mut last_reported = u64::MAX;
+    // The size is a file stat, not an event: poll while the transfer makes
+    // progress, then widen the interval to a coarse cap so a slow or stalled
+    // download costs a few wakes per second instead of ten. Cancel is still
+    // noticed within one cap.
+    let mut pause = Duration::from_millis(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                kill_process_group(child);
+                return Err(AssistantError::Io(format!("wait for curl: {error}")));
+            }
+        }
+        if cancel.is_cancelled() {
+            kill_process_group(child);
+            return Err(AssistantError::Cancelled);
+        }
+        let len = file_len(dest);
+        if len != last_reported {
+            last_reported = len;
+            progress(len, expected);
+            pause = Duration::from_millis(100);
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(400));
+    }
+}
+
+/// Drains curl's stderr on a thread so a chatty curl cannot block on a full pipe. Only the first
+/// `STDERR_KEEP_BYTES` are kept for the error message.
+fn drain_stderr(pipe: std::process::ChildStderr) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut limited = pipe.take(STDERR_KEEP_BYTES);
+        let _ = limited.read_to_end(&mut kept);
+        let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+        String::from_utf8_lossy(&kept).into_owned()
+    })
+}
+
+/// Stderr bytes kept from a failed curl run.
+const STDERR_KEEP_BYTES: u64 = 4096;
 
 /// Hard ceiling on one transfer. Generous for multi-GB models, but a stalled server cannot hang the worker past it.
 const CURL_MAX_TIME_SECS: &str = "21600";

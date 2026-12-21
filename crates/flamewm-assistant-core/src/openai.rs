@@ -373,8 +373,10 @@ fn scheme_proto(url: &str) -> Result<&'static str, AssistantError> {
         return Ok("=https");
     }
     if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        if matches!(host, "127.0.0.1" | "localhost") {
+        // `@` in the authority means the real host follows it (`127.0.0.1:80@evil.example`).
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        if !authority.contains('@') && matches!(host, "127.0.0.1" | "localhost") {
             return Ok("=http");
         }
     }
@@ -630,6 +632,8 @@ mod tests {
         assert!(scheme_proto("http://localhost:9/v1").is_ok());
         assert!(scheme_proto("http://ai.arkflame.com/v1").is_err());
         assert!(scheme_proto("http://127.0.0.1.evil.test/v1").is_err());
+        assert!(scheme_proto("http://127.0.0.1:80@evil.test/v1").is_err());
+        assert!(scheme_proto("http://localhost@evil.test/v1").is_err());
     }
 
     #[test]
