@@ -2551,26 +2551,27 @@ fn render_into(
     let damage = if let Some(program) = &composite_program {
         // The composite pass repaints the full output with a fresh tracker, so the window tracker's
         // partial-repaint state is left intact for when the composite is off again.
-        // The tracker is kept across frames and rebuilt only when the output's mode size, scale or
+        // The tracker is kept across frames and rebuilt only when the drawn size, scale or
         // transform changes. draw_composite renders at age 0, so no damage state carries over.
         thread_local! {
             static COMPOSITE_TRACKER: RefCell<
                 Option<(dock_backdrop::TrackerKey, OutputDamageTracker)>,
             > = const { RefCell::new(None) };
         }
-        let mode = state
-            .output
-            .current_mode()
-            .map_or((0, 0), |m| (m.size.w, m.size.h));
+        // Keyed and sized by the drawn window size (the composite target), not the output mode.
         let key = dock_backdrop::tracker_key(
-            mode,
+            (size.w, size.h),
             state.output.current_scale().fractional_scale(),
             state.output.current_transform(),
         );
         let cached = COMPOSITE_TRACKER.with(|slot| slot.borrow_mut().take());
         let mut tracker = match cached {
             Some((tracked, tracker)) if tracked == key => tracker,
-            _ => OutputDamageTracker::from_output(&state.output),
+            _ => OutputDamageTracker::new(
+                size,
+                state.output.current_scale().fractional_scale(),
+                state.output.current_transform(),
+            ),
         };
         let drawn = crate::colour_pass::draw_composite(
             backend,
@@ -2724,12 +2725,17 @@ pub fn with_offscreen_pixels<R>(
         Some(entry) => (entry.texture, entry.tracker),
         None => (
             renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
-            OutputDamageTracker::from_output(output),
+            // Sized to the texture actually bound (not the output mode), so the whole target repaints.
+            OutputDamageTracker::new(
+                size,
+                output.current_scale().fractional_scale(),
+                output.current_transform(),
+            ),
         ),
     };
     {
         let mut target = renderer.bind(&mut texture)?;
-        // The tracker repaints only the mode rectangle; clear the rest so no stale pixels remain.
+        // Clear first: a cached tracker keyed by the same size always repaints the full target.
         crate::colour_pass::clear_target(renderer, &mut target, size)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }

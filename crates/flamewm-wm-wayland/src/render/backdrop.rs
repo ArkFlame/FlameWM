@@ -1648,7 +1648,12 @@ pub(crate) fn refresh_desktop_backdrop(
             Some((tracked, output, tracker)) if tracked == dims && output == state.output => {
                 tracker
             }
-            _ => OutputDamageTracker::from_output(&state.output),
+            // Sized to the bound texture (`size`), not the output mode, so the whole target repaints.
+            _ => OutputDamageTracker::new(
+                size,
+                state.output.current_scale().fractional_scale(),
+                state.output.current_transform(),
+            ),
         }
     });
     {
