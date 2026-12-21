@@ -643,16 +643,19 @@ fn downscale_rgba8_box(
 /// Badge raster when the exact size is not cached: the taskbar's larger raster of the same icon,
 /// box-downscaled to `side`. The large entry stays shared; only the small badge copy is new.
 fn shared_icon_downscaled(name: &str, side: u32) -> Option<IconRaster> {
-    [32u32, 48, 64].into_iter().filter(|&s| s > side).find_map(|s| {
-        let src = shared_icon_raster(name, s, s)?;
-        let pixels = downscale_rgba8_box(&src.pixels, src.width, src.height, side, side)?;
-        Some(IconRaster {
-            source: src.source,
-            width: side,
-            height: side,
-            pixels: std::sync::Arc::from(pixels),
+    [32u32, 48, 64]
+        .into_iter()
+        .filter(|&s| s > side)
+        .find_map(|s| {
+            let src = shared_icon_raster(name, s, s)?;
+            let pixels = downscale_rgba8_box(&src.pixels, src.width, src.height, side, side)?;
+            Some(IconRaster {
+                source: src.source,
+                width: side,
+                height: side,
+                pixels: std::sync::Arc::from(pixels),
+            })
         })
-    })
 }
 
 fn matches_icon_result(

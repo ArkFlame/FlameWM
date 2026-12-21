@@ -61,12 +61,7 @@ pub(crate) struct DockDrag {
 }
 
 /// Last projected dock state; an identical state skips the document write.
-pub(crate) type DockSync = (
-    dock::DockFrame,
-    (i32, i32, u32, u32),
-    Vec<String>,
-    bool,
-);
+pub(crate) type DockSync = (dock::DockFrame, (i32, i32, u32, u32), Vec<String>, bool);
 
 /// `(placed rect, reserved bar px, corner radius px)` last sent to the window system.
 type DockStrutKey = ((i32, i32, u32, u32), u32, u32);
@@ -369,8 +364,6 @@ fn dock_icon_node_id(index: usize) -> std::borrow::Cow<'static, str> {
         None => std::borrow::Cow::Owned(format!("dock-slot-{}-icon", index + 1)),
     }
 }
-
-
 
 /// Writes `aria-label` on `dock-slot-N` (1-based) for each slot label, in slot order.
 pub(crate) fn set_slot_labels(

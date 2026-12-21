@@ -34,7 +34,6 @@ pub(super) fn bus_retry_delay(attempt: u32) -> Duration {
         .min(BUS_RETRY_CAP)
 }
 
-
 pub(super) struct NotificationHost {
     provider: flamewm_integrations_linux::notifications::NotificationProvider,
     surface: SurfaceHandle,
@@ -144,7 +143,6 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
     was_active && !now_active && deferred
 }
 
-
 /// Append one diagnostics failure record when the notification daemon cannot start. Notifications
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
@@ -203,7 +201,6 @@ fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
         )),
     }
 }
-
 
 impl NotificationHost {
     pub(super) const fn dnd_enabled(&self) -> bool {

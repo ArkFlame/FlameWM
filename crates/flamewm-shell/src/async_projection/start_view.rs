@@ -747,7 +747,10 @@ fn project_app_window(
     // would panic in debug builds whenever no row has a layout box yet.
     let (first, last) = if row_height == 0 {
         // Still unmeasurable: list the rows at the clamped offset instead of an empty window.
-        (scroll_rows, (scroll_rows + START_APP_SLOT_COUNT).min(rows.len()))
+        (
+            scroll_rows,
+            (scroll_rows + START_APP_SLOT_COUNT).min(rows.len()),
+        )
     } else {
         let scroll_px =
             u32::try_from(scroll_rows.saturating_mul(row_height as usize)).unwrap_or(u32::MAX);

@@ -309,8 +309,6 @@ fn tray_degrade_cause(startup: &TrayStartup) -> Option<String> {
     }
 }
 
-
-
 pub struct TrayHost {
     watcher: TrayWatcher,
     entries: Vec<(ItemKey, ItemProps)>,

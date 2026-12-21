@@ -677,15 +677,7 @@ mod tests {
         assert!(!refresh_binding(&doc, node, target, "icon-a", 20, 20, 7));
         assert!(!refresh_binding(&doc, node, target, "icon-a", 44, 44, 7));
         assert!(
-            refresh_binding(
-                &doc,
-                "start-app-slot-2-icon",
-                other,
-                "icon-b",
-                20,
-                20,
-                7
-            ),
+            refresh_binding(&doc, "start-app-slot-2-icon", other, "icon-b", 20, 20, 7),
             "clearing one slot leaves the other slot's binding intact"
         );
     }

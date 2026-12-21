@@ -103,7 +103,9 @@ impl<'a> Flyout<'a> {
     /// Visible window size, as `start_selectable_window` derives it.
     fn visible(&self) -> usize {
         let scroll = start_scroll_step(self.scroll, 0, start_scroll_max(self.total()));
-        self.total().saturating_sub(scroll).min(START_APP_SLOT_COUNT)
+        self.total()
+            .saturating_sub(scroll)
+            .min(START_APP_SLOT_COUNT)
     }
 
     fn render(&mut self) {
@@ -120,7 +122,10 @@ impl<'a> Flyout<'a> {
             START_ICON_PX,
         )
         .expect("the Start window projects");
-        assert_eq!(clamped, self.scroll, "stored scroll must already be clamped");
+        assert_eq!(
+            clamped, self.scroll,
+            "stored scroll must already be clamped"
+        );
     }
 
     /// `scroll_start_list`: clamped move; a real move reprojects and clears the keyboard highlight.
@@ -301,13 +306,8 @@ fn start_count_rows_and_slots_agree_across_categories_and_queries() {
                 "{category:?} {query:?}: a slot past the count names an application"
             );
             for offset in 0..=start_scroll_max(total) {
-                let window = start_selectable_window(
-                    &model,
-                    category,
-                    query,
-                    offset,
-                    START_APP_SLOT_COUNT,
-                );
+                let window =
+                    start_selectable_window(&model, category, query, offset, START_APP_SLOT_COUNT);
                 let expected = total.saturating_sub(offset).min(START_APP_SLOT_COUNT);
                 assert_eq!(
                     window.len(),

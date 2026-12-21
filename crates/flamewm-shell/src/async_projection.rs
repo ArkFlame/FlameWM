@@ -21,10 +21,10 @@ mod icon_binding;
 mod icon_cache;
 mod metrics;
 mod panel;
-mod start_view;
-mod task_slots;
 #[cfg(test)]
 mod start_keyboard_tests;
+mod start_view;
+mod task_slots;
 #[cfg(test)]
 pub(crate) mod tests;
 

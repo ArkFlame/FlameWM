@@ -1105,7 +1105,6 @@ pub(crate) fn project_task_overflow(
     document.text_ref("task-overflow-label", overflow_label(overflow, &mut buffer))
 }
 
-
 /// `#task-slots` covers exactly the window buttons that render, so a separate-mode capsule hugs
 /// them and the bar reflows; zero buttons leave no area behind for an empty capsule.
 pub(crate) fn project_task_slots_extent(
