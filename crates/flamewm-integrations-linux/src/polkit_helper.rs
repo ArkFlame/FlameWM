@@ -142,6 +142,13 @@ fn check_user_and_cookie(user: &str, cookie: &str) -> io::Result<()> {
             "helper needs a user and a cookie",
         ));
     }
+    // The user is passed as argv[1]; a leading '-' would be read by the helper as an option.
+    if user.starts_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "helper user must not start with '-'",
+        ));
+    }
     if user.chars().chain(cookie.chars()).any(char::is_control) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -516,6 +523,7 @@ mod tests {
     fn spawn_rejects_empty_user_or_cookie() {
         assert!(spawn_helper(Command::new("true"), "", "c").is_err());
         assert!(spawn_helper(Command::new("true"), "u", "").is_err());
+        assert!(spawn_helper(Command::new("true"), "-u", "c").is_err());
     }
 
     /// Fake helper: prompts for a password, checks the answer against the cookie, then reports.
