@@ -448,8 +448,18 @@ pub fn materialize_owned_files(plan: &AppearancePlan) -> io::Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // A stale or planted temp (possibly a symlink) is removed first so the write cannot follow it.
+        match std::fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         std::fs::write(&temp, content)?;
-        std::fs::rename(&temp, &target)?;
+        if let Err(error) = std::fs::rename(&temp, &target) {
+            // Do not leave the temp file behind when the swap fails.
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -803,6 +813,32 @@ mod tests {
         assert!(
             !root.join("kdeglobals.tmp").exists(),
             "temp file must be renamed away"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn materialize_does_not_write_through_a_planted_temp_symlink() {
+        let home = isolated_home("planted-temp");
+        let paths = paths_for(&home);
+        let mut plan = plan_appearance(
+            &paths,
+            &BTreeMap::new(),
+            AppearanceMode::Dark,
+            AppearanceProbe::default(),
+        );
+        plan.owned_files
+            .insert(PathBuf::from("kdeglobals"), "owned\n".to_owned());
+        let root = owned_appearance_root(&paths);
+        std::fs::create_dir_all(&root).expect("root");
+        let victim = home.join("victim");
+        std::fs::write(&victim, "keep").expect("victim");
+        std::os::unix::fs::symlink(&victim, root.join("kdeglobals.tmp")).expect("symlink");
+        materialize_owned_files(&plan).expect("materialize");
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+        assert_eq!(
+            std::fs::read_to_string(root.join("kdeglobals")).expect("owned"),
+            "owned\n"
         );
         let _ = std::fs::remove_dir_all(&home);
     }
