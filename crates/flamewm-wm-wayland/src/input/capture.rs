@@ -262,6 +262,7 @@ impl State {
     /// (it left fullscreen, or lost its near-full output coverage). The owner's cursor goes back to the
     /// desktop cursor; an owner that still qualifies keeps its hidden cursor and its capture.
     pub(crate) fn drop_hidden_cursor_if_not_allowed(&mut self, id: WindowId) {
+        self.drop_dead_hidden_cursor();
         let Some(surface) = self.window_wl_surface(id) else {
             return;
         };
@@ -274,8 +275,8 @@ impl State {
         self.refresh_cursor_status();
     }
 
-    /// On resume, drops the hidden-cursor owner when its surface died while the seat was away. The
-    /// desktop cursor is restored; a live owner keeps its hidden cursor and capture.
+    /// Drops the hidden-cursor owner and the released owner when their surface died (on resume, or at
+    /// the next owner access). The desktop cursor is restored; a live owner keeps its hidden cursor and capture.
     pub(crate) fn drop_dead_hidden_cursor(&mut self) {
         // A released owner whose client died has no return to make: forget its record too.
         RELEASED_OWNER.with(|cell| {
@@ -320,6 +321,7 @@ impl State {
     /// `pointer_hit_suppressed` stops its hover from taking relative motion. Keyboard focus returning to
     /// the surface clears the record; the game re-captures when it sends a hidden cursor image again.
     pub(crate) fn release_unfocused_capture_owner(&mut self) {
+        self.drop_dead_hidden_cursor();
         let keyboard_on = |this: &Self, surface: &WlSurface| this.keyboard_on(surface);
         let owner = HIDDEN_CURSOR.with(|cell| cell.borrow().clone());
         if let Some(owner) =
