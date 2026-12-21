@@ -702,7 +702,9 @@ impl NetworkManagerProvider {
                     return Ok(());
                 }
                 if new_owner.is_empty() {
-                    self.cancel_secret_context()?;
+                    // The daemon is gone, so the cancel reply cannot be delivered. Teardown must
+                    // still run: an early `?` here left the stale connect attempt and status behind.
+                    let _ = self.cancel_secret_context();
                     self.controller.service_vanished();
                     self.teardown_daemon_state();
                     self.status = NetworkStatus::default();

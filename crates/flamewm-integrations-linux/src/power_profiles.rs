@@ -631,10 +631,13 @@ impl PowerProfilesProvider {
                     }
                 }
                 Event::OwnerChanged { name, new_owner } if self.started => {
-                    if PROFILE_SERVICES
+                    let current = PROFILE_SERVICES
                         .get(self.service)
-                        .is_some_and(|service| *service == name.as_str())
-                    {
+                        .is_some_and(|service| *service == name.as_str());
+                    // A profile name appearing again may be the preferred one after a fallback.
+                    let appeared =
+                        !new_owner.is_empty() && PROFILE_SERVICES.contains(&name.as_str());
+                    if current || appeared {
                         if new_owner.is_empty() {
                             self.request = RequestState::Idle;
                             // The owner is gone: its pending write and queued
@@ -644,6 +647,9 @@ impl PowerProfilesProvider {
                             self.mark_unavailable();
                         } else {
                             self.generation = self.generation.wrapping_add(1);
+                            // Probe the preferred name first again: a fallback index would
+                            // otherwise outlive the service it replaced.
+                            self.service = 0;
                             // A reply addressed to the previous owner cannot
                             // satisfy this refresh; release its single-flight slot.
                             self.request = RequestState::Ready;
