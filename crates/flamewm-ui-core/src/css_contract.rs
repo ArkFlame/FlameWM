@@ -31,7 +31,7 @@ pub fn raw_colour_literals(css: &str) -> Vec<String> {
     found
 }
 
-fn strip_comments(css: &str) -> String {
+pub(crate) fn strip_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(start) = rest.find("/*") {

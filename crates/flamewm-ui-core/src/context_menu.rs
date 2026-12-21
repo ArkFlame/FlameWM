@@ -328,12 +328,7 @@ mod css_contract_tests {
     }
 
     fn decl<'a>(css: &'a str, selector: &str, property: &str) -> &'a str {
-        rule(css, selector)
-            .split(';')
-            .find_map(|declaration| {
-                let (name, value) = declaration.split_once(':')?;
-                (name.trim() == property).then(|| value.trim())
-            })
+        declared(css, selector, property)
             .unwrap_or_else(|| panic!("`{selector}` has no `{property}`"))
     }
 
@@ -346,15 +341,7 @@ mod css_contract_tests {
 
     /// Every selector item in `css`, with comments removed.
     fn selectors(css: &str) -> Vec<String> {
-        let mut plain = String::new();
-        let mut rest = css;
-        while let Some(start) = rest.find("/*") {
-            plain.push_str(&rest[..start]);
-            rest = rest[start..]
-                .find("*/")
-                .map_or("", |end| &rest[start + end + 2..]);
-        }
-        plain.push_str(rest);
+        let plain = crate::css_contract::strip_comments(css);
         let blocks = plain.matches('{').count();
         plain
             .split('{')
