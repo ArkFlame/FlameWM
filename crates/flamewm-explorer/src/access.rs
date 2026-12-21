@@ -548,7 +548,7 @@ mod tests {
             true
         });
         // The lock badge is a fill fact: the streamed rows are typed, then the fill stats each one.
-        crate::fill_entry_facts_cancellable(&mut rows, || 0..0, |_| true, || false);
+        crate::fill_entry_facts_in_place(&mut rows, || 0..0, || false);
         let mut names: Vec<(String, bool, bool)> = rows
             .into_iter()
             .map(|entry| (entry.name, entry.directory, entry.locked))

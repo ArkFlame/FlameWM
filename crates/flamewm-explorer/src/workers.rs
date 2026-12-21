@@ -404,12 +404,7 @@ pub(crate) fn scan_worker(
                     if let Some(known) = cache.as_ref().filter(|_| !stream) {
                         known.carry_into(&path, &mut all, changed.as_deref());
                     }
-                    if !fill_entry_facts_cancellable(
-                        &mut all,
-                        || 0..usize::MAX,
-                        |_| true,
-                        &mut newer_job,
-                    ) {
+                    if !fill_entry_facts_in_place(&mut all, || 0..usize::MAX, &mut newer_job) {
                         continue;
                     }
                     // `all` is sent away below, so the cache takes its own copy of the rows.

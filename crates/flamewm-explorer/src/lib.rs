@@ -197,7 +197,20 @@ pub fn fill_entry_facts(entry: &mut Entry, my_uid: u32) {
 /// scroll retargets the fill: rows of the visible window come first, then the rest in listing order.
 /// `emit` receives each batch as `(index, filled row)`. Returns `Ok(false)` when `cancelled` fired or
 /// `emit` returned false; `true` once no pending row is left. Every batch fills at least one row.
-pub fn fill_entry_facts_cancellable(entries: &mut [Entry], mut visible: impl FnMut() -> Range<usize>, mut emit: impl FnMut(Vec<(usize, Entry)>) -> bool, mut cancelled: impl FnMut() -> bool) -> bool {
+pub fn fill_entry_facts_cancellable(entries: &mut [Entry], visible: impl FnMut() -> Range<usize>, mut emit: impl FnMut(Vec<(usize, Entry)>) -> bool, cancelled: impl FnMut() -> bool) -> bool {
+    fill_pending_batches(entries, visible, cancelled, |entries, picked| {
+        emit(picked.iter().map(|&index| (index, entries[index].clone())).collect())
+    })
+}
+
+/// [`fill_entry_facts_cancellable`] for callers that keep the filled rows in `entries` and need no
+/// copies: the eager listing fill and `list_directory` discarded every cloned row before this split.
+pub fn fill_entry_facts_in_place(entries: &mut [Entry], visible: impl FnMut() -> Range<usize>, cancelled: impl FnMut() -> bool) -> bool {
+    fill_pending_batches(entries, visible, cancelled, |_, _| true)
+}
+
+/// Shared visible-first loop. `batch` sees the rows just filled (by index) and returns false to stop.
+fn fill_pending_batches(entries: &mut [Entry], mut visible: impl FnMut() -> Range<usize>, mut cancelled: impl FnMut() -> bool, mut batch: impl FnMut(&[Entry], &[usize]) -> bool) -> bool {
     let my_uid = access::current_ids().0;
     let mut rest = 0usize;
     loop {
@@ -211,15 +224,13 @@ pub fn fill_entry_facts_cancellable(entries: &mut [Entry], mut visible: impl FnM
             rest += 1;
         }
         if picked.is_empty() { return true; }
-        let mut filled = Vec::with_capacity(picked.len());
-        for index in picked {
+        for &index in &picked {
             // Per-entry cancellation: a navigation retarget must not wait for a
             // whole 512-entry batch of stats on a slow filesystem to notice.
             if cancelled() { return false; }
             fill_entry_facts(&mut entries[index], my_uid);
-            filled.push((index, entries[index].clone()));
         }
-        if !emit(filled) { return false; }
+        if !batch(entries, &picked) { return false; }
     }
 }
 
@@ -227,7 +238,7 @@ pub fn fill_entry_facts_cancellable(entries: &mut [Entry], mut visible: impl FnM
 pub fn list_directory(dir: &Path, show_hidden: bool, sort: SortBy) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     list_directory_streamed(dir, show_hidden, |batch| { entries.extend(batch); true })?;
-    fill_entry_facts_cancellable(&mut entries, || 0..0, |_| true, || false);
+    fill_entry_facts_in_place(&mut entries, || 0..0, || false);
     sort_listing(&mut entries, sort);
     Ok(entries)
 }
