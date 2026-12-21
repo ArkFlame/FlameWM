@@ -4,7 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// Exact text of the one-time notice shown after the first real move.
@@ -313,6 +313,25 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
     }
 }
 
+/// `fs::copy` replacement that never follows a planted entry at `to`: any existing name is removed
+/// first, the copy is created exclusively, and it keeps the source's permission bits.
+fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::remove_file(to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut source = File::open(from)?;
+    let mode = source.metadata()?.permissions().mode() & 0o777;
+    let mut dest = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(to)?;
+    io::copy(&mut source, &mut dest)?;
+    Ok(())
+}
+
 /// Cross-device fallback: copy to a hidden partial beside the target, fsync, publish with
 /// no-replace, then remove the source. The source survives any failure before its removal.
 fn copy_then_commit(
@@ -322,7 +341,7 @@ fn copy_then_commit(
     target: &Path,
 ) -> Result<(), RenameFailure> {
     let partial = folder.join(format!(".{target_name}.flamewm-partial"));
-    let copied = fs::copy(source, &partial).and_then(|_| File::open(&partial)?.sync_all());
+    let copied = copy_exclusive(source, &partial).and_then(|_| File::open(&partial)?.sync_all());
     if let Err(error) = copied {
         let _ = fs::remove_file(&partial);
         return Err(RenameFailure::Failed(error));
@@ -400,6 +419,25 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn copy_exclusive_does_not_write_through_a_planted_symlink() {
+        let root = unique_test_root("flamewm-copy-exclusive");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.bin");
+        let outside = root.join("outside.txt");
+        let partial = root.join("partial.flamewm-partial");
+        fs::write(&source, b"payload").unwrap();
+        fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &partial).unwrap();
+
+        copy_exclusive(&source, &partial).unwrap();
+
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(fs::read(&partial).unwrap(), b"payload");
+        assert!(!fs::symlink_metadata(&partial).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
