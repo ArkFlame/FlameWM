@@ -412,7 +412,8 @@ pub(crate) fn scan_worker(
                     ) {
                         continue;
                     }
-                    cache = Some(FactCache::after_listing(cache.as_ref(), &path, &all));
+                    // `all` is sent away below, so the cache takes its own copy of the rows.
+                    cache = Some(FactCache::after_listing(cache.as_ref(), &path, all.clone()));
                     if !send_wake(
                         &mut wake,
                         &result,
@@ -469,7 +470,7 @@ pub(crate) fn scan_worker(
                     );
                     // A finished fill is a complete, current listing: the next refresh can build on it.
                     if filled {
-                        cache = Some(FactCache::after_listing(cache.as_ref(), &path, &all));
+                        cache = Some(FactCache::after_listing(cache.as_ref(), &path, all));
                     }
                     if dead {
                         return;

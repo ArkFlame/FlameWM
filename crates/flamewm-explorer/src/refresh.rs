@@ -376,10 +376,11 @@ impl FactCache {
         carried
     }
 
-    /// Caches a fully filled `listing` of `dir`. The rotation of `previous` advances when it is the
+    /// Caches a fully filled `listing` of `dir`, taking ownership so each row moves into the cache
+    /// (only its path is copied as the key). The rotation of `previous` advances when it is the
     /// same folder; any other folder starts again at the top.
     #[must_use]
-    pub fn after_listing(previous: Option<&Self>, dir: &Path, listing: &[Entry]) -> Self {
+    pub fn after_listing(previous: Option<&Self>, dir: &Path, listing: Vec<Entry>) -> Self {
         let rotation = match previous {
             Some(known) if known.path == dir => next_rotation(listing.len(), known.rotation),
             _ => 0,
@@ -387,8 +388,8 @@ impl FactCache {
         Self {
             path: dir.to_path_buf(),
             rows: listing
-                .iter()
-                .map(|row| (row.path.clone(), row.clone()))
+                .into_iter()
+                .map(|row| (row.path.clone(), row))
                 .collect(),
             rotation,
         }
@@ -876,7 +877,7 @@ mod fact_cache_tests {
 
     #[test]
     fn small_listings_and_other_folders_carry_nothing() {
-        let cache = FactCache::after_listing(None, Path::new("/d"), &folder(3));
+        let cache = FactCache::after_listing(None, Path::new("/d"), folder(3));
         let mut fresh = readdir(3);
         assert_eq!(cache.carry_into(Path::new("/d"), &mut fresh, None), 0);
         assert!(fresh.iter().all(|row| row.facts_pending));
@@ -887,7 +888,7 @@ mod fact_cache_tests {
     #[test]
     fn large_refresh_carries_everything_outside_the_window() {
         let dir = Path::new("/d");
-        let cache = FactCache::after_listing(None, dir, &folder(600));
+        let cache = FactCache::after_listing(None, dir, folder(600));
         let mut fresh = readdir(600);
         assert_eq!(cache.carry_into(dir, &mut fresh, None), 400);
         assert!(fresh[0].facts_pending);
@@ -899,7 +900,7 @@ mod fact_cache_tests {
     #[test]
     fn a_changed_size_is_picked_up_when_its_row_enters_the_window() {
         let dir = Path::new("/d");
-        let mut cache = FactCache::after_listing(None, dir, &folder(600));
+        let mut cache = FactCache::after_listing(None, dir, folder(600));
         for refresh in 0..3 {
             let mut fresh = readdir(600);
             cache.carry_into(dir, &mut fresh, None);
@@ -914,14 +915,14 @@ mod fact_cache_tests {
             } else {
                 assert_eq!(seen, 42);
             }
-            cache = FactCache::after_listing(Some(&cache), dir, &fresh);
+            cache = FactCache::after_listing(Some(&cache), dir, fresh);
         }
     }
 
     #[test]
     fn a_renamed_or_deleted_name_is_never_carried() {
         let dir = Path::new("/d");
-        let cache = FactCache::after_listing(None, dir, &folder(600));
+        let cache = FactCache::after_listing(None, dir, folder(600));
         // f5 was renamed to g5 and f6 deleted. The renamed row is new (pending) and sits inside the
         // window; the 599 rows left minus the 200-row window are carried by name.
         let mut fresh = readdir(600);
@@ -950,7 +951,7 @@ mod fact_cache_tests {
     #[test]
     fn named_refresh_restats_the_named_rows_and_the_window() {
         let dir = Path::new("/d");
-        let cache = FactCache::after_listing(None, dir, &folder(600));
+        let cache = FactCache::after_listing(None, dir, folder(600));
         let mut fresh = readdir(600);
         let changed = [OsString::from("f5"), OsString::from("f300")];
         // Names known: the window (rows 0..200, rotation 0) stays pending and so do the named rows
