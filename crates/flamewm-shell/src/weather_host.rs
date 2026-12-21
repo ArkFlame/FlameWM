@@ -279,7 +279,10 @@ impl WeatherHost {
             return false;
         }
         if self.fetch_on_open {
-            return self.is_stale(now) && self.retry_at.is_none_or(|retry_at| now >= retry_at);
+            // Offline: no request, matching `next_deadline`; the online edge re-arms it.
+            return self.online
+                && self.is_stale(now)
+                && self.retry_at.is_none_or(|retry_at| now >= retry_at);
         }
         if !self.tray_visible || !self.online {
             return false;

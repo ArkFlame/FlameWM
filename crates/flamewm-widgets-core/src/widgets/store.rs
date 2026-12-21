@@ -296,12 +296,26 @@ pub fn state_path() -> FlameResult<PathBuf> {
     Ok(base.join(STATE_FILE_NAME))
 }
 
+/// Upper bound for the widget state file; a real store is a few KiB (at most `MAX_WIDGETS`).
+const MAX_STORE_BYTES: u64 = 1024 * 1024;
+
 pub fn load(path: &Path) -> FlameResult<WidgetStore> {
-    match fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WidgetStore::default()),
-        Err(error) => Err(io_error("read desktop widgets", error)),
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WidgetStore::default());
+        }
+        Err(error) => return Err(io_error("read desktop widgets", error)),
+    };
+    use std::io::Read;
+    let mut text = String::new();
+    file.take(MAX_STORE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| io_error("read desktop widgets", error))?;
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(FlameError::invalid("desktop widgets state file is too large"));
     }
+    parse(&text)
 }
 
 pub fn persist(path: &Path, store: &WidgetStore) -> FlameResult<()> {
