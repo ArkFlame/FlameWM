@@ -293,7 +293,9 @@ impl ApplicationPort for WaylandDesktop {
     }
 
     fn launch_uri(&mut self, uri: &str) -> FlameResult<()> {
-        self.queue(Command::Spawn(vec!["xdg-open".to_owned(), uri.to_owned()]))
+        let target = guarded_open_target(uri)
+            .ok_or_else(|| FlameError::invalid("refused empty or NUL-containing URI"))?;
+        self.queue(Command::Spawn(vec!["xdg-open".to_owned(), target]))
     }
 }
 
@@ -432,5 +434,53 @@ impl TrayPort for WaylandDesktop {
 
     fn tray_owner(&self) -> FlameResult<Option<OutputId>> {
         Ok(None)
+    }
+}
+
+/// The argument handed to `xdg-open`, or `None` when the URI must be refused. A value starting
+/// with `-` can never be a `scheme:` URI, so it becomes a `./` path and the handler cannot read it
+/// as an option (same rule as the X11 port and `flamewm_applications` `guard_uri_arg`, copied: no
+/// new dependency edge).
+fn guarded_open_target(uri: &str) -> Option<String> {
+    if uri.is_empty() || uri.contains('\0') {
+        return None;
+    }
+    if uri.starts_with('-') {
+        Some(format!("./{uri}"))
+    } else {
+        Some(uri.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod guarded_open_target_tests {
+    use super::guarded_open_target;
+
+    #[test]
+    fn option_like_values_become_paths() {
+        assert_eq!(guarded_open_target("--help").as_deref(), Some("./--help"));
+        assert_eq!(guarded_open_target("-rf").as_deref(), Some("./-rf"));
+    }
+
+    #[test]
+    fn uris_and_plain_paths_pass_through() {
+        assert_eq!(
+            guarded_open_target("https://example.org/a").as_deref(),
+            Some("https://example.org/a")
+        );
+        assert_eq!(
+            guarded_open_target("mailto:a@b").as_deref(),
+            Some("mailto:a@b")
+        );
+        assert_eq!(
+            guarded_open_target("/home/u/x").as_deref(),
+            Some("/home/u/x")
+        );
+    }
+
+    #[test]
+    fn empty_and_nul_values_are_refused() {
+        assert_eq!(guarded_open_target(""), None);
+        assert_eq!(guarded_open_target("https://a\0b"), None);
     }
 }
