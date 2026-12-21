@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -112,11 +113,14 @@ pub fn emit(key: &'static str, message: std::fmt::Arguments<'_>) {
         emits.set(tick.wrapping_add(1));
         tick
     });
-    match admit_cached(key, tick.is_multiple_of(REFRESH_EMITS), Instant::now) {
-        Some(0) => eprintln!("{message}"),
-        Some(suppressed) => eprintln!("{message} (+{suppressed} repeats suppressed)"),
-        None => {}
-    }
+    let line = match admit_cached(key, tick.is_multiple_of(REFRESH_EMITS), Instant::now) {
+        Some(0) => message.to_string(),
+        Some(suppressed) => format!("{message} (+{suppressed} repeats suppressed)"),
+        None => return,
+    };
+    // Best-effort: `eprintln!` panics when stderr is closed (EBADF), which would abort the WM from
+    // a diagnostic. A failed write is dropped instead.
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 #[cfg(test)]
