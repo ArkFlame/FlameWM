@@ -379,12 +379,17 @@ pub fn solve_panel_slot_sizes(
     preferred: [i32; PANEL_SLOT_COUNT],
     minimum: [i32; PANEL_SLOT_COUNT],
 ) -> [i32; PANEL_SLOT_COUNT] {
-    let axis = axis.max(0);
+    // Sums run in i64: preferred footprints may each be near i32::MAX, so an i32 sum can overflow.
+    // Every slot only moves toward [0, axis] and the total stays within axis, so the i32 slots
+    // cannot leave their range; the result is narrowed by construction, not by wrapping.
+    let axis = i64::from(axis.max(0));
     let mut sizes = preferred.map(|value| value.max(0));
-    let mut total: i32 = sizes.iter().sum();
-    match total.cmp(&axis) {
+    let total = |sizes: &[i32; PANEL_SLOT_COUNT]| -> i64 {
+        sizes.iter().map(|&size| i64::from(size)).sum()
+    };
+    match total(&sizes).cmp(&axis) {
         Ordering::Greater => {
-            let mut excess = total - axis;
+            let mut excess = total(&sizes) - axis;
             while excess > 0 {
                 let mut reduced = false;
                 for index in 0..PANEL_SLOT_COUNT {
@@ -414,21 +419,20 @@ pub fn solve_panel_slot_sizes(
             }
         }
         Ordering::Less => {
-            let mut extra = axis - total;
+            let mut extra = axis - total(&sizes);
             while extra > 0 {
                 for index in [PanelSlot::Tasks as usize, PanelSlot::Spacer as usize] {
                     if extra == 0 {
                         break;
                     }
-                    sizes[index] += 1;
+                    sizes[index] = sizes[index].saturating_add(1);
                     extra -= 1;
                 }
             }
         }
         Ordering::Equal => {}
     }
-    total = sizes.iter().sum();
-    debug_assert!(total <= axis || axis == 0);
+    debug_assert!(total(&sizes) <= axis || axis == 0);
     sizes
 }
 
@@ -486,6 +490,17 @@ mod tests {
         let minimum = [43, 42, 0, 22, 30, 30, 70];
         let sizes = solve_panel_slot_sizes(220, preferred, minimum);
         assert_eq!(sizes.iter().sum::<i32>(), 220);
+        assert!(sizes.iter().all(|size| *size >= 0));
+    }
+
+    #[test]
+    fn panel_solver_sums_past_i32_without_overflow() {
+        // The preferred sum is 2^31 + 1, which overflows i32 but not the i64 accumulator.
+        let preferred = [1 << 30, 1 << 30, 1, 0, 0, 0, 0];
+        let minimum = [0; PANEL_SLOT_COUNT];
+        let sizes = solve_panel_slot_sizes(i32::MAX, preferred, minimum);
+        let total: i64 = sizes.iter().map(|&size| i64::from(size)).sum();
+        assert_eq!(total, i64::from(i32::MAX));
         assert!(sizes.iter().all(|size| *size >= 0));
     }
 
