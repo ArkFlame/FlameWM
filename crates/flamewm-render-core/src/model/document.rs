@@ -176,34 +176,40 @@ impl CompiledDocument {
             }
         }
 
-        // `children()` follows `first_child` and then `next_sibling`, so a
-        // cycle in a child list would hang layout. Reuse `depths` as a
-        // safe-node stamp: a proven chain suffix is never walked again, which
-        // keeps the bound work O(n) even when child lists share a suffix.
-        depths.fill(0);
-        for start in 0..self.nodes.len() {
-            let Some(first) = self.nodes[start].first_child else {
-                continue;
-            };
-            let mut cursor = first as usize;
-            let mut steps = 0usize;
-            while depths[cursor] == 0 {
-                steps += 1;
-                if steps > self.nodes.len() {
-                    return Err(format!("node {start} child list contains a cycle"));
+        // Layout, measure, paint and the other walkers recurse over
+        // `first_child` and `next_sibling`, and the parent-chain check above
+        // does not bound those links. Walk the tree from `root` with an
+        // explicit stack: each node may be entered once (a repeat is a shared
+        // child or a cycle), a child's `parent` must name the node whose child
+        // list reaches it, and depth is capped before any recursive consumer
+        // runs. Nodes unreachable from `root` are never walked from the root.
+        let root = self.root as usize;
+        if self.nodes[root].parent.is_some() {
+            return Err("root node has a parent".to_string());
+        }
+        let mut entered = vec![false; self.nodes.len()];
+        entered[root] = true;
+        let mut pending = vec![(root, 0u32)];
+        while let Some((parent, depth)) = pending.pop() {
+            let child_depth = depth + 1;
+            let mut child = self.nodes[parent].first_child;
+            while let Some(index) = child {
+                let index = index as usize;
+                if std::mem::replace(&mut entered[index], true) {
+                    return Err(format!("node {index} is reachable more than once"));
                 }
-                match self.nodes[cursor].next_sibling {
-                    Some(next) => cursor = next as usize,
-                    None => break,
+                if self.nodes[index].parent != Some(parent as u32) {
+                    return Err(format!(
+                        "node {index} is listed under node {parent} but its parent differs"
+                    ));
                 }
-            }
-            let mut cursor = first as usize;
-            while depths[cursor] == 0 {
-                depths[cursor] = 1;
-                match self.nodes[cursor].next_sibling {
-                    Some(next) => cursor = next as usize,
-                    None => break,
+                if child_depth > MAX_DOCUMENT_DEPTH {
+                    return Err(format!(
+                        "node {index} exceeds maximum document depth {MAX_DOCUMENT_DEPTH}"
+                    ));
                 }
+                pending.push((index, child_depth));
+                child = self.nodes[index].next_sibling;
             }
         }
         Ok(())
@@ -1475,5 +1481,77 @@ mod layout_memo_tests {
     #[test]
     fn viewport_change_misses() {
         assert_ne!(key(3, 2, (640.0, 480.0)), key(3, 2, (800.0, 480.0)));
+    }
+}
+
+#[cfg(test)]
+mod child_chain_validation_tests {
+    use super::*;
+
+    fn node(parent: Option<u32>, first_child: Option<u32>) -> CompiledNode {
+        CompiledNode {
+            kind: NodeKind::Element,
+            parent,
+            first_child,
+            next_sibling: None,
+            id: Cow::Borrowed(""),
+            action: Cow::Borrowed(""),
+            text: Cow::Borrowed(""),
+            image: None,
+            style: Arc::new(Style::default()),
+            hover_style: None,
+            active_style: None,
+            focus_style: None,
+        }
+    }
+
+    fn document(nodes: Vec<CompiledNode>) -> CompiledDocument {
+        CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes,
+        }
+    }
+
+    /// Node `i` is the first child of node `i - 1`; `parent` is set by `link`.
+    fn chain(len: u32, link: bool) -> CompiledDocument {
+        let nodes = (0..len)
+            .map(|index| {
+                let parent = (link && index > 0).then_some(index - 1);
+                node(parent, (index + 1 < len).then_some(index + 1))
+            })
+            .collect();
+        document(nodes)
+    }
+
+    #[test]
+    fn long_first_child_chain_without_parent_links_is_rejected() {
+        let error = chain(300, false).validate().expect_err("unlinked chain");
+        assert!(error.contains("parent differs"), "{error}");
+    }
+
+    #[test]
+    fn linked_chain_beyond_maximum_depth_is_rejected() {
+        let error = chain(MAX_DOCUMENT_DEPTH + 2, true)
+            .validate()
+            .expect_err("too deep");
+        assert!(error.contains("maximum document depth"), "{error}");
+    }
+
+    #[test]
+    fn linked_chain_at_maximum_depth_is_accepted() {
+        chain(MAX_DOCUMENT_DEPTH + 1, true)
+            .validate()
+            .expect("depth equal to the cap validates");
+    }
+
+    #[test]
+    fn shared_child_is_rejected() {
+        let mut nodes = vec![node(None, Some(1)), node(Some(0), None)];
+        nodes[1].next_sibling = Some(1);
+        let error = document(nodes).validate().expect_err("cycle");
+        assert!(error.contains("more than once"), "{error}");
     }
 }

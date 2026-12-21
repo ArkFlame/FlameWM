@@ -684,10 +684,14 @@ mod idempotent_mutation_tests {
                     ..fixture_node(NodeKind::Element, "", "", None)
                 },
                 CompiledNode {
+                    parent: Some(0),
                     first_child: Some(2),
                     ..fixture_node(NodeKind::Element, "label", "", None)
                 },
-                fixture_node(NodeKind::Text, "", "12:00", None),
+                CompiledNode {
+                    parent: Some(1),
+                    ..fixture_node(NodeKind::Text, "", "12:00", None)
+                },
                 fixture_node(NodeKind::Image, "icon", "", Some(0)),
             ],
             vec![image_asset("old", 1, 1, vec![1, 2, 3, 255])],
