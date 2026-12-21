@@ -472,7 +472,7 @@ fn crop_with_runs(
     runs.clear();
     let mut last_end = usize::MAX;
     for ox in 0..rect.w {
-        let start = ((u64::from(rect.x + ox) * bw / dw).min(bw - 1) as usize) * 4;
+        let start = ((u64::from(rect.x.saturating_add(ox)) * bw / dw).min(bw - 1) as usize) * 4;
         if start == last_end {
             if let Some((_, len)) = runs.last_mut() {
                 *len += 4;
@@ -485,7 +485,7 @@ fn crop_with_runs(
     let mut out = vec![0u8; row_len * rect.h as usize];
     let mut cursor = 0;
     for oy in 0..rect.h {
-        let sy = (u64::from(rect.y + oy) * bh / dh).min(bh - 1) as usize;
+        let sy = (u64::from(rect.y.saturating_add(oy)) * bh / dh).min(bh - 1) as usize;
         let row = &base.pixels[sy * base.width as usize * 4..];
         for &(start, len) in runs.iter() {
             out[cursor..cursor + len].copy_from_slice(&row[start..start + len]);

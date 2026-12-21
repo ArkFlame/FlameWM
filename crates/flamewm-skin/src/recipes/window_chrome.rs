@@ -148,7 +148,10 @@ pub fn control_button_geometries(titlebar: SceneRect) -> [ControlGeometry; 3] {
     let roles = WINDOW_CHROME.controls;
     [0, 1, 2].map(|index: usize| {
         let from_right = 2 - index as i32;
-        let x = titlebar.x + titlebar.width - width * (from_right + 1);
+        let x = titlebar
+            .x
+            .saturating_add(titlebar.width)
+            .saturating_sub(width.saturating_mul(from_right + 1));
         ControlGeometry {
             role: roles[index],
             bounds: SceneRect::new(x, titlebar.y, width, height),
