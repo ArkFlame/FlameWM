@@ -12,13 +12,10 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use flamewm_api::safe_config::O_NOFOLLOW;
+
 use crate::icon_theme::{IconThemeIndex, parse_ini_value, search_roots};
 
-const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") {
-    0o100_000
-} else {
-    0o400_000
-};
 const O_NONBLOCK: i32 = 0o4_000;
 
 /// Read a regular file without following a final symlink. The cap applies to
