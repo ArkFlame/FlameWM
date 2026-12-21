@@ -136,10 +136,10 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
             break;
         }
     }
-    entries.sort_by(|a, b| {
-        b.deleted
-            .cmp(&a.deleted)
-            .then_with(|| a.name().cmp(&b.name()))
+    // Cached key: `name()` allocates a String, so compute it once per entry, not per comparison.
+    // `sort_by_cached_key` is stable, matching the former `sort_by` ordering.
+    entries.sort_by_cached_key(|entry| {
+        (std::cmp::Reverse(entry.deleted.clone()), entry.name())
     });
     Ok(entries)
 }
