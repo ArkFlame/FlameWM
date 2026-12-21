@@ -124,6 +124,7 @@ pub fn top_level_names(entries: &[PathBuf]) -> Vec<OsString> {
 /// folder named after the archive (`<name>`, `<name> (2)`, ...) so no existing file is replaced.
 #[must_use]
 pub fn extract_here_destination(archive: &Path, dir: &Path, top_level: &[OsString]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
     if top_level
         .iter()
         .all(|name| dir.join(name).symlink_metadata().is_err())
@@ -131,7 +132,6 @@ pub fn extract_here_destination(archive: &Path, dir: &Path, top_level: &[OsStrin
         return dir.to_path_buf();
     }
     // Raw bytes, not a lossy name: a non-UTF-8 archive name must keep its exact bytes in the folder.
-    use std::os::unix::ffi::OsStrExt;
     let name = archive.file_name().unwrap_or_default().as_bytes();
     let cut = NATIVE_SUFFIXES
         .iter()
