@@ -329,7 +329,9 @@ impl FactCache {
             .collect();
         let mut carried = 0;
         for (index, row) in listing.iter_mut().enumerate() {
-            if window.contains(&index) || named.contains(OsStr::new(row.name.as_str())) {
+            // Match the exact OS name: `row.name` is lossy, so a non-UTF-8 change would miss.
+            let changed_name = row.path.file_name().is_some_and(|name| named.contains(name));
+            if window.contains(&index) || changed_name {
                 continue;
             }
             let Some(known) = self.rows.get(&row.path) else {
