@@ -1,7 +1,7 @@
 //! Persisted user choice for the Bluetooth adapter power state.
 //!
 //! Written only when the user toggles power explicitly (quick controls / control protocol), never
-//! from observed adapter state. BlueZ `AutoEnable` powers the adapter on at every boot, so the
+//! from observed adapter state. `BlueZ` `AutoEnable` powers the adapter on at every boot, so the
 //! session restores an explicit "off" once, when the adapter is first seen. Unset or "on" never
 //! forces the radio on: the system default stands.
 

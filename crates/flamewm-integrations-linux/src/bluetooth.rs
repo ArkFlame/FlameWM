@@ -513,7 +513,8 @@ impl BluetoothState {
         if self.pending.is_some_and(|(_, since)| expired(since)) {
             self.pending = None;
         }
-        self.discovery_pending.retain(|_, (_, _, since)| !expired(*since));
+        self.discovery_pending
+            .retain(|_, (_, _, since)| !expired(*since));
     }
 
     /// Keeps `discovery_pending` within `MAX_DISCOVERY_PENDING` by dropping the oldest entry.
@@ -1163,7 +1164,7 @@ impl BluetoothDeviceControl {
         Ok(count)
     }
 
-    /// Applies a persisted "off" once, on the first adapter observation. BlueZ `AutoEnable` powers
+    /// Applies a persisted "off" once, on the first adapter observation. `BlueZ` `AutoEnable` powers
     /// the adapter on at boot; this undoes it only when the user chose off and has not toggled since.
     fn restore_startup_power(&self) {
         let (available, powered) = {
@@ -1172,7 +1173,9 @@ impl BluetoothDeviceControl {
         };
         if let Some(want) = self.pending_power.get().filter(|_| available) {
             self.pending_power.set(None);
-            if want != powered && let Err(error) = self.request_power(want) {
+            if want != powered
+                && let Err(error) = self.request_power(want)
+            {
                 eprintln!(
                     "flamewm-integrations-linux: bluetooth deferred power request failed: {error}"
                 );
@@ -1272,7 +1275,9 @@ impl BluetoothDeviceControl {
             .ok_or_else(|| FlameError::unavailable("system bus unavailable"))?;
         let serial = pump.send(message)?;
         let mut state = self.state.borrow_mut();
-        state.discovery_pending.insert(serial, (adapter, want, Instant::now()));
+        state
+            .discovery_pending
+            .insert(serial, (adapter, want, Instant::now()));
         state.cap_discovery_pending();
         Ok(true)
     }
@@ -1658,14 +1663,23 @@ mod tests {
     #[test]
     fn expired_expectations_drop_and_late_reply_is_ignored() {
         let now = Instant::now();
-        let stale = now - PENDING_TIMEOUT - Duration::from_secs(1);
+        let stale = now
+            .checked_sub(PENDING_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
         let mut state = BluetoothState::new(ADAPTER.to_owned());
         state.pending = Some((5, stale));
-        state.discovery_pending.insert(6, (ADAPTER.to_owned(), true, stale));
-        state.discovery_pending.insert(7, (ADAPTER.to_owned(), true, now));
+        state
+            .discovery_pending
+            .insert(6, (ADAPTER.to_owned(), true, stale));
+        state
+            .discovery_pending
+            .insert(7, (ADAPTER.to_owned(), true, now));
         state.expire_pending(now);
         assert_eq!(state.pending, None);
-        assert_eq!(state.discovery_pending.keys().copied().collect::<Vec<_>>(), [7]);
+        assert_eq!(
+            state.discovery_pending.keys().copied().collect::<Vec<_>>(),
+            [7]
+        );
         // A late reply for the expired list serial no longer matches and changes nothing.
         assert!(!state.absorb(&reply_with(fixture(), 5)).expect("late"));
         assert!(state.devices.is_empty());

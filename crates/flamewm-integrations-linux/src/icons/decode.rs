@@ -80,8 +80,7 @@ fn read_raster_bytes(path: &Path) -> Result<Vec<u8>, RasterError> {
     // `read_to_end` grow and copy the buffer repeatedly.
     let hint = file
         .metadata()
-        .map(|meta| meta.len())
-        .unwrap_or(0)
+        .map_or(0, |meta| meta.len())
         .min(MAX_ICON_FILE_BYTES);
     let mut bytes = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
     file.take(MAX_ICON_FILE_BYTES + 1)
@@ -193,7 +192,6 @@ fn decode_svg(
         .map_err(|message| invalid_raster_error(path, "SVG", &message))?;
     Ok(raster_from_image(path, image, origin))
 }
-
 
 fn decode_natural(
     path: &Path,

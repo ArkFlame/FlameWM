@@ -282,21 +282,18 @@ impl NotificationHistory {
             std::collections::HashMap::new();
         for entry in self.entries.iter().rev() {
             let app = entry.view.app_name.as_str();
-            match positions.get(app).copied() {
-                Some(position) => {
-                    if let Some(group) = groups.get_mut(position) {
-                        group.entries.push(entry.seq);
-                    }
+            if let Some(position) = positions.get(app).copied() {
+                if let Some(group) = groups.get_mut(position) {
+                    group.entries.push(entry.seq);
                 }
-                None => {
-                    positions.insert(app, groups.len());
-                    groups.push(HistoryGroup {
-                        app_name: app.to_owned(),
-                        newest_seq: entry.seq,
-                        entries: vec![entry.seq],
-                        muted: self.muted_apps.contains(app),
-                    });
-                }
+            } else {
+                positions.insert(app, groups.len());
+                groups.push(HistoryGroup {
+                    app_name: app.to_owned(),
+                    newest_seq: entry.seq,
+                    entries: vec![entry.seq],
+                    muted: self.muted_apps.contains(app),
+                });
             }
         }
         groups

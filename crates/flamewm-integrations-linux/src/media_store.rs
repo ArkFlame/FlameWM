@@ -421,6 +421,7 @@ const SHA256_K: [u32; 64] = [
 
 /// Lowercase hex SHA-256 digest (FIPS 180-4); the workspace has no hashing crate.
 fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut state: [u32; 8] = [
         0x6a09_e667,
         0xbb67_ae85,
@@ -445,7 +446,6 @@ fn sha256_hex(data: &[u8]) -> String {
         sha256_compress(&mut state, block);
     }
     // One pre-sized buffer instead of eight temporary `format!` strings.
-    use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for word in state {
         let _ = write!(hex, "{word:08x}");
