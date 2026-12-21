@@ -7,8 +7,6 @@ pub(crate) use self::selector::class_rule;
 use self::selector::parse_selector;
 pub(crate) use self::selector::{Selector, SubjectKey};
 
-#[cfg(test)]
-mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PseudoState {
@@ -374,3 +372,6 @@ fn find_matching_brace(input: &str, open: usize) -> Result<usize, String> {
     }
     Err("CSS rule has no matching '}'".to_string())
 }
+
+#[cfg(test)]
+mod tests;
