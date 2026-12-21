@@ -39,7 +39,8 @@ impl RetryPolicy {
         let mut slept = Duration::ZERO;
         let mut next = self.first_interval;
         while slept < self.budget && !next.is_zero() {
-            let wait = next.min(self.budget.checked_sub(slept).unwrap());
+            // `slept < budget` is the loop guard, so the saturating form is exact and cannot panic.
+            let wait = next.min(self.budget.saturating_sub(slept));
             waits.push(wait);
             slept += wait;
             next = next.saturating_mul(2);
