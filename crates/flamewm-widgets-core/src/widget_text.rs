@@ -278,11 +278,14 @@ pub fn parse_markup(template: &str, base: SpanStyle) -> Vec<Vec<Span>> {
             rest = &rest[1..];
             continue;
         }
+        // Scan to the first '<' or '>' after this one: a tag needs a '>' before any other '<'.
+        // Searching for '>' alone rescans the whole tail for every stray '<', which is O(n^2).
         if ch == '<'
-            && let Some(end) = rest.find('>')
+            && let Some(end) = rest[1..].find(['<', '>']).map(|i| i + 1)
+            && rest.as_bytes()[end] == b'>'
         {
             let inner = &rest[1..end];
-            if !inner.contains('<') && !inner.is_empty() {
+            if !inner.is_empty() {
                 if let Some(name) = inner.strip_prefix('/') {
                     let name = tag_name(name);
                     if let Some(position) = stack.iter().rposition(|open| *open == name) {
