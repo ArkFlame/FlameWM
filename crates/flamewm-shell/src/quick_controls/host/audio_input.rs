@@ -211,6 +211,7 @@ pub(crate) fn unmute_gate_open(
 
 /// Volume hotkeys and wheel ticks write the default sink: when it is muted, unmute it once
 /// (same gate as the slider) so the volume write is audible. `None` when unmuted or gated.
+#[must_use]
 pub fn default_sink_unmute(
     system: &flamewm_api::system::SystemSnapshot,
     sent: &mut Option<(String, std::time::Instant)>,

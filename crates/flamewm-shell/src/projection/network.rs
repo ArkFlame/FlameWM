@@ -452,7 +452,6 @@ pub fn project_network_full(
     Ok(())
 }
 
-
 /// Names for the Bluetooth row status: alias when present, address otherwise.
 fn bluetooth_device_names<'a>(
     devices: impl Iterator<Item = &'a flamewm_api::system::BluetoothDevice>,
@@ -694,9 +693,9 @@ pub fn project_bluetooth_devices(
             &name_id,
             device.map_or("", |device| {
                 if device.name.is_empty() {
-                    &device.address
+                    device.address.as_str()
                 } else {
-                    &device.name
+                    device.name.as_str()
                 }
             }),
         )?;
