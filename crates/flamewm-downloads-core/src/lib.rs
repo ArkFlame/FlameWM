@@ -190,11 +190,18 @@ pub fn downloads_dir(home: &Path, user_dirs: Option<&str>) -> PathBuf {
             continue;
         };
         let value = value.trim().trim_matches('"');
-        if let Some(suffix) = value.strip_prefix("$HOME") {
-            return home.join(suffix.trim_start_matches('/'));
-        }
-        if let Some(suffix) = value.strip_prefix("${HOME}") {
-            return home.join(suffix.trim_start_matches('/'));
+        // `$HOME/../x` would leave home; only plain descendants are accepted, else fall back.
+        let home_suffix = value
+            .strip_prefix("$HOME")
+            .or_else(|| value.strip_prefix("${HOME}"));
+        if let Some(suffix) = home_suffix {
+            let suffix = suffix.trim_start_matches('/');
+            let relative = Path::new(suffix).components().all(|part| {
+                matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)
+            });
+            if relative {
+                return home.join(suffix);
+            }
         }
         let path = PathBuf::from(value);
         if path.is_absolute() {
@@ -538,6 +545,11 @@ mod tests {
         );
         assert_eq!(
             downloads_dir(home, Some("XDG_DOWNLOAD_DIR=\"$(touch /tmp/x)\"\n")),
+            PathBuf::from("/home/u/Downloads")
+        );
+        // A `..` escape from home falls back instead of moving files out of it.
+        assert_eq!(
+            downloads_dir(home, Some("XDG_DOWNLOAD_DIR=\"$HOME/../../etc\"\n")),
             PathBuf::from("/home/u/Downloads")
         );
     }
