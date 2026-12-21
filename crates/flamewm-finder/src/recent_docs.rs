@@ -105,11 +105,7 @@ fn file_path(uri: &str) -> Option<String> {
     if !rest.starts_with('/') {
         return None;
     }
-    String::from_utf8(percent_decode(rest)?).ok()
-}
-
-fn percent_decode(text: &str) -> Option<Vec<u8>> {
-    flamewm_api::uri::percent_decode_bytes(text.as_bytes())
+    String::from_utf8(flamewm_api::uri::percent_decode_bytes(rest.as_bytes())?).ok()
 }
 
 #[cfg(test)]
