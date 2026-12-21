@@ -513,7 +513,8 @@ pub(super) fn active_wait_step(active: bool, elapsed: Duration) -> ActiveStep {
     } else if elapsed >= ACTIVE_WAIT {
         ActiveStep::GiveUp
     } else {
-        ActiveStep::Poll(ACTIVE_POLL.min(ACTIVE_WAIT.checked_sub(elapsed).unwrap()))
+        // `elapsed < ACTIVE_WAIT` here, so the saturating form equals the exact remainder without a panic path.
+        ActiveStep::Poll(ACTIVE_POLL.min(ACTIVE_WAIT.saturating_sub(elapsed)))
     }
 }
 
