@@ -329,13 +329,12 @@ struct SetupLock {
 impl SetupLock {
     fn acquire(dir: &Path) -> Result<Self, AssistantError> {
         // O_NOFOLLOW: a symlink planted at the lock name is refused rather than locked through.
-        const O_NOFOLLOW: i32 = 0o400_000;
         let file = fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(flamewm_api::safe_config::O_NOFOLLOW)
             .open(dir.join(LOCK))?;
         flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
