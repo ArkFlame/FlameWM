@@ -96,19 +96,7 @@ impl BufferKey {
         let planes = dmabuf
             .handles()
             .zip(dmabuf.offsets().zip(dmabuf.strides()))
-            .map(|(fd, (offset, stride))| {
-                let meta = metadata(fd)?;
-                Some(PlaneId {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    ctime: meta.ctime(),
-                    ctime_nsec: meta.ctime_nsec(),
-                    mtime: meta.mtime(),
-                    mtime_nsec: meta.mtime_nsec(),
-                    offset,
-                    stride,
-                })
-            })
+            .map(|(fd, (offset, stride))| plane_id(fd, offset, stride))
             .collect::<Option<Vec<_>>>()?;
         if planes.is_empty() {
             return None;
@@ -127,9 +115,22 @@ impl BufferKey {
     }
 }
 
-fn metadata(fd: BorrowedFd<'_>) -> Option<std::fs::Metadata> {
-    let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
-    file.metadata().ok()
+/// Identity of one plane. `fstat` runs on the borrowed descriptor: it names the same open file
+/// description a `dup` would, so the result equals `File::metadata` without the dup and close per
+/// plane on every import lookup.
+fn plane_id(fd: BorrowedFd<'_>, offset: u32, stride: u32) -> Option<PlaneId> {
+    let stat = rustix::fs::fstat(fd).ok()?;
+    Some(PlaneId {
+        // The field widths differ by target; the casts widen to the same 64-bit values std reports.
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino as u64,
+        ctime: stat.st_ctime as i64,
+        ctime_nsec: stat.st_ctime_nsec as i64,
+        mtime: stat.st_mtime as i64,
+        mtime_nsec: stat.st_mtime_nsec as i64,
+        offset,
+        stride,
+    })
 }
 
 /// A cached texture plus a weak guard: once the client destroys the buffer/its `Dmabuf`, the entry
@@ -2023,5 +2024,22 @@ mod tests {
         assert!(is_cross_device(Some(0x0100_0100), 0x0100_0080));
         assert!(!is_cross_device(Some(0x0100_0080), 0x0100_0080));
         assert!(!is_cross_device(None, 0x0100_0080));
+    }
+
+    #[test]
+    fn plane_id_matches_std_metadata_of_the_same_file() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let meta = file.metadata().unwrap();
+        let id = super::plane_id(file.as_fd(), 4, 8).unwrap();
+        assert_eq!(id.dev, meta.dev());
+        assert_eq!(id.ino, meta.ino());
+        assert_eq!(id.ctime, meta.ctime());
+        assert_eq!(id.ctime_nsec, meta.ctime_nsec());
+        assert_eq!(id.mtime, meta.mtime());
+        assert_eq!(id.mtime_nsec, meta.mtime_nsec());
+        assert_eq!((id.offset, id.stride), (4, 8));
     }
 }
