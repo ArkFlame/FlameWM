@@ -1343,6 +1343,9 @@ impl Application {
                 .and_then(|slot| slot.parse::<usize>().ok())
                 .and_then(|slot| self.slot_identity(slot));
             if next != self.hovered {
+                // `slot_of` indexes the snapshot through `hits`, which a sample leaves stale until
+                // the next rebuild. A hover that resolved no slot skips `slot_identity`, so rebuild.
+                self.ensure_hits();
                 let previous = std::mem::replace(&mut self.hovered, next);
                 let accent = accent_color(&self.theme);
                 // One reused id buffer for the two rows that changed highlight. The identity is

@@ -360,7 +360,7 @@ fn parse_stat_bytes(
         ..Process::default()
     })
 }
-/// Page size from the auxiliary vector (`AT_PAGESZ)`: no libc call and no extra crate.
+/// Page size from the auxiliary vector (`AT_PAGESZ`): no libc call and no extra crate.
 fn page_size_bytes() -> u64 {
     const AT_PAGESZ: u64 = 6;
     let Ok(auxv) = fs::read("/proc/self/auxv") else {
