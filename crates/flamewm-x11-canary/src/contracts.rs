@@ -28,13 +28,14 @@ pub(crate) fn j13_hints_resizable(values: &[u32]) -> bool {
 }
 
 pub(crate) fn j13_resize_edges(w: u32, h: u32, x: i16, y: i16) -> (bool, bool, bool, bool) {
-    let width = w.clamp(1, u32::from(u16::MAX)) as i16;
-    let height = h.clamp(1, u32::from(u16::MAX)) as i16;
+    // Widths above i16::MAX must not wrap negative, so the edge math runs in i32.
+    let width = w.clamp(1, u32::from(u16::MAX)) as i32;
+    let height = h.clamp(1, u32::from(u16::MAX)) as i32;
     (
         x <= 6,
-        x >= width.saturating_sub(6),
+        i32::from(x) >= width - 6,
         y <= 6,
-        y >= height.saturating_sub(6),
+        i32::from(y) >= height - 6,
     )
 }
 
@@ -103,5 +104,13 @@ mod j13_tests {
         }
         let (l, r, t, b) = j13_resize_edges(400, 300, 200, 150);
         assert!(!(l || r || t || b));
+    }
+
+    #[test]
+    pub(crate) fn wide_window_has_no_false_right_edge() {
+        // 40000 as i16 wraps negative; the middle of the window must not read as the right edge.
+        let (l, r, t, b) = j13_resize_edges(40000, 40000, 100, 100);
+        assert!(!(l || r || t || b));
+        assert!(!j13_resize_edges(40000, 40000, 32000, 100).1);
     }
 }

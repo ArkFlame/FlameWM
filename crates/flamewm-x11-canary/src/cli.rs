@@ -49,7 +49,7 @@ pub(crate) fn usage() -> ! {
          sr05 [--name <substr>] [--timeout-secs <n>]\n  \
          sr07 [--parent <substr>] [--json]\n  \
          sr08 [--window <id> | --name <substr>] [--json]\n  \
-         sr15 [--name <substr> | --window <id>] [--points x,y;...] [--json]\n  \\
+         sr15 [--name <substr> | --window <id>] [--points x,y;...] [--json]\n  \
           j12 [--scenario panel|start|selection|desktop-menu|context|chrome|drag-ghost|entry-menu|rename|start-power|short-submenu|audio-network|calendar|sticky|chrome-capture|all] [--json]\n  \
            j13 [--scenario ws-latency|task-activate|status-popup|black-frame|resize-cursors|fixed-size|motif-initial|motif-late|title-maximize|sticky-create|multi-resolution|all] [--json]\n  \
           j06 [--scenario postreg-calendar-300|postreg-start-single-surface|postreg-start-app-click|postreg-desktop-icon-wake|postreg-filemanager-map-latency|postreg-title-centered|postreg-resize-8|postreg-fixed-size|postreg-pixmap-ledger|all] [--json]\n  \

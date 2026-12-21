@@ -68,8 +68,11 @@ impl Canary {
     }
 
     pub(crate) fn prop_bytes(&self, window: Window, atom: Atom) -> Vec<u8> {
+        // long_length is in 32-bit units: cap the fetch at 1 MiB so a huge
+        // property cannot make the canary pull an unbounded reply.
+        const MAX_PROP_UNITS: u32 = (1 << 20) / 4;
         self.conn
-            .get_property(false, window, atom, AtomEnum::ANY, 0, u32::MAX)
+            .get_property(false, window, atom, AtomEnum::ANY, 0, MAX_PROP_UNITS)
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|r| r.value)
