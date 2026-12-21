@@ -54,8 +54,10 @@ fn weather_pick_is_accepted_by_real_settings_store_and_enables_feed() {
             &SettingsTransaction {
                 expected_revision: initial,
                 changes: vec![SettingsChange {
+                    // Must differ from the default (clock is on): a same-value write keeps the
+                    // revision (2edc4db8d), so the store would not advance past `initial`.
                     key: "taskbarShowClock".to_owned(),
-                    value: Some(SettingValue::Boolean(true)),
+                    value: Some(SettingValue::Boolean(false)),
                 }],
                 reset_section: None,
             },
