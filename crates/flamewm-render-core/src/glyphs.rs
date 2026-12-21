@@ -1311,8 +1311,8 @@ fn rasterize_text_mask(
     with_run(style, |run| {
         let (x, y, width, height) = run.mask(text, coverage);
         (
-            pen_x.round() as i32 + x,
-            baseline_y.round() as i32 + y,
+            (pen_x.round() as i32).saturating_add(x),
+            (baseline_y.round() as i32).saturating_add(y),
             width,
             height,
         )
