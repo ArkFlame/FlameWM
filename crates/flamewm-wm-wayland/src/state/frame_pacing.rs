@@ -98,7 +98,6 @@ pub fn scene_build(cached: bool, scene_dirty: bool) -> SceneBuild {
 ///
 /// Only a real sync or buffer error does. An empty frame or a clean output must never arm a timer:
 /// that is what keeps an idle compositor at zero periodic paints.
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 #[allow(dead_code)] // kept for the next stage; no live caller yet
 pub fn arm_retry(needs_retry: bool, dirty: bool, paused: bool) -> bool {
     needs_retry && !dirty && !paused
@@ -140,7 +139,6 @@ pub fn retry_owed_not_before(
 /// [`retry_owed_not_before`] keeps returning the target even when nothing is owed (so a late hint
 /// cannot move it). A caller that armed a timer on that `Some(target)` would wake an idle output for
 /// nothing. This is the event-driven form: `None` unless the debt is owed.
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 #[allow(dead_code)] // kept for the next stage; no live caller yet
 pub fn retry_deadline(owed: bool, target: Option<Instant>) -> Option<Instant> {
     if owed { target } else { None }
@@ -156,7 +154,6 @@ pub fn retry_deadline(owed: bool, target: Option<Instant>) -> Option<Instant> {
 pub const SYNC_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 /// [`SYNC_WAIT_BUDGET`] in milliseconds, for the pure decision function.
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 #[allow(dead_code)] // kept for the next stage; no live caller yet
 pub const SYNC_WAIT_BUDGET_MS: u128 = SYNC_WAIT_BUDGET.as_millis();
 
@@ -186,7 +183,6 @@ pub enum SyncWait {
 /// output, so repeated deferrals reach [`SyncWait::Fail`] instead of waiting forever).
 ///
 /// Pure on purpose: the whole sync contract is then testable on a machine without a GPU.
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 #[allow(dead_code)] // kept for the next stage; no live caller yet
 pub fn sync_wait_decision(needs_sync: bool, waited_ms: u128) -> SyncWait {
     sync_wait_decision_with_budget(needs_sync, waited_ms, SYNC_WAIT_BUDGET_MS)

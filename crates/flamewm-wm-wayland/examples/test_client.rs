@@ -71,7 +71,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
                 "zxdg_decoration_manager_v1" => {
-                    state.deco_mgr = Some(registry.bind(name, 1, qh, ()))
+                    state.deco_mgr = Some(registry.bind(name, 1, qh, ()));
                 }
                 _ => {}
             }

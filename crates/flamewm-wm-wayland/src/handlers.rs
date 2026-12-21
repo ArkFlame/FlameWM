@@ -1567,8 +1567,7 @@ impl State {
             .filter(|layer| {
                 self.display
                     .get_client(layer.wl_surface().id())
-                    .ok()
-                    .is_some_and(|c| c.id() == *client)
+                    .is_ok_and(|c| c.id() == *client)
             })
             .count()
     }
@@ -1580,8 +1579,7 @@ impl State {
             .filter(|(_, top)| {
                 self.display
                     .get_client(top.wl_surface().id())
-                    .ok()
-                    .is_some_and(|c| c.id() == *client)
+                    .is_ok_and(|c| c.id() == *client)
             })
             .count()
     }

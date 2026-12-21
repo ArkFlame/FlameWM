@@ -91,7 +91,7 @@ impl State {
         let title = focus
             .and_then(|surface| self.window_for_surface(surface))
             .and_then(|id| self.x11_window(id))
-            .map(|window| window.title());
+            .map(smithay::xwayland::X11Surface::title);
         if press_dismisses_shell_start(pressed, self.session_locked, title.as_deref()) {
             self.shell_dismiss_pending = true;
         }

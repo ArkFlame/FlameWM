@@ -155,18 +155,15 @@ pub(super) fn update(state: &State) {
             let index = cache
                 .iter()
                 .position(|desktop| desktop.surface.window_id() == entry.surface.window_id());
-            let index = match index {
-                Some(index) => index,
-                None => {
-                    cache.push(Desktop {
-                        surface: entry.surface.clone(),
-                        hidden: false,
-                        was_minimized: entry.surface.is_minimized(),
-                    });
-                    // Just pushed: the last index is valid.
-                    cache.len() - 1
-                }
-            };
+            let index = index.unwrap_or_else(|| {
+                cache.push(Desktop {
+                    surface: entry.surface.clone(),
+                    hidden: false,
+                    was_minimized: entry.surface.is_minimized(),
+                });
+                // Just pushed: the last index is valid.
+                cache.len() - 1
+            });
             let desktop = &mut cache[index];
             if desktop.hidden != hidden
                 && entry

@@ -115,15 +115,12 @@ impl Service {
         // times. A moved window or workspace list needs the refresh; anything else only needs the
         // cheap key check (a Panels.SetEdge/SetSize/Pin moves that snapshot alone).
         let mut panels_moved = false;
-        if self.published_windows_generation.get() != Some(generation) {
-            match self.publish_windows() {
-                Some(sent) => {
-                    panels_moved = true;
-                    if sent {
-                        self.published_windows_generation.set(Some(generation));
-                    }
-                }
-                None => {}
+        if self.published_windows_generation.get() != Some(generation)
+            && let Some(sent) = self.publish_windows()
+        {
+            panels_moved = true;
+            if sent {
+                self.published_windows_generation.set(Some(generation));
             }
         }
         panels_moved |= self.publish_workspaces();
@@ -260,7 +257,7 @@ impl Service {
         // restore the cache when a signal fails.
         let before = {
             let mut slot = self.published_workspaces.borrow_mut();
-            std::mem::replace(&mut *slot, Some(snapshot.clone()))
+            slot.replace(snapshot.clone())
         };
         // Move the snapshot into its signal instead of cloning it a second time: the published
         // copy above is the only duplicate the comparison needs.

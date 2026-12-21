@@ -778,7 +778,7 @@ thread_local! {
 
 /// Installs the supervisor every lock launch goes through. Called once at backend startup; a
 /// process without it still launches a tracked client, but nothing watches that client's exit.
-pub fn install_tracked_lock_launch(launch: Rc<dyn Fn(&State, LockCommand)>) {
+pub fn install_tracked_lock_launch(launch: TrackedLockLaunch) {
     TRACKED_LOCK_LAUNCH.with(|slot| *slot.borrow_mut() = Some(launch));
 }
 
