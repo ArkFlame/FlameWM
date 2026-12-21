@@ -970,6 +970,9 @@ impl<C: Connection> Wm<'_, C> {
         self.frame_to_client.remove(&client.frame);
         self.chrome_runtimes.remove(&window);
         self.client_edges.remove(&window);
+        // A dead window must not hold a bounded focus-history slot: the MRU is only pruned when
+        // the switcher opens, so a destroyed id would otherwise push a live window out of it.
+        self.mru.prune(|known| known != window);
         let removed = self.registry.remove_client(window);
         if let Some(renderer) = self.renderer.as_ref() {
             let mut renderer = renderer.borrow_mut();
