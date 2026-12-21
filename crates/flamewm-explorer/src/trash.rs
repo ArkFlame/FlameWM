@@ -3,7 +3,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const MAX_TRASH_ENTRIES: usize = 10_000;
 const MAX_INFO_BYTES: u64 = 64 * 1024;
@@ -183,6 +183,14 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
             "Trash record has no absolute original path",
         ));
     }
+    // A `..` component or NUL in a `Path=` value must not steer the restore elsewhere.
+    let escapes = entry.original.components().any(|c| c == Component::ParentDir);
+    if escapes || entry.original.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Trash record has an unsafe original path",
+        ));
+    }
     if let Some(parent) = entry.original.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -276,6 +284,25 @@ mod tests {
         assert_eq!(date, "2026-10-21T10:00:00");
         assert!(parse_trashinfo("[Trash Info]\nPath=relative\n").is_none());
         assert!(parse_trashinfo("Path=/x\n").is_none());
+    }
+
+    #[test]
+    fn restore_rejects_parent_components_before_creating_parents() {
+        let base = temp_base("unsafe");
+        let stored = base.join("files").join("x.txt");
+        fs::write(&stored, b"trashed").unwrap();
+        let entry = TrashEntry {
+            stored: stored.clone(),
+            info: base.join("info").join("x.trashinfo"),
+            original: base.join("origin").join("..").join("escape").join("x.txt"),
+            deleted: String::new(),
+        };
+        let err = restore(&entry).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(stored.exists());
+        assert!(!base.join("origin").exists());
+        assert!(!base.join("escape").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
