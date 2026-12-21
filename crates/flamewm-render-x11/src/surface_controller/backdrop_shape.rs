@@ -1,6 +1,10 @@
 use super::*;
 use crate::backdrop::LiveSurfaceFrame;
 
+/// How long a read of the published wallpaper layout is reused before the root property is
+/// queried again. Layout changes reach the desktop within this window.
+const WALLPAPER_OUTPUTS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Device-px corner radius of a popup, the same value the retained shape mask uses
 /// (`app::render::backdrop_corner_radius_px`, duplicated here because that module is private).
 pub(super) fn popup_backdrop_radius_px(document: &RuntimeDocument, width: u32, height: u32) -> u32 {
@@ -127,8 +131,21 @@ impl SurfaceController {
         let root = self.root_geometry();
         let desktop = self.desktop.as_mut()?;
         // SAFETY: the controller owns a live display.
-        let outputs = unsafe { crate::backdrop::published_wallpaper_outputs(self.display) };
-        Some(desktop.crop(root, &outputs, rect, opacity, blur))
+        let now = std::time::Instant::now();
+        let fresh = self
+            .wallpaper_outputs_cache
+            .as_ref()
+            .is_some_and(|(read_at, _)| now.duration_since(*read_at) < WALLPAPER_OUTPUTS_TTL);
+        if !fresh {
+            // SAFETY: the controller owns a live display.
+            let outputs = unsafe { crate::backdrop::published_wallpaper_outputs(self.display) };
+            self.wallpaper_outputs_cache = Some((now, outputs));
+        }
+        let outputs = self
+            .wallpaper_outputs_cache
+            .as_ref()
+            .map_or(&[][..], |(_, outputs)| outputs.as_slice());
+        Some(desktop.crop(root, outputs, rect, opacity, blur))
     }
 
     /// Drops the shared live-composition key so the next `live_backdrop` resends pixels.

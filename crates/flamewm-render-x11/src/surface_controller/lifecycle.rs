@@ -36,6 +36,7 @@ impl SurfaceController {
                 press_observer_armed: false,
                 raw_press_observations: Vec::new(),
                 desktop: None,
+                wallpaper_outputs_cache: None,
             })
         }
     }

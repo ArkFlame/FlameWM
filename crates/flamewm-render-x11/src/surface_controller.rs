@@ -234,6 +234,9 @@ pub struct SurfaceController {
     raw_press_observations: Vec<RawPressObservation>,
     /// Desktop layer translucent popups and panels blend over; `None` keeps them solid.
     desktop: Option<crate::backdrop::DesktopLayer>,
+    /// Last read of the root wallpaper-layout property and when it was read; refreshed at most
+    /// once per second so per-tick backdrop requests skip the round trip.
+    wallpaper_outputs_cache: Option<(Instant, Vec<(i32, i32, u32, u32)>)>,
     /// Live desktop-plus-windows composition for translucent surfaces. `None`: not probed yet;
     /// `Some(None)`: unavailable (no picture transform), the desktop-only path is used.
     live_scene: Option<Option<crate::app::live_backdrop::LiveScene>>,
