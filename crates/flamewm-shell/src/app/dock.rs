@@ -484,8 +484,13 @@ pub(crate) fn set_slot_labels(
     labels: &[String],
     mut set: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<(), String> {
+    use std::fmt::Write as _;
+    // One id buffer for the whole sweep: rewritten in place, not one String per slot per projection.
+    let mut id = String::with_capacity(16);
     for (index, label) in labels.iter().enumerate() {
-        set(&format!("dock-slot-{}", index + 1), label)?;
+        id.clear();
+        let _ = write!(id, "dock-slot-{}", index + 1);
+        set(&id, label)?;
     }
     Ok(())
 }
