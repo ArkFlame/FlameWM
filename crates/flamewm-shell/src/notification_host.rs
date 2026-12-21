@@ -560,6 +560,8 @@ impl NotificationHost {
                     settings_projection::SurfaceKind::NotificationCenter,
                 )
             }) {
+                // Partly written: forget the key so the next settings pass retries it.
+                self.settings_projected = None;
                 eprintln!(
                     "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
                 );
@@ -568,6 +570,7 @@ impl NotificationHost {
         if let Err(error) = runtime.with_document(self.surface, |document| {
             settings_projection::apply_surface_glass(document, settings, "notification-card")
         }) {
+            self.settings_projected = None;
             eprintln!(
                 "flamewm-shell: notification toast settings projection failed (nonfatal): {error:?}"
             );
