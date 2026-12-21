@@ -32,8 +32,10 @@ impl DamageRect {
         Self {
             x: 0,
             y: 0,
-            width: width as i32,
-            height: height as i32,
+            // Saturates instead of wrapping: a size past i32::MAX must not describe a negative rect.
+            // `try_from` is not const, so the clamp is written out.
+            width: if width > i32::MAX as u32 { i32::MAX } else { width as i32 },
+            height: if height > i32::MAX as u32 { i32::MAX } else { height as i32 },
         }
     }
 }
@@ -329,5 +331,12 @@ mod tests {
         let mut book = SlotBook::new(1);
         assert_eq!(book.publish(5, &[], false), Err(PublishError::UnknownSlot));
         assert_eq!(book.render_target(), Some(0));
+    }
+
+    #[test]
+    fn full_damage_never_goes_negative_for_huge_sizes() {
+        let rect = DamageRect::full(u32::MAX, 16);
+        assert_eq!((rect.width, rect.height), (i32::MAX, 16));
+        assert_eq!(DamageRect::full(1920, 1080).width, 1920);
     }
 }
