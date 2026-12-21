@@ -123,6 +123,13 @@ fn clear_press_grant_if_idle() {
     }
 }
 
+/// Forgets a held press whose focus surface is gone: its release will never reach the client, so the
+/// mirror and the grant must not outlive it.
+fn forget_held_press() {
+    PRESSED_BUTTONS.with(|held| held.borrow_mut().clear());
+    LAST_PRESS.with(|grant| *grant.borrow_mut() = None);
+}
+
 /// Whether a client-initiated move or resize may start. `press` carries the newest forwarded press
 /// serial and whether that press focused this toplevel's surface tree; `held` says a forwarded
 /// button is still down. All gates are explicit so the rule is testable without a seat or surface.
@@ -1746,7 +1753,15 @@ impl State {
             return None;
         }
         let pointer = self.seat.get_pointer()?;
-        let surface = pointer.current_focus()?;
+        let surface = match pointer.current_focus() {
+            Some(surface) if surface.is_alive() => surface,
+            _ => {
+                // The focused surface died with a button still held: smithay will never deliver that
+                // release, so the mirror must not keep `client_button_held()` true.
+                forget_held_press();
+                return None;
+            }
+        };
         let id = self.window_for_surface_cached(&surface)?;
         // The origin smithay stored at press time: the fit origin for a fitted window.
         let origin = self.client_origin(id)?;
@@ -2657,6 +2672,15 @@ mod relative_coalescer_tests {
 #[cfg(test)]
 mod forwarded_button_tests {
     use super::*;
+
+    #[test]
+    fn dead_focus_forgets_held_press() {
+        State::clear_forwarded_buttons();
+        State::note_forwarded_button(true, 272);
+        forget_held_press();
+        assert!(!client_button_held());
+        assert!(last_press().is_none());
+    }
 
     #[test]
     fn held_buttons_are_deduplicated_and_cleared_by_lock() {

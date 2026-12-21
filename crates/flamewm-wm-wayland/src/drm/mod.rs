@@ -5187,22 +5187,28 @@ impl Drm {
             .handle
             .insert_source(Timer::from_duration(delay), move |_, (), state| {
                 let mut render = false;
-                if let Ok(mut d) = again.try_borrow_mut()
-                    && let Some(out) = d
-                        .surfaces
-                        .iter_mut()
-                        .find(|out| u32::from(out.crtc) == crtc)
-                {
-                    // Check the generation before touching the token: a stale timer from an
-                    // unplugged surface must not clear the live token of a replugged one.
-                    render = timer_generation_matches(
-                        (crtc, generation),
-                        u32::from(out.crtc),
-                        out.generation,
-                    );
-                    if render {
-                        out.refresh_token = None;
+                match again.try_borrow_mut() {
+                    Ok(mut d) => {
+                        if let Some(out) = d
+                            .surfaces
+                            .iter_mut()
+                            .find(|out| u32::from(out.crtc) == crtc)
+                        {
+                            // Check the generation before touching the token: a stale timer from an
+                            // unplugged surface must not clear the live token of a replugged one.
+                            render = timer_generation_matches(
+                                (crtc, generation),
+                                u32::from(out.crtc),
+                                out.generation,
+                            );
+                            if render {
+                                out.refresh_token = None;
+                            }
+                        }
                     }
+                    // A borrow held elsewhere must not strand `refresh_token` as Some forever:
+                    // keep this source alive and retry shortly.
+                    Err(_) => return TimeoutAction::ToDuration(Duration::from_millis(1)),
                 }
                 if render {
                     render_all(state, &again);
