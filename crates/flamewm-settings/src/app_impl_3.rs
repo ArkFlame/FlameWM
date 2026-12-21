@@ -1,6 +1,7 @@
 //! Split from `lib.rs` (`app_impl_3`); see crate docs.
 
 use super::*;
+use std::fmt::Write as _;
 
 /// The palette grid's ids and colours never change: build them once instead of formatting and
 /// re-parsing 78 hex colours on every settle (the picker projects on every input event).
@@ -81,7 +82,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn sync_defaults(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         let labels = self.xdg_cache.borrow_mut().defaults();
         // Reuse one id buffer and borrow each label: a repaint formats no per-row String.
-        use std::fmt::Write as _;
         let mut id = String::new();
         for (slot, value) in labels.iter().enumerate() {
             id.clear();
@@ -107,7 +107,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             a: 0x1a,
         };
         // Reuse one id buffer for the whole node table instead of formatting each id per repaint.
-        use std::fmt::Write as _;
         let mut id = String::new();
         for index in 0..display_canvas::CANVAS_NODES {
             id.clear();
@@ -270,7 +269,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let label = slider.unit.label(value);
         // One reused id buffer for the four nodes of this slider instead of four `format!`s per
         // pointer sample (a drag projects this slider on every motion event).
-        use std::fmt::Write as _;
         let mut id = String::new();
         let _ = write!(id, "{}-value", slider.slug);
         document.text_ref(&id, &label)?;
@@ -808,7 +806,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         optional_text(document, "taskbar-output-title", title);
         // One visual-order sort feeds every slot; a per-slot lookup would sort each time.
         let order = self.ordered_output_indices();
-        use std::fmt::Write as _;
         let mut id = String::new();
         for slot in 0..OUTPUT_PAGE_SLOTS {
             id.clear();
