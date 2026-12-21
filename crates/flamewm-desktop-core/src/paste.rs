@@ -26,8 +26,6 @@ fn entry_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// Splits `name` into stem and extension at the last dot. Dotfiles such as `.env` and names
-/// without a dot keep the whole name as the stem.
 /// Name for a pasted entry inside `directory`. Keeps `name` when free; otherwise `stem (copy).ext`,
 /// then `stem (copy N).ext` for N from 2. Never returns an existing entry.
 #[must_use]
