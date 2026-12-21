@@ -1327,7 +1327,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             &mut *document,
             |document| {
                 document.ui_font_defaults(
-                    self.integer_setting("fontSizeOffset").unwrap_or(0) as f32,
+                    // Same -2..=4 range the desktop projection clamps to; a config value outside
+                    // it must not reach the layout as an absurd font size.
+                    self.integer_setting("fontSizeOffset").unwrap_or(0).clamp(-2, 4) as f32,
                     self.bool_setting("fontBold"),
                 )?;
                 document.ui_text_shadow(!matches!(
