@@ -493,10 +493,14 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
         CONFIGURE_NOTIFY => {
             // SAFETY: the discriminator selects XConfigureEvent.
             let configure = unsafe { event.xconfigure };
+            // A restack (raise/lower) is also a ConfigureNotify, with a new above-sibling: the cached
+            // root order is stale for a frame or for our own top-level whatever its geometry did.
+            if configure.window == ctx.own_top || ctx.frames.contains(&configure.window) {
+                ctx.cache.invalidate_stack();
+            }
             if configure.window == ctx.own_top || !ctx.frames.contains(&configure.window) {
                 return (true, false);
             }
-            // Geometry is the only cached field this changes; stacking order stays put.
             ctx.cache.invalidate_window(configure.window);
             let moved = (
                 configure.x,
@@ -1404,13 +1408,14 @@ mod tests {
         assert!(!cache.frames_dirty.get());
         cache.clear_invalidation();
 
-        // A frame configure invalidates only that frame's cached geometry.
+        // A frame configure invalidates its cached geometry and the root order: a restack is also
+        // a ConfigureNotify.
         assert_eq!(
             classify_event(&root_event(CONFIGURE_NOTIFY, 0x400), &ctx),
             (true, true)
         );
         assert!(cache.dirty_windows.borrow().contains(&0x400));
-        assert!(!cache.stack_dirty.get());
+        assert!(cache.stack_dirty.get());
         cache.clear_invalidation();
 
         // An unmap can also change the stacking order and the geometry of its window.
