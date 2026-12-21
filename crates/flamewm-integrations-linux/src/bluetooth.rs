@@ -379,12 +379,12 @@ struct BluetoothState {
     available: bool,
     powered: bool,
     devices: BTreeMap<String, DeviceEntry>,
-    /// Serial of the in-flight `GetManagedObjects`, if any.
-    pending: Option<u32>,
+    /// Serial and send time of the in-flight `GetManagedObjects`, if any.
+    pending: Option<(u32, Instant)>,
     /// Authoritative `Discovering` per adapter path, as last reported by `BlueZ`.
     discovering: BTreeMap<String, bool>,
-    /// In-flight discovery calls: reply serial to (adapter path, wanted state).
-    discovery_pending: BTreeMap<u32, (String, bool)>,
+    /// In-flight discovery calls: reply serial to (adapter path, wanted state, send time).
+    discovery_pending: BTreeMap<u32, (String, bool, Instant)>,
     /// Bumped only when adapter or device state visible in a snapshot changes.
     revision: u64,
     /// Last built snapshot and its revision. Rebuilt lazily when `revision` moves.
@@ -425,6 +425,12 @@ fn device_visible(entry: &DeviceEntry) -> bool {
         || entry.trusted
         || entry.connected
 }
+
+/// A reply unanswered this long is abandoned: its expectation is dropped, so a lost reply cannot
+/// hold the object-list slot or the discovery dedupe forever.
+const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most discovery calls awaiting a reply; past it the oldest expectation is dropped.
+const MAX_DISCOVERY_PENDING: usize = 16;
 
 /// Most devices a snapshot carries: `BlueZ` lists every device it ever saw, so a crowded place would
 /// otherwise grow the snapshot, its wire encoding and the UI rows without bound.
@@ -493,11 +499,36 @@ impl BluetoothState {
             && !self
                 .discovery_pending
                 .values()
-                .any(|(path, wanted)| path == adapter && *wanted != want))
+                .any(|(path, wanted, _)| path == adapter && *wanted != want))
             || self
                 .discovery_pending
                 .values()
-                .any(|(path, wanted)| path == adapter && *wanted == want)
+                .any(|(path, wanted, _)| path == adapter && *wanted == want)
+    }
+
+    /// Drops in-flight expectations sent at or before `now - PENDING_TIMEOUT`. A late reply for
+    /// a dropped serial is then no longer matched and is ignored.
+    fn expire_pending(&mut self, now: Instant) {
+        let expired = |since: Instant| now.duration_since(since) >= PENDING_TIMEOUT;
+        if self.pending.is_some_and(|(_, since)| expired(since)) {
+            self.pending = None;
+        }
+        self.discovery_pending.retain(|_, (_, _, since)| !expired(*since));
+    }
+
+    /// Keeps `discovery_pending` within `MAX_DISCOVERY_PENDING` by dropping the oldest entry.
+    /// Callers insert one entry at a time, so a single removal restores the bound.
+    fn cap_discovery_pending(&mut self) {
+        if self.discovery_pending.len() > MAX_DISCOVERY_PENDING {
+            let oldest = self
+                .discovery_pending
+                .iter()
+                .min_by_key(|(_, entry)| entry.2)
+                .map(|(serial, _)| *serial);
+            if let Some(serial) = oldest {
+                self.discovery_pending.remove(&serial);
+            }
+        }
     }
 
     /// Records a change to snapshot-visible state.
@@ -558,7 +589,7 @@ impl BluetoothState {
                         self.discovering.remove(&adapter);
                         // A start/stop reply still in flight must not re-insert a stale flag.
                         self.discovery_pending
-                            .retain(|_, (path, _)| *path != adapter);
+                            .retain(|_, (path, _, _)| *path != adapter);
                     }
                 } else if let ("Discovering", MessageItem::Bool(on)) = (key, value) {
                     self.discovering.insert(self.adapter_path.clone(), *on);
@@ -624,7 +655,7 @@ impl BluetoothState {
         self.powered = false;
         self.devices.clear();
         self.discovery_pending
-            .retain(|_, (adapter, _)| adapter.as_str() != path);
+            .retain(|_, (adapter, _, _)| adapter.as_str() != path);
         if changed {
             self.bump();
         }
@@ -812,7 +843,7 @@ impl BluetoothState {
             return Ok(self.apply_signal(message));
         }
         if let Some(serial) = message.get_reply_serial()
-            && let Some((adapter, want)) = self.discovery_pending.remove(&serial)
+            && let Some((adapter, want, _)) = self.discovery_pending.remove(&serial)
         {
             // Only a success reply starts/stops a session; the `Discovering` property
             // signal remains the final authority. An error leaves state untouched.
@@ -823,7 +854,10 @@ impl BluetoothState {
             }
             return Ok(true);
         }
-        if self.pending.is_none() || message.get_reply_serial() != self.pending {
+        let Some((pending_serial, _)) = self.pending else {
+            return Ok(false);
+        };
+        if message.get_reply_serial() != Some(pending_serial) {
             return Ok(false);
         }
         self.pending = None;
@@ -1040,7 +1074,7 @@ impl BluetoothDeviceControl {
             return Ok(());
         };
         let serial = pump.send(managed_objects_message()?)?;
-        self.state.borrow_mut().pending = Some(serial);
+        self.state.borrow_mut().pending = Some((serial, Instant::now()));
         Ok(())
     }
 
@@ -1077,6 +1111,7 @@ impl BluetoothDeviceControl {
     /// drops the pump here: the watch falls back to the dormant fd, the mirror is cleared and the
     /// in-file reconnect is armed. Returning `Ok` keeps the reactor from re-reporting the dead fd.
     pub fn on_ready(&self) -> FlameResult<usize> {
+        self.state.borrow_mut().expire_pending(Instant::now());
         let (drained, connected) = {
             let link = self.link.borrow();
             let Some(pump) = link.pump.as_ref() else {
@@ -1215,7 +1250,8 @@ impl BluetoothDeviceControl {
     /// this facade owns the session it started.
     pub fn set_discovering(&self, want: bool) -> FlameResult<bool> {
         let adapter = {
-            let state = self.state.borrow();
+            let mut state = self.state.borrow_mut();
+            state.expire_pending(Instant::now());
             if want && (!state.available || !state.powered || self.rfkill_blocked) {
                 return Ok(false);
             }
@@ -1235,10 +1271,9 @@ impl BluetoothDeviceControl {
             .as_ref()
             .ok_or_else(|| FlameError::unavailable("system bus unavailable"))?;
         let serial = pump.send(message)?;
-        self.state
-            .borrow_mut()
-            .discovery_pending
-            .insert(serial, (adapter, want));
+        let mut state = self.state.borrow_mut();
+        state.discovery_pending.insert(serial, (adapter, want, Instant::now()));
+        state.cap_discovery_pending();
         Ok(true)
     }
 
@@ -1536,7 +1571,7 @@ mod tests {
         let reply = reply_with(strs("not objects"), 1);
         assert!(parse_managed_objects(&reply, DEFAULT_ADAPTER).is_err());
         let mut state = BluetoothState::new(ADAPTER.to_owned());
-        state.pending = Some(4);
+        state.pending = Some((4, Instant::now()));
         let reply = reply_with(strs("not objects"), 4);
         assert!(state.absorb(&reply).is_err());
         assert_eq!(state.pending, None);
@@ -1598,7 +1633,7 @@ mod tests {
     #[test]
     fn only_the_pending_serial_replaces_the_list() {
         let mut state = BluetoothState::new(ADAPTER.to_owned());
-        state.pending = Some(2);
+        state.pending = Some((2, Instant::now()));
         assert!(!state.absorb(&reply_with(fixture(), 1)).expect("stale"));
         assert!(state.devices.is_empty());
         assert!(state.absorb(&reply_with(fixture(), 2)).expect("fresh"));
@@ -1612,11 +1647,27 @@ mod tests {
         let mut state = BluetoothState::new(ADAPTER.to_owned());
         let mut call = managed_objects_message().expect("call");
         call.set_serial(3);
-        state.pending = Some(3);
+        state.pending = Some((3, Instant::now()));
         let name = ErrorName::new("org.freedesktop.DBus.Error.ServiceUnknown").expect("name");
         let err = call.error(&name, c"Service unknown");
         assert!(state.absorb(&err).expect("absorb"));
         assert_eq!(state.pending, None);
+        assert!(state.devices.is_empty());
+    }
+
+    #[test]
+    fn expired_expectations_drop_and_late_reply_is_ignored() {
+        let now = Instant::now();
+        let stale = now - PENDING_TIMEOUT - Duration::from_secs(1);
+        let mut state = BluetoothState::new(ADAPTER.to_owned());
+        state.pending = Some((5, stale));
+        state.discovery_pending.insert(6, (ADAPTER.to_owned(), true, stale));
+        state.discovery_pending.insert(7, (ADAPTER.to_owned(), true, now));
+        state.expire_pending(now);
+        assert_eq!(state.pending, None);
+        assert_eq!(state.discovery_pending.keys().copied().collect::<Vec<_>>(), [7]);
+        // A late reply for the expired list serial no longer matches and changes nothing.
+        assert!(!state.absorb(&reply_with(fixture(), 5)).expect("late"));
         assert!(state.devices.is_empty());
     }
 
