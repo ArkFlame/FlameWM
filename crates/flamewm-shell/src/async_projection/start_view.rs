@@ -729,19 +729,37 @@ fn project_app_window(
         0,
         crate::projection::start_scroll_max(rows.len()),
     );
-    let row_height = start_app_row_height(document).unwrap_or(0);
+    let mut row_height = start_app_row_height(document).unwrap_or(0);
+    // The previous projection may have hidden every app slot (an empty category), and a hidden row
+    // has no layout box. The pitch then measures 0, `visible_window` yields an empty window, and the
+    // rows stay hidden: a blank flyout that no later projection can recover from. Show the slots this
+    // window needs so the next measurement lays them out.
+    if row_height == 0 && !rows.is_empty() {
+        let mut button_id = String::with_capacity("start-app-slot-".len() + 2);
+        for slot in 1..=rows.len().min(START_APP_SLOT_COUNT) {
+            button_id.clear();
+            let _ = write!(button_id, "start-app-slot-{slot}");
+            document.visible(&button_id, true)?;
+        }
+        row_height = start_app_row_height(document).unwrap_or(0);
+    }
     debug_assert!(
         rows.is_empty() || row_height > 0,
         "visible Start row must lay out"
     );
-    let scroll_px =
-        u32::try_from(scroll_rows.saturating_mul(row_height as usize)).unwrap_or(u32::MAX);
-    let (first, last) = flamewm_shell_core::status::visible_window(
-        rows.len(),
-        row_height,
-        START_APP_SLOT_COUNT as u32 * row_height,
-        scroll_px,
-    );
+    let (first, last) = if row_height == 0 {
+        // Still unmeasurable: list the rows at the clamped offset instead of an empty window.
+        (scroll_rows, (scroll_rows + START_APP_SLOT_COUNT).min(rows.len()))
+    } else {
+        let scroll_px =
+            u32::try_from(scroll_rows.saturating_mul(row_height as usize)).unwrap_or(u32::MAX);
+        flamewm_shell_core::status::visible_window(
+            rows.len(),
+            row_height,
+            START_APP_SLOT_COUNT as u32 * row_height,
+            scroll_px,
+        )
+    };
     let window = rows.get(first..last.min(rows.len())).unwrap_or_default();
     let id_capacity = "start-app-slot-".len() + 2;
     let (mut button_id, mut label_id, mut icon_id) = (
@@ -1273,6 +1291,47 @@ mod tests {
             start_flyout_row_index(&all_programs, StartCategory::All, "", &session),
             Some(0)
         );
+    }
+
+    #[test]
+    fn flyout_rows_survive_an_empty_category_projected_before_them() {
+        // Regression: an empty category hides every app slot. The next category's row pitch then
+        // measured 0 (no laid-out row), the window came out empty, and its rows stayed hidden.
+        let model = StartModel::new(vec![
+            start_test_app("org.example.chess", "Chess", "Game"),
+            start_test_app("org.example.gimp", "GIMP", "Graphics"),
+        ]);
+        let session = SessionCapabilities::default();
+        let mut doc = FakeDoc::default();
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Internet,
+            "",
+            &session,
+            None,
+            0,
+            false,
+        )
+        .expect("the empty category projects");
+        assert_eq!(doc.visible.get("start-app-slot-1"), Some(&false));
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Games,
+            "",
+            &session,
+            None,
+            0,
+            false,
+        )
+        .expect("the populated category projects");
+        assert_eq!(doc.visible.get("start-app-slot-1"), Some(&true));
+        assert_eq!(
+            doc.texts.get("start-app-slot-1-label").map(String::as_str),
+            Some("Chess")
+        );
+        assert_eq!(doc.visible.get("start-app-slot-2"), Some(&false));
     }
 
     #[test]
