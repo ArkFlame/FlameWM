@@ -24,24 +24,38 @@ fn is_link_char(c: char) -> bool {
 
 /// Trims sentence punctuation from the end, and any closing bracket that has no opener in the link.
 fn trim_end(chars: &[char], start: usize, mut end: usize) -> usize {
+    // Per kind (`)`, `]`, `}`): closers minus openers in chars[start..end], kept as a running tally
+    // and decremented as each closer is trimmed. Rescanning the body per closer was quadratic on a
+    // long run of `)` (every mouse move over the row calls this).
+    let mut surplus = [0_isize; 3];
+    for &c in &chars[start..end] {
+        match c {
+            ')' => surplus[0] += 1,
+            '(' => surplus[0] -= 1,
+            ']' => surplus[1] += 1,
+            '[' => surplus[1] -= 1,
+            '}' => surplus[2] += 1,
+            '{' => surplus[2] -= 1,
+            _ => {}
+        }
+    }
     while end > start {
         let last = chars[end - 1];
-        let unbalanced = match last {
-            ')' | ']' | '}' => {
-                let (open, close) = match last {
-                    ')' => ('(', ')'),
-                    ']' => ('[', ']'),
-                    _ => ('{', '}'),
-                };
-                let body = &chars[start..end];
-                body.iter().filter(|&&c| c == close).count()
-                    > body.iter().filter(|&&c| c == open).count()
-            }
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' => true,
-            _ => false,
+        let kind = match last {
+            ')' => Some(0),
+            ']' => Some(1),
+            '}' => Some(2),
+            _ => None,
+        };
+        let unbalanced = match kind {
+            Some(kind) => surplus[kind] > 0,
+            None => matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\''),
         };
         if !unbalanced {
             break;
+        }
+        if let Some(kind) = kind {
+            surplus[kind] -= 1;
         }
         end -= 1;
     }
