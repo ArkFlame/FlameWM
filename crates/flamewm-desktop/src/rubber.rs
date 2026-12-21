@@ -354,14 +354,26 @@ pub(super) fn sync_selection_visuals(
         Some(mut projected) if !style_changed => {
             // Only ids in the symmetric difference of snapshot and selection changed. Each is
             // written and the snapshot is patched in place, so nothing is rescanned or re-cloned.
-            let changes =
-                selection_changes(&projected.selected, state.selection.selected(), |id| {
-                    state
-                        .model
-                        .items()
-                        .position(|item| item.id.as_str() == id)
-                        .filter(|index| *index < SLOT_COUNT)
-                });
+            // The id -> slot map is built at most once per sync and only when a change exists. A
+            // linear `position` scan per changed id made a select-all over a large directory
+            // quadratic on the UI thread.
+            let positions: std::cell::OnceCell<HashMap<&str, usize>> = std::cell::OnceCell::new();
+            let changes = selection_changes(
+                &projected.selected,
+                state.selection.selected(),
+                |id| {
+                    positions
+                        .get_or_init(|| {
+                            let mut map = HashMap::new();
+                            for (index, item) in state.model.items().take(SLOT_COUNT).enumerate() {
+                                map.entry(item.id.as_str()).or_insert(index);
+                            }
+                            map
+                        })
+                        .get(id)
+                        .copied()
+                },
+            );
             for (position, id, selected) in changes {
                 if let Some(index) = position {
                     let slot = projection::item_slot_id(index);
