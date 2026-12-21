@@ -1199,7 +1199,12 @@ pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     let dest=base.join("gtk-3.0/bookmarks");
     let escaped=flamewm_api::uri::percent_encode_path(path.as_os_str().as_bytes());
     let uri=format!("file://{escaped}");
-    let current=fs::read_to_string(&dest).unwrap_or_default();
+    // Bounded read: an oversized or unreadable bookmarks file is an error, never appended to blind.
+    let current=match flamewm_api::safe_config::read_text(&dest) {
+        Ok(text)=>text,
+        Err(flamewm_api::safe_config::ReadFailure::NotFound)=>String::new(),
+        Err(_)=>return Err(io::Error::new(io::ErrorKind::InvalidData,"bookmarks file is unreadable, not UTF-8 or too large")),
+    };
     if current.lines().any(|line|line.split_whitespace().next()==Some(uri.as_str())) {return Ok(());}
     fs::create_dir_all(dest.parent().unwrap_or(home))?;
     // A bookmarks file without a trailing newline must not have the new URI glued onto its last line.
