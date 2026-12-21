@@ -97,6 +97,9 @@ fn wipe_bytes(bytes: &mut [u8]) {
 pub(crate) fn wipe(text: &mut String) {
     // Overwrite the bytes in place before releasing the allocation.
     let mut bytes = std::mem::take(text).into_bytes();
+    // Spare capacity past `len` can hold earlier, longer edits of the same secret; zero-extend to
+    // the full allocation first so the wipe covers every byte the allocation holds.
+    bytes.resize(bytes.capacity(), 0);
     wipe_bytes(&mut bytes);
     std::hint::black_box(&bytes);
 }
