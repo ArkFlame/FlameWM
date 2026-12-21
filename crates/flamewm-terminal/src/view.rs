@@ -183,7 +183,10 @@ fn runs_for_line(
     let block = options.cursor_shape == CursorShape::Block;
     let mut n = 0;
     let mut col = 0;
-    while col < line.len() {
+    // A scrollback line keeps the width it was captured at: after the window narrows it is wider than the pane, and
+    // its cells past the pane edge must not be painted.
+    let visible = line.len().min(screen.cols());
+    while col < visible {
         let cell = &line[col];
         if cell.attrs & attr::SPACER != 0 {
             col += 1;
