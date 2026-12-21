@@ -419,16 +419,15 @@ pub fn solve_panel_slot_sizes(
             }
         }
         Ordering::Less => {
-            let mut extra = axis - total(&sizes);
-            while extra > 0 {
-                for index in [PanelSlot::Tasks as usize, PanelSlot::Spacer as usize] {
-                    if extra == 0 {
-                        break;
-                    }
-                    sizes[index] = sizes[index].saturating_add(1);
-                    extra -= 1;
-                }
-            }
+            // Same split as handing out one unit at a time, alternating Tasks then Spacer, in O(1).
+            let extra = axis - total(&sizes);
+            let tasks = PanelSlot::Tasks as usize;
+            let spacer = PanelSlot::Spacer as usize;
+            let spacer_share = extra / 2;
+            let grown = i64::from(sizes[tasks]) + (extra - spacer_share);
+            sizes[tasks] = i32::try_from(grown).unwrap_or(i32::MAX);
+            let spacer_grown = i64::from(sizes[spacer]) + spacer_share;
+            sizes[spacer] = i32::try_from(spacer_grown).unwrap_or(i32::MAX);
         }
         Ordering::Equal => {}
     }
