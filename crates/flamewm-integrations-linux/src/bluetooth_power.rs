@@ -59,11 +59,15 @@ pub fn load(path: &Path) -> Option<PowerIntent> {
         .and_then(|text| PowerIntent::parse(&text))
 }
 
+/// Writes through a sibling temp file and renames it into place, so a crash mid-write never
+/// leaves a truncated file that `load` would read back as unset.
 pub fn save(path: &Path, intent: PowerIntent) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{}\n", intent.as_str()))
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, format!("{}\n", intent.as_str()))?;
+    fs::rename(&tmp, path)
 }
 
 /// Startup decision, settled by the first adapter observation. Returns `true` at most once, and

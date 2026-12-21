@@ -944,6 +944,8 @@ pub struct BluetoothDeviceControl {
     power_store: Option<PathBuf>,
     power_restore: RefCell<StartupPowerRestore>,
     user_power_toggled: Cell<bool>,
+    /// A user power choice made before the adapter was first seen; applied on first observation.
+    pending_power: Cell<Option<bool>>,
 }
 
 impl BluetoothDeviceControl {
@@ -965,6 +967,7 @@ impl BluetoothDeviceControl {
             power_store,
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
+            pending_power: Cell::new(None),
         };
         if let Err(error) = control.subscribe() {
             eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
@@ -1132,6 +1135,14 @@ impl BluetoothDeviceControl {
             let state = self.state.borrow();
             (state.available, state.powered)
         };
+        if let Some(want) = self.pending_power.get().filter(|_| available) {
+            self.pending_power.set(None);
+            if want != powered && let Err(error) = self.request_power(want) {
+                eprintln!(
+                    "flamewm-integrations-linux: bluetooth deferred power request failed: {error}"
+                );
+            }
+        }
         let due = self.power_restore.borrow_mut().power_off_due(
             self.power_intent,
             available,
@@ -1245,6 +1256,11 @@ impl BluetoothDeviceControl {
             && let Err(error) = bluetooth_power::save(path, PowerIntent::from_powered(powered))
         {
             eprintln!("flamewm-integrations-linux: bluetooth power choice not saved: {error}");
+        }
+        if !self.state.borrow().available {
+            // Not seen yet: keep the choice for the first observation instead of dropping it.
+            self.pending_power.set(Some(powered));
+            return Ok(());
         }
         self.request_power(powered)
     }
@@ -1625,6 +1641,7 @@ mod tests {
             power_store: None,
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
+            pending_power: Cell::new(None),
         };
         assert!(
             control
@@ -1647,6 +1664,7 @@ mod tests {
             power_store: None,
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
+            pending_power: Cell::new(None),
         };
         let action = flamewm_api::system::BluetoothDeviceAction::new(DeviceOp::Pair, MAC)
             .expect("valid address");
@@ -1665,6 +1683,7 @@ mod tests {
             power_store: None,
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
+            pending_power: Cell::new(None),
         }
     }
 
