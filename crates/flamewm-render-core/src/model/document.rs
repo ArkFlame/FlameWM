@@ -1432,7 +1432,12 @@ impl RuntimeDocument {
             if !self.is_visible(index) {
                 return false;
             }
-            let Some(parent) = self.document.nodes[index as usize].parent else {
+            // A stale index (from a retained z-order or pointer target) is not visible; it must
+            // not panic while hidden nodes exist.
+            let Some(node) = self.document.nodes.get(index as usize) else {
+                return false;
+            };
+            let Some(parent) = node.parent else {
                 return true;
             };
             index = parent;
