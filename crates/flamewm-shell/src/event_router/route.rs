@@ -950,6 +950,8 @@ impl ShellLoop {
             {
                 self.shell
                     .open_start_app_context_scoped(app, Some(pointer), interaction.clone());
+                // C04: a menu opening drops any helper popup on the same turn, as the Start row does.
+                self.close_quick_control_nonfatal();
                 return self.apply_controls(runtime);
             }
             return Ok(());
