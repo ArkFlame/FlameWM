@@ -271,8 +271,8 @@ impl Ribbons {
             .span_rects
             .iter()
             .map(|r| Rect {
-                x: r.x - bounds.x,
-                y: r.y - bounds.y,
+                x: r.x.saturating_sub(bounds.x),
+                y: r.y.saturating_sub(bounds.y),
                 ..*r
             })
             .collect();

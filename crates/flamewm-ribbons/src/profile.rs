@@ -3,7 +3,16 @@ pub const LIFETIME_S: f64 = 8.5;
 
 /// Hermite smoothstep, clamped to `[0, 1]` outside `[e0, e1]`.
 pub fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    // A zero-width edge (degenerate viewport, `min_dim == 0`) is a step; `0/0` would be NaN and
+    // poison the heading and position of every ribbon.
+    let span = e1 - e0;
+    let t = if span > 0.0 {
+        ((x - e0) / span).clamp(0.0, 1.0)
+    } else if x >= e1 {
+        1.0
+    } else {
+        0.0
+    };
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -107,5 +116,12 @@ mod tests {
         assert_eq!(smoothstep(0.0, 1.0, -1.0), 0.0);
         assert_eq!(smoothstep(0.0, 1.0, 2.0), 1.0);
         assert!((smoothstep(0.0, 1.0, 0.5) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn smoothstep_zero_width_edge_is_a_step_not_nan() {
+        assert_eq!(smoothstep(0.0, 0.0, 0.0), 1.0);
+        assert_eq!(smoothstep(0.0, 0.0, -1.0), 0.0);
+        assert_eq!(smoothstep(0.0, 0.0, 1.0), 1.0);
     }
 }
