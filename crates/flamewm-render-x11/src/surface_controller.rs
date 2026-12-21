@@ -20,8 +20,6 @@ mod teardown;
 mod window_state;
 use teardown::*;
 
-#[cfg(test)]
-mod tests;
 
 use dock::*;
 pub use geometry_trace::*;
@@ -763,3 +761,6 @@ impl SurfaceController {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

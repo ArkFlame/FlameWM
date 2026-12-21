@@ -2,8 +2,6 @@ mod backend;
 mod classifier;
 mod device;
 mod fallback;
-#[cfg(test)]
-mod fault_tests;
 mod gles;
 mod helper;
 mod status;
@@ -1245,3 +1243,6 @@ mod tests {
         assert!(worst <= 8, "worst channel diff {worst}");
     }
 }
+
+#[cfg(test)]
+mod fault_tests;

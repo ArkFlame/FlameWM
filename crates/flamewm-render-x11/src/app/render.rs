@@ -118,33 +118,6 @@ fn scroll_fingerprint(document: &RuntimeDocument) -> u64 {
     hash
 }
 
-#[cfg(test)]
-mod static_shape_tests {
-    use super::*;
-
-    #[test]
-    fn static_shape_changes_on_resize_or_style_and_dynamic_masks_are_not_memoized() {
-        let dock = static_shape_key(1920, 50, 12).unwrap();
-        assert_eq!(dock, static_shape_key(1920, 50, 12).unwrap());
-        assert_ne!(dock, static_shape_key(1920, 49, 12).unwrap());
-        assert_ne!(dock, static_shape_key(1920, 50, 13).unwrap());
-        assert_eq!(static_shape_key(1920, 50, 0), None);
-    }
-
-    #[test]
-    fn invalidated_shape_latch_does_not_skip_reapplication() {
-        let key = static_shape_key(800, 48, 12);
-        assert!(fixed_shape_unchanged(key, key, true));
-        // A slide or an overlay mask writer invalidates the server shape latch.
-        assert!(!fixed_shape_unchanged(key, key, false));
-        assert!(!fixed_shape_unchanged(
-            key,
-            static_shape_key(801, 48, 12),
-            true,
-        ));
-        assert!(!fixed_shape_unchanged(key, None, true));
-    }
-}
 
 impl X11App {
     /// Intersect the clip stack and apply via XSetClipRectangles on the GC.
@@ -846,6 +819,70 @@ pub(crate) fn surface_clear_pixel(role: X11WindowRole, depth: i32) -> std::os::r
     }
 }
 
+
+
+
+
+
+/// Cached root origin to reuse for a publish, or `None` when a fresh query is required.
+pub(crate) fn root_origin_reuse(
+    cached: Option<(i32, i32)>,
+    events_pending: bool,
+) -> Option<(i32, i32)> {
+    if events_pending {
+        return None;
+    }
+    cached
+}
+
+#[cfg(test)]
+mod root_origin_tests {
+    use super::root_origin_reuse;
+
+    #[test]
+    fn cached_origin_is_reused_only_when_no_events_are_pending() {
+        assert_eq!(root_origin_reuse(Some((3, 4)), false), Some((3, 4)));
+        assert_eq!(
+            root_origin_reuse(Some((3, 4)), true),
+            None,
+            "pending events force a query"
+        );
+        assert_eq!(
+            root_origin_reuse(None, false),
+            None,
+            "no cache forces a query"
+        );
+    }
+}
+
+#[cfg(test)]
+mod static_shape_tests {
+    use super::*;
+
+    #[test]
+    fn static_shape_changes_on_resize_or_style_and_dynamic_masks_are_not_memoized() {
+        let dock = static_shape_key(1920, 50, 12).unwrap();
+        assert_eq!(dock, static_shape_key(1920, 50, 12).unwrap());
+        assert_ne!(dock, static_shape_key(1920, 49, 12).unwrap());
+        assert_ne!(dock, static_shape_key(1920, 50, 13).unwrap());
+        assert_eq!(static_shape_key(1920, 50, 0), None);
+    }
+
+    #[test]
+    fn invalidated_shape_latch_does_not_skip_reapplication() {
+        let key = static_shape_key(800, 48, 12);
+        assert!(fixed_shape_unchanged(key, key, true));
+        // A slide or an overlay mask writer invalidates the server shape latch.
+        assert!(!fixed_shape_unchanged(key, key, false));
+        assert!(!fixed_shape_unchanged(
+            key,
+            static_shape_key(801, 48, 12),
+            true,
+        ));
+        assert!(!fixed_shape_unchanged(key, None, true));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1213,37 +1250,6 @@ mod partial_fill_clip_tests {
         assert_eq!(
             partial_fill_clip(Rect::new(60.0, 85.0, 20.0, 5.0), Some(region)),
             None
-        );
-    }
-}
-
-/// Cached root origin to reuse for a publish, or `None` when a fresh query is required.
-pub(crate) fn root_origin_reuse(
-    cached: Option<(i32, i32)>,
-    events_pending: bool,
-) -> Option<(i32, i32)> {
-    if events_pending {
-        return None;
-    }
-    cached
-}
-
-#[cfg(test)]
-mod root_origin_tests {
-    use super::root_origin_reuse;
-
-    #[test]
-    fn cached_origin_is_reused_only_when_no_events_are_pending() {
-        assert_eq!(root_origin_reuse(Some((3, 4)), false), Some((3, 4)));
-        assert_eq!(
-            root_origin_reuse(Some((3, 4)), true),
-            None,
-            "pending events force a query"
-        );
-        assert_eq!(
-            root_origin_reuse(None, false),
-            None,
-            "no cache forces a query"
         );
     }
 }

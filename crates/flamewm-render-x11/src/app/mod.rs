@@ -48,8 +48,6 @@ mod geometry;
 mod gpu_frame;
 mod images;
 mod paranoid_damage;
-#[cfg(test)]
-mod region_equivalence_tests;
 mod xdnd;
 pub(crate) use images::{upload_argb32_image, upload_opaque_argb32_image};
 mod input;
@@ -1193,32 +1191,6 @@ fn live_extent_or_cached(queried: bool, live: (u32, u32), cached: (i32, i32)) ->
     (w.max(1), h.max(1))
 }
 
-#[cfg(test)]
-mod live_extent_tests {
-    use super::live_extent_or_cached;
-
-    #[test]
-    fn live_size_wins_after_xrandr_shrink() {
-        // Cached Xlib size still reports the pre-resize 1280x800; the server says 1024x768.
-        assert_eq!(
-            live_extent_or_cached(true, (1024, 768), (1280, 800)),
-            (1024, 768)
-        );
-    }
-
-    #[test]
-    fn cached_size_only_when_query_fails_or_is_empty() {
-        assert_eq!(
-            live_extent_or_cached(false, (1024, 768), (1280, 800)),
-            (1280, 800)
-        );
-        assert_eq!(
-            live_extent_or_cached(true, (0, 768), (1280, 800)),
-            (1280, 800)
-        );
-        assert_eq!(live_extent_or_cached(false, (0, 0), (-1, 0)), (1, 1));
-    }
-}
 
 /// Interns a static atom name; `0` when the server refuses it.
 fn intern_atom(display: *mut Display, name: &str) -> Atom {
@@ -1705,6 +1677,42 @@ fn window_event_mask() -> std::ffi::c_long {
         | FOCUS_CHANGE_MASK
 }
 
+
+
+
+
+
+
+
+
+
+#[cfg(test)]
+mod live_extent_tests {
+    use super::live_extent_or_cached;
+
+    #[test]
+    fn live_size_wins_after_xrandr_shrink() {
+        // Cached Xlib size still reports the pre-resize 1280x800; the server says 1024x768.
+        assert_eq!(
+            live_extent_or_cached(true, (1024, 768), (1280, 800)),
+            (1024, 768)
+        );
+    }
+
+    #[test]
+    fn cached_size_only_when_query_fails_or_is_empty() {
+        assert_eq!(
+            live_extent_or_cached(false, (1024, 768), (1280, 800)),
+            (1280, 800)
+        );
+        assert_eq!(
+            live_extent_or_cached(true, (0, 768), (1280, 800)),
+            (1280, 800)
+        );
+        assert_eq!(live_extent_or_cached(false, (0, 0), (-1, 0)), (1, 1));
+    }
+}
+
 #[cfg(test)]
 mod window_event_mask_tests {
     use super::*;
@@ -1891,3 +1899,6 @@ mod coverage_mask_tests {
         assert!(!cache.matches(&commands, 20, 10, 1.0, Some(8)));
     }
 }
+
+#[cfg(test)]
+mod region_equivalence_tests;
