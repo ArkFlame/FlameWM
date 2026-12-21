@@ -1,5 +1,6 @@
 //! Freedesktop.org Trash view model: list `info/*.trashinfo`, restore and empty.
 //! Emptying reuses `flamewm_desktop_core::trash::Trash::empty`; this module owns listing and restore.
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
@@ -153,17 +154,24 @@ pub fn unique_destination(original: &Path) -> PathBuf {
         return original.to_path_buf();
     }
     let parent = original.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let stem = original
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    // Built from the raw OsStr bytes: a lossy name would restore under a different file name.
+    let stem = original.file_stem().unwrap_or_default();
     let ext = original
         .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
+        .map(|e| {
+            let mut dotted = OsString::from(".");
+            dotted.push(e);
+            dotted
+        })
         .unwrap_or_default();
+    let named = |tag: &str| {
+        let mut name = stem.to_os_string();
+        name.push(tag);
+        name.push(&ext);
+        parent.join(name)
+    };
     for n in 1..=u32::MAX {
-        let candidate = parent.join(format!("{stem} (restored {n}){ext}"));
+        let candidate = named(&format!(" (restored {n})"));
         if candidate.symlink_metadata().is_err() {
             return candidate;
         }
@@ -171,7 +179,7 @@ pub fn unique_destination(original: &Path) -> PathBuf {
     // Every numbered name exists (practically impossible). Return a
     // process-unique candidate instead of panicking; `restore` turns a
     // remaining collision into an ordinary `io::Error`.
-    parent.join(format!("{stem} (restored {}){ext}", std::process::id()))
+    named(&format!(" (restored {})", std::process::id()))
 }
 
 /// Restores one entry to its original location (never overwriting) and removes its info file.

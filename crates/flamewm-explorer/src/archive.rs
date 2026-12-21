@@ -130,34 +130,34 @@ pub fn extract_here_destination(archive: &Path, dir: &Path, top_level: &[OsStrin
     {
         return dir.to_path_buf();
     }
-    let name = archive
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    // Raw bytes, not a lossy name: a non-UTF-8 archive name must keep its exact bytes in the folder.
+    use std::os::unix::ffi::OsStrExt;
+    let name = archive.file_name().unwrap_or_default().as_bytes();
     let cut = NATIVE_SUFFIXES
         .iter()
         .filter(|suffix| {
             name.len() >= suffix.len()
-                && name
-                    .get(name.len() - suffix.len()..)
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
         })
         .map(|suffix| suffix.len())
         .max()
         .unwrap_or(0);
-    let base = name[..name.len() - cut].to_owned();
+    let base = &name[..name.len() - cut];
     let base = if base.is_empty() {
-        "Extracted".to_owned()
+        OsStr::new("Extracted")
     } else {
-        base
+        OsStr::from_bytes(base)
     };
-    let first = dir.join(&base);
+    let first = dir.join(base);
     if first.symlink_metadata().is_err() {
         return first;
     }
     (2_u32..=u32::MAX)
-        .map(|n| dir.join(format!("{base} ({n})")))
+        .map(|n| {
+            let mut numbered = base.to_os_string();
+            numbered.push(format!(" ({n})"));
+            dir.join(numbered)
+        })
         .find(|candidate| candidate.symlink_metadata().is_err())
         .unwrap_or(first)
 }
@@ -487,6 +487,25 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("unrelated.txt")).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_here_keeps_non_utf8_archive_base_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("flamewm-extract-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join(OsStr::from_bytes(b"a\xff.tar.gz"));
+        let names = [OsString::from("notes.txt")];
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        let base = dir.join(OsStr::from_bytes(b"a\xff"));
+        assert_eq!(extract_here_destination(&archive, &dir, &names), base);
+        std::fs::create_dir(&base).unwrap();
+        assert_eq!(
+            extract_here_destination(&archive, &dir, &names),
+            dir.join(OsStr::from_bytes(b"a\xff (2)"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
