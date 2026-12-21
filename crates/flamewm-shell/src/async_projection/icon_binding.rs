@@ -26,6 +26,10 @@ pub struct IconBinding {
     pub name: String,
     pub generation: u64,
     pub view_epoch: u64,
+    /// The node's override revision observed right after this key was painted. The record alone
+    /// is never proof the node shows the key: a skip also needs the document to report this value.
+    /// `None` when unpainted or when the document cannot report a revision.
+    pub painted_revision: Option<u64>,
 }
 
 /// Bindings are keyed by target and exact raster size: per-output panels share one
@@ -147,11 +151,21 @@ fn formatted_icon_node_id(target: IconTarget) -> String {
     }
 }
 
-pub(super) fn record_binding(target: IconTarget, name: &str, w: u32, h: u32, generation: u64) {
+/// Records the live binding of an exact key. `painted_revision` is the node's override revision
+/// observed after the paint (`None` for a key that is not painted yet).
+pub(super) fn record_binding(
+    target: IconTarget,
+    name: &str,
+    w: u32,
+    h: u32,
+    generation: u64,
+    painted_revision: Option<u64>,
+) {
     let binding = IconBinding {
         name: name.to_owned(),
         generation,
         view_epoch: epoch_for_target(target),
+        painted_revision,
     };
     if let Ok(mut bindings) = bindings().lock() {
         bindings.insert((target, w, h), binding);
@@ -167,13 +181,49 @@ pub(crate) fn forget_binding(target: IconTarget, w: u32, h: u32) {
     }
 }
 
-/// Validate-and-refresh in one lock: when the live binding already names this
-/// exact key (name, width, height) under `generation`, update only its view
-/// epoch in place and return `true`. This is the common projection case, so it
-/// avoids the second lock, the key `String` allocation and the map insert that
-/// `shows_key` + `record_binding` used to take. A miss returns `false` and
-/// leaves the binding untouched for the caller to paint and re-record.
+/// Single choke point for a slot whose image is cleared: drops every exact-size binding of the
+/// target, so no later projection can trust a record for a node that no longer shows that paint.
+pub(crate) fn forget_target_bindings(target: IconTarget) {
+    if let Ok(mut bindings) = bindings().lock() {
+        bindings.retain(|(bound, _, _), _| *bound != target);
+    }
+}
+
+/// Clears one slot's image and forgets its bindings. Every path that resets a slot node must go
+/// through here, so the record and the node cannot disagree.
+pub(crate) fn clear_slot_icon(
+    document: &mut impl UiDocumentAccess,
+    icon_id: &str,
+    target: IconTarget,
+) -> Result<(), String> {
+    forget_target_bindings(target);
+    document.image_reset(icon_id)
+}
+
+/// Stores the node's post-paint revision on the live binding of an exact key.
+fn note_painted_revision(
+    document: &impl UiDocumentAccess,
+    icon_id: &str,
+    target: IconTarget,
+    w: u32,
+    h: u32,
+) {
+    let revision = document.image_revision_of(icon_id);
+    if let Ok(mut bindings) = bindings().lock() {
+        if let Some(binding) = bindings.get_mut(&(target, w, h)) {
+            binding.painted_revision = revision;
+        }
+    }
+}
+
+/// Validate-and-refresh in one lock: the skip test for a projection. It returns `true` only when
+/// the live binding names this exact key (name, width, height) under `generation`, AND the node
+/// still reports the revision recorded after its paint. The record alone is not trusted: a
+/// rebuilt document or a cleared node reports no matching revision and must be repainted.
+/// On `true` it updates only the view epoch in place (one lock, no key allocation).
 pub(super) fn refresh_binding(
+    document: &impl UiDocumentAccess,
+    icon_id: &str,
     target: IconTarget,
     name: &str,
     w: u32,
@@ -188,6 +238,12 @@ pub(super) fn refresh_binding(
         return false;
     };
     if binding.generation != generation || binding.name != name {
+        return false;
+    }
+    let Some(painted) = binding.painted_revision else {
+        return false;
+    };
+    if document.image_revision_of(icon_id) != Some(painted) {
         return false;
     }
     binding.view_epoch = epoch;
@@ -228,7 +284,9 @@ pub fn apply_icon_result(
         stale_counter().increment();
         return Ok(false);
     }
-    paint_raster(document, &icon_node_id_for_target(target), raster.into())?;
+    let node = icon_node_id_for_target(target);
+    paint_raster(document, &node, raster.into())?;
+    note_painted_revision(&*document, &node, target, w, h);
     Ok(true)
 }
 
@@ -271,13 +329,15 @@ pub fn apply_cached_binding(
     let Some(raster) = cached_image(&name, w, h) else {
         return Ok(false);
     };
-    paint_raster(document, &icon_node_id_for_target(target), raster)?;
+    let node = icon_node_id_for_target(target);
+    paint_raster(document, &node, raster)?;
+    note_painted_revision(&*document, &node, target, w, h);
     Ok(true)
 }
 
 #[cfg(test)]
 pub fn test_record_binding(target: IconTarget, name: &str, w: u32, h: u32, generation: u64) {
-    record_binding(target, name, w, h, generation);
+    record_binding(target, name, w, h, generation, None);
 }
 
 #[cfg(test)]
@@ -332,16 +392,18 @@ pub(crate) fn schedule_visible_reporting_cache(
 ) -> Result<bool, String> {
     if let Some(hit) = cached_image(name, w, h) {
         let generation = loader.as_deref().map(IconLoader::generation);
-        // One lock proves the key current and refreshes its view epoch. Only a
-        // changed key needs the paint and the full re-record below.
-        let current =
-            generation.is_some_and(|generation| refresh_binding(target, name, w, h, generation));
+        // One lock proves the key current AND that the node still shows its recorded paint.
+        // Only a changed key or a lost paint needs the paint and the full re-record below.
+        let current = generation.is_some_and(|generation| {
+            refresh_binding(&*document, icon_id, target, name, w, h, generation)
+        });
         if !current {
             paint_raster(document, icon_id, hit)?;
             // The node now shows this key: bind it so a late completion for an
             // earlier key cannot overwrite it.
             if let Some(generation) = generation {
-                record_binding(target, name, w, h, generation);
+                let revision = document.image_revision_of(icon_id);
+                record_binding(target, name, w, h, generation, revision);
             }
         }
         return Ok(true);
@@ -359,7 +421,8 @@ pub(crate) fn schedule_visible_reporting_cache(
     // returning so a completion for an unchanged row remains applicable.
     if let Some(loader) = loader.as_deref_mut() {
         let generation = loader.generation();
-        if loader.is_pending(target, name, w, h) && refresh_binding(target, name, w, h, generation)
+        if loader.is_pending(target, name, w, h)
+            && refresh_binding(&*document, icon_id, target, name, w, h, generation)
         {
             return Ok(false);
         }
@@ -372,7 +435,8 @@ pub(crate) fn schedule_visible_reporting_cache(
         request_counter().increment();
         // Bind this node to key + generation + view epoch; only the
         // matching completion may mutate it.
-        record_binding(target, name, w, h, generation);
+        let revision = document.image_revision_of(icon_id);
+        record_binding(target, name, w, h, generation, revision);
     }
     Ok(false)
 }
@@ -549,5 +613,100 @@ mod tests {
             doc.images.contains(&"start-app-slot-1-icon".to_owned()),
             "miss applies Flame fallback now, never retains old icon"
         );
+    }
+
+    #[test]
+    fn skip_needs_the_node_to_still_show_the_recorded_paint() {
+        // Regression: a record alone let a rebuilt or cleared node skip its paint and stay blank.
+        let _guard = icon_test_lock().lock();
+        test_reset_icon_bindings();
+        let mut doc = FakeDoc::default();
+        let target = IconTarget::StartSlot(0);
+        let node = "start-app-slot-1-icon";
+        doc.image_rgb8(node, test_image("a")).expect("paint ok");
+        record_binding(target, "icon-a", 20, 20, 7, doc.image_revision_of(node));
+        assert!(refresh_binding(&doc, node, target, "icon-a", 20, 20, 7));
+        doc.image_reset(node).expect("reset ok");
+        assert!(
+            !refresh_binding(&doc, node, target, "icon-a", 20, 20, 7),
+            "a node with no override must never be skipped"
+        );
+    }
+
+    #[test]
+    fn unpainted_record_is_never_a_skip() {
+        let _guard = icon_test_lock().lock();
+        test_reset_icon_bindings();
+        let doc = FakeDoc::default();
+        let target = IconTarget::StartSlot(0);
+        record_binding(target, "icon-a", 20, 20, 7, None);
+        assert!(!refresh_binding(
+            &doc,
+            "start-app-slot-1-icon",
+            target,
+            "icon-a",
+            20,
+            20,
+            7
+        ));
+    }
+
+    #[test]
+    fn clear_slot_icon_resets_node_and_forgets_every_size() {
+        let _guard = icon_test_lock().lock();
+        test_reset_icon_bindings();
+        let mut doc = FakeDoc::default();
+        let target = IconTarget::StartSlot(0);
+        let node = "start-app-slot-1-icon";
+        doc.image_rgb8(node, test_image("a")).expect("paint ok");
+        record_binding(target, "icon-a", 20, 20, 7, doc.image_revision_of(node));
+        record_binding(target, "icon-a", 44, 44, 7, doc.image_revision_of(node));
+        let other = IconTarget::StartSlot(1);
+        doc.image_rgb8("start-app-slot-2-icon", test_image("b"))
+            .expect("paint ok");
+        record_binding(
+            other,
+            "icon-b",
+            20,
+            20,
+            7,
+            doc.image_revision_of("start-app-slot-2-icon"),
+        );
+        clear_slot_icon(&mut doc, node, target).expect("clear ok");
+        assert_eq!(doc.image_revision_of(node), None, "node image is reset");
+        assert!(!refresh_binding(&doc, node, target, "icon-a", 20, 20, 7));
+        assert!(!refresh_binding(&doc, node, target, "icon-a", 44, 44, 7));
+        assert!(
+            refresh_binding(
+                &doc,
+                "start-app-slot-2-icon",
+                other,
+                "icon-b",
+                20,
+                20,
+                7
+            ),
+            "clearing one slot leaves the other slot's binding intact"
+        );
+    }
+
+    #[test]
+    fn cached_repaint_records_the_revision_it_painted() {
+        let _guard = icon_test_lock().lock();
+        test_reset_icon_bindings();
+        let mut doc = FakeDoc::default();
+        let target = IconTarget::TaskSlot(1);
+        note_icon_result("icon-a", 25, 25, sized_test_image("a", 20));
+        record_binding(target, "icon-a", 25, 25, 3, None);
+        assert!(apply_cached_binding(&mut doc, target, 25, 25).expect("repaint ok"));
+        assert!(refresh_binding(
+            &doc,
+            "task-slot-2-icon",
+            target,
+            "icon-a",
+            25,
+            25,
+            3
+        ));
     }
 }

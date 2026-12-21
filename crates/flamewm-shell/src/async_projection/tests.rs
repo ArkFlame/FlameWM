@@ -25,6 +25,18 @@ pub(crate) struct FakeDoc {
     pub(crate) fills: HashMap<String, UiColor>,
     pub(crate) sizes: HashMap<String, (f32, f32)>,
     pub(crate) positions: HashMap<String, (f32, f32)>,
+    /// Per-node override revision, as the real document keeps it: every paint takes a fresh one,
+    /// a reset removes it.
+    pub(crate) revisions: HashMap<String, u64>,
+    pub(crate) revision_counter: u64,
+}
+
+impl FakeDoc {
+    fn paint(&mut self, id: &str) {
+        self.images.push(id.to_owned());
+        self.revision_counter += 1;
+        self.revisions.insert(id.to_owned(), self.revision_counter);
+    }
 }
 
 impl UiDocumentAccess for FakeDoc {
@@ -33,12 +45,19 @@ impl UiDocumentAccess for FakeDoc {
         Ok(())
     }
     fn image_rgb8(&mut self, id: &str, _image: RuntimeImage) -> Result<(), String> {
-        self.images.push(id.to_owned());
+        self.paint(id);
         Ok(())
     }
     fn image_rgba8(&mut self, id: &str, _image: RuntimeImage) -> Result<(), String> {
-        self.images.push(id.to_owned());
+        self.paint(id);
         Ok(())
+    }
+    fn image_reset(&mut self, id: &str) -> Result<(), String> {
+        self.revisions.remove(id);
+        Ok(())
+    }
+    fn image_revision_of(&self, id: &str) -> Option<u64> {
+        self.revisions.get(id).copied()
     }
     fn visible(&mut self, id: &str, v: bool) -> Result<(), String> {
         self.visible.insert(id.to_owned(), v);

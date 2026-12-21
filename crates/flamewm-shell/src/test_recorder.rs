@@ -78,6 +78,9 @@ impl<D: UiDocumentAccess> UiDocumentAccess for Recording<'_, D> {
     fn image_reset(&mut self, id: &str) -> Result<(), String> {
         self.inner.image_reset(id)
     }
+    fn image_revision_of(&self, id: &str) -> Option<u64> {
+        self.inner.image_revision_of(id)
+    }
     fn visible(&mut self, id: &str, visible: bool) -> Result<(), String> {
         self.recorded.visible.insert(id.to_owned(), visible);
         self.inner.visible(id, visible)

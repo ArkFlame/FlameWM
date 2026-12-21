@@ -1399,6 +1399,21 @@ impl RuntimeDocument {
         asset_id.map_or(0, |asset_id| self.image_revision(asset_id))
     }
 
+    /// Revision of the node's own override (either table), `None` when the node has no override.
+    /// Unlike `image_revision_for_node`, a compiled-asset node yields `None`, so it never matches
+    /// a revision a projection recorded from an override paint.
+    pub fn node_override_revision(&self, id: &str) -> Option<u64> {
+        let index = self.node_by_id(id)?;
+        self.node_image_overrides_slice
+            .get(&index)
+            .map(|entry| entry.revision)
+            .or_else(|| {
+                self.node_image_overrides
+                    .get(&index)
+                    .map(|entry| entry.revision)
+            })
+    }
+
     pub fn image_revision(&self, asset_id: u16) -> u64 {
         self.image_revision.get(&asset_id).copied().unwrap_or(0)
     }

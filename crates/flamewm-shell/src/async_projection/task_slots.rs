@@ -677,7 +677,7 @@ pub fn project_task_slots_async(
                     }
                 }
             } else if previous.is_some() {
-                document.image_reset(&icon_id)?;
+                clear_slot_icon(document, &icon_id, IconTarget::TaskSlot(index as u8))?;
             }
         }
         let running = current.is_some_and(|row| row.running);

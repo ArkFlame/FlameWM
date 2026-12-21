@@ -780,6 +780,7 @@ fn project_app_window(
                 let mut letter_buf = [0u8; 4];
                 document.text_ref(&label_id, letter.encode_utf8(&mut letter_buf))?;
                 document.visible(&button_id, true)?;
+                clear_slot_icon(document, &icon_id, IconTarget::StartSlot(index as u8))?;
                 document.visible(&icon_id, false)?;
                 // Heading style: smaller bold accent letter (the hover fill is cleared by the highlight pass).
                 document.font_size(&label_id, START_HEADER_FONT_PX)?;
@@ -796,6 +797,7 @@ fn project_app_window(
                 };
                 document.text_ref(&label_id, name)?;
                 document.visible(&button_id, true)?;
+                clear_slot_icon(document, &icon_id, IconTarget::StartSlot(index as u8))?;
                 document.visible(&icon_id, false)?;
                 document.font_size(&label_id, START_ROW_FONT_PX)?;
                 document.font_weight(&label_id, 500)?;
@@ -821,6 +823,7 @@ fn project_app_window(
             None => {
                 document.text_ref(&label_id, "")?;
                 document.visible(&button_id, false)?;
+                clear_slot_icon(document, &icon_id, IconTarget::StartSlot(index as u8))?;
                 document.visible(&icon_id, false)?;
             }
         }

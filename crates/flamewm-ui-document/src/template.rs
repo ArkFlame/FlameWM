@@ -231,6 +231,13 @@ pub trait UiDocumentAccess {
     fn image_reset(&mut self, _id: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Revision of the node's own image override: `None` when the node shows no override (compiled
+    /// image or none). A projection records it after painting and compares it before skipping a
+    /// paint, so a node whose paint was lost (rebuilt or cleared document) is repainted. Documents
+    /// that cannot tell return `None`, which callers treat as "repaint".
+    fn image_revision_of(&self, _id: &str) -> Option<u64> {
+        None
+    }
     fn visible(&mut self, id: &str, visible: bool) -> Result<(), String>;
     fn toggle(&mut self, track_id: &str, knob_id: &str, checked: bool) -> Result<(), String>;
     fn position(&mut self, id: &str, left: f32, top: f32) -> Result<(), String>;
@@ -529,6 +536,10 @@ macro_rules! document_access_methods {
 
         fn image_reset(&mut self, id: &str) -> Result<(), String> {
             self.document.clear_image_for_node(id)
+        }
+
+        fn image_revision_of(&self, id: &str) -> Option<u64> {
+            self.document.node_override_revision(id)
         }
 
         fn visible(&mut self, id: &str, visible: bool) -> Result<(), String> {
