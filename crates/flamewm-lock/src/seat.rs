@@ -49,7 +49,7 @@ impl SeatInput {
         let mapper = self.mapper.as_mut()?;
         mapper.update_mods(self.mods.0, self.mods.1, self.mods.2);
         // `wl_keyboard` carries evdev keycodes; xkb keycodes are those plus 8.
-        to_key(mapper, keycode + EVDEV_TO_XKB)
+        to_key(mapper, keycode.saturating_add(EVDEV_TO_XKB))
     }
 
     /// Records the modifier mask the compositor reported.
@@ -110,6 +110,11 @@ pub fn advertises_keyboard(capabilities: &[Capability]) -> bool {
 /// it reaches us. Seeking to the beginning first is what makes the read reliable.
 fn read_keymap(fd: std::os::fd::OwnedFd, size: u32) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
+    /// Real keymaps are tens of kilobytes; a compositor-sized `u32` must not allocate 4 GiB.
+    const MAX_KEYMAP_BYTES: u32 = 1 << 20;
+    if size > MAX_KEYMAP_BYTES {
+        return None;
+    }
     let mut file = std::fs::File::from(fd);
     file.seek(SeekFrom::Start(0)).ok()?;
     let mut bytes = vec![0u8; size as usize];
@@ -125,6 +130,19 @@ fn read_keymap(fd: std::os::fd::OwnedFd, size: u32) -> Option<String> {
 mod tests {
     use super::*;
     use wayland_client::protocol::wl_keyboard::Event;
+
+    #[test]
+    fn oversized_keymap_size_is_refused_without_allocating() {
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(read_keymap(file.into(), u32::MAX).is_none());
+    }
+
+    #[test]
+    fn keycode_near_u32_max_does_not_overflow() {
+        let mut input = SeatInput::default();
+        input.set_keymap(KEYMAP);
+        assert_eq!(input.key(u32::MAX, KeyState::Pressed), None);
+    }
 
     const KEYMAP: &str = r#"xkb_keymap {
         xkb_keycodes "minimal+aliases(qwerty)" {

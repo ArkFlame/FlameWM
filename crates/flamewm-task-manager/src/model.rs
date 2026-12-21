@@ -952,6 +952,14 @@ fn signal_with(
     open: impl FnOnce(Pid) -> rustix::io::Result<std::os::fd::OwnedFd>,
 ) -> Result<(), String> {
     let changed = || "Process exited or PID changed".to_owned();
+    // The worker shares this process, and the session/group leaders end the terminal session. The
+    // UI refuses these too; refusing here keeps the guard when a stale request reaches the worker.
+    let group = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+    let session = rustix::process::getsid(None)
+        .map_or(group, |sid| sid.as_raw_nonzero().get() as u32);
+    if pid == std::process::id() || pid == group || pid == session {
+        return Err("Refusing to signal this process or its session".to_owned());
+    }
     let target = i32::try_from(pid)
         .ok()
         .filter(|&pid| pid > 1)
@@ -995,6 +1003,14 @@ fn signal_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signal_refuses_own_process_and_session_before_any_send() {
+        assert!(kill(std::process::id(), 0).is_err());
+        assert!(terminate(std::process::id(), 0).is_err());
+        let group = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+        assert!(terminate(group, 0).is_err());
+    }
+
     #[test]
     fn check_identity_accepts_only_the_live_start_time_and_reuses_buffers() {
         let pid = std::process::id();
