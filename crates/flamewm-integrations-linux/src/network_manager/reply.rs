@@ -897,7 +897,8 @@ impl NetworkManagerProvider {
                 | PendingRequest::VpnActiveList { .. }
                 | PendingRequest::VpnActiveUuid { .. }
                 | PendingRequest::VpnRowsActiveUuid { .. } => {
-                    eprintln!("flamewm: NetworkManager VPN request failed: {items:?}");
+                    // The reply items are not logged: VPN request payloads can carry secret material.
+                    eprintln!("flamewm: NetworkManager VPN request failed");
                     return Ok(());
                 }
                 PendingRequest::RegisterSecretAgent { generation } => {
