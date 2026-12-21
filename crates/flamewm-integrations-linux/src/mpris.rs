@@ -558,8 +558,14 @@ impl MprisProvider {
         }
         self.pending_players
             .insert(player.clone(), PendingPlayer::default());
-        self.queue_properties(player.clone(), MPRIS_ROOT_INTERFACE)?;
-        self.queue_properties(player, MPRIS_PLAYER_INTERFACE)
+        let queued = self
+            .queue_properties(player.clone(), MPRIS_ROOT_INTERFACE)
+            .and_then(|()| self.queue_properties(player.clone(), MPRIS_PLAYER_INTERFACE));
+        // A refused send leaves no request to answer the slot, which would count against the cap forever.
+        if queued.is_err() {
+            self.pending_players.remove(&player);
+        }
+        queued
     }
 
     fn queue(&mut self, message: Message, request: PendingRequest) -> FlameResult<()> {
@@ -709,7 +715,9 @@ impl MprisProvider {
             return Ok(());
         }
         let identity = pending.identity.take().unwrap_or_default();
-        let mut info = pending.player.take().unwrap_or_else(|| unreachable!());
+        let Some(mut info) = pending.player.take() else {
+            return Ok(());
+        };
         info.identity = identity;
         self.pending_players.remove(&player);
         if self.players.contains_key(&player) {
@@ -849,10 +857,8 @@ fn names_from_reply(items: &[MessageItem]) -> FlameResult<Vec<String>> {
         return Err(FlameError::invalid("MPRIS ListNames reply is not an array"));
     };
     names
-        .clone()
-        .into_vec()
-        .into_iter()
-        .map(|name| item_string(&name, "MPRIS bus name"))
+        .iter()
+        .map(|name| item_string(name, "MPRIS bus name"))
         .filter(|name| {
             name.as_ref()
                 .map_or(true, |name| name.starts_with(MPRIS_PREFIX))

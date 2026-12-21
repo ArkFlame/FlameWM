@@ -824,10 +824,8 @@ fn object_paths(items: &[MessageItem], context: &str) -> FlameResult<Vec<String>
         return Err(FlameError::invalid(context));
     };
     paths
-        .clone()
-        .into_vec()
-        .into_iter()
-        .map(|path| item_object_path(&path, context))
+        .iter()
+        .map(|path| item_object_path(path, context))
         .collect()
 }
 
@@ -914,10 +912,8 @@ fn item_bytes(item: &MessageItem, context: &str) -> FlameResult<Vec<u8>> {
         return Err(FlameError::invalid(context));
     };
     values
-        .clone()
-        .into_vec()
-        .into_iter()
-        .map(|value| item_byte(&value, context))
+        .iter()
+        .map(|value| item_byte(value, context))
         .collect()
 }
 
