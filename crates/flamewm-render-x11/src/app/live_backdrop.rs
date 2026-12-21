@@ -1162,9 +1162,13 @@ impl LiveScene {
 
     /// Watches exactly the frames composed this refresh, re-armed for the next change.
     unsafe fn track_damage(&mut self, display: *mut Display, behind: &[Behind]) {
+        // Named pixmaps are released with their damage object, but a window whose damage object
+        // could not be created (`damage_create` returned 0) has no damage entry: its named pixmap
+        // must be released here too, or it leaks until the scene is released.
         let gone: Vec<Window> = self
             .damages
             .keys()
+            .chain(self.named.keys())
             .copied()
             .filter(|window| !behind.iter().any(|b| b.window == *window))
             .collect();
