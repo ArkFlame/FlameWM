@@ -5,9 +5,22 @@
 //! another program whose `comm` differs) is ignored.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+
+/// Upper bound for a pid file read. A pid is at most a few bytes; anything longer is not ours.
+const PID_FILE_READ_LIMIT: u64 = 64;
+
+/// Reads at most `PID_FILE_READ_LIMIT` bytes of the pid file, so an oversized file is never read whole.
+fn read_pid_file(path: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(PID_FILE_READ_LIMIT)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
 
 /// Result of claiming the session slot.
 #[derive(Debug, PartialEq, Eq)]
@@ -38,7 +51,7 @@ pub fn is_live_program(pid: i32, proc_root: &Path, comm: &str) -> bool {
 #[must_use]
 pub fn claim(path: &Path, proc_root: &Path, comm: &str) -> Claim {
     let me = std::process::id();
-    if let Some(pid) = fs::read_to_string(path)
+    if let Some(pid) = read_pid_file(path)
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())
         .filter(|&pid| pid > 0 && pid as u32 != me)
@@ -67,7 +80,7 @@ pub fn claim(path: &Path, proc_root: &Path, comm: &str) -> Claim {
 /// Removes the pid file when it still names this process.
 pub fn release(path: &Path) {
     let me = std::process::id().to_string();
-    if fs::read_to_string(path).is_ok_and(|text| text.trim() == me) {
+    if read_pid_file(path).is_ok_and(|text| text.trim() == me) {
         let _ = fs::remove_file(path);
     }
 }
