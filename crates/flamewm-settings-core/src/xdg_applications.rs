@@ -914,6 +914,8 @@ fn refuse_symlink(path: &Path) -> io::Result<()> {
 /// WM), so a concurrent writer's change to another key is merged instead of lost. The lock file
 /// is opened `O_NOFOLLOW` with mode `0600`, so a planted symlink cannot redirect the lock.
 pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
+    // O_NOFOLLOW is 0o400000 on Linux (x86_64 and aarch64), as in flamewm-api's O_NONBLOCK literal.
+    const O_NOFOLLOW: i32 = 0o400_000;
     let mut lock_name = path
         .file_name()
         .ok_or_else(|| invalid("config path must name a file"))?
@@ -922,8 +924,6 @@ pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    // O_NOFOLLOW is 0o400000 on Linux (x86_64 and aarch64), as in flamewm-api's O_NONBLOCK literal.
-    const O_NOFOLLOW: i32 = 0o400_000;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
