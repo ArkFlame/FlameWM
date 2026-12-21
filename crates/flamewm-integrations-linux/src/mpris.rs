@@ -30,6 +30,9 @@ const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
 /// Most MPRIS players tracked at once; further bus names are ignored.
 const MAX_TRACKED_PLAYERS: usize = 32;
+/// Most MPRIS bus-name owners remembered at once, tracked or not. Set above the player cap so a
+/// burst of hostile names cannot starve a real player out of the owner map.
+const MAX_TRACKED_OWNERS: usize = 256;
 /// Longest title, artist or identity kept, in characters.
 const MAX_PLAYER_TEXT_CHARS: usize = 256;
 /// Most artist entries joined into the bar label.
@@ -638,6 +641,9 @@ impl MprisProvider {
                 if owner.is_empty() {
                     self.remove_player(&player);
                 } else {
+                    if !self.may_track_owner(&player) {
+                        return Ok(());
+                    }
                     self.owners.insert(player.clone(), owner);
                     self.refresh_player(player)?;
                 }
@@ -678,6 +684,9 @@ impl MprisProvider {
             self.pending_players.remove(&name);
             self.remove_player(&name);
         } else {
+            if !self.may_track_owner(&name) {
+                return Ok(());
+            }
             self.owners.insert(name.clone(), new_owner);
             self.refresh_player(name)?;
         }
@@ -772,6 +781,12 @@ impl MprisProvider {
             self.bump();
         }
         Ok(())
+    }
+
+    /// Owner entries are bounded separately from players: a client holding many MPRIS-named
+    /// bus names must not grow `owners` (and the linear owner scans per signal) without limit.
+    fn may_track_owner(&self, name: &str) -> bool {
+        self.owners.contains_key(name) || self.owners.len() < MAX_TRACKED_OWNERS
     }
 
     fn remove_player(&mut self, player: &str) {
