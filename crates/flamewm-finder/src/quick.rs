@@ -461,7 +461,10 @@ impl Frecency {
     #[must_use]
     pub fn load(path: &Path) -> Self {
         // An oversized table is treated like a missing one, so a huge file cannot exhaust memory.
-        if fs::metadata(path).map_or(true, |meta| meta.len() > MAX_FRECENCY_BYTES) {
+        let Ok(meta) = fs::metadata(path) else {
+            return Self::default();
+        };
+        if meta.len() > MAX_FRECENCY_BYTES {
             return Self::default();
         }
         let Ok(text) = fs::read_to_string(path) else {
