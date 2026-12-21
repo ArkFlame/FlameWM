@@ -125,13 +125,7 @@ pub fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
-        // Linux asm-generic value of O_NOFOLLOW (0o400000); other ABIs rely on the pre-check.
-        if cfg!(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )) {
-            options.custom_flags(0o400_000);
-        }
+        options.custom_flags(flamewm_api::safe_config::O_NOFOLLOW);
     }
     let file = options.open(path)?;
     #[cfg(unix)]
