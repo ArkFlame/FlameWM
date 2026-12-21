@@ -503,15 +503,24 @@ pub(crate) fn trash_one(path: &Path) -> std::io::Result<Undo> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"));
-    let uid = fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| flamewm_desktop_core::trash::current_uid_from_proc(&s))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "cannot determine current user",
-            )
-        })?;
+    // The uid of a running process does not change, so read `/proc/self/status` once per process.
+    static UID: OnceLock<u32> = OnceLock::new();
+    let uid = match UID.get() {
+        Some(uid) => *uid,
+        None => {
+            let uid = fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| flamewm_desktop_core::trash::current_uid_from_proc(&s))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "cannot determine current user",
+                    )
+                })?;
+            let _ = UID.set(uid);
+            uid
+        }
+    };
     Trash::move_to_trash(path, &home, &data, uid)
         .map(|item| Undo::Trashed {
             original: item.original,
@@ -726,15 +735,18 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 )
             }
             WorkerJob::Restore { base, stored } => {
-                let found = trash::list(&base)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|e| e.stored == stored);
-                let done = match found {
-                    Some(entry) => trash::restore(&entry)
-                        .map(|dest| format!("Restored to {}", dest.display()))
-                        .map_err(|e| e.to_string()),
-                    None => Err("Item is no longer in the Trash".to_owned()),
+                // A failed listing is reported as the job's error, not as "no longer in the Trash".
+                let done = match trash::list(&base) {
+                    Ok(entries) => match entries.into_iter().find(|e| e.stored == stored) {
+                        Some(entry) => trash::restore(&entry)
+                            .map(|dest| format!("Restored to {}", dest.display()))
+                            .map_err(|e| e.to_string()),
+                        None => Err("Item is no longer in the Trash".to_owned()),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Err("Item is no longer in the Trash".to_owned())
+                    }
+                    Err(error) => Err(error.to_string()),
                 };
                 send_wake(&mut wake, &result, WorkerResult::Completed(done))
             }
