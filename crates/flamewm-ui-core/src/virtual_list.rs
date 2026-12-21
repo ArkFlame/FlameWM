@@ -95,3 +95,46 @@ impl VirtualListModel {
         x < width && y < self.viewport_height
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(
+        row_count: usize,
+        row_height: u32,
+        viewport_height: u32,
+        scroll_offset: u32,
+    ) -> VirtualListModel {
+        VirtualListModel {
+            row_count,
+            row_height,
+            viewport_height,
+            scroll_offset,
+        }
+    }
+
+    #[test]
+    fn degenerate_inputs_yield_empty_range() {
+        assert_eq!(model(0, 20, 100, 0).visible_range(), (0, 0));
+        assert_eq!(model(5, 0, 100, 0).visible_range(), (0, 0));
+        assert_eq!(model(5, 20, 0, 0).visible_range(), (0, 0));
+    }
+
+    #[test]
+    fn offset_past_end_after_shrink_is_clamped_to_last_page() {
+        // 3 rows of 20px in a 40px view: content 60, max offset 20.
+        assert_eq!(model(3, 20, 40, 500).visible_range(), (1, 3));
+    }
+
+    #[test]
+    fn viewport_larger_than_content_shows_every_row() {
+        assert_eq!(model(2, 20, 300, 0).visible_range(), (0, 2));
+    }
+
+    #[test]
+    fn unaligned_offset_keeps_partially_visible_bottom_row() {
+        // offset 25 in 20px rows: row 1 is cut, rows 1..=3 touch a 50px viewport (25..75).
+        assert_eq!(model(10, 20, 50, 25).visible_range(), (1, 4));
+    }
+}

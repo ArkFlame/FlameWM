@@ -38,11 +38,17 @@ impl RangeSpec {
     #[must_use]
     pub fn snap(self, value: f32) -> f32 {
         let clamped = self.clamp_value(value);
-        if self.step <= 0.0 {
+        // An infinite step would make `0 * step` NaN; a NaN result falls back to the clamped value.
+        if !(self.step > 0.0 && self.step.is_finite()) {
             return clamped;
         }
         let steps = ((clamped - self.min) / self.step).round();
-        self.clamp_value(self.min + steps * self.step)
+        let snapped = self.min + steps * self.step;
+        if snapped.is_finite() {
+            self.clamp_value(snapped)
+        } else {
+            clamped
+        }
     }
 }
 
@@ -97,10 +103,30 @@ impl RangeState {
         track_len: f32,
         pointer: f32,
     ) -> f32 {
-        if track_len <= 0.0 {
+        // `!(x > 0)` also catches a NaN track length, which would otherwise propagate into the value.
+        if track_len.is_nan() || track_len <= 0.0 {
             return spec.clamp_value(spec.value);
         }
         let ratio = ((pointer - track_start) / track_len).clamp(0.0, 1.0);
         spec.snap(spec.min + ratio * (spec.max - spec.min))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infinite_step_does_not_produce_nan() {
+        let spec = RangeSpec::new(0.0, 10.0, f32::INFINITY, 4.0);
+        assert_eq!(spec.snap(7.0), 7.0);
+        assert!(spec.value.is_finite());
+    }
+
+    #[test]
+    fn nan_track_length_keeps_current_value() {
+        let spec = RangeSpec::new(0.0, 10.0, 1.0, 3.0);
+        let value = RangeState::value_from_pointer(spec, 0.0, f32::NAN, 5.0);
+        assert_eq!(value, 3.0);
     }
 }
