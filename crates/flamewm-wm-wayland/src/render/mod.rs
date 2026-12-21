@@ -3318,7 +3318,11 @@ fn write_ppm(
     pixels: &[u8],
     flip_rows: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let row = size.w as usize * 4;
+    let row = size.w.max(0) as usize * 4;
+    // `chunks_exact(0)` panics; an empty or negative-width frame has nothing to write.
+    if row == 0 {
+        return Err("frame has no pixels to write".into());
+    }
     let mut out = format!("P6\n{} {}\n255\n", size.w, size.h).into_bytes();
     let mut lines: Vec<&[u8]> = pixels.chunks_exact(row).collect();
     if flip_rows {
