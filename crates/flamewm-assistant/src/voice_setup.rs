@@ -354,7 +354,13 @@ fn write_script(path: &Path, body: &str) -> Result<(), AssistantError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    fs::write(path, body)?;
+    // `create_new` closes the window between the unlink above and the write.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    io::Write::write_all(&mut file, body.as_bytes())?;
+    drop(file);
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
