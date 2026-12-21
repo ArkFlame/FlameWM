@@ -159,6 +159,13 @@ pub enum PixelOp<'a> {
     },
 }
 
+/// Byte length of a `width` x `height` RGBA8 frame, or `None` when it overflows `usize`. Every
+/// frame-length check goes through here, so an extreme size is rejected instead of wrapping.
+#[must_use]
+fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+}
+
 /// The clipped rounded fill on the CPU: the fill runs on a copy of the `clip` rows, shifted to the
 /// copy's origin, and only those rows are written back. Pixels outside `clip` are never touched.
 #[allow(clippy::too_many_arguments)]
@@ -173,7 +180,7 @@ fn fill_clipped_cpu<B: PixelBackend + ?Sized>(
     color: [u8; 4],
     clip: (i32, i32, u32, u32),
 ) -> Result<(), String> {
-    if pixels.len() != width as usize * height as usize * 4 {
+    if rgba_len(width, height) != Some(pixels.len()) {
         return Err("clipped fill frame does not match its size".to_owned());
     }
     let (x, y, w, h) = clip;
@@ -284,7 +291,7 @@ fn backdrop_blur_into<B: PixelBackend + ?Sized>(
     corner: u32,
     radius: f32,
 ) -> Result<(), String> {
-    if pixels.len() != width as usize * height as usize * 4 {
+    if rgba_len(width, height) != Some(pixels.len()) {
         return Err("backdrop frame does not match its size".to_owned());
     }
     let (x, y, w, h) = clip;
@@ -425,7 +432,7 @@ pub fn composite_cpu(
     height: u32,
     op: PixelOp<'_>,
 ) -> Result<(), String> {
-    if pixels.len() != width as usize * height as usize * 4 {
+    if rgba_len(width, height) != Some(pixels.len()) {
         return Err("pixel buffer does not match its size".to_owned());
     }
     let (x, y, rect_width, rect_height, bytes_per_pixel) = match op {
@@ -447,7 +454,10 @@ pub fn composite_cpu(
         _ => return Err("not a blend op".to_owned()),
     };
     let (source_len, stride) = bytes_per_pixel;
-    if source_len != rect_width as usize * rect_height as usize * stride {
+    let source_bytes = (rect_width as usize)
+        .checked_mul(rect_height as usize)
+        .and_then(|pixels| pixels.checked_mul(stride));
+    if source_bytes != Some(source_len) {
         return Err("blend source does not match its size".to_owned());
     }
     // Columns of the rectangle that land inside the frame, shared by every row. Kept in i64:
@@ -506,13 +516,7 @@ pub(crate) fn paints_in_place(
     height: u32,
     ops: &[PixelOp<'_>],
 ) -> bool {
-    let Some(expected) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-    else {
-        return false;
-    };
-    if frame_len != expected {
+    if rgba_len(width, height) != Some(frame_len) {
         return false;
     }
     ops.iter().all(|op| match *op {
@@ -624,9 +628,10 @@ fn blend_image_span(dst: &mut [u8], rgba: &[u8]) {
             alpha => {
                 let inverse = u32::from(255 - alpha);
                 for channel in 0..3 {
-                    pixel[channel] = (u32::from(src[channel])
-                        + div255(u32::from(pixel[channel]) * inverse))
-                        as u8;
+                    // Premultiplied colour never exceeds alpha. Clamping keeps out-of-range input
+                    // from wrapping in `as u8`; valid input is unchanged.
+                    let colour = u32::from(src[channel].min(alpha));
+                    pixel[channel] = (colour + div255(u32::from(pixel[channel]) * inverse)) as u8;
                 }
                 pixel[3] = (u32::from(alpha) + div255(u32::from(pixel[3]) * inverse)) as u8;
             }
@@ -911,8 +916,7 @@ pub(crate) fn apply_ops_copied<B: PixelBackend + ?Sized>(
     height: u32,
     ops: &[PixelOp<'_>],
 ) -> Result<(), String> {
-    let frame_len = width as usize * height as usize * 4;
-    let bounds = if pixels.len() == frame_len {
+    let bounds = if rgba_len(width, height) == Some(pixels.len()) {
         batch_bounds(width, height, ops)
     } else {
         None
@@ -1049,6 +1053,32 @@ pub(crate) fn apply_ops_to_scratch<B: PixelBackend + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_length_overflow_is_rejected_not_wrapped() {
+        assert_eq!(rgba_len(u32::MAX, u32::MAX), None);
+        assert_eq!(rgba_len(2, 3), Some(24));
+        // An overflowing frame is an error, never a silent no-op or a wrapped length check.
+        let mask = [0u8; 1];
+        let op = PixelOp::BlendMask {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            mask: &mask,
+            color: [255, 255, 255, 255],
+        };
+        assert!(composite_cpu(&mut [0u8; 4], u32::MAX, u32::MAX, op).is_err());
+        assert!(composite_cpu(&mut [0u8; 8], 1, 1, op).is_err());
+    }
+
+    #[test]
+    fn non_premultiplied_blend_image_source_is_clamped_not_wrapped() {
+        // Channel 200 > alpha 100 is out of range; unclamped it wrapped to 99 after adding 155.
+        let mut dst = [255u8, 255, 255, 255];
+        blend_image_span(&mut dst, &[200, 0, 0, 100]);
+        assert_eq!(dst, [255, 155, 155, 255]);
+    }
 
     #[test]
     fn extreme_node_origin_does_not_overflow_the_shape_test() {
