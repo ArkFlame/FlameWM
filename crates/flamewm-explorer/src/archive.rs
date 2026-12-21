@@ -228,15 +228,21 @@ pub fn extract_here(
         // never touched. The destination policy runs inside the archiver's planning pass, so the
         // staging path is recorded here for the cleanup.
         let mut staging: Option<PathBuf> = None;
+        let mut claim_error: Option<std::io::Error> = None;
         let result = {
             let mut choose = |top: &[OsString]| {
                 let dest = extract_here_destination(archive, &dir, top);
                 if dest == dir {
                     let stage = staging_folder(&dir);
-                    // Only a folder this job created is ever removed again; if the claim failed
-                    // the archiver reports the real error and nothing is cleaned up.
-                    let claimed = std::fs::create_dir(&stage).is_ok();
-                    staging = claimed.then(|| stage.clone());
+                    // A claim that fails (an existing entry or a planted symlink at the stage path)
+                    // must never be written into: the archiver is cancelled before its first write.
+                    match std::fs::create_dir(&stage) {
+                        Ok(()) => staging = Some(stage.clone()),
+                        Err(error) => {
+                            claim_error = Some(error);
+                            token.cancel();
+                        }
+                    }
                     stage
                 } else {
                     dest
@@ -245,6 +251,9 @@ pub fn extract_here(
             flamewm_archiver::extract_once(archive, &[], &mut choose, &token, progress)
         };
         drop(stop);
+        if let Some(error) = claim_error {
+            return Err(format!("Could not create the extraction folder: {error}"));
+        }
         match result {
             Ok((dest, _)) => match staging {
                 Some(stage) => publish_staged(&stage, &dir)
