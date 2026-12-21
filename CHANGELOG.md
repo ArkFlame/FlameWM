@@ -1,3 +1,17 @@
+## 0.2.58 — robustness and quality sweep
+
+- Taskbar indicator: the bar under running apps now uses the CSS sizes (3 px idle, 4 px focused) with fully rounded ends; checked in a live capture (previously 2/3 px bars looked square).
+- Start menu: row text and icons are rewritten whenever the visible window scrolls, selection changes only move the highlight, and several race windows around icon loading and projection were closed. The "blank rows after arrow keys" report could not be reproduced in a live capture afterwards; please re-test.
+- Firefox/GTK client-side decorations: an all-zero `_GTK_FRAME_EXTENTS` is treated as client-side (maximize via titlebar double-click). Not verified against a live Firefox.
+- Launch-feedback badge: SVG icons are rasterised with the colour scheme instead of a flat colour (not verified live).
+- X11 window manager: destroyed-window races are ignored in many request paths, the event pump no longer drops lookahead at the batch limit, `WM_STATE` handling has a larger atom cap, show-desktop is race-safe.
+- Wayland: logind/DRM resume rebuild, popup/dialog placement and output layout arithmetic use saturating math, dmabuf stride validation.
+- Explorer: undo/redo keyed by file identity, non-UTF-8 file names preserved in extract-here, trash restore, drag-out and refresh; trash restore rejects `..` paths.
+- Security hardening: atomic config writes keep mode (private state is always 0600), no symlink following for history/config, bounded reads, loopback-only checks reject `user@host` bypasses, curl/tar supervision kills process groups.
+- Fixes found while testing this release: `stat` on remote hosts, finder scope filter case, debug-log cap marker, render-x11 damage extent axis swap, tray/notification/bluetooth pending-state expiry.
+- Large cleanup: clippy pedantic fixes across the workspace, items-after-test-module moves, smaller allocations in hot paths (image decode cache keys, finder palette, imageviewer prefetch queue capped).
+- Verification: fmt clean, workspace `cargo test --all-targets` 9857 passed / 0 failed, clippy clean on default features (drm/multi-gpu features could not be built here: missing libseat headers), package matrix OK on 9 releases.
+
 ## 0.2.57 — taskbar, explorer input, terminal repaint, audio, network
 
 - Taskbar: the "+N" overflow cell appears only when the next entry does not fit (24 task slots instead of 8). The running/focused indicator is a rounded pill.
@@ -458,7 +472,6 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Packaging: `xvfb` no longer declared; `fontconfig` and `hicolor-icon-theme` installed by `install.sh`.
 - Known limits: font preview is not drawn in the chosen family; not yet verified on the affected laptop's hardware or a real display manager. See `docs/SESSION-RECOVERY.md`.
 
-
 - Feature: Settings > Fonts > Font family steps through every installed family (`‹` previous, `›` / the name next, wrapping) instead of three built-in names. The list comes from `fc-list` (3 s bound), so `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` (honours `XDG_DATA_HOME`), `~/.fonts` and fontconfig-configured directories all count; without fontconfig the font directories are scanned by file name. The current family and the three defaults are always listed. A `fontFamily` written through the control path is accepted as typed.
 - Fix (X11): family names containing `-`, `:`, `,`, `=` or `\` were cut short in the Xft pattern and silently resolved to another font; they are now escaped.
 - Fix (Wayland software glyph path): the chosen family now reaches the renderer (resolved with `fc-match`, accepted only when fontconfig really has that family); before, the fixed IBM Plex / Noto / DejaVu candidate list was always used. The Wayland titlebar font (`flamewm-wm-wayland/src/font.rs`) still uses its fixed candidates.
@@ -884,13 +897,11 @@ whole-session CPU median 8.2% -> 4.1%, allocated memory (heap + anonymous) 174 M
 - Add a read-only installed-system diagnostic for KDE Wallet service visibility, MIME defaults, and monitor topology.
 - Full draggable monitor arrangement, live drag-ghost visibility, and KDE Wallet/MIME provider integration still require native work. See docs/history/FLAMEWM_PASS23_INSTALLED_PRODUCTION_STABILITY.md.
 
-
 ## Pass 22 — Debian release recovery (2026-10-19)
 
 - One-command `./scripts/build-deb` now prevents stale `Architecture: any` .deb installation and verifies checksums and SDDM session.
 - Source archive validated before Debian staging; incomplete package outputs cleaned on failure.
 - Added regression coverage for successful native-metadata fixture builds and failed Cargo builds with stale artifacts.
-
 
 ## 0.1.0 — Pass 18 (source iteration, native verification pending)
 
@@ -898,7 +909,6 @@ whole-session CPU median 8.2% -> 4.1%, allocated memory (heap + anonymous) 174 M
 - Desktop receives focused Delete key events; selected entries use Move to Trash confirmation.
 - Convert wheel uses live Surfaces color/opacity/blur and a hover-only accent sector mask, no petal art.
 - Ten external browser-only design concepts; Quiet radial (#04) integrated into native UI.
-
 
 ## 0.1.0
 
@@ -943,7 +953,6 @@ whole-session CPU median 8.2% -> 4.1%, allocated memory (heap + anonymous) 174 M
 - Sticky notes scoped per workspace (signal-driven), edit/move/resize/color/bold/delete, v1 loads / v2 writes.
 - Startup/performance: scoped profiler phases with shared interval helper; packaged-first icon resolve (desktop icon ~4s -> ~0.3ms); shell startup self-wall isolated from blocking Control round-trips.
 - Window chrome converges on panel material #1b1e20 with 38x31 controls, centered 16px glyphs, 20px app icon, measured title.
-
 
 ## 0.0.4 — 2026-09-05
 
