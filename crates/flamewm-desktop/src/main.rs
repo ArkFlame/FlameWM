@@ -201,7 +201,11 @@ pub fn main() -> Result<(), String> {
         );
     }
     let user_dirs = home.join(".config/user-dirs.dirs");
-    let user_dirs = fs::read_to_string(user_dirs).ok();
+    // user-dirs.dirs is a few lines; a file over 64 KiB is ignored rather than read whole.
+    let user_dirs = fs::metadata(&user_dirs)
+        .ok()
+        .filter(|meta| meta.len() <= 64 * 1024)
+        .and_then(|_| fs::read_to_string(&user_dirs).ok());
     let directory = DesktopDirResolver::resolve(&home, user_dirs.as_deref());
     fs::create_dir_all(&directory)
         .map_err(|error| format!("create desktop directory {}: {error}", directory.display()))?;
