@@ -10,9 +10,10 @@
 //! and only then is the parked original deleted. A failure before the commit discards the copy
 //! and leaves the source where it was.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,13 +28,6 @@ fn entry_exists(path: &Path) -> bool {
 
 /// Splits `name` into stem and extension at the last dot. Dotfiles such as `.env` and names
 /// without a dot keep the whole name as the stem.
-fn split_name(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    }
-}
-
 /// Name for a pasted entry inside `directory`. Keeps `name` when free; otherwise `stem (copy).ext`,
 /// then `stem (copy N).ext` for N from 2. Never returns an existing entry.
 #[must_use]
@@ -42,19 +36,28 @@ pub fn paste_destination(directory: &Path, name: &OsStr) -> PathBuf {
     if !entry_exists(&first) {
         return first;
     }
-    let text = name.to_string_lossy();
-    let (stem, extension) = split_name(&text);
-    let candidate = directory.join(format!("{stem} (copy){extension}"));
+    // Split and rejoin raw bytes so a non-UTF-8 name keeps its exact bytes in the copy name.
+    let bytes = name.as_bytes();
+    let (stem, extension) = match bytes.iter().rposition(|&byte| byte == b'.') {
+        Some(dot) if dot > 0 => bytes.split_at(dot),
+        _ => (bytes, &[][..]),
+    };
+    let suffixed = |middle: &str| {
+        directory.join(OsStr::from_bytes(
+            &[stem, middle.as_bytes(), extension].concat(),
+        ))
+    };
+    let candidate = suffixed(" (copy)");
     if !entry_exists(&candidate) {
         return candidate;
     }
     for number in 2_u32..=u32::MAX {
-        let candidate = directory.join(format!("{stem} (copy {number}){extension}"));
+        let candidate = suffixed(&format!(" (copy {number})"));
         if !entry_exists(&candidate) {
             return candidate;
         }
     }
-    directory.join(format!("{stem} (overflow){extension}"))
+    suffixed(" (overflow)")
 }
 
 fn describe(path: &Path, error: &io::Error) -> String {
@@ -126,15 +129,12 @@ pub fn check_removable(path: &Path) -> Result<(), String> {
 /// Hidden, unused name beside `path` for a copy or a parked source. Never returns an existing entry.
 fn scratch_beside(path: &Path, tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let name = path
-        .file_name()
-        .map_or_else(|| "item".into(), |n| n.to_string_lossy().into_owned());
+    let name = path.file_name().unwrap_or(OsStr::new("item"));
     loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_file_name(format!(
-            ".flamewm-{tag}-{}-{seq}-{name}",
-            std::process::id()
-        ));
+        let mut scratch = OsString::from(format!(".flamewm-{tag}-{}-{seq}-", std::process::id()));
+        scratch.push(name);
+        let candidate = path.with_file_name(scratch);
         if !entry_exists(&candidate) {
             return candidate;
         }
@@ -453,7 +453,26 @@ mod tests {
             paste_destination(&dir, OsStr::new(".env")),
             dir.join(".env (copy)")
         );
-        assert_eq!(split_name("archive.tar.gz"), ("archive.tar", ".gz"));
+        fs::write(dir.join("archive.tar.gz"), b"x").unwrap();
+        assert_eq!(
+            paste_destination(&dir, OsStr::new("archive.tar.gz")),
+            dir.join("archive.tar (copy).gz")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn non_utf8_collision_keeps_exact_name_bytes() {
+        let dir = temp_dir("raw");
+        let name = OsStr::from_bytes(b"caf\xff.txt");
+        if fs::write(dir.join(name), b"x").is_err() {
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        assert_eq!(
+            paste_destination(&dir, name),
+            dir.join(OsStr::from_bytes(b"caf\xff (copy).txt"))
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
