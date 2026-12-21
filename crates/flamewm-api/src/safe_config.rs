@@ -7,10 +7,12 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::user_dirs::current_uid;
 
 /// Upper bound for a config snapshot. A larger file is a fault, never read into memory whole.
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -242,8 +244,12 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// committed write; one caller even ignores the result on purpose
 /// (`flamewm-terminal/src/suggest.rs`). The write-temp-rename and fsync policy is ported from
 /// `.vendor/kensaku-master/src-tauri/src/config.rs:500-526`.
+///
+/// An existing file keeps its permission bits, and a symlink is written through: the link stays
+/// and the file it names is replaced (see [`write_destination`]).
 pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
-    let Some(file_name) = path.file_name() else {
+    let (target, mode) = write_destination(path)?;
+    let Some(file_name) = target.file_name() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "atomic write path must name a file",
@@ -251,14 +257,14 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
     };
     // A group- or world-accessible file is rewritten even when the text is unchanged: every file
     // this writes is created 0600, and config files can hold secrets (API keys).
-    let private = fs::metadata(path).is_ok_and(|meta| {
+    let private = fs::metadata(&target).is_ok_and(|meta| {
         // No group or world bits: the low six mode bits are all clear.
-        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()).trailing_zeros() >= 6
+        meta.mode() & 0o077 == 0
     });
-    if private && matches!(read_text(path), Ok(current) if current == text) {
+    if private && matches!(read_text(&target), Ok(current) if current == text) {
         return Ok(());
     }
-    let parent = path
+    let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -283,9 +289,13 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
         };
         let result = (|| {
             file.write_all(text.as_bytes())?;
+            if let Some(mode) = mode {
+                // Copies the existing bits exactly; umask does not apply to set_permissions.
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp, path)
+            fs::rename(&temp, &target)
         })();
         if let Err(error) = result {
             let _ = fs::remove_file(&temp);
@@ -300,6 +310,42 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
         io::ErrorKind::AlreadyExists,
         "could not reserve a unique atomic-write temporary file",
     ))
+}
+
+/// Where an atomic write lands, and the permission bits an existing file keeps (`None` for a new
+/// file, which gets the private 0600 default).
+///
+/// A symlink resolves to the regular file it names when the current user owns that file, so the
+/// link survives the rename (dotfile managers link configs into a repository). A dangling link,
+/// or a link to a non-regular or foreign-owned file, is refused. A plain existing file is kept
+/// as is.
+fn write_destination(path: &Path) -> io::Result<(PathBuf, Option<u32>)> {
+    let link = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((path.to_path_buf(), None));
+        }
+        Err(error) => return Err(error),
+    };
+    let (target, meta) = if link.file_type().is_symlink() {
+        let resolved = fs::canonicalize(path).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write through a dangling symlink",
+            )
+        })?;
+        let meta = fs::metadata(&resolved)?;
+        if !meta.is_file() || current_uid() != Some(meta.uid()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write through a symlink to a file this user does not own",
+            ));
+        }
+        (resolved, meta)
+    } else {
+        (path.to_path_buf(), link)
+    };
+    Ok((target, Some(meta.mode() & 0o777)))
 }
 
 #[cfg(test)]
@@ -407,9 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_replaces_whole_file_with_0600_and_no_temp_left() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn atomic_write_replaces_whole_file_keeping_mode_and_no_temp_left() {
         let dir = temp_dir("atomic-write");
         let path = dir.join("settings.conf");
         fs::write(&path, b"old contents that must disappear").expect("old file");
@@ -422,7 +466,7 @@ mod tests {
             "new contents"
         );
         let mode = fs::metadata(&path).expect("metadata").permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "the private temp must become the file");
+        assert_eq!(mode & 0o777, 0o644, "an existing file keeps its mode");
         let leftovers: Vec<String> = fs::read_dir(&dir)
             .expect("read dir")
             .filter_map(Result::ok)
@@ -430,6 +474,60 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "no temp may survive: {leftovers:?}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_creates_new_file_0600() {
+        let dir = temp_dir("atomic-write-new");
+        let path = dir.join("fresh.conf");
+
+        atomic_write_text(&path, "fresh").expect("atomic write");
+
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "a new file is private by default");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_through_symlink_keeps_link_and_updates_destination() {
+        let dir = temp_dir("atomic-write-link");
+        let real = dir.join("dotfiles-mimeapps.list");
+        let link = dir.join("mimeapps.list");
+        fs::write(&real, b"old").expect("real file");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).expect("real mode");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        atomic_write_text(&link, "new").expect("write through link");
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the symlink must survive the write"
+        );
+        assert_eq!(fs::read_to_string(&real).expect("read real"), "new");
+        let mode = fs::metadata(&real).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the destination keeps its mode");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_refuses_dangling_symlink_and_leaves_it_alone() {
+        let dir = temp_dir("atomic-write-dangling");
+        let link = dir.join("config.conf");
+        std::os::unix::fs::symlink(dir.join("missing-target"), &link).expect("symlink");
+
+        assert!(atomic_write_text(&link, "data").is_err(), "dangling link refused");
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the dangling link must not be replaced"
+        );
+        assert!(!dir.join("missing-target").exists(), "nothing created at the target");
         fs::remove_dir_all(&dir).ok();
     }
 
