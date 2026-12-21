@@ -74,10 +74,8 @@ pub fn validate_dmabuf_size(
     if width == 0 || height == 0 || stride == 0 {
         return Err(DmabufSizeError::EmptyGeometry);
     }
-    // A u32 width times 4 always fits u64; the checked form makes the bound explicit.
-    let min_stride = u64::from(width)
-        .checked_mul(DMABUF_BYTES_PER_PIXEL)
-        .unwrap_or(u64::MAX);
+    // A u32 width times 4 always fits u64; saturating makes the bound explicit.
+    let min_stride = u64::from(width).saturating_mul(DMABUF_BYTES_PER_PIXEL);
     if u64::from(stride) < min_stride {
         return Err(DmabufSizeError::StrideBelowWidth { stride, width });
     }
