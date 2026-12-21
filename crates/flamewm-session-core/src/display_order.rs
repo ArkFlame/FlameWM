@@ -52,8 +52,22 @@ pub fn parse_order(text: &str) -> Option<Vec<String>> {
     order_is_valid(&names).then_some(names)
 }
 
+/// Largest preference file read. A valid file is under 2 KiB (16 names of at most 128 bytes).
+const MAX_PREFERENCE_BYTES: u64 = 4096;
+
 pub fn load_order() -> Option<Vec<String>> {
-    parse_order(&std::fs::read_to_string(preference_path()?).ok()?)
+    use std::io::Read as _;
+    // Capped read: a corrupt or hostile file cannot make the restore allocate without bound.
+    let mut text = String::new();
+    std::fs::File::open(preference_path()?)
+        .ok()?
+        .take(MAX_PREFERENCE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_PREFERENCE_BYTES {
+        return None;
+    }
+    parse_order(&text)
 }
 
 /// Saves `order` (left to right). Always writes v2.
@@ -78,7 +92,8 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         if let Err(cleanup) = std::fs::remove_file(&temp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "flamewm: display-order stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
             );
         }
@@ -90,7 +105,8 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         if let Err(cleanup) = std::fs::remove_file(&temp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "flamewm: display-order stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
             );
         }
@@ -101,7 +117,8 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         if let Err(cleanup) = std::fs::remove_file(&temp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "flamewm: display-order stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
             );
         }
