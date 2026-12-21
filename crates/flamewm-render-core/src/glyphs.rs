@@ -1304,20 +1304,21 @@ fn compose_mask(
             return;
         }
         inked = true;
-        let left = origin.round() as i32 + glyph.left;
+        // Saturating: a pen far past i32::MAX (huge sizes) must not overflow in debug builds.
+        let left = (origin.round() as i32).saturating_add(glyph.left);
         let top = -glyph.top;
         min_x = min_x.min(left);
         min_y = min_y.min(top);
-        max_x = max_x.max(left + glyph.width as i32);
-        max_y = max_y.max(top + glyph.height as i32);
+        max_x = max_x.max(left.saturating_add(glyph.width as i32));
+        max_y = max_y.max(top.saturating_add(glyph.height as i32));
     });
     if !inked {
         coverage.clear();
         return (0, 0, 0, 0);
     }
 
-    let width = (max_x - min_x).max(0) as u32;
-    let height = (max_y - min_y).max(0) as u32;
+    let width = max_x.saturating_sub(min_x).max(0) as u32;
+    let height = max_y.saturating_sub(min_y).max(0) as u32;
     coverage.clear();
     coverage.resize(width as usize * height as usize, 0u8);
 
@@ -1325,18 +1326,20 @@ fn compose_mask(
         if glyph.width == 0 || glyph.height == 0 {
             return;
         }
-        let base_x = origin.round() as i32 + glyph.left - min_x;
-        let base_y = -glyph.top - min_y;
+        let base_x = (origin.round() as i32)
+            .saturating_add(glyph.left)
+            .saturating_sub(min_x);
+        let base_y = (-glyph.top).saturating_sub(min_y);
         for row in 0..glyph.height {
-            let y = base_y + row as i32;
+            let y = base_y.saturating_add(row as i32);
             if y < 0 || y >= height as i32 {
                 continue;
             }
             let src = &glyph.coverage[row * glyph.width..(row + 1) * glyph.width];
             let dst_start = y as usize * width as usize + base_x.max(0) as usize;
-            let skip = (-base_x).max(0) as usize;
+            let skip = base_x.saturating_neg().max(0) as usize;
             let span = glyph.width.saturating_sub(skip);
-            if span == 0 {
+            if span == 0 || dst_start >= coverage.len() {
                 continue;
             }
             let dst_end = (dst_start + span).min(coverage.len());

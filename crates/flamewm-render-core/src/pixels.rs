@@ -219,8 +219,9 @@ fn fill_clipped_cpu<B: PixelBackend + ?Sized>(
 #[must_use]
 pub fn inside_node_shape(px: i32, py: i32, node: (i32, i32, u32, u32), radius: u32) -> bool {
     let (x, y, width, height) = node;
-    let lx = (px - x) as f32 + 0.5;
-    let ly = (py - y) as f32 + 0.5;
+    // Saturating: an extreme node origin must not overflow `i32` subtraction in debug builds.
+    let lx = px.saturating_sub(x) as f32 + 0.5;
+    let ly = py.saturating_sub(y) as f32 + 0.5;
     let (w, h) = (width as f32, height as f32);
     if lx < 0.0 || ly < 0.0 || lx > w || ly > h {
         return false;
@@ -341,7 +342,7 @@ fn node_row_span(
 ) -> Option<(u32, u32)> {
     let (node_x, node_y, node_w, node_h) = node;
     // Node-local centre of the row, with the same range rule `inside_node_shape` applies.
-    let ly = (py - node_y) as f32 + 0.5;
+    let ly = py.saturating_sub(node_y) as f32 + 0.5;
     let (w, h) = (node_w as f32, node_h as f32);
     if clip_w == 0 || ly < 0.0 || ly > h {
         return None;
@@ -1048,6 +1049,17 @@ pub(crate) fn apply_ops_to_scratch<B: PixelBackend + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_node_origin_does_not_overflow_the_shape_test() {
+        // `px - x` in i32 overflowed for an origin on the far side of the range.
+        assert!(!inside_node_shape(i32::MAX, 0, (i32::MIN, 0, 10, 10), 0));
+        assert!(!inside_node_shape(i32::MIN, 0, (i32::MAX, 0, 10, 10), 0));
+        assert_eq!(
+            node_row_span(0, i32::MIN, 4, (0, i32::MAX, 10, 10), 0),
+            None
+        );
+    }
 
     #[test]
     fn setting_values_parse_case_insensitively_and_default_to_cpu() {
