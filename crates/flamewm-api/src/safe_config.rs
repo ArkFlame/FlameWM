@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,22 +170,25 @@ fn prune_quarantine(path: &Path) {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let prefix = format!("{}.corrupt-", stem.to_string_lossy());
+    // Match on raw name bytes: a lossy name could equal a different file's quarantine copy and
+    // get it pruned.
+    let prefix = [stem.as_bytes(), &b".corrupt-"[..]].concat();
     let suffix = path
         .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()));
+        .map(|extension| [&b"."[..], extension.as_bytes()].concat());
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut copies: Vec<(u64, u16, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&prefix)?;
+            let file_name = entry.file_name();
+            let rest = file_name.as_bytes().strip_prefix(prefix.as_slice())?;
             let rest = match &suffix {
-                Some(suffix) => rest.strip_suffix(suffix.as_str())?,
+                Some(suffix) => rest.strip_suffix(suffix.as_slice())?,
                 None => rest,
             };
+            let rest = std::str::from_utf8(rest).ok()?;
             let mut parts = rest.splitn(2, '.');
             let epoch = parts.next()?.parse::<u64>().ok()?;
             let attempt = match parts.next() {
