@@ -870,7 +870,10 @@ fn download_job(
             if let Ok(existing) = std::fs::metadata(local) {
                 let _ = std::fs::set_permissions(&part, existing.permissions());
             }
-            std::fs::rename(&part, local)?;
+            if let Err(e) = publish_no_replace(&part, local) {
+                let _ = std::fs::remove_file(&part);
+                return Err(e.into());
+            }
             Ok(done)
         }
         Err(e) => {
@@ -878,6 +881,33 @@ fn download_job(
             Err(e)
         }
     }
+}
+
+/// Move `part` to `target` without replacing anything: a file that appeared after the caller's
+/// `destination_for` check fails with `AlreadyExists` instead of being overwritten. `hard_link`
+/// is atomic and fails on an existing entry (including a dangling symlink) and does not follow it.
+/// Filesystems without hard links fall back to a check-then-rename, which keeps a small race.
+fn publish_no_replace(part: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(part, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_exists(target)),
+        Err(_) => {
+            if std::fs::symlink_metadata(target).is_ok() {
+                return Err(already_exists(target));
+            }
+            std::fs::rename(part, target)
+        }
+    }
+}
+
+fn already_exists(target: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("destination already exists: {}", target.display()),
+    )
 }
 
 fn part_name(local: &Path) -> PathBuf {
