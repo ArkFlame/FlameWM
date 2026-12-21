@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use flamewm_api::safe_config::O_NOFOLLOW;
 
@@ -135,7 +135,15 @@ impl ThemeCatalog {
                     });
                 };
                 if !parsed.directories.is_empty() && seen.insert((ThemeKind::Icon, id.clone())) {
-                    let valid = readable && parsed.directories.iter().any(|d| dir.join(d).is_dir());
+                    // `Directories=` is theme-relative: an absolute or `..` entry would make `join`
+                    // probe outside the theme (`join("/etc")` replaces the base), so it never validates.
+                    let valid = readable
+                        && parsed.directories.iter().any(|d| {
+                            let relative = Path::new(d).components().all(|part| {
+                                matches!(part, Component::Normal(_) | Component::CurDir)
+                            });
+                            relative && dir.join(d).is_dir()
+                        });
                     push(ThemeKind::Icon, name.clone(), valid);
                 }
                 if has_cursors && seen.insert((ThemeKind::Cursor, id.clone())) {
