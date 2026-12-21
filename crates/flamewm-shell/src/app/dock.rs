@@ -651,6 +651,8 @@ impl ShellLoop {
             }
             self.dock_stage.mapped = Some((false, false));
             self.dock_stage.label_shown = None;
+            // A drag with no panel would otherwise pin the dock open until the panel returns.
+            self.dock_drag = None;
             // Not stamped, and the cached frame is dropped: with settings unchanged the
             // retained key and frame would satisfy `dock_idle`, so no later sync would
             // rebuild after the panel returns and the menu would refuse on the stale rect.
@@ -675,6 +677,7 @@ impl ShellLoop {
             }
             self.dock_stage.mapped = Some((false, false));
             self.dock_stage.label_shown = None;
+            self.dock_drag = None;
             // As in the no-panel branch: drop the cached frame/key so the next sync
             // after this output returns rebuilds and restamps instead of idling.
             self.dock_last = None;
@@ -911,7 +914,11 @@ impl ShellLoop {
                 // Same miss policy as the taskbar and launcher: a cached raster, else the transparent
                 // placeholder plus one worker request. The dock's default glyph never shows for a miss.
                 for (index, name) in icon_names.iter().enumerate() {
-                    let target = IconTarget::DockSlot(index as u8);
+                    // `DockSlot` carries a u8: slots past 255 get no icon instead of aliasing slot 0.
+                    let Ok(slot) = u8::try_from(index) else {
+                        break;
+                    };
+                    let target = IconTarget::DockSlot(slot);
                     let icon_id = async_projection::icon_node_id_for_target(target);
                     let mut loader = icon_loader.as_mut();
                     async_projection::schedule_visible(
@@ -1519,6 +1526,11 @@ impl ShellLoop {
                 self.dock_stage
                     .mark_launch_pending(entry.app_id.clone(), now);
                 if dock::dock_launch_bounce(self.settings_cache.as_ref()) {
+                    // A bounce still running on another icon would otherwise stay lifted: the
+                    // overwrite below drops it from the tick, so settle it to rest first.
+                    if let Some((previous, _)) = self.dock_bounce.take() {
+                        self.lift_dock_icon(runtime, previous, 0.0);
+                    }
                     self.dock_bounce = Some((
                         slot.wrapping_sub(1),
                         flamewm_shell_core::dock::LaunchBounce::start(now, windows.len()),
@@ -1595,6 +1607,12 @@ impl ShellLoop {
             // The first window (or the period's end) settles the icon back to rest.
             self.dock_bounce = None;
         }
+        let lifted = lift.map_or(0.0_f32, |lift| lift as f32);
+        self.lift_dock_icon(runtime, index, lifted);
+    }
+
+    /// Moves one dock icon `lifted` px above its slot rest position (0 settles it back).
+    fn lift_dock_icon(&self, runtime: &mut SurfaceRuntime, index: usize, lifted: f32) {
         let hidden = self
             .dock_stage
             .autohide
@@ -1609,7 +1627,6 @@ impl ShellLoop {
             return;
         };
         let (x, y) = (icon.x - slot.x, icon.y - slot.y);
-        let lifted = lift.map_or(0.0_f32, |lift| lift as f32);
         let id = dock_icon_node_id(index);
         let result =
             runtime.with_document(surface, |document| document.position(&id, x, y - lifted));
