@@ -194,30 +194,6 @@ fn decode_svg(
     Ok(raster_from_image(path, image, origin))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn current_color_svg_rasterises_in_flame_text_colour() {
-        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect class="ColorScheme-Text" width="8" height="8" fill="currentColor"/></svg>"#;
-        let size = IconSize {
-            logical: 8,
-            physical: 8,
-        };
-        let raster = decode_svg(
-            Path::new("current-color.svg"),
-            svg,
-            size,
-            IconOrigin::ExplicitPath,
-        )
-        .expect("currentColor svg decodes");
-        let centre = (4 * 8 + 4) * 4;
-        let pixel = &raster.pixels[centre..centre + 4];
-        // flame_default text is #f1f2f3; a flat black fallback would fail this.
-        assert_eq!(pixel, [0xf1, 0xf2, 0xf3, 0xff]);
-    }
-}
 
 fn decode_natural(
     path: &Path,
@@ -281,4 +257,29 @@ fn map_ppm_error(path: &Path, message: &str) -> RasterError {
 
 pub(crate) fn valid_icon_name(name: &str) -> bool {
     !name.is_empty() && !name.bytes().any(|byte| matches!(byte, b'/' | b'\\' | 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_color_svg_rasterises_in_flame_text_colour() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect class="ColorScheme-Text" width="8" height="8" fill="currentColor"/></svg>"#;
+        let size = IconSize {
+            logical: 8,
+            physical: 8,
+        };
+        let raster = decode_svg(
+            Path::new("current-color.svg"),
+            svg,
+            size,
+            IconOrigin::ExplicitPath,
+        )
+        .expect("currentColor svg decodes");
+        let centre = (4 * 8 + 4) * 4;
+        let pixel = &raster.pixels[centre..centre + 4];
+        // flame_default text is #f1f2f3; a flat black fallback would fail this.
+        assert_eq!(pixel, [0xf1, 0xf2, 0xf3, 0xff]);
+    }
 }

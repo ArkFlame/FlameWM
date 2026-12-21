@@ -1,12 +1,8 @@
 //! `NetworkManager`'s system-bus source adapter.
 
 mod actions;
-#[cfg(test)]
-mod e2e_tests;
 mod reply;
 mod rules;
-#[cfg(test)]
-mod tests;
 pub mod vpn;
 
 use actions::*;
@@ -956,3 +952,9 @@ fn header_label_for(connected: Option<&AccessPoint>, active_path_set: bool) -> S
         |ap| ap.ssid.clone(),
     )
 }
+
+#[cfg(test)]
+mod e2e_tests;
+
+#[cfg(test)]
+mod tests;
