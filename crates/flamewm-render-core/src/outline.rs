@@ -48,8 +48,9 @@ fn inside_rounded(px: f32, py: f32, w: f32, h: f32, radius: f32) -> bool {
     if radius <= 0.0 {
         return true;
     }
-    let dx = px - px.clamp(radius, w - radius);
-    let dy = py - py.clamp(radius, h - radius);
+    // `max`/`min` instead of `clamp`: `clamp` panics when f32 rounding at huge sizes makes lo > hi.
+    let dx = px - px.max(radius).min(w - radius);
+    let dy = py - py.max(radius).min(h - radius);
     dx * dx + dy * dy <= radius * radius
 }
 
@@ -104,8 +105,9 @@ fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, radius: f32) -> f32 {
     if radius <= 0.0 {
         return -1.0;
     }
-    let dx = px - px.clamp(radius, w - radius);
-    let dy = py - py.clamp(radius, h - radius);
+    // `max`/`min` instead of `clamp`: `clamp` panics when f32 rounding at huge sizes makes lo > hi.
+    let dx = px - px.max(radius).min(w - radius);
+    let dy = py - py.max(radius).min(h - radius);
     let radial = dx * dx + dy * dy;
     let corner = radius * radius;
     if radial <= corner { -1.0 } else { 1.0 }

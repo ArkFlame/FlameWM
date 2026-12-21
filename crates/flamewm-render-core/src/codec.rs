@@ -201,8 +201,8 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     // Each node consumes at least 164 wire bytes in every accepted version:
     // 27 fixed (tag, three optionals, three empty-string lengths, image),
     // 135 for the unconditional style body, and one presence byte each for
-    // the hover/active styles. Version-gated fields only add more. This is
-    // Fail fast when the declared count cannot fit in the remaining input,
+    // the hover/active styles. Version-gated fields only add more. Fail fast
+    // when the declared count cannot fit in the remaining input,
     // instead of relying on per-item `take` checks inside the loop.
     let remaining = reader.bytes.len().saturating_sub(reader.cursor);
     if node_count > remaining / 164 {
