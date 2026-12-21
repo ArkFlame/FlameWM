@@ -1846,6 +1846,9 @@ struct OutputSurface {
     frames: OutputFrames,
     /// Retry attempts spent by this output only; one bad output cannot starve the others.
     retry_attempts: u32,
+    /// A `frame_submitted` failure was logged and no success has cleared it: later vblank failures
+    /// stay silent so a persistent error does not flood the log at refresh rate.
+    submit_error_logged: bool,
     /// Generation whose exhausted retry already emitted the escalation stage line.
     escalated_generation: Option<u64>,
     /// Changes when this surface is rebuilt or its flip fails; a vblank tagged with an older
@@ -4969,6 +4972,7 @@ impl Drm {
             let out = &mut self.surfaces[index];
             match out.compositor.frame_submitted() {
                 Ok(submitted) => {
+                    out.submit_error_logged = false;
                     let submission = if submitted.is_some() {
                         VblankSubmission::Completed
                     } else {
@@ -4979,10 +4983,13 @@ impl Drm {
                     (submitted.flatten(), disposition)
                 }
                 Err(error) => {
-                    eprintln!(
-                        "flamewm-wayland: frame_submitted failed on {}: {error}",
-                        out.output.name()
-                    );
+                    if !out.submit_error_logged {
+                        out.submit_error_logged = true;
+                        eprintln!(
+                            "flamewm-wayland: frame_submitted failed on {}: {error}",
+                            out.output.name()
+                        );
+                    }
                     cadence_diag::on_failed();
                     // A failed submission carries no completed flip: nothing left to wait for.
                     out.pending_frames.reset();

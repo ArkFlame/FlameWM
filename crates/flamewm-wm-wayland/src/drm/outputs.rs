@@ -1166,6 +1166,7 @@ pub(super) fn build_output(
             ..OutputFrames::default()
         },
         retry_attempts: 0,
+        submit_error_logged: false,
         held_feedback: None,
         escalated_generation: None,
         generation,

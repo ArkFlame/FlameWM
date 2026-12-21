@@ -160,7 +160,6 @@ pub(super) fn rebuild(
         );
     }
     // Scanout buffers of the old device have to go before the old GBM device does.
-    let previous: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
     drop_outputs(&mut d, state);
     d.device = device;
     d.gbm = gbm;
@@ -197,7 +196,6 @@ pub(super) fn rebuild(
     // An output missing from the rebuilt set may only have failed this scan (skip_connector), so its
     // power record is kept: forgetting it would light a client-off panel when it returns. A record for
     // a truly unplugged output is harmless (register keeps it, hardware_reset only visits live names).
-    let _ = &previous;
     for name in &live_names {
         if let Some(apply) = state.output_power.hardware_reset(name) {
             state.output_power.enqueue(vec![apply]);
