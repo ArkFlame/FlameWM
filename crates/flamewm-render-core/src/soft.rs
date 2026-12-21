@@ -114,8 +114,9 @@ fn row_inset(width: u32, height: u32, radius: u32, row: u32) -> u32 {
     }
     if radius == 1 {
         // A radius-1 corner is one pixel: notch it (1px inset on the outermost row) so the
-        // 3px/4px taskbar indicator reads as rounded instead of square.
-        return 1;
+        // 3px/4px taskbar indicator reads as rounded instead of square. Boxes under 3px on
+        // either axis have no room for a notch that leaves a row behind, so they stay square.
+        return if width >= 3 && height >= 3 { 1 } else { 0 };
     }
     let r = f64::from(radius);
     let dy = r - (f64::from(corner_row) + 0.5);
@@ -129,13 +130,13 @@ pub fn hole_row_span(rect: RoundedRect, y: i32) -> Option<(i32, i32)> {
     let row = u32::try_from(i64::from(y) - i64::from(rect.y))
         .ok()
         .filter(|row| *row < rect.height)?;
-    let inset = row_inset(rect.width, rect.height, rect.radius, row) as i32;
-    let start = rect.x.saturating_add(inset);
-    let end = rect
-        .x
-        .saturating_add(rect.width as i32)
-        .saturating_sub(inset);
-    Some((start, end.max(start)))
+    let inset = i64::from(row_inset(rect.width, rect.height, rect.radius, row));
+    // i64 edges: `rect.width as i32` wraps for widths past i32::MAX.
+    let start = (i64::from(rect.x) + inset).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let end = (i64::from(rect.x) + i64::from(rect.width) - inset)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let start = start as i32;
+    Some((start, (end as i32).max(start)))
 }
 
 /// Per-channel lookup tables for [`blend_span`]: entry `d` is the same f32 expression the
@@ -492,6 +493,71 @@ mod tests {
         assert_eq!(pixel(&pixels, width, 1, 0), [255, 255, 255, 255]);
         assert_eq!(pixel(&pixels, width, 0, 1), [255, 255, 255, 255]);
         assert_eq!(pixel(&pixels, width, 6, 2), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_radius_one_box_under_three_pixels_is_never_notched_to_nothing() {
+        // 1px: no notch. 2px: no notch (never a whole row lost). Width 2 with height 3: no notch.
+        assert_eq!(row_inset(1, 1, 1, 0), 0, "1px tall and wide");
+        assert_eq!(row_inset(8, 1, 1, 0), 0, "1px tall");
+        assert_eq!(row_inset(8, 2, 1, 0), 0, "2px tall, top row");
+        assert_eq!(row_inset(8, 2, 1, 1), 0, "2px tall, bottom row");
+        assert_eq!(row_inset(2, 3, 1, 0), 0, "2px wide");
+        // 3px: outer rows get the corner notch, the middle row stays full.
+        assert_eq!(row_inset(8, 3, 1, 0), 1);
+        assert_eq!(row_inset(8, 3, 1, 1), 0);
+        assert_eq!(row_inset(8, 3, 1, 2), 1);
+        // Hole and fill spans on a 1px box keep the full row; a 2px-wide box keeps its row.
+        assert_eq!(
+            hole_row_span(
+                RoundedRect { x: 4, y: 0, width: 1, height: 1, radius: 1 },
+                0
+            ),
+            Some((4, 5))
+        );
+    }
+
+    #[test]
+    fn a_huge_hole_span_does_not_overflow_i32() {
+        // width past i32::MAX used to wrap through `as i32`; the span must stay ordered.
+        let rect = RoundedRect {
+            x: i32::MAX - 10,
+            y: 0,
+            width: u32::MAX,
+            height: 4,
+            radius: 0,
+        };
+        let (start, end) = hole_row_span(rect, 1).expect("row inside rect");
+        assert_eq!(start, i32::MAX - 10);
+        assert!(end >= start);
+    }
+
+    #[test]
+    fn a_fill_with_extreme_origin_and_size_clips_to_the_frame() {
+        let (width, height) = (4u32, 2u32);
+        let mut pixels = frame(width, height);
+        fill_rounded_rect_cpu(
+            &mut pixels,
+            width,
+            height,
+            RoundedRect {
+                x: i32::MIN,
+                y: i32::MAX - 1,
+                width: u32::MAX,
+                height: u32::MAX,
+                radius: u32::MAX,
+            },
+            Some(RoundedRect {
+                x: i32::MAX - 3,
+                y: i32::MIN,
+                width: u32::MAX,
+                height: u32::MAX,
+                radius: 0,
+            }),
+            [255, 255, 255, 255],
+        )
+        .expect("fill");
+        assert!(pixels.iter().all(|byte| *byte == 0), "off-frame fill writes nothing");
     }
 
     #[test]
