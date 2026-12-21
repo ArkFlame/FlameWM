@@ -52,6 +52,10 @@ pub fn app_volume_request(
     let streams = snapshot.audio.streams();
     let id = stream_for_app(streams, app_id)?;
     let stream = streams.iter().find(|stream| stream.id == id)?;
+    // An app may sit above the cap; an up notch must not clamp it down to the cap.
+    if up && stream.volume_percent > cap {
+        return None;
+    }
     let percent = stepped_volume(stream.volume_percent, up, cap);
     if percent == stream.volume_percent {
         return None;
@@ -138,6 +142,18 @@ mod tests {
         assert_eq!(
             percent_of(app_volume_request(&snap, "app", 100, false)),
             Some(93)
+        );
+    }
+
+    #[test]
+    fn up_notch_above_cap_sends_nothing_instead_of_lowering_the_stream() {
+        let mut app = stream(8, 130);
+        app.app_id = Some("app".to_owned());
+        let snap = snapshot(vec![app]);
+        assert_eq!(app_volume_request(&snap, "app", 100, true), None);
+        assert_eq!(
+            percent_of(app_volume_request(&snap, "app", 150, true)),
+            Some(135)
         );
     }
 
