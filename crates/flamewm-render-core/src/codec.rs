@@ -2,8 +2,6 @@ use crate::model::*;
 use std::borrow::Cow;
 
 mod reader;
-#[cfg(test)]
-mod tests;
 mod wire;
 mod writer;
 
@@ -274,3 +272,6 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     document.validate()?;
     Ok(document)
 }
+
+#[cfg(test)]
+mod tests;
