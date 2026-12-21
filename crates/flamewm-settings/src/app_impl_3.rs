@@ -258,8 +258,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         slider: &GlassSlider,
         value: i64,
     ) -> Result<(), String> {
-        let ratio = value.saturating_sub(slider.minimum) as f64
-            / (slider.maximum - slider.minimum) as f64;
+        // Equal or inverted bounds have no travel: show the thumb at the start instead of 0/0 NaN.
+        let span = slider.maximum.saturating_sub(slider.minimum) as f64;
+        let ratio = if span > 0.0 {
+            value.saturating_sub(slider.minimum) as f64 / span
+        } else {
+            0.0
+        };
         let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
         let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
         let label = slider.unit.label(value);
