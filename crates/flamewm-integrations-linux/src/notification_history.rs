@@ -549,7 +549,12 @@ pub fn write_snapshot_file(path: &Path, encoded: &str) -> std::io::Result<()> {
     }
     // Owner-only (0600) temporary file, fsynced, then renamed over the target: the target never
     // becomes visible with unwritten bytes, and the history text is not readable by other users.
-    flamewm_api::safe_config::atomic_write_text(path, encoded)
+    // A symlink at the history path is replaced, never written through: private state must not
+    // land in a file somewhere else.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        std::fs::remove_file(path)?;
+    }
+    flamewm_api::safe_config::atomic_write_private(path, encoded)
 }
 
 /// Single-slot, latest-wins handoff. `put` replaces a value the consumer has not taken yet, so at

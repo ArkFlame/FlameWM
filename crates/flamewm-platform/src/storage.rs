@@ -3,7 +3,7 @@ use std::path::Path;
 
 /// Commits `text` through the canonical atomic-write owner in `flamewm-api`.
 pub(crate) fn write_atomic_text(path: &Path, text: &str) -> io::Result<()> {
-    flamewm_api::safe_config::atomic_write_text(path, text)
+    flamewm_api::safe_config::atomic_write_private(path, text)
 }
 
 #[cfg(test)]
