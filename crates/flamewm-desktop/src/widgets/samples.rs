@@ -196,13 +196,13 @@ impl Samples {
     }
 }
 
-/// Current `/proc/uptime` in centiseconds, truncated like the sampler's whole-second floor. Read
-/// on every arm of an uptime-only card, so the deadline follows the kernel clock across suspend.
 thread_local! {
     /// Reused read buffer: `uptime_centiseconds` runs on every arm of an uptime-only card.
     static UPTIME_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+/// Current `/proc/uptime` in centiseconds, truncated like the sampler's whole-second floor. Read
+/// on every arm of an uptime-only card, so the deadline follows the kernel clock across suspend.
 pub(super) fn uptime_centiseconds() -> Option<u64> {
     UPTIME_TEXT.with(|buffer| {
         let mut text = buffer.borrow_mut();

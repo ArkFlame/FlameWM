@@ -581,7 +581,7 @@ pub(super) fn sync_calendar(
     document.foreground(month_id.as_str(), text)?;
     for (column, initial) in WEEKDAY_INITIALS.iter().enumerate() {
         let cell = NodeId::new(format_args!("{id}-cal-wd-{column}"));
-        document.text_ref(cell.as_str(), *initial)?;
+        document.text_ref(cell.as_str(), initial)?;
         document.foreground(cell.as_str(), text)?;
     }
     let weeks = flamewm_widgets_core::widgets::calendar_weeks(time.year, u32::from(time.month));
@@ -780,7 +780,7 @@ pub(super) fn sync_custom(
             )?;
             match span.style.background {
                 Some(background) => {
-                    document.background(span_id.as_str(), color(background, 255))?
+                    document.background(span_id.as_str(), color(background, 255))?;
                 }
                 None => document.background_clear(span_id.as_str())?,
             }

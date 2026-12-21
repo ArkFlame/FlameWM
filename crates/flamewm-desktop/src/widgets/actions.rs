@@ -322,19 +322,16 @@ pub(crate) fn handle_text_input(
     if text == "\u{8}" || text == "\u{7f}" {
         edit.buffer.pop();
     } else {
-        // Count once and increment: re-counting the buffer per inserted char made a paste
-        // quadratic in the template length.
-        let mut chars = edit.buffer.chars().count();
+        // Count once and take only the room left: re-counting the buffer per inserted char made a
+        // paste quadratic in the template length.
+        let room = MAX_TEMPLATE_CHARS.saturating_sub(edit.buffer.chars().count());
         for ch in text
             .chars()
             .map(|ch| if ch == '\r' { '\n' } else { ch })
             .filter(|ch| *ch == '\n' || !ch.is_control())
+            .take(room)
         {
-            if chars >= MAX_TEMPLATE_CHARS {
-                break;
-            }
             edit.buffer.push(ch);
-            chars += 1;
         }
     }
     sync_widgets(document, state)
@@ -356,7 +353,7 @@ pub(super) fn media_action(control: &str, state: &mut DesktopState) {
     let Some(provider) = state.widgets.mpris.as_mut() else {
         return;
     };
-    if let Err(error) = provider.perform_action(action, &snapshot) {
+    if let Err(error) = provider.perform_action(action, snapshot) {
         super::super::log_limit::emit(
             "media widget action failed",
             format_args!("desktop: media widget action failed: {}", error.message),
