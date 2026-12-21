@@ -76,7 +76,7 @@ fn rewrite(
         if is_kept(&rel, removed) && matches!(entry.kind, Kind::File | Kind::Dir) {
             entries_total += 1;
             if entry.kind == Kind::File {
-                bytes_total += entry.size;
+                bytes_total = bytes_total.saturating_add(entry.size);
             }
         }
         Ok(())

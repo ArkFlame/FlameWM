@@ -310,7 +310,17 @@ fn tar_file(
             pos: 0,
             filled: 0,
         };
-        tar.append_data(&mut header, name, &mut prefetch)
+        // `tar` copies whatever the reader yields and never checks it against the header size, so
+        // an over-long source would overrun into the next header and a short one would leave a
+        // size mismatch. Cap at the declared size and require exactly that many bytes.
+        let mut limited = (&mut prefetch).take(size);
+        match tar.append_data(&mut header, name, &mut limited) {
+            Ok(()) if limited.limit() != 0 => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "source ended before the declared entry size",
+            )),
+            other => other,
+        }
     };
     appended.map_err(|err| rep.fail(err))?;
     Ok(())
@@ -331,4 +341,53 @@ fn zip_name(name: &Path) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tar_file_tests {
+    use super::*;
+    use crate::progress::{CancelToken, Progress};
+
+    /// Writes one tar entry of `declared` bytes from `data` into a temp file and returns the
+    /// result together with the archive length.
+    fn tar_entry(data: &[u8], declared: u64, tag: &str) -> (Result<()>, u64) {
+        let path = std::env::temp_dir().join(format!(
+            "flamewm-tar-file-{}-{tag}",
+            std::process::id()
+        ));
+        let file = File::create(&path).expect("create temp archive");
+        let mut tar = tar::Builder::new(Sink::Raw(file));
+        let cancel = CancelToken::new();
+        let mut sink = |_: Progress| {};
+        let mut rep = Reporter::new(0, 0, &cancel, &mut sink);
+        let mut scratch = [0u8; 16];
+        let mut source = data;
+        let result = tar_file(
+            &mut tar,
+            &mut scratch,
+            Path::new("entry.bin"),
+            &mut source,
+            declared,
+            0o644,
+            &mut rep,
+        );
+        drop(tar);
+        let len = fs::metadata(&path).expect("archive exists").len();
+        let _ = fs::remove_file(&path);
+        (result, len)
+    }
+
+    #[test]
+    fn short_source_is_an_error_not_a_corrupt_entry() {
+        let (result, _) = tar_entry(b"abc", 10, "short");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn long_source_is_capped_at_the_declared_size() {
+        // Header (512) + one padded data block (512) + end-of-archive (1024).
+        let (result, len) = tar_entry(&[7u8; 40], 4, "long");
+        assert!(result.is_ok());
+        assert_eq!(len, 512 + 512 + 1024);
+    }
 }

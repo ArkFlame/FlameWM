@@ -1235,7 +1235,7 @@ fn tally(path: &Path, summary: &mut Summary) -> Result<()> {
         }
     } else {
         summary.files += 1;
-        summary.bytes += meta.len();
+        summary.bytes = summary.bytes.saturating_add(meta.len());
     }
     Ok(())
 }

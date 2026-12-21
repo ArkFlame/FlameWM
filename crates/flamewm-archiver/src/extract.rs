@@ -232,7 +232,7 @@ where
             }
             entries_total += 1;
             if entry.kind == Kind::File {
-                bytes_total += entry.size;
+                bytes_total = bytes_total.saturating_add(entry.size);
             }
         }
     }
@@ -373,7 +373,7 @@ fn prescan(
             }
             entries_total += 1;
             if entry.kind == Kind::File {
-                bytes_total += entry.size;
+                bytes_total = bytes_total.saturating_add(entry.size);
             }
         }
         Ok(())
@@ -407,7 +407,7 @@ fn plan_listing(
             }
             entries_total += 1;
             if entry.kind == Kind::File {
-                bytes_total += entry.size;
+                bytes_total = bytes_total.saturating_add(entry.size);
             }
         }
     }
@@ -518,7 +518,7 @@ fn extract_one(
             summary.dirs += 1;
         }
         Kind::File => {
-            summary.bytes += write_file(dest, rel, data, entry.size, entry.mode, rep, state)?;
+            summary.bytes = summary.bytes.saturating_add(write_file(dest, rel, data, entry.size, entry.mode, rep, state)?);
             summary.files += 1;
         }
         Kind::Symlink | Kind::Other => summary.skipped += 1,
