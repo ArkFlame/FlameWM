@@ -415,6 +415,10 @@ pub struct RuntimeDocument {
     /// Set by the UI to close its own window, as the WM close request does. Taken by the X11 loop.
     pub(super) pending_close: bool,
     pub(super) image_revision: FastMap<u16, u64>,
+    /// Last image revision issued by this document (or its predecessor, see
+    /// `continue_counters_from`). Every node-local override write takes a fresh value, so a
+    /// (node, revision) pair is never reused, even after a clear drops the node's entry.
+    pub(super) image_revision_counter: u64,
     pub(super) node_image_overrides: FastMap<u32, RuntimeImageOverride>,
     /// Slice-backed twin of `node_image_overrides`; mutually exclusive per node.
     pub(super) node_image_overrides_slice: FastMap<u32, RuntimeImageOverrideSlice>,
@@ -558,6 +562,7 @@ impl RuntimeDocument {
             live_viewport: std::cell::Cell::new(None),
             pending_close: false,
             image_revision: FastMap::default(),
+            image_revision_counter: 0,
             node_image_overrides: FastMap::default(),
             node_image_overrides_slice: FastMap::default(),
             geometry_overrides: FastMap::default(),
@@ -689,6 +694,9 @@ impl RuntimeDocument {
         self.layout_revision = previous.layout_revision.wrapping_add(1);
         self.geometry_revision = previous.geometry_revision.wrapping_add(1);
         self.font_revision = previous.font_revision.wrapping_add(1);
+        // Image revisions keep counting from the predecessor, so an override of the new document
+        // never repeats a (node, revision) pair the old document already painted.
+        self.image_revision_counter = previous.image_revision_counter;
         // The counters now belong to a different document; drop any memo computed for the old one.
         *self.layout_memo.get_mut() = None;
         *self.layout_font_state.get_mut() = None;
@@ -1086,20 +1094,18 @@ impl RuntimeDocument {
         rgba8: Arc<Vec<u8>>,
     ) -> Result<(), String> {
         let index = self.require_image_override(node_id, width, height, rgba8.len())?;
-        // The owning table supplies the box and next revision; the unchanged check reads the
-        // Vec table only, since only a Vec-owned node can be unchanged here.
-        let (same_box, base_revision) = self
+        // The owning table supplies the box; the unchanged check reads the Vec table only, since
+        // only a Vec-owned node can be unchanged here.
+        let same_box = self
             .node_image_override_meta(index)
-            .map_or((false, 0), |(w, h, revision)| {
-                (w == width && h == height, revision)
-            });
+            .is_some_and(|(w, h)| w == width && h == height);
         let unchanged = self.node_image_overrides.get(&index).is_some_and(|entry| {
             entry.width == width
                 && entry.height == height
                 && entry.source == source
                 && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
         });
-        let revision = base_revision.wrapping_add(1);
+        let revision = self.next_image_revision();
         if unchanged {
             if let Some(entry) = self.node_image_overrides.get_mut(&index) {
                 entry.rgba8 = rgba8;
@@ -1141,11 +1147,9 @@ impl RuntimeDocument {
         rgba8: Arc<Vec<u8>>,
     ) -> Result<(), String> {
         let index = self.require_image_override(node_id, width, height, rgba8.len())?;
-        let (same_box, base_revision) = self
+        let same_box = self
             .node_image_override_meta(index)
-            .map_or((false, 0), |(w, h, revision)| {
-                (w == width && h == height, revision)
-            });
+            .is_some_and(|(w, h)| w == width && h == height);
         let unchanged = self.node_image_overrides.get(&index).is_some_and(|entry| {
             entry.width == width
                 && entry.height == height
@@ -1155,7 +1159,7 @@ impl RuntimeDocument {
         if unchanged {
             return Ok(());
         }
-        let revision = base_revision.wrapping_add(1);
+        let revision = self.next_image_revision();
         // One owner per node: the slice table must not keep a stale twin.
         self.node_image_overrides_slice.remove(&index);
         self.node_image_overrides.insert(
@@ -1189,11 +1193,9 @@ impl RuntimeDocument {
         rgba8: Arc<[u8]>,
     ) -> Result<(), String> {
         let index = self.require_image_override(node_id, width, height, rgba8.len())?;
-        let (same_box, base_revision) = self
+        let same_box = self
             .node_image_override_meta(index)
-            .map_or((false, 0), |(w, h, revision)| {
-                (w == width && h == height, revision)
-            });
+            .is_some_and(|(w, h)| w == width && h == height);
         let unchanged = self
             .node_image_overrides_slice
             .get(&index)
@@ -1203,7 +1205,7 @@ impl RuntimeDocument {
                     && entry.source == source
                     && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
             });
-        let revision = base_revision.wrapping_add(1);
+        let revision = self.next_image_revision();
         if unchanged {
             if let Some(entry) = self.node_image_overrides_slice.get_mut(&index) {
                 entry.rgba8 = rgba8;
@@ -1241,11 +1243,9 @@ impl RuntimeDocument {
         rgba8: Arc<[u8]>,
     ) -> Result<(), String> {
         let index = self.require_image_override(node_id, width, height, rgba8.len())?;
-        let (same_box, base_revision) = self
+        let same_box = self
             .node_image_override_meta(index)
-            .map_or((false, 0), |(w, h, revision)| {
-                (w == width && h == height, revision)
-            });
+            .is_some_and(|(w, h)| w == width && h == height);
         let unchanged = self
             .node_image_overrides_slice
             .get(&index)
@@ -1258,7 +1258,7 @@ impl RuntimeDocument {
         if unchanged {
             return Ok(());
         }
-        let revision = base_revision.wrapping_add(1);
+        let revision = self.next_image_revision();
         // One owner per node: drop any Vec-backed twin before taking ownership.
         self.node_image_overrides.remove(&index);
         self.node_image_overrides_slice.insert(
@@ -1277,6 +1277,12 @@ impl RuntimeDocument {
             self.touch();
         }
         Ok(())
+    }
+
+    /// Next node-local image revision: strictly increasing for the document's life, never reused.
+    fn next_image_revision(&mut self) -> u64 {
+        self.image_revision_counter = self.image_revision_counter.wrapping_add(1);
+        self.image_revision_counter
     }
 
     /// Resolves an image node and checks the override box/pixel length, the prologue shared by
@@ -1307,14 +1313,14 @@ impl RuntimeDocument {
         Ok(index)
     }
 
-    /// Box and revision of a node's override from whichever table owns it.
-    fn node_image_override_meta(&self, index: u32) -> Option<(u32, u32, u64)> {
+    /// Box of a node's override from whichever table owns it.
+    fn node_image_override_meta(&self, index: u32) -> Option<(u32, u32)> {
         if let Some(entry) = self.node_image_overrides_slice.get(&index) {
-            return Some((entry.width, entry.height, entry.revision));
+            return Some((entry.width, entry.height));
         }
         self.node_image_overrides
             .get(&index)
-            .map(|entry| (entry.width, entry.height, entry.revision))
+            .map(|entry| (entry.width, entry.height))
     }
 
     /// Drops a node-local image override from either table so the node falls back to its

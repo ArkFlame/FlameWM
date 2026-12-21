@@ -599,6 +599,33 @@ mod image_replace_tests {
     }
 
     #[test]
+    fn clear_then_replace_never_reuses_a_revision() {
+        let mut doc = image_doc();
+        doc.replace_image_for_node("icon", "a".to_string(), 1, 1, vec![1, 2, 3, 255])
+            .expect("first replace");
+        let first = doc.image_revision_for_node(0);
+        doc.clear_image_for_node("icon").expect("clear");
+        doc.replace_image_for_node("icon", "b".to_string(), 1, 1, vec![9, 9, 9, 255])
+            .expect("replace after clear");
+        let after = doc.image_revision_for_node(0);
+        assert!(after > first, "revision reused: {first} then {after}");
+    }
+
+    #[test]
+    fn replacement_document_continues_image_revisions() {
+        let mut previous = image_doc();
+        previous
+            .replace_image_for_node("icon", "a".to_string(), 1, 1, vec![1, 2, 3, 255])
+            .expect("previous replace");
+        let old = previous.image_revision_for_node(0);
+        let mut next = image_doc();
+        next.continue_counters_from(&previous);
+        next.replace_image_for_node("icon", "b".to_string(), 1, 1, vec![4, 5, 6, 255])
+            .expect("next replace");
+        assert!(next.image_revision_for_node(0) > old);
+    }
+
+    #[test]
     fn paint_identity_tracks_node_revision() {
         let mut doc = image_doc();
         let layout =
