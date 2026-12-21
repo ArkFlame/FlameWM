@@ -226,6 +226,8 @@ fn pictures_dir_from(home: Option<&OsStr>, config_home: Option<&OsStr>) -> PathB
                 }
                 let value = value.trim().trim_matches('"');
                 if let Some(relative) = value.strip_prefix("$HOME/") {
+                    // A leading '/' would make `join` discard `home`; keep the value under $HOME.
+                    let relative = relative.trim_start_matches('/');
                     if !relative.contains("..") {
                         return home.join(relative).join("Screenshots");
                     }
@@ -928,6 +930,9 @@ mod tests {
         assert_eq!(resolve(), PathBuf::from("/srv/shots/Screenshots"));
         fs::write(&user_dirs, "XDG_PICTURES_DIR=\"$(touch /tmp/pwned)\"\n").unwrap();
         assert_eq!(resolve(), home.join("Pictures/Screenshots"));
+        // `$HOME//x` must stay under home: a leading slash must not make join replace home.
+        fs::write(&user_dirs, "XDG_PICTURES_DIR=\"$HOME//Shots\"\n").unwrap();
+        assert_eq!(resolve(), home.join("Shots/Screenshots"));
         let _ = fs::remove_dir_all(&dir);
     }
 
