@@ -370,6 +370,47 @@ pub fn default_panel_slot_footprints(
     (preferred, minimum)
 }
 
+/// Removes `excess` units from `sizes`, never below `floors`, in closed form. Equivalent to
+/// taking one unit per slot per round in index order: whole rounds first, then the remainder
+/// to the lowest indices that still have capacity. Returns the excess that could not be removed.
+fn shed_round_robin(
+    sizes: &mut [i32; PANEL_SLOT_COUNT],
+    floors: [i64; PANEL_SLOT_COUNT],
+    excess: i64,
+) -> i64 {
+    let caps = std::array::from_fn::<i64, PANEL_SLOT_COUNT, _>(|index| {
+        (i64::from(sizes[index]) - floors[index]).max(0)
+    });
+    let amount = excess.min(caps.iter().sum());
+    if amount <= 0 {
+        return excess;
+    }
+    // Largest whole-round count whose removal stays within `amount`. The binary search is
+    // bounded by log2(max cap), not by the excess.
+    let removed_in_rounds = |rounds: i64| -> i64 {
+        caps.iter().map(|&cap| cap.min(rounds)).sum()
+    };
+    let (mut low, mut high) = (0_i64, caps.iter().copied().max().unwrap_or(0));
+    while low < high {
+        let mid = low + (high - low + 1) / 2;
+        if removed_in_rounds(mid) <= amount {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let mut remainder = amount - removed_in_rounds(low);
+    for (size, &cap) in sizes.iter_mut().zip(caps.iter()) {
+        let mut take = cap.min(low);
+        if remainder > 0 && cap > low {
+            take += 1;
+            remainder -= 1;
+        }
+        *size -= i32::try_from(take).unwrap_or(0);
+    }
+    excess - amount
+}
+
 /// Source-equivalent adaptive panel solver. It preserves disjoint slots even when
 /// preferred/minimum footprints exceed a narrow portrait output. Extra space is
 /// distributed only to Tasks and Spacer, matching the current native shell.
@@ -389,34 +430,11 @@ pub fn solve_panel_slot_sizes(
     };
     match total(&sizes).cmp(&axis) {
         Ordering::Greater => {
-            let mut excess = total(&sizes) - axis;
-            while excess > 0 {
-                let mut reduced = false;
-                for index in 0..PANEL_SLOT_COUNT {
-                    let floor = minimum[index].max(0);
-                    if excess > 0 && sizes[index] > floor {
-                        sizes[index] -= 1;
-                        excess -= 1;
-                        reduced = true;
-                    }
-                }
-                if !reduced {
-                    break;
-                }
-            }
-            while excess > 0 {
-                let mut reduced = false;
-                for size in &mut sizes {
-                    if excess > 0 && *size > 0 {
-                        *size -= 1;
-                        excess -= 1;
-                        reduced = true;
-                    }
-                }
-                if !reduced {
-                    break;
-                }
-            }
+            // Shrink toward the minimums first, then toward zero for whatever could not fit.
+            let excess = total(&sizes) - axis;
+            let floors = minimum.map(|value| i64::from(value.max(0)));
+            let rest = shed_round_robin(&mut sizes, floors, excess);
+            shed_round_robin(&mut sizes, [0; PANEL_SLOT_COUNT], rest);
         }
         Ordering::Less => {
             // Same split as handing out one unit at a time, alternating Tasks then Spacer, in O(1).
@@ -501,6 +519,19 @@ mod tests {
         let total: i64 = sizes.iter().map(|&size| i64::from(size)).sum();
         assert_eq!(total, i64::from(i32::MAX));
         assert!(sizes.iter().all(|size| *size >= 0));
+    }
+
+    #[test]
+    fn panel_solver_shrink_matches_round_robin_order() {
+        // 70 preferred over 40: excess 30 = 4 whole rounds of 7, then 2 more to slots 0 and 1.
+        let sizes = solve_panel_slot_sizes(40, [10; PANEL_SLOT_COUNT], [0; PANEL_SLOT_COUNT]);
+        assert_eq!(sizes, [5, 5, 6, 6, 6, 6, 6]);
+        // Slot 0 can shed only 2 above its minimum 3; slot 1 sheds the other 13 of excess 15.
+        let sizes = solve_panel_slot_sizes(10, [5, 20, 0, 0, 0, 0, 0], [3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(sizes, [3, 7, 0, 0, 0, 0, 0]);
+        // Minimums exceed everything, so phase two shrinks to zero: excess 5 over caps [4, 4].
+        let sizes = solve_panel_slot_sizes(3, [4, 4, 0, 0, 0, 0, 0], [10, 10, 0, 0, 0, 0, 0]);
+        assert_eq!(sizes, [1, 2, 0, 0, 0, 0, 0]);
     }
 
     #[test]
