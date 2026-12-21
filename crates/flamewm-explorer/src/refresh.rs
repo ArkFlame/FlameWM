@@ -228,6 +228,23 @@ pub fn listing_unchanged(shown: &[Entry], fresh: &[Entry]) -> bool {
         })
 }
 
+/// Typed events one burst may hold before it collapses to a single `Overflow`. A burst flushes at
+/// `MAX_WAIT`, so without this cap a sustained flood (a large copy) grows the pending vector without
+/// bound. `Overflow` makes the reducer demand one authoritative rescan, which is what the flood needs.
+const MAX_PENDING_EVENTS: usize = 4096;
+
+/// Collapses an oversized burst to one `Overflow` sentinel; the rescan it forces reads the final state.
+fn cap_pending_events(pending: &mut Vec<WatchEvent>) {
+    if pending.len() > MAX_PENDING_EVENTS {
+        pending.clear();
+        pending.push(WatchEvent {
+            kind: WatchEventKind::Overflow,
+            path: PathBuf::new(),
+            cookie: 0,
+        });
+    }
+}
+
 /// Most entry names one refresh may re-stat by name. Past this (or any overflow, invalidation, or
 /// name that is not UTF-8) the change set is unknown and the rotating window bounds staleness.
 pub const MAX_CHANGED_NAMES: usize = 256;
@@ -458,6 +475,7 @@ impl DirWatch {
                                 Err(_) => return,
                             }
                         }
+                        cap_pending_events(&mut pending_events);
                         if had_events {
                             // Trailing edge: restart the quiet window on every drained batch, so
                             // a burst still longer than `QUIET` settles into one refresh after it
@@ -961,6 +979,19 @@ mod fact_cache_tests {
         ];
         assert_eq!(changed_names(&folder_itself), None);
         assert_eq!(changed_names(&[]), None, "an empty burst names nothing");
+    }
+
+    #[test]
+    fn oversized_burst_collapses_to_one_overflow_rescan() {
+        let mut pending: Vec<WatchEvent> = (0..=MAX_PENDING_EVENTS)
+            .map(|i| event(WatchEventKind::Modify, &format!("m{i}")))
+            .collect();
+        cap_pending_events(&mut pending);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(plan_refresh(&pending), RefreshPlan::Rescan);
+        let mut small = vec![event(WatchEventKind::Create, "a")];
+        cap_pending_events(&mut small);
+        assert_eq!(small.len(), 1, "a small burst keeps its events");
     }
 
     #[test]
