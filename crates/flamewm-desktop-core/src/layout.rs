@@ -155,23 +155,26 @@ pub fn group_drag_transaction(
 
     let mut d_column = delta.column;
     let mut d_row = delta.row;
-    if min_column + d_column < 0 {
+    if min_column.saturating_add(d_column) < 0 {
         d_column = -min_column;
     }
-    if max_column + d_column >= grid.columns {
+    if max_column.saturating_add(d_column) >= grid.columns {
         d_column = grid.columns - 1 - max_column;
     }
-    if min_row + d_row < 0 {
+    if min_row.saturating_add(d_row) < 0 {
         d_row = -min_row;
     }
-    if max_row + d_row >= grid.rows {
+    if max_row.saturating_add(d_row) >= grid.rows {
         d_row = grid.rows - 1 - max_row;
     }
 
     let mut result = BTreeMap::new();
     let mut result_cells = BTreeSet::new();
     for item in selected {
-        let cell = Cell::new(item.cell.column + d_column, item.cell.row + d_row);
+        let cell = Cell::new(
+            item.cell.column.saturating_add(d_column),
+            item.cell.row.saturating_add(d_row),
+        );
         if !result_cells.insert(cell) {
             return Err(GroupDragError::InternalCollision);
         }
@@ -293,6 +296,32 @@ mod tests {
             .expect("group clamps into bounds");
         assert_eq!(moved["a"], Cell::new(3, 2));
         assert_eq!(moved["b"], Cell::new(4, 2));
+    }
+
+    #[test]
+    fn group_drag_huge_pointer_delta_clamps_without_overflow() {
+        let grid = GridConfig::compute(Rect::new(0, 0, 480, 480), 100);
+        let selected = vec![
+            DragItem {
+                id: "a".to_owned(),
+                cell: Cell::new(3, 2),
+            },
+            DragItem {
+                id: "b".to_owned(),
+                cell: Cell::new(4, 2),
+            },
+        ];
+        let moved = group_drag_transaction(
+            &selected,
+            &BTreeSet::new(),
+            Cell::new(i32::MAX, i32::MAX),
+            grid,
+        )
+        .expect("huge delta clamps into bounds");
+        assert_eq!(moved["b"].column, grid.columns - 1);
+        assert_eq!(moved["a"].column, grid.columns - 2);
+        assert_eq!(moved["a"].row, grid.rows - 1);
+        assert_eq!(moved["b"].row, grid.rows - 1);
     }
 
     #[test]
