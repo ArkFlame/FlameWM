@@ -135,14 +135,24 @@ pub fn classify(name: &str) -> Option<Category> {
     .map(|(_, category)| category)
 }
 
-/// Numbered sibling name: `a (2).pdf`, or `LICENSE (2)` when there is no extension.
+/// Longest file name a filesystem accepts (`NAME_MAX`), in bytes.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Numbered sibling name: `a (2).pdf`, or `LICENSE (2)` when there is no extension. The stem is
+/// cut at a char boundary when the suffix would push the whole name past [`MAX_FILE_NAME_BYTES`],
+/// so a near-limit name keeps its extension instead of failing the rename with `ENAMETOOLONG`.
 fn candidate_name(name: &str, index: u32) -> String {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => {
-            format!("{stem} ({index}).{extension}")
-        }
-        _ => format!("{name} ({index})"),
+    let (stem, tail) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let numbered = format!(" ({index})");
+    let budget = MAX_FILE_NAME_BYTES.saturating_sub(numbered.len() + tail.len());
+    let mut end = stem.len().min(budget);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
     }
+    format!("{}{numbered}{tail}", &stem[..end])
 }
 
 /// First name that `exists` reports free, keeping the extension: `a.pdf`, `a (1).pdf`, ...
@@ -491,6 +501,24 @@ mod tests {
         assert_eq!(unique_name("a.pdf", |n| taken.contains(&n)), "a (2).pdf");
         assert_eq!(unique_name("LICENSE", |n| n == "LICENSE"), "LICENSE (1)");
         assert_eq!(unique_name("x.tar.gz", |n| n == "x.tar.gz"), "x.tar (1).gz");
+    }
+
+    #[test]
+    fn candidate_name_truncates_stem_to_fit_name_max() {
+        let ascii = format!("{}.pdf", "a".repeat(250));
+        let taken = ascii.clone();
+        let picked = unique_name(&ascii, |n| n == taken);
+        assert_eq!(picked.len(), MAX_FILE_NAME_BYTES);
+        assert!(picked.ends_with(" (1).pdf"));
+
+        let multibyte = format!("{}.pdf", "é".repeat(130));
+        let picked = unique_name(&multibyte, |n| n == multibyte);
+        assert!(picked.len() <= MAX_FILE_NAME_BYTES);
+        assert!(picked.ends_with(" (1).pdf"));
+        assert!(picked.starts_with("é"));
+
+        // Names that already fit keep the exact historical shape.
+        assert_eq!(candidate_name("a.pdf", 2), "a (2).pdf");
     }
 
     #[test]
