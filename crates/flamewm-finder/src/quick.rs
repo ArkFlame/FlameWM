@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -545,6 +545,51 @@ impl Frecency {
     }
 }
 
+/// Writes frecency tables on a short-lived thread, so a launch never waits on the disk. Each save
+/// takes a sequence number; a write that finds a newer one already on disk is skipped, so a slow
+/// older thread cannot overwrite a newer table. The lock also keeps two writes from interleaving.
+#[derive(Debug, Default)]
+pub struct FrecencyWriter {
+    next: u64,
+    written: Arc<Mutex<u64>>,
+}
+
+impl FrecencyWriter {
+    /// Saves `frecency` to `path` on a new thread. A failed spawn is reported and the save is dropped.
+    pub fn save_later(&mut self, frecency: Frecency, path: PathBuf) {
+        self.next += 1;
+        let seq = self.next;
+        let written = Arc::clone(&self.written);
+        let spawned = thread::Builder::new()
+            .name("flamewm-finder-frecency".to_owned())
+            .spawn(move || {
+                if let Err(error) = write_if_newer(&written, seq, &frecency, &path) {
+                    eprintln!("flamewm-finder: frecency save failed: {error}");
+                }
+            });
+        if let Err(error) = spawned {
+            eprintln!("flamewm-finder: frecency save thread failed: {error}");
+        }
+    }
+}
+
+/// Saves `frecency` unless a save with a higher `seq` has already landed. Returns whether it wrote.
+fn write_if_newer(
+    written: &Mutex<u64>,
+    seq: u64,
+    frecency: &Frecency,
+    path: &Path,
+) -> io::Result<bool> {
+    // A poisoned lock only means an earlier writer panicked; the sequence is still valid.
+    let mut last = written.lock().unwrap_or_else(PoisonError::into_inner);
+    if seq <= *last {
+        return Ok(false);
+    }
+    frecency.save(path)?;
+    *last = seq;
+    Ok(true)
+}
+
 /// Indices into `apps` of the best matches for `query`, best first, at most `APP_SLOTS`.
 #[must_use]
 pub fn rank_apps(
@@ -791,6 +836,22 @@ mod tests {
         loaded.record("other.desktop", 50);
         loaded.save(&path).unwrap();
         assert_eq!(Frecency::load(&path), loaded);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_frecency_save_never_overwrites_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("finder-frecency-seq-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frecency.tsv");
+        let written = Mutex::new(0);
+        let mut newer = Frecency::default();
+        newer.record("new.desktop", 10);
+        let mut older = Frecency::default();
+        older.record("old.desktop", 5);
+        assert!(write_if_newer(&written, 2, &newer, &path).unwrap());
+        assert!(!write_if_newer(&written, 1, &older, &path).unwrap());
+        assert_eq!(Frecency::load(&path), newer);
         fs::remove_dir_all(dir).unwrap();
     }
 

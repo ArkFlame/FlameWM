@@ -95,6 +95,7 @@ impl Finder {
             verb: 0,
             frecency: quick::Frecency::default(),
             frecency_file: None,
+            frecency_writer: quick::FrecencyWriter::default(),
             frecency_ready: false,
             apps_revision: 0,
             frecency_revision: 0,
@@ -324,10 +325,9 @@ impl Finder {
         }
         self.frecency.record(app.id.as_str(), now_secs());
         self.frecency_revision += 1;
-        if let Some(path) = &self.frecency_file
-            && let Err(error) = self.frecency.save(path)
-        {
-            eprintln!("flamewm-finder: frecency save failed: {error}");
+        if let Some(path) = &self.frecency_file {
+            self.frecency_writer
+                .save_later(self.frecency.clone(), path.clone());
         }
     }
 

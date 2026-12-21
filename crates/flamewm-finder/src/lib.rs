@@ -214,6 +214,8 @@ struct Finder {
     verb: usize,
     frecency: quick::Frecency,
     frecency_file: Option<PathBuf>,
+    /// Saves the table off the UI thread, in launch order (see `quick::FrecencyWriter`).
+    frecency_writer: quick::FrecencyWriter,
     /// Stays false until the worker delivers the table; applications are not ranked before that.
     frecency_ready: bool,
     /// Bumped by `accept_apps`; keys the cached application rows (see `state::QuickInputs`).
