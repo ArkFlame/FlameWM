@@ -4,6 +4,8 @@ pub fn tokenize_exec(exec: &str) -> FlameResult<Vec<String>> {
     let mut result = Vec::new();
     let mut token = String::new();
     let mut quote = None;
+    // A quoted empty string (`""`) is a real, empty argument; `token.is_empty()` cannot tell it apart.
+    let mut in_token = false;
     let mut chars = exec.chars().peekable();
     while let Some(ch) = chars.next() {
         match quote {
@@ -24,18 +26,28 @@ pub fn tokenize_exec(exec: &str) -> FlameResult<Vec<String>> {
                 _ => token.push(ch),
             },
             None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '\\' => token.push(
-                    chars
-                        .next()
-                        .ok_or_else(|| FlameError::invalid("unterminated Exec escape"))?,
-                ),
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    token.push(
+                        chars
+                            .next()
+                            .ok_or_else(|| FlameError::invalid("unterminated Exec escape"))?,
+                    );
+                    in_token = true;
+                }
                 c if c.is_whitespace() => {
-                    if !token.is_empty() {
+                    if in_token {
                         result.push(std::mem::take(&mut token));
+                        in_token = false;
                     }
                 }
-                _ => token.push(ch),
+                _ => {
+                    token.push(ch);
+                    in_token = true;
+                }
             },
             _ => unreachable!(),
         }
@@ -43,13 +55,29 @@ pub fn tokenize_exec(exec: &str) -> FlameResult<Vec<String>> {
     if quote.is_some() {
         return Err(FlameError::invalid("unterminated Exec quote"));
     }
-    if !token.is_empty() {
+    if in_token {
         result.push(token);
     }
     if result.is_empty() {
         return Err(FlameError::invalid("empty Exec"));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tokenize_tests {
+    use super::tokenize_exec;
+
+    #[test]
+    fn quoted_empty_string_is_kept_as_an_argument() {
+        assert_eq!(
+            tokenize_exec(r#"env "" cmd"#).unwrap(),
+            vec!["env", "", "cmd"]
+        );
+        assert_eq!(tokenize_exec("app ''").unwrap(), vec!["app", ""]);
+        assert_eq!(tokenize_exec("  app   x  ").unwrap(), vec!["app", "x"]);
+        assert!(tokenize_exec("   ").is_err());
+    }
 }
 
 pub fn expand_exec(
