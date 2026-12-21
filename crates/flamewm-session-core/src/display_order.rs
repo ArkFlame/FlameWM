@@ -72,15 +72,15 @@ pub fn load_order() -> Option<Vec<String>> {
 
 /// Saves `order` (left to right). Always writes v2.
 pub fn save_order(order: &[String]) -> Result<(), String> {
+    // Unique per call: a counter alone restarts at 0 in a new process that reuses a pid, so a
+    // stale temp from a crashed run could still collide. Nanoseconds make the name fresh.
+    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !order_is_valid(order) {
         return Err("invalid RandR connector preference".to_owned());
     }
     let dest = preference_path().ok_or("XDG config directory unavailable")?;
     let parent = dest.parent().ok_or("invalid config directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    // Unique per call: a counter alone restarts at 0 in a new process that reuses a pid, so a
-    // stale temp from a crashed run could still collide. Nanoseconds make the name fresh.
-    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
