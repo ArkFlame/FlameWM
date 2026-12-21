@@ -130,7 +130,17 @@ impl WorkspaceService {
     ) -> FlameResult<()> {
         persist_count(&self.count_path, plan.new_count)?;
         if let Err(error) = port.apply_workspace_plan(plan) {
-            let _ = persist_count(&self.count_path, snapshot.count);
+            if let Err(rollback) = persist_count(&self.count_path, snapshot.count) {
+                // The stored count now disagrees with the open windows; log it, since the caller
+                // only receives the engine's error. Same best-effort stderr write as settings_persist.
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "flamewm: workspace count rollback failed: {}\n",
+                        rollback.message
+                    ),
+                );
+            }
             return Err(error);
         }
         Ok(())
