@@ -895,7 +895,7 @@ impl ShellLoop {
                 .collect();
             async_projection::bump_dock_view_epoch();
             let icon_loader = &mut self.icon_loader;
-            if let Err(error) = runtime.with_document(surface, |document| {
+            let outcome = runtime.with_document(surface, |document| {
                 dock::project_dock(document, &frame, settings.squared_corners)?;
                 set_slot_labels(&app_labels, |id, label| {
                     document.attribute(id, "aria-label", label)
@@ -917,21 +917,28 @@ impl ShellLoop {
                     )?;
                 }
                 Ok::<(), String>(())
-            }) {
+            });
+            if let Err(error) = &outcome {
                 eprintln!("flamewm-shell: dock projection failed: {error:?}");
             }
             let _ = runtime.redraw(surface);
-            self.dock_entries.clone_from(&layout.entries);
-            self.dock_last = Some((
-                frame.clone(),
-                placed,
-                names,
-                layout.entries.clone(),
-                squared,
-            ));
-            // A rebuilt slot table may put a different app under the stationary pointer.
-            // Drop the old identity until the next real hover event hit-tests the new geometry.
-            self.dock_hover = None;
+            if outcome.is_ok() {
+                self.dock_entries.clone_from(&layout.entries);
+                self.dock_last = Some((
+                    frame.clone(),
+                    placed,
+                    names,
+                    layout.entries.clone(),
+                    squared,
+                ));
+                // A rebuilt slot table may put a different app under the stationary pointer.
+                // Drop the old identity until the next real hover event hit-tests the new geometry.
+                self.dock_hover = None;
+            } else {
+                // A failed pass may have written part of the dock. Drop the retained key so the
+                // next tick re-projects instead of treating the partial document as committed.
+                self.dock_last = None;
+            }
         }
         self.place_dock(
             runtime,
