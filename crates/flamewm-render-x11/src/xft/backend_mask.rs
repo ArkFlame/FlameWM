@@ -1,5 +1,9 @@
 use super::*;
 
+// Band clip origins are i16 on the wire. The batch split caps a batch's summed rows at
+// MAX_MASK_BATCH_HEIGHT (a lone spec is at most 192 rows), so no band_top can pass i16::MAX.
+const _: () = assert!(MAX_MASK_BATCH_HEIGHT <= i16::MAX as u32);
+
 impl XftBackend {
     /// Renders each spec into its own A8 mask and inserts successes into the cache. Specs are
     /// laid out as horizontal bands of one pixmap, each clipped to its own band, so every mask

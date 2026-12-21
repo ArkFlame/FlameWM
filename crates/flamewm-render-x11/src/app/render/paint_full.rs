@@ -5,8 +5,9 @@ pub(crate) fn window_clip_rect(width: u32, height: u32) -> XRectangle {
     XRectangle {
         x: 0,
         y: 0,
-        width: width as u16,
-        height: height as u16,
+        // X clip extents are CARD16: a wider surface clips at the wire limit instead of wrapping.
+        width: width.min(u16::MAX as u32) as u16,
+        height: height.min(u16::MAX as u32) as u16,
     }
 }
 
