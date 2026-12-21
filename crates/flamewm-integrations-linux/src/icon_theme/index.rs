@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Largest `index.theme` read; real themes are a few KiB.
+const MAX_INDEX_THEME_BYTES: u64 = 1 << 20;
+
 #[derive(Clone, Debug, Default)]
 pub struct IconThemeIndex {
     pub name: String,
@@ -122,7 +125,15 @@ impl IconThemeIndex {
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let text = fs::read_to_string(theme_dir.join("index.theme")).ok()?;
+        // Theme dirs can be user-writable: bound the read so a huge file cannot exhaust memory.
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        fs::File::open(theme_dir.join("index.theme"))
+            .ok()?
+            .take(MAX_INDEX_THEME_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let text = String::from_utf8(bytes).ok()?;
         Some(Self::parse(&name, &text))
     }
 }
