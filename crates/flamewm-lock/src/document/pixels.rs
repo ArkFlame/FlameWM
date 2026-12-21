@@ -40,7 +40,7 @@ pub(super) fn avatar_runtime(settings: &LockSettings, size: u32) -> Result<Runti
     let Some(mut base) = RgbaImage::from_rgba8(ring.width, ring.height, ring.pixels.clone()) else {
         return Ok(ring);
     };
-    let offset = (size - inner) / 2;
+    let offset = size.saturating_sub(inner) / 2;
     composite_over(&mut base, &picture, offset, offset);
     Ok(RuntimeImage::from_rgba(
         format!("lock-avatar-picture-{size}"),
