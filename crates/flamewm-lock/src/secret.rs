@@ -84,7 +84,7 @@ impl Drop for PasswordBuffer {
 }
 
 /// Overwrites every byte with zero using volatile writes, so the optimiser cannot elide the wipe.
-fn wipe_bytes(bytes: &mut [u8]) {
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         // SAFETY: `byte` is a valid, exclusive, aligned reference to an initialised u8.
         unsafe { ptr::write_volatile(byte, 0) };

@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::secret::wipe;
+use crate::secret::{wipe, wipe_bytes};
 
 pub const SERVICE: &str = "flamewm-lock";
 const LIBRARY_NAMES: [&str; 2] = ["libpam.so.0", "libpam.so"];
@@ -389,7 +389,17 @@ unsafe extern "C" fn conversation(
 unsafe fn free_responses(array: *mut PamResponse, count: usize) {
     for index in 0..count {
         // SAFETY: index is within the calloc'ed array.
-        unsafe { free((*array.add(index)).resp.cast::<c_void>()) };
+        let resp = unsafe { (*array.add(index)).resp };
+        if resp.is_null() {
+            continue;
+        }
+        // SAFETY: a non-null `resp` was calloc'ed and NUL-terminated by the conversation callback
+        // before it was stored, so the string length is in bounds.
+        let len = unsafe { CStr::from_ptr(resp) }.to_bytes().len();
+        // SAFETY: the `len` bytes before the terminator belong to this live calloc'ed block.
+        unsafe { wipe_bytes(std::slice::from_raw_parts_mut(resp.cast::<u8>(), len)) };
+        // SAFETY: `resp` came from calloc and is freed exactly once here.
+        unsafe { free(resp.cast::<c_void>()) };
     }
     // SAFETY: `array` came from calloc.
     unsafe { free(array.cast::<c_void>()) };
