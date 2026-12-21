@@ -152,8 +152,16 @@ where
         // Batch boundary: a bare-Super tap completes only after its autorepeat
         // partner (same timestamp) had the chance to cancel it.
         wm.commit_super_tap();
-        let edge_sample = wm.tick_edge_drag(None, 0)?;
-        wm.tick_hot_corner()?;
+        // Per-turn owners below target the dragged/transitioning client; a client destroyed
+        // before its turn-time request fails with BadWindow and must not end the WM.
+        let edge_sample = match wm.tick_edge_drag(None, 0) {
+            Ok(sample) => sample,
+            Err(error) => {
+                super::ignore_destroyed_window_race(Err(error))?;
+                None
+            }
+        };
+        super::ignore_destroyed_window_race(wm.tick_hot_corner())?;
         wm.tick_shake_locate();
         // Drain once per reactor turn: semantic owners marked facets above;
         // the hook flushes them to snapshots/signals exactly once.
@@ -161,9 +169,9 @@ where
         let turn_now = std::time::Instant::now();
         wm.expire_pings(turn_now);
         let changes = wm.take_changes();
-        wm.pump_transitions(turn_now)?;
-        wm.flush_deferred_chrome(turn_now)?;
-        wm.flush_deferred_resize(turn_now)?;
+        super::ignore_destroyed_window_race(wm.pump_transitions(turn_now))?;
+        super::ignore_destroyed_window_race(wm.flush_deferred_chrome(turn_now))?;
+        super::ignore_destroyed_window_race(wm.flush_deferred_resize(turn_now))?;
         wm.window_config.borrow_mut().flush_due(turn_now);
         // INTERNAL: dev-only live outline tuning; remove or keep behind the env gate.
         wm.poll_outline_tune()?;
@@ -173,7 +181,9 @@ where
         let wait = hook(&mut wm, &conn, screen_num, changes)?;
         let drained = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         wm.commit_super_tap();
-        wm.tick_edge_drag(edge_sample, drained.dispatched)?;
+        super::ignore_destroyed_window_race(
+            wm.tick_edge_drag(edge_sample, drained.dispatched).map(|_| ()),
+        )?;
         // After the drain: an effect begun by a drained event (e.g. try_start_open) must cap the wait.
         let wait = wm.transition_wait(wait);
         let wait = wm.deferred_chrome_wait(wait);
