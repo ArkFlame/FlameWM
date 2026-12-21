@@ -121,7 +121,13 @@ impl DeviceWatch {
                     match poll(&mut fds, timeout.as_ref()) {
                         Ok(_) => {}
                         Err(Errno::INTR) => continue,
-                        Err(_) => break,
+                        Err(error) => {
+                            // The thread ends here, so this line is the only report of the lost watch.
+                            eprintln!(
+                                "flamewm-integrations-linux: device watch stopped, poll failed: {error}"
+                            );
+                            break;
+                        }
                     }
                     if fds[0]
                         .revents()
