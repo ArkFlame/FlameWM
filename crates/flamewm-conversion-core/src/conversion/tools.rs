@@ -246,6 +246,62 @@ pub(super) fn extract_provider(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Lists the archive (names, then entry kinds) without extracting it, and refuses it when
+/// `validate_listing` does. Uses `unzip -Z` (zipinfo) for zip and `tar -t` for tar.gz.
+fn check_archive_listing(provider: &str, program: &str, source: &Path) -> Result<(), String> {
+    let (names_args, kinds_args): (&[&str], &[&str]) = if provider == "unzip" {
+        (&["-Z1"], &["-Zl"])
+    } else {
+        (&["-tzf"], &["-tvzf"])
+    };
+    let names = listing_output(program, names_args, source)?;
+    let kinds = listing_output(program, kinds_args, source)?;
+    validate_listing(&names, &kinds)
+}
+
+fn listing_output(program: &str, args: &[&str], source: &Path) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .arg(source)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("list archive: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("archive listing failed: {}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Pure check of an archive listing. `names` has one entry name per line; `kinds` has one
+/// verbose line per entry whose first byte is the type (`-` file, `d` dir, `l` symlink,
+/// `h` hard link, `b`/`c` device, `p` FIFO, `s` socket, `?` unknown). Rejects `..`, root or
+/// drive-prefixed names, and every link or special node. Header and footer lines of zipinfo
+/// start with `A` or a digit, so they never match.
+pub(super) fn validate_listing(names: &str, kinds: &str) -> Result<(), String> {
+    for line in names.lines() {
+        let unsafe_name = std::path::Path::new(line).components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+        if unsafe_name {
+            return Err(format!("archive entry escapes its folder: {line}"));
+        }
+    }
+    for line in kinds.lines() {
+        if matches!(
+            line.as_bytes().first(),
+            Some(b'l' | b'h' | b'b' | b'c' | b'p' | b's' | b'?')
+        ) {
+            return Err("archive holds a link or special file: refused".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Extracts a zip or tar.gz into a new folder beside it. The folder is created
 /// exclusively (never reused) and unzip runs with `-n`, so no existing file is replaced.
 /// The archive is untrusted: `tar` runs without same-owner and stdin is closed.
@@ -266,6 +322,9 @@ pub(super) fn extract_archive(source: &Path, directory: &Path) -> Result<PathBuf
     let base = name
         .get(..name.len().saturating_sub(suffix_len))
         .ok_or("archive has no usable base name")?;
+    // Refuse before any folder or byte is written: a symlink entry followed by a file through it
+    // would make the external tool write outside the destination.
+    check_archive_listing(provider, program, source)?;
     let mut destination = None;
     for attempt in 0..100u32 {
         let candidate = if attempt == 0 {
@@ -296,6 +355,7 @@ pub(super) fn extract_archive(source: &Path, directory: &Path) -> Result<PathBuf
             .args(["-xzf"])
             .arg(source)
             .arg("--no-same-owner")
+            .arg("--no-same-permissions")
             .arg("-C")
             .arg(&destination);
     }
@@ -450,4 +510,41 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::validate_listing;
+
+    #[test]
+    fn plain_files_and_folders_pass() {
+        let names = "pkg/\npkg/readme.txt\npkg/sub/a b.txt\n";
+        let kinds = "drwxr-xr-x u/g 0 2026-01-01 pkg/\n-rw-r--r-- u/g 3 2026-01-01 pkg/readme.txt\n";
+        assert!(validate_listing(names, kinds).is_ok());
+    }
+
+    #[test]
+    fn parent_and_absolute_names_are_refused() {
+        let kinds = "-rw-r--r-- u/g 1 x\n";
+        assert!(validate_listing("../escape.txt\n", kinds).is_err());
+        assert!(validate_listing("a/../../escape.txt\n", kinds).is_err());
+        assert!(validate_listing("/etc/passwd\n", kinds).is_err());
+        assert!(validate_listing("..\n", kinds).is_err());
+        assert!(validate_listing("ok/..hidden/file\n", kinds).is_ok());
+    }
+
+    #[test]
+    fn symlink_and_hardlink_entries_are_refused() {
+        let names = "link\nlink/escape.txt\n";
+        assert!(validate_listing(names, "lrwxrwxrwx u/g 0 link -> /etc\n").is_err());
+        assert!(validate_listing("x\n", "hrw-r--r-- u/g 0 x link to /etc/passwd\n").is_err());
+        assert!(validate_listing("dev\n", "crw-r--r-- u/g 1, 3 dev\n").is_err());
+        assert!(validate_listing("fifo\n", "prw-r--r-- u/g 0 fifo\n").is_err());
+    }
+
+    #[test]
+    fn zipinfo_header_and_footer_lines_do_not_trip_the_check() {
+        let kinds = "Archive:  ok.zip\n-rw-r--r--  3.0 unx 1 t- defX 26 file.txt\n1 file, 1 bytes\n";
+        assert!(validate_listing("file.txt\n", kinds).is_ok());
+    }
 }
