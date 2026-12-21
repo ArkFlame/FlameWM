@@ -302,7 +302,7 @@ fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
     // this writes is created 0600, and config files can hold secrets (API keys).
     let owner_only = fs::metadata(&target).is_ok_and(|meta| {
         // No group or world bits: the low six mode bits are all clear.
-        meta.mode() & 0o077 == 0
+        meta.mode().trailing_zeros() >= 6
     });
     if owner_only && matches!(read_text(&target), Ok(current) if current == text) {
         return Ok(());
