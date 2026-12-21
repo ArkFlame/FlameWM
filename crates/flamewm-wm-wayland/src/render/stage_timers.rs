@@ -94,13 +94,15 @@ pub(crate) fn report() -> String {
 }
 
 fn shares(names: &[&'static str], nanos: &[u64]) -> (u64, String) {
-    let total: u64 = nanos.iter().sum();
+    let total = nanos.iter().fold(0u64, |sum, ns| sum.saturating_add(*ns));
     let mut ranked: Vec<(&str, u64)> = names.iter().copied().zip(nanos.iter().copied()).collect();
     ranked.sort_by_key(|&(_, ns)| std::cmp::Reverse(ns));
     let mut out = String::new();
     for (name, ns) in ranked {
         if total > 0 && ns > 0 {
-            out.push_str(&format!(" {name}={}%", ns * 100 / total));
+            // u128: `ns * 100` overflows u64 once one stage has accumulated ~184 s of nanoseconds.
+            let share = u128::from(ns) * 100 / u128::from(total);
+            out.push_str(&format!(" {name}={share}%"));
         }
     }
     (total, out)
@@ -144,6 +146,19 @@ mod tests {
         assert_eq!(
             report,
             "frames=1 total_ms=4 elements=100% | elements_detail_ms=4: titlebar=75% outline=25%"
+        );
+    }
+
+    #[test]
+    fn long_accumulation_does_not_overflow_the_share_math() {
+        // 3e18 ns on one stage: `ns * 100` would overflow u64 (wrapping to a garbage share).
+        let report = format_report(
+            1,
+            &[0, 0, 3_000_000_000_000_000_000, 0, 1_000_000_000_000_000_000, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            report,
+            "frames=1 total_ms=4000000000000 elements=75% draw=25%"
         );
     }
 
