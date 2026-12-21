@@ -973,7 +973,12 @@ impl ExplorerApp {
         if self.edit.is_none() {
             return;
         }
-        let line: String = text.chars().filter(|c| !c.is_control()).collect();
+        // Runs of control characters (newlines, tabs) become one space, so "a\nb" stays two words.
+        let line = text
+            .split(char::is_control)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         self.field.insert(&line);
     }
 }
