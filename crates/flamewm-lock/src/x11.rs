@@ -49,6 +49,8 @@ const KEYSYM_LINEFEED: c_ulong = 0xff0a;
 const KEYSYM_RETURN: c_ulong = 0xff0d;
 const KEYSYM_ESCAPE: c_ulong = 0xff1b;
 const KEYSYM_KP_ENTER: c_ulong = 0xff8d;
+const KEYSYM_A: c_ulong = 0x61;
+const KEYSYM_Z: c_ulong = 0x7a;
 const KEYSYM_F1: c_ulong = 0xffbe;
 const KEYSYM_F4: c_ulong = 0xffc1;
 const KEYSYM_UNICODE_BASE: c_ulong = 0x0100_0000;
@@ -609,6 +611,15 @@ pub fn retry_until(timeout: Duration, mut attempt: impl FnMut() -> bool) -> bool
     }
 }
 
+/// Whether a key press selects the shifted keysym group. Shift applies to every key; Caps Lock
+/// (the `Lock` modifier) only changes letters, as xkb does, so the X11 path types the same
+/// characters as the Wayland keymap path. Shift and Caps Lock together cancel out for letters.
+#[must_use]
+fn uses_upper_group(base: c_ulong, shift: bool, caps: bool) -> bool {
+    let letter = (KEYSYM_A..=KEYSYM_Z).contains(&base);
+    shift != (letter && caps)
+}
+
 /// Maps a key press to a lock key. Only unmodified or Shift-modified printable
 /// keys produce characters; Control, Alt and Super combinations are dropped.
 ///
@@ -618,9 +629,17 @@ unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
     if event.state & (CONTROL_MASK | MOD1_MASK | MOD4_MASK) != 0 {
         return None;
     }
-    let index = c_int::from(event.state & SHIFT_MASK != 0);
     // SAFETY: the caller guarantees a live display; the keycode comes from the server.
-    let keysym = unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, index) };
+    let base = unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 0) };
+    let shift = event.state & SHIFT_MASK != 0;
+    let caps = event.state & LOCK_MASK != 0;
+    let upper = uses_upper_group(base, shift, caps);
+    let keysym = if upper {
+        // SAFETY: as above.
+        unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 1) }
+    } else {
+        base
+    };
     match keysym {
         KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_LINEFEED => Some(Key::Enter),
         KEYSYM_BACKSPACE => Some(Key::Backspace),
@@ -637,6 +656,18 @@ unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_lock_shifts_letters_only_and_cancels_with_shift() {
+        let a = KEYSYM_A;
+        let one = 0x31;
+        assert!(!uses_upper_group(a, false, false));
+        assert!(uses_upper_group(a, true, false));
+        assert!(uses_upper_group(a, false, true));
+        assert!(!uses_upper_group(a, true, true));
+        assert!(uses_upper_group(one, true, false));
+        assert!(!uses_upper_group(one, false, true));
+    }
 
     #[derive(Default)]
     struct Recorder {
