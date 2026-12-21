@@ -201,6 +201,13 @@ impl FrameRing {
         if width == 0 || height == 0 {
             return Err(SinkError::BadFrame("empty frame"));
         }
+        // A row must fit its stride, or the last row's pixels run past `stride * height` bytes.
+        let row = width
+            .checked_mul(4)
+            .ok_or(SinkError::BadFrame("width overflows"))?;
+        if stride < row {
+            return Err(SinkError::BadFrame("stride shorter than one row"));
+        }
         let needed = usize::try_from(stride)
             .ok()
             .and_then(|s| s.checked_mul(usize::try_from(height).ok()?))
@@ -535,6 +542,11 @@ mod tests {
         ));
         assert!(matches!(
             ring.push(0, 2, 8, &[0; 16]),
+            Err(SinkError::BadFrame(_))
+        ));
+        // Stride shorter than one 2-pixel RGBA8 row.
+        assert!(matches!(
+            ring.push(2, 2, 4, &[0; 8]),
             Err(SinkError::BadFrame(_))
         ));
         assert!(ring.is_empty());
