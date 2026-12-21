@@ -39,7 +39,12 @@ fn task_icon_name(
     // cache instead of re-resolving and re-allocating on every projection.
     // `sync_applications` clears the cache whenever the application list
     // changes, and the content sync prunes ids no live or pinned task
-    // uses, which bounds stale entries.
+    // uses, which bounds stale entries. The hard cap is a backstop for a
+    // churn of distinct icon names: a clear only costs re-resolving, and it
+    // keeps the linear scan above bounded.
+    if resolved.len() >= RESOLVED_TASK_ICON_CAP {
+        resolved.clear();
+    }
     resolved.push(ResolvedTaskIcon {
         app_id: state.app_id.clone(),
         icon_in: state.icon_name.clone(),
@@ -47,6 +52,9 @@ fn task_icon_name(
     });
     icon_out
 }
+
+/// Upper bound on retained `(app_id, icon_in)` resolutions; eight task slots need far fewer.
+const RESOLVED_TASK_ICON_CAP: usize = 64;
 
 /// One resolved task icon, keyed by `app_id` and the state icon it came from.
 struct ResolvedTaskIcon {

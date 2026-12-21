@@ -400,6 +400,13 @@ impl ShellLoop {
                 "panel projection failed",
                 format_args!("flamewm-shell: panel projection failed (stage={stage}): {error:?}"),
             );
+            // A failed walk may have written part of a document, and an earlier success left
+            // its keys in place. Drop every retained key of the walked documents so the next
+            // tick (even one whose inputs match the old key) re-projects instead of skipping.
+            for cache in icon_caches.values_mut() {
+                cache.cells = None;
+                cache.tray = None;
+            }
         }
         // Explicit no-write signal: `skip_task_cells` means every panel's
         // retained task-cell key matched, so the document walk above never

@@ -65,7 +65,6 @@ pub(crate) type DockSync = (
     dock::DockFrame,
     (i32, i32, u32, u32),
     Vec<String>,
-    Vec<flamewm_shell_core::dock::DockEntry>,
     bool,
 );
 
@@ -867,8 +866,8 @@ impl ShellLoop {
             last.0 == frame
                 && last.1 == placed
                 && last.2 == names
-                && last.3 == layout.entries
-                && last.4 == squared
+                && self.dock_entries == layout.entries
+                && last.3 == squared
         });
         if !unchanged {
             let icon_px = (settings.icon_size * scale).round() as u32;
@@ -923,14 +922,10 @@ impl ShellLoop {
             }
             let _ = runtime.redraw(surface);
             if outcome.is_ok() {
+                // `dock_entries` is the single retained copy of the entries; the retained key
+                // compares against it, so a rebuild clones them once instead of twice.
                 self.dock_entries.clone_from(&layout.entries);
-                self.dock_last = Some((
-                    frame.clone(),
-                    placed,
-                    names,
-                    layout.entries.clone(),
-                    squared,
-                ));
+                self.dock_last = Some((frame.clone(), placed, names, squared));
                 // A rebuilt slot table may put a different app under the stationary pointer.
                 // Drop the old identity until the next real hover event hit-tests the new geometry.
                 self.dock_hover = None;

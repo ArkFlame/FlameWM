@@ -94,9 +94,11 @@ impl ClipboardList {
     pub fn project(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         let window = self.window();
         document.visible("clipboard-empty", self.entries.is_empty())?;
-        document.visible("clipboard-highlight", !self.entries.is_empty())?;
-        let highlight_y =
-            (self.selected - self.first.min(self.selected)) as i32 * CLIPBOARD_ROW_HEIGHT;
+        // The highlight only shows while the selected row is inside the visible window;
+        // otherwise `saturating` clamping would pin it to row 0 as a false selection.
+        let selected_visible = window.contains(&self.selected);
+        document.visible("clipboard-highlight", selected_visible)?;
+        let highlight_y = self.selected.saturating_sub(window.start) as i32 * CLIPBOARD_ROW_HEIGHT;
         document.position("clipboard-highlight", 0.0, highlight_y as f32)?;
         document.attribute("clipboard-list", "role", "listbox")?;
         for slot in 0..CLIPBOARD_ROWS {
