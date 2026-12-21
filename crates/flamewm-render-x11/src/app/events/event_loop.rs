@@ -555,8 +555,17 @@ impl X11App {
                         }
                     }
                     if width != self.width || height != self.height {
+                        let (old_width, old_height) = (self.width, self.height);
                         self.width = width;
                         self.height = height;
+                        // SAFETY: The display, window, and retained backbuffer belong to this app.
+                        if let Err(error) = unsafe { self.recreate_backbuffer() } {
+                            // Keep the stored size equal to the last good backbuffer. The next
+                            // configure then differs from it and recreates again.
+                            self.width = old_width;
+                            self.height = old_height;
+                            return Err(error);
+                        }
                         // Sync the engine's live viewport cell now, at adoption, so later
                         // events in this same batch (e.g. keyboard reveal) read the new
                         // extent instead of waiting for the settle redraw (render.rs).
@@ -566,8 +575,6 @@ impl X11App {
                             self.height as f32 / scale,
                         ));
                         self.pending_window_resize = Some((width, height));
-                        // SAFETY: The display, window, and retained backbuffer belong to this app.
-                        unsafe { self.recreate_backbuffer()? };
                         // Shrink only once the resize has settled (no queued X events).
                         // SAFETY: display is live; the queue probe does not consume events.
                         if unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0 {
