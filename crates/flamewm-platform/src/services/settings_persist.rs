@@ -77,8 +77,12 @@ impl SettingsWriter {
                         .unwrap_or_default(),
                 };
                 if clamped {
-                    eprintln!(
-                        "flamewm: out-of-range settings values clamped to supported ranges; unknown keys preserved"
+                    // Best-effort: `eprintln!` would panic on a closed stderr and kill this thread.
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "flamewm: out-of-range settings values clamped to supported ranges; unknown keys preserved\n"
+                        ),
                     );
                 }
                 match crate::settings::persist_settings(&path, &snapshot) {

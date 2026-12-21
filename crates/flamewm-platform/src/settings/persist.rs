@@ -6,6 +6,7 @@
 //! propagates: the in-memory settings remain authoritative and the user gets one error-line notice.
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -72,7 +73,8 @@ pub(crate) fn degraded_notice(path: &Path, reason: &str) -> String {
 
 /// Emit exactly one error-line notice and return it for callers/tests that need the text.
 fn report(notice: String) -> PersistOutcome {
-    eprintln!("{notice}");
+    // Best-effort: `eprintln!` panics on a closed stderr, which would kill the settings writer.
+    let _ = writeln!(std::io::stderr(), "{notice}");
     PersistOutcome::Degraded(notice)
 }
 
