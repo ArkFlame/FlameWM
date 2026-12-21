@@ -479,6 +479,16 @@ fn theme_dir_lookup_is_case_insensitive_for_breeze() {
 }
 
 #[test]
+fn theme_provided_paths_cannot_leave_the_icon_root() {
+    assert!(is_relative_subpath("16x16/apps"));
+    assert!(is_relative_subpath("./scalable/actions"));
+    assert!(!is_relative_subpath(""));
+    assert!(!is_relative_subpath("/etc"));
+    assert!(!is_relative_subpath("../../etc"));
+    assert!(!is_relative_subpath("16x16/../../etc"));
+}
+
+#[test]
 fn missing_selected_theme_falls_back_to_breeze_not_blank() {
     let data = fixture_root("missing", line!());
     theme_fixture(&data, "Breeze", FIXED_16, Some("fallback-app.png"));

@@ -279,7 +279,7 @@ impl IconLookupIndex {
                 .filter_map(|root| theme_dir(root, theme))
                 .collect();
             for (directory_rank, dir) in index.directories.iter().enumerate() {
-                if !index.dirs.contains_key(dir) {
+                if !index.dirs.contains_key(dir) || !is_relative_subpath(dir) {
                     continue;
                 }
                 for theme_path in &theme_paths {
@@ -304,6 +304,9 @@ impl IconLookupIndex {
             let Some(roots_for_theme) = self.theme_roots.get(theme) else {
                 continue;
             };
+            if !is_relative_subpath(theme) {
+                continue;
+            }
             for root in roots_for_theme {
                 let base = root.join(theme);
                 walk_theme_dir(&base, &mut files, theme_rank, usize::MAX / 4);

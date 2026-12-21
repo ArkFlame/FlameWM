@@ -99,6 +99,9 @@ pub(crate) const MAX_ENDPOINTS: usize = 256;
 /// Escaped-byte budget for one free-text field (sink, endpoint name/description), so a long
 /// name is cut on the encode side instead of making the decoder reject the whole snapshot.
 const MAX_TEXT_FIELD_BYTES: usize = MAX_LINE_BYTES / 4;
+/// Per-field budget for stream text. A stream line carries six text fields, so a quarter-line
+/// budget each could exceed the line bound; an eighth keeps the worst case under it.
+const MAX_STREAM_FIELD_BYTES: usize = MAX_LINE_BYTES / 8;
 /// Cap on streams in one snapshot block; a larger block is a protocol failure.
 pub(crate) const MAX_STREAMS: usize = 512;
 
@@ -203,7 +206,7 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
             stream.endpoint_id,
             stream.volume_percent,
             u8::from(stream.muted),
-            escape(&stream.name),
+            escape_capped(&stream.name, MAX_STREAM_FIELD_BYTES),
             encode_optional(stream.app_name.as_deref()),
             encode_optional(stream.app_id.as_deref()),
             encode_optional(stream.icon_name.as_deref()),
@@ -397,7 +400,7 @@ pub fn unescape(text: &str) -> FlameResult<String> {
 fn encode_optional(value: Option<&str>) -> String {
     match value {
         None => "-".to_owned(),
-        Some(text) => format!("={}", escape(text)),
+        Some(text) => format!("={}", escape_capped(text, MAX_STREAM_FIELD_BYTES)),
     }
 }
 
@@ -560,6 +563,32 @@ mod tests {
         assert!(decoded.sink_name.len() <= MAX_TEXT_FIELD_BYTES);
         assert!(decoded.endpoints[0].name.starts_with("é "));
         assert!(decoded.endpoints[0].name.len() <= MAX_TEXT_FIELD_BYTES);
+    }
+
+    #[test]
+    fn encoder_cuts_oversized_stream_fields_so_snapshot_still_decodes() {
+        let mut snapshot = sample_snapshot();
+        let huge = "é ".repeat(MAX_LINE_BYTES);
+        let stream = &mut snapshot.streams[0];
+        stream.name = huge.clone();
+        stream.app_name = Some(huge.clone());
+        stream.app_id = Some(huge.clone());
+        stream.icon_name = Some(huge.clone());
+        stream.process_binary = Some(huge.clone());
+        stream.media_name = Some(huge);
+        let encoded = encode_snapshot(&snapshot);
+        let mut decoder = SnapshotDecoder::default();
+        let mut decoded = None;
+        for line in encoded.lines() {
+            assert!(line.len() <= MAX_LINE_BYTES, "line exceeds decoder bound");
+            decoded = decoder.push_line(line).expect("capped snapshot decodes");
+        }
+        let decoded = decoded.expect("end line");
+        let stream = &decoded.streams[0];
+        assert!(stream.name.starts_with("é "));
+        assert!(stream.name.len() <= MAX_STREAM_FIELD_BYTES);
+        let media = stream.media_name.as_deref().unwrap_or_default();
+        assert!(media.len() <= MAX_STREAM_FIELD_BYTES);
     }
 
     #[test]
