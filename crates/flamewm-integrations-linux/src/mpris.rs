@@ -30,6 +30,8 @@ const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
 /// Most MPRIS players tracked at once; further bus names are ignored.
 const MAX_TRACKED_PLAYERS: usize = 32;
+/// A Properties request unanswered this long is abandoned and its player slot freed.
+const PENDING_PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most MPRIS bus-name owners remembered at once, tracked or not. Set above the player cap so a
 /// burst of hostile names cannot starve a real player out of the owner map.
 const MAX_TRACKED_OWNERS: usize = 256;
@@ -77,6 +79,9 @@ enum PendingRequest {
 struct PendingPlayer {
     player: Option<PlayerInfo>,
     identity: Option<String>,
+    /// When the Properties requests were queued; a reply that never arrives must not hold the
+    /// player-cap slot forever.
+    since: Option<Instant>,
 }
 
 enum Incoming {
@@ -421,6 +426,11 @@ impl MprisProvider {
         // Advance pending match acknowledgments first: an expired or rejected registration
         // tears the connection down and arms the retry that `retry_if_due` below may run.
         self.poll_subscription();
+        // Expire Properties slots whose replies never came, so they stop counting against the cap.
+        let now = Instant::now();
+        self.pending_players.retain(|_, pending| {
+            pending.since.is_none_or(|since| now.duration_since(since) < PENDING_PLAYER_TIMEOUT)
+        });
         // `retry_if_due` has no WM caller: the runtime only arms the
         // `next_retry_in` wake and calls this every turn, so an armed offline
         // retry would otherwise never run (and the past-deadline wake would
@@ -559,8 +569,13 @@ impl MprisProvider {
         if is_new && self.players.len() + self.pending_players.len() >= MAX_TRACKED_PLAYERS {
             return Ok(());
         }
-        self.pending_players
-            .insert(player.clone(), PendingPlayer::default());
+        self.pending_players.insert(
+            player.clone(),
+            PendingPlayer {
+                since: Some(Instant::now()),
+                ..PendingPlayer::default()
+            },
+        );
         let queued = self
             .queue_properties(player.clone(), MPRIS_ROOT_INTERFACE)
             .and_then(|()| self.queue_properties(player.clone(), MPRIS_PLAYER_INTERFACE));
@@ -699,10 +714,10 @@ impl MprisProvider {
         interface: &'static str,
         changes: PropertyChanges,
     ) -> FlameResult<()> {
-        let pending = self
-            .pending_players
-            .get_mut(&player)
-            .ok_or_else(|| FlameError::invalid("MPRIS property reply has no pending player"))?;
+        // A reply that arrives after its pending slot expired is stale, not malformed.
+        let Some(pending) = self.pending_players.get_mut(&player) else {
+            return Ok(());
+        };
         if interface == MPRIS_ROOT_INTERFACE {
             pending.identity = changes.identity;
         } else {

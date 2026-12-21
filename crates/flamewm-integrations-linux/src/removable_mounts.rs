@@ -265,10 +265,15 @@ pub fn udisks_args(action: &str, device: &str) -> Result<Vec<String>, String> {
 /// Upper bound for one `udisksctl` call. udisks2 can block while a filesystem is flushed, but a
 /// remount pass holds the shared state mutex, so a hung child must not stall the worker forever.
 pub const UDISKS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Child output kept in memory. Bytes past it are discarded, not left unread, so the child never
+/// blocks on a full pipe.
+const CHILD_OUTPUT_CAP: u64 = 64 * 1024;
+
 fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
+        let _ = (&mut pipe).take(CHILD_OUTPUT_CAP).read_to_end(&mut buffer);
+        let _ = io::copy(&mut pipe, &mut io::sink());
         buffer
     })
 }
