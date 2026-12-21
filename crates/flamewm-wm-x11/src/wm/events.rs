@@ -1410,6 +1410,9 @@ impl<C: Connection> Wm<'_, C> {
                     })?;
                 }
                 StateStep::Maximize => {
+                    // An add/remove must test the landed state: an in-flight maximize is not committed
+                    // yet, so reading `is_maximized` first would toggle a request that is already met.
+                    self.land_maximize_flight(client)?;
                     let currently = self
                         .clients
                         .get(&client)
