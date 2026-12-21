@@ -181,7 +181,8 @@ pub fn scope_choices(home: &str, filter: &str) -> Vec<Choice> {
         });
     }
     all.into_iter()
-        .filter(|choice| matches_all(&choice.label, filter))
+        // `matches_all` takes a lowercase label (ce650c196); folder names keep their case.
+        .filter(|choice| matches_all(&choice.label.to_lowercase(), filter))
         .collect()
 }
 
