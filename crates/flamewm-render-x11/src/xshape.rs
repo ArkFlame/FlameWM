@@ -212,9 +212,18 @@ fn spans_to_rects(spans: impl IntoIterator<Item = (u32, u32, u32)>) -> Vec<XRect
         if end <= start {
             continue;
         }
-        let x = start.min(i16::MAX as u32) as i16;
-        let yy = y.min(i16::MAX as u32) as i16;
-        let width = end.saturating_sub(start).min(u16::MAX as u32) as u16;
+        // X coordinates are INT16: rows or columns past i16::MAX cannot be addressed, so drop
+        // them rather than clamping them onto the last row/column (which would paint wrong rows).
+        let (Ok(x), Ok(yy)) = (i16::try_from(start), i16::try_from(y)) else {
+            continue;
+        };
+        // Clip the width so x + width never exceeds i16::MAX; start <= i16::MAX here.
+        let width = (end - start)
+            .min(u16::MAX as u32)
+            .min(i16::MAX as u32 - start) as u16;
+        if width == 0 {
+            continue;
+        }
         if let Some(last) = rects.last_mut()
             && last.x == x
             && last.width == width
@@ -392,5 +401,18 @@ mod tests {
     fn small_radius_degrades_to_full_rect_rows() {
         assert_eq!(rounded_mask_spans(4, 2, 0), vec![(0, 0, 4), (1, 0, 4)]);
         assert!(rounded_mask_spans(0, 8, 4).is_empty());
+    }
+
+    #[test]
+    fn spans_past_i16_are_dropped_not_clamped_onto_edge_rows() {
+        let rects = spans_to_rects([
+            (0u32, 40_000u32, 40_010u32),
+            (32_767, 0, 5),
+            (32_768, 0, 5),
+            (1, 32_760, 40_000),
+        ]);
+        assert_eq!(rects.len(), 2);
+        assert_eq!((rects[0].x, rects[0].y, rects[0].width, rects[0].height), (0, 32_767, 5, 1));
+        assert_eq!((rects[1].x, rects[1].y, rects[1].width, rects[1].height), (32_760, 1, 7, 1));
     }
 }
