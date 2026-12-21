@@ -649,14 +649,13 @@ impl ChangedPaths {
         self.lock().overflow = true;
     }
 
-    /// Consumes the recorded names; `None` means "unknown, re-check every entry".
+    /// Consumes the recorded names; `None` means "unknown, re-check every entry". An empty set is a
+    /// real answer (the watch named nothing), so it must not fall back to a stat of every launcher.
     fn take(&self) -> Option<BTreeSet<std::ffi::OsString>> {
         let mut changed = self.lock();
         let names = std::mem::take(&mut changed.names);
-        if std::mem::take(&mut changed.overflow) {
-            return None;
-        }
-        (!names.is_empty()).then_some(names)
+        let overflowed = std::mem::take(&mut changed.overflow);
+        (!overflowed).then_some(names)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Changed> {
@@ -842,5 +841,34 @@ mod wallpaper_mean_result_tests {
         assert_eq!((published, generation), (None, None));
         note_wallpaper_mean_result(&mut published, &mut generation, &Ok(ControlResponse::Unit));
         assert_eq!((published, generation), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod changed_paths_tests {
+    use super::ChangedPaths;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn empty_watch_burst_is_known_and_not_a_full_recheck() {
+        let changed = ChangedPaths::default();
+        assert_eq!(changed.take().map(|names| names.len()), Some(0));
+    }
+
+    #[test]
+    fn named_entries_are_taken_once() {
+        let changed = ChangedPaths::default();
+        changed.note(OsStr::new("a.desktop"));
+        let names = changed.take().expect("named burst is known");
+        assert!(names.contains(OsStr::new("a.desktop")));
+        assert_eq!(changed.take().map(|names| names.len()), Some(0));
+    }
+
+    #[test]
+    fn overflow_forces_a_full_recheck_once() {
+        let changed = ChangedPaths::default();
+        changed.note_overflow();
+        assert!(changed.take().is_none());
+        assert_eq!(changed.take().map(|names| names.len()), Some(0));
     }
 }
