@@ -257,6 +257,9 @@ fn run() -> Result<(), String> {
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         return UiWakeDrain::Keep;
                     }
+                    // A signal interrupting the read is not the end of the wake source: retiring it would stop every
+                    // output and settings wake for the rest of the session.
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => return UiWakeDrain::Retire,
                 }
             }
