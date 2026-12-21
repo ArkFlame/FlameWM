@@ -26,6 +26,8 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APP_SLOTS: usize = 6;
 /// Frecency rows kept on disk; the least recently used are dropped.
 const FRECENCY_LIMIT: usize = 512;
+/// Largest frecency file read; a bigger one is ignored as if it were absent.
+const MAX_FRECENCY_BYTES: u64 = 1024 * 1024;
 /// Longest id kept in the frecency table, so the saved file stays under the 256 KiB read bound.
 const MAX_FRECENCY_ID_BYTES: usize = 400;
 /// Longest input the calculator reads, which also bounds its recursion depth.
@@ -458,6 +460,10 @@ impl Frecency {
     /// Reads `id<TAB>count<TAB>last` rows; malformed rows are skipped and a missing file is empty.
     #[must_use]
     pub fn load(path: &Path) -> Self {
+        // An oversized table is treated like a missing one, so a huge file cannot exhaust memory.
+        if fs::metadata(path).map_or(true, |meta| meta.len() > MAX_FRECENCY_BYTES) {
+            return Self::default();
+        }
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
