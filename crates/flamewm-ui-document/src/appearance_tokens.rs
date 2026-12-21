@@ -125,6 +125,7 @@ pub fn project_appearance_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_skin::palette::{Appearance, check_overlay_contrast};
 
     #[test]
     fn nav_row_fills_keep_the_dark_alphas_and_go_black_on_light() {
@@ -135,7 +136,6 @@ mod tests {
         assert_eq!(light[0].1, color(Rgb(0), 0x14));
         assert_eq!(light[1].1, color(Rgb(0), 0x26));
     }
-    use flamewm_skin::palette::{Appearance, check_overlay_contrast};
 
     fn value(values: &[(&str, UiColor)], name: &str) -> UiColor {
         values.iter().find(|(n, _)| *n == name).expect(name).1
