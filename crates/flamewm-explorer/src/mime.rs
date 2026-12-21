@@ -422,6 +422,24 @@ struct AssociationChanges {
 }
 
 #[cfg(test)]
+/// Largest `.desktop` or `mimeapps.list` read for association lookups. Files are user-writable, so
+/// a multi-gigabyte file must not be pulled into memory on every association query.
+const MAX_ASSOCIATION_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads at most [`MAX_ASSOCIATION_FILE_BYTES`] of a regular file as text; `None` otherwise.
+fn read_association_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_ASSOCIATION_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 fn parse_association_changes(text: &str, mime: &str) -> AssociationChanges {
     let mut changes = AssociationChanges::default();
     let mut group = "";
@@ -493,12 +511,11 @@ fn associated_ids(
     let mut declared = Vec::with_capacity(entries.len());
     for entry in entries {
         let supports =
-            fs::read_to_string(entry.path()).is_ok_and(|text| desktop_supports_mime(&text, mime));
+            read_association_file(&entry.path()).is_some_and(|text| desktop_supports_mime(&text, mime));
         declared.push(supports);
     }
     for (layer_index, layer) in layers.iter().enumerate() {
-        let rules = fs::read_to_string(&layer.mimeapps)
-            .ok()
+        let rules = read_association_file(&layer.mimeapps)
             .map(|text| parse_association_changes(&text, mime))
             .unwrap_or_default();
         for id in &rules.added {
@@ -943,6 +960,18 @@ pub fn revalidate_target(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn association_reads_refuse_directories_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("flamewm-mime-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_association_file(&dir).is_none());
+        assert!(read_association_file(&dir.join("missing.list")).is_none());
+        fs::write(dir.join("mimeapps.list"), b"[Default Applications]\n").unwrap();
+        assert!(read_association_file(&dir.join("mimeapps.list")).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn transparent_icon_rasters_are_not_bound() {
