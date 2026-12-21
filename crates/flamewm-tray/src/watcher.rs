@@ -352,7 +352,11 @@ impl WatcherState {
                         key.service(),
                     );
                 }
-                self.request_props(pump, &key, Refresh::EVERYTHING);
+                if !self.request_props(pump, &key, Refresh::EVERYTHING) {
+                    // Pending table full: retry on the next drain instead of leaving the item blank
+                    // until its first signal.
+                    self.mark_dirty(key.clone(), Refresh::EVERYTHING);
+                }
             }
             Ok(Registration::Known) => {}
             Err(_) => {
