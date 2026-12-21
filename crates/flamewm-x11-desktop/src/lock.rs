@@ -373,10 +373,16 @@ pub(super) fn spawn_preview_once(
     program: &Path,
     args: &[&str],
 ) -> std::io::Result<()> {
-    if let Some(child) = slot.as_mut()
-        && matches!(child.try_wait(), Ok(None))
-    {
-        return Ok(());
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return Ok(()),
+            Ok(Some(_)) => {}
+            // Unknown status: kill and reap so the replaced child is not left as a zombie.
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
     *slot = Some(spawn_lock_process(program, args)?);
     Ok(())
