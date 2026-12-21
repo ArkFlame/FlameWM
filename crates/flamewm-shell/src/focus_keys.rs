@@ -34,7 +34,8 @@ pub fn list_focus_after(payload: &str, focus: Option<usize>, count: usize) -> Op
     let (_, key) = crate::launcher::parse_typed_key(payload)?;
     let last = count - 1;
     Some(match (key, focus) {
-        ("Up", Some(index)) => index.saturating_sub(1),
+        // A stale focus past the end (rows removed) is clamped first so Up lands inside the list.
+        ("Up", Some(index)) => index.min(last).saturating_sub(1),
         ("Down", Some(index)) => (index + 1).min(last),
         ("Up" | "Down", None) => 0,
         ("Home", _) => 0,
@@ -77,5 +78,13 @@ mod tests {
         assert_eq!(list_focus_after(&key("", "Up"), Some(2), 3), Some(1));
         assert_eq!(list_focus_after(&key("", "Tab"), Some(0), 3), None);
         assert_eq!(list_focus_after(&key("", "Down"), None, 0), None);
+    }
+
+    // OBSERVABLE: a stale focus past the end (rows removed) must land on a valid row on Up.
+    #[test]
+    fn stale_focus_past_the_end_stays_in_range() {
+        assert_eq!(list_focus_after(&key("", "Up"), Some(5), 3), Some(1));
+        assert_eq!(list_focus_after(&key("", "Up"), Some(3), 3), Some(1));
+        assert_eq!(list_focus_after(&key("", "Down"), Some(5), 3), Some(2));
     }
 }
