@@ -65,6 +65,8 @@ const SETTLE_PAUSE: Duration = Duration::from_millis(5);
 const SETTLE_PAUSE_MAX: Duration = Duration::from_millis(50);
 /// Upper bound on actions processed per wakeup, guarding against feedback loops.
 const MAX_STEPS: usize = 256;
+/// Most actions kept across drains when a step cap leaves some unprocessed.
+const MAX_CARRIED: usize = 4_096;
 /// Systemd's accepted `CPUWeight` range.
 const WEIGHT_RANGE: RangeInclusive<u16> = 1..=10_000;
 /// How long a registered scope may stay absent from the latest snapshot before it is forgotten.
@@ -176,6 +178,7 @@ pub fn spawn(
                 leases: BTreeMap::new(),
                 quotas: BTreeMap::new(),
                 pending: Vec::new(),
+                carried: VecDeque::new(),
             };
             runner.run(receiver, thread_stop, finished_tx);
         })?;
@@ -419,6 +422,8 @@ struct Runner {
     quotas: BTreeMap<UnitId, QuotaLease>,
     /// Submitted operations awaiting completion.
     pending: Vec<(Ticket, Pending)>,
+    /// Coordinator actions left unprocessed by the step cap; they run first on the next drain.
+    carried: VecDeque<Action>,
 }
 
 impl Runner {
@@ -591,13 +596,20 @@ impl Runner {
     }
 
     fn drain(&mut self, mut queue: VecDeque<Action>, now_us: u64) {
+        // Actions left over by an earlier drain run first, so none is lost to the step cap.
+        if !self.carried.is_empty() {
+            let mut carried = std::mem::take(&mut self.carried);
+            carried.append(&mut queue);
+            queue = carried;
+        }
         let mut steps = 0_usize;
         while let Some(action) = queue.pop_front() {
-            steps += 1;
-            if steps > MAX_STEPS {
+            if steps == MAX_STEPS {
+                queue.push_front(action);
                 self.degraded.store(true, Ordering::Release);
                 break;
             }
+            steps += 1;
             let next = match action {
                 // Clears the desired state; `reconcile` restores every lease it no longer needs.
                 Action::ReleaseAll => {
@@ -630,6 +642,13 @@ impl Runner {
             };
             queue.extend(next);
         }
+        // The rest waits, in order, for the next drain. The bound stops a feedback loop from
+        // growing it without limit; anything beyond it is dropped and flags the runner degraded.
+        if queue.len() > MAX_CARRIED {
+            queue.truncate(MAX_CARRIED);
+            self.degraded.store(true, Ordering::Release);
+        }
+        self.carried = queue;
     }
 
     fn read_facts(&mut self, now_us: u64) -> Vec<Action> {
