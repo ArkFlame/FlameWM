@@ -133,6 +133,9 @@ impl ChatStore {
 
     /// Opens or creates the store, recovering from a torn tail or a stale index.
     pub fn open_with_cache(dir: &Path, cache_cap: usize) -> Result<Self, AssistantError> {
+        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
+        // appended through (Linux value 0o400000, as elsewhere in the workspace).
+        const O_NOFOLLOW: i32 = 0o400_000;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
