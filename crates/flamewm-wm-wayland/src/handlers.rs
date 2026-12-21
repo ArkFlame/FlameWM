@@ -2290,8 +2290,8 @@ fn popup_target_bounds(
     let sy = finite_scale(stretch.1);
     let left = ((f64::from(work.x) - origin.0) / sx).floor() as i32;
     let top = ((f64::from(work.y) - origin.1) / sy).floor() as i32;
-    let right = ((f64::from(work.x + work.w) - origin.0) / sx).ceil() as i32;
-    let bottom = ((f64::from(work.y + work.h) - origin.1) / sy).ceil() as i32;
+    let right = ((f64::from(work.x.saturating_add(work.w)) - origin.0) / sx).ceil() as i32;
+    let bottom = ((f64::from(work.y.saturating_add(work.h)) - origin.1) / sy).ceil() as i32;
     smithay::utils::Rectangle::new(
         (left, top).into(),
         (

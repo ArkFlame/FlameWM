@@ -304,12 +304,14 @@ pub(crate) fn changes_output(previous: &str, next: &str) -> bool {
 }
 
 fn overlap_area(a: Rect, b: Rect) -> i64 {
-    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
-    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    // i64 throughout: an output placed near i32::MAX by a client must not wrap the edge sums.
+    let (ax, ay, bx, by) = (i64::from(a.x), i64::from(a.y), i64::from(b.x), i64::from(b.y));
+    let w = (ax + i64::from(a.w)).min(bx + i64::from(b.w)) - ax.max(bx);
+    let h = (ay + i64::from(a.h)).min(by + i64::from(b.h)) - ay.max(by);
     if w <= 0 || h <= 0 {
         0
     } else {
-        i64::from(w) * i64::from(h)
+        w * h
     }
 }
 
@@ -329,8 +331,8 @@ pub(crate) fn clamp_point_to_layout(x: f64, y: f64, outputs: &[Rect]) -> (f64, f
         }
         let min_x = f64::from(rect.x);
         let min_y = f64::from(rect.y);
-        let max_x = f64::from(rect.x + rect.w - 1);
-        let max_y = f64::from(rect.y + rect.h - 1);
+        let max_x = f64::from(rect.x.saturating_add(rect.w).saturating_sub(1));
+        let max_y = f64::from(rect.y.saturating_add(rect.h).saturating_sub(1));
         let cx = x.clamp(min_x, max_x);
         let cy = y.clamp(min_y, max_y);
         let distance = (cx - x).powi(2) + (cy - y).powi(2);
@@ -730,6 +732,17 @@ mod tests {
         assert_eq!(clamp_point_to_layout(400.0, 20.0, &rects), (199.0, 20.0));
         // Negative coordinates: the origin pixel of the first output.
         assert_eq!(clamp_point_to_layout(-5.0, -5.0, &rects), (0.0, 0.0));
+    }
+
+    #[test]
+    fn output_placed_near_i32_max_does_not_wrap_the_edge_sums() {
+        // A client-chosen position near i32::MAX: x + w would wrap in release if summed as i32.
+        let far = Rect::new(i32::MAX - 100, 0, 200, 50);
+        let near = Rect::new(i32::MAX - 150, 0, 200, 50);
+        assert_eq!(overlap_area(far, near), 50 * 150);
+        assert_eq!(overlap_area(far, Rect::new(0, 0, 10, 10)), 0);
+        let (x, _) = clamp_point_to_layout(0.0, 0.0, &[far]);
+        assert_eq!(x, f64::from(i32::MAX - 100));
     }
 
     #[test]
