@@ -29,7 +29,7 @@ fn fmt_ms(ns: u64) -> String {
 
 fn process_name() -> &'static str {
     if let Some(name) = PROCESS_OVERRIDE.get() {
-        return *name;
+        return name;
     }
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
@@ -271,7 +271,7 @@ fn append_to_profile_dir(text: &str) {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let path = dir.join(profile_filename(&process_name()));
+    let path = dir.join(profile_filename(process_name()));
     let _ = append_capped(&path, text, MAX_PROFILE_LOG_BYTES);
 }
 
