@@ -8,14 +8,15 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         self.snap_preview.hide(self.conn);
+        // One server grab so the map/unmap batch presents as a single frame.
+        // Grab before mutating state so a failed grab leaves the WM unchanged.
+        self.conn.grab_server()?;
         let old = self.current_workspace;
         if let Some(slot) = self.workspace_focus.get_mut(old) {
             *slot = self.active;
         }
         self.current_workspace = target;
         workspace_counters().switch_total.increment();
-        // One server grab so the map/unmap batch presents as a single frame.
-        self.conn.grab_server()?;
         let visibility = self.apply_workspace_visibility(target);
         let _ = self.conn.ungrab_server();
         let visibility_changed = visibility?;

@@ -495,7 +495,8 @@ impl<C: Connection> Wm<'_, C> {
         {
             Ok(reply) => reply,
             Err(error) => {
-                self.release_capture_unmap();
+                // A lost reply does not prove the grab was refused: release the pointer too.
+                self.release_pointer();
                 return Err(error);
             }
         };
