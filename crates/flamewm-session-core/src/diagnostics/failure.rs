@@ -107,8 +107,9 @@ pub fn append_record(path: &Path, record: &FailureRecord) -> io::Result<()> {
 
 /// Opens the log for append and refuses to follow a symlink at its final component. The `/tmp`
 /// fallback is shared between local users, so a planted symlink must never redirect the append.
-/// The pre-check gives a clear error everywhere; on Linux x86_64 and aarch64 `O_NOFOLLOW` also
-/// closes the check-then-open window. New files are created mode 0600.
+/// The pre-check gives a clear error everywhere; on Linux `O_NOFOLLOW` (arch-specific value from
+/// `flamewm_api::safe_config`) also closes the check-then-open window. New files are created
+/// mode 0600.
 ///
 /// # Errors
 /// Returns an error when the final component is a symlink or the open fails.
