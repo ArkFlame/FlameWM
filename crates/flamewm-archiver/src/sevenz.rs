@@ -953,8 +953,9 @@ pub(crate) fn extract_with(
         bytes: entries
             .iter()
             .filter(|e| e.kind == Kind::File)
-            .map(|e| e.size)
-            .sum(),
+            // Sizes come from the untrusted listing: a wrapping sum could fall below the
+            // free-space gate below, so it saturates instead.
+            .fold(0u64, |total, e| total.saturating_add(e.size)),
         entries: entries.len(),
     };
 
