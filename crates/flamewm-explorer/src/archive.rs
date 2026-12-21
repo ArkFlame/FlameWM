@@ -28,17 +28,27 @@ pub fn find_ark() -> Option<PathBuf> {
 /// Arguments for "Extract Here": extract into the archive's directory, in a subfolder when needed.
 #[must_use]
 pub fn extract_here_args(archive: &Path) -> Vec<OsString> {
+    use std::os::unix::ffi::OsStrExt;
     let parent = archive
         .parent()
         .unwrap_or(Path::new("/"))
         .as_os_str()
         .to_owned();
+    // A relative name that starts with '-' would be parsed as an option by the extractor; `./`
+    // names the same file without changing what it refers to.
+    let archive_arg = if archive.as_os_str().as_bytes().first() == Some(&b'-') {
+        let mut prefixed = OsString::from("./");
+        prefixed.push(archive.as_os_str());
+        prefixed
+    } else {
+        archive.as_os_str().to_owned()
+    };
     vec![
         "--batch".into(),
         "--autosubfolder".into(),
         "--destination".into(),
         parent,
-        archive.as_os_str().to_owned(),
+        archive_arg,
     ]
 }
 
@@ -508,6 +518,14 @@ mod tests {
         assert_eq!(find_ark_in(&path_var), Some(ark.clone()));
         assert_eq!(find_ark_in(OsStr::new("")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_here_never_passes_a_dash_name_as_an_option() {
+        let args = extract_here_args(Path::new("-rf.zip"));
+        assert_eq!(args.last().unwrap(), &OsString::from("./-rf.zip"));
+        let args = extract_here_args(Path::new("plain.zip"));
+        assert_eq!(args.last().unwrap(), &OsString::from("plain.zip"));
     }
 
     #[test]
