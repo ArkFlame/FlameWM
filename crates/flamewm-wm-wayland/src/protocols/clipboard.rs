@@ -100,11 +100,7 @@ impl Drop for HistoryItem {
     /// this entry holds the last reference; a payload the selection slot still holds is only freed
     /// by its last holder, as before.
     fn drop(&mut self) {
-        if let Some(bytes) = Arc::get_mut(&mut self.bytes) {
-            bytes.fill(0);
-            // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
-            let _ = std::hint::black_box(&*bytes);
-        }
+        wipe_shared(&mut self.bytes);
         let mut preview = std::mem::take(&mut self.preview).into_bytes();
         preview.fill(0);
         let _ = std::hint::black_box(&preview);
@@ -192,6 +188,23 @@ pub fn pick_text_mime(offered: &[String]) -> Option<&'static str> {
         .find(|mime| offered.iter().any(|o| o == mime))
 }
 
+/// Overwrites a payload when its last holder lets go, so a copied secret does not stay readable in
+/// freed memory. A payload still shared (a history entry or the selection) is left for its last holder.
+fn wipe_shared(bytes: &mut Arc<Vec<u8>>) {
+    if let Some(bytes) = Arc::get_mut(bytes) {
+        bytes.fill(0);
+        // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
+        let _ = std::hint::black_box(&*bytes);
+    }
+}
+
+/// Wipes the payload a slot held before it was replaced or cleared.
+fn wipe_kept(previous: Option<Kept>) {
+    if let Some(mut kept) = previous {
+        wipe_shared(&mut kept.bytes);
+    }
+}
+
 /// Bytes kept for one selection target, with the UTF-8 verdict cached at completion so serving a
 /// paste never rescans a large payload on the compositor loop.
 struct Kept {
@@ -228,7 +241,7 @@ impl TextSlot {
     /// Explicit clear, or the start of a replacement. Invalidates any read in flight.
     pub fn clear(&mut self) {
         self.generation += 1;
-        self.kept = None;
+        wipe_kept(self.kept.take());
     }
 
     /// Keeps the bytes of a finished read. Returns false, and keeps nothing, when the read is stale,
@@ -242,10 +255,12 @@ impl TextSlot {
         if generation != self.generation {
             return false;
         }
-        self.kept = bytes
+        let kept = bytes
             .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES)
             .map(|bytes| kept_bytes(mime, Arc::new(bytes)));
-        self.kept.is_some()
+        let stored = kept.is_some();
+        wipe_kept(std::mem::replace(&mut self.kept, kept));
+        stored
     }
 
     /// Keeps shared bytes already known to be UTF-8 text (a history entry). No copy, no rescan.
@@ -258,12 +273,14 @@ impl TextSlot {
         if generation != self.generation {
             return false;
         }
-        self.kept = (!bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES).then_some(Kept {
+        let kept = (!bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES).then_some(Kept {
             mime,
             bytes,
             utf8: true,
         });
-        self.kept.is_some()
+        let stored = kept.is_some();
+        wipe_kept(std::mem::replace(&mut self.kept, kept));
+        stored
     }
 
     /// The kept bytes as a slice. Only tests read a borrowed slice; serving uses `bytes`.
@@ -1158,5 +1175,15 @@ mod tests {
         assert_eq!(slot.offers(), vec!["text/plain".to_owned()]);
         assert_eq!(slot.text("text/plain"), Some(&[0xff, b'a'][..]));
         assert!(slot.text("UTF8_STRING").is_none());
+    }
+
+    #[test]
+    fn replacing_kept_text_keeps_only_the_new_payload() {
+        let mut slot = TextSlot::default();
+        let generation = slot.begin();
+        assert!(slot.complete(generation, "text/plain", Some(b"secret".to_vec())));
+        let generation = slot.begin();
+        assert!(slot.complete(generation, "text/plain", Some(b"next".to_vec())));
+        assert_eq!(slot.text("text/plain"), Some(&b"next"[..]));
     }
 }
