@@ -243,8 +243,9 @@ fn shared_placeholder_nodes_keep_distinct_images() {
     assert_eq!(pb, &[0, 255, 0, 255]);
     // Compiled shared asset stays untouched: per-node overrides only.
     assert_eq!(doc.document.document.assets[0].pixels, vec![9, 9, 9, 255]);
+    // Revisions come from one document-wide counter (each override write takes the next value).
     assert_eq!(doc.document.image_revision_for_node(a), 1);
-    assert_eq!(doc.document.image_revision_for_node(b), 1);
+    assert_eq!(doc.document.image_revision_for_node(b), 2);
 }
 
 #[test]
@@ -259,8 +260,8 @@ fn update_one_shared_node_keeps_sibling_and_advances_revision() {
     let (_, _, _, _, pb) = doc.document.image_for_node(b).expect("b image");
     assert_eq!(pa, &[0, 0, 255, 255]);
     assert_eq!(pb, &[0, 255, 0, 255], "sibling override must survive");
-    assert_eq!(doc.document.image_revision_for_node(a), 2);
-    assert_eq!(doc.document.image_revision_for_node(b), 1);
+    assert_eq!(doc.document.image_revision_for_node(a), 3);
+    assert_eq!(doc.document.image_revision_for_node(b), 2);
 }
 
 #[test]
@@ -292,7 +293,7 @@ fn shared_placeholder_paint_commands_carry_per_node_revision() {
     revisions.sort_unstable();
     let a = doc.document.node_by_id("a").expect("a index");
     let b = doc.document.node_by_id("b").expect("b index");
-    assert_eq!(revisions, vec![(a, 2), (b, 1)]);
+    assert_eq!(revisions, vec![(a, 3), (b, 2)]);
 }
 
 #[test]
