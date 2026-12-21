@@ -220,9 +220,16 @@ impl App {
     fn prefetch_neighbours(&self) {
         let len = self.images.len();
         if len > 1 {
-            for forward in [false, true] {
-                let neighbour = self.images[view::step_index(len, self.index, forward)].clone();
-                self.send(Job::Prefetch { path: neighbour });
+            // With two images both directions name the same neighbour: queue it once.
+            let previous = view::step_index(len, self.index, false);
+            let next = view::step_index(len, self.index, true);
+            self.send(Job::Prefetch {
+                path: self.images[previous].clone(),
+            });
+            if next != previous {
+                self.send(Job::Prefetch {
+                    path: self.images[next].clone(),
+                });
             }
         }
     }
