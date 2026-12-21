@@ -419,8 +419,11 @@ impl BufferCache {
             {
                 // Only a fully released arena may be destroyed; its buffers no longer back a
                 // committed frame and no late release event can arrive for them.
+                // Build the replacement first: if it fails, the old arena stays intact and
+                // registered instead of a destroyed one that a later lookup could still match.
+                let fresh = Self::new_arena(shm, qh, width, height)?;
                 self.arenas[index].destroy();
-                self.arenas[index] = Self::new_arena(shm, qh, width, height)?;
+                self.arenas[index] = fresh;
                 arena = Some(index);
             }
         }
