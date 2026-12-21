@@ -24,6 +24,8 @@ mod panel;
 mod start_view;
 mod task_slots;
 #[cfg(test)]
+mod start_keyboard_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 pub use icon_binding::*;
