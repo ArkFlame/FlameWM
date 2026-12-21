@@ -65,8 +65,12 @@ impl GridConfig {
     #[must_use]
     pub const fn cell_to_pixel(self, cell: Cell) -> Point {
         Point::new(
-            self.work_area.x + cell.column * self.cell_width,
-            self.work_area.y + cell.row * self.cell_height,
+            self.work_area
+                .x
+                .saturating_add(cell.column.saturating_mul(self.cell_width)),
+            self.work_area
+                .y
+                .saturating_add(cell.row.saturating_mul(self.cell_height)),
         )
     }
 
@@ -322,6 +326,13 @@ mod tests {
         assert_eq!(moved["a"].column, grid.columns - 2);
         assert_eq!(moved["a"].row, grid.rows - 1);
         assert_eq!(moved["b"].row, grid.rows - 1);
+    }
+
+    #[test]
+    fn cell_to_pixel_saturates_out_of_range_persisted_cells() {
+        let grid = GridConfig::compute(Rect::new(0, 0, 480, 480), 100);
+        let point = grid.cell_to_pixel(Cell::new(i32::MAX, i32::MAX));
+        assert_eq!(point, Point::new(i32::MAX, i32::MAX));
     }
 
     #[test]
