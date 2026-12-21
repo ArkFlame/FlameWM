@@ -434,6 +434,25 @@ impl ShellSurfaces {
         {
             self.transient_output = None;
         }
+        // Popups and cards keep their output id only while it is retained;
+        // a removed output must neither stay open nor keep routing input.
+        // Closing is idempotent, so the lease-driven close in the app layer
+        // may already have run.
+        let stale = |id: &Option<flamewm_api::OutputId>| {
+            id.as_ref().is_some_and(|id| !retained.contains(id))
+        };
+        if stale(&self.launcher_output) {
+            self.close_launcher(runtime)?;
+        }
+        if stale(&self.clipboard_output) {
+            self.close_clipboard(runtime)?;
+        }
+        if stale(&self.polkit_output) {
+            self.close_polkit(runtime)?;
+        }
+        if stale(&self.bluetooth_output) {
+            self.close_bluetooth(runtime)?;
+        }
         if let Some(index) = self
             .panels
             .iter()

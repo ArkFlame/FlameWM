@@ -157,6 +157,24 @@ fn start_close_path_hides_both_start_surfaces() {
 }
 
 #[test]
+fn panel_sync_closes_popups_on_removed_outputs() {
+    let source = include_str!("panels.rs");
+    let body = source
+        .split_once("pub fn sync_panel_context(")
+        .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+        .map(|(body, _)| body)
+        .expect("sync_panel_context must exist");
+    for close in [
+        "self.close_launcher(runtime)",
+        "self.close_clipboard(runtime)",
+        "self.close_polkit(runtime)",
+        "self.close_bluetooth(runtime)",
+    ] {
+        assert!(body.contains(close), "{close} must run on output removal");
+    }
+}
+
+#[test]
 fn absent_pointer_falls_back_to_output_origin() {
     let size = context_menu_size(2);
     let rect = context_menu_rect(test_output_id(), test_output_rect(), None, size);
