@@ -46,11 +46,15 @@ fn fold_cell(cell: &Cell, match_case: bool) -> char {
     fold(ch, match_case)
 }
 
+/// Most matches one scan keeps. A one-character query over a full scrollback would otherwise build tens of millions of
+/// entries on a single refresh (each one is 24 bytes); the find bar works from the first ones.
+const MAX_MATCHES: usize = 100_000;
+
 /// Appends the non-overlapping matches of `needle` in one already-folded line, at `line_index`.
 fn scan(folded: &[char], needle: &[char], line_index: usize, matches: &mut Vec<Match>) {
     let len = needle.len();
     let mut col = 0;
-    while col + len <= folded.len() {
+    while col + len <= folded.len() && matches.len() < MAX_MATCHES {
         if folded[col..col + len] == needle[..] {
             matches.push(Match {
                 line: line_index,
@@ -76,6 +80,9 @@ pub fn find_in(lines: &[Vec<char>], query: &str, match_case: bool) -> Vec<Match>
     // One reused folded buffer: scanning many lines does not allocate a folded copy per line.
     let mut folded: Vec<char> = Vec::new();
     for (line_index, line) in lines.iter().enumerate() {
+        if matches.len() >= MAX_MATCHES {
+            break;
+        }
         folded.clear();
         folded.extend(line.iter().map(|&c| fold(c, match_case)));
         scan(&folded, &needle, line_index, &mut matches);
@@ -96,6 +103,9 @@ pub fn find(screen: &Screen, query: &str, match_case: bool) -> Vec<Match> {
     let mut folded: Vec<char> = Vec::new();
     let mut matches = Vec::new();
     for index in 0..screen.total_lines() {
+        if matches.len() >= MAX_MATCHES {
+            break;
+        }
         if !screen.line_abs_into(index, &mut line) {
             continue;
         }
@@ -289,6 +299,13 @@ mod tests {
         assert_eq!(step(3, 0, false), Some(2));
         assert_eq!(step(3, 0, true), Some(1));
         assert_eq!(step(1, 0, false), Some(0));
+    }
+
+    #[test]
+    fn match_count_is_capped_for_a_one_character_query() {
+        let lines: Vec<Vec<char>> = (0..MAX_MATCHES + 500).map(|_| vec!['a', 'a']).collect();
+        let found = find_in(&lines, "a", false);
+        assert_eq!(found.len(), MAX_MATCHES);
     }
 
     #[test]
