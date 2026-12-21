@@ -210,7 +210,14 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
             .ok()?;
             let reply = pump.call(notify, REPLY_TIMEOUT).ok();
             let id = notification_id(reply.as_ref())?;
-            ready_tx.send((id, reader_peer)).ok()?;
+            if ready_tx.send((id, reader_peer)).is_err() {
+                // The caller already timed out and will never own this indicator, so close
+                // the persistent notification here instead of leaving it on screen.
+                if let Ok(close) = close_call(id) {
+                    let _ = pump.call(close, REPLY_TIMEOUT);
+                }
+                return None;
+            }
             Some((pump, id))
         })();
         if let Some((pump, id)) = opened {

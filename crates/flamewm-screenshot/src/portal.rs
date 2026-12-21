@@ -416,9 +416,9 @@ fn error_reply(message: &Message, name: &str, text: &str) -> MessageDisposition 
     if message.get_no_reply() {
         return MessageDisposition::Handled;
     }
-    let Ok(text) = CString::new(text) else {
-        return MessageDisposition::Handled;
-    };
+    // An interior NUL would make the text unsendable; drop it so the caller still gets an error
+    // reply instead of waiting out its bus timeout.
+    let text = CString::new(text.replace('\0', "")).unwrap_or_default();
     MessageDisposition::Reply(message.error(&name.into(), &text))
 }
 
