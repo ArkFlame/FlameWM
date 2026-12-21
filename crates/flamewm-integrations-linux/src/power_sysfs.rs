@@ -247,10 +247,11 @@ fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
         PowerState::Unknown
     };
     let power_rate = if matches!(state, PowerState::Charging | PowerState::Discharging) {
+        // Saturating: a malformed `power_now` near u64::MAX must not overflow (panic in debug).
         let total: u64 = batteries
             .iter()
             .filter_map(|battery| battery.power_uw)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         // Microwatts to watts; `power_rate_mw` keeps only a finite positive flow.
         power_rate_mw(state, total as f64 / 1_000_000.0)
     } else {
@@ -574,6 +575,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn huge_power_now_values_saturate_instead_of_overflowing() {
+        let sysfs = FakeSysfs::new("huge-power");
+        for name in ["BAT0", "BAT1"] {
+            sysfs.device(
+                name,
+                &[
+                    ("type", "Battery"),
+                    ("capacity", "50"),
+                    ("status", "Discharging"),
+                    ("power_now", "18446744073709551615"),
+                ],
+            );
+        }
+        let snapshot = read_power_supply(&sysfs.root);
+        assert!(snapshot.present);
+        assert_eq!(snapshot.percent, 50);
     }
 
     #[test]
