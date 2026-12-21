@@ -123,10 +123,12 @@ pub fn scale_rect(r: Rect, from: (u32, u32), to: (u32, u32)) -> Rect {
     let (tw, th) = (i64::from(to.0), i64::from(to.1));
     let (x0, y0) = (i64::from(r.x), i64::from(r.y));
     let (x1, y1) = (x0 + i64::from(r.w), y0 + i64::from(r.h));
-    let left = x0 * tw / fw;
-    let top = y0 * th / fh;
-    let right = (x1 * tw + fw - 1) / fw;
-    let bottom = (y1 * th + fh - 1) / fh;
+    // Floor for the origin and ceiling for the far edge. `/` truncates toward zero, which is a
+    // ceiling for negative origins (a monitor left of the primary), so use Euclidean division.
+    let left = (x0 * tw).div_euclid(fw);
+    let top = (y0 * th).div_euclid(fh);
+    let right = -((-(x1 * tw)).div_euclid(fw));
+    let bottom = -((-(y1 * th)).div_euclid(fh));
     Rect {
         x: left as i32,
         y: top as i32,
@@ -138,6 +140,26 @@ pub fn scale_rect(r: Rect, from: (u32, u32), to: (u32, u32)) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_rect_rounds_outward_for_negative_origins() {
+        // [-3, -2) at 0.5x is [-1.5, -1): floor -2, ceil -1 (truncating division gave -1 and 0).
+        let r = Rect {
+            x: -3,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        assert_eq!(
+            scale_rect(r, (2, 1), (1, 1)),
+            Rect {
+                x: -2,
+                y: 0,
+                w: 1,
+                h: 1
+            }
+        );
+    }
 
     #[test]
     fn scale_rect_maps_between_densities_and_rounds_outward() {
