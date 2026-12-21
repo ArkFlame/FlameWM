@@ -457,7 +457,7 @@ fn regular(appearance: Appearance) -> (u32, u16, u16) {
 
 fn regular_uncached(appearance: Appearance) -> (u32, u16, u16) {
     let tint = glass_tint_rgb(appearance);
-    let alpha = u16::from(appearance.glass_opacity_percent) * 10;
+    let alpha = (u16::from(appearance.glass_opacity_percent) * 10).min(1000);
     let blur = u16::from(appearance.glass_blur_px);
     // Legibility is judged on the surface actually drawn: the user tint at the user alpha over the
     // backdrop. The ink palette is chosen on that same surface, so only a failing surface takes the
@@ -547,12 +547,12 @@ pub fn resolve(
                 }
                 TaskbarMode::BlurOnly => (
                     NEUTRAL_RGB,
-                    u16::from(appearance.taskbar_opacity_percent) * 10,
+                    (u16::from(appearance.taskbar_opacity_percent) * 10).min(1000),
                     taskbar_blur_px(appearance.glass_blur_px),
                 ),
                 TaskbarMode::CustomTint => (
                     appearance.taskbar_custom_tint,
-                    u16::from(appearance.taskbar_opacity_percent) * 10,
+                    (u16::from(appearance.taskbar_opacity_percent) * 10).min(1000),
                     taskbar_blur_px(appearance.glass_blur_px),
                 ),
             },

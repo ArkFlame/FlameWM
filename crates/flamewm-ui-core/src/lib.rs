@@ -227,21 +227,29 @@ pub fn anchor_popover(
     gap: i32,
 ) -> PopoverPlacement {
     let (width, height) = size;
+    // Saturating throughout: extreme anchor or size coordinates must not wrap (panic=abort release).
+    let centre_x = anchor
+        .x
+        .saturating_add(anchor.width.saturating_sub(width) / 2);
+    let centre_y = anchor
+        .y
+        .saturating_add(anchor.height.saturating_sub(height) / 2);
     let origin = match direction {
         PopoverDirection::Above => Point::new(
-            anchor.x + (anchor.width - width) / 2,
-            anchor.y - height - gap,
+            centre_x,
+            anchor.y.saturating_sub(height).saturating_sub(gap),
         ),
-        PopoverDirection::Below => {
-            Point::new(anchor.x + (anchor.width - width) / 2, anchor.bottom() + gap)
-        }
+        PopoverDirection::Below => Point::new(
+            centre_x,
+            anchor.y.saturating_add(anchor.height).saturating_add(gap),
+        ),
         PopoverDirection::LeftOf => Point::new(
-            anchor.x - width - gap,
-            anchor.y + (anchor.height - height) / 2,
+            anchor.x.saturating_sub(width).saturating_sub(gap),
+            centre_y,
         ),
         PopoverDirection::RightOf => Point::new(
-            anchor.right() + gap,
-            anchor.y + (anchor.height - height) / 2,
+            anchor.x.saturating_add(anchor.width).saturating_add(gap),
+            centre_y,
         ),
     };
     PopoverPlacement {

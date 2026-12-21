@@ -161,12 +161,12 @@ pub(crate) fn non_inherit_dock_material_from_settings(
         (TaskbarMode::CustomTint, false) => (
             taskbar_custom_tint_from_settings(snapshot)
                 .unwrap_or(Appearance::default().taskbar_custom_tint),
-            u16::from(taskbar_opacity_from_settings(snapshot)) * 10,
+            (u16::from(taskbar_opacity_from_settings(snapshot)) * 10).min(1000),
             scale_px(taskbar_blur_px(glass_blur_px_from_settings(snapshot)), 100),
         ),
         (_, false) => (
             NEUTRAL_RGB,
-            u16::from(taskbar_opacity_from_settings(snapshot)) * 10,
+            (u16::from(taskbar_opacity_from_settings(snapshot)) * 10).min(1000),
             scale_px(taskbar_blur_px(glass_blur_px_from_settings(snapshot)), 100),
         ),
     };
