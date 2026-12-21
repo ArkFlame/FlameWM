@@ -1347,9 +1347,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.display_canvas = None;
             return Err("display topology changed; the canvas was reset".into());
         }
-        self.client
+        if let Err(error) = self
+            .client
             .set_display_arrangement(canvas.placements(), monotonic_now_ms())
-            .map_err(control_error)?;
+        {
+            // Rejected: drop the dragged preview so the canvas re-projects the stored layout.
+            self.display_canvas = None;
+            return Err(control_error(error));
+        }
         self.display_canvas = None;
         self.pending_arrangement = Some(canvas.arrangement());
         Ok(())

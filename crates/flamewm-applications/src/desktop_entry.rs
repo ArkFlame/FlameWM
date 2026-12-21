@@ -248,6 +248,9 @@ impl DesktopEntry {
 /// Deepest directory level the desktop-entry scan descends into below an applications root.
 pub(super) const MAX_DESKTOP_SCAN_DEPTH: usize = 8;
 
+/// Most `.desktop` files collected from one applications root; a runaway tree stops here.
+const MAX_DESKTOP_FILES_PER_ROOT: usize = 20_000;
+
 #[cfg(test)]
 fn collect_desktop_files(dir: &Path, files: &mut Vec<PathBuf>) -> FlameResult<()> {
     collect_desktop_tree(dir, files, &mut |_| {})
@@ -281,6 +284,10 @@ fn collect_desktop_files_at(
         }
     };
     for item in entries {
+        if files.len() >= MAX_DESKTOP_FILES_PER_ROOT {
+            eprintln!("skip applications entries past file cap in {}", dir.display());
+            break;
+        }
         let item = match item {
             Ok(item) => item,
             Err(error) => {
@@ -649,6 +656,34 @@ pub(super) fn parse_parsed_desktop_entry(
     }))
 }
 
+/// Decodes the Desktop Entry string escapes (`\s \n \t \r \\`). Unknown escapes keep the backslash.
+fn unescape_string_value(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn build_desktop_entry(
     path: &Path,
     id: DesktopAppId,
@@ -658,7 +693,8 @@ fn build_desktop_entry(
     // dropped at the end of this function, so a clone would keep two heap copies
     // of every field alive during the scan.
     let exec = values.remove("Exec").unwrap_or_default();
-    let argv = tokenize_exec(&exec)?;
+    // Spec order: string escapes (\s \n \t \r \\) are decoded first, then the Exec quoting applies.
+    let argv = tokenize_exec(&unescape_string_value(&exec))?;
     if values
         .get("Name")
         .is_none_or(|value| value.trim().is_empty())
@@ -667,9 +703,9 @@ fn build_desktop_entry(
     }
     let app = DesktopApplication {
         id: id.clone(),
-        name: values.remove("Name").unwrap_or_default(),
-        generic_name: values.remove("GenericName").unwrap_or_default(),
-        comment: values.remove("Comment").unwrap_or_default(),
+        name: unescape_string_value(&values.remove("Name").unwrap_or_default()),
+        generic_name: unescape_string_value(&values.remove("GenericName").unwrap_or_default()),
+        comment: unescape_string_value(&values.remove("Comment").unwrap_or_default()),
         startup_wm_class: values.remove("StartupWMClass").unwrap_or_default(),
         argv,
         keywords: list_value(values.get("Keywords")),
@@ -1116,6 +1152,20 @@ mod bom_tests {
         let group = desktop_entry_group(text);
         assert_eq!(group.get("Name"), Some(&"Bom App"));
         assert_eq!(group.get("Exec"), Some(&"bom"));
+    }
+
+    #[test]
+    fn string_escapes_are_decoded_before_exec_quoting() {
+        assert_eq!(
+            unescape_string_value(r"a\sb\nc\td\\e\qf\"),
+            "a b\nc\td\\e\\qf\\"
+        );
+        let text = "[Desktop Entry]\nType=Application\nName=Esc\\sApp\nExec=sh\\s-c\\s\"echo\\\\\\\\x\"\n";
+        let entry = DesktopEntry::from_text(Path::new("/x.desktop"), text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.application.name, "Esc App");
+        assert_eq!(entry.application.argv, vec!["sh", "-c", "echo\\x"]);
     }
 }
 
