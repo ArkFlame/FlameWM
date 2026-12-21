@@ -1625,10 +1625,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         order.get(absolute).copied()
     }
 
-    pub(crate) fn output_page_index(&self, slot: usize) -> Option<usize> {
-        self.output_page_index_in(&self.ordered_output_indices(), slot)
-    }
-
     /// [`Self::output_page_slot`] for a caller that already has the visual order, so a loop over
     /// slots sorts once instead of once per slot.
     pub(crate) fn output_page_slot_in(
