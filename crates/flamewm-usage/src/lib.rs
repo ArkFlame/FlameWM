@@ -165,11 +165,12 @@ fn codex_window(lane: &Value) -> Option<UsageWindow> {
 /// Reset text for the card: `resets in 2h 5m`, `resets in 3d 4h`, `resets now`, or `None` when unknown.
 #[must_use]
 pub fn reset_countdown(now: i64, resets_at: Option<i64>) -> Option<String> {
-    let remaining = resets_at? - now;
+    // Saturating: `resets_at` is provider JSON; i64::MIN must not overflow (debug panic).
+    let remaining = resets_at?.saturating_sub(now);
     if remaining <= 0 {
         return Some("resets now".to_owned());
     }
-    let minutes = (remaining + 59) / 60;
+    let minutes = remaining.saturating_add(59) / 60;
     let (days, hours, mins) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
     Some(match (days, hours) {
         (0, 0) => format!("resets in {mins}m"),
