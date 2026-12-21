@@ -383,6 +383,8 @@ impl TaskContent {
             self.rows.retain(|id, _| live.contains(id));
         }
         let mut rows_changed = false;
+        // Rows pulled for recompute; one recomputed identically is not a change.
+        let mut dropped: Vec<Rc<TaskRow>> = Vec::new();
         for entry in &snapshot.panels.tasks {
             let window = match entry.kind {
                 TaskEntryKind::PinnedSlot { window } => window,
@@ -400,7 +402,9 @@ impl TaskContent {
                     }
                 });
             if applications_changed || filter_changed || !same_entry || !window_unchanged {
-                rows_changed |= self.rows.remove(&entry.id).is_some();
+                if let Some(old) = self.rows.remove(&entry.id) {
+                    dropped.push(old);
+                }
                 changed.tasks.push(entry.clone());
             }
         }
@@ -426,10 +430,14 @@ impl TaskContent {
                     },
                     id: state.id,
                 };
+                if !dropped.iter().any(|old| **old == row) {
+                    rows_changed = true;
+                }
                 self.rows.insert(row.id.clone(), Rc::new(row));
-                rows_changed = true;
             }
         }
+        // A dropped row that was not recomputed (left this output or workspace) is a change.
+        rows_changed |= dropped.iter().any(|old| !self.rows.contains_key(&old.id));
         if entries_changed {
             self.entries.clone_from(&snapshot.panels.tasks);
             // Bound `resolved` by live task app ids: a closed window's entry
@@ -526,6 +534,7 @@ struct TaskLayout {
     loader_generation: Option<u64>,
 }
 
+#[derive(PartialEq)]
 struct TaskRow {
     id: TaskEntryId,
     label: String,
