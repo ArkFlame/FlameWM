@@ -129,7 +129,14 @@ pub(crate) fn handle_menu_action(
                     match std::thread::Builder::new()
                         .name("flamewm-convert".to_owned())
                         .spawn(move || {
-                            let outcome = convert_file(&path, &format);
+                            // A panic must still publish an outcome, or the preview waits forever unreported.
+                            let outcome = flamewm_session_core::diagnostics::guard(
+                                "desktop-convert",
+                                move || convert_file(&path, &format),
+                            )
+                            .unwrap_or_else(|record| {
+                                Err(format!("conversion panicked: {}", record.cause))
+                            });
                             *worker_result
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
