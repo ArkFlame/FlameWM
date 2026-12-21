@@ -39,7 +39,13 @@ impl App {
                 }
                 _ => {
                     if let (Some(rename), Some(text)) = (self.rename.as_mut(), text) {
-                        rename.text.push_str(text);
+                        // Same bound as the find query: a tab title longer than this is never useful, and an IME
+                        // commit can carry a whole string in one event.
+                        let room = FIND_QUERY_MAX_CHARS.saturating_sub(rename.text.chars().count());
+                        match text.char_indices().nth(room) {
+                            Some((end, _)) => rename.text.push_str(&text[..end]),
+                            None => rename.text.push_str(text),
+                        }
                     }
                 }
             }
