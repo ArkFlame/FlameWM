@@ -490,3 +490,12 @@ fn an_alt_screen_switch_dirties_every_row() {
     let (all, _) = take_dirty(&mut screen);
     assert!(all, "leaving the alternate screen restores every row");
 }
+
+#[test]
+fn delete_lines_at_top_of_full_screen_does_not_capture_scrollback() {
+    let mut screen = Screen::new(4, 3, 100);
+    feed(&mut screen, b"1\r\n2\r\n3");
+    feed(&mut screen, b"\x1b[1;1H\x1b[M");
+    assert_eq!(screen.scrollback_len(), 0);
+    assert_eq!(text(&screen, 0), "2");
+}

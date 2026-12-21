@@ -472,6 +472,10 @@ impl Screen {
                         }
                     } else {
                         self.row = self.row.saturating_sub(shift);
+                        // The DECSC cursor sits on the same primary line, so it moves up with the content.
+                        if let Some(saved) = self.saved.as_mut() {
+                            saved.row = saved.row.saturating_sub(shift);
+                        }
                     }
                 }
             }
@@ -499,6 +503,9 @@ impl Screen {
                     let count = pulled.len();
                     self.primary.splice(0..0, pulled);
                     self.row += count;
+                    if let Some(saved) = self.saved.as_mut() {
+                        saved.row += count;
+                    }
                 }
                 while self.primary.len() < rows {
                     self.primary.push(blank_line(cols, Color::Default));
@@ -538,9 +545,15 @@ impl Screen {
     }
 
     fn scroll_up(&mut self, count: usize) {
+        let capture = self.full_region() && !self.alt_active;
+        self.scroll_up_region(count, capture);
+    }
+
+    /// Rotates the scroll region up. `capture` sends the departing top lines to scrollback; IL/DL pass `false`
+    /// because deleting lines at row 0 of a full-height screen discards them, it does not scroll them off.
+    fn scroll_up_region(&mut self, count: usize, capture: bool) {
         self.bump();
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
-        let capture = self.full_region() && !self.alt_active;
         let blank = self.blank();
         let moved = count.min(bottom - top + 1);
         // Rotate the region and blank the row that wrapped to the bottom in place: no per-line row allocation.
@@ -631,7 +644,7 @@ impl Screen {
         if down {
             self.scroll_down(count);
         } else {
-            self.scroll_up(count);
+            self.scroll_up_region(count, false);
         }
         self.scroll_top = saved_top;
         self.col = 0;
@@ -733,6 +746,10 @@ impl Screen {
             }
             if line[col].attrs & attr::WIDE != 0 && col + 1 < cols {
                 line[col + 1] = Cell::blank(line[col + 1].bg);
+            }
+            // A wide glyph whose lead sits on the second cell of this write loses that lead, so its spacer is cut off.
+            if width == 2 && line[col + 1].attrs & attr::WIDE != 0 && col + 2 < cols {
+                line[col + 2] = Cell::blank(line[col + 2].bg);
             }
             line[col] = cell;
             if width == 2 {
