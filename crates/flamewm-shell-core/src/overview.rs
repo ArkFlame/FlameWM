@@ -11,24 +11,30 @@ use flamewm_api::workspace::{WORKSPACE_ROWS, grid_position, workspace_columns};
 /// column and row so the grid never overflows `area`.
 #[must_use]
 pub fn thumbnail_rects(count: usize, area: Rect, gap: i32) -> Vec<Rect> {
-    let columns = workspace_columns(count) as i32;
-    let rows = WORKSPACE_ROWS as i32;
-    let gap = gap.max(0);
-    let cell_width = ((area.width - gap * (columns - 1)) / columns).max(0);
-    let cell_height = ((area.height - gap * (rows - 1)) / rows).max(0);
+    // Intermediate math runs in i64 so a huge `gap` or `area` cannot overflow; cell positions
+    // saturate to the i32 range instead of wrapping or panicking.
+    let columns = i64::from(workspace_columns(count) as i32);
+    let rows = i64::from(WORKSPACE_ROWS as i32);
+    let gap = i64::from(gap.max(0));
+    let cell_width = ((i64::from(area.width) - gap * (columns - 1)) / columns).max(0);
+    let cell_height = ((i64::from(area.height) - gap * (rows - 1)) / rows).max(0);
     (0..count)
         .filter_map(|index| grid_position(index, count))
         .map(|position| {
-            let column = position.column as i32;
-            let row = position.row as i32;
+            let column = position.column as i64;
+            let row = position.row as i64;
             Rect::new(
-                area.x + column * (cell_width + gap),
-                area.y + row * (cell_height + gap),
-                cell_width,
-                cell_height,
+                saturate_i32(i64::from(area.x) + column * (cell_width + gap)),
+                saturate_i32(i64::from(area.y) + row * (cell_height + gap)),
+                saturate_i32(cell_width),
+                saturate_i32(cell_height),
             )
         })
         .collect()
+}
+
+fn saturate_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 #[cfg(test)]
@@ -74,6 +80,13 @@ mod tests {
             assert!(cell.x + cell.width <= area.x + area.width);
             assert!(cell.y + cell.height <= area.y + area.height);
         }
+    }
+
+    #[test]
+    fn huge_gap_and_origin_saturate_instead_of_overflowing() {
+        let cells = thumbnail_rects(4, Rect::new(i32::MAX - 10, 0, 100, 100), i32::MAX);
+        assert_eq!(cells.len(), 4);
+        assert!(cells.iter().all(|cell| cell.width >= 0 && cell.height >= 0));
     }
 
     #[test]

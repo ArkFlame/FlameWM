@@ -43,13 +43,14 @@ pub fn panel_popup_rect(
     let panel_rect = panel.geometry;
     let slot_width = i32::from(metrics.tray_button_width);
     let clock_width = i32::from(metrics.clock_min_width);
+    // Saturating: a hostile slot index or huge panel must not overflow into a debug panic.
+    let slot_offset =
+        clock_width.saturating_add(slot_width.saturating_mul(3_i32.saturating_sub(slot.min(3))));
     let anchor = if panel.edge.is_horizontal() {
-        let right = panel_rect.right();
-        let x = right - clock_width - slot_width * (3 - slot.min(3));
+        let x = panel_rect.right().saturating_sub(slot_offset);
         Rect::new(x, panel_rect.y, slot_width, panel_rect.height)
     } else {
-        let bottom = panel_rect.bottom();
-        let y = bottom - clock_width - slot_width * (3 - slot.min(3));
+        let y = panel_rect.bottom().saturating_sub(slot_offset);
         Rect::new(panel_rect.x, y, panel_rect.width, slot_width)
     };
     let direction = match panel.edge {
