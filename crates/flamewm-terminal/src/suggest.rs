@@ -817,24 +817,35 @@ impl LineInput {
         None
     }
 
+    /// Clamps an offset to the text and down to the nearest character boundary, so it never panics.
+    fn boundary(&self, at: usize) -> usize {
+        let mut at = at.min(self.text.len());
+        while !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
     /// Moves the cursor one character left, staying on a character boundary.
     fn left(&mut self) {
-        self.cursor = self.text[..self.cursor]
-            .chars()
+        let end = self.boundary(self.cursor);
+        self.cursor = self.text[..end]
+            .char_indices()
             .next_back()
-            .map_or(self.cursor, |c| self.cursor - c.len_utf8());
+            .map_or(0, |(i, _)| i);
     }
 
     /// Moves the cursor one character right, staying on a character boundary.
     fn right(&mut self) {
-        self.cursor = self.text[self.cursor..]
+        let start = self.boundary(self.cursor);
+        self.cursor = self.text[start..]
             .chars()
             .next()
-            .map_or(self.cursor, |c| self.cursor + c.len_utf8());
+            .map_or(start, |c| start + c.len_utf8());
     }
 
     fn backspace(&mut self) {
-        if self.cursor > 0 {
+        if self.boundary(self.cursor) > 0 {
             self.left();
             self.text.remove(self.cursor);
         } else {
@@ -885,6 +896,39 @@ mod tests {
             ctrl: true,
             ..Mods::default()
         }
+    }
+
+    #[test]
+    fn cursor_moves_by_whole_multibyte_characters() {
+        let mut line = LineInput::default();
+        type_text(&mut line, "é日a"); // 2 + 3 + 1 bytes
+        assert_eq!(line.cursor, 6);
+        line.key("left", Mods::default(), None);
+        assert_eq!(line.cursor, 5);
+        line.key("left", Mods::default(), None);
+        assert_eq!(line.cursor, 2);
+        line.key("left", Mods::default(), None);
+        assert_eq!(line.cursor, 0);
+        line.key("left", Mods::default(), None);
+        assert_eq!(line.cursor, 0);
+        line.key("right", Mods::default(), None);
+        assert_eq!(line.cursor, 2);
+        line.key("right", Mods::default(), None);
+        assert_eq!(line.cursor, 5);
+        // Offsets inside a character or past the end are clamped, not panicking.
+        line.cursor = 3;
+        line.key("left", Mods::default(), None);
+        assert_eq!(line.cursor, 0);
+        line.cursor = 4;
+        line.key("right", Mods::default(), None);
+        assert_eq!(line.cursor, 5);
+        line.cursor = 99;
+        line.key("right", Mods::default(), None);
+        assert_eq!(line.cursor, 6);
+        line.cursor = 99;
+        line.key("left", Mods::default(), None);
+        assert_eq!(line.cursor, 5);
+        assert_eq!(line.text(), "é日a");
     }
 
     fn type_text(line: &mut LineInput, text: &str) {
