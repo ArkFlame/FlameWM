@@ -71,7 +71,9 @@ pub fn fire_idle_timer(state: &mut State) -> TimeoutAction {
         state.idle_timer = None;
         return TimeoutAction::Drop;
     };
-    let inhibited = state.output_power.idle_inhibited();
+    // Liveness, not the cached level: a dead inhibitor leaves the level stale until the next publish,
+    // and a stale `inhibited` would drop this timer with nothing left to re-arm it.
+    let inhibited = state.sync_idle_inhibition_liveness();
     match idle_step(state.idle_last_input.elapsed(), after, inhibited) {
         // Input arrived after this timer was armed: keep the same source for the rest of the period.
         IdleStep::Wait(rest) => TimeoutAction::ToDuration(rest),

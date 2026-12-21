@@ -238,6 +238,21 @@ impl State {
     }
 }
 
+impl State {
+    /// Prunes inhibitors whose surface died and returns whether a live one remains. Unlike
+    /// `publish_idle_inhibition` it never touches the idle timer, so the idle-off timer can call it
+    /// from its own callback: a client killed mid-inhibit must not leave a stale level that makes
+    /// the timer drop and never blank the outputs.
+    pub(crate) fn sync_idle_inhibition_liveness(&mut self) -> bool {
+        let any = self.compat.idle_inhibitors.is_inhibited(Weak::is_alive);
+        if any != self.output_power.idle_inhibited() {
+            self.output_power.set_idle_inhibited(any);
+            crate::idle_notify::set_inhibited(self, any);
+        }
+        any
+    }
+}
+
 impl IdleInhibitHandler for State {
     fn inhibit(&mut self, surface: WlSurface) {
         let set = &mut self.compat.idle_inhibitors;
