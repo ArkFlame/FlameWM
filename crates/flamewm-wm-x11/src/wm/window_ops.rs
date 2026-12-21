@@ -415,19 +415,21 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Applies the minimize end state. A frame still mapped here gets exactly one counted unmap.
     pub(super) fn commit_minimize(&mut self, client: Window) -> Result<(), ReplyError> {
-        {
+        let unmapped_here = {
             let Some(state) = self.clients.get_mut(&client) else {
                 return Ok(());
             };
             if state.minimized {
                 return Ok(());
             }
-            if state.frame_map.is_mapped() {
+            let unmapped_here = state.frame_map.is_mapped();
+            if unmapped_here {
                 self.conn.unmap_window(state.frame)?;
                 set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
             state.minimized = true;
-        }
+            unmapped_here
+        };
         // `minimized` is the last successfully published state: publish reads it to emit
         // `_NET_WM_STATE_HIDDEN`, but any failure below rolls it back (and restores the
         // active window) so the early return in `minimize` cannot strand the client
@@ -446,7 +448,18 @@ impl<C: Connection> Wm<'_, C> {
                 }
             });
         if let Err(error) = published {
-            if let Some(state) = self.clients.get_mut(&client) {
+            // Rolling back `minimized` must also re-map a frame this call unmapped, or the
+            // client would be visible-state-less with `minimized == false`. If the re-map
+            // fails, keep `minimized` set so the state still matches the unmapped frame.
+            let mut restored = true;
+            let frame = self.clients.get(&client).map(|state| state.frame);
+            if let Some(frame) = frame.filter(|_| unmapped_here) {
+                restored = self.conn.map_window(frame).is_ok();
+                if restored && let Some(state) = self.clients.get_mut(&client) {
+                    set_frame_mapped(state, true, FrameMapReason::MapRequested);
+                }
+            }
+            if restored && let Some(state) = self.clients.get_mut(&client) {
                 state.minimized = false;
             }
             if was_active {
@@ -594,10 +607,13 @@ impl<C: Connection> Wm<'_, C> {
                 }
             })
             .and_then(|()| {
-                let _ = self.conn.configure_window(
+                // Logged, not propagated: a stacking miss must not roll back a completed restore.
+                if let Err(error) = self.conn.configure_window(
                     frame,
                     &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                );
+                ) {
+                    eprintln!("flamewm: restore stacking configure failed for {client}: {error}");
+                }
                 self.raise_docks_above_normal(client, frame)
             })
             .and_then(|()| self.publish_client_list());
