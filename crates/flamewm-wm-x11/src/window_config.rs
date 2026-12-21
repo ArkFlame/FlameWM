@@ -112,7 +112,11 @@ impl WindowConfig {
         let Some(dir) = self.dir.as_deref() else {
             return;
         };
-        if let Err(error) = write_atomic(&dir.join(GEOMETRY_FILE), &self.geometry.serialize()) {
+        // Temp file plus rename, so a crash never leaves a half-written memory file.
+        if let Err(error) = flamewm_api::safe_config::atomic_write_text(
+            &dir.join(GEOMETRY_FILE),
+            &self.geometry.serialize(),
+        ) {
             eprintln!("flamewm: {GEOMETRY_FILE} not saved: {error}");
         }
     }
@@ -134,11 +138,6 @@ fn from_rect(rect: Rect) -> flamewm_api::Rect {
         i32::try_from(rect.width).unwrap_or(i32::MAX),
         i32::try_from(rect.height).unwrap_or(i32::MAX),
     )
-}
-
-/// Temp file plus rename, so a crash never leaves a half-written memory file.
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    flamewm_api::safe_config::atomic_write_text(path, text)
 }
 
 /// Registers an inotify watch on the config directory. Only changes to the rules file reload it,

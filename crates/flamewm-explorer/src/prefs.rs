@@ -146,11 +146,7 @@ pub fn load(dir: &Path) -> Prefs {
 pub fn save(dir: &Path, prefs: &Prefs) -> io::Result<()> {
     quarantine_before_save(&prefs_path(dir), |_| true)?;
     let recent = load_recent(dir);
-    write_atomic(dir, &render_with_recent(prefs, &recent))
-}
-
-fn write_atomic(dir: &Path, text: &str) -> io::Result<()> {
-    atomic_write_text(&prefs_path(dir), text)
+    atomic_write_text(&prefs_path(dir), &render_with_recent(prefs, &recent))
 }
 
 #[cfg(test)]

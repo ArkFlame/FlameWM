@@ -384,12 +384,6 @@ fn shell_history_lines(path: &Path) -> String {
     out
 }
 
-/// Replaces `path` with `body` through the canonical atomic-write owner (0600 temp, `sync_all`,
-/// rename, best-effort parent fsync).
-fn atomic_write(path: &Path, body: &str) -> io::Result<()> {
-    flamewm_api::safe_config::atomic_write_text(path, body)
-}
-
 /// Appends one store line under an exclusive lock and returns the store size after the write, so the caller needs
 /// no second look at the path. If a compaction replaced the file while waiting for the lock, the write retries on
 /// the new file.
@@ -418,7 +412,7 @@ fn compact(path: &Path) -> io::Result<()> {
     flock(file.as_fd(), FlockOperation::LockExclusive)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    atomic_write(path, &compact_lines(&String::from_utf8_lossy(&bytes)))
+    flamewm_api::safe_config::atomic_write_text(path, &compact_lines(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Rewrites the store without lines that the filter now rejects (entries stored before a rule existed, or by
@@ -560,7 +554,7 @@ impl History {
                         .map(|seed| shell_history_lines(seed))
                         .collect::<String>(),
                 );
-                let _ = atomic_write(path, &body);
+                let _ = flamewm_api::safe_config::atomic_write_text(path, &body);
             }
         }
         let writer = path.clone().map(StoreWriter::spawn);
