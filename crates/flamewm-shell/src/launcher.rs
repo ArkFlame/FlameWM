@@ -40,45 +40,12 @@ pub fn launcher_icon_device_px(scale: f32) -> u32 {
 /// Separator the typed-key payload uses between modifiers, key name and character.
 const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
 
-/// Durably replace the recents file in the `Recents` on-disk format: write the
-/// `.tmp` sibling, sync it, rename over the target, then sync the parent
-/// directory so the rename itself survives power loss. The single saver worker
-/// owns the `.tmp` name, so no concurrent writer can race it.
+/// Durably replace the recents file in the `Recents` on-disk format. Delegates to
+/// [`crate::recents::Recents::save`], the one atomic writer (unique sibling temp, synced before
+/// rename, parent synced after), so the launcher and the recents store never diverge: a fixed
+/// `.tmp` name here could be followed through a planted symlink or interleave with another writer.
 fn save_recents_durably(stored: &crate::recents::Recents, path: &Path) -> std::io::Result<()> {
-    let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        std::fs::create_dir_all(parent)?;
-    }
-    let result = (|| {
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&temporary)?;
-            for id in stored.items.iter().take(RECENT_LIMIT) {
-                if id.is_empty() {
-                    continue;
-                }
-                std::io::Write::write_all(&mut file, crate::recents::escape_id(id).as_bytes())?;
-                std::io::Write::write_all(&mut file, b"\n")?;
-            }
-            std::io::Write::flush(&mut file)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temporary, path)?;
-        let directory = parent.unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(directory)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    stored.save(path)
 }
 
 /// Single saver for the one launcher-recents file. A thread per launch raced on

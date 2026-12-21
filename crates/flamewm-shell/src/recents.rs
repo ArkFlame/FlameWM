@@ -1,7 +1,7 @@
 //! Small persistent store for most-recently-used shell identifiers.
 
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Maximum number of identifiers retained by [`Recents`].
@@ -106,38 +106,16 @@ impl Recents {
     /// for ordinary ids; an older reader still loads them, and a newer
     /// reader leaves unknown escape sequences untouched.
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
-        let path = path.as_ref();
-        let mut temporary = path.as_os_str().to_os_string();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-        if let Some(parent) = parent {
-            fs::create_dir_all(parent)?;
-        }
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&temporary)?;
-            for id in self.items.iter().take(RECENT_LIMIT) {
-                if !id.is_empty() && id.len() <= MAX_RECENT_ID_BYTES {
-                    writeln!(file, "{}", escape_id(id))?;
-                }
+        // Shared atomic writer: a unique `O_EXCL` sibling temp (so two processes saving at once
+        // never interleave into one `.tmp`, and a planted symlink there is never followed).
+        let mut text = String::new();
+        for id in self.items.iter().take(RECENT_LIMIT) {
+            if !id.is_empty() && id.len() <= MAX_RECENT_ID_BYTES {
+                text.push_str(&escape_id(id));
+                text.push('\n');
             }
-            file.flush()?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, path)?;
-            let directory = parent.unwrap_or_else(|| Path::new("."));
-            fs::File::open(directory)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
         }
-        result
+        flamewm_api::safe_config::atomic_write_text(path.as_ref(), &text)
     }
 }
 
