@@ -62,7 +62,12 @@ fn main() -> ExitCode {
         "flamefetch" => {
             return exit_on_error(
                 "flamefetch",
-                flamewm_terminal::fetch::cli_main(std::env::args().skip(1)),
+                // `args()` panics on non-UTF-8 argv (panic=abort); decode lossily instead.
+                flamewm_terminal::fetch::cli_main(
+                    std::env::args_os()
+                        .skip(1)
+                        .map(|arg| arg.to_string_lossy().into_owned()),
+                ),
             );
         }
         "flamewm-task-manager" => {
