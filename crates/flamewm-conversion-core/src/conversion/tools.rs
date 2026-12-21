@@ -619,6 +619,14 @@ mod listing_tests {
     }
 
     #[test]
+    fn operand_prefixes_only_relative_names() {
+        use std::path::Path;
+        assert_eq!(operand(Path::new("-x.zip")), Path::new("./-x.zip"));
+        assert_eq!(operand(Path::new("a/b.zip")), Path::new("./a/b.zip"));
+        assert_eq!(operand(Path::new("/srv/-x.zip")), Path::new("/srv/-x.zip"));
+    }
+
+    #[test]
     fn real_tar_listing_passes() {
         assert!(tar(&["pkg/", "pkg/readme.txt", "pkg/sub/a -> b.txt", "./dot/z"],
             &[TAR_DIR, TAR_FILE, TAR_SPACED, "-rw-rw-r-- linsaftw/linsaftw 1 2026-12-21 04:15 ./dot/z"]).is_ok());
