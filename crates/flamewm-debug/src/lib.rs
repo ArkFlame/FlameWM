@@ -176,7 +176,7 @@ const CAP_MARKER: &str = "CAP reached 1MiB, dropping further lines";
 fn append_line(path: &std::path::Path, text: &str) {
     // O_NOFOLLOW: a symlink planted at the log name is refused instead of written through.
     // Linux O_NOFOLLOW per arch, same table as flamewm_api::safe_config::O_NOFOLLOW.
-    const O_NOFOLLOW: i32 = if !cfg!(target_os = "linux") {
+    const O_NOFOLLOW: i32 = if cfg!(not(target_os = "linux")) {
         0
     } else if cfg!(any(
         target_arch = "arm",
