@@ -50,7 +50,17 @@ pub fn claim(path: &Path, proc_root: &Path, comm: &str) -> Claim {
         let _ = fs::remove_file(path);
         return Claim::Toggled;
     }
-    let _ = fs::write(path, format!("{me}\n"));
+    // Replace whatever sits at the path, then create it exclusively: `fs::write` would follow a
+    // symlink planted at a predictable runtime-dir name and truncate its target.
+    let _ = fs::remove_file(path);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = file.write_all(format!("{me}\n").as_bytes());
+    }
     Claim::Owned
 }
 
@@ -72,5 +82,19 @@ mod tests {
         assert!(!is_live_program(0, &proc, "x"));
         assert!(!is_live_program(-4, &proc, "x"));
         assert!(!is_live_program(i32::MAX, &proc, "x"));
+    }
+
+    #[test]
+    fn claim_does_not_write_through_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!("single-instance-symlink-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("victim");
+        let lock = dir.join("lock");
+        fs::write(&target, "keep").unwrap();
+        let _ = fs::remove_file(&lock);
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert_eq!(claim(&lock, &dir.join("no-proc"), "x"), Claim::Owned);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
