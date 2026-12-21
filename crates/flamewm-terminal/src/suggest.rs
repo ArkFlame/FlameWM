@@ -413,7 +413,8 @@ fn compact(path: &Path) -> io::Result<()> {
     flock(file.as_fd(), FlockOperation::LockExclusive)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    flamewm_api::safe_config::atomic_write_text(path, &compact_lines(&String::from_utf8_lossy(&bytes)))
+    let body = compact_lines(&String::from_utf8_lossy(&bytes));
+    flamewm_api::safe_config::atomic_write_text(path, &body)
 }
 
 /// Rewrites the store without lines that the filter now rejects (entries stored before a rule existed, or by
