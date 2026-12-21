@@ -118,7 +118,6 @@ fn scroll_fingerprint(document: &RuntimeDocument) -> u64 {
     hash
 }
 
-
 impl X11App {
     /// Intersect the clip stack and apply via XSetClipRectangles on the GC.
     /// Empty stack clears the clip.
@@ -818,11 +817,6 @@ pub(crate) fn surface_clear_pixel(role: X11WindowRole, depth: i32) -> std::os::r
         scene_clear_pixel(depth)
     }
 }
-
-
-
-
-
 
 /// Cached root origin to reuse for a publish, or `None` when a fresh query is required.
 pub(crate) fn root_origin_reuse(

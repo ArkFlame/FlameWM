@@ -1191,7 +1191,6 @@ fn live_extent_or_cached(queried: bool, live: (u32, u32), cached: (i32, i32)) ->
     (w.max(1), h.max(1))
 }
 
-
 /// Interns a static atom name; `0` when the server refuses it.
 fn intern_atom(display: *mut Display, name: &str) -> Atom {
     let name = CString::new(name).expect("static atom contains no NUL");
@@ -1676,15 +1675,6 @@ fn window_event_mask() -> std::ffi::c_long {
         | VISIBILITY_CHANGE_MASK
         | FOCUS_CHANGE_MASK
 }
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod live_extent_tests {

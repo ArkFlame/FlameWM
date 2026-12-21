@@ -20,7 +20,6 @@ mod teardown;
 mod window_state;
 use teardown::*;
 
-
 use dock::*;
 pub use geometry_trace::*;
 pub use present::*;
@@ -202,6 +201,9 @@ fn is_foreign_root_child_change(kind: std::os::raw::c_int, is_own: bool) -> bool
         )
 }
 
+/// Last wallpaper-layout read: `(x, y, width, height)` per output.
+type WallpaperOutputs = Vec<(i32, i32, u32, u32)>;
+
 pub struct SurfaceController {
     display: *mut Display,
     screen: i32,
@@ -234,7 +236,7 @@ pub struct SurfaceController {
     desktop: Option<crate::backdrop::DesktopLayer>,
     /// Last read of the root wallpaper-layout property and when it was read; refreshed at most
     /// once per second so per-tick backdrop requests skip the round trip.
-    wallpaper_outputs_cache: Option<(Instant, Vec<(i32, i32, u32, u32)>)>,
+    wallpaper_outputs_cache: Option<(Instant, WallpaperOutputs)>,
     /// Live desktop-plus-windows composition for translucent surfaces. `None`: not probed yet;
     /// `Some(None)`: unavailable (no picture transform), the desktop-only path is used.
     live_scene: Option<Option<crate::app::live_backdrop::LiveScene>>,

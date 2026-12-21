@@ -165,7 +165,7 @@ pub(crate) fn region_ops(
 /// Converts a region to the X wire clip: intersected with the surface and the i16/u16 range before
 /// the casts. `None` means the intersection is empty.
 pub(crate) fn wire_clip_rect(region: PixelRegion, surface: (u32, u32)) -> Option<XRectangle> {
-    const WIRE_MAX: i64 = i64::from(i16::MAX);
+    const WIRE_MAX: i64 = i16::MAX as i64;
     let x0 = i64::from(region.x).max(0);
     let y0 = i64::from(region.y).max(0);
     let x1 = (i64::from(region.x) + i64::from(region.width))
@@ -303,14 +303,13 @@ impl X11App {
                 RegionOp::SetClip(region) => {
                     // An empty intersection becomes a zero-area clip, so nothing paints under it
                     // and the next commands cannot inherit the previous rect's clip.
-                    let clip = wire_clip_rect(region, (self.width, self.height)).unwrap_or(
-                        XRectangle {
+                    let clip =
+                        wire_clip_rect(region, (self.width, self.height)).unwrap_or(XRectangle {
                             x: 0,
                             y: 0,
                             width: 0,
                             height: 0,
-                        },
-                    );
+                        });
                     let step = match self.xrender.as_mut() {
                         Some(xrender) => unsafe { xrender.set_destination_clip(clip) },
                         None => Err("region paint needs the XRender backend".to_string()),
@@ -482,8 +481,7 @@ mod tests {
         assert_eq!(out(rect(-40, 0, 20, 10)), None);
         assert_eq!(out(rect(40_000, 0, 10, 10)), None);
         assert_eq!(
-            wire_clip_rect(rect(0, 0, u32::MAX, 10), (u32::MAX, 10))
-                .map(|c| (c.x, c.width)),
+            wire_clip_rect(rect(0, 0, u32::MAX, 10), (u32::MAX, 10)).map(|c| (c.x, c.width)),
             Some((0, i16::MAX as u16))
         );
     }

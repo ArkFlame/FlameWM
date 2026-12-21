@@ -412,7 +412,13 @@ mod tests {
             (1, 32_760, 40_000),
         ]);
         assert_eq!(rects.len(), 2);
-        assert_eq!((rects[0].x, rects[0].y, rects[0].width, rects[0].height), (0, 32_767, 5, 1));
-        assert_eq!((rects[1].x, rects[1].y, rects[1].width, rects[1].height), (32_760, 1, 7, 1));
+        assert_eq!(
+            (rects[0].x, rects[0].y, rects[0].width, rects[0].height),
+            (0, 32_767, 5, 1)
+        );
+        assert_eq!(
+            (rects[1].x, rects[1].y, rects[1].width, rects[1].height),
+            (32_760, 1, 7, 1)
+        );
     }
 }

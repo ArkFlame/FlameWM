@@ -191,9 +191,8 @@ impl XftBackend {
                     if row_bytes < total_width as usize || head.data.is_null() {
                         return Err("text shadow A8 image rows are too short".to_string());
                     }
-                    let data = unsafe {
-                        std::slice::from_raw_parts(head.data as *const u8, data_len)
-                    };
+                    let data =
+                        unsafe { std::slice::from_raw_parts(head.data as *const u8, data_len) };
                     Ok(dims
                         .iter()
                         .zip(&bands)
