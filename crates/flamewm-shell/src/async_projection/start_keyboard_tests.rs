@@ -259,7 +259,6 @@ fn start_flyout_labels_and_highlight_hold_under_random_keys() {
 
 /// Count, row list, slot lookup and selectable window must derive from one row set for every
 /// category and query: a count above the rows (or a slot past them) shows as a blank slot.
-/// Written, not run (round 33a build embargo).
 #[test]
 fn start_count_rows_and_slots_agree_across_categories_and_queries() {
     use crate::projection::{
