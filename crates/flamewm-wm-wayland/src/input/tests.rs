@@ -439,7 +439,7 @@ fn double_click_needs_the_same_window_spot_and_time() {
         pointer: (100.0, 50.0),
     };
     assert!(completes_double_click(Some(first), 4, 1_200, 101.0, 51.0));
-    // A touchpad tap drifts past the 4 px drag threshold and still pairs.
+    // A touchpad tap drifts inside the drag threshold and still pairs.
     assert!(completes_double_click(Some(first), 4, 1_200, 106.0, 53.0));
     assert!(
         !completes_double_click(Some(first), 4, 1_600, 100.0, 50.0),
