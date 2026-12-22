@@ -10,12 +10,13 @@ pub(super) struct FocusDelivery {
     pub send_take_focus: bool,
 }
 
-/// `input` is the `WM_HINTS` input flag: `None` when absent or unreadable (ICCCM: absent means
-/// false). A client that listens for `WM_TAKE_FOCUS` (globally active or no-input) gets the
-/// protocol message and no WM `SetInputFocus` unless it declares input; it focuses itself.
+/// `input` is the `WM_HINTS` input flag: `None` when absent or unreadable. An explicit value
+/// decides: Input=False (the No Input model) never gets a WM `SetInputFocus`, and a client that
+/// listens for `WM_TAKE_FOCUS` gets the protocol message instead; it focuses itself. An absent
+/// flag keeps the legacy default: the WM focuses unless the client listens for `WM_TAKE_FOCUS`.
 pub(super) fn focus_delivery(input: Option<bool>, has_take_focus: bool) -> FocusDelivery {
     FocusDelivery {
-        set_input_focus: input == Some(true) || !has_take_focus,
+        set_input_focus: input.unwrap_or(!has_take_focus),
         send_take_focus: has_take_focus,
     }
 }
@@ -106,6 +107,22 @@ mod tests {
             FocusDelivery {
                 set_input_focus: true,
                 send_take_focus: false
+            }
+        );
+        // No Input model (Input=False, no WM_TAKE_FOCUS): the WM must not assign focus.
+        assert_eq!(
+            focus_delivery(Some(false), false),
+            FocusDelivery {
+                set_input_focus: false,
+                send_take_focus: false
+            }
+        );
+        // Absent flag with WM_TAKE_FOCUS: the client focuses itself on the protocol message.
+        assert_eq!(
+            focus_delivery(None, true),
+            FocusDelivery {
+                set_input_focus: false,
+                send_take_focus: true
             }
         );
     }

@@ -123,12 +123,8 @@ impl<C: Connection> Wm<'_, C> {
     /// both obey the same protocol policy.
     fn focus_delivery_for(&self, client: Window) -> Result<take_focus::FocusDelivery, ReplyError> {
         let has_take_focus = self.supports_protocol(client, self.atoms.wm_take_focus)?;
-        Ok(take_focus::focus_delivery(
-            has_take_focus
-                .then(|| self.read_input_hint(client))
-                .flatten(),
-            has_take_focus,
-        ))
+        // The input flag matters without WM_TAKE_FOCUS too: Input=False is the No Input model.
+        Ok(take_focus::focus_delivery(self.read_input_hint(client), has_take_focus))
     }
 
     pub(super) fn focus_with_stacking(
