@@ -219,6 +219,8 @@ fn runs_for_line(
         let bold = cell.attrs & attr::BOLD != 0;
         let bg_drawn = bg_visible(bg, palette);
         if let Some(rects) = glyph_rects(ch, fg, bg) {
+            // The fill is a plain space: it may join the previous run only if that run carries no marks.
+            let may_merge = !prev_marked;
             prev_marked = false;
             if bg_drawn.is_some() {
                 push_text(
@@ -233,7 +235,7 @@ fn runs_for_line(
                         bold,
                         marks: &[],
                     },
-                    true,
+                    may_merge,
                 );
             }
             if !extend_bands(&mut runs[..n], col, &rects) {

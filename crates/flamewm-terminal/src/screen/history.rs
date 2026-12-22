@@ -188,6 +188,15 @@ impl History {
         }
     }
 
+    /// The cells of a plain line, for remapping combining marks. Only plain lines can hold marks: `pack_in` keeps
+    /// any line that carries one in this form.
+    pub(super) fn plain_cells_mut(&mut self) -> Option<&mut [Cell]> {
+        match self {
+            Self::Plain(line) => Some(line.as_mut_slice()),
+            _ => None,
+        }
+    }
+
     /// Exact bytes this retained line charges to scrollback RAM, by stored form. Shares `packed_cost` with `pack`
     /// so what admission compares is what the account reports, and the byte budget evicts what this counts.
     pub(super) fn charged_bytes(&self) -> usize {

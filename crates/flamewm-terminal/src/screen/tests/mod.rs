@@ -565,3 +565,35 @@ fn east_asian_wide_and_zero_width_widths_follow_the_tables() {
     assert_eq!(char_width('\u{200b}'), 0);
     assert_eq!(char_width('\u{ad}'), 1);
 }
+
+#[test]
+fn ed3_keeps_visible_marks_and_remaps_them() {
+    let mut screen = Screen::new(10, 2, 100);
+    feed(&mut screen, "a\u{301}\r\nb\u{302}\r\nc\u{303}".as_bytes());
+    assert_eq!(screen.scrollback_len(), 1);
+    feed(&mut screen, b"\x1b[3J");
+    assert_eq!(screen.scrollback_len(), 0);
+    assert_eq!(screen.combining_marks(&screen.line(0)[0]), ['\u{302}'].as_slice());
+    assert_eq!(screen.combining_marks(&screen.line(1)[0]), ['\u{303}'].as_slice());
+}
+
+#[test]
+fn mark_table_reclaims_entries_of_dropped_lines() {
+    // Every line carries its own three-mark sequence, and the scrollback keeps only a few lines. Without reclaiming
+    // the entries of dropped lines the table would fill after 65536 sequences and drop the newest mark.
+    let sequence = |i: usize| -> [char; 3] {
+        let mark = |n: usize| char::from_u32(0x300 + (n % 112) as u32).expect("combining range");
+        [mark(i), mark(i / 112), mark(i / (112 * 112))]
+    };
+    let mut screen = Screen::new(4, 1, 8);
+    for i in 0..70_000 {
+        let mut line = String::from("e");
+        line.extend(sequence(i));
+        line.push_str("\r\n");
+        feed(&mut screen, line.as_bytes());
+    }
+    let mut last = String::from("e");
+    last.extend(sequence(70_000));
+    feed(&mut screen, last.as_bytes());
+    assert_eq!(screen.combining_marks(&screen.line(0)[0]), sequence(70_000).as_slice());
+}

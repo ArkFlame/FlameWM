@@ -2,13 +2,14 @@
 //! the replies the host owes the child (DSR, DA). Input arrives through the `Perform` trait from `parser`.
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::parser::Perform;
 
 mod cell;
 mod charset;
 mod history;
+mod marks;
 mod modes;
 mod sgr;
 
@@ -17,6 +18,7 @@ use self::cell::{blank_line, history_len};
 pub use self::charset::char_width;
 use self::charset::{dec_graphics, is_combining};
 use self::history::History;
+use self::marks::MarkTable;
 pub use self::modes::{CursorShape, MouseMode};
 use self::sgr::extended_color;
 
@@ -105,11 +107,8 @@ pub struct Screen {
     rep_budget: usize,
     /// Bumped by every change to cell content, scroll, resize or scrollback. Kept across `ESC c`, so it only grows.
     generation: u64,
-    /// Combining sequences a cell's `mark` indexes. Entry 0 is the empty sequence, so a zeroed `mark` means none.
-    /// Reset with the scrollback (`ESC c`), so no retained line outlives the entries it names.
-    marks: Vec<Vec<char>>,
-    /// Interns `marks`: one index per distinct sequence, so repeated combining text costs no new entries.
-    mark_index: HashMap<Vec<char>, u16>,
+    /// Combining sequences the cells' `mark` indexes name. Reset by `ESC c`; otherwise reclaimed by `rebuild_marks`.
+    marks: MarkTable,
 }
 
 /// Most zero-width scalars one cell keeps. Further marks are dropped, which bounds what a Zalgo-style line can cost.
@@ -167,8 +166,7 @@ impl Screen {
             last_char: None,
             rep_budget: REP_BATCH_BUDGET,
             generation: 0,
-            marks: vec![Vec::new()],
-            mark_index: HashMap::new(),
+            marks: MarkTable::default(),
         }
     }
 
@@ -302,7 +300,26 @@ impl Screen {
         self.scrollback_bytes = 0;
         // Erasing the saved lines renumbers every absolute line, as ED 3 and a capped drop do; the counter must say so.
         self.scrollback_drops = self.scrollback_drops.saturating_add(1);
+        // The erased lines can no longer name a mark, so the grids alone decide which entries survive.
+        self.rebuild_marks();
         self.mark_all();
+    }
+
+    /// Reclaims mark-table entries that no line still names. Walks every cell that may carry a mark: both grids and
+    /// the plain scrollback lines (packed lines never hold one).
+    fn rebuild_marks(&mut self) {
+        let cells = self
+            .primary
+            .iter_mut()
+            .chain(self.alt.iter_mut())
+            .flatten()
+            .chain(
+                self.scrollback
+                    .iter_mut()
+                    .filter_map(History::plain_cells_mut)
+                    .flatten(),
+            );
+        self.marks.rebuild(cells);
     }
 
     /// How many lines a capped scrollback has dropped from its front. Absolute line indices move down by the
@@ -699,24 +716,10 @@ impl Screen {
         }
     }
 
-    /// Zero-width scalars attached to `cell`, in order. Empty for an ordinary cell, which never reads the table.
+    /// Zero-width scalars attached to `cell`, in order. Empty for an ordinary cell (`mark` 0).
     #[must_use]
     pub fn combining_marks(&self, cell: &Cell) -> &[char] {
-        match self.marks.get(usize::from(cell.mark)) {
-            Some(marks) => marks.as_slice(),
-            None => &[],
-        }
-    }
-
-    /// Index of an interned mark sequence, or `None` once the table is full (the mark is then dropped).
-    fn intern_marks(&mut self, seq: Vec<char>) -> Option<u16> {
-        if let Some(&index) = self.mark_index.get(&seq) {
-            return Some(index);
-        }
-        let index = u16::try_from(self.marks.len()).ok()?;
-        self.mark_index.insert(seq.clone(), index);
-        self.marks.push(seq);
-        Some(index)
+        self.marks.get(cell.mark)
     }
 
     /// Attaches a combining scalar to the cell it modifies: the cell before the cursor, or the last cell of a line
@@ -734,12 +737,16 @@ impl Screen {
         if self.grid()[row][base].attrs & attr::SPACER != 0 && base > 0 {
             base -= 1;
         }
+        // A full table is reclaimed before the base's index is read: a rebuild renumbers every index.
+        if self.marks.wants_rebuild() {
+            self.rebuild_marks();
+        }
         let mut seq = self.combining_marks(&self.grid()[row][base]).to_vec();
         if seq.len() >= MAX_MARKS_PER_CELL {
             return;
         }
         seq.push(mark);
-        let Some(index) = self.intern_marks(seq) else {
+        let Some(index) = self.marks.intern(seq) else {
             return;
         };
         self.row_mut(row)[base].mark = index;
@@ -1194,19 +1201,8 @@ impl Perform for Screen {
                     self.erase_cells(row, 0, col + 1);
                 }
                 2 => self.erase_lines(0, self.rows),
-                3 => {
-                    // An empty scrollback has nothing to renumber, so only the visible erase below damages rows.
-                    if !self.scrollback.is_empty() {
-                        while let Some(history) = self.scrollback.pop_front() {
-                            self.history_free.reclaim(history);
-                        }
-                        self.scrollback_bytes = 0;
-                        // Erasing the saved lines renumbers every absolute line, exactly like a capped drop.
-                        self.scrollback_drops = self.scrollback_drops.saturating_add(1);
-                        self.mark_all();
-                    }
-                    // ED 3 leaves the visible screen alone (xterm: "Erase Saved Lines"); only ED 2 blanks it.
-                }
+                // ED 3 erases only the saved lines (xterm: "Erase Saved Lines"); the visible screen stays.
+                3 => self.clear_scrollback(),
                 _ => {}
             },
             (None, [], b'K') => match p(0) {

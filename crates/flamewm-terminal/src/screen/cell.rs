@@ -32,6 +32,9 @@ pub struct Cell {
     pub mark: u16,
 }
 
+// The mark index fills the padding after `attrs`, so a cell keeps the 16 bytes it had before marks existed.
+const _: () = assert!(std::mem::size_of::<Cell>() == 16);
+
 impl Cell {
     #[must_use]
     pub const fn blank(bg: Color) -> Self {
