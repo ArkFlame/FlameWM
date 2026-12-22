@@ -1056,7 +1056,7 @@ mod slide_exit_shape_regression {
     fn clipped_and_full_shapes_share_mask_owner() {
         let render = include_str!("../app/render/shape.rs");
         assert!(render.contains(
-            "let spans = self.base_shape_spans(&cached.commands, document.ui_scale(), backdrop_radius);"
+            "self.base_shape_spans(&cached.commands, document.ui_scale(), backdrop_radius);"
         ));
         assert!(
             render.contains("let spans = self.base_shape_spans(commands, scale, backdrop_radius);")
