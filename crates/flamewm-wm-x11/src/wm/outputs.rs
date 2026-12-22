@@ -9,6 +9,29 @@ pub(super) fn with_dock_reserve(work_area: Rect, dock: Option<(ReserveEdge, i32)
     from_core_rect(cut_dock(to_core_rect(work_area), dock))
 }
 
+/// The struts-reduced screen with the Dock reserve cut exactly once. `strut` is the folded
+/// `[left, right, top, bottom]`. The Dock is cut only for the part its own struts do not cover, so
+/// the result is also what `_NET_WORKAREA` publishes.
+pub(super) fn strut_work_area(
+    screen: Rect,
+    strut: [u32; 4],
+    dock: Option<(ReserveEdge, i32)>,
+) -> Rect {
+    let left = strut[0].min(screen.width.saturating_sub(1));
+    let right = strut[1].min(screen.width.saturating_sub(left + 1));
+    let top = strut[2].min(screen.height.saturating_sub(1));
+    let bottom = strut[3].min(screen.height.saturating_sub(top + 1));
+    with_dock_reserve(
+        Rect::new(
+            screen.x.saturating_add(i32::try_from(left).unwrap_or(i32::MAX)),
+            screen.y.saturating_add(i32::try_from(top).unwrap_or(i32::MAX)),
+            screen.width.saturating_sub(left + right).max(1),
+            screen.height.saturating_sub(top + bottom).max(1),
+        ),
+        dock_reserve_uncovered_by_struts(strut.map(i64::from), dock),
+    )
+}
+
 #[cfg(test)]
 mod dock_reserve_vector_tests {
     use super::*;
@@ -304,23 +327,7 @@ impl<C: Connection> Wm<'_, C> {
         if strut == [0; 4] {
             strut[3] = u32::from(self.config.panel_reserve);
         }
-        let left = strut[0].min(self.screen_rect.width.saturating_sub(1));
-        let right = strut[1].min(self.screen_rect.width.saturating_sub(left + 1));
-        let top = strut[2].min(self.screen_rect.height.saturating_sub(1));
-        let bottom = strut[3].min(self.screen_rect.height.saturating_sub(top + 1));
-        let work = with_dock_reserve(
-            Rect::new(
-                self.screen_rect
-                    .x
-                    .saturating_add(i32::try_from(left).unwrap_or(i32::MAX)),
-                self.screen_rect
-                    .y
-                    .saturating_add(i32::try_from(top).unwrap_or(i32::MAX)),
-                self.screen_rect.width.saturating_sub(left + right).max(1),
-                self.screen_rect.height.saturating_sub(top + bottom).max(1),
-            ),
-            dock_reserve_uncovered_by_struts(strut.map(i64::from), dock),
-        );
+        let work = strut_work_area(self.screen_rect, strut, dock);
         self.work_area_cache
             .set(Some((self.screen_rect, dock, work)));
         work
@@ -493,5 +500,25 @@ mod dock_work_area_tests {
             with_dock_reserve(output(), dock_reserve_uncovered_by_struts(strut, dock)),
             output()
         );
+    }
+
+    #[test]
+    fn published_workarea_cuts_a_strut_covered_dock_once() {
+        // Bottom Dock at 72 px publishes its own 72 px bottom strut.
+        let dock = Some((ReserveEdge::Bottom, 72));
+        assert_eq!(
+            strut_work_area(output(), [0, 0, 0, 72], dock),
+            Rect::new(0, 0, 1280, 728)
+        );
+    }
+
+    #[test]
+    fn published_workarea_cuts_an_uncovered_dock_once() {
+        let dock = Some((ReserveEdge::Bottom, 72));
+        assert_eq!(
+            strut_work_area(output(), [0; 4], dock),
+            Rect::new(0, 0, 1280, 728)
+        );
+        assert_eq!(strut_work_area(output(), [0; 4], None), output());
     }
 }
