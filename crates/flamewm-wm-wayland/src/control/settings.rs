@@ -38,9 +38,14 @@ pub(super) fn show_content_while_dragging(
 }
 
 /// `focusFollowsMouse`: pointer entry focuses the window under the pointer. Off by default, as on
-/// X11 `live_settings`; only an explicit `true` turns it on.
+/// X11 `live_settings`; only an explicit `true` turns it on. It is a `windows` group member, so it
+/// reads as off while `windowsCustom` is off, the same as the startup read through `effective()`.
 pub(super) fn focus_follows_mouse(snapshot: &flamewm_api::settings::SettingsSnapshot) -> bool {
-    flamewm_api::settings::setting_bool(snapshot, "focusFollowsMouse", false)
+    use flamewm_api::settings::SettingValue;
+    matches!(
+        flamewm_api::settings_groups::effective_value(snapshot, "focusFollowsMouse"),
+        Some(SettingValue::Boolean(true))
+    )
 }
 
 /// `snapPreviewEnabled`: the snap-zone ring while a move targets a zone. On by default, as on X11
@@ -260,8 +265,10 @@ mod focus_follows_mouse_tests {
     use flamewm_api::settings::{SettingValue, SettingsSnapshot};
     use std::collections::BTreeMap;
 
-    fn snapshot(value: Option<SettingValue>) -> SettingsSnapshot {
+    /// A snapshot with the `windows` switch set to `group_on` and `focusFollowsMouse` as given.
+    fn snapshot(group_on: bool, value: Option<SettingValue>) -> SettingsSnapshot {
         let mut values = BTreeMap::new();
+        values.insert("windowsCustom".to_owned(), SettingValue::Boolean(group_on));
         if let Some(value) = value {
             values.insert("focusFollowsMouse".to_owned(), value);
         }
@@ -273,21 +280,37 @@ mod focus_follows_mouse_tests {
 
     #[test]
     fn off_by_default_and_only_true_turns_it_on() {
-        assert!(!super::focus_follows_mouse(&snapshot(None)));
-        assert!(!super::focus_follows_mouse(&snapshot(Some(
-            SettingValue::Boolean(false)
-        ))));
-        assert!(super::focus_follows_mouse(&snapshot(Some(
-            SettingValue::Boolean(true)
-        ))));
+        assert!(!super::focus_follows_mouse(&snapshot(true, None)));
+        assert!(!super::focus_follows_mouse(&snapshot(
+            true,
+            Some(SettingValue::Boolean(false))
+        )));
+        assert!(!super::focus_follows_mouse(&snapshot(
+            true,
+            Some(SettingValue::Text("true".into()))
+        )));
+        assert!(super::focus_follows_mouse(&snapshot(
+            true,
+            Some(SettingValue::Boolean(true))
+        )));
+    }
+
+    #[test]
+    fn a_stored_true_counts_only_while_the_windows_switch_is_on() {
+        // Startup resolves group members through `ProductSettings::effective`; live must agree.
+        assert!(!super::focus_follows_mouse(&snapshot(
+            false,
+            Some(SettingValue::Boolean(true))
+        )));
     }
 
     #[test]
     fn a_later_snapshot_flips_the_live_value() {
         // The mirror re-reads this on every settings generation: off then on must flip, not stick.
-        let off = super::focus_follows_mouse(&snapshot(Some(SettingValue::Boolean(false))));
-        let on = super::focus_follows_mouse(&snapshot(Some(SettingValue::Boolean(true))));
-        let off_again = super::focus_follows_mouse(&snapshot(Some(SettingValue::Boolean(false))));
+        let off = super::focus_follows_mouse(&snapshot(true, Some(SettingValue::Boolean(false))));
+        let on = super::focus_follows_mouse(&snapshot(true, Some(SettingValue::Boolean(true))));
+        let off_again =
+            super::focus_follows_mouse(&snapshot(true, Some(SettingValue::Boolean(false))));
         assert!(!off && on && !off_again);
     }
 }
