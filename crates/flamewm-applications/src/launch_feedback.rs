@@ -159,8 +159,7 @@ impl Sequences {
         if message.kind == MessageKind::Change && !self.active.contains_key(&id) {
             // Change messages are partial updates: fold each one into the pending set so an
             // earlier field survives a later change. The merge window starts at the first change.
-            if self.pending_changes.contains_key(&id)
-                || self.pending_changes.len() < MAX_SEQUENCES
+            if self.pending_changes.contains_key(&id) || self.pending_changes.len() < MAX_SEQUENCES
             {
                 let (_, pending) = self
                     .pending_changes
@@ -520,8 +519,14 @@ mod tests {
         let now = Instant::now();
         let mut model = Sequences::default();
         model.accept(parse_message("change: ID=abc ICON=preloaded").unwrap(), now);
-        model.accept(parse_message("change: ID=abc WMCLASS=dolphin").unwrap(), now);
-        model.accept(parse_message("new: ID=abc NAME=Example SCREEN=0").unwrap(), now);
+        model.accept(
+            parse_message("change: ID=abc WMCLASS=dolphin").unwrap(),
+            now,
+        );
+        model.accept(
+            parse_message("new: ID=abc NAME=Example SCREEN=0").unwrap(),
+            now,
+        );
         let sequence = model.visible().unwrap();
         assert_eq!(sequence.icon, "preloaded");
         assert_eq!(sequence.wm_class, "dolphin");
