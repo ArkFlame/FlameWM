@@ -2418,12 +2418,14 @@ impl XwmHandler for State {
         {
             return;
         }
-        if window.set_mapped(true).is_err()
-            && let Some(props) = self.props.as_ref()
-        {
-            // The X server refused the map; let a later request retry instead of latching a
-            // window that never entered the model.
-            props.note_lifecycle(xid, SurfaceLifecycleEvent::Remove);
+        if window.set_mapped(true).is_err() {
+            // The X server refused the map: the window never enters the model, and the lifecycle
+            // returns to New so a later map request is handled afresh. Entering the model anyway
+            // leaves a ghost that the New-state unmap/destroy early return can never remove.
+            if let Some(props) = self.props.as_ref() {
+                props.note_lifecycle(xid, SurfaceLifecycleEvent::Remove);
+            }
+            return;
         }
         // One batch serves both the route (kind) and the managed map's own facts and titles.
         let properties = self.props.as_ref().map(|props| props.map_properties(xid));
