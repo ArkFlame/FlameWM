@@ -1049,6 +1049,11 @@ impl<C: Connection> Wm<'_, C> {
         if restore_to_root {
             let _ = self.conn.grab_server();
             let _ = self.conn.change_save_set(SetMode::DELETE, window);
+            // The click-to-focus sync grab from `manage` outlives this record on a window that
+            // stays alive. Release it before the window leaves the WM; a later unmanaged map
+            // (popup, dock) would otherwise freeze the pointer on its first press, since nothing
+            // replays it.
+            let _ = self.conn.ungrab_button(ButtonIndex::ANY, window, ModMask::ANY);
             let _ = self.conn.reparent_window(
                 window,
                 self.screen().root,
