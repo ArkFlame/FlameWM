@@ -32,6 +32,12 @@ pub(super) fn release_routes_to_session(
     }
 }
 
+/// Whether a Meta+button press may start a move. One pointer grab serves one session: while one
+/// runs, a second press must not overwrite `session_button`, which decides which release ends it.
+pub(super) fn meta_move_may_start(session_active: bool) -> bool {
+    !session_active
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_enter(&mut self, event: EnterNotifyEvent) -> Result<(), ReplyError> {
         let source = resolve_frame_event_source(&self.registry, event.event, event.child);
@@ -205,6 +211,9 @@ impl<C: Connection> Wm<'_, C> {
             // leave the pointer frozen. Then use the exact same move
             // controller and pointer capture as title dragging.
             self.conn.allow_events(Allow::ASYNC_POINTER, event.time)?;
+            if !meta_move_may_start(self.session_client().is_some()) {
+                return Ok(());
+            }
             self.session_button = event.detail;
             self.focus(client)?;
             let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
@@ -695,6 +704,12 @@ mod tests {
         // No session: only the primary button routes.
         assert!(release_routes_to_session(false, 3, 1));
         assert!(!release_routes_to_session(false, 3, 3));
+    }
+
+    #[test]
+    fn meta_move_waits_for_a_running_session() {
+        assert!(meta_move_may_start(false));
+        assert!(!meta_move_may_start(true));
     }
 
     #[test]
