@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flamewm_api::shell::single_quote;
 use flamewm_explorer::dndext::{ExtractError, ExtractReport, spawn_ark_extract};
@@ -26,6 +26,8 @@ pub const MAX_DROP_PATH_BYTES: usize = 4096;
 pub const MAX_DROP_TEXT_BYTES: usize = 32 * 1024;
 /// Most finished ARK drop folders kept at once; the oldest is removed first.
 pub const MAX_ARK_DROP_DIRS: usize = 8;
+/// Longest exit waits for cancelled extractions to clear their staging folders before removal.
+const ARK_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// A finished ARK extraction: what happened. The folder is known to the caller that started it.
 pub type ArkDropDone = Result<ExtractReport, ExtractError>;
@@ -208,12 +210,19 @@ impl App {
         changed
     }
 
-    /// Removes this session's drop folders on exit: running extractions are cancelled first, then every
-    /// pending and kept folder is removed.
+    /// Removes this session's drop folders on exit: running extractions are cancelled first and given a
+    /// short wait to clear their staging folders, then every pending and kept folder is removed.
     pub fn remove_ark_drop_dirs(&mut self) {
-        for pending in self.ark_drops.drain(..) {
-            pending.cancel.cancel();
-            let _ = std::fs::remove_dir_all(pending.dir);
+        let pending: Vec<PendingArkDrop> = self.ark_drops.drain(..).collect();
+        for job in &pending {
+            job.cancel.cancel();
+        }
+        let deadline = Instant::now() + ARK_EXIT_WAIT;
+        for job in pending {
+            // The worker reports only after its staging folder is gone, so the wait keeps the removal
+            // below from racing an in-flight commit.
+            let _ = job.done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let _ = std::fs::remove_dir_all(job.dir);
         }
         for dir in self.ark_dirs.drain(..) {
             let _ = std::fs::remove_dir_all(dir);
