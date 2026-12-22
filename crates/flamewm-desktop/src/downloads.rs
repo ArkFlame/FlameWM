@@ -168,13 +168,28 @@ struct PendingMove {
     result: mpsc::Receiver<io::Result<()>>,
 }
 
-/// Pings the reactor when a move worker ends, including by panic, so its result is applied on the
-/// next turn instead of being polled for.
-struct WakeOnDrop(Ping);
+/// Worker side of a copy move. The result is always sent before the reactor is pinged, so a woken
+/// turn never finds the ping without the result. Dropping it on unwind reports the lost worker first.
+struct MoveWorker {
+    result: Option<mpsc::Sender<io::Result<()>>>,
+    ping: Ping,
+}
 
-impl Drop for WakeOnDrop {
+impl MoveWorker {
+    fn finish(mut self, outcome: io::Result<()>) {
+        if let Some(result) = self.result.take() {
+            // A dropped receiver (organizer disabled) makes this send fail; that is harmless.
+            let _ = result.send(outcome);
+        }
+    }
+}
+
+impl Drop for MoveWorker {
     fn drop(&mut self) {
-        self.0.ping();
+        if let Some(result) = self.result.take() {
+            let _ = result.send(Err(io::Error::other("move worker panicked")));
+        }
+        self.ping.ping();
     }
 }
 
@@ -192,10 +207,12 @@ fn spawn_move(
     std::thread::Builder::new()
         .name("flamewm-downloads-move".to_owned())
         .spawn(move || {
-            let _wake = WakeOnDrop(ping);
+            let worker = MoveWorker {
+                result: Some(sender),
+                ping,
+            };
             let outcome = move_into_category(&dir, &name, category).map(|_| ());
-            // A dropped receiver (organizer disabled) makes this send fail; that is harmless.
-            let _ = sender.send(outcome);
+            worker.finish(outcome);
         })?;
     Ok(PendingMove {
         name: pending_name,

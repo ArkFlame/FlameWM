@@ -760,4 +760,27 @@ mod tests {
         assert_eq!(moved, root.join("Multimedia/p.png"));
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn move_without_copy_moves_on_one_device_and_never_overwrites() {
+        let root = unique_test_root("downloads-without-copy");
+        fs::create_dir_all(root.join("Documents")).unwrap();
+        fs::write(root.join("a.pdf"), b"doc").unwrap();
+        assert_eq!(
+            move_into_category_without_copy(&root, "a.pdf", Category::Documents).unwrap(),
+            Placement::Moved(root.join("Documents/a.pdf"))
+        );
+        assert_eq!(fs::read(root.join("Documents/a.pdf")).unwrap(), b"doc");
+        assert!(!root.join("a.pdf").exists());
+
+        fs::write(root.join("b.pdf"), b"new").unwrap();
+        fs::write(root.join("Documents/b.pdf"), b"old").unwrap();
+        assert_eq!(
+            move_into_category_without_copy(&root, "b.pdf", Category::Documents).unwrap(),
+            Placement::Moved(root.join("Documents/b (1).pdf"))
+        );
+        assert_eq!(fs::read(root.join("Documents/b.pdf")).unwrap(), b"old");
+        assert_eq!(fs::read(root.join("Documents/b (1).pdf")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

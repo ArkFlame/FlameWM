@@ -845,6 +845,35 @@ mod tests {
     }
 
     #[test]
+    fn cross_thread_pings_coalesce_into_one_callback() {
+        let mut reactor = Reactor::new().expect("reactor");
+        let callback_count = Arc::new(AtomicUsize::new(0));
+        let callback_count_for_callback = Arc::clone(&callback_count);
+        let ping = reactor
+            .register_ping(move || {
+                callback_count_for_callback.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("register ping");
+
+        let worker_ping = ping.clone();
+        std::thread::spawn(move || {
+            worker_ping.ping();
+            worker_ping.ping();
+        })
+        .join()
+        .expect("worker thread");
+        reactor
+            .dispatch(Some(Duration::ZERO))
+            .expect("dispatch pings");
+        assert_eq!(callback_count.load(Ordering::SeqCst), 1);
+
+        reactor
+            .dispatch(Some(Duration::ZERO))
+            .expect("dispatch idle");
+        assert_eq!(callback_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn wall_clock_delay_aligns_to_second_and_minute_boundaries() {
         assert_eq!(wall_clock_delay_ms(61_234, false), 58_766);
         assert_eq!(wall_clock_delay_ms(1_250, true), 750);
