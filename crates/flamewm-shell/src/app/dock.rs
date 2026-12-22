@@ -319,9 +319,6 @@ struct DockPlacement {
     placed: (i32, i32, u32, u32),
     output: (i32, i32, i32, i32),
     scale: f32,
-    /// Device px of taskbar band between the dock and its screen edge (0 unless the taskbar shares
-    /// the dock's edge). The dock's strut must cover it, see `dock_strut_thickness`.
-    inset: i32,
     auto_hide: bool,
     /// `dock.reserveSpace` and `dock.cornerStyle=squared`, read by the strut and the window clip.
     reserve_space: bool,
@@ -329,17 +326,6 @@ struct DockPlacement {
     /// False when the dock has no entries; it then stays unmapped, reveal included.
     shown: bool,
     model: AutoHide,
-}
-
-/// Strut the Dock publishes: its reserve plus the taskbar band between it and the screen edge.
-/// The WM folds struts per edge with `max`, so a taskbar strut and a Dock strut on the same edge
-/// never add up; the Dock's strut has to include the band itself. Zero stays zero, so an
-/// auto-hidden or unreserved Dock publishes no strut at all.
-fn dock_strut_thickness(reserved: u32, inset: i32) -> u32 {
-    if reserved == 0 {
-        return 0;
-    }
-    reserved.saturating_add(u32::try_from(inset.max(0)).unwrap_or(0))
 }
 
 fn strut_edge(edge: Edge) -> DockEdge {
@@ -944,7 +930,6 @@ impl ShellLoop {
                 placed,
                 output: output_rect,
                 scale,
-                inset,
                 auto_hide: settings.auto_hide,
                 reserve_space: settings.reserve_space,
                 squared: settings.squared_corners,
@@ -1066,7 +1051,6 @@ impl ShellLoop {
             placed,
             output,
             scale,
-            inset,
             auto_hide,
             reserve_space,
             squared,
@@ -1116,10 +1100,9 @@ impl ShellLoop {
         } else {
             frame.bar.h
         };
-        let reserved = dock_strut_thickness(
-            dock::reserve_thickness(reserve_space, auto_hide, bar_css, scale),
-            inset,
-        );
+        // The strut's extent comes from the bar's distance to the screen edge (`apply_dock_strut`),
+        // so the taskbar band between the Dock and the edge is already inside it.
+        let reserved = dock::reserve_thickness(reserve_space, auto_hide, bar_css, scale);
         let corner_radius = dock::dock_corner_radius(bar_css, scale, squared);
         if self.dock_stage.strut != Some((placed, reserved, corner_radius)) {
             let _ = runtime.set_dock_frame(
@@ -1963,38 +1946,6 @@ impl ShellLoop {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod strut_thickness_tests {
-    use super::dock_strut_thickness;
-
-    #[test]
-    fn taskbar_band_is_added_to_a_reserving_dock() {
-        // Dock reserve 58 px above a 44 px taskbar on the same edge: the strut must reach 102 px,
-        // or the WM's per-edge max keeps the work area at 58 px and windows run under the Dock.
-        assert_eq!(dock_strut_thickness(58, 44), 102);
-        assert_eq!(
-            dock_strut_thickness(58, 0),
-            58,
-            "no taskbar on the edge adds nothing"
-        );
-    }
-
-    #[test]
-    fn unreserved_or_auto_hidden_dock_publishes_no_strut() {
-        assert_eq!(
-            dock_strut_thickness(0, 44),
-            0,
-            "a taskbar band is not a Dock reserve"
-        );
-        assert_eq!(dock_strut_thickness(0, 0), 0);
-    }
-
-    #[test]
-    fn negative_inset_never_shrinks_the_reserve() {
-        assert_eq!(dock_strut_thickness(58, -3), 58);
     }
 }
 

@@ -503,6 +503,22 @@ mod dock_strut_tests {
         let s = DockStrut::from_edge_rect(1920, 1080, DockEdge::Top, top.0, top.1, top.2, top.3)
             .unwrap();
         assert_eq!(s.strut4(), [0, 0, 76, 0]);
+        // A bottom Dock window ends 44 px above the screen edge (a taskbar band on the same edge).
+        // Its bar extends from the window's bottom to the screen edge, so the 58 px bar plus the
+        // 44 px band is one 102 px strut, not 58 + 44 added again by the shell.
+        let raised = DockEdge::Bottom.bar_rect(672, 698, 576, 58, 58);
+        assert_eq!(raised, (672, 698, 576, 58));
+        let s = DockStrut::from_edge_rect(
+            1280,
+            800,
+            DockEdge::Bottom,
+            raised.0,
+            raised.1,
+            raised.2,
+            raised.3,
+        )
+        .unwrap();
+        assert_eq!(s.strut4(), [0, 0, 0, 102]);
         // Vertical docks have no label room: the bar is the whole window.
         assert_eq!(
             DockEdge::Left.bar_rect(0, 500, 76, 600, 76),
