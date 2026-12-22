@@ -446,15 +446,26 @@ impl LaunchFeedback {
             runtime.show(surface)?;
             self.visible = true;
         }
-        if moved || icon_ready || !was_visible {
-            // Translucent pixels blend over the desktop behind the badge, as popups do, instead of
-            // over the opaque surface fill (which reads as a black square).
-            let backdrop = runtime.desktop_backdrop((x, y, side, side), 100, 0);
-            runtime.set_surface_backdrop(
-                surface,
-                backdrop.as_deref().map(|words| (words, side, side)),
-            )?;
-            runtime.redraw(surface)?;
+        if moved || icon_ready || !was_visible || runtime.live_backdrop_in_use() {
+            // Blend translucent icon edges over the window actually beneath the badge.
+            // The desktop layer is the fallback when redirected frames are unavailable.
+            let rect = (x, y, side, side);
+            match runtime.live_backdrop(surface, rect, 0).ok().flatten() {
+                Some(flamewm_ui_x11::backdrop::LiveSurfaceFrame::Pixels(words)) => {
+                    runtime.set_surface_backdrop(surface, Some((&words, side, side)))?;
+                }
+                Some(flamewm_ui_x11::backdrop::LiveSurfaceFrame::Unchanged) => {}
+                None => {
+                    let words = runtime.desktop_backdrop(rect, 100, 0);
+                    runtime.set_surface_backdrop(
+                        surface,
+                        words.as_deref().map(|words| (words, side, side)),
+                    )?;
+                }
+            }
+            if moved || icon_ready || !was_visible {
+                runtime.redraw(surface)?;
+            }
         }
         // One wakeup covers everything still in flight: the launch expiry and the pointer
         // poll. A skipped query keeps the original deadline, so unrelated ticks never
@@ -597,28 +608,38 @@ fn downscale_rgba8_box(
     }
     let (sw, sh) = (src_w as usize, src_h as usize);
     let (dw, dh) = (dst_w as usize, dst_h as usize);
-    if src.len() != sw * sh * 4 {
+    if src.len() != sw.checked_mul(sh)?.checked_mul(4)? {
         return None;
     }
-    let mut out = vec![0u8; dw * dh * 4];
+    let mut out = vec![0u8; dw.checked_mul(dh)?.checked_mul(4)?];
     for dy in 0..dh {
-        let y0 = dy * sh / dh;
-        let y1 = ((dy + 1) * sh / dh).max(y0 + 1);
+        // Use integer coverage in destination-grid units. Rounding the source
+        // bounds to whole pixels gives uneven weights at nonintegral ratios.
+        let y_start = dy as u64 * sh as u64;
+        let y_end = (dy + 1) as u64 * sh as u64;
+        let y0 = (y_start / dh as u64) as usize;
+        let y1 = y_end.div_ceil(dh as u64) as usize;
         for dx in 0..dw {
-            let x0 = dx * sw / dw;
-            let x1 = ((dx + 1) * sw / dw).max(x0 + 1);
-            let (mut sum_r, mut sum_g, mut sum_b, mut sum_a) = (0u64, 0u64, 0u64, 0u64);
+            let x_start = dx as u64 * sw as u64;
+            let x_end = (dx + 1) as u64 * sw as u64;
+            let x0 = (x_start / dw as u64) as usize;
+            let x1 = x_end.div_ceil(dw as u64) as usize;
+            let (mut sum_r, mut sum_g, mut sum_b, mut sum_a) = (0u128, 0u128, 0u128, 0u128);
             for y in y0..y1 {
+                let wy = y_end.min((y + 1) as u64 * dh as u64)
+                    - y_start.max(y as u64 * dh as u64);
                 for x in x0..x1 {
+                    let wx = x_end.min((x + 1) as u64 * dw as u64)
+                        - x_start.max(x as u64 * dw as u64);
                     let i = (y * sw + x) * 4;
-                    let a = u64::from(src[i + 3]);
-                    sum_r += u64::from(src[i]) * a;
-                    sum_g += u64::from(src[i + 1]) * a;
-                    sum_b += u64::from(src[i + 2]) * a;
+                    let a = u128::from(src[i + 3]) * u128::from(wx) * u128::from(wy);
+                    sum_r += u128::from(src[i]) * a;
+                    sum_g += u128::from(src[i + 1]) * a;
+                    sum_b += u128::from(src[i + 2]) * a;
                     sum_a += a;
                 }
             }
-            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            let count = sw as u128 * sh as u128;
             let o = (dy * dw + dx) * 4;
             let half = sum_a / 2;
             if let (Some(r), Some(g), Some(b)) = (
@@ -982,6 +1003,26 @@ mod downscale_tests {
         let src = [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
         let out = downscale_rgba8_box(&src, 2, 2, 1, 1).expect("downscale");
         assert_eq!(out, vec![128, 0, 128, 128]);
+    }
+
+    #[test]
+    fn box_downscale_weights_partial_pixels_at_noninteger_ratios() {
+        // Each destination pixel covers one full column and half the middle one.
+        let row = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+        let src = row.repeat(3);
+        let out = downscale_rgba8_box(&src, 3, 3, 2, 2).expect("downscale");
+        assert_eq!(
+            out,
+            [170, 85, 0, 255, 0, 85, 170, 255].repeat(2)
+        );
+    }
+
+    #[test]
+    fn transparent_colours_do_not_tint_partial_pixel_coverage() {
+        let row = [255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255];
+        let src = row.repeat(3);
+        let out = downscale_rgba8_box(&src, 3, 3, 2, 2).expect("downscale");
+        assert_eq!(out, [255, 0, 0, 170, 0, 0, 255, 170].repeat(2));
     }
 
     #[test]
