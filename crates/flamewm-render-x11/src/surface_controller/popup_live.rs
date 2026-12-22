@@ -106,10 +106,10 @@ impl SurfaceController {
             consumed |= scene.classify(event).0;
         }
         let now = Instant::now();
-        for popup in self.popup_live.values_mut() {
+        for (id, popup) in &mut self.popup_live {
             let (handled, relevant) = popup.scene.classify(event);
             consumed |= handled;
-            if relevant {
+            if relevant && self.surfaces.get(id).is_some_and(|surface| surface.popup_backdrop.is_some()) {
                 popup.refresh.invalidate(now);
             }
         }
@@ -130,7 +130,9 @@ impl SurfaceController {
     }
 
     pub(super) fn invalidate_popup_geometry(&mut self, id: SurfaceId) {
-        if let Some(popup) = self.popup_live.get_mut(&id) {
+        if self.surfaces.get(&id).is_some_and(|surface| surface.popup_backdrop.is_some())
+            && let Some(popup) = self.popup_live.get_mut(&id)
+        {
             popup.refresh.invalidate(Instant::now());
         }
     }
