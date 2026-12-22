@@ -1032,7 +1032,8 @@ fn register_workspace_signals(
                     if let Some(line) = settings_sync_failure_line(&ready) {
                         log_limit::emit("desktop.settings_sync", format_args!("{line}"));
                     }
-                    if ready.is_err() {
+                    let dead = ready.is_err() || !client.is_connected();
+                    if dead {
                         // The signal source is gone, so the WM verdict can no longer be refreshed:
                         // drop it and fall back to the window scan, or a latched `Some(true)`
                         // keeps every widget suspended for the rest of the session.
@@ -1043,8 +1044,6 @@ fn register_workspace_signals(
                             let suspends = game_mode_suspends(&state.settings, facts_now);
                             widgets::set_game_mode_flag(&mut state, suspends);
                         }
-                    }
-                    if ready.is_err() || !client.is_connected() {
                         // A dead connection stays readable, so keeping this registration would
                         // wake the desktop reactor on every turn. Stop watching it.
                         return FdAction::Remove;
