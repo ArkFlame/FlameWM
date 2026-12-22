@@ -25,12 +25,14 @@ pub(super) fn resolve_lock_program(
         .map(|dir| dir.join(LOCK_SCREEN_BINARY))
         .into_iter()
         .chain(on_path)
-        .find(|candidate| {
-            candidate
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        .find(|candidate| is_executable_file(candidate))
         .map_or(LockProgram::Loginctl, LockProgram::Screen)
+}
+
+/// A regular file with an execute bit set: what `execvp` needs from a `PATH` entry.
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Delay before a crashed lock screen is respawned.
@@ -368,9 +370,10 @@ pub fn lock_action_available() -> bool {
 fn lock_action_available_with(program: &LockProgram, path_var: Option<&OsStr>) -> bool {
     match program {
         LockProgram::Screen(_) => true,
-        // `Command::new("loginctl")` resolves through `PATH`, so the probe does the same.
+        // `Command::new("loginctl")` resolves through `PATH` and needs an executable there,
+        // so the probe does the same.
         LockProgram::Loginctl => path_var.is_some_and(|path| {
-            std::env::split_paths(path).any(|dir| dir.join("loginctl").is_file())
+            std::env::split_paths(path).any(|dir| is_executable_file(&dir.join("loginctl")))
         }),
     }
 }
@@ -625,16 +628,25 @@ mod lock_resolution_tests {
     }
 
     #[test]
-    fn lock_is_available_with_a_client_or_a_loginctl_on_path() {
+    fn lock_is_available_with_a_client_or_an_executable_loginctl_on_path() {
         let client_only = temp_dir("avail-client");
         let with_loginctl = temp_dir("avail-loginctl");
+        let not_executable = temp_dir("avail-noexec");
         std::fs::write(with_loginctl.join("loginctl"), b"#!/bin/sh\n").expect("write loginctl");
+        std::fs::set_permissions(
+            with_loginctl.join("loginctl"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod loginctl");
+        std::fs::write(not_executable.join("loginctl"), b"#!/bin/sh\n").expect("write loginctl");
         let bare_path = std::env::join_paths([&client_only]).expect("join");
         let loginctl_path = std::env::join_paths([&client_only, &with_loginctl]).expect("join");
+        let noexec_path = std::env::join_paths([&client_only, &not_executable]).expect("join");
         let client = LockProgram::Screen(client_only.join(LOCK_SCREEN_BINARY));
 
         assert!(!lock_action_available_with(&LockProgram::Loginctl, Some(&bare_path)));
         assert!(!lock_action_available_with(&LockProgram::Loginctl, None));
+        assert!(!lock_action_available_with(&LockProgram::Loginctl, Some(&noexec_path)));
         assert!(lock_action_available_with(&LockProgram::Loginctl, Some(&loginctl_path)));
         assert!(lock_action_available_with(&client, Some(&bare_path)));
         assert!(lock_action_available_with(&client, None));
