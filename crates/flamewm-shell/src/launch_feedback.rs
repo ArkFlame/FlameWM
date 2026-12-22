@@ -630,8 +630,8 @@ fn downscale_rgba8_box(
             for y in y0..y1 {
                 let wy = y_end.min((y + 1) as u64 * dh as u64) - y_start.max(y as u64 * dh as u64);
                 for x in x0..x1 {
-                    let wx = x_end.min((x + 1) as u64 * dw as u64)
-                        - x_start.max(x as u64 * dw as u64);
+                    let wx =
+                        x_end.min((x + 1) as u64 * dw as u64) - x_start.max(x as u64 * dw as u64);
                     let i = (y * sw + x) * 4;
                     let a = u128::from(src[i + 3]) * u128::from(wx) * u128::from(wy);
                     sum_r += u128::from(src[i]) * a;
