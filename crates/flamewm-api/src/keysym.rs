@@ -1,7 +1,9 @@
-//! Unicode for the legacy Cyrillic (`0x680..=0x6ff`) and Greek (`0x7a1..=0x7f9`) keysyms. The
-//! tables are the ones Xlib's `KeySymToUcs4` uses for the same keysyms, copied from `libX11`
-//! (`src/xlibi18n/imKStoUCS.c`, X.Org MIT-style license). A zero entry is a keysym with no
-//! character.
+//! The characters X keysyms type when no input method supplies the text. The X11 render backend
+//! and the X11 lock share it, so the same key types the same character in both.
+//!
+//! The legacy Cyrillic (`0x680..=0x6ff`) and Greek (`0x7a1..=0x7f9`) tables are the ones Xlib's
+//! `KeySymToUcs4` uses, copied from `libX11` (`src/xlibi18n/imKStoUCS.c`, X.Org MIT-style license).
+//! A zero entry is a keysym with no character.
 
 /// Cyrillic keysyms; index = keysym - 0x680.
 #[rustfmt::skip]
@@ -43,7 +45,8 @@ const GREEK_KEYSYMS: [u16; 0x59] = [
 
 /// The character of a legacy Cyrillic or Greek keysym, or `None` for any other keysym and for a
 /// keysym the tables leave empty.
-pub(super) fn legacy_keysym_char(symbol: u64) -> Option<char> {
+#[must_use]
+pub fn legacy_keysym_char(symbol: u64) -> Option<char> {
     let (table, base): (&[u16], u64) = match symbol {
         0x680..=0x6ff => (&CYRILLIC_KEYSYMS[..], 0x680),
         0x7a1..=0x7f9 => (&GREEK_KEYSYMS[..], 0x7a1),
@@ -51,4 +54,43 @@ pub(super) fn legacy_keysym_char(symbol: u64) -> Option<char> {
     };
     let unicode = *table.get(usize::try_from(symbol - base).ok()?)?;
     char::from_u32(u32::from(unicode)).filter(|_| unicode != 0)
+}
+
+/// The character a keysym types on its own: Latin-1, the Euro sign, the legacy Cyrillic and Greek
+/// tables, and direct Unicode keysyms (`0x0100_0000 | code point`), which keymaps use for Latin
+/// Extended, Greek, Cyrillic and most other layouts. `None` for keysyms with no character here,
+/// such as dead keys and Compose, which type only through an input method.
+#[must_use]
+pub fn keysym_char(symbol: u64) -> Option<char> {
+    match symbol {
+        0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol as u32),
+        // The Euro sign has a legacy keysym of its own.
+        0x20ac => Some('\u{20ac}'),
+        0x680..=0x6ff | 0x7a1..=0x7f9 => legacy_keysym_char(symbol),
+        0x0100_0100..=0x0110_ffff => char::from_u32(symbol as u32 - 0x0100_0000),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keysym_char;
+
+    #[test]
+    fn legacy_cyrillic_and_greek_keysyms_have_their_characters() {
+        // Cyrillic_a (0x6c1, U+0430) and Greek_alpha (0x7e1, U+03B1).
+        assert_eq!(keysym_char(0x6c1), Some('\u{430}'));
+        assert_eq!(keysym_char(0x7e1), Some('\u{3b1}'));
+        // Empty slots and the ends of each range type nothing.
+        assert_eq!(keysym_char(0x6a0), None);
+        assert_eq!(keysym_char(0x7e0), None);
+        assert_eq!(keysym_char(0x7fa), None);
+    }
+
+    #[test]
+    fn dead_keys_type_nothing_and_euro_types() {
+        assert_eq!(keysym_char(0xfe51), None);
+        assert_eq!(keysym_char(0x20ac), Some('\u{20ac}'));
+        assert_eq!(keysym_char(0x0100_0430), Some('\u{430}'));
+    }
 }

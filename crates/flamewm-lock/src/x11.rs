@@ -7,6 +7,8 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flamewm_api::keysym::keysym_char;
+
 use crate::state::Key;
 
 const CURRENT_TIME: c_ulong = 0;
@@ -51,11 +53,8 @@ const KEYSYM_LINEFEED: c_ulong = 0xff0a;
 const KEYSYM_RETURN: c_ulong = 0xff0d;
 const KEYSYM_ESCAPE: c_ulong = 0xff1b;
 const KEYSYM_KP_ENTER: c_ulong = 0xff8d;
-const KEYSYM_A: c_ulong = 0x61;
-const KEYSYM_Z: c_ulong = 0x7a;
 const KEYSYM_F1: c_ulong = 0xffbe;
 const KEYSYM_F4: c_ulong = 0xffc1;
-const KEYSYM_UNICODE_BASE: c_ulong = 0x0100_0000;
 const KEYSYM_KP_SPACE: c_ulong = 0xff80;
 const KEYSYM_KP_MULTIPLY: c_ulong = 0xffaa;
 const KEYSYM_KP_ADD: c_ulong = 0xffab;
@@ -633,7 +632,9 @@ pub fn retry_until(timeout: Duration, mut attempt: impl FnMut() -> bool) -> bool
 /// characters as the Wayland keymap path. Shift and Caps Lock together cancel out for letters.
 #[must_use]
 fn uses_upper_group(base: c_ulong, shift: bool, caps: bool) -> bool {
-    let letter = (KEYSYM_A..=KEYSYM_Z).contains(&base);
+    // Letters of every script (Latin, Cyrillic, Greek) shift under Caps Lock, as xkb's ALPHABETIC
+    // type does.
+    let letter = keysym_char(u64::from(base)).is_some_and(char::is_alphabetic);
     shift != (letter && caps)
 }
 
@@ -692,11 +693,7 @@ unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
         KEYSYM_BACKSPACE => Some(Key::Backspace),
         KEYSYM_ESCAPE => Some(Key::Escape),
         KEYSYM_F1..=KEYSYM_F4 => Some(Key::Function((keysym - KEYSYM_F1) as u8 + 1)),
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym as u32).map(Key::Char),
-        KEYSYM_UNICODE_BASE..=0x0110_ffff => {
-            char::from_u32((keysym - KEYSYM_UNICODE_BASE) as u32).map(Key::Char)
-        }
-        _ => None,
+        _ => keysym_char(u64::from(keysym)).map(Key::Char),
     }
 }
 
@@ -706,7 +703,7 @@ mod tests {
 
     #[test]
     fn caps_lock_shifts_letters_only_and_cancels_with_shift() {
-        let a = KEYSYM_A;
+        let a: c_ulong = 0x61;
         let one = 0x31;
         assert!(!uses_upper_group(a, false, false));
         assert!(uses_upper_group(a, true, false));
@@ -714,6 +711,9 @@ mod tests {
         assert!(!uses_upper_group(a, true, true));
         assert!(uses_upper_group(one, true, false));
         assert!(!uses_upper_group(one, false, true));
+        // Cyrillic_a (0x6c1) is a letter too: Caps Lock types its capital.
+        assert!(uses_upper_group(0x6c1, false, true));
+        assert!(!uses_upper_group(0x6c1, false, false));
     }
 
     #[test]
@@ -728,7 +728,7 @@ mod tests {
         // KP_Enter is handled by the named-key arm, and navigation keys are not characters.
         assert_eq!(keypad_char(KEYSYM_KP_ENTER), None);
         assert_eq!(keypad_char(0xff9c), None, "KP_End (level 0) types nothing");
-        assert_eq!(keypad_char(KEYSYM_A), None);
+        assert_eq!(keypad_char(0x61), None);
     }
 
     #[derive(Default)]

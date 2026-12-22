@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong};
 
+use flamewm_api::keysym::{keysym_char, legacy_keysym_char};
+
 use super::input::{apply_wheel_scroll, wheel_node_target};
 use super::xdnd::SELECTION_NOTIFY;
 use super::*;
@@ -35,7 +37,6 @@ pub(crate) fn reactor_wait_timeout(
 }
 
 mod event_loop;
-mod legacy_keysyms;
 mod window;
 
 #[cfg(test)]
@@ -68,7 +69,7 @@ fn keyboard_text(symbol: u64, input_text: Option<&str>) -> Option<String> {
 fn printable_text(symbol: u64, input_text: Option<&str>) -> Option<String> {
     match input_text.filter(|text| !text.is_empty() && !text.chars().any(char::is_control)) {
         Some(text) => Some(text.to_string()),
-        None => printable_key_char(symbol).map(String::from),
+        None => keysym_char(symbol).map(String::from),
     }
 }
 
@@ -148,35 +149,17 @@ fn canonical_key_name(symbol: u64) -> Cow<'static, str> {
         0xffbe..=0xffc9 => Cow::Owned(format!("F{}", symbol - 0xffbd)),
         // Legacy Cyrillic and Greek keysyms keep their hex name: shortcut capture resolves names
         // through `keysym_for_name`, which cannot map a non-ASCII character back to its keysym.
-        _ if legacy_keysyms::legacy_keysym_char(symbol).is_some() => {
-            Cow::Owned(format!("Keysym(0x{symbol:x})"))
-        }
-        _ => match printable_key_char(symbol) {
+        _ if legacy_keysym_char(symbol).is_some() => Cow::Owned(format!("Keysym(0x{symbol:x})")),
+        _ => match keysym_char(symbol) {
             Some(key) => Cow::Owned(key.to_string()),
             None => Cow::Owned(format!("Keysym(0x{symbol:x})")),
         },
     }
 }
 
-fn printable_key_char(symbol: u64) -> Option<char> {
-    match symbol {
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol as u32),
-        // The Euro sign has a legacy keysym of its own.
-        0x20ac => Some('\u{20ac}'),
-        // Legacy Cyrillic and Greek keysyms, mapped through the Xlib tables.
-        0x680..=0x6ff | 0x7a1..=0x7f9 => legacy_keysyms::legacy_keysym_char(symbol),
-        // Direct Unicode keysyms (`0x0100_0000 | code point`), as keymaps for Latin Extended, Greek,
-        // Cyrillic and most other layouts report them. This is the fallback when the input method
-        // gives no text. Dead keys and Compose keysyms have no character here, so they type nothing
-        // unless the input method supplies the text.
-        0x0100_0100..=0x0110_ffff => char::from_u32(symbol as u32 - 0x0100_0000),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 fn printable_key_text(symbol: u64) -> Option<String> {
-    printable_key_char(symbol).map(|key| key.to_string())
+    keysym_char(symbol).map(|key| key.to_string())
 }
 
 /// Reusable buffers for ActionEvent strings. A buffer is moved into the event

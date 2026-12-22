@@ -22,6 +22,7 @@ pub mod geometry;
 pub mod graphics;
 pub mod ids;
 pub mod input;
+pub mod keysym;
 pub mod motion;
 pub mod panels;
 pub mod paths;
