@@ -10,7 +10,7 @@ use super::ShellSurfaces;
 const CARD_NODE_ID: &str = "polkit";
 
 impl ShellSurfaces {
-    /// Measures, places and maps the card on the primary output. No-op while it is open.
+    /// Measures, places and maps the card on the active output. No-op while it is open.
     pub fn open_polkit(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         if self.polkit_open {
             return Ok(());

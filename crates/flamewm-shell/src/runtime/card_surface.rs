@@ -1,6 +1,7 @@
 //! Placement shared by the authentication and pairing cards. Shell-owned and placed like the
-//! Launcher on the primary output, at a fixed 420 logical px width and its content height. No
-//! pointer grab: an outside click must not dismiss a prompt an agent is waiting on.
+//! Launcher on the active output (the output that owns the current popup transaction, else the
+//! primary), at a fixed 420 logical px width and its content height. No pointer grab: an outside
+//! click must not dismiss a prompt an agent is waiting on.
 
 use flamewm_api::OutputId;
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
@@ -13,7 +14,7 @@ use crate::popup_controller;
 const CARD_WIDTH: f32 = 420.0;
 
 impl ShellSurfaces {
-    /// Measures `surface` at its root `node_id`, maps it on the primary output and takes X focus.
+    /// Measures `surface` at its root `node_id`, maps it on the active output and takes X focus.
     /// Returns the output it opened on. The caller tracks its own open flag.
     pub(super) fn map_card(
         &self,
@@ -21,12 +22,14 @@ impl ShellSurfaces {
         surface: SurfaceHandle,
         node_id: &str,
     ) -> Result<OutputId, String> {
-        let Some(record) = self.panels.first() else {
+        if self.panels.is_empty() {
             return Err(format!("no panel for the {node_id} card"));
-        };
-        let work_area = record.placement.work_area;
-        let output = record.placement.output.id.clone();
-        let scale = panel_ui_scale(record.placement.output.shell_scale_percent);
+        }
+        // Selected output's record, else the primary at index 0 (`panels` is non-empty here).
+        let placement = self.placement();
+        let work_area = placement.work_area;
+        let output = placement.output.id.clone();
+        let scale = panel_ui_scale(placement.output.shell_scale_percent);
         runtime
             .apply_output_scale(surface, scale)
             .map_err(ui_error)?;
