@@ -270,11 +270,7 @@ impl<C: Connection> Wm<'_, C> {
             match self.sessions.get(&client_id).map(|session| session.session) {
                 Some(InteractionSession::ControlPress(session)) => (
                     true,
-                    session.fires_on(
-                        self.registry
-                            .lookup_by_xid(source)
-                            .map_or(FrameRegion::Client, |target| target.region),
-                    ),
+                    session.fires_on(pointer_hit_region(self.registry.lookup_by_xid(source))),
                 ),
                 _ => (false, None),
             };
