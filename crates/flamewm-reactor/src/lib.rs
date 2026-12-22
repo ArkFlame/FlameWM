@@ -17,6 +17,8 @@ use calloop::{EventLoop, Mode, PostAction, Readiness, RegistrationToken};
 /// FD interest flag accepted by the registration methods. Re-exported through this facade so
 /// callers need no direct `calloop` dependency (`.vendor/smithay-master/src/reexports.rs:5`).
 pub use calloop::Interest;
+/// Thread-safe wake for the reactor. Re-exported so callers need no direct `calloop` dependency.
+pub use calloop::ping::Ping;
 
 pub mod pidfd;
 
@@ -385,6 +387,21 @@ impl Reactor {
                 TimeoutAction::ToInstant(next_repeat_deadline(anchor, delay, Instant::now()))
             })
             .map_err(Into::into)
+    }
+
+    /// Cross-thread wake: [`Ping::ping`] may be called from any thread, and the reactor then runs
+    /// `callback` on its own thread during a later dispatch. Pings that arrive before that dispatch
+    /// coalesce into one callback, and an idle reactor stays parked (no timer, no polling).
+    pub fn register_ping<C>(&mut self, mut callback: C) -> calloop::Result<Ping>
+    where
+        C: FnMut() + 'static,
+    {
+        let (ping, source) = calloop::ping::make_ping().map_err(calloop::Error::IoError)?;
+        self.event_loop
+            .handle()
+            .insert_source(source, move |(), (), ()| callback())
+            .map_err(|calloop::InsertError { error, .. }| error)?;
+        Ok(ping)
     }
 }
 

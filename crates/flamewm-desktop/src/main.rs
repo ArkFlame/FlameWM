@@ -1260,6 +1260,15 @@ fn register_downloads(
         state.downloads.attach_wake(wake.clone());
         state.downloads.take_source()
     };
+    // Copy moves run on a worker and ping the reactor when they end. The turn itself does the work:
+    // the flush calls `tick`, which applies the finished result, so the callback has nothing to do.
+    let move_ping = reactor
+        .register_ping(|| {})
+        .map_err(|error| format!("register downloads move wake: {error}"))?;
+    state_cell
+        .borrow_mut()
+        .downloads
+        .attach_move_ping(move_ping);
     if let Some(source) = downloads_source {
         let downloads_queue = state_cell.borrow().downloads.queue();
         reactor

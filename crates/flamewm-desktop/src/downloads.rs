@@ -13,10 +13,10 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_downloads_core::{
-    MAX_MOVES_PER_TICK, NoticeLatch, STABLE_AFTER, classify, is_candidate_name, load_notice,
-    move_into_category, persist_notice,
+    Category, MAX_MOVES_PER_TICK, NoticeLatch, Placement, STABLE_AFTER, classify, is_candidate_name,
+    load_notice, move_into_category, move_into_category_without_copy, persist_notice,
 };
-use flamewm_reactor::WakeDeadline;
+use flamewm_reactor::{Ping, WakeDeadline};
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask, Watches};
 
 /// One filesystem note: name, finished (close-write or rename-in), gone (delete or rename-out).
@@ -161,6 +161,47 @@ fn spawn_baseline(
     })
 }
 
+/// A move that needs a byte copy, running on its own thread. Only one is in flight at a time.
+struct PendingMove {
+    name: String,
+    result: mpsc::Receiver<io::Result<()>>,
+}
+
+/// Pings the reactor when a move worker ends, including by panic, so its result is applied on the
+/// next turn instead of being polled for.
+struct WakeOnDrop(Ping);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.ping();
+    }
+}
+
+/// Runs a copy-capable move on its own thread, the way `spawn_baseline` reads a directory. The
+/// outcome goes back through the channel and the reactor is pinged to apply it. The thread is never
+/// joined: a copy on a dead mount may never return, and no second copy starts while it runs.
+fn spawn_move(
+    dir: PathBuf,
+    name: String,
+    category: Category,
+    ping: Ping,
+) -> io::Result<PendingMove> {
+    let (sender, result) = mpsc::channel();
+    let pending_name = name.clone();
+    std::thread::Builder::new()
+        .name("flamewm-downloads-move".to_owned())
+        .spawn(move || {
+            let _wake = WakeOnDrop(ping);
+            let outcome = move_into_category(&dir, &name, category).map(|_| ());
+            // A dropped receiver (organizer disabled) makes this send fail; that is harmless.
+            let _ = sender.send(outcome);
+        })?;
+    Ok(PendingMove {
+        name: pending_name,
+        result,
+    })
+}
+
 /// True once a drain turn has handled enough events or run long enough to yield to the loop.
 fn drain_should_yield(handled: usize, elapsed: Duration) -> bool {
     handled >= DRAIN_MAX_EVENTS || elapsed >= DRAIN_BUDGET
@@ -200,6 +241,11 @@ pub struct Organizer {
     next_prune: Option<Instant>,
     /// Last ignored name checked in an in-progress prune pass; `None` starts a fresh pass.
     prune_cursor: Option<String>,
+    /// The copy-capable move running on a worker, if any. Nothing else moves until it is applied.
+    /// Kept across disable and enable: the worker finishes the move it started.
+    moving: Option<PendingMove>,
+    /// Wakes the reactor when a move worker ends. Without it no copy is offloaded.
+    move_ping: Option<Ping>,
 }
 
 impl Organizer {
@@ -226,6 +272,8 @@ impl Organizer {
             outstanding: Arc::new(AtomicUsize::new(0)),
             next_prune: None,
             prune_cursor: None,
+            moving: None,
+            move_ping: None,
         })
     }
 
@@ -242,6 +290,11 @@ impl Organizer {
     /// Private reactor wake slot, so a settle deadline never clobbers another owner's deadline.
     pub fn attach_wake(&mut self, wake: WakeDeadline) {
         self.wake = wake;
+    }
+
+    /// Reactor ping that wakes the turn when a move worker ends.
+    pub fn attach_move_ping(&mut self, ping: Ping) {
+        self.move_ping = Some(ping);
     }
 
     pub fn suspend_wake(&mut self) {
@@ -412,7 +465,17 @@ impl Organizer {
 
     /// Settles candidate files and moves the ones that finished. Called from the desktop turn.
     pub fn tick(&mut self, now: Instant) {
-        if !self.enabled || !self.baseline_ready(now) {
+        if !self.enabled {
+            return;
+        }
+        self.collect_move();
+        if !self.baseline_ready(now) {
+            return;
+        }
+        // One copy at a time. While it runs nothing is stat'ed or moved, and no settle deadline is
+        // armed: the worker's ping wakes the next turn when the copy ends.
+        if self.moving.is_some() {
+            self.disarm();
             return;
         }
         // Idle turns are free: without new notes, run the settle stat only once the armed
@@ -561,24 +624,67 @@ impl Organizer {
         }
 
         for name in due.into_iter().take(MAX_MOVES_PER_TICK) {
+            // Names not reached stay tracked; the finished copy's ping brings them back.
+            if self.moving.is_some() {
+                break;
+            }
             self.tracked.remove(&name);
             let Some(category) = classify(&name) else {
                 continue;
             };
-            match move_into_category(&self.dir, &name, category) {
-                Ok(_) => self.announce_first_move(),
-                Err(error) => {
-                    eprintln!("desktop: downloads organizer left {name} in place: {error}");
-                    // Only a file that is still there is a failed move. One that vanished between the
-                    // stat and the rename must not be ignored, or a file recreated under the same
-                    // name would have its notes dropped at ingest and never be organised.
-                    if fs::symlink_metadata(self.dir.join(&name)).is_ok() {
-                        self.ignored.insert(name);
-                    }
-                }
+            match move_into_category_without_copy(&self.dir, &name, category) {
+                Ok(Placement::Moved(_)) => self.announce_first_move(),
+                Ok(Placement::NeedsCopy) => self.start_copy(name, category),
+                Err(error) => self.leave_in_place(name, &error),
             }
         }
         self.arm(now);
+    }
+
+    /// Hands a move that needs a byte copy to a worker. The reactor never copies: when no worker can
+    /// start, the file stays in place and is ignored, as for any failed move.
+    fn start_copy(&mut self, name: String, category: Category) {
+        let started = match self.move_ping.clone() {
+            Some(ping) => spawn_move(self.dir.clone(), name.clone(), category, ping),
+            None => Err(io::Error::other("move wake is not registered")),
+        };
+        match started {
+            Ok(pending) => self.moving = Some(pending),
+            Err(error) => self.leave_in_place(name, &error),
+        }
+    }
+
+    /// Applies a finished copy move. Never blocks: while the worker runs, the slot stays set.
+    fn collect_move(&mut self) {
+        let Some(pending) = self.moving.as_ref() else {
+            return;
+        };
+        let outcome = match pending.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("move worker ended without a result"))
+            }
+        };
+        let Some(done) = self.moving.take() else {
+            return;
+        };
+        match outcome {
+            Ok(()) => self.announce_first_move(),
+            Err(error) => self.leave_in_place(done.name, &error),
+        }
+    }
+
+    /// A move that failed or could not start leaves its file where it is. The name is ignored until
+    /// the organizer is enabled again, so it is never retried in a loop.
+    fn leave_in_place(&mut self, name: String, error: &io::Error) {
+        eprintln!("desktop: downloads organizer left {name} in place: {error}");
+        // Only a file that is still there is a failed move. One that vanished between the
+        // stat and the rename must not be ignored, or a file recreated under the same
+        // name would have its notes dropped at ingest and never be organised.
+        if fs::symlink_metadata(self.dir.join(&name)).is_ok() {
+            self.ignored.insert(name);
+        }
     }
 
     /// Latches the notice before it is shown so a crash or restart cannot repeat it.
@@ -598,6 +704,11 @@ impl Organizer {
     /// per second of stability for the same stat result. A file already past its deadline arms an
     /// immediate wake, which drains the capped move batch without a timer round trip.
     fn arm(&mut self, now: Instant) {
+        // A running copy pings the turn when it ends; a settle deadline meanwhile would only spin.
+        if self.moving.is_some() {
+            self.disarm();
+            return;
+        }
         let Some(due) = self
             .tracked
             .values()

@@ -307,11 +307,21 @@ pub fn persist_notice(path: &Path, latch: NoticeLatch) -> io::Result<()> {
 
 enum RenameFailure {
     Exists,
-    CrossDevice,
+    /// The rename or link cannot succeed, so the bytes must be copied (cross-device, or a
+    /// filesystem without hard links).
+    NeedsCopy,
     Failed(io::Error),
 }
 
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
+/// Whether a move may fall back to copying bytes. The reactor's attempt refuses, so a large copy
+/// never runs on the UI thread; the worker runs the same move with copies allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    Allowed,
+    Refused,
+}
+
+fn rename_no_replace(from: &Path, to: &Path, mode: CopyMode) -> Result<(), RenameFailure> {
     use rustix::io::Errno;
     match rustix::fs::renameat_with(
         rustix::fs::CWD,
@@ -322,8 +332,8 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
     ) {
         Ok(()) => Ok(()),
         Err(Errno::EXIST) => Err(RenameFailure::Exists),
-        Err(Errno::XDEV) => Err(RenameFailure::CrossDevice),
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => move_by_link(from, to),
+        Err(Errno::XDEV) => Err(RenameFailure::NeedsCopy),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => move_by_link(from, to, mode),
         Err(other) => Err(RenameFailure::Failed(io::Error::from_raw_os_error(
             other.raw_os_error(),
         ))),
@@ -333,15 +343,21 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
 /// No-replace move for filesystems without `RENAME_NOREPLACE`. A hard link is the atomic primitive:
 /// `linkat` fails with `EEXIST` when the target exists, so nothing is replaced. The source name is
 /// unlinked only after the link exists; if that unlink fails, the new name is removed and the file
-/// stays where it was. Filesystems without hard links (FAT, SMB, some FUSE) take the exclusive copy.
-fn move_by_link(from: &Path, to: &Path) -> Result<(), RenameFailure> {
+/// stays where it was. Filesystems without hard links (FAT, SMB, some FUSE) take the exclusive copy
+/// when `mode` allows it, and report [`RenameFailure::NeedsCopy`] otherwise.
+fn move_by_link(from: &Path, to: &Path, mode: CopyMode) -> Result<(), RenameFailure> {
     use rustix::fs::{AtFlags, CWD, linkat};
     use rustix::io::Errno;
     match linkat(CWD, from, CWD, to, AtFlags::empty()) {
         Ok(()) => {}
         Err(Errno::EXIST) => return Err(RenameFailure::Exists),
-        Err(Errno::XDEV) => return Err(RenameFailure::CrossDevice),
-        Err(Errno::PERM | Errno::NOTSUP | Errno::NOSYS) => return move_by_exclusive_copy(from, to),
+        Err(Errno::XDEV) => return Err(RenameFailure::NeedsCopy),
+        Err(Errno::PERM | Errno::NOTSUP | Errno::NOSYS) => {
+            return match mode {
+                CopyMode::Allowed => move_by_exclusive_copy(from, to),
+                CopyMode::Refused => Err(RenameFailure::NeedsCopy),
+            };
+        }
         Err(other) => {
             return Err(RenameFailure::Failed(io::Error::from_raw_os_error(
                 other.raw_os_error(),
@@ -432,7 +448,7 @@ fn copy_then_commit(
         let _ = fs::remove_file(&partial);
         return Err(RenameFailure::Failed(error));
     }
-    match rename_no_replace(&partial, target) {
+    match rename_no_replace(&partial, target, CopyMode::Allowed) {
         Ok(()) => fs::remove_file(source).map_err(RenameFailure::Failed),
         Err(failure) => {
             let _ = fs::remove_file(&partial);
@@ -441,9 +457,42 @@ fn copy_then_commit(
     }
 }
 
+/// Result of a move attempt that copies no bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// The file is now at this path.
+    Moved(PathBuf),
+    /// Only a byte copy could move the file. Nothing changed; run [`move_into_category`] off the
+    /// UI thread instead.
+    NeedsCopy,
+}
+
+/// Moves `dir/name` into `dir/<category>/` with a rename or hard link only, so it never reads or
+/// fsyncs file contents. Returns [`Placement::NeedsCopy`] when the move would need a copy.
+pub fn move_into_category_without_copy(
+    dir: &Path,
+    name: &str,
+    category: Category,
+) -> io::Result<Placement> {
+    place_in_category(dir, name, category, CopyMode::Refused)
+}
+
 /// Moves `dir/name` into `dir/<category>/`, creating the folder when missing and reusing it when
-/// present. Never replaces an existing entry (`name (1).ext` on clashes) and returns the final path.
+/// present. Copies and fsyncs the bytes when the filesystem requires it, so call it off the UI
+/// thread. Never replaces an existing entry (`name (1).ext` on clashes) and returns the final path.
 pub fn move_into_category(dir: &Path, name: &str, category: Category) -> io::Result<PathBuf> {
+    match place_in_category(dir, name, category, CopyMode::Allowed)? {
+        Placement::Moved(path) => Ok(path),
+        Placement::NeedsCopy => Err(io::Error::other("cross-device move did not complete")),
+    }
+}
+
+fn place_in_category(
+    dir: &Path,
+    name: &str,
+    category: Category,
+    mode: CopyMode,
+) -> io::Result<Placement> {
     // Only finished, plain download names may move: reject path-like/URL text,
     // hidden names and still-growing partial files before touching the filesystem.
     if !is_candidate_name(name) {
@@ -475,18 +524,16 @@ pub fn move_into_category(dir: &Path, name: &str, category: Category) -> io::Res
             candidate_name(name, attempt)
         };
         let target = folder.join(&target_name);
-        let outcome = match rename_no_replace(&source, &target) {
-            Err(RenameFailure::CrossDevice) => {
+        let outcome = match rename_no_replace(&source, &target, mode) {
+            Err(RenameFailure::NeedsCopy) if mode == CopyMode::Allowed => {
                 copy_then_commit(&source, &folder, &target_name, &target)
             }
             other => other,
         };
         match outcome {
-            Ok(()) => return Ok(target),
+            Ok(()) => return Ok(Placement::Moved(target)),
             Err(RenameFailure::Exists) => {}
-            Err(RenameFailure::CrossDevice) => {
-                return Err(io::Error::other("cross-device move did not complete"));
-            }
+            Err(RenameFailure::NeedsCopy) => return Ok(Placement::NeedsCopy),
             Err(RenameFailure::Failed(error)) => return Err(error),
         }
     }
@@ -518,13 +565,13 @@ mod tests {
         fs::write(&taken, b"already here").unwrap();
 
         assert!(matches!(
-            move_by_link(&from, &taken),
+            move_by_link(&from, &taken, CopyMode::Allowed),
             Err(RenameFailure::Exists)
         ));
         assert_eq!(fs::read(&taken).unwrap(), b"already here");
         assert_eq!(fs::read(&from).unwrap(), b"incoming");
 
-        assert!(move_by_link(&from, &free).is_ok());
+        assert!(move_by_link(&from, &free, CopyMode::Allowed).is_ok());
         assert!(!from.exists());
         assert_eq!(fs::read(&free).unwrap(), b"incoming");
 
