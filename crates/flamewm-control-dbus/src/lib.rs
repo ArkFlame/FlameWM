@@ -180,7 +180,7 @@ impl ControlServer {
         for (sender, rect) in staged {
             // A different client can begin a new marquee later in this same bus drain. Do not
             // apply an update that was authorized under the previous owner after that takeover.
-            if marquee_owner.borrow().authorize_update(&sender).is_err() {
+            if !marquee_owner.borrow().is_owned_by(&sender) {
                 continue;
             }
             // A staged update can fail after a peer ended or sent a degenerate rect; that is that
@@ -338,10 +338,17 @@ fn handle_call<E: EnginePorts>(
         };
         return Ok((reply, Vec::new()));
     }
-    if let Some(rect) = pending_marquee.borrow_mut().remove(sender_key) {
-        dispatcher
-            .dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
-            .map_err(to_flame_error)?;
+    // A rect staged by a sender that no longer owns the band is dropped. The host reports NotFound
+    // when no band is shown, and that failure belongs to the staging sender, not to this call.
+    if let Some(rect) = pending_marquee.borrow_mut().remove(sender_key)
+        && marquee_owner.borrow().is_owned_by(sender_key)
+        && let Err(error) =
+            dispatcher.dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
+    {
+        eprintln!(
+            "flamewm: desktop marquee update dropped: {}",
+            to_flame_error(error)
+        );
     }
     let marquee_begin_sender =
         matches!(&request, ControlRequest::DesktopMarqueeBegin { .. }).then_some(sender_key);
@@ -499,6 +506,12 @@ impl MarqueeOwner {
 
     pub fn record_end(&mut self) {
         self.owner = None;
+    }
+
+    /// `true` only while `sender` owns the marquee. A rect staged by anyone else is stale.
+    #[must_use]
+    pub fn is_owned_by(&self, sender: &str) -> bool {
+        self.owner.as_deref() == Some(sender)
     }
 
     /// Refuses an Update from anyone but the owner. With no owner, the host reports `NotFound`.
@@ -2167,6 +2180,19 @@ mod marquee_owner_tests {
         owner.record_begin(":1.7");
         assert!(owner.authorize_update(":1.7").is_ok());
         assert!(owner.authorize_update(":1.9").is_err());
+    }
+
+    #[test]
+    fn staged_rect_is_flushed_only_for_the_current_owner() {
+        let mut owner = MarqueeOwner::default();
+        assert!(!owner.is_owned_by(":1.7"), "no marquee, nothing to flush");
+        owner.record_begin(":1.7");
+        assert!(owner.is_owned_by(":1.7"));
+        assert!(!owner.is_owned_by(":1.9"), "a stranger's stale rect is dropped");
+        owner.record_begin(":1.9");
+        assert!(!owner.is_owned_by(":1.7"), "a takeover makes the old rect stale");
+        owner.record_end();
+        assert!(!owner.is_owned_by(":1.9"), "an ended marquee flushes nothing");
     }
 
     #[test]
