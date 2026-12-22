@@ -2913,9 +2913,11 @@ impl Drm {
         // A paint answers the frame callbacks, and a client that wants another frame commits a
         // buffer, which calls `State::request_redraw` (see `handlers::commit`). The dirty flag is
         // therefore this compositor's "a client frame callback is outstanding" signal, read before
-        // the request is consumed.
+        // the request is consumed. A frame-only commit owes its callback without a repaint, and is
+        // recorded as its own debt (`note_frame_callback_owed`), so it counts here too.
         state.flush_pending_configure();
-        let has_callback = state.redraw_pending();
+        let callback_debt = state.take_frame_callback_owed();
+        let has_callback = state.redraw_pending() || callback_debt;
         // Coalesced: every request since the last paint becomes one frame. The scene flag is read
         // with it so only a pure cursor repaint is ever scoped to fewer outputs; motion applied
         // below is merged back into it.

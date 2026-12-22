@@ -488,9 +488,11 @@ impl CompositorHandler for State {
         let is_cursor = self.is_client_cursor_surface(surface);
         let is_hidden = !is_cursor && self.surface_is_hidden(surface);
         let (kind, reason) = classify_commit(work, is_cursor, is_hidden, resized);
-        // NOTE for the DRM integrator (drm/, not owned here): a tty frame-only commit now requests no
-        // paint, so frame callbacks for it are answered by the tty frame path itself, not by a paint.
-        if commit_needs_invalidation(kind, reason, self.backend.is_some()) {
+        // A tty frame-only commit changes no pixels: it owes its frame callback and nothing else. That
+        // debt is answered by the tty paint pass as `CallbackOnly`, so no render or flip is spent on it.
+        if reason == InvalidationReason::FrameCallback && self.backend.is_none() {
+            self.note_frame_callback_owed();
+        } else if commit_needs_invalidation(kind, reason, self.backend.is_some()) {
             // A frame-only commit ends in a cursor-scope request that the host-drawn nested path
             // may skip, and only a paint sends frame callbacks. Owe that paint explicitly.
             if reason == InvalidationReason::FrameCallback && self.backend.is_some() {

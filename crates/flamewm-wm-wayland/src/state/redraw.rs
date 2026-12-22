@@ -1425,6 +1425,9 @@ pub(crate) fn merge_scene_request(log: PixelScene, context: Option<WindowId>) ->
 thread_local! {
     /// A nested frame-only commit owes its client a frame callback, which only a paint sends.
     static FRAME_ONLY_OWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A tty frame-only commit owes its client a frame callback and nothing on screen. It is kept
+    /// apart from `redraw_dirty`, so answering it plans `CallbackOnly` and costs no render or flip.
+    static FRAME_CALLBACK_OWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Origin of the pending scene request. Reset whenever the scene flag is taken.
     static SCENE_LOG: std::cell::Cell<PixelScene> = const { std::cell::Cell::new(PixelScene::Clean) };
     /// The window whose pixel commit is being invalidated right now. Set only inside `invalidate_commit`.
@@ -1468,6 +1471,21 @@ impl State {
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn take_frame_only_owed(&self) -> bool {
         FRAME_ONLY_OWED.with(|owed| owed.replace(false))
+    }
+
+    /// tty: records that a frame-only commit is owed only its frame callback, then pings the
+    /// backend so the paint pass answers it. Does not set `redraw_dirty`: that would make the pass
+    /// render and queue a flip for a commit that changed no pixels.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn note_frame_callback_owed(&self) {
+        FRAME_CALLBACK_OWED.with(|owed| owed.set(true));
+        self.ping_drm();
+    }
+
+    /// Consumes the callback debt recorded by [`State::note_frame_callback_owed`].
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn take_frame_callback_owed(&self) -> bool {
+        FRAME_CALLBACK_OWED.with(|owed| owed.replace(false))
     }
 
     /// Invalidates one commit. `window` is set only for a root-surface pixel commit that the fast path
@@ -1888,6 +1906,19 @@ impl PingGate {
 
 /// The single tty wake gate. One tty backend exists per process, so a static is enough.
 pub(crate) static DRM_PING_GATE: PingGate = PingGate::new();
+
+#[cfg(test)]
+mod frame_callback_debt_tests {
+    use super::FRAME_CALLBACK_OWED;
+
+    /// The pass that answers the debt consumes it, so an idle pass after it plans nothing.
+    #[test]
+    fn callback_debt_is_taken_exactly_once() {
+        FRAME_CALLBACK_OWED.with(|owed| owed.set(true));
+        assert!(FRAME_CALLBACK_OWED.with(|owed| owed.replace(false)));
+        assert!(!FRAME_CALLBACK_OWED.with(|owed| owed.replace(false)));
+    }
+}
 
 #[cfg(test)]
 mod ping_gate_tests {
