@@ -283,16 +283,37 @@ fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u
     })
 }
 
-/// Runs `program args` and waits at most `timeout`. On timeout the child is killed and reaped.
-/// Both pipes are drained on their own threads, so a chatty child cannot block on a full pipe.
-fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
+/// Waits at most `timeout` for the waiter thread's answer. On timeout `kill` is sent once and the
+/// call returns at once: a child in uninterruptible sleep ignores SIGKILL until its I/O ends, and
+/// the waiter thread reaps it then. Waiting for that reap here would stall the caller as long as
+/// the device hangs.
+fn wait_bounded(
+    program: &str,
+    receiver: &mpsc::Receiver<io::Result<std::process::ExitStatus>>,
+    timeout: Duration,
+    kill: impl FnOnce(),
+) -> Result<std::process::ExitStatus, String> {
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(error)) => Err(format!("{program} wait failed: {error}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            kill();
+            Err(format!("{program} timed out after {} s", timeout.as_secs()))
+        }
+        Err(error) => Err(format!("{program} wait failed: {error}")),
+    }
+}
+
+/// Runs `program args` and waits at most `timeout`. On timeout the child is killed and the waiter
+/// thread reaps it. Both pipes are drained on their own threads, so a chatty child cannot block on a full pipe.
+pub fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("udisksctl unavailable: {error}"))?;
+        .map_err(|error| format!("{program} unavailable: {error}"))?;
     let stdout = child.stdout.take().map(drain_pipe);
     let stderr = child.stderr.take().map(drain_pipe);
     let pidfd = match rustix::process::pidfd_open(
@@ -310,16 +331,9 @@ fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Outp
     thread::spawn(move || {
         let _ = sender.send(child.wait());
     });
-    let status = match receiver.recv_timeout(timeout) {
-        Ok(Ok(status)) => status,
-        Ok(Err(error)) => return Err(format!("{program} wait failed: {error}")),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
-            let _ = receiver.recv();
-            return Err(format!("{program} timed out after {} s", timeout.as_secs()));
-        }
-        Err(error) => return Err(format!("{program} wait failed: {error}")),
-    };
+    let status = wait_bounded(program, &receiver, timeout, || {
+        let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+    })?;
     let collect = |handle: Option<thread::JoinHandle<Vec<u8>>>| {
         handle
             .and_then(|handle| handle.join().ok())
@@ -618,6 +632,20 @@ mod tests {
     fn bounded_run_reports_a_missing_program() {
         let error = run_bounded("/nonexistent/flamewm-test-binary", &[], UDISKS_TIMEOUT)
             .expect_err("missing program");
-        assert!(error.starts_with("udisksctl unavailable"), "{error}");
+        assert!(error.contains("unavailable"), "{error}");
+    }
+
+    #[test]
+    fn wait_bounded_returns_at_the_bound_when_the_child_is_never_reaped() {
+        // The sender stays alive and silent: a waiter stuck on a child in D state that ignores SIGKILL.
+        let (sender, receiver) = mpsc::channel::<io::Result<std::process::ExitStatus>>();
+        let mut killed = false;
+        let started = Instant::now();
+        let error = wait_bounded("stuck", &receiver, Duration::from_millis(50), || killed = true)
+            .expect_err("a silent waiter must time out");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(killed, "the kill is sent before the call returns");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(sender);
     }
 }
