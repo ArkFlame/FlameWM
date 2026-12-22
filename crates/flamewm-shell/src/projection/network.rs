@@ -538,7 +538,9 @@ pub fn bluetooth_row_action(
     Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
 }
 
-/// Primary device for the compatibility route: connected first, then paired, then first known.
+/// Primary device for the compatibility route: connected first, then paired. Unpaired,
+/// unconnected scan results are never a target: trusting one would pre-authorise a device
+/// the user never paired, and the row action (`bluetooth_row_action`) only ever targets paired rows.
 fn bluetooth_primary_device(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Option<&flamewm_api::system::BluetoothDevice> {
@@ -547,7 +549,6 @@ fn bluetooth_primary_device(
         .iter()
         .find(|device| device.connected)
         .or_else(|| bluetooth.devices.iter().find(|device| device.paired))
-        .or_else(|| bluetooth.devices.first())
 }
 
 /// Compatibility route for the former single-device control and its callers.
@@ -948,6 +949,29 @@ mod bluetooth_row_tests {
         assert_eq!(bluetooth_trust_action(&snapshot(true, Vec::new())), None);
         let bad = snapshot(true, vec![device("not-an-address", "X", true, false, true)]);
         assert_eq!(bluetooth_trust_action(&bad), None);
+    }
+
+    // REGRESSION: a scanned, unpaired, unconnected device is never the trust target, even when it
+    // is listed first. MUTATION: restoring the `devices.first()` fallback trusts it and fails here.
+    #[test]
+    fn click_never_targets_an_unpaired_scan_result() {
+        let scanned_only = snapshot(
+            true,
+            vec![device("AA:BB:CC:DD:EE:04", "Speaker", false, false, false)],
+        );
+        assert_eq!(bluetooth_trust_action(&scanned_only), None);
+
+        let mixed = snapshot(
+            true,
+            vec![
+                device("AA:BB:CC:DD:EE:04", "Speaker", false, false, false),
+                device("AA:BB:CC:DD:EE:02", "Mouse", true, false, false),
+            ],
+        );
+        let Some(SystemAction::BluetoothDevice(action)) = bluetooth_trust_action(&mixed) else {
+            panic!("expected the paired mouse to be the trust target");
+        };
+        assert_eq!(action.address, "AA:BB:CC:DD:EE:02");
     }
 }
 
