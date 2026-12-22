@@ -12,25 +12,24 @@ Choose the best workflow for this objective and adapt it when it slows landing. 
 3. Compare fixes; check how `.vendor/**` desktops solve it (read-only).
 4. Fix the root cause, not the symptom.
 5. Have a different subagent review the diff; fix and polish until clean.
-6. Measure CPU, memory, wakeups and I/O before and after (small scoped tests) and improve further if possible.
-7. Run `scripts/lint` and the crate tests; read a real screenshot for visual changes. Commit, push, and comment the cause, fix and proof. When a fix is verified and pushed, close the issue; never leave a fixed issue open. Hardware-only behaviour you cannot test stays open, saying what the reporter should check.
+6. Estimate CPU, memory, wakeup and I/O cost before and after from the code and improve further; you may measure in a batch, scoped and small.
+7. After AI review, merge. After the batch check passes, push, comment the cause, fix and proof (say what was AI-reviewed and what was built or run), then close the issue; never leave a fixed issue open. Check visual changes in a real screenshot during a batch. Hardware-only behaviour you cannot test stays open, saying what the reporter should check.
 
 ## Phase 2: scout, file, fix
-Loop (scouted issues are closed the same way): scout -> issue -> you triage -> implementer -> reviewer -> verify.
+Loop (scouted issues are closed the same way): scout -> issue -> you triage -> implementer -> AI reviewer -> batch check.
 Scouts read real source, starting with recently changed code, then everything else. They hunt bugs, visual defects, performance and resource waste, fragility, compatibility gaps, duplication and dead code. Each scout searches existing issues first, opens one issue per confirmed finding (symptom, evidence with file:line, root cause, proposed fixes, severity, model used) and reports the link. No speculative issues. Security vulnerabilities are never filed publicly: follow SECURITY.md.
 Fix highest impact first. In every area you touch, also look for efficiency wins, even beyond the issue.
 
 ## Subagents
-Use the OpenCode MCP. Split work across, in preference order:
-1. `opencode/subq-savant-1.4-free`
-2. `opencode/deepseek-v4.1-flash-free`
-3. `open-design/deepseek-v4.1-flash`
-Probe each with a tiny task before launching, and re-probe limited ones later. Only if all three fail, use native Claude subagents.
+Use OpenCode MCP with `open-design/deepseek-v4.1-flash`. Probe it with a tiny task first. If it is unavailable or limited, fall back to native Claude subagents. No free models.
 - One issue and one file owner per agent; coders work in separate worktrees.
 - Scouts: no edits, shell allowed for `gh`.
-- Run many agents in parallel but only one heavy build at a time.
-- Brief each with outcome, files, checks and report format.
+- Brief each with outcome, files, report format and "do not build or test".
 - Treat their reports as claims: read the diff and evidence yourself.
+
+## Verify by AI, build in batches
+Subagents never build, run tests or run lint (no cargo, no `scripts/lint`), so nobody waits on locks. Instead a second agent reviews each diff as the compiler and tester: types, borrows, lifetimes, imports, feature flags, every call site, tests that would break, edge cases, "will this compile and work?". Fix what it finds and re-review.
+Only you, the orchestrator, may build or test. Do it rarely: land many reviewed fixes, then run one batch `scripts/lint` plus affected tests, collect all errors, and hand them out to fixers together. Do not stop the fleet for one small error.
 
 ## Rules
 - No python or sleep polling.
