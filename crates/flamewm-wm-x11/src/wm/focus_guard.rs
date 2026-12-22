@@ -12,17 +12,31 @@ pub(super) const SOURCE_PAGER: u32 = 2;
 #[derive(Debug, Default)]
 pub(super) struct FocusGuard {
     last_input: Option<Instant>,
+    /// X server time of the last button or key event, on the same clock as `_NET_WM_USER_TIME`.
+    last_input_x_time: Option<u32>,
 }
 
 impl FocusGuard {
-    pub(super) fn note_user_activity(&mut self, now: Instant) {
+    pub(super) fn note_user_activity(&mut self, now: Instant, x_time: u32) {
         self.last_input = Some(now);
+        self.last_input_x_time = Some(x_time);
     }
 
     pub(super) fn recent_input(&self, now: Instant) -> bool {
         self.last_input
             .is_some_and(|at| now.saturating_duration_since(at) < RECENT_INPUT)
     }
+
+    pub(super) fn last_input_x_time(&self) -> Option<u32> {
+        self.last_input_x_time
+    }
+}
+
+/// True when X server `time` is not older than `since` (no recorded input: always true). The
+/// difference is taken modulo 2^32, so the server's wrapping clock compares correctly (KWin
+/// `NET::timestampCompare`).
+pub(super) fn time_not_before(time: u32, since: Option<u32>) -> bool {
+    since.is_none_or(|since| time.wrapping_sub(since) < 0x8000_0000)
 }
 
 /// A newly mapped window may take focus unless the user just interacted, something else is
@@ -72,19 +86,24 @@ pub(super) fn startup_id_time(startup_id: &str) -> Option<u32> {
 }
 
 /// Full map-time focus decision. A `_NET_WM_USER_TIME` of 0 vetoes focus outright. A window
-/// launched through startup notification is a user request and takes focus. Anything else
-/// falls back to the recent-input rule of `map_may_take_focus`.
+/// launched through startup notification is a user request and takes focus. A user time no older
+/// than the last input is the user's own action (the client stamps the click that opened it), so
+/// it takes focus even right after that input. Anything else falls back to `map_may_take_focus`.
 pub(super) fn map_focus_allowed(
     recent_input: bool,
     has_active: bool,
     owner_is_active: bool,
     user_time: Option<u32>,
     startup_time: Option<u32>,
+    last_input_x_time: Option<u32>,
 ) -> bool {
     if user_time_forbids_focus(user_time) {
         return false;
     }
     if startup_time.is_some() {
+        return true;
+    }
+    if user_time.is_some_and(|time| time_not_before(time, last_input_x_time)) {
         return true;
     }
     map_may_take_focus(recent_input, has_active, owner_is_active)
@@ -99,7 +118,7 @@ mod tests {
         let t0 = Instant::now();
         let mut guard = FocusGuard::default();
         assert!(!guard.recent_input(t0));
-        guard.note_user_activity(t0);
+        guard.note_user_activity(t0, 1000);
         assert!(guard.recent_input(t0 + RECENT_INPUT / 2));
         assert!(!guard.recent_input(t0 + RECENT_INPUT));
     }
@@ -131,6 +150,7 @@ mod tests {
             true,
             is_transient_of_active(Some(7_u32), Some(8)),
             None,
+            None,
             None
         ));
     }
@@ -149,21 +169,33 @@ mod tests {
         assert!(!user_time_forbids_focus(Some(1234)));
         assert!(!user_time_forbids_focus(None));
         // Veto beats every other grant: no active window, transient, or a startup launch.
-        assert!(!map_focus_allowed(false, false, true, Some(0), Some(9)));
-        assert!(!map_focus_allowed(false, false, false, Some(0), None));
+        assert!(!map_focus_allowed(false, false, true, Some(0), Some(9), None));
+        assert!(!map_focus_allowed(false, false, false, Some(0), None, None));
     }
 
     #[test]
     fn nonzero_or_absent_user_time_keeps_default_rule() {
-        assert!(map_focus_allowed(false, true, false, Some(500), None));
-        assert!(!map_focus_allowed(true, true, false, None, None));
-        assert!(map_focus_allowed(true, true, true, Some(500), None));
+        assert!(map_focus_allowed(false, true, false, Some(500), None, None));
+        assert!(!map_focus_allowed(true, true, false, None, None, None));
+        assert!(map_focus_allowed(true, true, true, Some(500), None, None));
+    }
+
+    #[test]
+    fn user_time_from_the_last_input_grants_focus_after_recent_input() {
+        // The client stamped the click the WM saw at 1000: that click's own window may focus.
+        assert!(map_focus_allowed(true, true, false, Some(1000), None, Some(1000)));
+        assert!(map_focus_allowed(true, true, false, Some(1500), None, Some(1000)));
+        // A stamp older than the last input is stale: the recent-input block still applies.
+        assert!(!map_focus_allowed(true, true, false, Some(900), None, Some(1000)));
+        // Wrapping clock: a stamp just after the 2^32 wrap is newer than one just before it.
+        assert!(time_not_before(3, Some(u32::MAX - 2)));
+        assert!(!time_not_before(u32::MAX - 2, Some(3)));
     }
 
     #[test]
     fn startup_launch_grants_focus_after_recent_input() {
         assert_eq!(startup_id_time("firefox-4242_TIME98765"), Some(98_765));
-        assert!(map_focus_allowed(true, true, false, None, Some(98_765)));
+        assert!(map_focus_allowed(true, true, false, None, Some(98_765), None));
     }
 
     #[test]
@@ -172,12 +204,6 @@ mod tests {
         assert_eq!(startup_id_time("app_TIME"), None);
         assert_eq!(startup_id_time("app_TIMEx12"), None);
         assert_eq!(startup_id_time("app_TIME12x"), None);
-        assert!(!map_focus_allowed(
-            true,
-            true,
-            false,
-            None,
-            startup_id_time("app")
-        ));
+        assert!(!map_focus_allowed(true, true, false, None, startup_id_time("app"), None));
     }
 }

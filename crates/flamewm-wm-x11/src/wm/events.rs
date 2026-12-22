@@ -180,7 +180,7 @@ impl<C: Connection> Wm<'_, C> {
     /// with an existing WM path are executed; the rest are logged once.
     pub(super) fn handle_key_press(&mut self, event: KeyPressEvent) -> Result<(), ReplyError> {
         self.focus_guard
-            .note_user_activity(std::time::Instant::now());
+            .note_user_activity(std::time::Instant::now(), event.time);
         // An open keyboard move/resize grab owns every key, ahead of the raw-feed claim check.
         if self.kbd_grab.is_some() {
             return self.keyboard_grab_key(event.detail);

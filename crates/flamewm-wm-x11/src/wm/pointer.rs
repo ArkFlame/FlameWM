@@ -93,7 +93,7 @@ impl<C: Connection> Wm<'_, C> {
     ) -> Result<(), ReplyError> {
         self.end_keyboard_grab(None)?;
         self.focus_guard
-            .note_user_activity(std::time::Instant::now());
+            .note_user_activity(std::time::Instant::now(), event.time);
         if self.clients.contains_key(&event.event) {
             return self.handle_client_press(event);
         }

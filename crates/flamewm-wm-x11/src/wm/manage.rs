@@ -912,6 +912,7 @@ impl<C: Connection> Wm<'_, C> {
                 focus_guard::is_transient_of_active(transient_for, self.active),
                 user_time,
                 startup_time,
+                self.focus_guard.last_input_x_time(),
             )
         {
             self.focus(window)?;

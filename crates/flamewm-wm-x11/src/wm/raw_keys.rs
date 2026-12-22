@@ -519,7 +519,7 @@ impl<C: Connection> Wm<'_, C> {
         if key.press {
             // Raw key records reach the root whatever client holds focus: typing counts as input.
             self.focus_guard
-                .note_user_activity(std::time::Instant::now());
+                .note_user_activity(std::time::Instant::now(), key.time);
         }
         // The raw feed owns the bare Start-bound Super tap: no passive grab reports that key.
         // A bare press looks up its action once here; the action lookup below reuses it when the
