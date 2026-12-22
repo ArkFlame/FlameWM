@@ -398,6 +398,66 @@ fn title_drag_beyond_the_slop_still_moves_and_breaks_the_pair() {
 }
 
 #[test]
+fn drifting_double_tap_on_a_maximized_window_restores_it() {
+    let s0 = maximized_state();
+    // First tap drifts 5 px: the move activates and un-maximizes, but the release is a click.
+    let (s1, _) = reduce(&s0, press(1, 150, 120));
+    let (s2, _) = reduce(&s1, motion(155, 121));
+    assert_eq!(s2.placement.mode, PlacementMode::Floating);
+    let (s3, e3) = reduce(&s2, release_at(155, 121, 1000));
+    assert_eq!(s3.placement.mode, PlacementMode::Maximized);
+    assert_eq!(s3.placement.current, WA);
+    assert!(has_full_configure(&e3));
+    assert!(s3.last_title_click.is_some());
+    assert!(s3.pre_activation_placement.is_none());
+    // Second tap drifts too and completes the double click: the window restores.
+    let (s4, _) = reduce(&s3, press(1, 155, 121));
+    let (s5, _) = reduce(&s4, motion(159, 123));
+    let (s6, e6) = reduce(&s5, release_at(159, 123, 1300));
+    assert_eq!(s6.placement.mode, PlacementMode::Floating);
+    assert_eq!(s6.placement.current, START);
+    assert!(has_full_configure(&e6));
+    assert!(s6.last_title_click.is_none());
+}
+
+#[test]
+fn drifting_tap_on_a_maximized_outline_drag_hides_the_outline_and_stays_maximized() {
+    let mut s0 = maximized_state();
+    s0.contents_while_dragging = false;
+    let (s1, _) = reduce(&s0, press(1, 150, 120));
+    let (s2, _) = reduce(&s1, motion(155, 121));
+    let (s3, e3) = reduce(&s2, release_at(155, 121, 1000));
+    assert_eq!(s3.placement.mode, PlacementMode::Maximized);
+    assert_eq!(s3.placement.current, WA);
+    assert!(e3.contains(&FrameEffect::DragOutline { rect: None }));
+    assert!(has_full_configure(&e3));
+}
+
+#[test]
+fn cancel_after_an_activated_maximized_move_restores_the_maximized_window() {
+    let (s1, _) = reduce(&maximized_state(), press(1, 150, 120));
+    let (s2, _) = reduce(&s1, motion(200, 170));
+    assert_eq!(s2.placement.mode, PlacementMode::Floating);
+    let (s3, e3) = reduce(&s2, FrameEvent::Cancel);
+    assert!(s3.session.is_idle());
+    assert_eq!(s3.placement.mode, PlacementMode::Maximized);
+    assert_eq!(s3.placement.current, WA);
+    assert!(has_full_configure(&e3));
+    assert!(s3.pre_activation_placement.is_none());
+}
+
+#[test]
+fn maximized_drag_beyond_the_slop_moves_instead_of_restoring_the_click() {
+    let (s1, _) = reduce(&maximized_state(), press(1, 150, 120));
+    let (s2, _) = reduce(&s1, motion(200, 170));
+    let (s3, _) = reduce(&s2, release_at(200, 170, 1200));
+    assert_eq!(s3.placement.mode, PlacementMode::Floating);
+    assert_ne!(s3.placement.current, WA);
+    assert!(s3.last_title_click.is_none());
+    assert!(s3.pre_activation_placement.is_none());
+}
+
+#[test]
 fn title_click_from_other_client_does_not_toggle() {
     let (mut s1, _) = title_click(&floating_state(), 150, 120, 1000);
     if let Some(record) = s1.last_title_click.as_mut() {

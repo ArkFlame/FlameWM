@@ -134,3 +134,34 @@ fn retain_work_areas_drops_unplugged_outputs_and_keeps_primary() {
     assert_eq!(model.work_area_on("old-dock"), None);
     assert_eq!(model.work_area(), Some(left));
 }
+
+/// A titlebar move that activated from a maximized window moved its rect live in content mode.
+/// Reverting to the press placement leaves the window maximized, so the next toggle restores it.
+#[test]
+fn reverted_live_move_leaves_a_maximized_window_restorable() {
+    let work = Rect::new(0, 0, 1000, 700);
+    let mut model = model_with(&[1]);
+    model.toggle_maximize(1, work);
+    let window = model.get(1).unwrap();
+    let press = MovePlacement {
+        rect: window.rect,
+        mode: window.mode,
+        restore: window.restore,
+        maximize_restore_mode: window.maximize_restore_mode,
+        maximize_restore_rect: window.maximize_restore_rect,
+    };
+    let (maximized, floating) = (window.rect, window.restore);
+    assert_eq!(press.mode, Mode::Maximized);
+    model.set_rect(
+        1,
+        Rect::new(floating.x + 5, floating.y + 1, floating.w, floating.h),
+    );
+    assert_ne!(model.get(1).unwrap().rect, maximized, "the live move moved the rect");
+    assert!(model.revert_move(1, press));
+    assert_eq!(model.get(1).unwrap().rect, maximized);
+    assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
+    assert!(!model.revert_move(1, press), "a second revert finds nothing to undo");
+    model.toggle_maximize(1, work);
+    assert_eq!(model.get(1).unwrap().mode, Mode::Normal);
+    assert_eq!(model.get(1).unwrap().rect, floating);
+}

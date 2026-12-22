@@ -141,6 +141,8 @@ impl State {
                 anchor_den,
                 anchor_y,
                 titlebar,
+                placement,
+                activated,
                 ..
             }) = self.grab
             {
@@ -150,9 +152,10 @@ impl State {
                 let (dx, dy) = grab_delta(pointer, release);
                 let moved = move_activated(dx, dy);
                 let ring_hidden = self.snap_preview.hide();
+                let mut reverted = false;
                 // A touchpad tap drifts: a release inside the double-click slop is a click, and
-                // a release that completes a double click wins over the 4 px drag activation.
-                // Only a release beyond the slop moves the window.
+                // a release that completes a double click wins over an activated move. Only a
+                // release beyond the slop moves the window.
                 let dragged = !within_double_click_slop(pointer, release);
                 let completes = titlebar
                     && completes_double_click(
@@ -183,20 +186,28 @@ impl State {
                     self.refresh_window_outputs();
                     // A real drag never counts as either half of a double click.
                     self.last_title_click = None;
-                } else if completes {
-                    self.last_title_click = None;
-                    self.toggle_maximize(id);
-                } else if titlebar {
-                    self.last_title_click = Some(TitleClick {
-                        id,
-                        time_ms,
-                        pointer: release,
-                    });
                 } else {
-                    self.last_title_click = None;
+                    // Not a drag: an activated move is undone first, so the window is back where
+                    // the press found it before a click is recorded or a double click toggles.
+                    if activated && self.model.revert_move(id, placement) {
+                        self.pending_configure = Some(id);
+                        reverted = true;
+                    }
+                    if completes {
+                        self.last_title_click = None;
+                        self.toggle_maximize(id);
+                    } else if titlebar {
+                        self.last_title_click = Some(TitleClick {
+                            id,
+                            time_ms,
+                            pointer: release,
+                        });
+                    } else {
+                        self.last_title_click = None;
+                    }
                 }
                 // Hiding the ring drops its buffers; the commit above also has no paint of its own.
-                if release_needs_paint(ring_hidden, moved) {
+                if release_needs_paint(ring_hidden, moved || reverted) {
                     self.request_paint();
                 }
             } else if let Some(Grab::Resize {

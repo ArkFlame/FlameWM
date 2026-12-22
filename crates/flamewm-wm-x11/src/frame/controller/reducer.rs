@@ -52,6 +52,7 @@ pub fn reduce_owned(
                         }
                     };
                     let anchor = move_anchor(pointer, start_rect, state.extents.titlebar_h);
+                    state.pre_activation_placement = None;
                     state.session.begin_move(MoveSession {
                         client: state.client,
                         start_pointer: pointer,
@@ -118,19 +119,34 @@ pub fn reduce_owned(
         },
         FrameEvent::Release { pointer, time_ms } => match state.session {
             InteractionSession::Move(m) => {
-                // A touchpad tap drifts: a release that stays inside the double-click distance
-                // is still a click, and a release that completes a double click wins over the
-                // 4 px move activation. Only a release beyond that distance becomes a drag.
+                // Only a release beyond the double-click slop is a drag. Inside it a touchpad tap
+                // is a click, even when the move activated: the activated move is undone first, and
+                // a release that completes a double click still wins.
                 let dragged = !within_title_click_slop(m.start_pointer, pointer);
-                if !dragged || title_double_click_completes(&state, pointer, time_ms) {
-                    return title_click_release(state, pointer, time_ms);
+                if dragged && !title_double_click_completes(&state, pointer, time_ms) {
+                    let contents = state.contents_while_dragging;
+                    let (mut next, effects) = move_step(state, m, pointer, true);
+                    next.session = InteractionSession::Idle;
+                    next.last_title_click = None;
+                    next.pre_activation_placement = None;
+                    // Move is position-only: no layout/paint/shape, just MoveFrameRoot + notify.
+                    return (next, release_tail(contents, effects));
                 }
-                let contents = state.contents_while_dragging;
-                let (mut next, effects) = move_step(state, m, pointer, true);
-                next.session = InteractionSession::Idle;
-                next.last_title_click = None;
-                // Move is position-only: no layout/paint/shape, just MoveFrameRoot + notify.
-                (next, release_tail(contents, effects))
+                let activated = m.anchor.is_activated().then_some(m.start_placement);
+                let (state, mut effects) = match activated {
+                    Some(start) => {
+                        let contents = state.contents_while_dragging;
+                        let (state, mut effects) = undo_move_activation(state, start);
+                        if !contents {
+                            effects.insert(0, FrameEffect::DragOutline { rect: None });
+                        }
+                        (state, effects)
+                    }
+                    None => (state, Vec::new()),
+                };
+                let (next, click) = title_click_release(state, pointer, time_ms);
+                effects.extend(click);
+                (next, effects)
             }
             InteractionSession::Resize(r) => {
                 let contents = state.contents_while_dragging;
@@ -249,22 +265,19 @@ pub fn reduce_owned(
                 (state, vec![FrameEffect::Noop])
             } else {
                 let contents = state.contents_while_dragging;
-                // An outline drag tracks the preview in `placement.current` while the frame stays put:
-                // a cancel must put the stored rect back, or the next drag starts from the abandoned
-                // preview. Only a drag that started and stayed floating left the frame untouched.
-                if !contents
-                    && state.placement.mode == PlacementMode::Floating
-                    && let InteractionSession::Move(m) = &state.session
-                    && m.start_placement.mode == PlacementMode::Floating
-                {
-                    state.placement.current = m.start_placement.rect;
-                    state.placement.floating_restore = m.start_placement.rect;
-                }
+                // An activated move may have replaced the placement or the native frame: undo it.
+                let activated = match state.session {
+                    InteractionSession::Move(m) if m.anchor.is_activated() => {
+                        Some(m.start_placement)
+                    }
+                    _ => None,
+                };
+                let (mut state, mut effects) = match activated {
+                    Some(start) => undo_move_activation(state, start),
+                    None => (state, Vec::new()),
+                };
                 state.session.cancel();
-                let mut effects = vec![
-                    FrameEffect::Ungrab,
-                    FrameEffect::SnapPreview { target: None },
-                ];
+                effects.extend([FrameEffect::Ungrab, FrameEffect::SnapPreview { target: None }]);
                 if !contents {
                     effects.insert(0, FrameEffect::DragOutline { rect: None });
                 }
@@ -343,6 +356,32 @@ pub(super) fn title_click_release(
         super::super::title_action::TitleDoubleClick::Maximize => toggle_max(state),
         super::super::title_action::TitleDoubleClick::Off => (state, vec![FrameEffect::Ungrab]),
     }
+}
+
+/// Undoes what an activated move changed, for a move that ends as a click or a cancel. The
+/// placement goes back to the one it replaced, and the native frame follows it again. The
+/// outline is the caller's to hide.
+fn undo_move_activation(
+    mut state: ControllerState,
+    start: PlacementSnapshot,
+) -> (ControllerState, Vec<FrameEffect>) {
+    if let Some(before) = state.pre_activation_placement.take() {
+        // Leaving a snapped or maximized placement reconfigured the native frame at activation.
+        state.placement = before;
+        let effects = full_configure(before.current, state.extents);
+        return (state, effects);
+    }
+    // A floating move only moved the stored rect while the frame stayed still (outline mode);
+    // live content mode also moved the native frame.
+    let mut effects = Vec::new();
+    if state.placement.current != start.rect {
+        state.placement.current = start.rect;
+        state.placement.floating_restore = start.rect;
+        if state.contents_while_dragging {
+            move_effects_into(&mut effects, start.rect, state.extents);
+        }
+    }
+    (state, effects)
 }
 
 /// Enter `mode` at `rect`, or return to the resume snapshot when already in it.

@@ -155,6 +155,17 @@ pub enum FullscreenIntent {
     Borderless,
 }
 
+/// The placement fields a titlebar move can change while it is live, captured at the press so a
+/// move that ends as a click can put them back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MovePlacement {
+    pub rect: Rect,
+    pub mode: Mode,
+    pub restore: Rect,
+    pub maximize_restore_mode: Mode,
+    pub maximize_restore_rect: Rect,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Managed {
     pub id: WindowId,
@@ -959,6 +970,28 @@ impl WindowModel {
                 self.restore(id);
             }
         }
+    }
+
+    /// Puts back the placement a live move changed, for a move that ended as a click. Returns
+    /// whether the window changed, so the caller can reconfigure its client.
+    pub fn revert_move(&mut self, id: WindowId, placement: MovePlacement) -> bool {
+        let Some(window) = self.get_mut(id) else {
+            return false;
+        };
+        let changed = window.rect != placement.rect
+            || window.mode != placement.mode
+            || window.restore != placement.restore
+            || window.maximize_restore_mode != placement.maximize_restore_mode
+            || window.maximize_restore_rect != placement.maximize_restore_rect;
+        if changed {
+            window.rect = placement.rect;
+            window.mode = placement.mode;
+            window.restore = placement.restore;
+            window.maximize_restore_mode = placement.maximize_restore_mode;
+            window.maximize_restore_rect = placement.maximize_restore_rect;
+            self.bump_revision();
+        }
+        changed
     }
 
     /// Sets the client rect (origin and size) of a managed window.

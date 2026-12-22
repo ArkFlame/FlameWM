@@ -209,6 +209,7 @@ pub(super) fn move_step_into(
     state.session.begin_move(session);
 
     if first_activation && state.placement.mode != PlacementMode::Floating {
+        state.pre_activation_placement = Some(state.placement);
         state.placement.mode = PlacementMode::Floating;
         state.placement.resume = None;
         state.placement.current = plan.frame;

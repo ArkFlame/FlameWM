@@ -108,6 +108,9 @@ pub struct ControllerState {
     /// Last title click (release without drag activation); a second one
     /// inside the double-click window toggles maximize.
     pub last_title_click: Option<TitleClick>,
+    /// Placement a move replaced when it activated from snapped or maximized. A release that
+    /// stays inside the double-click slop puts it back, so a drifting tap is only a click.
+    pub pre_activation_placement: Option<PlacementState>,
     /// `false`: motion only moves an outline; the real frame/client change on release.
     pub contents_while_dragging: bool,
     pub window_margin: i32,
@@ -157,6 +160,7 @@ impl ControllerState {
             hints,
             extents,
             last_title_click: None,
+            pre_activation_placement: None,
             contents_while_dragging: true,
             window_margin: 0,
             last_motion: None,
