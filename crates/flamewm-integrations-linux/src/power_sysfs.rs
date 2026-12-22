@@ -223,9 +223,17 @@ fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
         .iter()
         .filter_map(|battery| battery.percent.map(u32::from))
         .fold((0u32, 0u32), |(sum, count), value| (sum + value, count + 1));
-    let percent = (sum + count / 2)
+    // No battery reports a percent: say so as absent, not as a fabricated 0%, so merge_power can
+    // fall back to UPower or hide the indicator.
+    let Some(percent) = (sum + count / 2)
         .checked_div(count)
-        .map_or(0, |value| u8::try_from(value).unwrap_or(100).min(100));
+        .map(|value| u8::try_from(value).unwrap_or(100).min(100))
+    else {
+        return PowerSnapshot {
+            available: ServiceAvailability::Available,
+            ..PowerSnapshot::default()
+        };
+    };
     let state = if batteries
         .iter()
         .any(|battery| battery.state == PowerState::Discharging)
@@ -645,6 +653,32 @@ mod tests {
         let snapshot = read_power_supply(&sysfs.root);
         // 2 A × 12 V = 24 W.
         assert_eq!(snapshot.power_rate_mw, Some(24_000));
+    }
+
+    #[test]
+    fn battery_without_any_percent_field_is_absent_so_upower_level_wins() {
+        let sysfs = FakeSysfs::new("no-percent");
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("power_now", "8000000"),
+            ],
+        );
+        let sysfs_snapshot = read_power_supply(&sysfs.root);
+        assert!(!sysfs_snapshot.present, "a battery with no percent is not shown as 0%");
+        let upower = PowerSnapshot {
+            available: ServiceAvailability::Available,
+            present: true,
+            percent: 73,
+            state: PowerState::Discharging,
+            ..PowerSnapshot::default()
+        };
+        let merged = merge_power(sysfs_snapshot, upower);
+        assert!(merged.present);
+        assert_eq!(merged.percent, 73);
     }
 
     #[test]
