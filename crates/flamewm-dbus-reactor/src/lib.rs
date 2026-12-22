@@ -369,6 +369,7 @@ struct Handover(Channel);
 // SAFETY: a `Handover` is sent exactly once through a channel and never shared. The opening thread
 // keeps no reference after the send, so the receiving thread is the only user. libdbus is thread-safe
 // here: dbus-rs calls `dbus_threads_init_default` before the first connection opens.
+#[allow(unsafe_code)]
 unsafe impl Send for Handover {}
 
 /// A [`BusPump::connect`] running on a worker thread, so a hung daemon cannot stall the caller. The

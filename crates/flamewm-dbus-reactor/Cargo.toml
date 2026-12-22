@@ -17,5 +17,5 @@ flamewm-integrations-core = { path = "../flamewm-integrations-core" }
 flamewm-reactor = { path = "../flamewm-reactor" }
 rustix = { workspace = true, features = ["event", "time"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
