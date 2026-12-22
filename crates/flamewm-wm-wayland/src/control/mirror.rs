@@ -84,6 +84,61 @@ pub(super) enum MirrorScope {
     Structural,
 }
 
+/// Shell-facing id of connector `name`. The primary keeps the id the shell has always seen, so its
+/// saved settings keys and single-output callers are unchanged; secondaries use their connector name.
+fn output_key<'a>(state: &'a State, name: &'a str) -> &'a str {
+    if name == state.primary_name {
+        OUTPUT_NAME
+    } else {
+        name
+    }
+}
+
+/// Every live output connector name, the primary first. Layout rows are index-aligned with these
+/// names; the primary is added even when a producer left it out of the row (debug/virtual seeds).
+fn output_names(state: &State) -> impl Iterator<Item = &str> + '_ {
+    std::iter::once(state.primary_name.as_str()).chain(
+        state
+            .layout_outputs
+            .iter()
+            .map(String::as_str)
+            .filter(move |name| *name != state.primary_name),
+    )
+}
+
+/// Logical geometry of output `name`. The primary stays output-local, as the single-output path reported it.
+fn output_geometry(state: &State, name: &str) -> crate::model::Rect {
+    if name == state.primary_name {
+        state.output_rect()
+    } else {
+        state.output_rect_on(name)
+    }
+}
+
+/// True when the mirror's output list still matches the live layout, without building it.
+fn outputs_match(prev: &Mirror, state: &State) -> bool {
+    let mut live = output_names(state);
+    prev.outputs.iter().all(|entry| {
+        live.next().is_some_and(|name| {
+            entry.id.as_str() == output_key(state, name)
+                && entry.primary == (name == state.primary_name)
+                && entry.geometry == to_api_rect(output_geometry(state, name))
+                && entry.work_area == to_api_rect(state.work_area_on(name))
+        })
+    }) && live.next().is_none()
+}
+
+fn mirror_outputs(state: &State) -> Vec<MirrorOutput> {
+    output_names(state)
+        .map(|name| MirrorOutput {
+            id: OutputId::new(output_key(state, name)),
+            primary: name == state.primary_name,
+            geometry: to_api_rect(output_geometry(state, name)),
+            work_area: to_api_rect(state.work_area_on(name)),
+        })
+        .collect()
+}
+
 /// Compares the live state against `prev` without building or cloning a snapshot. `false` only
 /// means a rebuild is needed; it never means the mirror changed.
 pub(super) fn mirror_matches(
@@ -94,8 +149,7 @@ pub(super) fn mirror_matches(
 ) -> bool {
     let full = scope == MirrorScope::Full;
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
-    let scalars = prev.output == to_api_rect(state.output_rect())
-        && prev.work_area == to_api_rect(state.work_area())
+    let scalars = outputs_match(prev, state)
         && prev.workspace_count == state.model.workspace_count()
         && prev.active_workspace == state.model.current_workspace()
         && prev.session_locked == state.session_locked
@@ -114,6 +168,7 @@ pub(super) fn mirror_matches(
                     && snap.state == window_state_of(window.minimized, window.mode)
                     && snap.focused == (focused == Some(window.id))
                     && snap.workspace.index == window.workspace as i32
+                    && snap.output.as_str() == output_key(state, state.window_output_name(window.id))
                     && toplevel_metadata_matches(
                         state,
                         x11,
@@ -221,7 +276,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
                     index: window.workspace as i32,
                     revision: 1,
                 },
-                output: WaylandDesktop::output_id(),
+                output: OutputId::new(output_key(state, state.window_output_name(window.id))),
                 state_generation: 1,
                 unresponsive: false,
                 skip_taskbar: false,
@@ -232,8 +287,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     Mirror {
         windows,
-        output: to_api_rect(state.output_rect()),
-        work_area: to_api_rect(state.work_area()),
+        outputs: mirror_outputs(state),
         workspace_count: state.model.workspace_count(),
         active_workspace: state.model.current_workspace(),
         workspace_revision,

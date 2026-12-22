@@ -80,12 +80,22 @@ use self::switcher::*;
 /// Output name the compositor advertises to the shell; the nested compositor has one output.
 const OUTPUT_NAME: &str = "wayland-0";
 
+/// One live output in the compositor layout. The primary is always first and carries `primary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorOutput {
+    pub id: OutputId,
+    pub primary: bool,
+    /// Logical layout geometry; the primary keeps its output-local size, as the single-output path always did.
+    pub geometry: Rect,
+    pub work_area: Rect,
+}
+
 /// Compositor facts the engine reads. Refreshed by `Service::sync` before each D-Bus turn.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Mirror {
     pub windows: Vec<WindowSnapshot>,
-    pub output: Rect,
-    pub work_area: Rect,
+    /// Every live output, primary first. Never empty once built by `build_mirror`.
+    pub outputs: Vec<MirrorOutput>,
     pub workspace_count: usize,
     pub active_workspace: usize,
     /// Revision of the workspace topology/active pair, advanced by the control service.
@@ -96,6 +106,18 @@ pub struct Mirror {
 }
 
 impl Mirror {
+    /// The primary output, which the shell treats as the default placement target.
+    #[must_use]
+    pub fn primary(&self) -> Option<&MirrorOutput> {
+        self.outputs.iter().find(|output| output.primary)
+    }
+
+    /// The live output with `id`, if the mirror holds it.
+    #[must_use]
+    pub fn output(&self, id: &OutputId) -> Option<&MirrorOutput> {
+        self.outputs.iter().find(|output| &output.id == id)
+    }
+
     /// Managed-window count per workspace, as the shared pager occupancy contract expects.
     #[must_use]
     pub fn workspace_occupancy(&self) -> Vec<usize> {

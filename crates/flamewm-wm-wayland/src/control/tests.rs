@@ -474,3 +474,66 @@ fn mirror_occupancy_counts_windows_per_workspace() {
     };
     assert_eq!(mirror.workspace_occupancy(), vec![0, 2, 0]);
 }
+
+/// A second monitor is listed beside the primary, and a window on it gets that monitor's work area
+/// rather than the primary's.
+#[test]
+fn every_mirror_output_is_reported_with_its_own_work_area() {
+    use flamewm_api::Rect;
+    use flamewm_api::ports::{DisplayPort, WindowPort, WorkAreaPort};
+    use flamewm_api::window::WindowState;
+    use flamewm_api::WorkspaceRef;
+
+    let primary = OutputId::new("wayland-0");
+    let side = OutputId::new("VGA-1");
+    let window = WindowSnapshot {
+        reference: WindowRef::new(7, 1),
+        title: String::new(),
+        app_id: DesktopAppId::default(),
+        outer_geometry: Rect::new(1700, 100, 400, 300),
+        restore_geometry: Rect::new(1700, 100, 400, 300),
+        state: WindowState::Normal,
+        sticky: false,
+        focused: false,
+        workspace: WorkspaceRef::new(1, 1),
+        output: side.clone(),
+        state_generation: 1,
+        unresponsive: false,
+        skip_taskbar: false,
+        attention: false,
+    };
+    let desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            windows: vec![window],
+            outputs: vec![
+                MirrorOutput {
+                    id: primary.clone(),
+                    primary: true,
+                    geometry: Rect::new(0, 0, 1600, 900),
+                    work_area: Rect::new(0, 0, 1600, 870),
+                },
+                MirrorOutput {
+                    id: side.clone(),
+                    primary: false,
+                    geometry: Rect::new(1600, 0, 1360, 768),
+                    work_area: Rect::new(1600, 0, 1360, 740),
+                },
+            ],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+    };
+
+    let display = desktop.display_snapshot().expect("display snapshot");
+    assert_eq!(display.outputs.len(), 2, "both live outputs are reported");
+    assert!(display.outputs[0].primary && !display.outputs[1].primary);
+    assert_eq!(display.outputs[1].connector, "VGA-1");
+    assert_eq!(display.outputs[1].geometry, Rect::new(1600, 0, 1360, 768));
+    assert_eq!(
+        desktop.work_area(WindowRef::new(7, 1)).expect("managed window"),
+        Rect::new(1600, 0, 1360, 740),
+        "a window on the side output reserves against that output's work area"
+    );
+    assert_eq!(desktop.base_work_areas().expect("work areas").len(), 2);
+}
