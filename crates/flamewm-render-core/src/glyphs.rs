@@ -521,7 +521,8 @@ impl FontCache {
             self.faces.clear();
         }
         self.faces.push(font);
-        self.face_files.insert(file.to_path_buf(), self.faces.len() - 1);
+        self.face_files
+            .insert(file.to_path_buf(), self.faces.len() - 1);
         Some(self.faces.len() - 1)
     }
 
