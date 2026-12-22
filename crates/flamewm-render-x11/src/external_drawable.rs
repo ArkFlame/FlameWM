@@ -172,6 +172,20 @@ fn image_lru_touch(lru: &mut VecDeque<ExternalImageKey>, key: ExternalImageKey) 
     lru.push_back(key);
 }
 
+/// Bound for the core solid-colour pixel map, matching the app-wide colour cache. Without it,
+/// every distinct opaque colour a long session fills on the core path stays in the map forever.
+const CORE_PIXEL_CAPACITY: usize = 512;
+
+/// Records the colormap pixel for `rgb`, evicting one entry first when the map is full.
+fn remember_core_pixel(pixels: &mut HashMap<[u8; 3], u64>, rgb: [u8; 3], pixel: u64) {
+    if pixels.len() >= CORE_PIXEL_CAPACITY
+        && let Some(evicted) = pixels.keys().next().copied()
+    {
+        pixels.remove(&evicted);
+    }
+    pixels.insert(rgb, pixel);
+}
+
 fn external_content_hash(rgba8: &[u8]) -> u64 {
     // Word-at-a-time FNV-style mix: one multiply per 8 bytes instead of per byte.
     const PRIME: u64 = 0x100000001b3;
@@ -576,7 +590,7 @@ impl ExternalDrawableTarget {
             Some(pixel) => pixel,
             None => {
                 let pixel = alloc_pixel(display, colormap, color)?;
-                self.core_pixels.insert(rgb, pixel);
+                remember_core_pixel(&mut self.core_pixels, rgb, pixel);
                 pixel
             }
         };
@@ -1234,6 +1248,28 @@ mod tests {
             dst_h: 1,
             palette: [255, 255, 255, 255],
         }
+    }
+
+    #[test]
+    fn core_pixel_map_stays_bounded_and_keeps_newest() {
+        // Distinct RGB per step: the low three bytes of a big-endian u32 are unique below 2^24.
+        let rgb_of = |step: u32| {
+            let [_, r, g, b] = step.to_be_bytes();
+            [r, g, b]
+        };
+        let mut pixels = HashMap::new();
+        let total = CORE_PIXEL_CAPACITY + 100;
+        for step in 0..total {
+            let step = u32::try_from(step).expect("small step");
+            remember_core_pixel(&mut pixels, rgb_of(step), u64::from(step));
+            assert!(pixels.len() <= CORE_PIXEL_CAPACITY);
+        }
+        assert_eq!(pixels.len(), CORE_PIXEL_CAPACITY);
+        let newest = u32::try_from(total - 1).expect("small step");
+        assert_eq!(
+            pixels.get(&rgb_of(newest)).copied(),
+            Some(u64::from(newest))
+        );
     }
 
     #[test]
