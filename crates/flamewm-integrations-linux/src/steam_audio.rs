@@ -108,13 +108,28 @@ fn names_executable(name: &str, binary: Option<&str>) -> bool {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
 }
 
-/// A stream needs a Steam identity when it has no name or only an executable-shaped one.
+/// A name that identifies no game: missing, blank, or executable-shaped.
+fn names_nothing(value: Option<&str>, binary: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        let value = value.trim();
+        value.is_empty() || names_executable(value, binary)
+    })
+}
+
+/// An icon that identifies no game: missing, blank, executable-shaped, or the generic glyph
+/// the shell falls back to.
+fn icon_names_nothing(icon: Option<&str>, binary: Option<&str>) -> bool {
+    names_nothing(icon, binary)
+        || icon.is_some_and(|icon| {
+            matches!(icon.trim(), "application-x-executable" | "audio-x-generic")
+        })
+}
+
+/// A stream needs a Steam identity when its name or its icon identifies no game.
 pub(crate) fn needs_identity(stream: &AudioStreamSnapshot) -> bool {
     let binary = stream.process_binary.as_deref().and_then(executable_name);
-    stream
-        .app_name
-        .as_deref()
-        .is_none_or(|name| names_executable(name, binary))
+    names_nothing(stream.app_name.as_deref(), binary)
+        || icon_names_nothing(stream.icon_name.as_deref(), binary)
 }
 
 /// Fill only missing or executable-shaped fields after identifying a local Steam game.
@@ -152,20 +167,15 @@ pub(crate) fn enrich_legacy_stream(stream: &mut AudioStreamSnapshot, pid: Option
     else {
         return;
     };
-    // `needs_identity` held on entry, so the name is missing or executable-shaped.
-    stream.app_name = Some(name);
+    // Replace only the fields that identify no game; a real name or icon keeps its value.
     let binary = stream.process_binary.as_deref().and_then(executable_name);
-    if stream
-        .app_id
-        .as_deref()
-        .is_none_or(|value| names_executable(value, binary))
-    {
+    if names_nothing(stream.app_name.as_deref(), binary) {
+        stream.app_name = Some(name);
+    }
+    if names_nothing(stream.app_id.as_deref(), binary) {
         stream.app_id = Some(format!("steam_app_{id}"));
     }
-    if stream.icon_name.as_deref().is_none_or(|value| {
-        names_executable(value, binary)
-            || matches!(value, "application-x-executable" | "audio-x-generic")
-    }) {
+    if icon_names_nothing(stream.icon_name.as_deref(), binary) {
         stream.icon_name = Some(format!("steam_icon_{id}"));
     }
 }
@@ -214,26 +224,40 @@ mod tests {
     }
 
     #[test]
-    fn only_executable_shaped_streams_need_a_steam_identity() {
-        let stream = |name: Option<&str>, binary: &str| AudioStreamSnapshot {
-            app_name: name.map(str::to_owned),
-            process_binary: Some(binary.to_owned()),
-            ..AudioStreamSnapshot::default()
+    fn only_placeholder_identity_streams_need_a_steam_identity() {
+        let steam = |name: Option<&str>, icon: Option<&str>, binary: &str| {
+            needs_identity(&AudioStreamSnapshot {
+                app_name: name.map(str::to_owned),
+                icon_name: icon.map(str::to_owned),
+                process_binary: Some(binary.to_owned()),
+                ..AudioStreamSnapshot::default()
+            })
         };
-        assert!(needs_identity(&stream(Some("hl_linux"), "/games/hl_linux")));
-        assert!(needs_identity(&stream(Some("factorio"), "/games/factorio")));
-        assert!(needs_identity(&stream(
+        assert!(steam(Some("hl_linux"), Some("hl_linux"), "/games/hl_linux"));
+        assert!(steam(Some("factorio"), Some("factorio"), "/games/factorio"));
+        assert!(steam(
             Some("Half-Life.exe"),
+            Some("wine"),
             "/usr/lib/wine/wine64-preloader"
-        )));
-        assert!(needs_identity(&AudioStreamSnapshot::default()));
-        assert!(!needs_identity(&stream(
+        ));
+        assert!(steam(Some(" "), Some("steam_icon_70"), "/games/hl2"));
+        assert!(steam(None, None, "/games/hl2"));
+        assert!(steam(Some("Half-Life 2"), None, "/games/hl2"));
+        assert!(steam(
+            Some("Half-Life 2"),
+            Some("audio-x-generic"),
+            "/games/hl2"
+        ));
+        assert!(steam(Some("Half-Life 2"), Some("hl_linux"), "/games/hl2"));
+        assert!(!steam(
             Some("Firefox"),
+            Some("org.mozilla.firefox"),
             "/usr/lib/firefox/firefox"
-        )));
-        assert!(!needs_identity(&stream(
+        ));
+        assert!(!steam(
             Some("Spotify"),
+            Some("com.spotify.Client"),
             "/usr/bin/spotify"
-        )));
+        ));
     }
 }
