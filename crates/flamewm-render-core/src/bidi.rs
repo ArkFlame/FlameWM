@@ -162,7 +162,11 @@ fn join_arabic(characters: &mut [char]) {
 /// this string, so advances match the glyphs drawn. Borrows the input when it has no Arabic letters.
 #[must_use]
 pub(crate) fn joined(text: &str) -> Cow<'_, str> {
-    if text.is_ascii() || !text.chars().any(|character| arabic_letter(character).is_some()) {
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|character| arabic_letter(character).is_some())
+    {
         return Cow::Borrowed(text);
     }
     let mut characters: Vec<char> = text.chars().collect();
