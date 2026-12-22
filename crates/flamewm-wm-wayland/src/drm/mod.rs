@@ -4992,8 +4992,20 @@ mod tests {
         // Its global logical x=1300 is 60 logical pixels left of the right output.
         for (output, scale, expected_x, expected_y, width) in [
             (crate::model::Rect::new(0, 0, 1360, 768), 1.0, 1300, 20, 120),
-            (crate::model::Rect::new(1360, 0, 1066, 600), 1.5, -90, 30, 180),
-            (crate::model::Rect::new(-1280, 100, 1280, 720), 1.25, 3225, -100, 150),
+            (
+                crate::model::Rect::new(1360, 0, 1066, 600),
+                1.5,
+                -90,
+                30,
+                180,
+            ),
+            (
+                crate::model::Rect::new(-1280, 100, 1280, 720),
+                1.25,
+                3225,
+                -100,
+                150,
+            ),
         ] {
             let start = super::render::physical_point(1300, 20, scale);
             // Smithay keeps the geometry it is given: the element's physical size is the scaled one.

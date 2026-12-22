@@ -426,13 +426,12 @@ pub(crate) fn physical_point(x: i32, y: i32, scale: f64) -> Point<i32, Physical>
 
 /// Project a layout-space point into an output before rounding to device pixels.
 #[cfg(feature = "multi-gpu")]
-pub(crate) fn output_local_point(
-    x: i32,
-    y: i32,
-    output: Rect,
-    scale: f64,
-) -> Point<i32, Physical> {
-    physical_point(x.saturating_sub(output.x), y.saturating_sub(output.y), scale)
+pub(crate) fn output_local_point(x: i32, y: i32, output: Rect, scale: f64) -> Point<i32, Physical> {
+    physical_point(
+        x.saturating_sub(output.x),
+        y.saturating_sub(output.y),
+        scale,
+    )
 }
 
 /// A logical corner radius in physical pixels at `scale`; identity at 1.0.
@@ -928,7 +927,11 @@ fn managed_client_run_into(
     out: &mut Vec<Elem>,
     projection: ClientRunProjection,
 ) -> Option<[u8; 4]> {
-    let ClientRunProjection { scale, visible, nothing_above } = projection;
+    let ClientRunProjection {
+        scale,
+        visible,
+        nothing_above,
+    } = projection;
     let managed = state.model.get(id)?;
     let radii = if managed.client_side {
         // The client draws its own rounded frame, but its backdrop must still leave
@@ -1014,7 +1017,16 @@ pub(crate) fn rebuild_window_client_run(
         visible: client_backdrop_rect(state.output_rect(), scale),
         nothing_above: false,
     };
-    managed_client_run_into(state, id, renderer, &mut decorations, &surface, out, projection).is_some()
+    managed_client_run_into(
+        state,
+        id,
+        renderer,
+        &mut decorations,
+        &surface,
+        out,
+        projection,
+    )
+    .is_some()
 }
 
 /// Builds the frame's scene like `build_elements_into` and also reports each managed window's client run
@@ -1202,7 +1214,10 @@ mod output_layer_origin_tests {
         assert_eq!((local.x, local.y), (1, 1));
         let global = physical_point(1002, -1000, 1.25);
         let origin = physical_point(output.x, output.y, 1.25);
-        assert_ne!((global.x - origin.x, global.y - origin.y), (local.x, local.y));
+        assert_ne!(
+            (global.x - origin.x, global.y - origin.y),
+            (local.x, local.y)
+        );
         let edge = output_local_point(output.x, output.y, output, 1.25);
         assert_eq!((edge.x, edge.y), (0, 0));
     }
@@ -1688,7 +1703,11 @@ fn scene_elements_with(
                             &mut *decorations,
                             &surface,
                             out,
-                            ClientRunProjection { scale, visible, nothing_above },
+                            ClientRunProjection {
+                                scale,
+                                visible,
+                                nothing_above,
+                            },
                         ) else {
                             return;
                         };

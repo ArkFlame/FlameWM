@@ -689,7 +689,8 @@ where
                     Some((sx, sy)) => Scale::from((scale * sx, scale * sy)),
                     None => Scale::from(scale),
                 };
-                let location = crate::render::output_local_point(frame.x, frame.y, output_rect, scale);
+                let location =
+                    crate::render::output_local_point(frame.x, frame.y, output_rect, scale);
                 out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
                     renderer,
                     &surface,
