@@ -210,6 +210,19 @@ fn tab_clear_removes_the_stop_at_the_cursor_or_every_stop() {
 }
 
 #[test]
+fn a_width_change_keeps_the_tab_stops_the_program_set() {
+    let mut screen = Screen::new(40, 1, 0);
+    // Clear every default stop, then set one at column 5; a widen must not bring the cleared defaults back.
+    feed(&mut screen, b"\x1b[3g\x1b[1;6H\x1bH");
+    screen.resize(60, 1);
+    feed(&mut screen, b"\x1b[1G\t");
+    assert_eq!(screen.cursor(), (0, 5), "the HTS stop survives the resize");
+    // Columns added by the widen take the default every-eighth stop: the next stop after 5 is column 40.
+    feed(&mut screen, b"\t");
+    assert_eq!(screen.cursor(), (0, 40));
+}
+
+#[test]
 fn synchronized_output_holds_damage_until_the_reset() {
     let mut screen = Screen::new(10, 2, 0);
     let _ = screen.take_dirty();

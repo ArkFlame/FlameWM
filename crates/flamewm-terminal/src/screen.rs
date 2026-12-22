@@ -122,9 +122,13 @@ pub struct Screen {
 /// Most zero-width scalars one cell keeps. Further marks are dropped, which bounds what a Zalgo-style line can cost.
 const MAX_MARKS_PER_CELL: usize = 8;
 
-/// Default tab stops: every eighth column, excluding column 0.
+/// Whether column `c` has a default tab stop: every eighth column, excluding column 0.
+fn default_tab(c: usize) -> bool {
+    c % 8 == 0 && c != 0
+}
+
 fn default_tabs(cols: usize) -> Vec<bool> {
-    (0..cols).map(|c| c % 8 == 0 && c != 0).collect()
+    (0..cols).map(default_tab).collect()
 }
 
 impl Screen {
@@ -564,10 +568,12 @@ impl Screen {
         self.dirty_rows.clear();
         self.dirty_rows.resize(rows, false);
         self.mark_all();
-        // Tab stops depend on the column count alone: a height-only resize keeps them, including any stop the
-        // program set with HTS, so no tab list is rebuilt.
+        // A width change keeps every stop the program set or cleared: the columns that survive keep their entry, and
+        // only columns added by a widen take the default stop (`alacritty_terminal` `TabStops::resize`, xterm).
         if cols_changed {
-            self.tabs = default_tabs(cols);
+            let kept = self.tabs.len();
+            self.tabs.truncate(cols);
+            self.tabs.extend((kept..cols).map(default_tab));
         }
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
