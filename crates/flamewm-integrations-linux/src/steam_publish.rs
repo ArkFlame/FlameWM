@@ -5,12 +5,25 @@
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use flamewm_api::system::{AudioSnapshot, AudioStreamSnapshot};
 use flamewm_integrations_core::pulse::PulseController;
 
 type Callback = Arc<Mutex<Box<dyn FnMut(AudioSnapshot) + Send>>>;
 const MAX_LOOKUPS: usize = 128;
+// A missing manifest may appear after a library mounts. Retry only a few times
+// per stream identity, even if unrelated Pulse revisions arrive continuously.
+const MISS_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
+struct Retry {
+    attempts: usize,
+    due: Instant,
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -35,6 +48,7 @@ struct State {
     latest: Option<AudioSnapshot>,
     keys: BTreeMap<Key, usize>,
     resolved: BTreeMap<Key, AudioStreamSnapshot>,
+    retries: BTreeMap<Key, Retry>,
 }
 
 impl State {
@@ -70,26 +84,58 @@ impl State {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.resolved.retain(|key, _| keys.contains_key(key));
+        self.retries.retain(|key, _| keys.contains_key(key));
         self.keys = keys;
         self.latest = Some(snapshot);
     }
 
-    fn next_job(&self) -> Option<(Key, AudioStreamSnapshot, u64)> {
+    fn next_job(&self, now: Instant) -> Option<(Key, AudioStreamSnapshot, u64)> {
         if self.closed {
             return None;
         }
         let latest = self.latest.as_ref()?;
         self.keys.iter().find_map(|(key, index)| {
-            (!self.resolved.contains_key(key))
+            (!self.resolved.contains_key(key)
+                || self.retries.get(key).is_some_and(|retry| retry.due <= now))
                 .then(|| (key.clone(), latest.streams[*index].clone(), self.epoch))
         })
     }
 
-    fn complete(&mut self, key: Key, stream: AudioStreamSnapshot, epoch: u64) -> bool {
+    fn next_retry(&self) -> Option<Instant> {
+        self.retries.values().map(|retry| retry.due).min()
+    }
+
+    fn complete(
+        &mut self,
+        key: Key,
+        stream: AudioStreamSnapshot,
+        epoch: u64,
+        now: Instant,
+    ) -> bool {
         if self.closed || self.epoch != epoch || !self.keys.contains_key(&key) {
             return false;
         }
-        // Cache misses too, until the stream disappears or its identity changes.
+        let enriched = stream.app_name != key.app_name
+            || stream.app_id != key.app_id
+            || stream.icon_name != key.icon_name;
+        if enriched {
+            self.retries.remove(&key);
+        } else {
+            let attempts = self
+                .retries
+                .remove(&key)
+                .map_or(0, |retry| retry.attempts);
+            if let Some(delay) = MISS_RETRY_DELAYS.get(attempts) {
+                self.retries.insert(
+                    key.clone(),
+                    Retry {
+                        attempts: attempts + 1,
+                        due: now + *delay,
+                    },
+                );
+            }
+        }
+        // Retain the result between retries, including after the final miss.
         self.resolved.insert(key, stream);
         true
     }
@@ -157,7 +203,7 @@ impl Publisher {
         }
         state.update(snapshot.clone(), pids);
         let projected = state.project(snapshot);
-        if state.next_job().is_some() {
+        if state.next_job(Instant::now()).is_some() {
             match self.wake.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {}
             }
@@ -185,47 +231,57 @@ fn work(
     callback: Callback,
     controller: Arc<Mutex<PulseController>>,
 ) {
-    while wake.recv().is_ok() {
-        loop {
-            let job = {
-                let state = lock(&state);
-                if state.closed {
-                    return;
-                }
-                state.next_job()
-            };
-            let Some((key, mut stream, epoch)) = job else {
-                break;
-            };
-            // All process and Steam library IO occurs without Pulse or state locks.
-            crate::steam_audio::enrich_legacy_stream(&mut stream, Some(key.pid.to_string()));
-            let mut callback = lock(&callback);
-            let mut state = lock(&state);
+    loop {
+        let (job, deadline) = {
+            let state = lock(&state);
             if state.closed {
                 return;
             }
-            if !state.complete(key, stream, epoch) {
-                continue;
+            (state.next_job(Instant::now()), state.next_retry())
+        };
+        let Some((key, mut stream, epoch)) = job else {
+            // A new publication or close wakes us immediately. Otherwise the
+            // earliest retry deadline wakes us without requiring a Pulse event.
+            let disconnected = match deadline {
+                Some(deadline) => matches!(
+                    wake.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ),
+                None => wake.recv().is_err(),
+            };
+            if disconnected {
+                return;
             }
-            let projected = if let Some(latest) = state.latest.as_ref() {
-                let current = lock(&controller).snapshot();
-                if (
-                    current.generation,
-                    current.server_generation,
-                    current.revision,
-                ) == (latest.generation, latest.server_generation, latest.revision)
-                {
-                    Some(state.project(latest.clone()))
-                } else {
-                    None
-                }
+            continue;
+        };
+        // All process and Steam library IO occurs without Pulse or state locks.
+        crate::steam_audio::enrich_legacy_stream(&mut stream, Some(key.pid.to_string()));
+        let mut callback = lock(&callback);
+        let mut state = lock(&state);
+        if state.closed {
+            return;
+        }
+        if !state.complete(key, stream, epoch, Instant::now()) {
+            continue;
+        }
+        let projected = if let Some(latest) = state.latest.as_ref() {
+            let current = lock(&controller).snapshot();
+            if (
+                current.generation,
+                current.server_generation,
+                current.revision,
+            ) == (latest.generation, latest.server_generation, latest.revision)
+            {
+                Some(state.project(latest.clone()))
             } else {
                 None
-            };
-            drop(state);
-            if let Some(projected) = projected {
-                callback(projected);
             }
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(projected) = projected {
+            callback(projected);
         }
     }
 }
@@ -252,27 +308,27 @@ mod tests {
     fn stale_results_cannot_replace_a_new_stream_or_a_closed_session() {
         let mut state = State::default();
         state.update(snapshot(1, 7), BTreeMap::from([(7, 123)]));
-        let (old, mut result, epoch) = state.next_job().unwrap();
+        let (old, mut result, epoch) = state.next_job(Instant::now()).unwrap();
         result.app_name = Some("Half-Life".to_owned());
         state.update(snapshot(2, 8), BTreeMap::from([(8, 124)]));
-        assert!(!state.complete(old.clone(), result.clone(), epoch));
+        assert!(!state.complete(old.clone(), result.clone(), epoch, Instant::now()));
         state.update(snapshot(3, 7), BTreeMap::from([(7, 123)]));
         assert!(
-            !state.complete(old, result, epoch),
+            !state.complete(old, result, epoch, Instant::now()),
             "reused IDs must not accept stale results"
         );
-        let (key, stream, epoch) = state.next_job().unwrap();
+        let (key, stream, epoch) = state.next_job(Instant::now()).unwrap();
         state.closed = true;
-        assert!(!state.complete(key, stream, epoch));
+        assert!(!state.complete(key, stream, epoch, Instant::now()));
     }
 
     #[test]
     fn cached_identity_preserves_newer_volume_and_rejects_old_revisions() {
         let mut state = State::default();
         state.update(snapshot(1, 7), BTreeMap::from([(7, 123)]));
-        let (key, mut result, epoch) = state.next_job().unwrap();
+        let (key, mut result, epoch) = state.next_job(Instant::now()).unwrap();
         result.app_name = Some("Half-Life".to_owned());
-        assert!(state.complete(key, result, epoch));
+        assert!(state.complete(key, result, epoch, Instant::now()));
         let mut newer = snapshot(2, 7);
         newer.streams[0].volume_percent = 75;
         state.update(newer.clone(), BTreeMap::from([(7, 123)]));
@@ -280,6 +336,43 @@ mod tests {
         assert_eq!(projected.streams[0].app_name.as_deref(), Some("Half-Life"));
         assert_eq!(projected.streams[0].volume_percent, 75);
         assert!(state.project(snapshot(1, 7)).streams[0].app_name.is_none());
-        assert!(state.next_job().is_none());
+        assert!(state.next_job(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn misses_retry_at_bounded_deadlines_without_pulse_events() {
+        let mut state = State::default();
+        let mut now = Instant::now();
+        state.update(snapshot(1, 7), BTreeMap::from([(7, 123)]));
+        let (key, stream, epoch) = state.next_job(now).unwrap();
+        assert!(state.complete(key, stream, epoch, now));
+        for delay in MISS_RETRY_DELAYS {
+            let due = now + delay;
+            assert_eq!(state.next_retry(), Some(due));
+            assert!(state.next_job(now).is_none());
+            // A volume revision does not reset the retry budget or deadline.
+            state.update(snapshot(2, 7), BTreeMap::from([(7, 123)]));
+            assert_eq!(state.next_retry(), Some(due));
+            let (key, stream, epoch) = state.next_job(due).unwrap();
+            assert!(state.complete(key, stream, epoch, due));
+            now = due;
+        }
+        assert!(state.next_retry().is_none());
+        assert!(state.next_job(now + Duration::from_secs(60)).is_none());
+    }
+
+    #[test]
+    fn successful_retry_cancels_the_deadline() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.update(snapshot(1, 7), BTreeMap::from([(7, 123)]));
+        let (key, stream, epoch) = state.next_job(now).unwrap();
+        assert!(state.complete(key, stream, epoch, now));
+        let due = state.next_retry().unwrap();
+        let (key, mut stream, epoch) = state.next_job(due).unwrap();
+        stream.app_name = Some("Half-Life".to_owned());
+        assert!(state.complete(key, stream, epoch, due));
+        assert!(state.next_retry().is_none());
+        assert!(state.next_job(due).is_none());
     }
 }
