@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn owner_of_the_owner_is_not_part_of_the_group() {
         let links = [(2, Some(1)), (3, Some(2))];
-        assert!(followers(3, &links).is_empty());
+        assert_eq!(followers(3, &links).len(), 0);
         assert_eq!(followers(1, &links), vec![2, 3]);
     }
 }

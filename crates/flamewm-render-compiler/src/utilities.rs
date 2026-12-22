@@ -750,12 +750,13 @@ mod tests {
     /// taskbar-indicator work: the Taskbar items body gained the Show media / Show Bluetooth /
     /// Show notifications / Show AI usage toggle pairs that write the same stable `taskbarShow*`
     /// keys the status-indicator menu disables (ui/settings.html).
+    /// Re-pinned 1_049_398 -> 1_031_497 for #83-#86: the Settings rows that had no runtime effect were removed.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_049_398, 0x327d_0f9f_ad30_05ae)
+            (1_031_497, 0xd66e_c8a8_a4ce_441b)
         );
     }
 

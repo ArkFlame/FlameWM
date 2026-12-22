@@ -108,7 +108,7 @@ fn night_light_schedule_shows_fixed_times_whenever_the_schedule_is_on() {
     transport
         .responses
         .push_back(Ok(ControlResponse::Settings(snapshot)));
-    let mut application = settings_application(transport);
+    let application = settings_application(transport);
     let mut document = ProbeDocument::default();
     application.sync(&mut document).expect("sync schedule");
     assert!(document.visible["night-shift-start-row"]);

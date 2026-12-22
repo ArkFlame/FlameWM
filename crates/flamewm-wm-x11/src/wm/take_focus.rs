@@ -23,7 +23,7 @@ pub(super) fn focus_delivery(input: Option<bool>, has_take_focus: bool) -> Focus
 /// The `WM_HINTS` fields the WM reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WmHints {
-    /// The input value; `None` when the InputHint flag is absent (ICCCM: absent means false).
+    /// The input value; `None` when the `InputHint` flag is absent (ICCCM: absent means false).
     pub input: Option<bool>,
     /// ICCCM 4.1.2.4 `XUrgencyHint`: the client asks for the user's attention.
     pub urgent: bool,
