@@ -32,9 +32,11 @@ const TEMP_TAIL: &str = ".flamepart";
 /// Filesystem checks are not atomic with writes; do not extract into a tree that another process
 /// can modify concurrently. Archive validation is also not atomic with a changing archive.
 ///
-/// A cancel or failure after writing starts keeps the entries already finished: only the temporary
-/// file of the entry in progress is removed, and the destination is removed only when this call
-/// created it and it is still empty.
+/// For zip and tar, a cancel or failure after writing keeps the entries already finished: only the
+/// temporary file of the entry in progress is removed, and the destination is removed only when
+/// this call created it and it is still empty. 7z is different: it stages its output and moves the
+/// top-level items into `dest` after the tool finishes, and a cancel during the move rolls those
+/// items back (see `sevenz::extract`).
 pub fn extract(
     archive: &Path,
     dest: &Path,

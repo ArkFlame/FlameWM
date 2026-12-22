@@ -1,8 +1,9 @@
 //! The archive window: browse one archive, extract all or the selection, or create an archive from
 //! paths. Each operation runs on one worker thread that reports through the library's `Reporter`
 //! sink. The window only places the numbers it receives. Closing the window cancels the running
-//! job. A cancelled create removes its `.partial` output; a cancelled extraction keeps the files it
-//! had already finished, and the status line says so.
+//! job. A cancelled create removes its `.partial` output. A cancelled zip or tar extraction keeps
+//! the files it had already finished; a cancelled 7z extraction rolls its moved items back. The
+//! status line says which.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -316,8 +317,19 @@ pub enum Start {
 
 /// Status text for a cancelled create: the library removed its `.partial` output.
 const CANCELLED_CREATE: &str = "Cancelled, partial output removed";
-/// Status text for a cancelled extraction: the library keeps the entries it finished.
+/// Status text for a cancelled zip or tar extraction: the library keeps the entries it finished.
 const CANCELLED_EXTRACT: &str = "Cancelled, finished files were kept";
+/// Status text for a cancelled 7z extraction: its staged output and moved items are rolled back.
+const CANCELLED_EXTRACT_7Z: &str = "Cancelled, partial output removed";
+
+/// The cancelled status for an extraction of `archive`: only 7z rolls its moved items back.
+fn cancelled_extract_text(archive: &Path) -> &'static str {
+    if matches!(Format::detect(archive), Ok(Format::SevenZ)) {
+        CANCELLED_EXTRACT_7Z
+    } else {
+        CANCELLED_EXTRACT
+    }
+}
 
 /// A unit of work: runs against the cancel token and reports progress through the sink.
 type Work = Box<
@@ -672,10 +684,11 @@ impl App {
         let dest = free_destination(&archive);
         self.set_status(format!("Extracting to {}", dest.display()), false);
         let what = format!("Extracted to {}", dest.display());
+        let cancelled = cancelled_extract_text(&archive);
         self.last_selection.clone_from(&selection);
         self.start_job(
             what,
-            CANCELLED_EXTRACT,
+            cancelled,
             Box::new(move |cancel, sink| match password {
                 Some(password) => flamewm_archiver::extract_with_password(
                     &archive,
@@ -1580,12 +1593,12 @@ mod tests {
         }
     }
 
-    /// Each cancelled job names what it kept. Only a create removes its output, so an extraction
-    /// must not claim that its finished files were removed.
+    /// Each cancelled job names what it kept: a create removes its output, a zip or tar extraction
+    /// keeps its finished files, and a 7z extraction rolls back.
     #[test]
     fn cancelled_jobs_report_what_they_kept() {
         let (mut app, _rx) = idle_app();
-        for cancelled in [CANCELLED_CREATE, CANCELLED_EXTRACT] {
+        for cancelled in [CANCELLED_CREATE, CANCELLED_EXTRACT, CANCELLED_EXTRACT_7Z] {
             app.reply(Reply::Done {
                 what: String::from("job"),
                 cancelled,
@@ -1594,6 +1607,13 @@ mod tests {
             });
             assert_eq!(app.status, cancelled);
         }
+    }
+
+    #[test]
+    fn cancelled_extract_text_follows_the_format() {
+        assert_eq!(cancelled_extract_text(Path::new("a.zip")), CANCELLED_EXTRACT);
+        assert_eq!(cancelled_extract_text(Path::new("a.tar")), CANCELLED_EXTRACT);
+        assert_eq!(cancelled_extract_text(Path::new("a.7z")), CANCELLED_EXTRACT_7Z);
     }
 
     /// Encrypted zip: no password opens the prompt, a wrong one reopens it, the right one extracts.
