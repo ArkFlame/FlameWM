@@ -1145,24 +1145,26 @@ fn stage_and_move(
     // precheck proved each destination absent, so a rollback only removes paths
     // this call created; pre-existing destination data is never touched.
     let mut moved: Vec<(PathBuf, bool)> = Vec::new();
+    // Directories this run created to hold nested targets; a rollback removes them again.
+    let mut made: Vec<PathBuf> = Vec::new();
     for (index, (src, target, is_dir)) in pairs.into_iter().enumerate() {
         if cancel.is_cancelled() {
-            rollback_moved(&mut moved);
+            rollback_moved(&mut moved, &mut made);
             return Err(ArchiveError::Cancelled);
         }
         if let Some(parent) = target.parent()
-            && let Err(err) = fs::create_dir_all(parent)
+            && let Err(err) = create_dir_all_recorded(parent, &mut made)
         {
-            rollback_moved(&mut moved);
+            rollback_moved(&mut moved, &mut made);
             return Err(err.into());
         }
         if let Err(err) = rename_no_replace(&src, &target, is_dir) {
-            rollback_moved(&mut moved);
+            rollback_moved(&mut moved, &mut made);
             return Err(err.into());
         }
         moved.push((target.clone(), is_dir));
         if let Err(err) = tally(&target, &mut summary) {
-            rollback_moved(&mut moved);
+            rollback_moved(&mut moved, &mut made);
             return Err(err);
         }
         let snapshot = Progress {
@@ -1213,18 +1215,36 @@ fn rename_no_replace(src: &Path, target: &Path, is_dir: bool) -> io::Result<()> 
     }
 }
 
-/// Removes the destination items this run moved, newest first, restoring the
-/// destination to its pre-move state. `moved` holds only targets that the
-/// precheck proved absent and a rename actually created, so no pre-existing
-/// data can be deleted; each path is drained once, keeping the work bounded by
-/// the number of top-level items.
-fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>) {
+/// `create_dir_all` that records each directory it creates, shallowest first, so a rollback can
+/// remove exactly the directories this run made. Recording happens before the create, so a create
+/// that fails part-way still leaves its partial directories on the list.
+fn create_dir_all_recorded(dir: &Path, made: &mut Vec<PathBuf>) -> io::Result<()> {
+    let missing: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|path| {
+            fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect();
+    made.extend(missing.into_iter().rev());
+    fs::create_dir_all(dir)
+}
+
+/// Removes the destination items this run moved, newest first, then the directories it created to
+/// hold them, deepest first, restoring the destination to its pre-move state. `moved` holds only
+/// targets that the precheck proved absent and a rename actually created, so no pre-existing data
+/// can be deleted; each path is drained once, keeping the work bounded by the number of items. A
+/// created directory is removed only while empty, so a directory another process filled stays.
+fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>, made: &mut Vec<PathBuf>) {
     for (path, is_dir) in moved.drain(..).rev() {
         let _ = if is_dir {
             fs::remove_dir_all(&path)
         } else {
             fs::remove_file(&path)
         };
+    }
+    for dir in made.drain(..).rev() {
+        let _ = fs::remove_dir(&dir);
     }
 }
 
