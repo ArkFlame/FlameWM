@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# kab-land COMMIT...: cherry-pick onto the latest origin/main and push, one caller at a time.
+# kab-land COMMIT...: cherry-pick onto the latest origin/main, rustfmt and push, one caller at a time.
 set -euo pipefail
 repo=$(dirname "$(git -C "$(dirname "$(realpath "$0")")" rev-parse --path-format=absolute --git-common-dir)")
 land="$repo-wt/land"
 exec 9>"$repo/.git/kab-land.lock"
 flock 9
-git -C "$land" fetch -q origin
-git -C "$land" reset -q --hard origin/main
-for c in "$@"; do
-    git -C "$land" cherry-pick "$c" >/dev/null || { git -C "$land" cherry-pick --abort; echo "CONFLICT $c"; exit 1; }
+for attempt in 1 2 3; do
+    git -C "$land" fetch -q origin
+    git -C "$land" reset -q --hard origin/main
+    for c in "$@"; do
+        git -C "$land" cherry-pick "$c" >/dev/null || { git -C "$land" cherry-pick --abort; echo "CONFLICT $c"; exit 1; }
+    done
+    (cd "$land" && cargo fmt --all)
+    git -C "$land" diff --quiet || git -C "$land" commit -qam 'style: rustfmt landed commits'
+    if git -C "$land" push -q origin HEAD:main; then
+        echo "LANDED $(git -C "$land" rev-parse --short HEAD)"
+        exit 0
+    fi
 done
-git -C "$land" push -q origin HEAD:main
-echo "LANDED $(git -C "$land" rev-parse --short HEAD)"
+echo "PUSH FAILED"
+exit 1
