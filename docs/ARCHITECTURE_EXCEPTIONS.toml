@@ -574,3 +574,10 @@ capability = "j11-g08-prefixed-env"
 reason = "The startup probe reports the seat/session environment: `XDG_SESSION_ID`, `SEATD_SOCK` and `PATH`, which libseat and logind define."
 canonical_target = "crates/flamewm-wm-wayland/src/probe.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-wm/src/bin/flamewm-session/display_watch.rs"
+capability = "x11rb-symbol"
+reason = "The session supervisor watches RandR changes and the lid on its own x11rb connection, because the layout must be adapted even while the WM restarts."
+canonical_target = "crates/flamewm-wm-x11/src"
+remove_by = "0.3.0"
