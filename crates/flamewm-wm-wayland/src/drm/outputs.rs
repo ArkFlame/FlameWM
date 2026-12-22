@@ -297,6 +297,10 @@ impl State {
     /// per event.
     pub(crate) fn on_input_for_power(&mut self) {
         self.idle_last_input = std::time::Instant::now();
+        // A latched or retrying auto-lock leaves the armed timer at a later deadline (display-off
+        // only, or the retry check). Re-arming keeps that deadline, so the next auto-lock after an
+        // unlock would wait for it. Reschedule once, when the latch or retry actually clears.
+        let relock_pending = self.idle_lock_latched || self.idle_lock_retry_at.is_some();
         self.idle_lock_latched = false;
         self.idle_lock_retry_at = None;
         let woke = self.output_power.input_activity();
@@ -309,7 +313,11 @@ impl State {
         if self.output_power.idle_inhibited() {
             self.publish_idle_inhibition();
         }
-        self.arm_idle_timer();
+        if relock_pending {
+            crate::idle_notify::reschedule_idle_timer(self);
+        } else {
+            self.arm_idle_timer();
+        }
     }
 
     /// Starts the idle timer for the nearest pending display-off or auto-lock deadline. Calls after
