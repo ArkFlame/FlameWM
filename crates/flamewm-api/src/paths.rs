@@ -126,13 +126,13 @@ impl XdgDirs {
         self.runtime_dir.as_deref()
     }
 
-    /// Absolute `$XDG_CONFIG_DIRS` entries in order, else `/etc/xdg`.
+    /// Absolute `$XDG_CONFIG_DIRS` entries in order; `/etc/xdg` when the variable is unset or empty.
     #[must_use]
     pub fn config_dirs(&self) -> &[PathBuf] {
         &self.config_dirs
     }
 
-    /// Absolute `$XDG_DATA_DIRS` entries in order, else `/usr/local/share:/usr/share`.
+    /// Absolute `$XDG_DATA_DIRS` entries in order; `/usr/local/share:/usr/share` when the variable is unset or empty.
     #[must_use]
     pub fn data_dirs(&self) -> &[PathBuf] {
         &self.data_dirs
