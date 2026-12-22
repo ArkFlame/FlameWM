@@ -843,7 +843,10 @@ fn prepare_activation_publish(
     done: &mut PreWmResults,
 ) -> Option<(ActivationEnvironmentSnapshot, Command)> {
     let baseline = done.remove(&PreWmStep::ManagerBaseline)?.ok()?;
-    let inherited = env::vars().collect::<BTreeMap<_, _>>();
+    // Non-UTF-8 entries are skipped: `env::vars` would panic on them.
+    let inherited = env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect::<BTreeMap<String, String>>();
     let assignments = activation_assignments(environment, &inherited);
     let keys = activation_assignment_keys(&assignments);
     let registry = SessionRegistry::from_runtime_dir();

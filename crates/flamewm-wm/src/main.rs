@@ -25,7 +25,10 @@ use flamewm_xsettings::{
 };
 
 pub fn main() {
-    let inherited: BTreeMap<String, String> = env::vars().collect();
+    // `env::vars` panics on a non-UTF-8 entry (a latin-1 `PWD`, say); such entries are skipped.
+    let inherited: BTreeMap<String, String> = env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     // Resolved once: the XSETTINGS claim, the session environment, and the owned
     // appearance files must all agree on the same mode from the first publish.
     let explicit = inherited
@@ -298,7 +301,9 @@ pub fn xsettings_input_from_snapshot(snapshot: &SettingsSnapshot) -> XSettingsIn
     let mut input = xsettings_input_with_cursor_env(snapshot, &session_theme, &search_path);
     // Installed GTK3 theme for the requested mode; absent themes keep the
     // Flame-* name so no dark request silently maps to a light theme.
-    let inherited: BTreeMap<String, String> = env::vars().collect();
+    let inherited: BTreeMap<String, String> = env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     input.gtk3_theme = gtk3_theme_name(input.appearance, &inherited).map(str::to_owned);
     input
 }

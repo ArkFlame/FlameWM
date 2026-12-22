@@ -502,7 +502,11 @@ fn execute() -> Result<(), String> {
         record_startup_failure("preflight", cause.as_str(), &[], &["session"], false);
         return Err(cause);
     }
-    let existing = env::vars().collect::<BTreeMap<_, _>>();
+    // `env::vars` panics on a non-UTF-8 entry (a latin-1 `PWD`, say). Children still inherit those
+    // entries, since `spawn` never clears the environment; only the planned map skips them.
+    let existing = env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect::<BTreeMap<String, String>>();
     let args = env::args().skip(1).collect::<Vec<_>>();
     let mut plan = build_launch_plan(&paths, &args, &existing);
     add_app_compatibility_environment(&mut plan.processes, &existing);
