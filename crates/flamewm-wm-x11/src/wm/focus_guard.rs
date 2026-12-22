@@ -64,9 +64,22 @@ pub(super) fn needs_attention<T: PartialEq>(target: T, active: Option<T>) -> boo
     active != Some(target)
 }
 
-/// An explicit `_NET_ACTIVE_WINDOW` request is honoured after recent user input only from a pager.
-pub(super) fn active_request_may_focus(source: u32, recent_input: bool) -> bool {
-    source == SOURCE_PAGER || !recent_input
+/// An explicit `_NET_ACTIVE_WINDOW` request is honoured after recent user input from a pager, or
+/// when the requested window belongs to the active window's application (`same_application`): the
+/// same application moves focus between its windows (KWin `X11Window::allowWindowActivation`, the
+/// "belongs to active application" rule).
+pub(super) fn active_request_may_focus(
+    source: u32,
+    recent_input: bool,
+    same_application: bool,
+) -> bool {
+    source == SOURCE_PAGER || !recent_input || same_application
+}
+
+/// Two windows belong to one application when their `WM_CLASS` classes match. An empty class
+/// identifies nothing, so it never matches.
+pub(super) fn same_application(requested_class: &str, active_class: &str) -> bool {
+    !active_class.is_empty() && requested_class == active_class
 }
 
 /// EWMH 1.5 `_NET_WM_USER_TIME` of 0: the client asks not to be focused when it is mapped
@@ -157,10 +170,20 @@ mod tests {
 
     #[test]
     fn app_activation_is_blocked_only_after_recent_input() {
-        assert!(!active_request_may_focus(1, true));
-        assert!(!active_request_may_focus(0, true));
-        assert!(active_request_may_focus(SOURCE_PAGER, true));
-        assert!(active_request_may_focus(1, false));
+        assert!(!active_request_may_focus(1, true, false));
+        assert!(!active_request_may_focus(0, true, false));
+        assert!(active_request_may_focus(SOURCE_PAGER, true, false));
+        assert!(active_request_may_focus(1, false, false));
+        // A request for a window of the active window's application is not blocked.
+        assert!(active_request_may_focus(1, true, true));
+    }
+
+    #[test]
+    fn same_application_compares_wm_class() {
+        assert!(same_application("Firefox", "Firefox"));
+        assert!(!same_application("Firefox", "Kate"));
+        assert!(!same_application("", ""));
+        assert!(!same_application("Firefox", ""));
     }
 
     #[test]

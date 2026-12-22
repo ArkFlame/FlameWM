@@ -1366,8 +1366,17 @@ impl<C: Connection> Wm<'_, C> {
             }
         } else if event.type_ == self.atoms.net_active_window {
             let recent_input = self.focus_guard.recent_input(std::time::Instant::now());
+            let same_application = match (
+                self.clients.get(&event.window),
+                self.active.and_then(|active| self.clients.get(&active)),
+            ) {
+                (Some(requested), Some(active)) => {
+                    focus_guard::same_application(&requested.wm_class, &active.wm_class)
+                }
+                _ => false,
+            };
             if self.clients.contains_key(&event.window)
-                && focus_guard::active_request_may_focus(data[0], recent_input)
+                && focus_guard::active_request_may_focus(data[0], recent_input, same_application)
             {
                 // Source policy (EWMH): a pager always switches and focuses; an
                 // application activates only on the current desktop and otherwise asks
