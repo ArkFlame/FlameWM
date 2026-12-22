@@ -21,7 +21,7 @@ pub(super) const DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
 ///
 /// Deliberately larger than the 4 px move-activation threshold: a touchpad tap drifts a few
 /// pixels, and the second click must still pair with the first one instead of starting a drag.
-/// KWin's decoration double click uses only the platform interval, so a small distance slop
+/// `KWin`'s decoration double click uses only the platform interval, so a small distance slop
 /// above the drag threshold keeps real titlebar drags working.
 pub(super) const DOUBLE_CLICK_SLOP_PX: f64 = 8.0;
 

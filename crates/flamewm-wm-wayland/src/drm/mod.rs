@@ -4406,7 +4406,7 @@ impl Drm {
             self.first_frame.note_error(error);
         }
         if deferred > 0 {
-            self.first_frame.note_deferred(deferred as u64);
+            self.first_frame.note_deferred(u64::from(deferred));
         }
         // Logged once each, not once per paint: a wedged GPU would otherwise flood the log that a
         // hardware diagnosis depends on.

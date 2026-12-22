@@ -1004,7 +1004,7 @@ mod thumb_tests {
         let mut switcher = switcher_over(&[10, 20], 1);
         prune_gone(&mut switcher, |_| false);
         assert_eq!(switcher.order.len(), 0);
-        assert!(switcher.pending.is_empty());
+        assert_eq!(switcher.pending.len(), 0);
         assert_eq!(switcher.selected, 0);
     }
 

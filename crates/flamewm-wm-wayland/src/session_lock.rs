@@ -813,7 +813,7 @@ struct LockSupervisorWake {
 
 thread_local! {
     /// Installed once by the backend that owns the relaunch supervisor, on the event-loop thread.
-    static LOCK_SUPERVISOR_WAKE: RefCell<Option<LockSupervisorWake>> = RefCell::new(None);
+    static LOCK_SUPERVISOR_WAKE: RefCell<Option<LockSupervisorWake>> = const { RefCell::new(None) };
 }
 
 /// Installs the supervisor's wake. Called once at backend startup, before any tracked launch.
