@@ -818,7 +818,7 @@ fn shrink_wrapped_bubble_splits_with_the_paint_measure() {
     });
     let text_box = layout.boxes[3].rect;
     assert!(
-        text_box.width + 0.01 >= fake(text, 14.0, 400),
+        text_box.width + 0.01 >= fake(text, None, 14.0, 400),
         "{text:?}: text box {} narrower than its measured run",
         text_box.width
     );
