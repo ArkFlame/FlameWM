@@ -668,7 +668,10 @@ mod tests {
             ],
         );
         let sysfs_snapshot = read_power_supply(&sysfs.root);
-        assert!(!sysfs_snapshot.present, "a battery with no percent is not shown as 0%");
+        assert!(
+            !sysfs_snapshot.present,
+            "a battery with no percent is not shown as 0%"
+        );
         let upower = PowerSnapshot {
             available: ServiceAvailability::Available,
             present: true,
@@ -679,6 +682,23 @@ mod tests {
         let merged = merge_power(sysfs_snapshot, upower);
         assert!(merged.present);
         assert_eq!(merged.percent, 73);
+    }
+
+    #[test]
+    fn percentless_battery_without_upower_hides_the_indicator() {
+        let sysfs = FakeSysfs::new("no-percent-hidden");
+        sysfs.device("BAT0", &[("type", "Battery"), ("status", "Discharging")]);
+        let merged = merge_power(
+            read_power_supply(&sysfs.root),
+            PowerSnapshot {
+                available: ServiceAvailability::Unavailable,
+                ..PowerSnapshot::default()
+            },
+        );
+        assert!(
+            !merged.present,
+            "no percent and no UPower level must hide, not show 0%"
+        );
     }
 
     #[test]
