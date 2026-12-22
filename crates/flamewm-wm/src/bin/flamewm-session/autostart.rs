@@ -36,6 +36,9 @@ fn parse_entry(text: &str) -> Option<Entry> {
         ..Entry::default()
     };
     let mut desktop_group = false;
+    // Kept apart so the GNOME key wins whenever present, whatever the line order (as the settings reader does).
+    let mut gnome_delay: Option<u64> = None;
+    let mut fallback_delay: Option<u64> = None;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') && line.ends_with(']') {
@@ -57,10 +60,12 @@ fn parse_entry(text: &str) -> Option<Entry> {
             "OnlyShowIn" => entry.only_show_in = list_value(value),
             "NotShowIn" => entry.not_show_in = list_value(value),
             "TryExec" => entry.try_exec = Some(value.to_owned()),
-            DELAY_KEY | FALLBACK_DELAY_KEY => entry.delay = value.parse().unwrap_or(0),
+            DELAY_KEY => gnome_delay = Some(value.parse().unwrap_or(0)),
+            FALLBACK_DELAY_KEY => fallback_delay = Some(value.parse().unwrap_or(0)),
             _ => {}
         }
     }
+    entry.delay = gnome_delay.or(fallback_delay).unwrap_or(0);
     entry.exec.as_ref()?;
     Some(entry)
 }
@@ -311,6 +316,24 @@ mod tests {
         assert!(!eligible(&entry, &["FlameWM".into()]));
         let entry = parse_entry("[Desktop Entry]\nExec=app\nNotShowIn=FlameWM;\n").unwrap();
         assert!(!eligible(&entry, &["FlameWM".into()]));
+    }
+
+    #[test]
+    fn gnome_delay_key_wins_over_flamewm_fallback_in_any_order() {
+        let delay = |text: &str| parse_entry(text).unwrap().delay;
+        assert_eq!(
+            delay("[Desktop Entry]\nExec=app\nX-GNOME-Autostart-Delay=5\nX-FlameWM-Delay=30\n"),
+            5
+        );
+        assert_eq!(
+            delay("[Desktop Entry]\nExec=app\nX-FlameWM-Delay=30\nX-GNOME-Autostart-Delay=0\n"),
+            0
+        );
+        assert_eq!(delay("[Desktop Entry]\nExec=app\nX-FlameWM-Delay=30\n"), 30);
+        assert_eq!(
+            delay("[Desktop Entry]\nExec=app\nX-GNOME-Autostart-Delay=soon\nX-FlameWM-Delay=30\n"),
+            0
+        );
     }
 
     #[test]
