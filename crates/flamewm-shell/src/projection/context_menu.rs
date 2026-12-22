@@ -181,7 +181,11 @@ pub fn project_context_menu(
             document.visible("context-start-properties", true)?;
             mark_menu_row(document, shown, overflow_highlight == Some(0))?;
             mark_menu_row(document, hidden, false)?;
-            mark_menu_row(document, "context-start-properties", overflow_highlight == Some(1))?;
+            mark_menu_row(
+                document,
+                "context-start-properties",
+                overflow_highlight == Some(1),
+            )?;
         }
     }
     Ok(())
