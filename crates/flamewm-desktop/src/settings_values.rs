@@ -62,6 +62,7 @@ pub(crate) const DESKTOP_CONSUMED_KEYS: &[&str] = &[
     "surfaceOpacity",
     "surfaceOutlineColor",
     "surfaceOutlineOpacity",
+    "surfacePaddingPx",
     "textColor",
     "textScalePercent",
     "textShadow",
@@ -72,6 +73,7 @@ pub(crate) const DESKTOP_CONSUMED_KEYS: &[&str] = &[
     "weatherEnabled",
     "weatherLocation",
     "weatherUnits",
+    "widgetOpacityPercent",
 ];
 
 /// Switch groups whose switch and members the desktop consumes. The glass, panel, lock and
@@ -286,6 +288,21 @@ mod settings_change_tests {
         let after = snapshot(&[("textSize", SettingValue::Percent(51))]);
         assert!(!wallpaper_settings_changed(&before, &after));
         assert!(desktop_visual_settings_changed(&before, &after));
+    }
+
+    #[test]
+    fn widget_card_opacity_and_padding_repaint_the_desktop() {
+        // Widget cards read both keys in their sync key, so a live slider move must trigger the
+        // visual pass rather than waiting for the next widget sample tick.
+        for (key, from, to) in [
+            ("widgetOpacityPercent", 100, 60),
+            ("surfacePaddingPx", 0, 12),
+        ] {
+            let before = snapshot(&[(key, SettingValue::Percent(from))]);
+            let after = snapshot(&[(key, SettingValue::Percent(to))]);
+            assert!(!wallpaper_settings_changed(&before, &after), "{key}");
+            assert!(desktop_visual_settings_changed(&before, &after), "{key}");
+        }
     }
 
     #[test]
