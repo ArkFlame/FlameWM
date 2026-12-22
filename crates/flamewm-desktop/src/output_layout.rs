@@ -272,55 +272,116 @@ impl ProjectedCellsCache {
 pub(super) fn projected_cells(state: &DesktopState) -> Vec<(OutputId, Cell)> {
     #[cfg(test)]
     PROJECTED_CELLS_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let items: Vec<_> = state.model.items().collect();
+    let items: Vec<(&OutputId, Cell)> = state
+        .model
+        .items()
+        .map(|item| (&item.output, item.cell))
+        .collect();
+    place_projected_cells(
+        &items,
+        &state.output_grids,
+        state.grid,
+        &state.default_output,
+    )
+}
+
+/// Placement behind `projected_cells`. An item on a connected output takes its stored cell, or
+/// the clamp of it past the grid edge. A past-edge cell (a full grid's overflow cell, or a shrunk
+/// grid) takes the clamp only when no in-grid item holds it, else the first free cell, so it never
+/// stacks on an in-grid item. An item on a missing output goes to the first free cell of the
+/// default output.
+fn place_projected_cells(
+    items: &[(&OutputId, Cell)],
+    grids: &BTreeMap<OutputId, GridConfig>,
+    default_grid: GridConfig,
+    default_output: &OutputId,
+) -> Vec<(OutputId, Cell)> {
+    let grid_of = |output: &OutputId| grids.get(output).copied().unwrap_or(default_grid);
     let mut result: Vec<Option<(OutputId, Cell)>> = vec![None; items.len()];
     let mut occupied = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
-    // Items are laid out output by output; resolve the grid once per run instead of once
-    // per item.
-    let mut last_output: Option<OutputId> = None;
-    let mut last_grid = state.grid;
-    for (slot, item) in items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| state.output_grids.contains_key(&item.output))
-    {
-        let grid = if last_output.as_ref() == Some(&item.output) {
-            last_grid
+    // Past-edge cells wait until every in-grid cell is placed.
+    let mut past_edge = Vec::new();
+    for (slot, &(output, cell)) in items.iter().enumerate() {
+        if !grids.contains_key(output) {
+            continue;
+        }
+        let grid = grid_of(output);
+        let clamped = grid.clamp_cell(cell);
+        if clamped == cell {
+            occupied.entry(output.clone()).or_default().insert(clamped);
+            result[slot] = Some((output.clone(), clamped));
         } else {
-            let grid = grid_for_output(state, &item.output);
-            last_output = Some(item.output.clone());
-            last_grid = grid;
-            grid
-        };
-        let cell = grid.clamp_cell(item.cell);
-        occupied
-            .entry(item.output.clone())
-            .or_default()
-            .insert(cell);
-        result[slot] = Some((item.output.clone(), cell));
+            past_edge.push((slot, output, cell, grid));
+        }
     }
-    let fallback = state.default_output.clone();
-    // Only resolve the fallback grid when an item actually needs it.
-    let mut fallback_grid: Option<GridConfig> = None;
-    for (slot, _) in items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| !state.output_grids.contains_key(&item.output))
-    {
-        let grid = *fallback_grid.get_or_insert_with(|| grid_for_output(state, &fallback));
-        let cells = occupied.entry(fallback.clone()).or_default();
-        let cell = flamewm_desktop_core::model::first_free(cells, grid);
+    for (slot, output, cell, grid) in past_edge {
+        let taken = occupied.entry(output.clone()).or_default();
+        let clamped = grid.clamp_cell(cell);
+        let placed = if taken.contains(&clamped) {
+            flamewm_desktop_core::model::first_free(taken, grid)
+        } else {
+            clamped
+        };
+        taken.insert(placed);
+        result[slot] = Some((output.clone(), placed));
+    }
+    let fallback_grid = grid_of(default_output);
+    for (slot, &(output, _)) in items.iter().enumerate() {
+        if grids.contains_key(output) {
+            continue;
+        }
+        let cells = occupied.entry(default_output.clone()).or_default();
+        let cell = flamewm_desktop_core::model::first_free(cells, fallback_grid);
         cells.insert(cell);
-        result[slot] = Some((fallback.clone(), cell));
+        result[slot] = Some((default_output.clone(), cell));
     }
     result
         .into_iter()
         .map(|entry| {
             // Both passes fill every slot; a missing entry still yields a valid cell
             // on the fallback output instead of panicking the desktop.
-            entry.unwrap_or_else(|| (fallback.clone(), Cell::new(0, 0)))
+            entry.unwrap_or_else(|| (default_output.clone(), Cell::new(0, 0)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod projected_cells_tests {
+    use super::*;
+
+    #[test]
+    fn past_edge_overflow_cell_never_stacks_on_an_in_grid_cell() {
+        // 192x96 work area at the 96 px cell: exactly two cells, (0,0) and (1,0).
+        let grid = GridConfig::compute(Rect::new(0, 0, 192, 96), 100);
+        assert_eq!((grid.columns, grid.rows), (2, 1));
+        let default = OutputId::new("default");
+        let grids = BTreeMap::from([(default.clone(), grid)]);
+        // The first item is the full grid's overflow cell; its clamp (1,0) is held in-grid by
+        // the second item, so it moves to its own overflow cell instead of stacking.
+        let items = [
+            (&default, Cell::new(2, 0)),
+            (&default, Cell::new(1, 0)),
+            (&default, Cell::new(0, 0)),
+        ];
+        let cells: Vec<Cell> = place_projected_cells(&items, &grids, grid, &default)
+            .into_iter()
+            .map(|(_, cell)| cell)
+            .collect();
+        assert_eq!(
+            cells,
+            vec![Cell::new(2, 0), Cell::new(1, 0), Cell::new(0, 0)]
+        );
+    }
+
+    #[test]
+    fn past_edge_cell_takes_its_clamp_when_no_in_grid_item_holds_it() {
+        let grid = GridConfig::compute(Rect::new(0, 0, 192, 96), 100);
+        let default = OutputId::new("default");
+        let grids = BTreeMap::from([(default.clone(), grid)]);
+        let items = [(&default, Cell::new(5, 0))];
+        let cells = place_projected_cells(&items, &grids, grid, &default);
+        assert_eq!(cells, vec![(default, Cell::new(1, 0))]);
+    }
 }
 
 /// Layout-relevant projection of a panels snapshot: each visible panel's output, edge and bar
