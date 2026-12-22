@@ -163,25 +163,29 @@ unsafe extern "C" {
 }
 
 /// Waits until `fd` is ready for `events`, or until `until` passes (`REPLY_TIMEOUT`). A signal
-/// returns early and the caller retries its transfer.
+/// restarts the wait with the time that is left, so the deadline holds even when signals arrive.
 fn wait_ready(fd: RawFd, events: c_short, until: Instant) -> Result<(), String> {
-    let timeout = i32::try_from(until.saturating_duration_since(Instant::now()).as_millis())
-        .unwrap_or(i32::MAX);
-    let mut fds = PollFd {
-        fd,
-        events,
-        revents: 0,
-    };
-    // SAFETY: `fds` is one valid `pollfd` that lives for the whole call.
-    match unsafe { poll(&raw mut fds, 1, timeout) } {
-        1.. => Ok(()),
-        0 => Err(REPLY_TIMEOUT.to_owned()),
-        _ => {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                Ok(())
-            } else {
-                Err(format!("helper wait failed: {error}"))
+    loop {
+        // Round up: a sub-millisecond remainder still waits instead of timing out at once.
+        let remaining_ms = until
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000);
+        let timeout = i32::try_from(remaining_ms).unwrap_or(i32::MAX);
+        let mut fds = PollFd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `fds` is one valid `pollfd` that lives for the whole call.
+        match unsafe { poll(&raw mut fds, 1, timeout) } {
+            1.. => return Ok(()),
+            0 => return Err(REPLY_TIMEOUT.to_owned()),
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(format!("helper wait failed: {error}"));
+                }
             }
         }
     }
@@ -808,5 +812,73 @@ mod tests {
         let mut body = vec![0_u8; u32::from_le_bytes(len) as usize];
         read_until(&mut reader, &mut body, until).unwrap();
         assert_eq!(body, b"frame");
+    }
+
+    fn spawn_piped(program: &str, args: &[&str]) -> Child {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn exchange_reads_back_the_reply_of_an_echoing_child() {
+        // `cat` echoes the length prefix and the body, so the reply is the body itself.
+        let mut child = spawn_piped("cat", &[]);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut reply = Vec::new();
+        let outcome = pipe_exchange_with_deadline(
+            &mut child,
+            Some((&mut stdin, b"exchange")),
+            &mut stdout,
+            &mut reply,
+            Duration::from_secs(5),
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        outcome.unwrap();
+        assert_eq!(reply, b"exchange");
+    }
+
+    #[test]
+    fn silent_child_misses_the_deadline_and_is_killed() {
+        let mut child = spawn_piped("sleep", &["30"]);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut reply = Vec::new();
+        let started = Instant::now();
+        let outcome = pipe_exchange_with_deadline(
+            &mut child,
+            Some((&mut stdin, b"ping")),
+            &mut stdout,
+            &mut reply,
+            Duration::from_millis(100),
+        );
+        assert_eq!(outcome, Err(REPLY_TIMEOUT.to_owned()));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // A timed-out child is killed, so it exits by signal rather than by its own sleep.
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn child_that_exits_without_replying_is_an_end_of_file_error() {
+        let mut child = spawn_piped("true", &[]);
+        let mut stdout = child.stdout.take().unwrap();
+        let mut reply = Vec::new();
+        let outcome = pipe_exchange_with_deadline(
+            &mut child,
+            None,
+            &mut stdout,
+            &mut reply,
+            Duration::from_secs(5),
+        );
+        let _ = child.wait();
+        assert_eq!(
+            outcome,
+            Err("helper read failed: unexpected end of file".to_owned())
+        );
     }
 }
