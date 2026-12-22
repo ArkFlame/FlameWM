@@ -106,7 +106,10 @@ pub(super) fn wait_for_wallet(version: &str) -> Result<(), String> {
 }
 
 pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    // `std::env::vars` panics on a non-UTF-8 entry; the launch path must not die on one.
+    let env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     let (installed5, installed6) = installed_kwallet_generations();
     let version = resolve_kwallet_version(&env, installed5, installed6);
     if version.is_none()
