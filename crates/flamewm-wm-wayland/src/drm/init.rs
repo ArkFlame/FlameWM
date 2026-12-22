@@ -303,7 +303,7 @@ pub(super) fn init_backend(
     let shared = LogindWatchShared::from_env();
     // The lock shortcut launches through the same tracked supervisor as logind, so a locker started
     // by hand is relaunched when it exits while the session stays locked.
-    install_lock_shortcut_supervisor(handle, &shared);
+    install_lock_shortcut_supervisor(handle, &shared)?;
     install_logind_bus_watch(handle, &drm, session_fd, session_generation, &shared)?;
     // Pauses and resumes drained while waiting for activation are answered now, in delivery order. An
     // activation is not replayed: `is_active` already reflects it and the device is live.
@@ -789,7 +789,7 @@ fn dispatch_logind_bus(
                     )
                 };
                 if let Some(command) = plan {
-                    spawn_tracked_lock(shared, handle, command, now, &state.socket_name);
+                    spawn_tracked_lock(shared, command, now, &state.socket_name);
                 } else if !suppressed
                     && !crate::session_lock::lock_client_available(live)
                     && !shared.lock_ignored_logged.get()
@@ -830,7 +830,7 @@ fn dispatch_logind_bus(
                 if sleep_lock_policy(true, lock_config) == SleepLockAction::LockBeforeSuspend {
                     match plan {
                         Some(command) => {
-                            spawn_tracked_lock(shared, handle, command, now, &state.socket_name);
+                            spawn_tracked_lock(shared, command, now, &state.socket_name);
                             locker_spawned_at = Some(now);
                         }
                         None if suppressed => locker_spawned_at = shared.lock_spawn_pending.get(),
@@ -971,33 +971,31 @@ fn finish_sleep_quiesce(session_drm: &Rc<RefCell<Drm>>, sleep_quiesced: &std::ce
     session_drm.borrow().session.release_sleep_inhibitor();
 }
 
-/// A tracked lock client: its exit flag, the plan to relaunch it, and launch instants.
+/// A tracked lock client: its exit flag, the plan to relaunch it, and launch instants. The reaper
+/// pings the event loop on exit, so this is read on wake and never polled.
 /// `exit_latched` keeps an exit seen once, because `take_exited` clears the reaper flag on read.
 #[derive(Default)]
 struct LockRelaunch {
     handle: Option<crate::session_lock::LockSpawnHandle>,
     command: Option<crate::session_lock::LockCommand>,
     history: Vec<Instant>,
-    timer_armed: bool,
     exit_latched: bool,
 }
 
-/// Poll period for a live lock-client handle: one atomic load per tick.
-const LOCK_RELAUNCH_POLL: Duration = Duration::from_millis(250);
-
-/// What one poll tick does. Pure so the decision is tested without a Wayland state.
+/// What one supervisor pass does. Pure so the decision is tested without a Wayland state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockPollDecision {
-    /// Keep the timer alive: client still running, or exited while its surface is not yet torn down.
-    KeepPolling,
+    /// Nothing to do until the next wake: client still running, or exited while its surface is not
+    /// yet torn down (the client-dispatch wake re-checks that).
+    Wait,
     /// Client exited, session still locked, no lock surface left, and the limit allows another launch.
     Relaunch,
-    /// Stop polling and drop the handle: unlocked, or exited with no relaunch allowed.
+    /// Drop the handle: unlocked, or exited with no relaunch allowed.
     Stop,
 }
 
-/// Decides one poll tick. Unlock always stops. An exit is only acted on once the lock surface is gone,
-/// because Wayland tears the dead client's surface down after the reaper reports the exit.
+/// Decides one supervisor pass. Unlock always stops. An exit is only acted on once the lock surface is
+/// gone, because Wayland tears the dead client's surface down after the reaper reports the exit.
 fn lock_poll_decision(
     exit_latched: bool,
     session_locked: bool,
@@ -1008,7 +1006,7 @@ fn lock_poll_decision(
         return LockPollDecision::Stop;
     }
     if !exit_latched || lock_surface_present {
-        return LockPollDecision::KeepPolling;
+        return LockPollDecision::Wait;
     }
     if relaunch_allowed {
         LockPollDecision::Relaunch
@@ -1017,27 +1015,27 @@ fn lock_poll_decision(
     }
 }
 
-/// Spawns `command` through the tracked supervisor, arms its poll timer and records the launch so an
-/// immediate second request is suppressed. Every lock launch in this module goes through here.
+/// Spawns `command` through the tracked supervisor and records the launch so an immediate second
+/// request is suppressed. Every lock launch in this module goes through here.
 fn spawn_tracked_lock(
     shared: &LogindWatchShared,
-    loop_handle: &LoopHandle<'static, State>,
     command: crate::session_lock::LockCommand,
     now: Instant,
     socket: &str,
 ) {
-    track_lock_spawn(&shared.relaunch_state, loop_handle, command, now, socket);
+    spawn_tracked_into(&mut shared.relaunch_state.borrow_mut(), command, now, socket);
     shared.lock_spawn_pending.set(Some(now));
 }
 
 /// Routes the lock shortcut through the same tracked supervisor as the logind launches, so a locker
 /// requested by hand is relaunched by [`poll_lock_relaunch`] if it exits while the session is locked.
+/// Also installs the supervisor's wake, so the supervisor runs only when pinged.
 fn install_lock_shortcut_supervisor(
     handle: &LoopHandle<'static, State>,
     shared: &LogindWatchShared,
-) {
+) -> Result<(), Box<dyn Error>> {
+    install_lock_supervisor(handle, &shared.relaunch_state)?;
     let hook_shared = shared.clone();
-    let hook_handle = handle.clone();
     crate::session_lock::install_tracked_lock_launch(Rc::new(
         move |state: &State, command: crate::session_lock::LockCommand| {
             let now = Instant::now();
@@ -1049,13 +1047,30 @@ fn install_lock_shortcut_supervisor(
             if spawn_suppressed(hook_shared.lock_spawn_pending.get(), now) {
                 return;
             }
-            spawn_tracked_lock(&hook_shared, &hook_handle, command, now, &state.socket_name);
+            spawn_tracked_lock(&hook_shared, command, now, &state.socket_name);
         },
     ));
+    Ok(())
 }
 
-/// Spawns `command` tracked and records it as the current client. The caller owns the poll timer:
-/// [`track_lock_spawn`] arms it, and a relaunch is already inside it.
+/// Inserts the supervisor's one ping source and installs its wake. The source runs
+/// [`poll_lock_relaunch`] only when pinged: by a tracked client's reaper on exit, by unlock, and by
+/// client dispatch while a dead locker's surface is pending. An idle lock therefore wakes nothing.
+fn install_lock_supervisor(
+    handle: &LoopHandle<'static, State>,
+    relaunch: &Rc<RefCell<LockRelaunch>>,
+) -> Result<(), Box<dyn Error>> {
+    let (ping, ping_source) = make_ping()?;
+    let shared = Rc::clone(relaunch);
+    handle.insert_source(ping_source, move |(), (), state| {
+        poll_lock_relaunch(&shared, state);
+    })?;
+    crate::session_lock::install_lock_supervisor_wake(ping);
+    Ok(())
+}
+
+/// Spawns `command` tracked and records it as the current client. The reaper pings the supervisor on
+/// exit, so no timer is armed here.
 fn spawn_tracked_into(
     r: &mut LockRelaunch,
     command: crate::session_lock::LockCommand,
@@ -1065,61 +1080,26 @@ fn spawn_tracked_into(
     r.handle = Some(crate::session_lock::spawn_lock_client_tracked(
         command.clone(),
         socket,
+        crate::session_lock::lock_supervisor_ping(),
     ));
     r.command = Some(command);
     r.history.push(now);
     r.exit_latched = false;
+    crate::session_lock::set_lock_teardown_pending(false);
 }
 
-/// Spawns `command` tracked so its exit is seen, and arms the poll timer while the handle is live.
-fn track_lock_spawn(
-    relaunch: &Rc<RefCell<LockRelaunch>>,
-    loop_handle: &LoopHandle<'static, State>,
-    command: crate::session_lock::LockCommand,
-    now: Instant,
-    socket: &str,
-) {
-    spawn_tracked_into(&mut relaunch.borrow_mut(), command, now, socket);
-    arm_lock_relaunch_timer(relaunch, loop_handle);
-}
-
-fn arm_lock_relaunch_timer(
-    relaunch: &Rc<RefCell<LockRelaunch>>,
-    loop_handle: &LoopHandle<'static, State>,
-) {
-    {
-        let mut r = relaunch.borrow_mut();
-        if r.timer_armed {
-            return;
-        }
-        r.timer_armed = true;
-    }
-    let shared = Rc::clone(relaunch);
-    let inserted = loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(LOCK_RELAUNCH_POLL),
-        move |_, (), state| poll_lock_relaunch(&shared, state),
-    );
-    if let Err(error) = inserted {
-        relaunch.borrow_mut().timer_armed = false;
-        eprintln!("flamewm-wayland: lock relaunch timer failed: {error}");
-    }
-}
-
-/// One poll tick. Latches the client's exit, then applies [`lock_poll_decision`]. Relaunches the same
-/// plan only once the lock surface is gone and the limit allows it. Never unlocks.
-fn poll_lock_relaunch(
-    relaunch: &RefCell<LockRelaunch>,
-    state: &mut State,
-) -> smithay::reexports::calloop::timer::TimeoutAction {
-    use smithay::reexports::calloop::timer::TimeoutAction;
+/// One supervisor pass, run when the loop is pinged (locker exit, unlock, or client dispatch while a
+/// dead locker's surface is pending). Latches the client's exit, then applies [`lock_poll_decision`].
+/// Relaunches the same plan only once the lock surface is gone and the limit allows it. Never unlocks.
+fn poll_lock_relaunch(relaunch: &RefCell<LockRelaunch>, state: &mut State) {
     let mut r = relaunch.borrow_mut();
+    // No handle: already stopped, or this is a stale ping from a client that was dropped.
     let Some(exited_now) = r
         .handle
         .as_ref()
         .map(crate::session_lock::LockSpawnHandle::take_exited)
     else {
-        r.timer_armed = false;
-        return TimeoutAction::Drop;
+        return;
     };
     r.exit_latched |= exited_now;
     let now = Instant::now();
@@ -1134,16 +1114,18 @@ fn poll_lock_relaunch(
         allowed,
     );
     match decision {
-        LockPollDecision::KeepPolling => TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL),
+        LockPollDecision::Wait => {
+            // An exit latched while the dead client's surface is alive: its removal is re-checked after
+            // client dispatch. A healthy client has nothing pending, so no wake is requested for it.
+            crate::session_lock::set_lock_teardown_pending(r.exit_latched);
+        }
         LockPollDecision::Relaunch => match r.command.clone() {
             Some(command) => {
                 eprintln!(
                     "flamewm-wayland: lock client exited while locked detail=relaunch attempt={}",
                     r.history.len() + 1
                 );
-                // Already inside the timer, so this tick keeps it armed for the new client.
                 spawn_tracked_into(&mut r, command, now, &state.socket_name);
-                TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL)
             }
             None => stop_lock_relaunch(&mut r),
         },
@@ -1151,18 +1133,17 @@ fn poll_lock_relaunch(
             if state.session_locked && r.exit_latched && !surface_present {
                 eprintln!("flamewm-wayland: lock client exited while locked detail=relaunch_limit");
             }
-            stop_lock_relaunch(&mut r)
+            stop_lock_relaunch(&mut r);
         }
     }
 }
 
-/// Drops the tracked handle and plan and disarms the timer. The client itself is not killed.
-fn stop_lock_relaunch(r: &mut LockRelaunch) -> smithay::reexports::calloop::timer::TimeoutAction {
+/// Drops the tracked handle and plan. The client itself is not killed. The wake stays installed.
+fn stop_lock_relaunch(r: &mut LockRelaunch) {
     r.handle = None;
     r.command = None;
     r.exit_latched = false;
-    r.timer_armed = false;
-    smithay::reexports::calloop::timer::TimeoutAction::Drop
+    crate::session_lock::set_lock_teardown_pending(false);
 }
 
 /// Parses `FLAMEWM_LOCK_ON_SLEEP`. Only an explicit affirmative enables it; anything else, including
@@ -1312,27 +1293,27 @@ mod lock_relaunch_decision_tests {
     use super::{LockPollDecision, lock_poll_decision};
 
     #[test]
-    fn exit_with_surface_still_present_keeps_polling() {
+    fn exit_with_surface_still_present_waits() {
         // Reaper reported the exit before Wayland tore down the dead client's surface.
         assert_eq!(
             lock_poll_decision(true, true, true, true),
-            LockPollDecision::KeepPolling
+            LockPollDecision::Wait
         );
         assert_eq!(
             lock_poll_decision(true, true, true, false),
-            LockPollDecision::KeepPolling
+            LockPollDecision::Wait
         );
     }
 
     #[test]
-    fn running_client_keeps_polling_while_locked() {
+    fn running_client_waits_while_locked() {
         assert_eq!(
             lock_poll_decision(false, true, false, true),
-            LockPollDecision::KeepPolling
+            LockPollDecision::Wait
         );
         assert_eq!(
             lock_poll_decision(false, true, true, true),
-            LockPollDecision::KeepPolling
+            LockPollDecision::Wait
         );
     }
 
@@ -1379,7 +1360,7 @@ mod lock_relaunch_decision_tests {
                         let want = if !session_locked {
                             LockPollDecision::Stop
                         } else if !exit_latched || surface {
-                            LockPollDecision::KeepPolling
+                            LockPollDecision::Wait
                         } else if allowed {
                             LockPollDecision::Relaunch
                         } else {

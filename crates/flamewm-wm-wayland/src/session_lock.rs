@@ -6,7 +6,7 @@
 //! session is locked the compositor paints those surfaces alone, so no other client content is
 //! reachable.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
+use smithay::reexports::calloop::ping::Ping;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::utils::{Logical, Size};
 use smithay::wayland::session_lock::{
@@ -324,6 +325,8 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        // Wake the relaunch supervisor so it stops tracking the locker now, not at the locker's exit.
+        ping_lock_supervisor();
         // A tap armed or a key swallowed during the lock must not act on a release after unlock.
         self.forget_swallowed_keys();
         self.foreign_toplevel_lock_changed();
@@ -703,8 +706,9 @@ pub fn default_lock_client() -> Option<String> {
     candidate.to_str().map(str::to_owned)
 }
 
-/// Set by the reaper thread once the locker exits or never starts. Poll [`take_exited`] from the
-/// event loop; a relaunch is then gated by [`relaunch_allowed`]. The compositor never unlocks here.
+/// Set by the reaper thread once the locker exits or never starts, which also pings the event loop.
+/// Read it with [`take_exited`] from the supervisor's wake; a relaunch is then gated by
+/// [`relaunch_allowed`]. The compositor never unlocks here.
 ///
 /// [`take_exited`]: LockSpawnHandle::take_exited
 #[derive(Clone, Debug)]
@@ -723,12 +727,18 @@ impl LockSpawnHandle {
 
 /// Starts `command` on its own thread, so the event loop never waits on fork or exec. The child is
 /// reaped on that thread too, so an exited locker leaves no zombie behind. The returned handle
-/// reports the exit; see [`LockSpawnHandle`].
+/// reports the exit; see [`LockSpawnHandle`]. `wake` is pinged after the exit is recorded (or the
+/// start failed), so the loop reads the handle at once instead of polling for it.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn spawn_lock_client_tracked(command: LockCommand, socket: &str) -> LockSpawnHandle {
+pub fn spawn_lock_client_tracked(
+    command: LockCommand,
+    socket: &str,
+    wake: Option<Ping>,
+) -> LockSpawnHandle {
     let socket = socket.to_owned();
     let exited = Arc::new(AtomicBool::new(false));
     let reaper_flag = Arc::clone(&exited);
+    let reaper_wake = wake.clone();
     let program = command.program.clone();
     let spawned = std::thread::Builder::new()
         .name("flamewm-lock-spawn".to_owned())
@@ -750,19 +760,25 @@ pub fn spawn_lock_client_tracked(command: LockCommand, socket: &str) -> LockSpaw
                 }
             }
             reaper_flag.store(true, Ordering::Release);
+            if let Some(wake) = &reaper_wake {
+                wake.ping();
+            }
         });
     if let Err(error) = spawned {
         eprintln!("flamewm-wayland: lock client thread for {program} not started: {error}");
         // No reaper exists, so report the client as gone at once.
         exited.store(true, Ordering::Release);
+        if let Some(wake) = &wake {
+            wake.ping();
+        }
     }
     LockSpawnHandle { exited }
 }
 
-/// Fire-and-forget form of [`spawn_lock_client_tracked`] for a backend that owns no relaunch timer:
-/// the client is still reaped on its own thread, but nobody polls the exit flag.
+/// Fire-and-forget form of [`spawn_lock_client_tracked`] for a launch no supervisor tracks: the
+/// client is still reaped on its own thread, but nothing reads its exit.
 pub fn spawn_lock_client(command: LockCommand, socket: &str) {
-    let _ = spawn_lock_client_tracked(command, socket);
+    let _ = spawn_lock_client_tracked(command, socket, None);
 }
 
 /// A tracked launch: hands a planned lock client to the supervisor that spawns it and watches its
@@ -785,6 +801,71 @@ pub fn install_tracked_lock_launch(launch: TrackedLockLaunch) {
 /// The installed supervisor, cloned out so the borrow is not held across the launch.
 fn tracked_lock_launch() -> Option<TrackedLockLaunch> {
     TRACKED_LOCK_LAUNCH.with(|slot| slot.borrow().clone())
+}
+
+/// The wake of the lock relaunch supervisor. `teardown_pending` is set while an exited locker's
+/// surface is still alive: Wayland removes that surface when the dead client disconnects, which runs
+/// in client dispatch and pings nothing, so the next client dispatch must re-wake the supervisor.
+struct LockSupervisorWake {
+    ping: Ping,
+    teardown_pending: Cell<bool>,
+}
+
+thread_local! {
+    /// Installed once by the backend that owns the relaunch supervisor, on the event-loop thread.
+    static LOCK_SUPERVISOR_WAKE: RefCell<Option<LockSupervisorWake>> = RefCell::new(None);
+}
+
+/// Installs the supervisor's wake. Called once at backend startup, before any tracked launch.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn install_lock_supervisor_wake(ping: Ping) {
+    LOCK_SUPERVISOR_WAKE.with(|slot| {
+        *slot.borrow_mut() = Some(LockSupervisorWake {
+            ping,
+            teardown_pending: Cell::new(false),
+        });
+    });
+}
+
+/// A clone of the supervisor's ping for a tracked client's reaper. `None` when no supervisor is
+/// installed, so nothing is woken on that client's exit.
+#[must_use]
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn lock_supervisor_ping() -> Option<Ping> {
+    LOCK_SUPERVISOR_WAKE.with(|slot| slot.borrow().as_ref().map(|wake| wake.ping.clone()))
+}
+
+/// Wakes the supervisor now, if one is installed. Used on unlock.
+fn ping_lock_supervisor() {
+    LOCK_SUPERVISOR_WAKE.with(|slot| {
+        if let Some(wake) = slot.borrow().as_ref() {
+            wake.ping.ping();
+        }
+    });
+}
+
+/// Records whether the supervisor is waiting for an exited locker's surface to disappear.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn set_lock_teardown_pending(pending: bool) {
+    LOCK_SUPERVISOR_WAKE.with(|slot| {
+        if let Some(wake) = slot.borrow().as_ref() {
+            wake.teardown_pending.set(pending);
+        }
+    });
+}
+
+/// Called after each client dispatch. Re-wakes the supervisor only while it waits for a dead locker's
+/// surface, which the dispatch's client disconnect removes. Costs nothing otherwise.
+pub fn wake_supervisor_after_client_dispatch() {
+    LOCK_SUPERVISOR_WAKE.with(|slot| {
+        if let Some(wake) = slot
+            .borrow()
+            .as_ref()
+            .filter(|wake| wake.teardown_pending.get())
+        {
+            wake.ping.ping();
+        }
+    });
 }
 
 /// Most lock-client launches allowed inside [`RELAUNCH_WINDOW`]. Bounds a crash loop.

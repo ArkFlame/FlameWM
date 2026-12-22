@@ -543,6 +543,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
         move |_, _, state| {
             let _span = profile::wayland_dispatch();
             dispatch_display.borrow_mut().dispatch_clients(state)?;
+            // A dead locker's surface is removed by this dispatch's client disconnect, which pings nothing.
+            session_lock::wake_supervisor_after_client_dispatch();
             Ok(PostAction::Continue)
         },
     )?;
