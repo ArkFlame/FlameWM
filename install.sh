@@ -264,7 +264,11 @@ activate() {
             say "registered $_session_link (x-session-manager)"
         else
             # The alternative is system-wide and needs root; say what to run instead of failing silently.
-            say "x-session-manager not registered; run: sudo update-alternatives --install $_session_link x-session-manager $_session_wrapper 10"
+            if command -v update-alternatives >/dev/null 2>&1; then
+                say "x-session-manager not registered; run: sudo update-alternatives --install \"$_session_link\" x-session-manager \"$_session_wrapper\" 10"
+            else
+                say "x-session-manager not registered: update-alternatives is not installed"
+            fi
         fi
     fi
 }
