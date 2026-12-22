@@ -962,6 +962,16 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn glyph(&mut self, c: char) -> Arc<GlyphMask> {
+        if c == bidi::ZERO_WIDTH_NO_BREAK_SPACE {
+            return Arc::new(GlyphMask {
+                advance: 0.0,
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                coverage: Vec::new(),
+            });
+        }
         let key = (c, self.style.key.clone());
         let tick = self.cache.tick();
         if let Some(entry) = self.cache.glyphs.get_mut(&key) {
@@ -1020,6 +1030,9 @@ impl Run<'_> {
     /// they never paint; a painted glyph already carries its advance, so its cache entry answers
     /// here too and the two paths can never disagree.
     fn advance(&mut self, c: char) -> f32 {
+        if c == bidi::ZERO_WIDTH_NO_BREAK_SPACE {
+            return 0.0;
+        }
         let key = (c, self.style.key.clone());
         let tick = self.cache.tick();
         if let Some(entry) = self.cache.glyphs.get_mut(&key) {
@@ -1340,18 +1353,26 @@ impl TextStyle {
     /// Advance width in device pixels.
     #[must_use]
     pub fn advance_width(&self, text: &str) -> Option<f32> {
-        let text = bidi::joined(text);
-        with_run(self, |run| match run.shape(&text) {
+        let drawn = bidi::visual(text);
+        with_run(self, |run| match run.shape(&drawn.text) {
             Some(shaped) => shaped.origins.last().copied().unwrap_or_default(),
-            None => walk_origins(&text, run, |_, _| {}),
+            None => walk_origins(&drawn.text, run, |_, _| {}),
         })
     }
 
+    /// Caret x of each logical char boundary: the drawn position of the boundary, so right-to-left
+    /// text reads its carets from right to left.
     fn shared_carets(&self, text: &str) -> Option<Arc<Vec<f32>>> {
-        let text = bidi::joined(text);
-        with_run(self, |run| match run.shape(&text) {
-            Some(shaped) => Arc::clone(&shaped.origins),
-            None => Arc::new(shape_origins(&text, run)),
+        let drawn = bidi::visual(text);
+        with_run(self, |run| {
+            let origins = match run.shape(&drawn.text) {
+                Some(shaped) => Arc::clone(&shaped.origins),
+                None => Arc::new(shape_origins(&drawn.text, run)),
+            };
+            match &drawn.caret {
+                None => origins,
+                Some(caret) => Arc::new(caret.iter().map(|&boundary| origins[boundary]).collect()),
+            }
         })
     }
 
@@ -1364,25 +1385,17 @@ impl TextStyle {
     /// Index of the caret nearest to `x` device pixels.
     #[must_use]
     pub fn char_index_at(&self, text: &str, x: f32) -> Option<usize> {
-        with_run(self, |run| {
-            let mut best = 0;
-            let mut best_distance = f32::INFINITY;
-            let mut visit = |index, pen: f32| {
-                let distance = (pen - x).abs();
-                if distance < best_distance {
-                    best = index;
-                    best_distance = distance;
-                }
-            };
-            if let Some(shaped) = run.shape(text) {
-                for (index, &pen) in shaped.origins.iter().enumerate() {
-                    visit(index, pen);
-                }
-            } else {
-                walk_origins(text, run, visit);
+        let carets = self.shared_carets(text)?;
+        let mut best = 0;
+        let mut best_distance = f32::INFINITY;
+        for (index, &pen) in carets.iter().enumerate() {
+            let distance = (pen - x).abs();
+            if distance < best_distance {
+                best = index;
+                best_distance = distance;
             }
-            best
-        })
+        }
+        Some(best)
     }
 }
 
@@ -1432,8 +1445,8 @@ fn rasterize_text_mask(
     with_run(style, |run| {
         // Glyphs are drawn in visual order: a right-to-left line is reversed before shaping, so the
         // shape cache, the origins and the coverage all describe the string that is drawn.
-        let visual = bidi::visual_order(text);
-        let (x, y, width, height) = run.mask(&visual, coverage);
+        let drawn = bidi::visual(text);
+        let (x, y, width, height) = run.mask(&drawn.text, coverage);
         (
             (pen_x.round() as i32).saturating_add(x),
             (baseline_y.round() as i32).saturating_add(y),

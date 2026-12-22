@@ -139,12 +139,13 @@ impl XftBackend {
                     unsafe { set_clip(draw, 0, 0, &clip, 1) };
                     // Same per-character face split as `draw_glyphs`, so a fallback character is coverage too.
                     let key = fallback::font_key(spec.size, spec.weight);
-                    let runs = unsafe { self.face_runs(key, font, spec.text) };
+                    let drawn = flamewm_render_core::visual_text(spec.text);
+                    let runs = unsafe { self.face_runs(key, font, &drawn) };
                     let baseline =
                         band_top as c_int + spec.pad as c_int + spec.size.ceil() as c_int;
                     let mut pen = spec.pad.saturating_add(4) as f32;
                     for run in &runs {
-                        let bytes = &spec.text.as_bytes()[run.start..run.end];
+                        let bytes = &drawn.as_bytes()[run.start..run.end];
                         unsafe {
                             (self.api.draw_string_utf8)(
                                 draw,
@@ -290,11 +291,12 @@ impl XftBackend {
                     },
                 };
                 let key = fallback::font_key(size, weight);
-                let runs = unsafe { self.face_runs(key, font, text) };
+                let drawn = flamewm_render_core::visual_text(text);
+                let runs = unsafe { self.face_runs(key, font, &drawn) };
                 let baseline = pad as c_int + size.ceil() as c_int;
                 let mut pen = (pad + 4) as f32;
                 for run in &runs {
-                    let bytes = &text.as_bytes()[run.start..run.end];
+                    let bytes = &drawn.as_bytes()[run.start..run.end];
                     unsafe {
                         (self.api.draw_string_utf8)(
                             draw,

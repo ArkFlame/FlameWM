@@ -1,21 +1,29 @@
 //! Visual order of one line of text: a dependency-free reduction of the Unicode bidirectional
 //! algorithm (UAX #9) for the software glyph path.
 //!
-//! The glyph path draws one code point after another, left to right. [`visual_order`] returns the
-//! same characters in the order they must be drawn: each run of right-to-left characters is
-//! reversed, and the whole line is reversed when its first letter is right-to-left. Left-to-right
-//! runs keep their order inside a right-to-left line. Digits keep their order too, and next to
-//! right-to-left letters they count as right-to-left for the neutrals around them (UAX #9 W7, N1).
-//! Neutral characters (spaces, punctuation, combining marks) take the direction of the strong text
-//! on both sides, or the paragraph direction at the edges (UAX #9 N2).
+//! The glyph path draws one code point after another, left to right. [`visual`] returns the same
+//! characters in the order they must be drawn: each run of right-to-left characters is reversed,
+//! and the whole line is reversed when its first letter is right-to-left. Left-to-right runs keep
+//! their order inside a right-to-left line. Digits keep their order too, and next to right-to-left
+//! letters they count as right-to-left for the neutrals around them (UAX #9 W7, N1). Neutral
+//! characters (spaces, punctuation, combining marks) take the direction of the strong text on both
+//! sides, or the paragraph direction at the edges (UAX #9 N2).
 //!
 //! Arabic letters are first replaced by their contextual presentation forms (isolated, initial,
-//! medial, final), one character for one character, so caret indices keep their meaning.
+//! medial, final), one character for one character. A lam followed by an alef becomes one lam-alef
+//! ligature glyph; the alef's slot then holds a zero-width no-break space, so every logical index
+//! still names one slot. [`visual`] also gives, for each logical caret boundary, the visual boundary
+//! the caret sits at, so carets and hit-testing follow the drawn order.
 //!
 //! Not handled here: explicit embedding, override and isolate controls, bracket mirroring, and
-//! lam-alef ligatures. Those stay open in issue #377.
+//! complex-script shaping beyond Arabic joining (Hebrew points, Indic reordering). Those stay open in
+//! issue #377.
 
 use std::borrow::Cow;
+
+/// Zero-width placeholder in the slot of the alef that a lam-alef ligature absorbs. Its advance is
+/// zero and it draws nothing.
+pub(crate) const ZERO_WIDTH_NO_BREAK_SPACE: char = '\u{FEFF}';
 
 /// Blocks that hold right-to-left scripts, from Hebrew through the Arabic presentation forms and
 /// the right-to-left supplementary planes. Text outside them needs no reordering.
@@ -116,6 +124,18 @@ fn arabic_letter(character: char) -> Option<(Joining, [char; 4])> {
     })
 }
 
+/// Lam-alef ligature forms `[isolated, final]` for the alef that follows a lam, or `None` when the
+/// character is no alef variant with a ligature.
+fn lam_alef_ligature(alef: char) -> Option<[char; 2]> {
+    Some(match alef {
+        '\u{0622}' => ['\u{FEF5}', '\u{FEF6}'],
+        '\u{0623}' => ['\u{FEF7}', '\u{FEF8}'],
+        '\u{0625}' => ['\u{FEF9}', '\u{FEFA}'],
+        '\u{0627}' => ['\u{FEFB}', '\u{FEFC}'],
+        _ => return None,
+    })
+}
+
 fn joining_of(character: char) -> Joining {
     match character {
         '\u{0640}' | '\u{200D}' => Joining::Causing,
@@ -135,64 +155,75 @@ fn connects_before(joining: Joining) -> bool {
 }
 
 /// Replaces each Arabic letter with the contextual form its neighbours call for (Arabic shaping
-/// joining rules, transparent marks skipped). Lam-alef ligatures are not formed.
+/// joining rules, transparent marks skipped). A lam directly followed by an alef becomes a lam-alef
+/// ligature, and the alef's slot takes the zero-width placeholder.
 fn join_arabic(characters: &mut [char]) {
+    const LAM: char = '\u{0644}';
     let joins: Vec<Joining> = characters.iter().map(|&c| joining_of(c)).collect();
     // Positions of the characters that take part in joining: transparent marks are skipped.
     let spine: Vec<usize> = (0..characters.len())
         .filter(|&index| joins[index] != Joining::Transparent)
         .collect();
-    for (position, &index) in spine.iter().enumerate() {
-        let Some((joining, forms)) = arabic_letter(characters[index]) else {
-            continue;
-        };
+    let mut position = 0;
+    while position < spine.len() {
+        let index = spine[position];
         let joins_before = position
             .checked_sub(1)
             .is_some_and(|previous| connects_after(joins[spine[previous]]));
-        let joins_after = joining == Joining::Dual
-            && spine
-                .get(position + 1)
-                .is_some_and(|&next| connects_before(joins[next]));
-        // Index order matches the form order: isolated, final, initial, medial.
-        characters[index] = forms[usize::from(joins_before) + 2 * usize::from(joins_after)];
+        if characters[index] == LAM
+            && let Some(&next) = spine.get(position + 1)
+            && let Some(ligature) = lam_alef_ligature(characters[next])
+        {
+            // The ligature joins only to the letter before it, like a right-joining letter.
+            characters[index] = ligature[usize::from(joins_before)];
+            characters[next] = ZERO_WIDTH_NO_BREAK_SPACE;
+            position += 2;
+            continue;
+        }
+        if let Some((joining, forms)) = arabic_letter(characters[index]) {
+            let joins_after = joining == Joining::Dual
+                && spine
+                    .get(position + 1)
+                    .is_some_and(|&next| connects_before(joins[next]));
+            // Index order matches the form order: isolated, final, initial, medial.
+            characters[index] = forms[usize::from(joins_before) + 2 * usize::from(joins_after)];
+        }
+        position += 1;
     }
 }
 
-/// Returns `text` with its Arabic letters in their contextual forms. Measuring and drawing both use
-/// this string, so advances match the glyphs drawn. Borrows the input when it has no Arabic letters.
-#[must_use]
-pub(crate) fn joined(text: &str) -> Cow<'_, str> {
-    if text.is_ascii()
-        || !text
-            .chars()
-            .any(|character| arabic_letter(character).is_some())
-    {
-        return Cow::Borrowed(text);
-    }
-    let mut characters: Vec<char> = text.chars().collect();
-    join_arabic(&mut characters);
-    Cow::Owned(characters.into_iter().collect())
+/// One line in drawing order.
+pub(crate) struct Visual<'a> {
+    /// The text to shape and draw: joined letters in visual order. Borrows the input when nothing
+    /// changes, which is every line without right-to-left letters.
+    pub(crate) text: Cow<'a, str>,
+    /// For each logical caret boundary `0..=chars`, the visual boundary it is drawn at. `None` when
+    /// the logical and visual boundaries coincide.
+    pub(crate) caret: Option<Vec<usize>>,
 }
 
-/// Returns `text` in visual, left-to-right drawing order. Borrows the input when its order does not
-/// change, which is every line without right-to-left letters.
+/// Returns `text` in its drawing order (see the module docs) with the caret boundary map.
 #[must_use]
-pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
+pub(crate) fn visual(text: &str) -> Visual<'_> {
+    let unchanged = || Visual {
+        text: Cow::Borrowed(text),
+        caret: None,
+    };
     if text.is_ascii()
         || !text
             .chars()
             .any(|character| in_rtl_block(u32::from(character)))
     {
-        return Cow::Borrowed(text);
+        return unchanged();
     }
-    let joined_text = joined(text);
-    let mut characters: Vec<char> = joined_text.chars().collect();
+    let mut characters: Vec<char> = text.chars().collect();
+    join_arabic(&mut characters);
     let mut classes: Vec<Class> = characters
         .iter()
         .map(|&character| class_of(character))
         .collect();
     if !classes.contains(&Class::Rtl) {
-        return Cow::Borrowed(text);
+        return unchanged();
     }
 
     // Paragraph direction: the first letter decides, as in UAX #9 P2. Digits do not count.
@@ -248,43 +279,97 @@ pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
     // Embedding levels (UAX #9 I1 and I2): right-to-left text is odd. Left-to-right text in a
     // right-to-left paragraph and numbers sit two levels deeper, so they are reversed twice and
     // keep their order.
-    let mut units: Vec<(char, u8)> = characters
-        .into_iter()
-        .zip(classes)
-        .map(|(character, class)| {
-            let level = match (class, paragraph_rtl) {
-                (Class::Rtl, _) => 1,
-                (Class::Number, _) | (Class::Ltr, true) => 2,
-                (Class::Ltr | Class::Neutral, _) => 0,
-            };
-            (character, level)
+    let levels: Vec<u8> = classes
+        .iter()
+        .map(|&class| match (class, paragraph_rtl) {
+            (Class::Rtl, _) => 1,
+            (Class::Number, _) | (Class::Ltr, true) => 2,
+            (Class::Ltr | Class::Neutral, _) => 0,
         })
         .collect();
 
-    // Rule L2: from the deepest level down to 1, reverse every run at that level or deeper.
-    let deepest = units.iter().map(|unit| unit.1).max().unwrap_or(0);
+    // Rule L2: from the deepest level down to 1, reverse every run at that level or deeper. `units`
+    // holds the logical index of the character in each visual slot.
+    let mut units: Vec<usize> = (0..characters.len()).collect();
+    let deepest = levels.iter().copied().max().unwrap_or(0);
     for level in (1..=deepest).rev() {
         let mut start = 0;
         while start < units.len() {
-            if units[start].1 < level {
+            if levels[units[start]] < level {
                 start += 1;
                 continue;
             }
             let end = units[start..]
                 .iter()
-                .position(|unit| unit.1 < level)
+                .position(|&unit| levels[unit] < level)
                 .map_or(units.len(), |offset| start + offset);
             units[start..end].reverse();
             start = end;
         }
     }
-    Cow::Owned(units.into_iter().map(|(character, _)| character).collect())
+
+    let mut visual_at = vec![0usize; units.len()];
+    for (slot, &logical) in units.iter().enumerate() {
+        visual_at[logical] = slot;
+    }
+    // Caret boundary `k` lies between logical characters `k - 1` and `k`. Where they are adjacent in
+    // one run the caret sits between them. Where the levels differ, it sits on the deeper
+    // character's edge that faces the boundary: the start edge of a deeper character after the
+    // boundary, the end edge of a deeper character before it.
+    let start_edge = |logical: usize| visual_at[logical] + usize::from(levels[logical] % 2 == 1);
+    let end_edge = |logical: usize| visual_at[logical] + usize::from(levels[logical] % 2 == 0);
+    let caret: Vec<usize> = (0..=units.len())
+        .map(
+            |boundary| match (boundary.checked_sub(1), (boundary < units.len()).then_some(boundary)) {
+                (Some(before), Some(after)) if levels[before] == levels[after] => {
+                    visual_at[before].max(visual_at[after])
+                }
+                (Some(before), Some(after)) if levels[before] > levels[after] => end_edge(before),
+                (Some(_), Some(after)) => start_edge(after),
+                (Some(before), None) => end_edge(before),
+                (None, Some(after)) => start_edge(after),
+                (None, None) => 0,
+            },
+        )
+        .collect();
+    let drawn: String = units.iter().map(|&logical| characters[logical]).collect();
+    Visual {
+        text: Cow::Owned(drawn),
+        caret: Some(caret),
+    }
+}
+
+/// The string an Xft backend draws and measures: the drawn order of `text` with the zero-width
+/// placeholders of lam-alef ligatures removed, since each ligature glyph already covers them.
+#[must_use]
+pub fn visual_text(text: &str) -> Cow<'_, str> {
+    let drawn = visual(text).text;
+    if drawn.contains(ZERO_WIDTH_NO_BREAK_SPACE) {
+        Cow::Owned(
+            drawn
+                .chars()
+                .filter(|&character| character != ZERO_WIDTH_NO_BREAK_SPACE)
+                .collect(),
+        )
+    } else {
+        drawn
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{joined, visual_order};
+    use super::{ZERO_WIDTH_NO_BREAK_SPACE, join_arabic, visual, visual_text};
     use std::borrow::Cow;
+
+    fn joined(text: &str) -> String {
+        let mut characters: Vec<char> = text.chars().collect();
+        join_arabic(&mut characters);
+        characters.into_iter().collect()
+    }
+
+    fn visual_order(text: &str) -> Cow<'_, str> {
+        visual(text).text
+    }
 
     #[test]
     fn arabic_letters_take_isolated_initial_medial_and_final_forms() {
@@ -300,6 +385,32 @@ mod tests {
     fn spaces_break_joining_and_transparent_marks_do_not() {
         assert_eq!(joined("ب ب"), "\u{FE8F} \u{FE8F}");
         assert_eq!(joined("ب\u{064E}ب"), "\u{FE91}\u{064E}\u{FE90}");
+    }
+
+    #[test]
+    fn lam_alef_pairs_form_one_ligature_and_a_placeholder() {
+        // Isolated lam-alef, then a lam-alef after a dual-joining letter takes the final form.
+        assert_eq!(joined("لا"), "\u{FEFB}\u{FEFF}");
+        assert_eq!(joined("بلا"), "\u{FE91}\u{FEFC}\u{FEFF}");
+        // Lam not followed by an alef keeps its joining forms.
+        assert_eq!(joined("لب"), "\u{FEDF}\u{FE90}");
+    }
+
+    #[test]
+    fn lam_alef_is_drawn_without_its_placeholder() {
+        assert_eq!(visual_text("بلا"), "\u{FEFC}\u{FE91}");
+        assert_eq!(visual_text("لا"), "\u{FEFB}");
+    }
+
+    #[test]
+    fn caret_boundaries_follow_the_drawn_order() {
+        // "1 עברית" is drawn "תירבע 1". Logical boundary 0 is before the number, at its left edge
+        // (slot 6); boundary 1 is after the number, at the line end (7); the Hebrew boundaries run
+        // from right to left through slots 5 down to 0, the last one at the logical end.
+        assert_eq!(visual("1 עברית").caret, Some(vec![6, 7, 5, 4, 3, 2, 1, 0]));
+        // "abc אב" is drawn "abc בא": the Hebrew run starts at its right edge (slot 6).
+        assert_eq!(visual("abc אב").caret, Some(vec![0, 1, 2, 3, 6, 5, 4]));
+        assert!(visual("plain ASCII").caret.is_none());
     }
 
     #[test]
@@ -351,5 +462,10 @@ mod tests {
     fn neutrals_between_strong_runs_follow_the_shared_direction() {
         // Space between two Hebrew letters joins them; the trailing space takes the paragraph's.
         assert_eq!(visual_order("א ב "), " ב א");
+    }
+
+    #[test]
+    fn placeholder_is_zero_width_in_the_drawn_text() {
+        assert!(visual("لا").text.contains(ZERO_WIDTH_NO_BREAK_SPACE));
     }
 }

@@ -232,6 +232,9 @@ impl XftBackend {
         color: Color,
         text: &str,
     ) -> Result<(), String> {
+        // Xft shapes nothing: it draws the joined letters in drawn order, as the software path does.
+        let drawn = flamewm_render_core::visual_text(text);
+        let text: &str = &drawn;
         let xft_color = unsafe { self.color_for(color) }?;
         let runs = unsafe { self.face_runs(key, font, text) };
         let mut pen = x;

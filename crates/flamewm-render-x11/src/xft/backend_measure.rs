@@ -62,8 +62,10 @@ impl XftBackend {
         }
         // Same face split as `draw_glyphs`, so a fallback character measures in the face that draws it.
         let key = fallback::font_key(size, weight);
-        let runs = unsafe { self.face_runs(key, font, text) };
-        let width = unsafe { self.runs_width(&runs, text) };
+        // Measures the string that is drawn (see `draw_glyphs`).
+        let drawn = flamewm_render_core::visual_text(text);
+        let runs = unsafe { self.face_runs(key, font, &drawn) };
+        let width = unsafe { self.runs_width(&runs, &drawn) };
         if cacheable {
             // One out, one in: wrapping re-measures growing prefixes, so a
             // wholesale clear threw away exactly the entries about to be asked

@@ -25,6 +25,7 @@ pub use paint::{
     scroll_clip, scrollbar_visible,
 };
 pub use pixels::{PixelBackend, PixelOp, RenderAcceleration, RoundedRect, composite_cpu};
+pub use bidi::visual_text;
 pub use soft::SoftPixels;
 pub use text_layout::{TextLayout, TextLine, layout_text};
 
