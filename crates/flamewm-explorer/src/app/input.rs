@@ -1763,6 +1763,8 @@ impl ExplorerApp {
                     self.model.status.clear();
                     return;
                 }
+                // A failed read keeps the rows already on screen, so their partial mark must stay as it was.
+                let listed = entries.is_ok();
                 let applied =
                     self.model
                         .apply_listing(generation, &path, entries, self.column_sort);
@@ -1770,7 +1772,9 @@ impl ExplorerApp {
                     // The worker sorted in the display column order; re-sort here only when the user
                     // changed the column while this listing was being read.
                     let tab = self.model.tab_mut();
-                    tab.partial = truncated;
+                    if listed {
+                        tab.partial = truncated;
+                    }
                     if !tab.sorted {
                         if view::is_sorted_by(&tab.entries, self.column_sort) {
                             tab.sorted = true;

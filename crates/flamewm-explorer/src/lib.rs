@@ -431,7 +431,7 @@ impl Tab {
         }
         false
     }
-    pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
+    pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.partial=false; self.revision+=1; self.structure_epoch+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
     pub fn release_entries(&mut self) { self.entries=Vec::new(); self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
     /// Applies a complete, already sorted listing onto the rows a tab already shows. Rows are matched
@@ -1753,5 +1753,13 @@ mod history_bound_tests {
         tab.visit(PathBuf::from("/branch"));
         assert_eq!(tab.path(), Path::new("/branch"));
         assert!(!tab.can_forward());
+    }
+
+    #[test]
+    fn leaving_a_capped_folder_drops_its_partial_mark() {
+        let mut tab = Tab::new(PathBuf::from("/start"));
+        tab.partial = true;
+        tab.visit(PathBuf::from("/next"));
+        assert!(!tab.partial);
     }
 }
