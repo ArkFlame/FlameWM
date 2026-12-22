@@ -1292,6 +1292,7 @@ name = "flamewm-window-core"
 version = "0.2.58"
 dependencies = [
  "flamewm-api",
+ "flamewm-platform",
 ]
 
 [[package]]

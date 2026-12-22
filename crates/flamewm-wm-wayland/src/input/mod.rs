@@ -79,10 +79,15 @@ fn name_candidates<'a>(raw: &'a str, modified: &'a str) -> impl Iterator<Item = 
 }
 
 pub(crate) mod activity;
+pub(crate) mod aids;
 mod buttons;
 mod capture;
+pub(crate) mod deadline_timer;
 pub(crate) mod gestures;
+pub(crate) mod hot_corner;
 mod hit_cache;
+pub(crate) mod shake_locate;
+pub(crate) mod sticky_keys;
 pub(crate) use self::hit_cache::hover_managed_hit;
 mod keyboard;
 mod keyboard_move;

@@ -3,7 +3,6 @@
 pub mod autohide;
 pub mod clock;
 pub mod dock;
-pub mod hot_corner;
 pub mod menu_policy;
 pub mod overview;
 pub mod popup;

@@ -725,6 +725,12 @@ pub struct State {
     pub show_content_while_dragging: bool,
     /// `snapPreviewEnabled`: draw the snap-zone ring while a move targets a zone (X11 default on).
     pub snap_preview_enabled: bool,
+    /// `stickyKeys`: modifier latch that steers shortcut lookup, as on X11.
+    pub(crate) sticky: flamewm_platform::sticky_keys::StickyKeys,
+    /// `shakeToLocate`: enlarges the cursor on a shake and restores it when the window ends.
+    pub(crate) shake: crate::input::shake_locate::ShakeState,
+    /// `hotCorner.*`: dwell detection and the actions run when a dwell completes.
+    pub(crate) hot_corner: crate::input::hot_corner::HotCornerState,
     /// `colourFilter`: the compositor colour filter (none by default). Synced from settings.
     pub colour_filter: crate::colour_filter::ColourFilter,
     /// Compiled colour-filter shader; `Some(Err(()))` after a failed compile, so it is not retried.
@@ -924,6 +930,7 @@ impl State {
         let (titlebars, window_margin) = crate::input::saved_model_settings();
         let (show_content_while_dragging, snap_preview_enabled) =
             crate::input::saved_drag_feedback();
+        let aids = crate::input::aids::Aids::saved();
         let mut model = WindowModel::new(4);
         model.configure(titlebars, window_margin);
         let primary_name = output.name();
@@ -1007,6 +1014,9 @@ impl State {
             desktop_marquee: Default::default(),
             show_content_while_dragging,
             snap_preview_enabled,
+            sticky: flamewm_platform::sticky_keys::StickyKeys::new(aids.sticky_keys),
+            shake: crate::input::shake_locate::ShakeState::new(aids.shake_to_locate),
+            hot_corner: crate::input::hot_corner::HotCornerState::new(aids.hot_corners),
             colour_filter: Default::default(),
             colour_program: None,
             zoom_level: flamewm_api::settings::ZOOM_LEVEL_MIN,

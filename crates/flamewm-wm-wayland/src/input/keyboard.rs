@@ -85,8 +85,8 @@ pub fn default_xkb_config() -> XkbConfig<'static> {
 
 /// X11 keysym codes of the left and right Super keys (`XK_Super_L`, `XK_Super_R`). Matching on
 /// the code is the same test as the keysym names `super_l` / `super_r` without building a `String`.
-const KEYSYM_SUPER_L: u32 = 0xffeb;
-const KEYSYM_SUPER_R: u32 = 0xffec;
+pub(super) const KEYSYM_SUPER_L: u32 = 0xffeb;
+pub(super) const KEYSYM_SUPER_R: u32 = 0xffec;
 /// X11 keysym code of `XK_Escape`.
 const KEYSYM_ESCAPE: u32 = 0xff1b;
 /// `XK_Return` and `XK_KP_Enter`: the Alt+Enter chord of the true fullscreen toggle.
@@ -604,7 +604,12 @@ impl State {
                 let modified_code = handle.modified_sym().raw();
                 let is_super =
                     raw_code.is_some_and(is_super_keysym) || is_super_keysym(modified_code);
+                let sticky_role = sticky_keys::role(raw_code);
                 if key_state == KeyState::Pressed {
+                    // A modifier press arms or locks its sticky latch before any early return below.
+                    if matches!(sticky_role, sticky_keys::StickyRole::Modifier(_)) {
+                        state.sticky_press(sticky_role, mods);
+                    }
                     // A fresh press (not a repeat of a held key) means the earlier release was lost:
                     // drop the stale swallow so this press and its release run normally.
                     clear_stale_swallow(&mut state.swallowed_keys, keycode.raw(), held_before);
@@ -694,7 +699,13 @@ impl State {
                     } else {
                         raw_name
                     };
-                    let mods = mods_of(mods);
+                    // A latched modifier steers this shortcut lookup only; clients get the key as typed.
+                    let latched = if sticky_role == sticky_keys::StickyRole::Other {
+                        state.sticky_press(sticky_role, mods)
+                    } else {
+                        0
+                    };
+                    let mods = sticky_keys::with_latched(mods_of(mods), latched);
                     let found = name_candidates(raw_name, modified)
                         .find_map(|name| shortcuts.action_for(mods, name))
                         .map(str::to_owned);

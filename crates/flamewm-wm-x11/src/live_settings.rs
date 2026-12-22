@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot, setting_bool};
 use flamewm_platform::settings::HotCornerAction;
-use flamewm_shell_core::hot_corner::Corner;
+use flamewm_window_core::hot_corner::{Corner, corner_index, hot_corners_from_snapshot};
 use flamewm_window_core::dock_reserve::{ReserveEdge, dock_reserve_from_snapshot};
 
 const DEFAULT_SNAP_PREVIEW_ENABLED: bool = true;
@@ -82,17 +82,6 @@ const fn pack_rgb((r, g, b): (u8, u8, u8)) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
-/// Nominal `cursorSize` from the snapshot, 24 when absent or not a positive integer.
-fn cursor_size_from_snapshot(snapshot: &SettingsSnapshot) -> u32 {
-    match snapshot.values.get("cursorSize") {
-        Some(SettingValue::Integer(value)) => u32::try_from(*value)
-            .ok()
-            .filter(|size| *size > 0)
-            .unwrap_or(24),
-        _ => 24,
-    }
-}
-
 /// Pure mapping from a settings snapshot to `(snapPreviewEnabled, focusFollowsMouse)`.
 fn window_behaviour_from_snapshot(snapshot: &SettingsSnapshot) -> (bool, bool) {
     (
@@ -152,33 +141,11 @@ pub(crate) fn snap_target_in_output(
     flamewm_window_core::snap_target_in_output_with(pointer, output, work, edge)
 }
 
-/// Pure mapping from `hotCorner.*` wire values to actions; unknown values mean `none`.
-fn hot_corners_from_snapshot(snapshot: &SettingsSnapshot) -> [HotCornerAction; 4] {
-    const KEYS: [&str; 4] = [
-        "hotCorner.topLeft",
-        "hotCorner.topRight",
-        "hotCorner.bottomLeft",
-        "hotCorner.bottomRight",
-    ];
-    KEYS.map(|key| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => {
-            HotCornerAction::parse(value).unwrap_or(HotCornerAction::None)
-        }
-        _ => HotCornerAction::None,
-    })
-}
-
 /// Action configured for `corner`.
 pub(crate) fn hot_corner_action(corner: Corner) -> HotCornerAction {
-    let index = match corner {
-        Corner::TopLeft => 0,
-        Corner::TopRight => 1,
-        Corner::BottomLeft => 2,
-        Corner::BottomRight => 3,
-    };
     HOT_CORNERS
         .lock()
-        .map_or(HotCornerAction::None, |actions| actions[index])
+        .map_or(HotCornerAction::None, |actions| actions[corner_index(corner)])
 }
 
 /// True when any corner has an action, so the WM must receive root pointer motion.
@@ -249,7 +216,10 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
         setting_bool(snapshot, "shakeToLocate", false),
         Ordering::Relaxed,
     );
-    CURSOR_SIZE.store(cursor_size_from_snapshot(snapshot), Ordering::Relaxed);
+    CURSOR_SIZE.store(
+        flamewm_api::settings::cursor_size_px(snapshot),
+        Ordering::Relaxed,
+    );
     flamewm_render_x11::apply_render_backend_setting(snapshot);
     flamewm_applications::terminal::set_configured_terminal(&terminal_from_snapshot(snapshot));
 }

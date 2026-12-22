@@ -105,6 +105,10 @@ pub(crate) fn cursor_origin(
 /// Nominal size when `XCURSOR_SIZE` is unset or invalid; the session default.
 const DEFAULT_SIZE: u32 = 24;
 
+/// Sizes the decoder accepts. A huge value makes `decode_frame` keep a 4096x4096 image (67 MB) for
+/// each of 36 shapes.
+const SIZE_RANGE: std::ops::RangeInclusive<u32> = 8..=256;
+
 /// Last-resort arrow when the theme has no usable default cursor: `B` outline, `W` fill, `.` clear.
 const FALLBACK_ARROW: [&str; 19] = [
     "B...........",
@@ -281,8 +285,7 @@ impl Cursors {
         let size = std::env::var("XCURSOR_SIZE")
             .ok()
             .and_then(|size| size.trim().parse::<u32>().ok())
-            // A huge value makes decode_frame keep a 4096x4096 image (67 MB) for each of 36 shapes.
-            .filter(|size| (8..=256).contains(size))
+            .filter(|size| SIZE_RANGE.contains(size))
             .unwrap_or(DEFAULT_SIZE);
         let mut themes = vec![xcursor::CursorTheme::load(&name)];
         if name != "default" {
@@ -299,6 +302,23 @@ impl Cursors {
         };
         cursors.prewarm();
         cursors
+    }
+
+    /// Current size of the compositor's named cursors, in pixels.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Re-sizes the compositor's named cursors. Decoded frames are kept per size, so the cache is
+    /// dropped and the standard shapes decode again at `size`; an unchanged size costs nothing.
+    pub fn set_size(&mut self, size: u32) {
+        let size = size.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end());
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.named.clear();
+        self.prewarm();
     }
 
     /// Decodes every standard shape into the cache now, so the frame path only ever reads the cache.

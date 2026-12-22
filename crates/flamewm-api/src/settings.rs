@@ -254,6 +254,21 @@ fn minutes_setting(snapshot: &SettingsSnapshot, key: &str, max: u16) -> u16 {
     u16::try_from(minutes).unwrap_or(0)
 }
 
+/// Nominal `cursorSize` in pixels: 24 when absent, ill-typed or not a positive integer. Both
+/// sessions read it for shake-to-locate, which restores this size after an enlarge.
+#[must_use]
+pub fn cursor_size_px(snapshot: &SettingsSnapshot) -> u32 {
+    const DEFAULT_CURSOR_SIZE_PX: u32 = 24;
+    u32::try_from(setting_integer(
+        snapshot,
+        "cursorSize",
+        i64::from(DEFAULT_CURSOR_SIZE_PX),
+    ))
+    .ok()
+    .filter(|size| *size > 0)
+    .unwrap_or(DEFAULT_CURSOR_SIZE_PX)
+}
+
 #[cfg(test)]
 mod typed_reader_tests {
     use super::*;

@@ -1,0 +1,58 @@
+//! Pointer and keyboard aids read from settings: sticky keys, shake-to-locate with the cursor size it
+//! restores, and the `hotCorner.*` actions. One reader serves the startup settings file and the live
+//! bus snapshot, so both read the same keys with the same defaults.
+
+use flamewm_api::settings::{SettingsSnapshot, setting_bool};
+use flamewm_platform::settings::{HotCornerAction, ProductSettings};
+use flamewm_window_core::hot_corner::hot_corners_from_snapshot;
+
+use crate::state::State;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Aids {
+    pub sticky_keys: bool,
+    pub shake_to_locate: bool,
+    /// `hotCorner.*` in top-left, top-right, bottom-left, bottom-right order.
+    pub hot_corners: [HotCornerAction; 4],
+}
+
+impl Aids {
+    pub(crate) fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
+        Self {
+            sticky_keys: setting_bool(snapshot, "stickyKeys", false),
+            shake_to_locate: setting_bool(snapshot, "shakeToLocate", false),
+            hot_corners: hot_corners_from_snapshot(snapshot),
+        }
+    }
+
+    pub(crate) fn from_settings(settings: &ProductSettings) -> Self {
+        Self {
+            sticky_keys: settings.sticky_keys,
+            shake_to_locate: settings.shake_to_locate,
+            hot_corners: [
+                settings.hot_corner_top_left,
+                settings.hot_corner_top_right,
+                settings.hot_corner_bottom_left,
+                settings.hot_corner_bottom_right,
+            ],
+        }
+    }
+
+    /// Startup values: the saved settings file, or the product defaults when none is readable.
+    pub(crate) fn saved() -> Self {
+        match crate::control::startup_settings() {
+            Some(settings) => Self::from_settings(&settings.effective()),
+            None => Self::from_settings(&ProductSettings::default()),
+        }
+    }
+}
+
+impl State {
+    /// Applies one set of aids. Cheap enough for every settings sync: each part keeps its state
+    /// when its value has not changed.
+    pub(crate) fn apply_aids(&mut self, aids: Aids) {
+        self.sticky.set_enabled(aids.sticky_keys);
+        self.shake_configure(aids.shake_to_locate);
+        self.hot_corners_configure(aids.hot_corners);
+    }
+}

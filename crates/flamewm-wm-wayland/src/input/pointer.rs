@@ -546,6 +546,7 @@ impl State {
         let resolved = resolved.filter(|_| clamped == location);
         let location = clamped;
         self.pointer = location;
+        self.hot_corner_sample();
         // Set when a live resize grab changed the rect, the one grab outcome that still needs the
         // generic scene repaint below; a move grab requests its own paint only when something moved.
         let mut resize_scene = false;
@@ -1025,6 +1026,8 @@ impl State {
         time_usec: u64,
     ) -> bool {
         let time = u32::try_from(time_usec / 1000).unwrap_or(u32::MAX);
+        // Shake-to-locate reads the unaccelerated horizontal delta, as the X11 raw feed does.
+        self.shake_motion(unaccel.x.round() as i32, time);
         // A hidden cursor image that arrived since the last turn owns the capture before this report
         // is judged: sync it now, so the batch below is not sent under the previous owner's rules.
         if self.drain_capture_resync() {

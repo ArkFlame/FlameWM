@@ -1,9 +1,66 @@
-//! Screen-corner dwell detection for `hotCorner.*`. Pure state: the caller feeds the pointer's
-//! corner and a monotonic millisecond clock, and arms one one-shot timer for [`Dwell::Pending`]'s
-//! deadline. There is no polling; leaving the corner cancels the dwell.
+//! Screen-corner dwell detection for `hotCorner.*`, shared by both WM backends. Pure state: the
+//! caller feeds the pointer's corner and a monotonic millisecond clock, and arms one one-shot timer
+//! for [`Dwell::Pending`]'s deadline. There is no polling; leaving the corner cancels the dwell.
+
+use flamewm_api::Rect;
+use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use flamewm_platform::settings::HotCornerAction;
 
 /// Pointer must rest in a corner this long before the corner action fires.
 pub const DWELL_MS: u64 = 150;
+
+/// A pointer within this many pixels of an output corner counts as being in that corner.
+pub const CORNER_PX: i32 = 2;
+
+/// Corner containing the point, if it is within [`CORNER_PX`] of two edges of `output`.
+#[must_use]
+pub fn corner_at(x: i32, y: i32, output: Rect) -> Option<Corner> {
+    let right = output.right();
+    let bottom = output.bottom();
+    if x < output.x || x >= right || y < output.y || y >= bottom {
+        return None;
+    }
+    let left = x < output.x + CORNER_PX;
+    let right_edge = x >= right - CORNER_PX;
+    let top = y < output.y + CORNER_PX;
+    let bottom_edge = y >= bottom - CORNER_PX;
+    match (left, right_edge, top, bottom_edge) {
+        (true, _, true, _) => Some(Corner::TopLeft),
+        (_, true, true, _) => Some(Corner::TopRight),
+        (true, _, _, true) => Some(Corner::BottomLeft),
+        (_, true, _, true) => Some(Corner::BottomRight),
+        _ => None,
+    }
+}
+
+/// `hotCorner.*` wire values in top-left, top-right, bottom-left, bottom-right order. Unknown or
+/// missing values mean `none`, so a hand-edited file cannot arm a corner by accident.
+#[must_use]
+pub fn hot_corners_from_snapshot(snapshot: &SettingsSnapshot) -> [HotCornerAction; 4] {
+    const KEYS: [&str; 4] = [
+        "hotCorner.topLeft",
+        "hotCorner.topRight",
+        "hotCorner.bottomLeft",
+        "hotCorner.bottomRight",
+    ];
+    KEYS.map(|key| match snapshot.values.get(key) {
+        Some(SettingValue::Text(value)) => {
+            HotCornerAction::parse(value).unwrap_or(HotCornerAction::None)
+        }
+        _ => HotCornerAction::None,
+    })
+}
+
+/// Index of `corner` in the `hotCorner.*` array from [`hot_corners_from_snapshot`].
+#[must_use]
+pub const fn corner_index(corner: Corner) -> usize {
+    match corner {
+        Corner::TopLeft => 0,
+        Corner::TopRight => 1,
+        Corner::BottomLeft => 2,
+        Corner::BottomRight => 3,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Corner {
@@ -145,6 +202,67 @@ mod tests {
         assert_eq!(
             dwell.update(Some(Corner::BottomLeft), 120 + DWELL_MS),
             Dwell::Fire(Corner::BottomLeft)
+        );
+    }
+
+    fn output() -> Rect {
+        Rect::new(0, 0, 1000, 800)
+    }
+
+    #[test]
+    fn corner_zones_are_the_outer_pixels_of_each_corner() {
+        assert_eq!(corner_at(0, 0, output()), Some(Corner::TopLeft));
+        assert_eq!(corner_at(999, 0, output()), Some(Corner::TopRight));
+        assert_eq!(corner_at(0, 799, output()), Some(Corner::BottomLeft));
+        assert_eq!(corner_at(999, 799, output()), Some(Corner::BottomRight));
+        assert_eq!(
+            corner_at(CORNER_PX - 1, CORNER_PX - 1, output()),
+            Some(Corner::TopLeft)
+        );
+        assert_eq!(corner_at(CORNER_PX, 0, output()), None);
+        assert_eq!(corner_at(500, 0, output()), None);
+        assert_eq!(corner_at(0, 400, output()), None);
+    }
+
+    #[test]
+    fn points_outside_the_output_are_not_corners() {
+        assert_eq!(corner_at(-1, 0, output()), None);
+        assert_eq!(corner_at(1000, 0, output()), None);
+        assert_eq!(corner_at(0, 800, output()), None);
+    }
+
+    #[test]
+    fn corner_at_follows_an_offset_output() {
+        let second = Rect::new(1000, 100, 800, 600);
+        assert_eq!(corner_at(1000, 100, second), Some(Corner::TopLeft));
+        assert_eq!(corner_at(1799, 699, second), Some(Corner::BottomRight));
+        assert_eq!(corner_at(999, 100, second), None);
+    }
+
+    #[test]
+    fn unknown_or_missing_corner_values_mean_none() {
+        let mut values = std::collections::BTreeMap::new();
+        values.insert(
+            "hotCorner.topLeft".to_owned(),
+            SettingValue::Text("lock".to_owned()),
+        );
+        values.insert(
+            "hotCorner.topRight".to_owned(),
+            SettingValue::Text("bogus".to_owned()),
+        );
+        values.insert("hotCorner.bottomLeft".to_owned(), SettingValue::Integer(1));
+        let snapshot = SettingsSnapshot {
+            revision: 1,
+            values,
+        };
+        assert_eq!(
+            hot_corners_from_snapshot(&snapshot),
+            [
+                HotCornerAction::Lock,
+                HotCornerAction::None,
+                HotCornerAction::None,
+                HotCornerAction::None,
+            ]
         );
     }
 }

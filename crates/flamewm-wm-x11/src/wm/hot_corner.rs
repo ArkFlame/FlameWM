@@ -8,14 +8,11 @@
 use std::time::{Duration, Instant};
 
 use flamewm_platform::settings::HotCornerAction;
-use flamewm_shell_core::hot_corner::{Corner, CornerDwell, Dwell};
+use flamewm_window_core::hot_corner::{Corner, CornerDwell, Dwell, corner_at};
 use x11rb::protocol::xproto::EventMask;
 
 use super::*;
 use crate::live_settings;
-
-/// A pointer within this many pixels of an output corner counts as being in that corner.
-const CORNER_PX: i32 = 2;
 
 /// Minimum spacing between two raw-motion `QueryPointer` round trips, in milliseconds.
 const SAMPLE_GAP_MS: u64 = 20;
@@ -77,26 +74,6 @@ pub(super) fn sample_due(pending: bool, due: bool, since_ms: u64, gap_ms: u64) -
 /// Milliseconds from `earlier` to `now`, saturating; used for the sample rate limit.
 fn millis_since(earlier: Instant, now: Instant) -> u64 {
     u64::try_from(now.saturating_duration_since(earlier).as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Corner containing the point, if it is within `CORNER_PX` of two edges of `output`.
-fn corner_at(x: i32, y: i32, output: Rect) -> Option<Corner> {
-    let right = output.x + i32::try_from(output.width).unwrap_or(i32::MAX);
-    let bottom = output.y + i32::try_from(output.height).unwrap_or(i32::MAX);
-    if x < output.x || x >= right || y < output.y || y >= bottom {
-        return None;
-    }
-    let left = x < output.x + CORNER_PX;
-    let right_edge = x >= right - CORNER_PX;
-    let top = y < output.y + CORNER_PX;
-    let bottom_edge = y >= bottom - CORNER_PX;
-    match (left, right_edge, top, bottom_edge) {
-        (true, _, true, _) => Some(Corner::TopLeft),
-        (_, true, true, _) => Some(Corner::TopRight),
-        (true, _, _, true) => Some(Corner::BottomLeft),
-        (_, true, _, true) => Some(Corner::BottomRight),
-        _ => None,
-    }
 }
 
 /// Event-loop wait capped at the pending dwell deadline. `None` waits for an event.
@@ -273,32 +250,6 @@ impl<C: Connection> Wm<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn output() -> Rect {
-        Rect::new(0, 0, 1000, 800)
-    }
-
-    #[test]
-    fn corner_zones_are_the_outer_pixels_of_each_corner() {
-        assert_eq!(corner_at(0, 0, output()), Some(Corner::TopLeft));
-        assert_eq!(corner_at(999, 0, output()), Some(Corner::TopRight));
-        assert_eq!(corner_at(0, 799, output()), Some(Corner::BottomLeft));
-        assert_eq!(corner_at(999, 799, output()), Some(Corner::BottomRight));
-        assert_eq!(
-            corner_at(CORNER_PX - 1, CORNER_PX - 1, output()),
-            Some(Corner::TopLeft)
-        );
-        assert_eq!(corner_at(CORNER_PX, 0, output()), None);
-        assert_eq!(corner_at(500, 0, output()), None);
-        assert_eq!(corner_at(0, 400, output()), None);
-    }
-
-    #[test]
-    fn points_outside_the_output_are_not_corners() {
-        assert_eq!(corner_at(-1, 0, output()), None);
-        assert_eq!(corner_at(1000, 0, output()), None);
-        assert_eq!(corner_at(0, 800, output()), None);
-    }
 
     #[test]
     fn wait_is_capped_by_a_pending_dwell_and_untouched_when_idle() {
