@@ -564,7 +564,7 @@ main() {
     fi
     install_stage
 
-    case $PREFIX in
+    case ${PREFIX%/} in
         /usr|/usr/local)
             say "done. Make sure $PREFIX/bin is on PATH; the session appears in your display manager." ;;
         *)
