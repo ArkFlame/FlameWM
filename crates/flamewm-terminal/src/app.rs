@@ -149,7 +149,9 @@ pub struct App {
     /// A file drag hovers the window (between enter/over and leave or drop).
     pub drop_hover: bool,
     /// ARK extractions started by drops, collected on the wake socket by `poll_ark_drops`.
-    pub ark_drops: Vec<std::sync::mpsc::Receiver<crate::drop_target::ArkDropDone>>,
+    pub ark_drops: Vec<crate::drop_target::PendingArkDrop>,
+    /// Finished ARK drop folders still kept for their pasted paths, oldest first. Removed on exit.
+    pub ark_dirs: std::collections::VecDeque<PathBuf>,
     pub first_launch: Option<Launch>,
     pub packaged_root: PathBuf,
     /// Last projected rows and font, so only changed rows reach the UI.
@@ -240,6 +242,7 @@ impl App {
             wake,
             drop_hover: false,
             ark_drops: Vec::new(),
+            ark_dirs: std::collections::VecDeque::new(),
             first_launch,
             packaged_root,
             ui: crate::ui::UiCache::default(),

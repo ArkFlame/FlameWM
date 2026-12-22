@@ -84,6 +84,7 @@ fn test_app() -> App {
         wake,
         drop_hover: false,
         ark_drops: Vec::new(),
+        ark_dirs: std::collections::VecDeque::new(),
         first_launch: None,
         packaged_root: PathBuf::from("/"),
         ui: crate::ui::UiCache::default(),

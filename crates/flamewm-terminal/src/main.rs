@@ -233,7 +233,8 @@ fn run() -> Result<(), String> {
     // Output pulled off the session channel and held per tab between wakes, so one tab's flood cannot starve others.
     let wake_backlog = Rc::new(RefCell::new(wake::OutputBacklog::default()));
     let event_backlog = Rc::clone(&wake_backlog);
-    run_with_controller_events_role_and_two_readable_fds(
+    let exit_app = Rc::clone(&app);
+    let result = run_with_controller_events_role_and_two_readable_fds(
         doc,
         UiWindowConfig {
             width: DEFAULT_WINDOW.0,
@@ -345,7 +346,10 @@ fn run() -> Result<(), String> {
                 },
             )
         },
-    )
+    );
+    // The window loop has returned, so no borrow of the app is live: drop folders go before the process exits.
+    exit_app.borrow_mut().remove_ark_drop_dirs();
+    result
 }
 
 /// Startup fetches `GetSettings` off the main thread, in short attempts within a bounded budget.

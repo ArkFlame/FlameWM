@@ -2,11 +2,13 @@
 //! the normal paste path, so a shell or editor that enabled bracketed paste receives them as one paste.
 //! Nothing is ever executed: no trailing newline is sent, and a path that would need a newline or any
 //! other control character to be typed is skipped. ARK drops are extracted on a worker thread into a
-//! fresh temporary folder; the worker wakes the UI loop when the extraction finishes.
+//! fresh temporary folder; the worker wakes the UI loop when the extraction finishes. Each folder is
+//! kept for its pasted paths, the newest [`MAX_ARK_DROP_DIRS`] only, and all are removed on exit.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::shell::single_quote;
@@ -22,9 +24,28 @@ pub const MAX_DROP_PATHS: usize = 64;
 pub const MAX_DROP_PATH_BYTES: usize = 4096;
 /// Largest total text one drop may paste.
 pub const MAX_DROP_TEXT_BYTES: usize = 32 * 1024;
+/// Most finished ARK drop folders kept at once; the oldest is removed first.
+pub const MAX_ARK_DROP_DIRS: usize = 8;
 
-/// A finished ARK extraction: the folder it wrote into, and what happened.
-pub type ArkDropDone = (PathBuf, Result<ExtractReport, ExtractError>);
+/// A finished ARK extraction: what happened. The folder is known to the caller that started it.
+pub type ArkDropDone = Result<ExtractReport, ExtractError>;
+
+/// An ARK extraction still running: the folder it writes into, its cancel flag and the channel its outcome
+/// arrives on.
+pub struct PendingArkDrop {
+    pub dir: PathBuf,
+    pub cancel: CancellationToken,
+    pub done: Receiver<ArkDropDone>,
+}
+
+/// Keeps `dir` as the newest drop folder and returns the oldest folders now past [`MAX_ARK_DROP_DIRS`], for the
+/// caller to remove.
+#[must_use]
+pub fn keep_ark_dir(kept: &mut VecDeque<PathBuf>, dir: PathBuf) -> Vec<PathBuf> {
+    kept.push_back(dir);
+    let excess = kept.len().saturating_sub(MAX_ARK_DROP_DIRS);
+    kept.drain(..excess).collect()
+}
 
 /// The text a drop pastes: each usable path shell-quoted, separated by single spaces, with no trailing
 /// newline. Paths are skipped when they are not UTF-8, empty, longer than [`MAX_DROP_PATH_BYTES`], or
@@ -106,6 +127,10 @@ impl App {
     /// the outcome to a channel and writes one byte to the wake socket, so the UI loop collects it in
     /// [`App::poll_ark_drops`] instead of polling.
     pub fn start_ark_drop(&mut self, service: &str, path: &str) {
+        // The wake clone comes first: if it fails, no folder or extraction has been started yet.
+        let Ok(mut wake) = self.wake.try_clone() else {
+            return;
+        };
         let dest = match drop_folder() {
             Ok(dest) => dest,
             Err(error) => {
@@ -113,55 +138,86 @@ impl App {
                 return;
             }
         };
+        let cancel = CancellationToken::new();
         let extraction = spawn_ark_extract(
             service.to_owned(),
             path.to_owned(),
             dest.clone(),
-            CancellationToken::new(),
+            cancel.clone(),
         );
         let (done_tx, done_rx) = mpsc::channel::<ArkDropDone>();
-        let Ok(mut wake) = self.wake.try_clone() else {
-            return;
-        };
         let spawned = std::thread::Builder::new()
             .name("flamewm-terminal-ark-drop".to_owned())
             .spawn(move || {
                 let result = extraction.recv().unwrap_or_else(|_| {
                     Err(ExtractError::Failed("extraction worker stopped".into()))
                 });
-                let _ = done_tx.send((dest, result));
+                let _ = done_tx.send(result);
                 let _ = wake.write(&[1]);
             });
         match spawned {
-            Ok(_) => self.ark_drops.push(done_rx),
-            Err(error) => eprintln!("flamewm-terminal: start ARK drop: {error}"),
+            Ok(_) => self.ark_drops.push(PendingArkDrop {
+                dir: dest,
+                cancel,
+                done: done_rx,
+            }),
+            Err(error) => {
+                // The extraction already runs: cancel it and keep its folder for the cap or exit to remove.
+                cancel.cancel();
+                self.keep_ark_drop_dir(dest);
+                eprintln!("flamewm-terminal: start ARK drop: {error}");
+            }
+        }
+    }
+
+    /// Keeps a drop folder and removes the oldest kept folders past the cap.
+    fn keep_ark_drop_dir(&mut self, dir: PathBuf) {
+        for old in keep_ark_dir(&mut self.ark_dirs, dir) {
+            let _ = std::fs::remove_dir_all(old);
         }
     }
 
     /// Collects finished ARK extractions and pastes their entries. Returns `true` when anything was
     /// pasted or reported, so the caller projects a frame.
     pub fn poll_ark_drops(&mut self) -> bool {
-        let mut ready: Vec<ArkDropDone> = Vec::new();
-        self.ark_drops.retain(|rx| match rx.try_recv() {
+        let mut ready: Vec<(PathBuf, ArkDropDone)> = Vec::new();
+        self.ark_drops.retain_mut(|pending| match pending.done.try_recv() {
             Ok(done) => {
-                ready.push(done);
+                ready.push((std::mem::take(&mut pending.dir), done));
                 false
             }
             Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Disconnected) => {
+                let stopped = Err(ExtractError::Failed("extraction worker stopped".into()));
+                ready.push((std::mem::take(&mut pending.dir), stopped));
+                false
+            }
         });
         let changed = !ready.is_empty();
-        for (dest, result) in ready {
+        for (dir, result) in ready {
             match result {
                 Ok(report) => {
                     let paths: Vec<PathBuf> =
-                        report.created.iter().map(|name| dest.join(name)).collect();
+                        report.created.iter().map(|name| dir.join(name)).collect();
                     self.drop_paths(&paths);
                 }
                 Err(error) => eprintln!("flamewm-terminal: ARK drop failed: {error:?}"),
             }
+            self.keep_ark_drop_dir(dir);
         }
         changed
+    }
+
+    /// Removes this session's drop folders on exit: running extractions are cancelled first, then every
+    /// pending and kept folder is removed.
+    pub fn remove_ark_drop_dirs(&mut self) {
+        for pending in self.ark_drops.drain(..) {
+            pending.cancel.cancel();
+            let _ = std::fs::remove_dir_all(pending.dir);
+        }
+        for dir in self.ark_dirs.drain(..) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -241,6 +297,25 @@ mod tests {
         let text = drop_text(&many).expect("text");
         assert!(text.len() <= MAX_DROP_TEXT_BYTES, "len {}", text.len());
         assert!(text.len() > MAX_DROP_TEXT_BYTES - MAX_DROP_PATH_BYTES - 8);
+    }
+
+    #[test]
+    fn kept_drop_folders_are_capped_oldest_first() {
+        let mut kept = VecDeque::new();
+        let mut removed = Vec::new();
+        for i in 0..MAX_ARK_DROP_DIRS + 3 {
+            removed.extend(keep_ark_dir(&mut kept, PathBuf::from(format!("/d{i}"))));
+        }
+        assert_eq!(kept.len(), MAX_ARK_DROP_DIRS);
+        assert_eq!(kept.front(), Some(&PathBuf::from("/d3")));
+        assert_eq!(
+            removed,
+            vec![
+                PathBuf::from("/d0"),
+                PathBuf::from("/d1"),
+                PathBuf::from("/d2")
+            ]
+        );
     }
 
     #[test]
