@@ -126,7 +126,7 @@ pub(super) fn wait_for_ready_event(
     }
     fds.push(PollFd::new(reader, PollFlags::IN));
     let timeout = Timespec {
-        tv_sec: timeout.as_secs() as _,
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: timeout.subsec_nanos().into(),
     };
     loop {
@@ -260,8 +260,8 @@ pub(super) fn wait_ready(
                 }
                 let timeout = window_end.min(deadline).saturating_duration_since(now);
                 match control_ready(&mut control, timeout) {
-                    Ok(true) if Instant::now() < deadline => return Ok(()),
-                    Ok(true) => break,
+                    // Control answered: accepted even if the readiness deadline has just passed.
+                    Ok(true) => return Ok(()),
                     Ok(false) => {
                         "session control returned a non-bootstrap response"
                             .clone_into(&mut last_error);
@@ -361,15 +361,19 @@ pub(super) fn control_ready(
             ControlClient::connect(BusKind::Session).map_err(|error| error.to_string())?;
         *client = Some(connected);
     }
-    let client = client
+    let outcome = client
         .as_ref()
-        .ok_or_else(|| "session control connection missing".to_owned())?;
-    match client
-        .call_with_timeout(&ControlRequest::GetShellBootstrap, timeout)
-        .map_err(|error| error.message)?
-    {
-        ControlResponse::ShellBootstrap(_) => Ok(true),
-        _ => Ok(false),
+        .ok_or_else(|| "session control connection missing".to_owned())?
+        .call_with_timeout(&ControlRequest::GetShellBootstrap, timeout);
+    match outcome {
+        Ok(ControlResponse::ShellBootstrap(_)) => Ok(true),
+        Ok(_) => Ok(false),
+        // A failed call can mean the bus connection itself is gone: drop it so the next probe
+        // reconnects instead of failing on the dead connection until the control window closes.
+        Err(error) => {
+            *client = None;
+            Err(error.message)
+        }
     }
 }
 
