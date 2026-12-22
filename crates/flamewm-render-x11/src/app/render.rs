@@ -1030,7 +1030,11 @@ mod tests {
             );
             let slide = clip_spans(&spans, (0, 0, width, 2));
             assert_eq!(slide.len(), 2);
-            assert!(slide.iter().all(|&(_, start, end)| start == 0 && end == width));
+            assert!(
+                slide
+                    .iter()
+                    .all(|&(_, start, end)| start == 0 && end == width)
+            );
         }
     }
 
