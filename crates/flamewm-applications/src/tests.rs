@@ -859,3 +859,18 @@ fn mime_cache_key_keeps_compound_suffixes_apart_from_their_last_part() {
         mime_cache_key(OsStr::new("/b/notes.gz"))
     );
 }
+
+#[test]
+fn mime_cache_key_shares_one_entry_for_numbered_and_dated_names() {
+    use std::ffi::OsStr;
+    assert_eq!(
+        mime_cache_key(OsStr::new("/a/scan.0001.jpg")),
+        mime_cache_key(OsStr::new("/a/scan.0002.jpg"))
+    );
+    assert_eq!(mime_cache_key(OsStr::new("/a/scan.0001.jpg")), "jpg");
+    assert_eq!(mime_cache_key(OsStr::new("/a/report.final.pdf")), "pdf");
+    assert_eq!(
+        mime_cache_key(OsStr::new("/a/backup.2026.12.22.tar.gz")),
+        "tar.gz"
+    );
+}

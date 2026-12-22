@@ -43,21 +43,32 @@ pub(super) fn file_opener() -> (&'static str, &'static [&'static str]) {
 }
 
 /// MIME type per [`mime_cache_key`]. `xdg-mime query filetype` is a process spawn, and a
-/// repeat open of the same kind of file should not pay it again.
+/// repeat open of the same kind of file should not pay it again. Cleared when full, as
+/// settings-core's `MIME_CACHE` is, because names without an extension add a key each.
 pub(super) static MIME_BY_EXTENSION: std::sync::Mutex<
     Option<std::collections::BTreeMap<String, String>>,
 > = std::sync::Mutex::new(None);
+/// Entries kept in [`MIME_BY_EXTENSION`] before the whole map is dropped.
+const MIME_BY_EXTENSION_LIMIT: usize = 128;
 
-/// Cache key for `target`: the lowercase text after the first dot of its file name, so
-/// `a.tar.gz` keys as `tar.gz` and not as its last part `gz` (a different MIME type). A name
-/// without that text, such as `Makefile` or a hidden `.bashrc`, keys as the whole name behind a
-/// `/`. A `/` occurs in no file name, so the two forms never collide.
+/// Cache key for `target`: the lowercase last extension of its file name, so `scan.0001.jpg`
+/// and `scan.0002.jpg` share `jpg`. The key is the two-part `tar.<ext>` only when the part
+/// before the extension is `tar`, so `a.tar.gz` keys as `tar.gz` and not as `gz` (a different
+/// MIME type). A name without an extension, such as `Makefile` or a hidden `.bashrc`, keys as
+/// the whole name behind a `/`. A `/` occurs in no file name, so the two forms never collide.
 pub(super) fn mime_cache_key(target: &std::ffi::OsStr) -> String {
     let name = Path::new(target).file_name().unwrap_or_default();
-    match name.to_str().and_then(|name| name.split_once('.')) {
-        Some((stem, suffix)) if !stem.is_empty() => suffix.to_ascii_lowercase(),
-        _ => format!("/{}", name.to_string_lossy()),
+    if let Some((stem, extension)) = name.to_str().and_then(|name| name.rsplit_once('.'))
+        && !stem.is_empty()
+    {
+        let extension = extension.to_ascii_lowercase();
+        let before = stem.rsplit_once('.').map_or(stem, |(_, part)| part);
+        if before.eq_ignore_ascii_case("tar") {
+            return format!("tar.{extension}");
+        }
+        return extension;
     }
+    format!("/{}", name.to_string_lossy())
 }
 
 /// How long a failed `xdg-mime query filetype` is remembered before it is queried again.
@@ -225,9 +236,11 @@ pub(super) fn startup_identity_for_target(
                 return None;
             };
             if let Ok(mut guard) = MIME_BY_EXTENSION.lock() {
-                guard
-                    .get_or_insert_with(std::collections::BTreeMap::new)
-                    .insert(key, mime.clone());
+                let cache = guard.get_or_insert_with(std::collections::BTreeMap::new);
+                if cache.len() >= MIME_BY_EXTENSION_LIMIT {
+                    cache.clear();
+                }
+                cache.insert(key, mime.clone());
             }
             mime
         }
