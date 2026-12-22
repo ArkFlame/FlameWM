@@ -921,6 +921,17 @@ fn count_meta(path: &Path, meta: &fs::Metadata, depth: usize, cancel: &Cancellat
     sum
 }
 
+/// Whether a batch needs its byte total before it runs. A move whose sources all sit on the destination
+/// device is one rename per top-level source, so no tree is read and the walk is skipped. A copy, a
+/// cross-device move, or a source or destination that cannot be stat'ed still needs the count.
+#[must_use] pub fn batch_needs_count(sources: &[PathBuf], directory: &Path, move_it: bool) -> bool {
+    if !move_it { return true; }
+    let Ok(destination) = fs::metadata(directory) else { return true };
+    sources.iter().any(|source| {
+        !fs::symlink_metadata(source).is_ok_and(|meta| meta.dev() == destination.dev())
+    })
+}
+
 /// Kind of the entry at a path, read without following symlinks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -1219,6 +1230,23 @@ mod tests {
             let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn same_device_move_skips_the_count_and_copies_still_count() {
+        let scratch = Scratch::new("needs-count");
+        let src = scratch.path().join("src");
+        let dst = scratch.path().join("dst");
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::write(src.join("tree/f"), b"x").unwrap();
+        fs::create_dir(&dst).unwrap();
+        let sources = vec![src.join("tree")];
+        // Both sit under one scratch directory, so they share a device: a move is a rename and needs no walk.
+        assert!(!batch_needs_count(&sources, &dst, true));
+        assert!(batch_needs_count(&sources, &dst, false));
+        // A source or destination that cannot be stat'ed is not proven local, so it still counts.
+        assert!(batch_needs_count(&[src.join("missing")], &dst, true));
+        assert!(batch_needs_count(&sources, &scratch.path().join("absent"), true));
     }
 
     fn staging_left(dir: &Path) -> usize {

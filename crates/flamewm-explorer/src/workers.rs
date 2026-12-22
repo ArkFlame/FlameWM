@@ -586,7 +586,9 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                     snapshot_sink_cancellable(&result, &wake, &cancel),
                 );
                 reporter.announce(JobState::Counting);
-                let totals = if cancel.is_cancelled() {
+                let totals = if cancel.is_cancelled()
+                    || !jobs::batch_needs_count(&sources, &directory, move_it)
+                {
                     Default::default()
                 } else {
                     jobs::count_sources(&sources, &cancel)
@@ -620,7 +622,9 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                     snapshot_sink_cancellable(&result, &wake, &cancel),
                 );
                 reporter.announce(JobState::Counting);
-                let totals = if cancel.is_cancelled() {
+                let totals = if cancel.is_cancelled()
+                    || !jobs::batch_needs_count(&sources, &directory, !force_copy)
+                {
                     Default::default()
                 } else {
                     jobs::count_sources(&sources, &cancel)
