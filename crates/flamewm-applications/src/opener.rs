@@ -54,13 +54,15 @@ const MIME_BY_EXTENSION_LIMIT: usize = 128;
 /// Cache key for `target`: the lowercase last extension of its file name, so `scan.0001.jpg`
 /// and `scan.0002.jpg` share `jpg`. The key is the two-part `tar.<ext>` only when the part
 /// before the extension is `tar`, so `a.tar.gz` keys as `tar.gz` and not as `gz` (a different
-/// MIME type). A name without an extension, such as `Makefile` or a hidden `.bashrc`, keys as
-/// the whole name behind a `/`. A `/` occurs in no file name, so the two forms never collide.
+/// MIME type). A name without an extension, such as `Makefile`, or a hidden name such as
+/// `.bashrc` or `.tar.gz`, keys as the whole name behind a `/`. A `/` occurs in no file name,
+/// so the two forms never collide.
 pub(super) fn mime_cache_key(target: &std::ffi::OsStr) -> String {
     let name = Path::new(target).file_name().unwrap_or_default();
-    if let Some((stem, extension)) = name.to_str().and_then(|name| name.rsplit_once('.'))
-        && !stem.is_empty()
-    {
+    // A leading dot marks a hidden name, not an extension, so `.bashrc` and `.tar.gz` keep
+    // their whole name.
+    let visible = name.to_str().filter(|text| !text.starts_with('.'));
+    if let Some((stem, extension)) = visible.and_then(|text| text.rsplit_once('.')) {
         let extension = extension.to_ascii_lowercase();
         let before = stem.rsplit_once('.').map_or(stem, |(_, part)| part);
         if before.eq_ignore_ascii_case("tar") {
