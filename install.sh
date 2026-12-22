@@ -564,7 +564,13 @@ main() {
     fi
     install_stage
 
-    say "done. Make sure $PREFIX/bin is on PATH; the session appears in your display manager."
+    case $PREFIX in
+        /usr|/usr/local)
+            say "done. Make sure $PREFIX/bin is on PATH; the session appears in your display manager." ;;
+        *)
+            # Display managers read only the system session directories, so a session under PREFIX is not listed.
+            say "done. Make sure $PREFIX/bin is on PATH. Display managers do not list sessions under $PREFIX; start FlameWM with flamewm-startx." ;;
+    esac
     say "uninstall with: sh install.sh --uninstall --prefix $PREFIX"
 }
 

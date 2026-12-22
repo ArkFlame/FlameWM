@@ -41,6 +41,11 @@ out=$(plan debian --ref main) || fail "debian dry-run exited non-zero"
 expect "distribution debian -> apt" "$out"
 expect "apt-get install -y" "$out"
 expect "artifact: source (main)" "$out"
+# The test prefix is not a system prefix, so the closing line must not promise a display manager entry.
+expect "Display managers do not list sessions under $WORK/prefix; start FlameWM with flamewm-startx." "$out"
+case $out in
+    *"appears in your display manager"*) fail "non-system prefix claims a display manager entry" ;;
+esac
 
 out=$(plan debian --ref v1.2.3) || fail "debian release dry-run exited non-zero"
 expect "artifact: release (v1.2.3)" "$out"
