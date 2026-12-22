@@ -922,6 +922,13 @@ impl ControlSignalClient {
                 None => MessageDisposition::Unhandled,
             })
     }
+
+    /// False once the bus connection is gone. A dead connection can stay readable, so the owner of
+    /// its fd must stop watching it (`FdAction::Remove`) rather than keep the registration.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.pump.is_connected()
+    }
 }
 
 /// Match only signals sent by the Flame Control service. The well-known name is resolved by the

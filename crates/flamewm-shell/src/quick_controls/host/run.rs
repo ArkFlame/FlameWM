@@ -250,8 +250,12 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         };
         reactor
             .register_raw_fd_with_action(watch.fd, interest, move |_, _| {
-                let _ =
+                let ready =
                     signal_client.on_ready(|signal| apply_control_signal(&signal_state, signal));
+                if ready.is_err() || !signal_client.is_connected() {
+                    // A dead connection stays readable and would keep waking this host.
+                    return flamewm_reactor::FdAction::Remove;
+                }
                 flamewm_reactor::FdAction::Continue
             })
             .map_err(|error| HostError::Control(format!("register control signal fd: {error}")))?;

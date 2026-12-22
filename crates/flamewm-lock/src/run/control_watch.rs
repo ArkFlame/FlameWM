@@ -37,14 +37,20 @@ pub(super) fn watch_control_signals(
     };
     let result = reactor.register_raw_fd_with_action(watch.fd, interest, move |_, _| {
         let pending = Rc::clone(&pending);
-        if let Err(error) = client.on_ready(|signal| {
+        let ready = client.on_ready(|signal| {
             if let signal @ (ControlSignal::SettingsSnapshotChanged { .. }
             | ControlSignal::DisplaysSnapshotChanged { .. }) = signal
             {
                 pending.borrow_mut().push(signal);
             }
-        }) {
+        });
+        if let Err(error) = &ready {
             eprintln!("flamewm-lock: read settings/display update failed: {error}");
+        }
+        if ready.is_err() || !client.is_connected() {
+            // A dead connection stays readable, so keeping this registration would wake the
+            // locked session's loop on every turn. Stop watching it.
+            return FdAction::Remove;
         }
         FdAction::Continue
     });

@@ -1043,6 +1043,11 @@ fn register_workspace_signals(
                             widgets::set_game_mode_flag(&mut state, suspends);
                         }
                     }
+                    if ready.is_err() || !client.is_connected() {
+                        // A dead connection stays readable, so keeping this registration would
+                        // wake the desktop reactor on every turn. Stop watching it.
+                        return FdAction::Remove;
+                    }
                     FdAction::Continue
                 }
             });
