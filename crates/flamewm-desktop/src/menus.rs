@@ -205,8 +205,8 @@ pub(crate) fn sync_menu(
             };
 
             // The blank menu is a DropdownMenu popup window: it stacks above normal windows, which
-            // the desktop window (kept below them) cannot do. Same desktop-px rect as before, so
-            // `menu_rects` and outside-press dismissal are unchanged.
+            // the desktop window (kept below them) cannot do. The device-px window rect is also the
+            // `menu_rects` entry, so outside-press dismissal tracks the window's real extent.
             let parts = blank_menu_parts(rows.len());
             let (logical, placed) = scaled_menu_geometry(
                 menu_bounds,
