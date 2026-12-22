@@ -1077,7 +1077,12 @@ mod tests {
             Some(StartBucket::Utilities)
         );
         // A vendor token with no known word keeps the documented Utilities default.
-        for raw in ["KDE-Services", "Dropbox-Tools", "Android-Tools", "SSH-Tools"] {
+        for raw in [
+            "KDE-Services",
+            "Dropbox-Tools",
+            "Android-Tools",
+            "SSH-Tools",
+        ] {
             assert_eq!(presentation_key(raw), None, "{raw}");
         }
         let mut app = application("Service");

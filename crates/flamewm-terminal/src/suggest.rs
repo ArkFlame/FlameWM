@@ -1229,7 +1229,11 @@ mod tests {
             kept > 0 && kept < filler_lines as u64,
             "kept {kept} of {filler_lines} uses: newest budget only"
         );
-        assert_eq!(history.uses("oldest"), None, "bytes past the budget are not read");
+        assert_eq!(
+            history.uses("oldest"),
+            None,
+            "bytes past the budget are not read"
+        );
         assert!(
             fs::metadata(&path).unwrap().len() < body.len() as u64,
             "the live store is bounded"

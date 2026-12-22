@@ -537,8 +537,7 @@ mod tests {
     #[test]
     fn large_child_output_is_capped_without_deadlock() {
         // More than one pipe buffer (64 KiB): the reader must drain past the cap so the child exits.
-        let script =
-            "i=0; while [ $i -lt 4000 ]; do echo xxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done";
+        let script = "i=0; while [ $i -lt 4000 ]; do echo xxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done";
         let started = Instant::now();
         let result = run_with_timeout(
             "sh",

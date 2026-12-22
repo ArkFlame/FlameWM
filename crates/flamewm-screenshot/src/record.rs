@@ -576,7 +576,10 @@ impl FrameSink for EncoderInput {
                     .revents()
                     .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
                 {
-                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "encoder pipe closed"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "encoder pipe closed",
+                    ));
                 }
                 Ok(())
             }
@@ -952,7 +955,9 @@ mod tests {
         assert_eq!(pipe.accepted, 0);
         assert!(!pipe.waits.is_empty());
         assert!(
-            pipe.waits.iter().all(|wait| *wait <= Duration::from_millis(20)),
+            pipe.waits
+                .iter()
+                .all(|wait| *wait <= Duration::from_millis(20)),
             "{:?}",
             pipe.waits
         );

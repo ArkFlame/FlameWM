@@ -678,7 +678,10 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("copy_tree returned without blocking");
         let message = outcome.unwrap_err();
-        assert_eq!(message, format!("{}: special file not copied", fifo.display()));
+        assert_eq!(
+            message,
+            format!("{}: special file not copied", fifo.display())
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }

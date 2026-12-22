@@ -807,15 +807,11 @@ fn run_session(
                 published_panels.panels = Some(panels_key);
                 published_panels.lid_closed = Some(lid_closed);
                 published_revisions_for_hook.set(published_panels);
-                Some(
-                    flamewm_window_core::monitor::without_closed_lid_panel(
-                        host.output_work_areas(),
-                        lid_closed == Some(true),
-                        |output| {
-                            flamewm_window_core::monitor::is_internal_connector(output.0.as_str())
-                        },
-                    ),
-                )
+                Some(flamewm_window_core::monitor::without_closed_lid_panel(
+                    host.output_work_areas(),
+                    lid_closed == Some(true),
+                    |output| flamewm_window_core::monitor::is_internal_connector(output.0.as_str()),
+                ))
             };
             let mut wait =
                 crate::wm::next_wait_timeout(now_ms, host.display_transaction_deadline_ms());

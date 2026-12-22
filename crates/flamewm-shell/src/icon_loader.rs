@@ -47,9 +47,9 @@ fn resolve_icon_raster(
         // current theme (theme inheritance and pixmaps included), not a blank row.
         // The bundled glyph is only the last resort when the theme has none of them.
         .or_else(|| {
-            GENERIC_APP_ICONS.iter().find_map(|generic| {
-                resolver.prepare_name(*generic, size).ok().filter(accept)
-            })
+            GENERIC_APP_ICONS
+                .iter()
+                .find_map(|generic| resolver.prepare_name(*generic, size).ok().filter(accept))
         })
         .or_else(|| {
             resolver

@@ -517,7 +517,10 @@ mod tests {
         fs::write(&from, b"incoming").unwrap();
         fs::write(&taken, b"already here").unwrap();
 
-        assert!(matches!(move_by_link(&from, &taken), Err(RenameFailure::Exists)));
+        assert!(matches!(
+            move_by_link(&from, &taken),
+            Err(RenameFailure::Exists)
+        ));
         assert_eq!(fs::read(&taken).unwrap(), b"already here");
         assert_eq!(fs::read(&from).unwrap(), b"incoming");
 
@@ -528,7 +531,10 @@ mod tests {
         let second = root.join("second.bin");
         let copied = root.join("copied.bin");
         fs::write(&second, b"second").unwrap();
-        assert!(matches!(move_by_exclusive_copy(&second, &free), Err(RenameFailure::Exists)));
+        assert!(matches!(
+            move_by_exclusive_copy(&second, &free),
+            Err(RenameFailure::Exists)
+        ));
         assert_eq!(fs::read(&free).unwrap(), b"incoming");
         assert!(move_by_exclusive_copy(&second, &copied).is_ok());
         assert!(!second.exists());

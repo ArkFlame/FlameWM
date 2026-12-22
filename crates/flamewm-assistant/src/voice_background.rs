@@ -41,7 +41,8 @@ pub fn spawn_detached() -> Result<(), String> {
 /// another background run holds the episode lock.
 pub fn run() -> Result<(), String> {
     let dir = default_voice_dir().ok_or("no data directory is available for voice files")?;
-    fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     // Held until this function returns, retry delays included, so a second run exits here at once.
     let _episode = match SetupLock::acquire_episode(&dir) {
         Ok(lock) => lock,
@@ -265,10 +266,19 @@ mod tests {
     #[test]
     fn startup_needs_a_background_setup_only_when_speech_is_on_and_voice_is_not_ready() {
         let dir = scratch("startup");
-        assert!(!startup_setup_needed(false, &dir), "speech off never starts setup");
-        assert!(startup_setup_needed(true, &dir), "speech on and not ready starts setup");
+        assert!(
+            !startup_setup_needed(false, &dir),
+            "speech off never starts setup"
+        );
+        assert!(
+            startup_setup_needed(true, &dir),
+            "speech on and not ready starts setup"
+        );
         write_ready(&dir);
-        assert!(!startup_setup_needed(true, &dir), "a ready voice is not set up again");
+        assert!(
+            !startup_setup_needed(true, &dir),
+            "a ready voice is not set up again"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -366,7 +376,11 @@ mod tests {
     fn await_ready_stops_at_once_when_no_setup_is_left_running() {
         let dir = scratch("await-dead");
         fs::create_dir_all(&dir).expect("dir");
-        fs::write(dir.join(STATUS_FILE), "40% Installing the speech runtimes\n").unwrap();
+        fs::write(
+            dir.join(STATUS_FILE),
+            "40% Installing the speech runtimes\n",
+        )
+        .unwrap();
         let mut waited = Duration::ZERO;
         let result = await_ready(
             &dir,
@@ -377,7 +391,11 @@ mod tests {
             &mut |_, _| {},
         );
         assert_eq!(result, Err(AssistantError::Io(STOPPED.into())));
-        assert_eq!(waited, Duration::ZERO, "a dead setup is reported without waiting");
+        assert_eq!(
+            waited,
+            Duration::ZERO,
+            "a dead setup is reported without waiting"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -386,9 +404,15 @@ mod tests {
         let dir = scratch("episode");
         fs::create_dir_all(&dir).expect("dir");
         let episode = SetupLock::acquire_episode(&dir).expect("episode lock");
-        assert!(!startup_setup_needed(true, &dir), "the held episode lock blocks a second start");
+        assert!(
+            !startup_setup_needed(true, &dir),
+            "the held episode lock blocks a second start"
+        );
         drop(episode);
-        assert!(startup_setup_needed(true, &dir), "a finished run lets the next start proceed");
+        assert!(
+            startup_setup_needed(true, &dir),
+            "a finished run lets the next start proceed"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

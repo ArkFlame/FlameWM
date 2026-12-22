@@ -56,7 +56,14 @@ fn follow(progress: &mut dyn FnMut(u8, &str)) -> Result<PathBuf, AssistantError>
     let dir = default_voice_dir()
         .ok_or_else(|| AssistantError::Config("no data directory is available".into()))?;
     let mut alive = || setup_in_progress(&dir);
-    await_ready(&dir, POLL, WAIT, &mut |delay| thread::sleep(delay), &mut alive, progress)
+    await_ready(
+        &dir,
+        POLL,
+        WAIT,
+        &mut |delay| thread::sleep(delay),
+        &mut alive,
+        progress,
+    )
 }
 
 /// Notice text for one setup step, such as `Setting up voice 40%... Installing the speech runtimes`.

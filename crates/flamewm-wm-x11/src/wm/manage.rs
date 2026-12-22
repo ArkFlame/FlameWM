@@ -562,7 +562,9 @@ impl<C: Connection> Wm<'_, C> {
             );
             let work = self
                 .output_for_point(cx, cy, Rect::new(cx, cy, 1, 1))
-                .map_or(placement_work, |output| RootRect::from_legacy(output.work_area));
+                .map_or(placement_work, |output| {
+                    RootRect::from_legacy(output.work_area)
+                });
             transient_placement::centre_over_parent(parent, base.w, base.h, work)
         } else if adopt {
             crate::frame::geometry::plan_adopt(origin, size, extents)
@@ -585,7 +587,9 @@ impl<C: Connection> Wm<'_, C> {
                         RootPoint::new(i32::from(pointer.root_x), i32::from(pointer.root_y));
                     let work_area = self
                         .output_for_point(point.x, point.y, Rect::new(point.x, point.y, 1, 1))
-                        .map_or(placement_work, |output| RootRect::from_legacy(output.work_area));
+                        .map_or(placement_work, |output| {
+                            RootRect::from_legacy(output.work_area)
+                        });
                     crate::frame::geometry::plan_initial_map_near_pointer(
                         &initial_req,
                         point,

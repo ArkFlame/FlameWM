@@ -425,9 +425,9 @@ impl PowerProvider {
             }
         }
         if let Some(MessageItem::Array(names)) = items.get(2)
-            && names.iter().any(|name| {
-                matches!(name, MessageItem::Str(name) if name.as_str() == LID_IS_CLOSED)
-            })
+            && names.iter().any(
+                |name| matches!(name, MessageItem::Str(name) if name.as_str() == LID_IS_CLOSED),
+            )
         {
             self.request_lid();
         }

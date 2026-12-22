@@ -513,7 +513,10 @@ mod tests {
         std::fs::write(codex.join("auth.json"), &padded).unwrap();
         assert_eq!(claude_token(&root, None), None);
         assert_eq!(codex_credentials(&root, None), None);
-        assert_eq!(claude_credential_state(&root, None, 0), CredentialState::Missing);
+        assert_eq!(
+            claude_credential_state(&root, None, 0),
+            CredentialState::Missing
+        );
         // A FIFO planted under the credential name is refused instead of blocking the reader.
         let credentials = claude.join(".credentials.json");
         std::fs::remove_file(&credentials).unwrap();
@@ -523,7 +526,10 @@ mod tests {
             .unwrap();
         assert!(made.success());
         assert_eq!(claude_token(&root, None), None);
-        assert_eq!(claude_credential_state(&root, None, 0), CredentialState::Missing);
+        assert_eq!(
+            claude_credential_state(&root, None, 0),
+            CredentialState::Missing
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

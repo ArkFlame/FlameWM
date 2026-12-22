@@ -362,7 +362,9 @@ impl SetupLock {
                     thread::sleep(BUSY_STEP);
                 }
                 Err(error) => {
-                    return Err(AssistantError::Io(format!("cannot lock the voice setup: {error}")));
+                    return Err(AssistantError::Io(format!(
+                        "cannot lock the voice setup: {error}"
+                    )));
                 }
             }
         }
