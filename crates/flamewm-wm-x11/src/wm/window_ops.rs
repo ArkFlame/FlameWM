@@ -415,8 +415,8 @@ impl<C: Connection> Wm<'_, C> {
         if !crate::live_settings::taskbar_activities() {
             return Ok(());
         }
-        // Transients minimize with their owner. They go first, so focus falls back to a window
-        // outside the group rather than to another member of it.
+        // Transients minimize with their owner. They go first and the owner goes last, so the
+        // owner's focus fallback is the one that lands outside the group.
         for transient in self.transient_group_of(client).into_iter().rev() {
             self.minimize_one(transient)?;
         }
@@ -430,8 +430,11 @@ impl<C: Connection> Wm<'_, C> {
         if state.minimized && self.animator.running(client).is_none() {
             return Ok(());
         }
+        // A client on another desktop has no visible minimize: skip the overlay, as restore does,
+        // so a hidden frame is never animated over the current desktop.
+        let on_current = state.sticky || state.workspace == self.current_workspace;
         self.abort_interaction(client)?;
-        if self.begin_transition(client, Effect::Minimize)? {
+        if on_current && self.begin_transition(client, Effect::Minimize)? {
             return Ok(());
         }
         self.commit_minimize(client)

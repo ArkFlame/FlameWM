@@ -317,9 +317,13 @@ impl<C: Connection> Wm<'_, C> {
         if target >= self.workspace_count {
             return Ok(());
         }
-        // Transients move with their owner. The owner moves last.
-        for transient in self.transient_group_of(client).into_iter().rev() {
-            self.move_one_to_workspace(transient, target)?;
+        // Transients move with their owner, and the owner moves last. A sticky owner stays visible
+        // on every desktop, so its transients stay put rather than being hidden on this one.
+        let sticky = self.clients.get(&client).is_some_and(|state| state.sticky);
+        if !sticky {
+            for transient in self.transient_group_of(client).into_iter().rev() {
+                self.move_one_to_workspace(transient, target)?;
+            }
         }
         self.move_one_to_workspace(client, target)
     }
