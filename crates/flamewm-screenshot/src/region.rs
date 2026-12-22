@@ -137,9 +137,52 @@ pub fn scale_rect(r: Rect, from: (u32, u32), to: (u32, u32)) -> Rect {
     }
 }
 
+/// Drops one trailing column and/or row so both sides are even, keeping the origin. libx264 with
+/// `yuv420p` refuses odd sizes. Returns None when a side would drop to zero.
+#[must_use]
+pub fn even_sides(r: Rect) -> Option<Rect> {
+    let (w, h) = (r.w & !1, r.h & !1);
+    (w > 0 && h > 0).then_some(Rect { w, h, ..r })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_sides_drops_odd_trailing_edges_and_keeps_origin() {
+        let r = Rect {
+            x: 7,
+            y: -3,
+            w: 641,
+            h: 481,
+        };
+        assert_eq!(
+            even_sides(r),
+            Some(Rect {
+                x: 7,
+                y: -3,
+                w: 640,
+                h: 480,
+            })
+        );
+        let even = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 2,
+        };
+        assert_eq!(even_sides(even), Some(even));
+        assert_eq!(
+            even_sides(Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 9,
+            }),
+            None
+        );
+    }
 
     #[test]
     fn scale_rect_rounds_outward_for_negative_origins() {

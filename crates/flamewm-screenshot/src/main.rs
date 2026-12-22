@@ -591,10 +591,13 @@ fn run(args: &[String]) -> Result<(), String> {
     // Full-output, region and window-mode captures use screencopy when available: the X11 root
     // never holds native Wayland windows. Recording probes once and crops screencopy frames when
     // the selection fits; X11 is used only when screencopy is unavailable (see --help).
+    // The delay runs once, before the first capture attempt; the X11 fall-through must not repeat it.
+    let mut delayed = false;
     if o.record.is_none() && !o.annotate && matches!(o.mode, Mode::Full | Mode::Screen) {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
         }
+        delayed = true;
         if let Some(image) = wayland::capture_output()? {
             let rect = capture::Rect {
                 x: 0,
@@ -607,7 +610,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let (conn, screen) = x11rb::connect(None).map_err(|e| format!("X11 connection failed: {e}"))?;
     let backend = capture::X11Capture::new(&conn, screen);
-    if o.delay > Duration::ZERO {
+    if !delayed && o.delay > Duration::ZERO {
         std::thread::sleep(o.delay);
     }
     let (rect, full_image) = match selection(&conn, screen, o.mode, &backend) {
@@ -620,6 +623,18 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     if let Some(duration) = o.record {
         drop(full_image);
+        // libx264 with yuv420p needs even sides; only the MP4 arm of encoder_args uses it. Trim one
+        // trailing row or column before the name and the frame source, so both agree on the size.
+        // No --output means the default MP4 name, so an absent output counts as MP4.
+        let mp4 = o
+            .output
+            .as_deref()
+            .is_none_or(|p| p.extension().and_then(|s| s.to_str()) == Some("mp4"));
+        let rect = if mp4 {
+            region::even_sides(rect).ok_or("recording region is too small for MP4")?
+        } else {
+            rect
+        };
         let path = o
             .output
             .map_or_else(|| default_output("mp4", &o.name_template, o.mode, rect), Ok)?;
