@@ -56,6 +56,7 @@ use crate::model::{Mode as WindowMode, WindowId};
 use crate::state::State;
 
 mod apply;
+mod displays;
 mod media;
 mod mirror;
 mod ports;
@@ -67,6 +68,7 @@ mod switcher;
 #[cfg(test)]
 mod tests;
 use self::apply::*;
+use self::displays::*;
 use self::media::*;
 use self::mirror::*;
 use self::session::*;
@@ -84,6 +86,11 @@ const OUTPUT_NAME: &str = "wayland-0";
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Mirror {
     pub windows: Vec<WindowSnapshot>,
+    /// Connected outputs in layout order, with IDs derived from their live scale slots.
+    pub outputs: Vec<OutputSnapshot>,
+    pub work_areas: Vec<(OutputId, Rect)>,
+    /// Advances when the display snapshot changes.
+    pub display_revision: u64,
     pub output: Rect,
     pub work_area: Rect,
     pub workspace_count: usize,
@@ -207,6 +214,10 @@ pub struct Service {
     /// is redacted by the lock, so the lock is part of the key. `None` until the first publish; left
     /// behind when a failed send restores the old cache, so the next turn compares and retries.
     published_panels_key: std::cell::Cell<Option<(u64, bool)>>,
+    /// Last engine display revision refreshed into the platform host.
+    display_engine_revision: std::cell::Cell<Option<u64>>,
+    /// Platform display revision last successfully announced.
+    published_display_revision: std::cell::Cell<Option<u64>>,
     /// `PlatformHost::settings_generation` the settings-derived chrome was last applied for. `None`
     /// until the first sync, so the first sync applies everything.
     settings_sync_key: std::cell::Cell<Option<u64>>,

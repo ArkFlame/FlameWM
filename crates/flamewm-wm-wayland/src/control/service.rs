@@ -258,6 +258,8 @@ impl Service {
             published_windows_generation: std::cell::Cell::new(None),
             published_workspaces_generation: std::cell::Cell::new(None),
             published_panels_key: std::cell::Cell::new(None),
+            display_engine_revision: std::cell::Cell::new(None),
+            published_display_revision: std::cell::Cell::new(None),
             clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
             settings_sync_key: std::cell::Cell::new(None),
@@ -271,8 +273,7 @@ impl Service {
     /// settings revision alone, so the settings file's mtime is the change signal. The stat is
     /// bounded to one per 250 ms, so a saved scale still lands within that window while pointer
     /// motion (many dispatches per second) no longer pays one stat per turn. Called from
-    /// `after_dispatch`, so the next loop turn (any input event or bus wake) applies it. Only the
-    /// nested output is driven here (the DRM path sets scale at build time).
+    /// `after_dispatch`, so the next loop turn (any input event or bus wake) applies it.
     pub(super) fn sync_output_scale(&self, state: &mut State) {
         // Bound the settings stat: `after_dispatch` runs on every loop turn, and pointer motion is
         // many turns per second. A saved scale still applies within this window, while an idle or

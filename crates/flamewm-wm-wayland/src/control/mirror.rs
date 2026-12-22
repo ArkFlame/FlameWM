@@ -95,6 +95,8 @@ pub(super) fn mirror_matches(
     let full = scope == MirrorScope::Full;
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     let scalars = prev.output == to_api_rect(state.output_rect())
+        && displays_match(&prev.outputs, state)
+        && work_areas_match(state, &prev.outputs, &prev.work_areas)
         && prev.work_area == to_api_rect(state.work_area())
         && prev.workspace_count == state.model.workspace_count()
         && prev.active_workspace == state.model.current_workspace()
@@ -111,6 +113,8 @@ pub(super) fn mirror_matches(
             .zip(prev.windows.iter())
             .all(|(window, snap)| {
                 snap.reference.id == window.id
+                    && output_for_name(&prev.outputs, state.window_output_name(window.id))
+                        == Some(&snap.output)
                     && snap.state == window_state_of(window.minimized, window.mode)
                     && snap.focused == (focused == Some(window.id))
                     && snap.workspace.index == window.workspace as i32
@@ -196,6 +200,8 @@ pub(super) const fn mirror_plan(full: bool, presenting: bool, structural: bool) 
 /// or the visible workspace moves; deriving it here would make the value depend on the observation
 /// point instead of the change.
 pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
+    let outputs = display_outputs(state);
+    let work_areas = display_work_areas(state, &outputs);
     let focused = state.focused;
     let x11 = x11_index(state);
     let windows = state
@@ -221,7 +227,9 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
                     index: window.workspace as i32,
                     revision: 1,
                 },
-                output: WaylandDesktop::output_id(),
+                output: output_for_name(&outputs, state.window_output_name(window.id))
+                    .cloned()
+                    .unwrap_or_else(WaylandDesktop::output_id),
                 state_generation: 1,
                 unresponsive: false,
                 skip_taskbar: false,
@@ -232,6 +240,9 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     Mirror {
         windows,
+        outputs,
+        work_areas,
+        display_revision: 1,
         output: to_api_rect(state.output_rect()),
         work_area: to_api_rect(state.work_area()),
         workspace_count: state.model.workspace_count(),
@@ -268,6 +279,14 @@ impl Service {
         // Compare the two workspace fields the revision tracks without cloning every window
         // snapshot, and patch the revision into the one built mirror instead of building twice.
         let mut next = build_mirror(state, self.workspace_revision.get());
+        {
+            let previous = self.mirror.borrow();
+            next.display_revision = if previous.outputs == next.outputs {
+                previous.display_revision
+            } else {
+                previous.display_revision.wrapping_add(1).max(1)
+            };
+        }
         let workspace_moved = {
             let previous = self.mirror.borrow();
             previous.workspace_count != next.workspace_count

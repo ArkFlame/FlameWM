@@ -84,8 +84,10 @@ impl WindowPort for WaylandDesktop {
         ))
     }
 
-    fn work_area(&self, _window: WindowRef) -> FlameResult<Rect> {
-        Ok(self.mirror.borrow().work_area)
+    fn work_area(&self, window: WindowRef) -> FlameResult<Rect> {
+        let output = self.with_window(window, |snapshot| snapshot.output.clone())?;
+        work_area_for_id(&self.mirror.borrow().work_areas, &output)
+            .ok_or_else(|| FlameError::new(ErrorCode::NotFound, "window output is unavailable"))
     }
 
     fn output(&self, window: WindowRef) -> FlameResult<OutputId> {
@@ -145,27 +147,9 @@ impl WorkspacePort for WaylandDesktop {
 impl DisplayPort for WaylandDesktop {
     fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
         let mirror = self.mirror.borrow();
-        let mode = ModeId(1);
-        let size = Size::new(mirror.output.width, mirror.output.height);
         Ok(DisplaySnapshot {
-            generation: 1,
-            outputs: vec![OutputSnapshot {
-                id: Self::output_id(),
-                connector: OUTPUT_NAME.to_owned(),
-                edid_identity: String::new(),
-                connected: true,
-                primary: true,
-                geometry: mirror.output,
-                current_mode: mode,
-                modes: vec![DisplayMode {
-                    id: mode,
-                    resolution: size,
-                    refresh_millihz: 60_000,
-                    preferred: true,
-                }],
-                shell_scale_percent: nested_output_scale_percent(),
-                rotation: flamewm_api::display::Rotation::Normal,
-            }],
+            generation: mirror.display_revision,
+            outputs: mirror.outputs.clone(),
             pending: None,
         })
     }
@@ -188,15 +172,8 @@ impl DisplayPort for WaylandDesktop {
         ))
     }
 
-    // This port reports only the primary output (id `OUTPUT_NAME`), which owns slot 0. Any other
-    // output has no slot here yet; sharing slot 0 would overwrite the primary's saved scale, so it
-    // gets no key. When secondaries join the mirror, each needs its slot from the mirror.
     fn scale_keys(&self, output: &OutputId) -> Vec<String> {
-        if output.as_str() == OUTPUT_NAME {
-            flamewm_api::ports::wayland_scale_keys(crate::output_layout::PRIMARY_SCALE_SLOT)
-        } else {
-            Vec::new()
-        }
+        scale_keys_for_output(&self.mirror.borrow().outputs, output)
     }
 }
 
@@ -229,7 +206,7 @@ impl ShortcutPort for WaylandDesktop {
 impl WorkAreaPort for WaylandDesktop {
     fn base_work_areas(&self) -> FlameResult<Vec<(OutputId, Rect)>> {
         let mirror = self.mirror.borrow();
-        Ok(vec![(Self::output_id(), mirror.output)])
+        Ok(mirror.work_areas.clone())
     }
 
     /// Panels reserve space through layer-shell and `_NET_WM_STRUT*`, which the compositor already
@@ -283,7 +260,8 @@ impl InputPort for WaylandDesktop {
                 x: mirror.pointer.0,
                 y: mirror.pointer.1,
             },
-            output: Some(Self::output_id()),
+            output: output_at_point(&mirror.outputs, mirror.pointer)
+                .map(|output| output.id.clone()),
         })
     }
 }

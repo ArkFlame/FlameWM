@@ -1417,8 +1417,12 @@ pub(super) fn push_layout_row(
 /// its current origin. `on_motion` clamps the pointer to this union.
 pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let before = presentation_scale::scale_snapshot(state);
-    let handles: Vec<smithay::output::Output> =
-        d.surfaces.iter().map(|out| out.output.clone()).collect();
+    let handles: Vec<smithay::output::Output> = d
+        .surfaces
+        .iter()
+        .filter(|out| out.output.current_mode().is_some())
+        .map(|out| out.output.clone())
+        .collect();
     // One name per driven output: the removal filter compares every old output against them, and
     // `Output::name` builds a fresh `String` each call.
     let handle_names: Vec<String> = handles.iter().map(smithay::output::Output::name).collect();
@@ -1444,6 +1448,7 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let mut layout_outputs: Vec<String> = Vec::with_capacity(d.surfaces.len());
     let mut output_scales: Vec<(String, f64)> = Vec::with_capacity(d.surfaces.len());
     let mut pointer_layout: Vec<crate::model::Rect> = Vec::with_capacity(d.surfaces.len());
+    let mut output_scale_slots = Vec::with_capacity(d.surfaces.len());
     for out in &d.surfaces {
         let name = out.output.name();
         let scale = out.output.current_scale().fractional_scale();
@@ -1455,11 +1460,16 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
             let origin = out.output.current_location();
             crate::model::Rect::new(origin.x, origin.y, w, h)
         });
-        output_scales.push((name.clone(), scale));
+        if rect.is_some() {
+            output_scales.push((name.clone(), scale));
+            output_scale_slots.push(out.scale_slot);
+        }
         push_layout_row(&mut layout_outputs, &mut pointer_layout, name, rect);
     }
     state.layout_outputs = layout_outputs;
     state.output_scales = output_scales;
+    state.output_scale_slots = output_scale_slots;
+    state.drm_layout_initialized = true;
     state.pointer_layout = pointer_layout;
     state.bump_stamp_generation();
     // An output that went away takes its surface entries with it; they fall back to the primary.
