@@ -152,9 +152,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // A refresh marks a page entry or an authoritative change, so the XDG pages re-read
         // their files once instead of trusting a projection from before the change.
         self.xdg_cache.borrow_mut().clear();
-        self.client.refresh_all().map_err(control_error)?;
         // Background read; `poll_background` projects the label when it lands.
         self.file_manager_probe.request();
+        if self.settings_worker.is_some() {
+            // The control worker reads every section. Each reply settles the window as it lands,
+            // so the UI thread never waits on the bus here.
+            return self.request_all_sections();
+        }
+        // No worker (fixture runs, or it could not start): read on this thread, as before.
+        self.client.refresh_all().map_err(control_error)?;
         self.sync_cursor_theme();
         self.reconcile_pages();
         self.prepare_font_scan();

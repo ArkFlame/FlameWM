@@ -26,9 +26,6 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
     application.start_settings_worker();
     application.appearance_tab = options.appearance_tab;
     let mut document = view::document_with_backdrop(application.client().settings())?;
-    if let Err(message) = application.refresh(&mut document) {
-        application.report_error(&mut document, message);
-    }
 
     // The bus signal connection is a reactor source. Its drain only queues items; the window loop
     // applies them in `on_wake` with document access. Nothing refreshes without a bus wake.
@@ -55,6 +52,10 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
 
     // Started after the completion wake is registered, so a fast scan result is never missed.
     application.start_theme_scan();
+    // The startup reads answer through that same wake, so they are queued after it too.
+    if let Err(message) = application.refresh(&mut document) {
+        application.report_error(&mut document, message);
+    }
     let application = Rc::new(RefCell::new(application));
     let event_application = Rc::clone(&application);
     let capture_application = Rc::clone(&application);

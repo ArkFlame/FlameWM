@@ -123,6 +123,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.submit_job(job, follow)
     }
 
+    /// Queues the authoritative read of every section, in the order the window projects them. Each
+    /// reply is adopted and projected in `poll_background`, so the UI thread never waits on the bus.
+    pub(crate) fn request_all_sections(&mut self) -> Result<(), String> {
+        for scope in [
+            SettingsScope::Settings,
+            SettingsScope::Displays,
+            SettingsScope::Shortcuts,
+            SettingsScope::Panels,
+        ] {
+            self.request_section(scope)?;
+        }
+        Ok(())
+    }
+
     /// Adopts every worker reply that has landed. Returns whether the document needs a settle, and
     /// the errors to show.
     pub(crate) fn poll_settings_jobs(&mut self) -> (bool, Vec<String>) {
@@ -476,5 +490,33 @@ mod hotkey_arm_tests {
         });
         assert!(error.is_none());
         assert!(app.hotkey_armed);
+    }
+}
+
+#[cfg(test)]
+mod startup_refresh_tests {
+    use super::*;
+    use crate::test_transport::ScriptedTransport;
+
+    #[test]
+    fn startup_refresh_queues_every_section_and_reads_nothing_on_the_ui_thread() {
+        let mut app = SettingsApplication::new(ScriptedTransport::default());
+        let (worker, queued) = SettingsWorker::detached();
+        app.settings_worker = Some(worker);
+        let mut document = crate::view::document().expect("compiled settings document");
+        app.refresh(&mut document)
+            .expect("startup refresh queues on the worker");
+        let jobs: Vec<SettingsJob> = queued.try_iter().map(|(_, job)| job).collect();
+        assert!(matches!(
+            jobs.as_slice(),
+            [
+                SettingsJob::RefreshSettings,
+                SettingsJob::RefreshDisplays,
+                SettingsJob::RefreshShortcuts,
+                SettingsJob::RefreshPanels,
+            ]
+        ));
+        assert_eq!(app.pending_jobs.len(), 4);
+        assert!(app.client().settings().is_none());
     }
 }

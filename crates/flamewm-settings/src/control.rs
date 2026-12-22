@@ -265,6 +265,25 @@ impl SettingsWorker {
     }
 }
 
+#[cfg(test)]
+impl SettingsWorker {
+    /// A worker with no thread behind its job queue. Queued jobs land on the returned receiver, so a
+    /// test can check what was queued without a bus.
+    pub(crate) fn detached() -> (Self, Receiver<(u64, SettingsJob)>) {
+        let (jobs, job_rx) = mpsc::channel::<(u64, SettingsJob)>();
+        let (_reply_tx, replies) = mpsc::channel::<SettingsWorkerEvent>();
+        let thread = thread::spawn(|| {});
+        (
+            Self {
+                jobs,
+                replies,
+                thread,
+            },
+            job_rx,
+        )
+    }
+}
+
 fn run_settings_worker(jobs: &Receiver<(u64, SettingsJob)>, replies: &Sender<SettingsWorkerEvent>) {
     let connection = match SettingsControl::connect_session() {
         Ok(connection) => connection,
