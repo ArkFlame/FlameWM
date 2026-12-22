@@ -578,6 +578,7 @@ where
         renderer: &mut R,
         surface: &WlSurface,
         loc: Point<i32, Logical>,
+        output_rect: crate::model::Rect,
         scale: f64,
         out: &mut Vec<OffloadElem<R>>,
     ) where
@@ -587,7 +588,7 @@ where
         out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
             renderer,
             surface,
-            crate::render::physical_point(loc.x, loc.y, scale),
+            crate::render::output_local_point(loc.x, loc.y, output_rect, scale),
             scale,
             1.0,
             Kind::Unspecified,
@@ -607,7 +608,11 @@ where
     {
         return Vec::new();
     }
-    let scale = state.output_scale();
+    // The renderer receives framebuffer-local coordinates for this output. Layer
+    // origins are already output-local, while all other scene items use layout
+    // coordinates. Subtract the logical output origin before scaling and rounding.
+    let scale = output.current_scale().fractional_scale();
+    let output_rect = state.output_rect_of_handle(output);
     let mut out = Vec::new();
     // S1: chrome is judged per visible window, not from the whole cache. A titlebar cached for a
     // minimised or other-output window does not block this output's offload; a titlebar that this
@@ -619,13 +624,16 @@ where
     // The appended elements and the empty-list Glow fallback are unchanged.
     let _ = crate::scene::walk_front_to_back_on::<()>(state, output, |item| {
         match item {
-            crate::scene::SceneItem::Layer { surface, origin } => collect(
-                renderer,
-                surface.layer_surface().wl_surface(),
-                origin,
-                scale,
-                &mut out,
-            ),
+            crate::scene::SceneItem::Layer { surface, origin } => {
+                out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
+                    renderer,
+                    surface.layer_surface().wl_surface(),
+                    crate::render::physical_point(origin.x, origin.y, scale),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                ));
+            }
             crate::scene::SceneItem::Unmanaged(index) => {
                 let entry = state.unmanaged.get(index)?;
                 let surface = entry.surface.wl_surface()?;
@@ -633,9 +641,10 @@ where
                 // same scale the managed path below uses.
                 match entry.placed_stretch() {
                     Some((sx, sy)) => {
-                        let location = crate::render::physical_point(
+                        let location = crate::render::output_local_point(
                             entry.placed_geometry().loc.x,
                             entry.placed_geometry().loc.y,
+                            output_rect,
                             scale,
                         );
                         out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
@@ -651,13 +660,14 @@ where
                         renderer,
                         &surface,
                         entry.placed_geometry().loc,
+                        output_rect,
                         scale,
                         &mut out,
                     ),
                 }
             }
             crate::scene::SceneItem::Popup { surface, origin } => {
-                collect(renderer, &surface, origin, scale, &mut out);
+                collect(renderer, &surface, origin, output_rect, scale, &mut out);
             }
             crate::scene::SceneItem::Managed(id) => {
                 let (Some(managed), Some(surface)) =
@@ -665,6 +675,10 @@ where
                 else {
                     return None;
                 };
+                if managed.frame().overlap_area(output_rect) == 0 {
+                    // Chrome on another output cannot contribute pixels here.
+                    return None;
+                }
                 if managed.decorated() {
                     // A server-side titlebar is Glow-only chrome: stop the walk and fall back.
                     blocked = true;
@@ -675,7 +689,7 @@ where
                     Some((sx, sy)) => Scale::from((scale * sx, scale * sy)),
                     None => Scale::from(scale),
                 };
-                let location = crate::render::physical_point(frame.x, frame.y, scale);
+                let location = crate::render::output_local_point(frame.x, frame.y, output_rect, scale);
                 out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
                     renderer,
                     &surface,

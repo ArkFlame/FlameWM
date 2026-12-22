@@ -866,6 +866,24 @@ fn pointer_snapshot<E: smithay::backend::renderer::element::Element>(
     cursor_plane::CursorSnapshot::new(image, origin, true, pointer_locked(state))
 }
 
+/// Origin of an output in the physical coordinate system used to build its scene.
+fn output_scene_origin(rect: crate::model::Rect, scale: f64) -> Point<i32, Physical> {
+    render::physical_point(rect.x, rect.y, scale)
+}
+
+/// Move a layout-space element into the framebuffer coordinates of one output.
+fn output_scene_element<E: smithay::backend::renderer::element::Element>(
+    element: E,
+    origin: Point<i32, Physical>,
+) -> smithay::backend::renderer::element::utils::RelocateRenderElement<E> {
+    use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+    RelocateRenderElement::from_element(
+        element,
+        (origin.x.saturating_neg(), origin.y.saturating_neg()),
+        Relocate::Relative,
+    )
+}
+
 /// Identity of the pointer shape: a client surface's revision (protocol id plus the commit counter of
 /// every element it renders, so a same-size new commit is a new image), or a hash of the named cursor.
 fn cursor_image_id<E: smithay::backend::renderer::element::Element>(
@@ -3848,7 +3866,7 @@ impl Drm {
     /// vblank.
     fn draw_pass(
         &mut self,
-        state: &State,
+        state: &mut State,
         elements: &[Elem],
         callbacks: &[bool],
         asleep: &[bool],
@@ -4363,7 +4381,6 @@ impl Drm {
                     }
                 }};
             }
-            let elements = lock_frame.as_deref().unwrap_or(elements);
             #[cfg(feature = "multi-gpu")]
             let mut offload_painted = false;
             #[cfg(not(feature = "multi-gpu"))]
@@ -4417,7 +4434,40 @@ impl Drm {
                 self.render_nodes.clear();
             }
             if !offload_painted {
-                render_and_record!(&mut self.renderer, elements);
+                if let Some(lock) = lock_frame.as_deref() {
+                    // Lock elements are already output-local and use the output's own scale.
+                    render_and_record!(&mut self.renderer, lock);
+                } else if out.output == state.output {
+                    render_and_record!(&mut self.renderer, elements);
+                } else {
+                    // The retained scene belongs to the primary output. A secondary has its own
+                    // layer map, fullscreen visibility and scale, so build it for this output.
+                    // The Smithay DRM compositor expects physical coordinates relative to its
+                    // framebuffer, while window geometry is in global layout coordinates.
+                    let scale = out.output.current_scale().fractional_scale();
+                    let rect = state.output_rect_of_handle(&out.output);
+                    let origin = output_scene_origin(rect, scale);
+                    let mut local = state.cursors.elements(
+                        &mut self.renderer,
+                        &state.cursor_status,
+                        state.pointer,
+                        scale,
+                    );
+                    if state.snap_preview.fast() {
+                        local.extend(state.snap_preview.elements(&mut self.renderer, scale));
+                    }
+                    render::build_elements_on_output(
+                        state,
+                        &mut self.renderer,
+                        &out.output,
+                        &mut local,
+                    );
+                    let local: Vec<_> = local
+                        .into_iter()
+                        .map(|element| output_scene_element(element, origin))
+                        .collect();
+                    render_and_record!(&mut self.renderer, &local);
+                }
             }
         }
         if let Some(error) = last_error {
@@ -4930,6 +4980,37 @@ mod tests {
     use smithay::reexports::rustix::fs::makedev;
     use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn output_scene_places_windows_in_each_framebuffer_at_its_scale() {
+        use smithay::backend::renderer::element::{
+            Element, Id, Kind, solid::SolidColorRenderElement,
+        };
+        use smithay::utils::{Rectangle, Scale};
+
+        // The same window crosses the boundary between two differently scaled outputs.
+        // Its global logical x=1300 is 60 logical pixels left of the right output.
+        for (output, scale, expected_x, expected_y, width) in [
+            (crate::model::Rect::new(0, 0, 1360, 768), 1.0, 1300, 20, 120),
+            (crate::model::Rect::new(1360, 0, 1066, 600), 1.5, -90, 30, 180),
+            (crate::model::Rect::new(-1280, 100, 1280, 720), 1.25, 3225, -100, 150),
+        ] {
+            let start = super::render::physical_point(1300, 20, scale);
+            let element = SolidColorRenderElement::new(
+                Id::new(),
+                Rectangle::new(start, (width, 50).into()),
+                smithay::backend::renderer::utils::CommitCounter::from(0usize),
+                [1.0, 1.0, 1.0, 1.0],
+                Kind::Unspecified,
+            );
+            let origin = super::output_scene_origin(output, scale);
+            let local = super::output_scene_element(element, origin).geometry(Scale::from(scale));
+            assert_eq!(
+                (local.loc.x, local.loc.y, local.size.w),
+                (expected_x, expected_y, width)
+            );
+        }
+    }
 
     /// Only a pure cursor repaint with a cached scene is scoped. Any scene, motion, lock,
     /// readback or sync debt keeps the mirrored all-output wake, and no request means no wake.
