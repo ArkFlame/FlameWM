@@ -35,6 +35,7 @@ pub(crate) fn reactor_wait_timeout(
 }
 
 mod event_loop;
+mod legacy_keysyms;
 mod window;
 
 #[cfg(test)]
@@ -145,6 +146,11 @@ fn canonical_key_name(symbol: u64) -> Cow<'static, str> {
         0x1008_ff12 => Cow::Borrowed("XF86AudioMute"),
         0x1008_ff13 => Cow::Borrowed("XF86AudioRaiseVolume"),
         0xffbe..=0xffc9 => Cow::Owned(format!("F{}", symbol - 0xffbd)),
+        // Legacy Cyrillic and Greek keysyms keep their hex name: shortcut capture resolves names
+        // through `keysym_for_name`, which cannot map a non-ASCII character back to its keysym.
+        _ if legacy_keysyms::legacy_keysym_char(symbol).is_some() => {
+            Cow::Owned(format!("Keysym(0x{symbol:x})"))
+        }
         _ => match printable_key_char(symbol) {
             Some(key) => Cow::Owned(key.to_string()),
             None => Cow::Owned(format!("Keysym(0x{symbol:x})")),
@@ -157,9 +163,12 @@ fn printable_key_char(symbol: u64) -> Option<char> {
         0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol as u32),
         // The Euro sign has a legacy keysym of its own.
         0x20ac => Some('\u{20ac}'),
+        // Legacy Cyrillic and Greek keysyms, mapped through the Xlib tables.
+        0x680..=0x6ff | 0x7a1..=0x7f9 => legacy_keysyms::legacy_keysym_char(symbol),
         // Direct Unicode keysyms (`0x0100_0000 | code point`), as keymaps for Latin Extended, Greek,
         // Cyrillic and most other layouts report them. This is the fallback when the input method
-        // gives no text: dead keys, Compose and the legacy 0x6xx/0x7xx keysyms then type nothing.
+        // gives no text. Dead keys and Compose keysyms have no character here, so they type nothing
+        // unless the input method supplies the text.
         0x0100_0100..=0x0110_ffff => char::from_u32(symbol as u32 - 0x0100_0000),
         _ => None,
     }
