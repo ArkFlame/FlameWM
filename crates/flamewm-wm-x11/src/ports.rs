@@ -707,14 +707,14 @@ impl ApplicationPort for X11Desktop {
         app: &DesktopAppId,
         options: &ApplicationLaunchOptions,
     ) -> FlameResult<()> {
-        // A locked KWallet makes the probe sleep for up to ~2 s before the spawn, and this
-        // call arrives inside the control D-Bus fd callback on the reactor; queue it instead.
-        // Shared catalog with refresh-on-miss: an app installed after WM start still launches.
-        let app = app.clone();
-        let options = options.clone();
-        spawn_application_launch(move || {
-            flamewm_applications::launch_application_resolved(&app, &options)
-        })
+        // Resolution and duplicate-activation checks stay synchronous, so the caller still gets
+        // unknown-app and invalid-argv errors. A locked KWallet makes the browser probe sleep
+        // for up to ~2 s before the spawn, and this call arrives inside the control D-Bus fd
+        // callback on the reactor, so only that slow job goes to a worker.
+        match flamewm_applications::prepare_application_launch(app, options)? {
+            Some(job) => spawn_application_launch(job),
+            None => Ok(()),
+        }
     }
     fn launch_uri(&mut self, uri: &str) -> FlameResult<()> {
         let target = guarded_open_target(uri)

@@ -1193,6 +1193,39 @@ pub fn launch_application_resolved(
     outcome.unwrap_or(Ok(()))
 }
 
+/// Splits [`launch_application_resolved`] at its slow part. Resolution errors (unknown app,
+/// invalid argv) and the coalescing permit are decided on the calling thread, so the caller
+/// still gets them as its result. The returned job runs the browser secret probe (which can
+/// block on a locked wallet) and the spawn; it holds the permit until it finishes. `None`
+/// means an identical activation is already in flight and is coalesced.
+pub fn prepare_application_launch(
+    app: &DesktopAppId,
+    options: &ApplicationLaunchOptions,
+) -> FlameResult<Option<impl FnOnce() -> FlameResult<()> + Send + 'static>> {
+    let shared = shared_application_catalog();
+    let (argv, application, startup_notify, working_dir) = with_application_entry(app, |entry| {
+        let argv = entry.argv(options)?;
+        Ok((
+            argv,
+            entry.application.clone(),
+            entry.startup_notify,
+            entry.working_dir.clone(),
+        ))
+    })?;
+    // Same keying as `launch_application_resolved`.
+    let permit = match options.uris.as_slice() {
+        [uri] => shared.begin_launch_target(app, LaunchTarget::from_uri(uri)),
+        _ => shared.begin_launch(app),
+    };
+    let Some(permit) = permit else {
+        return Ok(None);
+    };
+    Ok(Some(move || {
+        let _permit = permit;
+        launch_argv_for_app(&argv, &application, startup_notify, working_dir.as_deref())
+    }))
+}
+
 #[cfg(test)]
 mod discovery_cache_tests {
     use super::*;
