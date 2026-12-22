@@ -214,9 +214,14 @@ impl Bus for SystemBus {
         self.session_call(session_path, "TakeControl", (false,))
     }
 
-    /// Fire-and-forget: also runs from `Drop`, where blocking on logind would stall teardown.
+    /// Fire-and-forget (no reply is awaited), but flushed before returning: this also runs from `Drop` on
+    /// the way out of the compositor, and a message left in libdbus's outgoing queue is lost when the
+    /// process exits, so logind would never learn that the seat was handed back. The flush only writes
+    /// the queued bytes; it does not wait for logind to answer, so teardown is not stalled.
     fn release_control(&self, session_path: &str) -> Result<(), LogindError> {
-        self.session_notify(session_path, "ReleaseControl", ())
+        self.session_notify(session_path, "ReleaseControl", ())?;
+        self.conn.channel().flush();
+        Ok(())
     }
 
     /// `org.freedesktop.login1.Session.Activate()`, no arguments: makes this session the active
