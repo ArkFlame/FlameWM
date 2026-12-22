@@ -64,6 +64,17 @@ fn press_inside_either_field_keeps_its_focus() {
     }
 }
 
+#[test]
+fn press_outside_closes_a_rename_left_unchanged() {
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    let path = PathBuf::from("/tmp/notes.txt");
+    app.rename_target = Some(path);
+    app.begin_edit(EditMode::Rename, "notes.txt".into(), None);
+    app.event(&press("explorer.row.0"));
+    assert!(app.edit.is_none());
+    assert!(app.rename_target.is_none());
+}
+
 fn key_press(key: &str, text: Option<&str>) -> UiKeyEvent {
     UiKeyEvent {
         phase: UiKeyPhase::Press,

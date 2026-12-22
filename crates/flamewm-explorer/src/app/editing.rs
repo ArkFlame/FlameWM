@@ -71,7 +71,10 @@ impl ExplorerApp {
             .file_name()
             .is_some_and(|n| n.to_string_lossy().as_ref() == name.as_str())
         {
+            // A no-op commit ends the edit like a finished rename, so a click elsewhere can close it.
             self.activity = None;
+            self.edit = None;
+            self.rename_target = None;
             self.model.status = "Name unchanged".into();
             return;
         }
