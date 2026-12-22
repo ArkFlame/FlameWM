@@ -420,6 +420,20 @@ fn stop_during_wm_readiness_is_a_shutdown_not_a_wm_failure() {
 }
 
 #[test]
+fn vanished_parent_during_wm_readiness_is_not_the_shutdown_error() {
+    // This process is never its own parent, so it stands in for a parent that is gone.
+    let gone_parent = Pid::from_raw(std::process::id() as i32).expect("own pid is nonzero");
+    let mut running = running_test_child("/bin/true", &[]);
+    let error = wait_ready(&mut running, gone_parent, &AtomicBool::new(false))
+        .expect_err("a vanished parent must abort WM readiness");
+    // The restart branches must not classify it as a WM failure. They ask `check_parent` again,
+    // which reports the teardown without a stop request.
+    assert_ne!(error, SHUTDOWN_SIGNAL);
+    assert!(check_parent(gone_parent, &AtomicBool::new(false)).is_err());
+    let _ = running.child.wait();
+}
+
+#[test]
 fn control_bootstrap_backoff_doubles_from_100ms_to_a_one_second_cap() {
     let mut delay = CONTROL_BOOTSTRAP_INITIAL_BACKOFF;
     let mut waits = Vec::new();

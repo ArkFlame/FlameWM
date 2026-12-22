@@ -433,6 +433,9 @@ fn start_wm_or_fallback(
                 let observed = child.child.try_wait().ok().flatten();
                 let exit = observed.map_or(ChildExit::ExitCode(1), status_to_exit);
                 let _ = stop_role(&mut child);
+                // A vanished parent during WM startup is teardown, not a WM failure. The child is already
+                // stopped above, so nothing is recorded and no restart is taken.
+                check_parent(parent, stop_requested)?;
                 let decision = supervisor.child_exited(exit);
                 let recovery = abort_recovery(
                     SessionRole::WindowManager,

@@ -266,11 +266,11 @@ pub(super) fn supervise(
                     children[index].supervisor = supervisor;
                     if index == 0 {
                         if let Err(error) = wait_ready(&mut children[0], parent, stop_requested) {
-                            // A stop during WM restart is not a WM failure: no record, no fallback,
-                            // no dependents. The caller's cleanup stops the WM in `children`.
-                            if error == SHUTDOWN_SIGNAL {
-                                return Err(error);
-                            }
+                            // Teardown during WM restart is not a WM failure: no record, no fallback,
+                            // no dependents. A stop request and a vanished parent both come back from
+                            // `check_parent`, so it is asked again here instead of comparing error text.
+                            // The caller's cleanup stops the WM in `children`.
+                            check_parent(parent, stop_requested)?;
                             let recovery = abort_recovery(
                                 SessionRole::WindowManager,
                                 &error,
