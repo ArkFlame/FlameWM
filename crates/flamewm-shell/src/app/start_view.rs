@@ -1653,7 +1653,10 @@ mod tests {
         // keyboard-only accessor, or a stray Space on an empty search runs Shut Down.
         let route = include_str!("../event_router/route.rs");
         assert!(!route.contains("self.start_session_row()"));
-        assert_eq!(route.matches("self.start_session_keyboard_row()").count(), 3);
+        assert_eq!(
+            route.matches("self.start_session_keyboard_row()").count(),
+            3
+        );
     }
 
     #[test]
