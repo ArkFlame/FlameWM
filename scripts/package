@@ -41,7 +41,10 @@ fi
 PROFILE="${FLAMEWM_PACKAGE_PROFILE:-release}"
 case "$PROFILE" in
     release) PKG_VERSION="$VERSION"; DIST="$ROOT/.target/dist"; STAGE_ROOT="$ROOT/.target/stage" ;;
-    fast) PKG_VERSION="$VERSION~dev"; DIST="$ROOT/.target/dev-dist"; STAGE_ROOT="$ROOT/.target/dev-stage" ;;
+    fast)
+        DEV_OUTPUT_ROOT="${FLAMEWM_DEV_OUTPUT_ROOT:-$ROOT/.target}"
+        [[ "$DEV_OUTPUT_ROOT" == /* ]] || fail 'FLAMEWM_DEV_OUTPUT_ROOT must be absolute'
+        PKG_VERSION="$VERSION~dev"; DIST="$DEV_OUTPUT_ROOT/dev-dist"; STAGE_ROOT="$DEV_OUTPUT_ROOT/dev-stage" ;;
     *) fail "unknown FLAMEWM_PACKAGE_PROFILE: $PROFILE (expected release or fast)" ;;
 esac
 BUILD_DIR="$TARGET_DIR/$PROFILE"
@@ -104,6 +107,7 @@ for source in \
     "$ROOT/README.md" \
     "$ROOT/docs/INSTALL.md" \
     "$ROOT/docs/PACKAGING.md" \
+    "$ROOT/docs/LIVE_UPDATES.md" \
     "$ROOT/packaging/flamewm.desktop" \
     "$ROOT/packaging/flamewm-screenshot.desktop" \
     "$ROOT/packaging/flamewm-explorer.desktop" \
@@ -156,6 +160,7 @@ for application in flamewm flamewm-desktop flamewm-shell flamewm-settings flamew
     ln "$STAGE/usr/bin/flamewm-apps" "$STAGE/usr/bin/$application"
 done
 install -m 0755 "$ROOT/scripts/flamewm-doctor" "$STAGE/usr/bin/flamewm-doctor"
+install -m 0755 "$ROOT/scripts/flamewm-update" "$STAGE/usr/bin/flamewm-update"
 install -m 0755 "$ROOT/scripts/flamewm-startx" "$STAGE/usr/bin/flamewm-startx"
 install -m 0644 "$PAM_SOURCE" "$STAGE/etc/pam.d/flamewm-lock"
 install -m 0644 "$ROOT/packaging/flamewm.desktop" "$STAGE/usr/share/applications/flamewm.desktop"
@@ -214,6 +219,7 @@ install -m 0644 "$ROOT/README.md" "$STAGE/usr/share/doc/flamewm/README.md"
 cp -a "$ROOT/LICENSES" "$STAGE/usr/share/doc/flamewm/LICENSES"
 install -m 0644 "$ROOT/docs/INSTALL.md" "$STAGE/usr/share/doc/flamewm/INSTALL.md"
 install -m 0644 "$ROOT/docs/PACKAGING.md" "$STAGE/usr/share/doc/flamewm/PACKAGING.md"
+install -Dm 0644 "$ROOT/docs/LIVE_UPDATES.md" "$STAGE/usr/share/doc/flamewm/docs/LIVE_UPDATES.md"
 cp -a "$ROOT/assets" "$STAGE/usr/share/flamewm/assets"
 # Theme packs install under usr/share/icons below; do not ship them twice.
 rm -rf "$STAGE/usr/share/flamewm/assets/themes" "$STAGE/usr/share/flamewm/assets/theme-sources"

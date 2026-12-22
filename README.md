@@ -231,6 +231,8 @@ The ownership rules (one owner per mechanism, typed facades, no UI authority ove
 
 ## Documentation
 
+For updating the shell and desktop during a session, see [live updates](docs/LIVE_UPDATES.md).
+
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): crate layout and ownership rules.
 - [`docs/INSTALL.md`](docs/INSTALL.md), [`docs/PACKAGING.md`](docs/PACKAGING.md): installation and packaging.
 - [`docs/WAYLAND_PLAN.md`](docs/WAYLAND_PLAN.md): Wayland implementation and open work.

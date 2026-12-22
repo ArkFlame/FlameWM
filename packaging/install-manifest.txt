@@ -56,6 +56,7 @@ README.md                                usr/share/doc/flamewm/README.md
 LICENSES/                                usr/share/doc/flamewm/LICENSES/
 docs/INSTALL.md                          usr/share/doc/flamewm/INSTALL.md
 docs/PACKAGING.md                        usr/share/doc/flamewm/PACKAGING.md
+docs/LIVE_UPDATES.md                     usr/share/doc/flamewm/docs/LIVE_UPDATES.md
 packaging/debian/copyright               usr/share/doc/flamewm/copyright
 scripts/flamewm-session-wrapper    usr/libexec/flamewm/flamewm-session-wrapper
 scripts/flamewm-wayland-session    usr/libexec/flamewm/flamewm-wayland-session
@@ -64,5 +65,6 @@ scripts/flamewm-session-concurrency.sh    usr/libexec/flamewm/flamewm-session-co
 scripts/flamewm-session-systemd.sh    usr/libexec/flamewm/flamewm-session-systemd.sh
 packaging/systemd/user/flamewm-session.target    usr/lib/systemd/user/flamewm-session.target
 scripts/flamewm-doctor             usr/bin/flamewm-doctor
+scripts/flamewm-update             usr/bin/flamewm-update
 scripts/flamewm-startx               usr/bin/flamewm-startx
 tools/flamewm_desktop_services.py    usr/libexec/flamewm/flamewm-desktop-services

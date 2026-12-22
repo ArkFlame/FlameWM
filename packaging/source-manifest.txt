@@ -33,6 +33,7 @@ ui/
 @exec scripts/perf/matched-marquee
 @exec scripts/perf/test-matched-latency.sh
 @exec scripts/tests/install-dry-run.sh
+@exec scripts/tests/live-update.sh
 @exec scripts/tests/measure-idle-steady-state.sh
 @exec scripts/tests/wayland-session-matrix.sh
 @exec scripts/tests/session-recovery.sh
@@ -104,6 +105,7 @@ ui/
 @exec scripts/flamewm-session-concurrency.sh
 @exec scripts/flamewm-session-systemd.sh
 @exec scripts/flamewm-doctor
+@exec scripts/flamewm-update
 @exec scripts/flamewm-startx
 @exec scripts/x11-resize-cpu
 @exec scripts/x11-resize-check

@@ -25,6 +25,22 @@ use flamewm_xsettings::{
 };
 
 pub fn main() {
+    // Package installation runs outside the window manager process.
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("update")) {
+        use std::os::unix::process::CommandExt;
+        let helper = env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.join("flamewm-update")));
+        let Some(helper) = helper else {
+            eprintln!("flamewm: cannot locate the update helper");
+            std::process::exit(1);
+        };
+        let error = std::process::Command::new(helper)
+            .args(env::args_os().skip(2))
+            .exec();
+        eprintln!("flamewm: cannot start the update helper: {error}");
+        std::process::exit(1);
+    }
     // `env::vars` panics on a non-UTF-8 entry (a latin-1 `PWD`, say); such entries are skipped.
     let inherited: BTreeMap<String, String> = env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
