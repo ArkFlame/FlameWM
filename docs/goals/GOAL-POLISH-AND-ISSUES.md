@@ -27,6 +27,7 @@ Scout -> issue -> triage -> implementer -> AI reviewer -> batch check. Scouts re
 ## Subagents
 Use native Claude subagents, as many as possible (cap 100). OpenCode deepseek v4.1 flash may join. No free models.
 - One issue and file owner per agent; coders use separate worktrees. Scouts make no edits.
+- Watch RAM, disk and quota; remove merged worktrees.
 - Brief outcome, files, report format and "do not build or test". Verify their reports yourself.
 
 ## Verify by AI, build in batches
