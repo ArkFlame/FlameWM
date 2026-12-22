@@ -270,7 +270,13 @@ mod attribute_tests {
         document.attribute("clock", "title", "Monday").unwrap();
         document.attribute("clock", "title", "Tuesday").unwrap();
         document.attribute("other", "title", "Other").unwrap();
-        assert_eq!(document.attributes[&("clock".into(), "title".into())], "Tuesday");
-        assert_eq!(document.attributes[&("other".into(), "title".into())], "Other");
+        assert_eq!(
+            document.attributes[&("clock".into(), "title".into())],
+            "Tuesday"
+        );
+        assert_eq!(
+            document.attributes[&("other".into(), "title".into())],
+            "Other"
+        );
     }
 }
