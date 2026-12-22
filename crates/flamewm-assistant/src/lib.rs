@@ -236,8 +236,8 @@ impl Assistant {
         if !saved {
             return;
         }
-        // The new message is already in the window's history, so it is the last turn sent.
-        let turns = self.recent_turns();
+        // The new message is already in the store, so it is the last turn sent.
+        let turns = self.recent_turns(&text);
         self.input.clear();
         self.notice.clear();
         self.working = true;
@@ -255,25 +255,18 @@ impl Assistant {
         thread::spawn(move || turn_job(&bus, &selected, &key, &turns, &cancel));
     }
 
-    /// The last messages on screen as chat turns, oldest first. The server keeps no session, so
-    /// every request carries this window of the conversation.
-    fn recent_turns(&self) -> Vec<Turn> {
-        let rows = self.history.rows();
-        let start = rows.len().saturating_sub(HISTORY_TURNS);
-        rows[start..]
-            .iter()
-            .filter_map(|row| match row.role {
-                Role::User => Some(Turn {
-                    role: "user",
-                    content: row.text.to_owned(),
-                }),
-                Role::Assistant => Some(Turn {
-                    role: "assistant",
-                    content: row.text.to_owned(),
-                }),
-                Role::SystemNote => None,
-            })
-            .collect()
+    /// The newest stored messages as chat turns, oldest first. The server keeps no session, so every
+    /// request carries this window. It comes from the store, not the viewport: a scrolled-up
+    /// window would drop the message just sent and cut the window short. If the store cannot be
+    /// read, the request still carries the message just sent.
+    fn recent_turns(&mut self, just_sent: &str) -> Vec<Turn> {
+        match self.store.load_page(None, HISTORY_TURNS) {
+            Ok(messages) => chat_turns(&messages),
+            Err(_) => vec![Turn {
+                role: "user",
+                content: just_sent.to_owned(),
+            }],
+        }
     }
 
     /// Sends a `Tick` every second while a turn runs, so the working text animates. Each start takes
@@ -963,9 +956,61 @@ fn working_label_changed(before: u32, after: u32) -> bool {
     chat_header::working_text(before) != chat_header::working_text(after)
 }
 
+/// Stored messages as chat turns, oldest first. System notes are not sent to the model.
+fn chat_turns(messages: &[Message]) -> Vec<Turn> {
+    messages
+        .iter()
+        .filter_map(|msg| {
+            let role = match msg.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::SystemNote => return None,
+            };
+            Some(Turn {
+                role,
+                content: msg.text.clone(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored(seq: u64, role: Role, text: &str) -> Message {
+        Message {
+            seq,
+            ts_ms: 0,
+            role,
+            text: text.to_owned(),
+            session: None,
+            turn: None,
+            state: MsgState::Complete,
+        }
+    }
+
+    #[test]
+    fn request_turns_are_the_newest_stored_messages_without_notes() {
+        let messages = [
+            stored(0, Role::User, "q1"),
+            stored(1, Role::SystemNote, "note"),
+            stored(2, Role::Assistant, "a1"),
+            stored(3, Role::User, "q2"),
+        ];
+        let turns: Vec<(&str, String)> = chat_turns(&messages)
+            .into_iter()
+            .map(|turn| (turn.role, turn.content))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                ("user", "q1".to_owned()),
+                ("assistant", "a1".to_owned()),
+                ("user", "q2".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn working_label_repaints_only_when_its_text_moves() {
