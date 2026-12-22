@@ -393,6 +393,54 @@ where
     evicted
 }
 
+/// Bounded memo of one fontconfig lookup. A full table evicts its coldest eighth by use tick, the
+/// same policy as the glyph and fallback tables, so a hot answer is never dropped while cold ones stay.
+struct LookupCache<K, V> {
+    entries: FastMap<K, LookupEntry<V>>,
+    cap: usize,
+    uses: u64,
+}
+
+struct LookupEntry<V> {
+    used: u64,
+    value: V,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> LookupCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: FastMap::default(),
+            cap,
+            uses: 0,
+        }
+    }
+
+    /// The cached answer for `key`, refreshing its recency.
+    fn get<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let used = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.used = used;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
+            let _ = evict_cold_batch(&mut self.entries, |entry| entry.used);
+        }
+        let used = self.tick();
+        self.entries.insert(key, LookupEntry { used, value });
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.uses = self.uses.wrapping_add(1);
+        self.uses
+    }
+}
+
 impl FontCache {
     /// Empty per-character fallback state around the chosen face.
     fn new(font: Font) -> Self {
@@ -509,7 +557,14 @@ pub fn set_preferred_family(family: &str) {
     unload();
 }
 
+/// Bound on one `fc-match` run; past it the child is killed and the lookup fails.
+const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Output of `fc-match -f <format> <pattern>` with a 3 s bound; `None` when fontconfig is missing, fails or times out.
+///
+/// The answer is awaited on a channel with the bound as its timeout, so the caller wakes the moment
+/// stdout closes instead of on the next poll tick. A reader thread drains stdout; the child is only
+/// waited on after its stdout has closed, so that `wait` is brief.
 fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -528,37 +583,26 @@ fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
         let _ = child.wait();
         return None;
     };
-    let reader = std::thread::spawn(move || {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stdout.read_to_string(&mut text);
-        text
+        let _ = sender.send(text);
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    // Exponential backoff: the first poll keeps the old 5 ms cadence, but a slow
-    // `fc-match` no longer wakes the thread ~600 times before the deadline.
-    let mut backoff = std::time::Duration::from_millis(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Err(_) => {
-                // Unknown child state: never leave the process behind.
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    let answer = receiver.recv_timeout(FC_MATCH_TIMEOUT);
+    if answer.is_err() {
+        // Timed out, or the reader is gone: stop the child so no process is left behind.
+        let _ = child.kill();
+    }
+    match child.wait() {
+        Ok(status) if status.success() => answer.ok(),
+        Ok(_) => None,
+        Err(_) => {
+            // Unknown child state: never leave the process behind.
+            let _ = child.kill();
+            None
         }
     }
-    reader.join().ok()
 }
 
 /// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
@@ -573,26 +617,15 @@ pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
 fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::PathBuf> {
     type FallbackQuery = (char, Option<String>);
     thread_local! {
-        static FALLBACK_FONT_FILE_CACHE: RefCell<HashMap<FallbackQuery, Option<std::path::PathBuf>>> =
-            RefCell::new(HashMap::new());
+        static FALLBACK_FONT_FILE_CACHE: RefCell<LookupCache<FallbackQuery, Option<std::path::PathBuf>>> =
+            RefCell::new(LookupCache::new(FALLBACK_FONT_FILE_CACHE_CAP));
     }
     let key = (c, language.map(str::to_owned));
-    if let Some(cached) = FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+    if let Some(cached) = FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
         return cached;
     }
     let file = fallback_font_file_uncached(c, language);
-    FALLBACK_FONT_FILE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // Evict one entry rather than clearing: a miss spawns `fc-match`, so a
-        // wholesale reset after the cap turned one new character into a process
-        // burst for every cached fallback on the next paint.
-        if cache.len() >= FAMILY_RESOLVE_CACHE_CAP
-            && let Some(oldest) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(key, file.clone());
-    });
+    FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().insert(key, file.clone()));
     file
 }
 
@@ -613,13 +646,17 @@ fn fallback_font_file_uncached(c: char, language: Option<&str>) -> Option<std::p
 pub struct FamilyId(Arc<str>);
 
 /// Bound on cached `FamilyId::resolve` answers (positive and negative). A full
-/// cache evicts one entry: family sets are tiny (a handful of previewed
+/// cache evicts its coldest eighth: family sets are tiny (a handful of previewed
 /// families), and a wholesale clear would re-run `fc-match` for every one.
 const FAMILY_RESOLVE_CACHE_CAP: usize = 64;
 
+/// Bound on cached fallback-file answers (per character and language). Its own constant so tuning
+/// the family cache cannot silently change this one.
+const FALLBACK_FONT_FILE_CACHE_CAP: usize = 64;
+
 thread_local! {
-    static FAMILY_RESOLVE_CACHE: std::cell::RefCell<HashMap<String, Option<Arc<str>>>> =
-        std::cell::RefCell::new(HashMap::new());
+    static FAMILY_RESOLVE_CACHE: RefCell<LookupCache<String, Option<Arc<str>>>> =
+        RefCell::new(LookupCache::new(FAMILY_RESOLVE_CACHE_CAP));
 }
 
 impl FamilyId {
@@ -632,22 +669,14 @@ impl FamilyId {
         if family.is_empty() {
             return None;
         }
-        let cached = FAMILY_RESOLVE_CACHE.with(|cache| cache.borrow().get(family).cloned());
+        let cached = FAMILY_RESOLVE_CACHE.with(|cache| cache.borrow_mut().get(family));
         if let Some(cached) = cached {
             return cached.map(Self);
         }
         let resolved = preferred_font_file(family).map(|_| Arc::from(family));
-        FAMILY_RESOLVE_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            // One out, one in: clearing re-resolves every cached family through
-            // `fc-match` on the next frame.
-            if cache.len() >= FAMILY_RESOLVE_CACHE_CAP
-                && let Some(oldest) = cache.keys().next().cloned()
-            {
-                cache.remove(&oldest);
-            }
-            cache.insert(family.to_owned(), resolved.clone());
-        });
+        // Evicting the coldest entries (not clearing) keeps hot families from re-running `fc-match`.
+        FAMILY_RESOLVE_CACHE
+            .with(|cache| cache.borrow_mut().insert(family.to_owned(), resolved.clone()));
         resolved.map(Self)
     }
 
@@ -1901,6 +1930,21 @@ mod tests {
             !fallbacks.contains_key(&glyph_key('a', 1)),
             "coldest miss evicted first"
         );
+    }
+
+    #[test]
+    fn lookup_cache_keeps_recently_used_answers_when_full() {
+        let mut cache: LookupCache<u32, u32> = LookupCache::new(16);
+        for key in 0..16 {
+            cache.insert(key, key * 10);
+        }
+        // Key 0 was inserted first, so it is the oldest key; a hit makes it the hottest.
+        assert_eq!(cache.get(&0), Some(0));
+        cache.insert(100, 1000);
+        assert_eq!(cache.get(&0), Some(0), "recently used answer survives");
+        assert_eq!(cache.get(&1), None, "coldest answer evicted");
+        assert_eq!(cache.get(&100), Some(1000), "new answer cached");
+        assert!(cache.entries.len() <= 16, "entry cap holds");
     }
 
     #[test]
