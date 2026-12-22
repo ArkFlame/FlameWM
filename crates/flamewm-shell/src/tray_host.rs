@@ -193,9 +193,9 @@ pub const fn tray_menu_due(game_mode_active: bool) -> bool {
     !game_mode_active
 }
 
-/// The items the tray shows. A `Passive` item asks the host to hide it (StatusNotifierItem spec),
-/// so it gets no slot; it returns once its status changes, which `projection_visible_changed`
-/// sees as a changed entry.
+/// The items the tray shows. A `Passive` item asks the host to hide it (`StatusNotifierItem`
+/// spec), so it gets no slot; it returns once its status changes, which
+/// `projection_visible_changed` sees as a changed entry.
 fn visible_entries(entries: Vec<(ItemKey, ItemProps)>) -> Vec<(ItemKey, ItemProps)> {
     entries
         .into_iter()
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_status_flip_reprojects_and_passive_is_not_visible() {
+    fn attention_status_flip_reprojects_but_hover_fields_do_not() {
         let key = ItemKey::new(":1.9", "/StatusNotifierItem").expect("key");
         let idle = ItemProps {
             icon_name: "chat".into(),
