@@ -2,7 +2,8 @@
 
 use super::*;
 
-pub(super) const MOVE_ACTIVATION_THRESHOLD_PX: u32 = 4;
+/// Must exceed the double-click slop so a drifting tap never starts a move.
+pub(super) const MOVE_ACTIVATION_THRESHOLD_PX: u32 = 9;
 
 pub(super) fn move_activated(dx: i32, dy: i32) -> bool {
     dx.unsigned_abs() >= MOVE_ACTIVATION_THRESHOLD_PX

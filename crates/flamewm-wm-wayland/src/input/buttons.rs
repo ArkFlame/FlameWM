@@ -151,9 +151,9 @@ impl State {
                 let moved = move_activated(dx, dy);
                 let ring_hidden = self.snap_preview.hide();
                 // A touchpad tap drifts: a release inside the double-click slop is a click, and
-                // a release that completes a double click wins over the 4 px drag activation.
+                // a release that completes a double click wins over drag activation.
                 // Only a release beyond the slop moves the window.
-                let dragged = !within_double_click_slop(pointer, release);
+                let dragged = moved || !within_double_click_slop(pointer, release);
                 let completes = titlebar
                     && completes_double_click(
                         self.last_title_click, id, time_ms, release.0, release.1,
