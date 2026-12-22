@@ -513,10 +513,13 @@ impl State {
         let slot = self.compat.clipboard.slot_mut(SelectionTarget::Clipboard);
         let generation = slot.begin();
         slot.complete_utf8(generation, TEXT_MIMES[0], bytes);
-        // Same offers as a normal kept-text publish: `text/plain` and `UTF8_STRING` clients paste too.
-        let mut offers = slot.offers();
-        if offers.is_empty() {
-            offers.push(TEXT_MIMES[0].to_owned());
+        let offers = history_offers(slot.offers());
+        // Smithay does not forward a compositor-set selection to X11: without this an X client that
+        // owned CLIPBOARD keeps serving its old text. Claiming it routes X paste reads to the slot.
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(error) = xwm.new_selection(SelectionTarget::Clipboard, Some(offers.clone()))
+        {
+            eprintln!("flamewm-wayland: clipboard history bridge to X11 failed: {error}");
         }
         let seat = self.seat.clone();
         set_data_device_selection(&self.display, &seat, offers, ());
@@ -527,6 +530,15 @@ impl State {
     pub(crate) fn clear_clipboard_history(&mut self) {
         self.compat.clipboard.history.clear();
     }
+}
+
+/// Offers for a history entry made CLIPBOARD: the slot's mime types, or `text/plain;charset=utf-8`
+/// when the slot has none, so `text/plain` and `UTF8_STRING` clients paste it too.
+fn history_offers(mut offers: Vec<String>) -> Vec<String> {
+    if offers.is_empty() {
+        offers.push(TEXT_MIMES[0].to_owned());
+    }
+    offers
 }
 
 /// Most paste writer threads alive at once. A paste past this is refused and its fd closed, so the
@@ -733,6 +745,13 @@ mod tests {
     fn a_held_lock_hides_clipboard_history() {
         assert!(!history_visible(true));
         assert!(history_visible(false));
+    }
+
+    #[test]
+    fn history_offers_keep_the_slot_types_and_fall_back_to_utf8_text() {
+        assert_eq!(history_offers(Vec::new()), mimes(&[TEXT_MIMES[0]]));
+        let kept = mimes(&["text/plain", "UTF8_STRING"]);
+        assert_eq!(history_offers(kept.clone()), kept);
     }
 
     fn mimes(list: &[&str]) -> Vec<String> {
