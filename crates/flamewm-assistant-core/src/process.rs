@@ -5,8 +5,19 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::{self, JoinHandle};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    mpsc::{self, Receiver, RecvTimeoutError},
+};
+use std::thread;
 use std::time::Duration;
+
+/// Longest a pipe reader may keep draining after its child has exited or been killed. Output the
+/// child wrote before exiting is already in the kernel pipe buffer and drains in microseconds, so a
+/// reader still running past this point means a descendant (a `sh -c` background job, a helper
+/// daemon) inherited the write end and EOF will never come. Callers stop waiting then instead of
+/// blocking forever, and the stuck reader thread ends on its own when that descendant exits.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(3);
 
 use crate::{AssistantError, CancelToken};
 
@@ -72,15 +83,18 @@ impl ProcessRunner for SystemRunner {
                 let _ = pipe.write_all(&payload);
             });
         }
-        let mut out = child.stdout.take();
-        let mut err = child.stderr.take();
-        let stdout = thread::spawn(move || read_capped(out.take(), MAX_STDOUT_BYTES));
-        let stderr = thread::spawn(move || read_capped(err.take(), MAX_STDERR_BYTES));
+        let (stdout, stdout_done) = spawn_reader(child.stdout.take(), MAX_STDOUT_BYTES);
+        let (stderr, stderr_done) = spawn_reader(child.stderr.take(), MAX_STDERR_BYTES);
         let status = wait_or_cancel(&mut child, cancel)?;
-        let bytes = stdout.join().unwrap_or_default();
-        let message = String::from_utf8_lossy(&stderr.join().unwrap_or_default())
-            .trim()
-            .to_owned();
+        if !drained(&stdout_done) {
+            return Err(AssistantError::Io(format!(
+                "{program} left its output open after exiting"
+            )));
+        }
+        // Stderr only feeds the message, so a stuck stderr keeps whatever it has read so far.
+        drained(&stderr_done);
+        let bytes = take_kept(&stdout);
+        let message = String::from_utf8_lossy(&take_kept(&stderr)).trim().to_owned();
         if status.success() {
             Ok(bytes)
         } else {
@@ -117,14 +131,61 @@ const MAX_STDOUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Most stderr kept; it only feeds a one-line error message.
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
-/// Reads at most `cap` bytes, then discards the rest so the child never blocks on a full pipe.
-fn read_capped(pipe: Option<impl Read>, cap: u64) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = (&mut pipe).take(cap).read_to_end(&mut buf);
-        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+/// Starts a detached reader for one child pipe. The bytes it keeps land in the returned shared
+/// buffer as they arrive, so a caller that stops waiting still sees what was read. The receiver
+/// disconnects once the reader has reached EOF.
+fn spawn_reader(
+    pipe: Option<impl Read + Send + 'static>,
+    cap: u64,
+) -> (Arc<Mutex<Vec<u8>>>, Receiver<()>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = mpsc::channel();
+    let sink = Arc::clone(&kept);
+    thread::spawn(move || {
+        read_capped(pipe, cap, &sink);
+        drop(done_tx);
+    });
+    (kept, done_rx)
+}
+
+/// Waits up to [`PIPE_DRAIN_GRACE`] for a reader to reach EOF. `false` means it is still running,
+/// which only happens when a descendant still holds the pipe open.
+fn drained(done: &Receiver<()>) -> bool {
+    matches!(
+        done.recv_timeout(PIPE_DRAIN_GRACE),
+        Err(RecvTimeoutError::Disconnected)
+    )
+}
+
+/// Takes the bytes a reader has kept so far.
+fn take_kept(kept: &Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *kept.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Keeps at most `cap` bytes from `pipe` in `kept`, then discards the rest so the child never
+/// blocks on a full pipe.
+fn read_capped(pipe: Option<impl Read>, cap: u64, kept: &Mutex<Vec<u8>>) {
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = [0_u8; 8192];
+    let mut remaining = cap;
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => {
+                let keep = read.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                if keep > 0 {
+                    kept.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(&chunk[..keep]);
+                    remaining -= keep as u64;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
     }
-    buf
 }
 
 fn wait_or_cancel(
@@ -159,8 +220,8 @@ fn wait_or_cancel(
 /// A microphone capture in progress. Raw signed 16-bit little-endian PCM from the command's stdout.
 pub struct Recording {
     child: Child,
-    /// Taken by `finish`; `Drop` cannot move it out, so it is an `Option`.
-    reader: Option<JoinHandle<Vec<u8>>>,
+    kept: Arc<Mutex<Vec<u8>>>,
+    done: Receiver<()>,
 }
 
 /// Longest capture kept: ten minutes of 16 kHz mono S16 PCM (about 19 MB). Later audio is drained
@@ -171,18 +232,14 @@ const MAX_RECORDING_BYTES: u64 = 16_000 * 2 * 60 * 10;
 pub fn start_recording(argv: &[String]) -> Result<Recording, AssistantError> {
     let mut child = spawn(argv)?;
     drop(child.stdin.take());
-    let mut out = child.stdout.take();
-    let reader = thread::spawn(move || read_capped(out.take(), MAX_RECORDING_BYTES));
-    Ok(Recording {
-        child,
-        reader: Some(reader),
-    })
+    let (kept, done) = spawn_reader(child.stdout.take(), MAX_RECORDING_BYTES);
+    Ok(Recording { child, kept, done })
 }
 
 /// A recording dropped without `finish` (the window closed mid-capture) must not leave the capture
 /// command running and unreaped: `Child` neither kills nor waits on drop. After `finish` the child is
 /// already reaped, so both calls are harmless. The reader thread ends when the killed child's stdout
-/// closes.
+/// closes, or once a descendant holding that stdout exits.
 impl Drop for Recording {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -191,16 +248,15 @@ impl Drop for Recording {
 }
 
 impl Recording {
-    /// Stops capture and returns the samples recorded so far.
+    /// Stops capture and returns the samples recorded so far. Waits at most [`PIPE_DRAIN_GRACE`]
+    /// for the reader; if a descendant still holds the pipe, the samples read up to then are
+    /// returned.
     #[must_use]
     pub fn finish(mut self) -> Vec<i16> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let bytes = self
-            .reader
-            .take()
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
+        drained(&self.done);
+        let bytes = take_kept(&self.kept);
         bytes
             .as_chunks::<2>()
             .0
@@ -391,7 +447,24 @@ mod tests {
     #[test]
     fn read_capped_keeps_only_the_cap_and_drains_the_rest() {
         let data = [7u8; 10];
-        assert_eq!(read_capped(Some(&data[..]), 4), vec![7u8; 4]);
-        assert_eq!(read_capped(None::<&[u8]>, 4), Vec::<u8>::new());
+        let kept = Mutex::new(Vec::new());
+        read_capped(Some(&data[..]), 4, &kept);
+        assert_eq!(take_kept(&kept), vec![7u8; 4]);
+        read_capped(None::<&[u8]>, 4, &kept);
+        assert_eq!(take_kept(&kept), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn run_does_not_wait_forever_for_a_descendant_holding_stdout() {
+        // The shell exits at once, but its background `sleep` keeps the stdout pipe open.
+        let argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 10 & echo ok".to_owned(),
+        ];
+        let started = std::time::Instant::now();
+        let result = SystemRunner.run(&argv, b"", &CancelToken::new());
+        assert!(matches!(result, Err(AssistantError::Io(_))));
+        assert!(started.elapsed() < Duration::from_secs(9));
     }
 }
