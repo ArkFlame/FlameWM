@@ -42,11 +42,24 @@ pub(super) fn file_opener() -> (&'static str, &'static [&'static str]) {
     *OPENER.get_or_init(|| preferred_file_opener(path_has_executable))
 }
 
-/// MIME type per lowercase file extension. `xdg-mime query filetype` is a process spawn, and a
+/// MIME type per [`mime_cache_key`]. `xdg-mime query filetype` is a process spawn, and a
 /// repeat open of the same kind of file should not pay it again.
 pub(super) static MIME_BY_EXTENSION: std::sync::Mutex<
     Option<std::collections::BTreeMap<String, String>>,
 > = std::sync::Mutex::new(None);
+
+/// Cache key for `target`: its lowercase extension, or for a name without one the whole name
+/// behind a `/`. A `/` occurs in neither an extension nor a file name, so the two never collide.
+pub(super) fn mime_cache_key(target: &std::ffi::OsStr) -> String {
+    let path = Path::new(target);
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => ext.to_ascii_lowercase(),
+        None => format!(
+            "/{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    }
+}
 
 /// How long a failed `xdg-mime query filetype` is remembered before it is queried again.
 const MIME_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -189,19 +202,16 @@ pub(super) fn startup_identity_for_target(
         }
         format!("x-scheme-handler/{scheme}")
     } else {
-        let extension = Path::new(target)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase);
-        let known = extension
-            .as_ref()
-            .and_then(|ext| MIME_BY_EXTENSION.lock().ok()?.as_ref()?.get(ext).cloned());
+        let key = mime_cache_key(target);
+        let known = MIME_BY_EXTENSION
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref()?.get(&key).cloned());
         if let Some(mime) = known {
             mime
         } else {
             let now = std::time::Instant::now();
-            let failure_key = extension.clone().unwrap_or_default();
-            if mime_query_recently_failed(&failure_key, now) {
+            if mime_query_recently_failed(&key, now) {
                 return None;
             }
             let Some(mime) = short_command_output(
@@ -212,15 +222,13 @@ pub(super) fn startup_identity_for_target(
                     target,
                 ],
             ) else {
-                record_mime_failure(failure_key, now);
+                record_mime_failure(key, now);
                 return None;
             };
-            if let Some(ext) = extension
-                && let Ok(mut guard) = MIME_BY_EXTENSION.lock()
-            {
+            if let Ok(mut guard) = MIME_BY_EXTENSION.lock() {
                 guard
                     .get_or_insert_with(std::collections::BTreeMap::new)
-                    .insert(ext, mime.clone());
+                    .insert(key, mime.clone());
             }
             mime
         }

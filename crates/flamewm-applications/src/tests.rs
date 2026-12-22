@@ -819,3 +819,17 @@ fn desktop_details_pick_localized_name_and_comment_without_exec() {
     assert_eq!(english.comment, "Browse");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mime_cache_key_keeps_bare_names_apart_from_extensions() {
+    use std::ffi::OsStr;
+    assert_eq!(mime_cache_key(OsStr::new("/a/Notes.TXT")), "txt");
+    assert_eq!(mime_cache_key(OsStr::new("/b/notes.txt")), "txt");
+    assert_eq!(mime_cache_key(OsStr::new("/a/Makefile")), "/Makefile");
+    assert_eq!(mime_cache_key(OsStr::new("/a/.bashrc")), "/.bashrc");
+    assert_eq!(mime_cache_key(OsStr::new("/a/txt")), "/txt");
+    assert_ne!(
+        mime_cache_key(OsStr::new("/a/txt")),
+        mime_cache_key(OsStr::new("/a/x.txt"))
+    );
+}
