@@ -9,6 +9,19 @@ use flamewm_settings_core::xdg_startup::startup_delay;
 /// Visible rows on the Startup page; `ui/settings.html` declares this many slots.
 pub const SLOTS: usize = 8;
 
+/// Note for entries past the last slot; `None` when all `total` entries have a row.
+pub fn overflow_note(total: usize) -> Option<String> {
+    match total.saturating_sub(SLOTS) {
+        0 => None,
+        1 => Some(format!(
+            "1 more startup entry is configured but not listed here: the page shows the first {SLOTS}."
+        )),
+        more => Some(format!(
+            "{more} more startup entries are configured but not listed here: the page shows the first {SLOTS}."
+        )),
+    }
+}
+
 /// Display name from `Name=`, falling back to the desktop ID without its suffix.
 pub fn display_name(entry: &StartupEntry) -> String {
     value(&entry.text, "Desktop Entry", "Name")
@@ -178,6 +191,17 @@ mod tests {
         assert_eq!(next_delay(60), 0, "the largest preset wraps to none");
         assert_eq!(delay_label(0), "No delay");
         assert_eq!(delay_label(15), "15 s delay");
+    }
+
+    #[test]
+    fn overflow_note_counts_only_the_entries_past_the_last_slot() {
+        assert_eq!(overflow_note(0), None);
+        assert_eq!(overflow_note(SLOTS), None, "every entry fits");
+        let one = overflow_note(SLOTS + 1).unwrap();
+        assert!(one.starts_with("1 more startup entry is"), "{one}");
+        let three = overflow_note(SLOTS + 3).unwrap();
+        assert!(three.starts_with("3 more startup entries are"), "{three}");
+        assert!(three.contains("first 8"), "{three}");
     }
 
     #[test]

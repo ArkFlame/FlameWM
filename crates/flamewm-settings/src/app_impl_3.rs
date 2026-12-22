@@ -75,6 +75,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 )?;
             }
         }
+        let overflow = crate::startup_page::overflow_note(entries.len());
+        document.visible("startup-overflow", overflow.is_some())?;
+        document.text("startup-overflow-note", overflow.unwrap_or_default())?;
         self.sync_startup_extras(document, &view.candidates)
     }
 
