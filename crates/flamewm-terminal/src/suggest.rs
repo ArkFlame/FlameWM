@@ -24,6 +24,12 @@ const MAX_COMMAND_BYTES: usize = 4096;
 const SEED_CAP_BYTES: u64 = 2 << 20;
 /// The store is rewritten with aggregated counts once it grows past this.
 const COMPACT_BYTES: u64 = 1 << 20;
+/// Largest part of the store read into memory at once. The writer keeps the live store near
+/// `COMPACT_BYTES`; anything above this budget is read from its newest bytes only.
+const MAX_STORE_BYTES: u64 = 4 * COMPACT_BYTES;
+/// One incremental `sync` read: at least the normal compacted store, so a healthy store still loads
+/// in one pass, while a pathological unread tail never allocates more than this.
+const SYNC_READ_BYTES: u64 = COMPACT_BYTES;
 const HEAD_BYTES: usize = 64;
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
 /// Commands containing these (lowercase) are never stored.
@@ -407,21 +413,99 @@ fn append(path: &Path, line: &str) -> io::Result<u64> {
     Err(io::Error::other("terminal history file kept changing"))
 }
 
-/// Rewrites the store with aggregated counts while holding its lock, so no append is lost.
+/// Reads at most the newest `budget` bytes of `file`, given the file length `len`. When the start is
+/// cut, the partial first line is dropped, so the caller only sees whole store lines.
+fn read_tail(file: &mut File, len: u64, budget: u64) -> io::Result<Vec<u8>> {
+    let start = len.saturating_sub(budget);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(file).take(budget).read_to_end(&mut bytes)?;
+    if start > 0 {
+        let cut = bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |at| at + 1);
+        let tail = bytes.split_off(cut);
+        bytes = tail;
+    }
+    Ok(bytes)
+}
+
+/// Keeps the current store bytes as a `.corrupt-<epoch>` sibling using a hard link, so `path` still
+/// exists until the caller's atomic replace. A rename here would let a concurrent append create a
+/// second store that the replace would then clobber. Returns the copy when one was made.
+fn preserve_oversized(path: &Path) -> Option<PathBuf> {
+    let epoch = flamewm_api::safe_config::now_epoch_secs();
+    for attempt in 0..=u16::MAX {
+        let candidate = flamewm_api::safe_config::corrupt_name(path, epoch, attempt)?;
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match fs::hard_link(path, &candidate) {
+            Ok(()) => return Some(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// One stderr notice per process when an oversized store keeps only its newest entries. The full
+/// original is named when it could be preserved.
+fn report_cut(path: &Path, len: u64, preserved: Option<&Path>) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    match preserved {
+        Some(copy) => eprintln!(
+            "terminal history: {} is {len} bytes; keeping the newest {MAX_STORE_BYTES} bytes, full file preserved at {}",
+            path.display(),
+            copy.display()
+        ),
+        None => eprintln!(
+            "terminal history: {} is {len} bytes; keeping the newest {MAX_STORE_BYTES} bytes",
+            path.display()
+        ),
+    }
+}
+
+/// Rewrites the store with aggregated counts while holding its lock, so no append is lost. Only the
+/// newest `MAX_STORE_BYTES` are read; an oversized store keeps those entries and the older bytes are
+/// preserved beside it instead of being lost silently.
 fn compact(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     flock(file.as_fd(), FlockOperation::LockExclusive)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let len = file.metadata()?.len();
+    let bytes = read_tail(&mut file, len, MAX_STORE_BYTES)?;
     let body = compact_lines(&String::from_utf8_lossy(&bytes));
-    flamewm_api::safe_config::atomic_write_text(path, &body)
+    // Link the old bytes aside before the replace, while `path` still names the original inode.
+    let preserved = if len > MAX_STORE_BYTES {
+        preserve_oversized(path)
+    } else {
+        None
+    };
+    let result = flamewm_api::safe_config::atomic_write_text(path, &body);
+    if len > MAX_STORE_BYTES {
+        report_cut(path, len, preserved.as_deref());
+    }
+    result
 }
 
 /// Rewrites the store without lines that the filter now rejects (entries stored before a rule existed, or by
-/// another program). Nothing is rewritten when every line passes.
+/// another program), and bounds an oversized store to its newest entries. Nothing is rewritten when every line
+/// passes and the store is within `MAX_STORE_BYTES`.
 fn purge_filtered(path: &Path) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_STORE_BYTES {
+        // Compaction reads only the newest budget and preserves the rest beside the store.
+        drop(file);
+        return compact(path);
+    }
+    let bytes = read_tail(&mut file, len, MAX_STORE_BYTES)?;
+    drop(file);
     // Borrow the lossy decode: a valid store is not copied again just to be scanned.
-    let bytes = fs::read(path)?;
     let text = String::from_utf8_lossy(&bytes);
     let stored_secret = text.lines().any(|line| {
         line.split_once('\t').is_some_and(|(count, escaped)| {
@@ -625,11 +709,19 @@ impl History {
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = std::mem::take(&mut self.read_buf);
-        file.read_to_end(&mut bytes)?;
+        Read::by_ref(&mut file)
+            .take(SYNC_READ_BYTES)
+            .read_to_end(&mut bytes)?;
         if self.head.is_empty() {
             self.head = bytes[..bytes.len().min(HEAD_BYTES)].to_vec();
         }
         let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            // A full chunk without a newline is a malformed over-long line (well past
+            // `MAX_COMMAND_BYTES`): skip it so a refresh always makes progress. A shorter read is a
+            // partial last line and waits for its newline.
+            if bytes.len() as u64 == SYNC_READ_BYTES {
+                self.offset += bytes.len() as u64;
+            }
             bytes.clear();
             self.read_buf = bytes;
             return Ok(());
@@ -1119,6 +1211,67 @@ mod tests {
         assert_eq!(history.uses("ls"), Some(2));
         assert_eq!(history.uses("export TOKEN=abc"), None);
         assert_eq!(fs::read_to_string(&path).unwrap(), "2\tls\n3\tgit status\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_store_keeps_newest_entries_and_preserves_the_whole_file() {
+        let dir = tmp_dir("oversized-store");
+        let path = dir.join("terminal-history");
+        let filler_lines = MAX_STORE_BYTES as usize / 9 + 10_000;
+        let filler = "1\tfiller\n".repeat(filler_lines);
+        let body = format!("1\toldest\n{filler}5\tnewest\n");
+        fs::write(&path, &body).unwrap();
+
+        let history = History::open(Some(path.clone()), &[]);
+        assert_eq!(history.uses("newest"), Some(5), "newest entry is kept");
+        let kept = history.uses("filler").expect("filler kept");
+        assert!(
+            kept > 0 && kept < filler_lines as u64,
+            "kept {kept} of {filler_lines} uses: newest budget only"
+        );
+        assert_eq!(history.uses("oldest"), None, "bytes past the budget are not read");
+        assert!(
+            fs::metadata(&path).unwrap().len() < body.len() as u64,
+            "the live store is bounded"
+        );
+
+        let copy = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+            .expect("original preserved beside the store");
+        assert_eq!(
+            fs::metadata(copy.path()).unwrap().len(),
+            body.len() as u64,
+            "the full original bytes are preserved"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_reads_a_large_tail_in_bounded_chunks() {
+        let dir = tmp_dir("sync-chunks");
+        let path = dir.join("terminal-history");
+        let lines: usize = 200_000;
+        let body = "1\tmake\n".repeat(lines);
+        let len = body.len() as u64;
+        assert!(
+            len > SYNC_READ_BYTES,
+            "the test needs an unread tail larger than one chunk"
+        );
+        fs::write(&path, body).unwrap();
+
+        let mut history = History::open(Some(path.clone()), &[]);
+        let first = history.uses("make").expect("first chunk loaded");
+        assert!(
+            first > 0 && first < lines as u64,
+            "one sync must not read the whole tail: got {first}"
+        );
+        for _ in 0..(len / SYNC_READ_BYTES + 2) {
+            history.sync().unwrap();
+        }
+        assert_eq!(history.uses("make"), Some(lines as u64));
         fs::remove_dir_all(dir).unwrap();
     }
 

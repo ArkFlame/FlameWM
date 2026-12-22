@@ -26,6 +26,9 @@ pub const ARK_METHOD: &str = "extractSelectedFilesTo";
 /// Hard limit for one extraction call.
 pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE_CHARS: usize = 512;
+/// Bound on the bytes read from either child pipe. Output past this is drained and discarded, so a
+/// chatty child neither grows memory without limit nor blocks on a full pipe.
+const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 /// Longest a cancellable wait sleeps before re-checking the token. The child's pidfd wakes the
 /// wait immediately on exit, so this only bounds cancel latency and costs at most 20 wakeups/s.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
@@ -115,6 +118,18 @@ pub fn gdbus_args(service: &str, path: &str, dest: &Path) -> Result<Vec<String>,
     ])
 }
 
+/// Reads at most `MAX_MESSAGE_BYTES` from `pipe` into a lossy string, then drains and discards the
+/// rest so the child is never blocked on a full pipe. The child's output need not be UTF-8.
+fn read_bounded(pipe: impl Read) -> String {
+    let mut text = Vec::new();
+    let mut limited = pipe.take(MAX_MESSAGE_BYTES as u64);
+    let _ = limited.read_to_end(&mut text);
+    // Keep reading past the cap: a child blocked in `write` would otherwise never exit.
+    let mut rest = limited.into_inner();
+    let _ = std::io::copy(&mut rest, &mut std::io::sink());
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// Runs `program args`, kills it after `timeout` or when `cancel` is set, and
 /// returns `(success, stderr-or-stdout)`. A cancelled child is reaped before
 /// returning, so no process outlives the job.
@@ -145,24 +160,16 @@ pub fn run_with_timeout(
     // waited for the exit, and the timeout had to kill a call that had succeeded.
     // A refused drain thread must not panic the extraction worker: the pipe closes instead and
     // the child sees EPIPE, which the outcome already reports as a failed extraction.
-    let mut out_reader = child.stdout.take().and_then(|mut pipe| {
+    let mut out_reader = child.stdout.take().and_then(|pipe| {
         thread::Builder::new()
             .name("flamewm-explorer-ark-out".into())
-            .spawn(move || {
-                let mut text = String::new();
-                let _ = pipe.read_to_string(&mut text);
-                text
-            })
+            .spawn(move || read_bounded(pipe))
             .ok()
     });
-    let mut err_reader = child.stderr.take().and_then(|mut pipe| {
+    let mut err_reader = child.stderr.take().and_then(|pipe| {
         thread::Builder::new()
             .name("flamewm-explorer-ark-err".into())
-            .spawn(move || {
-                let mut text = String::new();
-                let _ = pipe.read_to_string(&mut text);
-                text
-            })
+            .spawn(move || read_bounded(pipe))
             .ok()
     });
     let deadline = Instant::now() + timeout;
@@ -513,6 +520,39 @@ mod tests {
             &CancellationToken::new(),
         );
         assert_eq!(failed, Ok((false, "nope".into())));
+    }
+
+    #[test]
+    fn bounded_reader_keeps_the_cap_and_drains_the_pipe() {
+        let mut pipe = std::io::Cursor::new(vec![b'x'; MAX_MESSAGE_BYTES * 4]);
+        let text = read_bounded(&mut pipe);
+        assert_eq!(text.len(), MAX_MESSAGE_BYTES, "only the cap is kept");
+        assert_eq!(
+            pipe.position(),
+            (MAX_MESSAGE_BYTES * 4) as u64,
+            "the rest was drained, not left to fill the pipe"
+        );
+    }
+
+    #[test]
+    fn large_child_output_is_capped_without_deadlock() {
+        // More than one pipe buffer (64 KiB): the reader must drain past the cap so the child exits.
+        let script =
+            "i=0; while [ $i -lt 4000 ]; do echo xxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done";
+        let started = Instant::now();
+        let result = run_with_timeout(
+            "sh",
+            &["-c".into(), script.into()],
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        );
+        let (ok, message) = result.expect("run");
+        assert!(ok);
+        assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "draining past the cap must not reach the timeout"
+        );
     }
 
     #[test]
