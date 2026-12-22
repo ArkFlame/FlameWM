@@ -686,6 +686,18 @@ mod tests {
     }
 
     #[test]
+    fn release_ends_session_only_for_the_button_that_began_it() {
+        // Right-drag resize: the right release ends it, a left release does not.
+        assert!(release_routes_to_session(true, 3, 3));
+        assert!(!release_routes_to_session(true, 3, 1));
+        // Left-button move: a right-click release must not end it.
+        assert!(!release_routes_to_session(true, 1, 3));
+        // No session: only the primary button routes.
+        assert!(release_routes_to_session(false, 3, 1));
+        assert!(!release_routes_to_session(false, 3, 3));
+    }
+
+    #[test]
     fn one_pointer_hit_drives_both_trace_region_and_hover() {
         let hit = FrameEventTarget {
             client: 7,
