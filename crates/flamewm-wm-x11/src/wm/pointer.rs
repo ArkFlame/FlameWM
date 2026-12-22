@@ -17,6 +17,21 @@ pub(super) fn edge_tick_needs_query(drained_events: usize, edge_active: bool) ->
     drained_events > 0 || !edge_active
 }
 
+/// Whether a button release is routed into the pointer state machine. With a session running,
+/// only the button that began it ends it: a right-click during a left-button move, or a left
+/// release during a right-drag resize, must not. Without a session only the primary button counts.
+pub(super) fn release_routes_to_session(
+    session_active: bool,
+    session_button: u8,
+    released: u8,
+) -> bool {
+    if session_active {
+        released == session_button
+    } else {
+        released == BUTTON_PRIMARY
+    }
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_enter(&mut self, event: EnterNotifyEvent) -> Result<(), ReplyError> {
         let source = resolve_frame_event_source(&self.registry, event.event, event.child);
@@ -90,6 +105,7 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         self.edge_drag = None;
+        self.session_button = BUTTON_PRIMARY;
         // Same event window as `target` above; the registry walk resolved it once already.
         let source = target;
         let Some(client_id) = self.client_for(source) else {
@@ -174,7 +190,7 @@ impl<C: Connection> Wm<'_, C> {
             // Consume the frozen press as the Meta-move path does, then reuse the
             // edge-handle resize reducer; the handles are mapped for client-drawn frames too.
             self.conn.allow_events(Allow::ASYNC_POINTER, event.time)?;
-            self.begin_client_moveresize(client, pointer, direction)?;
+            self.begin_client_moveresize(client, pointer, direction, event.detail)?;
             return Ok(());
         }
         if drag_modifier::is_meta_move_press(
@@ -189,6 +205,7 @@ impl<C: Connection> Wm<'_, C> {
             // leave the pointer frozen. Then use the exact same move
             // controller and pointer capture as title dragging.
             self.conn.allow_events(Allow::ASYNC_POINTER, event.time)?;
+            self.session_button = event.detail;
             self.focus(client)?;
             let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
             self.reduce_and_execute(
@@ -216,12 +233,13 @@ impl<C: Connection> Wm<'_, C> {
         &mut self,
         event: ButtonReleaseEvent,
     ) -> Result<(), ReplyError> {
-        if event.detail != BUTTON_PRIMARY {
+        let session = self.session_client();
+        if !release_routes_to_session(session.is_some(), self.session_button, event.detail) {
             return Ok(());
         }
         // Route release through controller reduce(); control clicks execute here.
         let source = resolve_frame_event_source(&self.registry, event.event, event.child);
-        let Some(client_id) = self.session_client().or_else(|| self.client_for(source)) else {
+        let Some(client_id) = session.or_else(|| self.client_for(source)) else {
             return Ok(());
         };
         // Snapshot the release origin BEFORE the reducer runs: the release
@@ -700,5 +718,33 @@ mod edge_tick_tests {
     fn no_held_sample_always_queries() {
         assert!(edge_tick_needs_query(0, false));
         assert!(edge_tick_needs_query(3, false));
+    }
+}
+
+#[cfg(test)]
+mod release_routing_tests {
+    use super::release_routes_to_session;
+
+    #[test]
+    fn without_session_only_primary_release_is_routed() {
+        assert!(release_routes_to_session(false, 1, 1));
+        assert!(!release_routes_to_session(false, 1, 3));
+        assert!(!release_routes_to_session(false, 3, 3));
+    }
+
+    #[test]
+    fn right_drag_resize_ends_on_right_release() {
+        assert!(release_routes_to_session(true, 3, 3));
+    }
+
+    #[test]
+    fn right_drag_resize_ignores_left_release() {
+        assert!(!release_routes_to_session(true, 3, 1));
+    }
+
+    #[test]
+    fn right_click_during_left_move_does_not_end_it() {
+        assert!(!release_routes_to_session(true, 1, 3));
+        assert!(release_routes_to_session(true, 1, 1));
     }
 }

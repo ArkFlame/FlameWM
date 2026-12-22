@@ -447,6 +447,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             super_tap: SuperTap::default(),
             pointer_ingress_probe: PointerIngressProbe::default(),
             resize_probe: None,
+            session_button: BUTTON_PRIMARY,
             edge_drag: None,
             hot_corner: super::hot_corner::HotCornerState::new(),
             shake_locate: super::shake_locate::ShakeState::new(),

@@ -625,6 +625,8 @@ pub(crate) struct Wm<'a, C: Connection> {
     super_tap: SuperTap,
     pointer_ingress_probe: PointerIngressProbe,
     resize_probe: Option<ResizeProbe>,
+    /// Button whose press began the active interaction session. Only its release ends the session.
+    session_button: Button,
     edge_drag: Option<EdgeDragPending>,
     hot_corner: hot_corner::HotCornerState,
     /// shake-to-locate enlarge/restore state; no timer unless the cursor is enlarged.

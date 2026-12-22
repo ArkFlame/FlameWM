@@ -1375,8 +1375,8 @@ impl<C: Connection> Wm<'_, C> {
             && self.clients.contains_key(&event.window)
         {
             let pointer = RootPoint::new(data[0] as i32, data[1] as i32);
-            if self.pointer_button_held()? {
-                self.begin_client_moveresize(event.window, pointer, data[2])?;
+            if let Some(button) = self.held_pointer_button()? {
+                self.begin_client_moveresize(event.window, pointer, data[2], button)?;
             }
         } else if event.type_ == self.atoms.net_moveresize_window
             && self.clients.contains_key(&event.window)

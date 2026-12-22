@@ -2170,8 +2170,9 @@ fn toplevel_facts(surface: &ToplevelSurface) -> ToplevelFacts {
 impl State {
     /// Whether `serial` may start a client move or resize on `toplevel`: the newest forwarded press
     /// must have carried this serial, focused this surface or a subsurface of it, and neither the
-    /// session lock nor the window state may forbid the grab.
-    fn client_grab_allowed(&self, toplevel: &WlSurface, serial: Serial) -> bool {
+    /// session lock nor the window state may forbid the grab. Shared by the xdg and XWayland
+    /// requests.
+    pub(crate) fn client_grab_allowed(&self, toplevel: &WlSurface, serial: Serial) -> bool {
         let press = crate::input::pointer::last_press();
         let same_tree = press
             .as_ref()

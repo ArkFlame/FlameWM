@@ -1439,6 +1439,18 @@ impl State {
                 .any(|entry| entry.surface.wl_surface().as_ref() == Some(surface))
     }
 
+    /// The xdg move/resize gate for an X11 window. `_NET_WM_MOVERESIZE` cites no serial, so the
+    /// request implicitly cites the newest forwarded press: that press must have landed on this
+    /// window's surface tree, a button must still be held, and the window state must allow a grab.
+    fn x11_client_grab_allowed(&self, window: &X11Surface) -> bool {
+        let (Some(surface), Some((serial, _))) =
+            (window.wl_surface(), crate::input::pointer::last_press())
+        else {
+            return false;
+        };
+        self.client_grab_allowed(&surface, serial)
+    }
+
     pub fn x11_id(&self, window: &X11Surface) -> Option<WindowId> {
         if let Some(props) = self.props.as_ref() {
             let indexed = indexed_managed_id(&props.managed_ids.borrow(), window);
@@ -2563,8 +2575,7 @@ impl XwmHandler for State {
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
-        // Same gate as the xdg request: only a press already forwarded to the client and still held.
-        if !crate::input::pointer::client_button_held() {
+        if !self.x11_client_grab_allowed(&window) {
             return;
         }
         let Some(id) = self.x11_id(&window) else {
@@ -2583,7 +2594,7 @@ impl XwmHandler for State {
     }
 
     fn resize_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32, edge: ResizeEdge) {
-        if !crate::input::pointer::client_button_held() {
+        if !self.x11_client_grab_allowed(&window) {
             return;
         }
         let Some(id) = self.x11_id(&window) else {

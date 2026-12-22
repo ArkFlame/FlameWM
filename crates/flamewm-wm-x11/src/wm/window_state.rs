@@ -309,31 +309,35 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// Whether a core pointer button is physically down. A client's `_NET_WM_MOVERESIZE` is honoured
-    /// only then: the grab it starts ends on a release, so a request with no button down would own
-    /// the pointer until the next click. A real press (the modifier drag) needs no such check.
-    pub(super) fn pointer_button_held(&self) -> Result<bool, ReplyError> {
+    /// The lowest-numbered core pointer button that is physically down, if any. A client's
+    /// `_NET_WM_MOVERESIZE` is honoured only then: the grab it starts ends on that button's release,
+    /// so a request with no button down would own the pointer until the next click. A real press
+    /// (the modifier drag) needs no such check.
+    pub(super) fn held_pointer_button(&self) -> Result<Option<u8>, ReplyError> {
         let held = self.conn.query_pointer(self.screen().root)?.reply()?.mask;
         Ok([
-            KeyButMask::BUTTON1,
-            KeyButMask::BUTTON2,
-            KeyButMask::BUTTON3,
-            KeyButMask::BUTTON4,
-            KeyButMask::BUTTON5,
+            (KeyButMask::BUTTON1, 1),
+            (KeyButMask::BUTTON2, 2),
+            (KeyButMask::BUTTON3, 3),
+            (KeyButMask::BUTTON4, 4),
+            (KeyButMask::BUTTON5, 5),
         ]
-        .iter()
-        .any(|button| held.contains(*button)))
+        .into_iter()
+        .find(|(mask, _)| held.contains(*mask))
+        .map(|(_, button)| button))
     }
 
     /// `_NET_WM_MOVERESIZE` from the client's own header bar or edges.
     /// Directions 0-7 are the edges/corners, 8 is move; keyboard (9-10) and
     /// cancel (11) are not honoured. Starts the same frame reducer press that
     /// a real button press would, so the existing pointer grab drives it.
+    /// `button` is the held button that the session ends on.
     pub(super) fn begin_client_moveresize(
         &mut self,
         client: Window,
         pointer: RootPoint,
         direction: u32,
+        button: u8,
     ) -> Result<(), ReplyError> {
         const MOVERESIZE_MOVE: u32 = 8;
         let want = match direction {
@@ -358,6 +362,7 @@ impl<C: Connection> Wm<'_, C> {
         }) else {
             return Ok(());
         };
+        self.session_button = button;
         self.focus(client)?;
         self.reduce_and_execute(client, FrameEvent::Press { source, pointer })
     }
