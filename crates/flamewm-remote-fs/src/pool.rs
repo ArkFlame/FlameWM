@@ -5,7 +5,7 @@ use crate::Error;
 use crate::cancel::Cancel;
 use crate::transport::ConnKey;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Transport operations the pool needs. Implemented by `SshConnector`; tests use fakes.
@@ -148,15 +148,17 @@ impl<C: Connector> Pool<C> {
 
     /// Marks the slot for `key` busy until the returned guard drops. Call right after
     /// [`Self::ensure_cancelled`], before the transfer starts.
-    #[must_use]
     pub fn hold(&self, key: &ConnKey) -> Lease<'_, C> {
-        let mut counted = false;
-        if let Ok(mut slots) = self.slots.lock() {
-            if let Some(slot) = slots.get_mut(key) {
+        // A poisoned lock still gets its counter touched, so the slot is never left busy forever.
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let counted = match slots.get_mut(key) {
+            Some(slot) => {
                 slot.busy += 1;
-                counted = true;
+                true
             }
-        }
+            None => false,
+        };
+        drop(slots);
         Lease {
             pool: self,
             key: key.clone(),
@@ -207,11 +209,10 @@ impl<C: Connector> Drop for Lease<'_, C> {
         if !self.counted {
             return;
         }
-        if let Ok(mut slots) = self.pool.slots.lock() {
-            if let Some(slot) = slots.get_mut(&self.key) {
-                slot.busy = slot.busy.saturating_sub(1);
-                slot.used = Instant::now();
-            }
+        let mut slots = self.pool.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(&self.key) {
+            slot.busy = slot.busy.saturating_sub(1);
+            slot.used = Instant::now();
         }
     }
 }
