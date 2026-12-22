@@ -1356,3 +1356,31 @@ fn output_that_writes_and_scrolls_rebuilds_only_the_exposed_and_edited_rows() {
         "a write+scroll batch rebuilt {rebuilt} of {rows} rows"
     );
 }
+
+#[test]
+fn child_erasing_scrollback_resets_a_scrolled_view_offset() {
+    let mut app = test_app();
+    app.open_tab(cat()).expect("tab");
+    let id = app.tabs[0].focused;
+    let rows = app.frame().len();
+    let filler: Vec<u8> = (0..rows + 50)
+        .flat_map(|index| format!("row {index}\r\n").into_bytes())
+        .collect();
+    app.session_event(SessionEvent::Output { id, bytes: filler });
+    app.frame();
+    app.pane_mut(id).expect("pane").view_offset = 20;
+    // ED 3: the child erases the saved lines while the user is scrolled into them.
+    app.session_event(SessionEvent::Output {
+        id,
+        bytes: b"\x1b[3J".to_vec(),
+    });
+    app.frame();
+    assert_eq!(app.pane(id).expect("pane").view_offset, 0);
+    // Output that refills the scrollback must not bring the stale offset back into view.
+    let refill: Vec<u8> = (0..40)
+        .flat_map(|index| format!("again {index}\r\n").into_bytes())
+        .collect();
+    app.session_event(SessionEvent::Output { id, bytes: refill });
+    app.frame();
+    assert_eq!(app.pane(id).expect("pane").view_offset, 0);
+}

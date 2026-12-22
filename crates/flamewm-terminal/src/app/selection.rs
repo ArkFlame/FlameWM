@@ -90,6 +90,8 @@ fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
 impl super::Pane {
     /// Clears the selection and drag anchor when the capped scrollback dropped lines since the last check. Dropped
     /// lines renumber every absolute index the selection holds, so the span would otherwise point at other text.
+    /// An erase of the saved lines (ED 3 from the child) also ends the view's offset: it would otherwise reappear
+    /// as soon as new output refilled the scrollback that the offset points into.
     pub(super) fn sync_selection_with_scrollback(&mut self) {
         let drops = self.session.screen.scrollback_drops();
         if drops == self.selection_drops {
@@ -98,6 +100,7 @@ impl super::Pane {
         self.selection_drops = drops;
         self.selection = None;
         self.drag_anchor = None;
+        self.view_offset = self.view_offset.min(self.session.screen.scrollback_len());
     }
 }
 
