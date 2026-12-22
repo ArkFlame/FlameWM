@@ -37,7 +37,8 @@ class Pass27Contracts(unittest.TestCase):
         self.assertIn('host.panels_revision() != panels_revision_before', wm_runtime[refresh:])
     def test_portal_config_is_packaged(self):
         portal = source('packaging/xdg-desktop-portal/flamewm-portals.conf')
-        self.assertIn('OpenURI=kde;gtk', portal)
+        self.assertIn('org.freedesktop.impl.portal.AppChooser=kde;gtk;', portal)
+        self.assertNotIn('org.freedesktop.impl.portal.OpenURI=', portal)
         self.assertIn('FileChooser=kde;gtk', portal)
         self.assertIn('flamewm-portals.conf', source('scripts/package'))
     def test_meta_left_button_reuses_titlebar_reducer_and_capture(self):

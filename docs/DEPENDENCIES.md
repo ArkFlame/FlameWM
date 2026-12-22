@@ -102,7 +102,7 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | udisks2 | udisks2 | Suggests | udisksctl mount of removable drives (Explorer) | Mount disabled |
 | policykit-1-gnome | polkit-gnome | Suggests | Polkit authentication agent fallback | Privileged actions have no prompt agent |
 | polkit-kde-agent-1 | polkit-kde-agent | Suggests | Preferred polkit authentication agent | Privileged actions have no prompt agent |
-| xdg-desktop-portal-kde | xdg-desktop-portal-kde | Suggests | Preferred OpenURI and FileChooser backend | GTK backend is used |
+| xdg-desktop-portal-kde | xdg-desktop-portal-kde | Suggests | Preferred AppChooser and FileChooser backend | GTK backend is used |
 | libxkbcommon-x11-0 | libxkbcommon-x11 | Suggests | Nested X11 keyboard support in flamewm-wayland (dlopen) | Nested X11 backend keyboard fails |
 | fonts-ibm-plex | ttf-ibm-plex | Suggests | Default interface font | Falls back to Noto Sans or DejaVu Sans |
 
