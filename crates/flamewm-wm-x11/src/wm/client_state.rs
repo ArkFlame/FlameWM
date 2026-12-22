@@ -533,7 +533,7 @@ impl<C: Connection> Wm<'_, C> {
         Ok(reply
             .value32()
             .and_then(|mut values| values.next())
-            .filter(|window| *window != 0))
+            .and_then(|window| specific_transient_parent(window, self.screen().root)))
     }
 
     pub(super) fn client_for(&self, window: Window) -> Option<Window> {
@@ -592,6 +592,27 @@ pub(super) fn title_bytes_or_fallback<E>(
 /// Pure: window title text from raw property bytes (lossy UTF-8, NUL padding removed).
 pub(super) fn title_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_matches('\0').to_owned()
+}
+
+/// Pure: the parent a `WM_TRANSIENT_FOR` value names. `0` and the root window name no parent: ICCCM
+/// 4.1.2.6 reads the root as a group transient, so such a window places and takes rules like any
+/// top-level window. `KWin` keeps the root as a group transient too
+/// (`.vendor/kwin-master/src/x11window.cpp`, `verifyTransientFor`); `placement.cpp` places an X11
+/// window by its type and policy, not by that group state.
+pub(super) fn specific_transient_parent(window: Window, root: Window) -> Option<Window> {
+    (window != 0 && window != root).then_some(window)
+}
+
+#[cfg(test)]
+mod transient_parent_tests {
+    use super::specific_transient_parent;
+
+    #[test]
+    fn zero_and_root_name_no_parent() {
+        assert_eq!(specific_transient_parent(0, 1), None);
+        assert_eq!(specific_transient_parent(1, 1), None);
+        assert_eq!(specific_transient_parent(42, 1), Some(42));
+    }
 }
 
 #[cfg(test)]
