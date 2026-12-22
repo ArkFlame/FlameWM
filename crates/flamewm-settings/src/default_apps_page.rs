@@ -10,6 +10,8 @@
 //! [`cycle`] is the legacy opaque action still used by the current callers; it is kept until the
 //! page is wired to the explicit selector.
 use flamewm_settings_core::xdg_applications::{ApplicationSettings, InstalledHandler};
+use std::collections::BTreeMap;
+use std::io;
 
 /// One Default Applications row: its label and the MIME types it governs, primary first.
 pub struct Group {
@@ -72,12 +74,19 @@ fn label_for(handlers: &[InstalledHandler], id: Option<&str>) -> String {
 /// already opened, so the pages share one environment read. A failed read leaves every row at
 /// "Unavailable".
 pub fn labels_with(settings: &ApplicationSettings) -> Vec<String> {
-    let unavailable = || vec!["Unavailable".to_owned(); GROUPS.len()];
-    let Ok(index) = settings.handler_index() else {
-        return unavailable();
-    };
     let primaries: Vec<&str> = GROUPS.iter().map(|group| group.mimes[0]).collect();
-    let defaults = settings.default_map(&primaries).unwrap_or_default();
+    labels_from(settings.handler_index(), settings.default_map(&primaries))
+}
+
+/// Combine the two reads behind [`labels_with`]. Either failing marks every row "Unavailable",
+/// never "Not set", so a read error is not mistaken for an absent default.
+fn labels_from(
+    index: io::Result<BTreeMap<String, Vec<InstalledHandler>>>,
+    defaults: io::Result<BTreeMap<String, String>>,
+) -> Vec<String> {
+    let (Ok(index), Ok(defaults)) = (index, defaults) else {
+        return vec!["Unavailable".to_owned(); GROUPS.len()];
+    };
     GROUPS
         .iter()
         .map(|group| {
@@ -412,6 +421,18 @@ mod tests {
         assert!(!settings.config_dirs[0].join("mimeapps.list").exists());
         assert_eq!(current_label_with(&settings, mail).unwrap(), "Not set");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_defaults_read_is_unavailable_not_not_set() {
+        let unavailable = vec!["Unavailable".to_owned(); GROUPS.len()];
+        let not_set = vec!["Not set".to_owned(); GROUPS.len()];
+        assert_eq!(labels_from(Ok(BTreeMap::new()), Ok(BTreeMap::new())), not_set);
+        assert_eq!(labels_from(Err(io::Error::other("index")), Ok(BTreeMap::new())), unavailable);
+        assert_eq!(
+            labels_from(Ok(BTreeMap::new()), Err(io::Error::other("defaults"))),
+            unavailable
+        );
     }
 
     #[test]
