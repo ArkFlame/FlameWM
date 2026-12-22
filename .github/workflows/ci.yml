@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR supersedes the run still in flight; pushes to main always finish.
+# A newer push to a PR supersedes the run still in flight. Pushes to main are keyed by SHA: a shared
+# group would let GitHub cancel a pending main run when a later push queues.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
