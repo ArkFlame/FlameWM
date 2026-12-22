@@ -1,8 +1,10 @@
 //! Event-driven, conservative observation of external resource policy owners.
 
+use std::time::{Duration, Instant};
+
 use dbus::arg::messageitem::MessageItem;
 use dbus::{Message, MessageType};
-use flamewm_dbus_reactor::BusPump;
+use flamewm_dbus_reactor::{BusKind, BusPump, MessageDisposition};
 
 use crate::power_profiles::{PROFILE_INTERFACE, PROFILE_PATH, PROFILE_SERVICES};
 
@@ -309,4 +311,82 @@ fn send_call(
         .collect();
     call.append_items(&items);
     pump.send(call).ok()
+}
+
+/// Re-probes every owner at this interval, because owner and hold changes are not subscribed.
+const PROBE_PERIOD: Duration = Duration::from_secs(2);
+
+/// Runner-thread owner of the session and system pumps that feed [`ResourceConflicts`].
+/// `BusPump` is confined to the thread that connects it, so it sits beside the runner rather than
+/// inside the `Send` facts source.
+pub struct ConflictFeed {
+    session: Option<BusPump>,
+    system: Option<BusPump>,
+    next_probe: Option<Instant>,
+}
+
+impl ConflictFeed {
+    /// Connects both buses once. An absent bus leaves its probes `Unknown`, which fails closed.
+    #[must_use]
+    pub fn connect() -> Self {
+        Self {
+            session: BusPump::connect(BusKind::Session).ok(),
+            system: BusPump::connect(BusKind::System).ok(),
+            next_probe: None,
+        }
+    }
+
+    /// Drains pending replies from both buses and re-probes every owner once per period.
+    pub fn turn(&mut self, conflicts: &mut ResourceConflicts, now: Instant) {
+        if self.next_probe.is_none_or(|at| now >= at) {
+            conflicts.refresh(ConflictBus::Session, self.session.as_ref());
+            conflicts.refresh(ConflictBus::System, self.system.as_ref());
+            self.next_probe = Some(now + PROBE_PERIOD);
+        }
+        drain(ConflictBus::Session, &mut self.session, conflicts);
+        drain(ConflictBus::System, &mut self.system, conflicts);
+    }
+}
+
+/// Feeds one bus's replies into the observations. A failed or disconnected pump is dropped and its
+/// probes return to `Unknown`, so a lost bus can only make the decision more conservative.
+fn drain(bus: ConflictBus, slot: &mut Option<BusPump>, conflicts: &mut ResourceConflicts) {
+    let Some(pump) = slot.as_ref() else {
+        return;
+    };
+    let outcome = pump.on_ready(|message| {
+        if conflicts.on_message(bus, pump, message) {
+            MessageDisposition::Handled
+        } else {
+            MessageDisposition::Unhandled
+        }
+    });
+    if outcome.is_err() || !pump.is_connected() {
+        *slot = None;
+        conflicts.refresh(bus, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_buses_leave_every_probe_unknown() {
+        let mut feed = ConflictFeed {
+            session: None,
+            system: None,
+            next_probe: None,
+        };
+        let mut conflicts = ResourceConflicts::default();
+        feed.turn(&mut conflicts, Instant::now());
+        assert_eq!(
+            conflicts.status(PropertyClass::Weight),
+            ConflictStatus::Yield(ConflictOwner::Feral, ConflictReason::Unknown)
+        );
+        assert_eq!(
+            conflicts.status(PropertyClass::PowerProfile),
+            ConflictStatus::Yield(ConflictOwner::PowerProfiles, ConflictReason::Unknown)
+        );
+    }
 }

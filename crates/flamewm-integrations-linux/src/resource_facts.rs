@@ -54,6 +54,11 @@ impl LinuxFactSource {
         }
     }
 
+    /// The conflict observations, written only by the runner-thread `ConflictFeed`.
+    pub fn conflicts_mut(&mut self) -> &mut ResourceConflicts {
+        &mut self.conflicts
+    }
+
     /// Inserts or replaces a tracked unit; returns false when the bound would be exceeded.
     pub fn track(&mut self, unit: TrackedUnit) -> bool {
         if let Some(slot) = self.tracked.iter_mut().find(|item| item.unit == unit.unit) {

@@ -40,6 +40,7 @@ use crate::resource_backend::{
     ResourceBackend, Ticket, UnitId as ScopeName, UnitProps,
 };
 use crate::resource_capabilities;
+use crate::resource_conflicts::ConflictFeed;
 use crate::resource_facts::{
     LinuxFactSource, TrackedUnit, cgroup_dir, isolated_member, read_usage,
 };
@@ -147,6 +148,7 @@ pub fn spawn(
             let runner = Runner {
                 backend: supervision.backend,
                 facts,
+                conflict_feed: ConflictFeed::connect(),
                 prefs,
                 authority: supervision.authority,
                 journal: supervision.journal,
@@ -374,6 +376,8 @@ struct QuotaLease {
 struct Runner {
     backend: Box<dyn ResourceBackend>,
     facts: LinuxFactSource,
+    /// Bus pumps that feed the conflict observations inside `facts`; drained every turn.
+    conflict_feed: ConflictFeed,
     prefs: Prefs,
     authority: Option<Authority>,
     /// Lease journal; present exactly when authority was minted.
@@ -431,6 +435,8 @@ impl Runner {
             let now_us = self.now_us();
             let wake = receiver.wait(self.wait_timeout(now_us));
             let completions = self.backend.poll(now_us / 1000);
+            self.conflict_feed
+                .turn(self.facts.conflicts_mut(), Instant::now());
             let mut queue = VecDeque::from(self.complete(completions));
 
             // Urgent messages carry no unit identity, so any of them, or an overflow of the
