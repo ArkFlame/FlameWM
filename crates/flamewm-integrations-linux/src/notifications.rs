@@ -912,14 +912,18 @@ fn notify(
             .filter(|path| path.len() <= 4096)
             .map(str::trim)
             .filter(|path| path.starts_with('/') || path.starts_with("file://"));
-        if coalesce_id.is_some() {
-            // An exact repeat keeps the icon already decoded for this toast, so a full worker queue
-            // or a slow decode does not blank it. The new decode replaces it when it finishes.
-            view.image = notifications
-                .get(&id)
-                .and_then(|active| active.view.image.clone());
-        }
-        let image_ticket = images.submit(id, sender, parsed.image, path);
+        // An exact repeat keeps the icon already decoded for this toast, and a decode still in
+        // flight, so a full worker queue or a slow decode does not blank it. A new decode replaces
+        // the pending one when it is submitted; otherwise the pending one still lands.
+        let (kept_image, kept_ticket) = coalesce_id
+            .and_then(|_| notifications.get(&id))
+            .map_or((None, None), |active| {
+                (active.view.image.clone(), active.image_ticket.clone())
+            });
+        view.image = kept_image;
+        let image_ticket = images
+            .submit(id, sender, parsed.image, path)
+            .or(kept_ticket);
         notifications.insert(
             id,
             Notification {
