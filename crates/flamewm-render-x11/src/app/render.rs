@@ -242,7 +242,7 @@ impl X11App {
             self.ensure_xft();
             let interaction = self.interaction;
             let patched = same_base
-                && super::xft::scoped_text_measure(self.xft.as_mut(), || {
+                && super::xft::scoped_text_measure(self.xft.as_mut(), scale, || {
                     self.layout
                         .as_mut()
                         .is_some_and(|layout| document.patch_layout(layout, interaction))
@@ -253,11 +253,11 @@ impl X11App {
                 // overwrites every field, so the result is exactly a fresh `compute`, and the
                 // patch path leaves the buffer untouched on refusal.
                 if let Some(layout) = self.layout.as_mut() {
-                    super::xft::scoped_text_measure(self.xft.as_mut(), || {
+                    super::xft::scoped_text_measure(self.xft.as_mut(), scale, || {
                         LayoutEngine::compute_with(document, width, height, interaction, layout)
                     });
                 } else {
-                    let layout = super::xft::scoped_text_measure(self.xft.as_mut(), || {
+                    let layout = super::xft::scoped_text_measure(self.xft.as_mut(), scale, || {
                         LayoutEngine::compute(document, width, height, interaction)
                     });
                     self.layout = Some(layout);
@@ -348,7 +348,7 @@ impl X11App {
             // Paint text widths (glyph runs and layout) come from the same Xft measure as layout.
             let interaction = self.interaction;
             let paint_nodes = &mut self.paint_nodes;
-            let fresh = super::xft::scoped_text_measure(self.xft.as_mut(), || {
+            let fresh = super::xft::scoped_text_measure(self.xft.as_mut(), scale, || {
                 super::scroll::build_scrolled_paint_cached(
                     document,
                     layout,

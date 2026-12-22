@@ -79,16 +79,29 @@ pub(super) fn normalize_weight(weight: u16) -> u16 {
 /// size and weight in the backend, so repeated prefixes during wrapping and relayout do not issue
 /// a second server round trip. The backend's measure epoch keys the render-core layout cache, so
 /// layouts persist across frames until the backend's fonts or scale change.
-pub(crate) fn scoped_text_measure<R>(xft: Option<&mut XftBackend>, f: impl FnOnce() -> R) -> R {
+///
+/// Paint opens Xft at the device size `round(size * scale)`, so widths are measured at that same
+/// size and divided by `scale`, keeping layout in logical units. `scale` also keys the epoch.
+pub(crate) fn scoped_text_measure<R>(
+    xft: Option<&mut XftBackend>,
+    scale: f32,
+    f: impl FnOnce() -> R,
+) -> R {
     match xft {
         None => f(),
         Some(backend) => {
-            let epoch = backend.measure_epoch();
+            let epoch =
+                (backend.measure_epoch() & 0xFFFF_FFFF) | (u64::from(scale.to_bits()) << 32);
             let cell = std::cell::RefCell::new(backend);
             let measure = |text: &str, size: f32, weight: u16| {
                 // SAFETY: the backend's display, fonts and draw surface live as long as the
                 // surface, and `f` runs strictly inside this scope.
-                unsafe { cell.borrow_mut().measure_text(size, weight, text).0 }
+                unsafe {
+                    cell.borrow_mut()
+                        .measure_text((size * scale).round(), weight, text)
+                        .0
+                        / scale
+                }
             };
             flamewm_render_core::text_layout::with_measure_epoch(epoch, &measure, f)
         }
