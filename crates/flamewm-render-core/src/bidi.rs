@@ -319,8 +319,11 @@ pub(crate) fn visual(text: &str) -> Visual<'_> {
     let start_edge = |logical: usize| visual_at[logical] + usize::from(levels[logical] % 2 == 1);
     let end_edge = |logical: usize| visual_at[logical] + usize::from(levels[logical] % 2 == 0);
     let caret: Vec<usize> = (0..=units.len())
-        .map(
-            |boundary| match (boundary.checked_sub(1), (boundary < units.len()).then_some(boundary)) {
+        .map(|boundary| {
+            match (
+                boundary.checked_sub(1),
+                (boundary < units.len()).then_some(boundary),
+            ) {
                 (Some(before), Some(after)) if levels[before] == levels[after] => {
                     visual_at[before].max(visual_at[after])
                 }
@@ -329,8 +332,8 @@ pub(crate) fn visual(text: &str) -> Visual<'_> {
                 (Some(before), None) => end_edge(before),
                 (None, Some(after)) => start_edge(after),
                 (None, None) => 0,
-            },
-        )
+            }
+        })
         .collect();
     let drawn: String = units.iter().map(|&logical| characters[logical]).collect();
     Visual {
