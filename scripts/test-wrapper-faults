@@ -17,6 +17,8 @@
 #   7. Unset DISPLAY makes chain_cause report +no_display on the session_preflight cause.
 #   8. Exit codes 127 and 126 map to binary_missing and binary_not_executable.
 #   9. Bad XDG_RUNTIME_DIR, a fatal log and a DEGRADED log append the matching cause suffixes.
+#  10. A missing NEEDED library hands off to safe mode and the wrapper ends with safe mode's status: a
+#      successful safe-mode run never returns to the caller to launch the broken binary.
 #
 # Usage: bash scripts/test-wrapper-faults
 # Exit: 0 when every case passes, 1 otherwise. Prints PASS/FAIL per case plus a SUMMARY line.
@@ -126,6 +128,20 @@ source "$MINIMAL" || exit 1
 source "$SAFE" || exit 1
 # shellcheck source=/dev/null
 source "$CAUSE" || exit 1
+
+# session_preflight_missing_libs is the non-chain entry: it must end the wrapper with the safe-mode status.
+PREFLIGHT_MISSING="$BASE/preflight-missing.inc"
+awk '
+    /^session_preflight_missing_libs\(\)/ { on=1 }
+    on { print }
+    on && /^}/ { exit }
+' "$WRAPPER" >"$PREFLIGHT_MISSING" || exit 1
+if ! grep -qF 'session_preflight_missing_libs()' "$PREFLIGHT_MISSING"; then
+    printf 'FAIL setup: could not extract session_preflight_missing_libs from %s\n' "$WRAPPER"
+    exit 1
+fi
+# shellcheck source=/dev/null
+source "$PREFLIGHT_MISSING" || exit 1
 
 # Shadow ldd: it prints the preset FAKE_LDD_OUT file regardless of the binary argument.
 cat >"$BIN/ldd" <<'EOF'
@@ -325,6 +341,32 @@ printf 'DEGRADED components detected\n' >"$LOG"
     chain_cause x11 1
 ) >"$BASE/case9c.out" 2>>"$BASE/case9.err"
 assert_case "DEGRADED session log appends +degraded_components" grep -aqF '+degraded_components' "$BASE/case9c.out"
+end_case
+
+# Case 10: an unresolved NEEDED library sends the non-chain path to safe mode. The wrapper must end with the
+# safe-mode status: a successful safe-mode run (0) must not return to the caller, which would then launch the
+# same binary that cannot load its libraries.
+start_case safe-fallback-ends-wrapper
+printf '%s\n' 'libfoo.so.1 => not found' >"$MISSING_OUT"
+export FAKE_LDD_OUT="$MISSING_OUT"
+rm -f "$LOG"
+(
+    run_safe_mode() { return 0; }
+    session_preflight_missing_libs "$BIN/fake-app"
+    : >"$BASE/launch-after-safe-zero"
+) >"$BASE/case10a.out" 2>"$BASE/case10.err"
+RC=$?
+assert_case "successful safe mode exits the wrapper with status 0" zero_rc
+assert_case "successful safe mode never reaches the session launch" no_marker "$BASE/launch-after-safe-zero"
+assert_case "missing_libs record names libfoo.so.1" record_names_lib "$LOG"
+(
+    run_safe_mode() { return 3; }
+    session_preflight_missing_libs "$BIN/fake-app"
+    : >"$BASE/launch-after-safe-three"
+) >"$BASE/case10b.out" 2>>"$BASE/case10.err"
+RC=$?
+assert_case "failed safe mode exits the wrapper with its status 3" test "$RC" -eq 3
+assert_case "failed safe mode never reaches the session launch" no_marker "$BASE/launch-after-safe-three"
 end_case
 
 printf 'SUMMARY cases=%s passed=%s failed=%s\n' \
