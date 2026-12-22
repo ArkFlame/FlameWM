@@ -66,6 +66,8 @@ use signal_hook::low_level::pipe;
 
 #[path = "flamewm-session/autostart.rs"]
 mod autostart;
+#[path = "flamewm-session/display_watch.rs"]
+mod display_watch;
 #[path = "flamewm-session/readiness.rs"]
 mod readiness;
 #[path = "flamewm-session/session_env.rs"]
@@ -552,6 +554,9 @@ fn execute() -> Result<(), String> {
             }
         }
         write_ready_marker();
+        // The desktop owns its own frames; the layout watcher only reacts to RandR and lid
+        // transitions with the saved layout, so the WM's panels and work areas follow it.
+        display_watch::spawn();
         supervise(&mut running, parent, &role_plans, &stop_requested)
     })();
     let cleanup = stop_all(&mut running);

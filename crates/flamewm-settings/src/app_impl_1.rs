@@ -85,6 +85,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             applied_cursor_request: None,
             monitor_drag: None,
             pending_arrangement: None,
+            pending_rotation: None,
             canvas_drag: None,
             canvas_hint: None,
             canvas_snap: None,
@@ -2126,21 +2127,37 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::DisplayPrimary => self.set_primary_display()?,
             SettingsAction::DisplayRotation(rotation) => self.set_display_rotation(rotation)?,
             SettingsAction::DisplayKeep => {
+                let transaction = self.client.ui().pending_display_transaction;
                 self.client
                     .keep_display_mode(monotonic_now_ms())
                     .map_err(control_error)?;
-                // The WM already committed the kept layout; a save failure is a
-                // warning, never a reported failure of the kept transaction.
-                if let Some(Err(error)) = self
-                    .pending_arrangement
-                    .take()
-                    .map(|layout| display_layout::persist_kept(&layout))
-                {
-                    self.error = Some(format!("monitor layout kept, not saved: {error}"));
+                let rotation = self.pending_rotation.take();
+                let arrangement = self.pending_arrangement.take();
+                // A mode, primary or rotation keep has no dragged arrangement; the reported
+                // positions still describe the layout the WM just committed.
+                if transaction.is_some() {
+                    // `keep_display_mode` already refreshed the snapshot, which carries the
+                    // active modes and the primary output. A save failure is only a warning,
+                    // never a failure of the kept transaction.
+                    let saved = match self.client.displays() {
+                        Some(snapshot) => {
+                            let plan = arrangement
+                                .unwrap_or_else(|| display_layout::current_arrangement(snapshot));
+                            let rotation = rotation
+                                .as_ref()
+                                .map(|(output, rotation)| (output, *rotation));
+                            display_layout::persist_kept(&plan, snapshot, rotation)
+                        }
+                        None => Err("display state unavailable".to_owned()),
+                    };
+                    if let Err(error) = saved {
+                        self.error = Some(format!("monitor layout kept, not saved: {error}"));
+                    }
                 }
             }
             SettingsAction::DisplayRevert => {
                 self.pending_arrangement = None;
+                self.pending_rotation = None;
                 self.display_canvas = None;
                 self.client.revert_display_mode().map_err(control_error)?;
             }

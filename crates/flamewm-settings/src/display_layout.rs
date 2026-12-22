@@ -3,8 +3,11 @@
 //! keep/revert transaction, and persists the order only after the user keeps it.
 use std::collections::BTreeSet;
 
-use flamewm_api::display::{DisplaySnapshot, OutputPlacement, OutputSnapshot};
+use flamewm_api::display::{DisplaySnapshot, OutputPlacement, OutputSnapshot, Rotation};
 use flamewm_api::{OutputId, Rect};
+use flamewm_session_core::display_layout::{
+    MAX_REFRESH_MILLIHZ, ModeSize, SavedLayout, SavedOutput,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -170,14 +173,116 @@ pub fn placements(plan: &Arrangement) -> Vec<OutputPlacement> {
         .collect()
 }
 
-/// Saves the kept left-to-right order. Call only after the WM reports a kept transaction.
-pub fn persist_kept(plan: &Arrangement) -> Result<(), String> {
-    let order: Vec<String> = plan
-        .outputs
+/// Arrangement of the reported active outputs at their current positions, normalized to the
+/// group origin. Used when a mode, primary or rotation keep has no dragged arrangement.
+#[must_use]
+pub fn current_arrangement(snapshot: &DisplaySnapshot) -> Arrangement {
+    let active = active_outputs(snapshot);
+    let min_x = active
         .iter()
-        .map(|output| output.connector.clone())
+        .map(|output| output.geometry.x)
+        .min()
+        .unwrap_or(0);
+    let min_y = active
+        .iter()
+        .map(|output| output.geometry.y)
+        .min()
+        .unwrap_or(0);
+    Arrangement {
+        outputs: active
+            .iter()
+            .map(|output| OutputPosition {
+                id: output.id.clone(),
+                connector: output.connector.clone(),
+                after: Rect::new(
+                    output.geometry.x - min_x,
+                    output.geometry.y - min_y,
+                    output.geometry.width,
+                    output.geometry.height,
+                ),
+            })
+            .collect(),
+    }
+}
+
+/// Saves the kept layout for the current output set. Call only after the WM reports a kept
+/// transaction, with the post-commit snapshot: it carries the active modes and the primary
+/// output. `rotation` names the output the user just rotated, because the WM snapshot does not
+/// report panel rotation yet. An output that left the snapshot after the commit is not saved.
+pub fn persist_kept(
+    plan: &Arrangement,
+    snapshot: &DisplaySnapshot,
+    rotation: Option<(&OutputId, Rotation)>,
+) -> Result<(), String> {
+    // The WM snapshot cannot report every saved fact (it reports rotation as normal), so the
+    // previous layout fills those fields instead of erasing them on an unrelated keep.
+    let store = flamewm_session_core::display_layout::load_store();
+    let previous: Vec<SavedOutput> = store
+        .layouts
+        .iter()
+        .flat_map(|layout| layout.outputs.iter().cloned())
         .collect();
-    flamewm_session_core::display_order::save_order(&order)
+    let layout = saved_layout(plan, snapshot, rotation, &previous)
+        .ok_or_else(|| "no kept output remains in the display snapshot".to_owned())?;
+    flamewm_session_core::display_layout::store_layout(layout)
+}
+
+/// The layout to persist, or `None` when the plan has no output left in the snapshot.
+/// `previous` is consulted for facts the snapshot omits, newest entry last.
+#[must_use]
+pub fn saved_layout(
+    plan: &Arrangement,
+    snapshot: &DisplaySnapshot,
+    rotation: Option<(&OutputId, Rotation)>,
+    previous: &[SavedOutput],
+) -> Option<SavedLayout> {
+    let mut seen_primary = false;
+    let mut outputs = Vec::with_capacity(plan.outputs.len());
+    for placed in &plan.outputs {
+        let Some(output) = snapshot
+            .outputs
+            .iter()
+            .find(|output| output.id == placed.id)
+        else {
+            continue;
+        };
+        if !output.connected || !output.geometry.is_valid() {
+            continue;
+        }
+        let saved = previous
+            .iter()
+            .rev()
+            .find(|saved| saved.connector == output.connector);
+        let mode = output
+            .modes
+            .iter()
+            .find(|mode| mode.id == output.current_mode);
+        let mode_size = mode
+            .and_then(|mode| ModeSize::from_pixels(mode.resolution.width, mode.resolution.height));
+        let refresh_millihz = mode
+            .and_then(|mode| u32::try_from(mode.refresh_millihz).ok())
+            .filter(|rate| (1..=MAX_REFRESH_MILLIHZ).contains(rate));
+        let (mode_size, refresh_millihz) = match mode_size {
+            Some(size) => (Some(size), mode_size.and(refresh_millihz)),
+            None => saved.map_or((None, None), |saved| (saved.mode, saved.refresh_millihz)),
+        };
+        let primary = output.primary && !seen_primary;
+        seen_primary |= primary;
+        let rotation = match rotation {
+            Some((id, rotation)) if *id == placed.id => rotation,
+            _ if output.rotation != Rotation::Normal => output.rotation,
+            _ => saved.map_or(output.rotation, |saved| saved.rotation),
+        };
+        outputs.push(SavedOutput {
+            connector: output.connector.clone(),
+            mode: mode_size,
+            refresh_millihz,
+            rotation,
+            position: Some((placed.after.x, placed.after.y)),
+            primary,
+        });
+    }
+    (!outputs.is_empty()).then_some(SavedLayout { outputs })
 }
 
 #[cfg(test)]
@@ -306,5 +411,69 @@ mod tests {
         snapshot = snap();
         snapshot.outputs[1].connector = "HDMI-1".into();
         assert!(plan(&snapshot, &OutputId::new("DP-1"), Side::Right).is_err());
+    }
+
+    #[test]
+    fn kept_layout_saves_mode_refresh_rotation_position_and_primary() {
+        use flamewm_api::Size;
+        use flamewm_api::display::DisplayMode;
+
+        let snapshot = DisplaySnapshot {
+            generation: 3,
+            pending: None,
+            outputs: vec![
+                OutputSnapshot {
+                    modes: vec![DisplayMode {
+                        id: ModeId(7),
+                        resolution: Size {
+                            width: 1920,
+                            height: 1200,
+                        },
+                        refresh_millihz: 59_951,
+                        preferred: true,
+                    }],
+                    current_mode: ModeId(7),
+                    rotation: Rotation::Left,
+                    ..output("eDP-1", 0, 0, 1920, 1200)
+                },
+                output("HDMI-1", 1920, 0, 2560, 1440),
+            ],
+        };
+        let plan = Arrangement {
+            outputs: vec![
+                OutputPosition {
+                    id: OutputId::new("eDP-1"),
+                    connector: "eDP-1".into(),
+                    after: Rect::new(0, 0, 1920, 1200),
+                },
+                OutputPosition {
+                    id: OutputId::new("HDMI-1"),
+                    connector: "HDMI-1".into(),
+                    after: Rect::new(1920, 0, 2560, 1440),
+                },
+            ],
+        };
+        let layout = saved_layout(
+            &plan,
+            &snapshot,
+            Some((&OutputId::new("HDMI-1"), Rotation::Right)),
+            &[],
+        )
+        .expect("a saved layout");
+        assert_eq!(
+            layout.outputs[0].mode,
+            Some(ModeSize {
+                width: 1920,
+                height: 1200
+            })
+        );
+        assert_eq!(layout.outputs[0].refresh_millihz, Some(59_951));
+        assert_eq!(layout.outputs[0].rotation, Rotation::Left);
+        assert_eq!(layout.outputs[0].position, Some((0, 0)));
+        assert!(!layout.outputs[0].primary);
+        assert_eq!(layout.outputs[1].mode, None);
+        assert_eq!(layout.outputs[1].rotation, Rotation::Right);
+        assert!(layout.outputs[1].primary);
+        assert!(layout.is_valid());
     }
 }

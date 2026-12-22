@@ -55,30 +55,47 @@ pub fn parse_order(text: &str) -> Option<Vec<String>> {
 /// Largest preference file read. A valid file is under 2 KiB (16 names of at most 128 bytes).
 const MAX_PREFERENCE_BYTES: u64 = 4096;
 
-pub fn load_order() -> Option<Vec<String>> {
+/// Capped preference read: a corrupt or hostile file cannot make a restore allocate without
+/// bound. `limit` is the largest accepted file; the layout store passes its own bound.
+pub(crate) fn read_preference(limit: u64) -> Option<String> {
     use std::io::Read as _;
-    // Capped read: a corrupt or hostile file cannot make the restore allocate without bound.
     let mut text = String::new();
     std::fs::File::open(preference_path()?)
         .ok()?
-        .take(MAX_PREFERENCE_BYTES + 1)
+        .take(limit + 1)
         .read_to_string(&mut text)
         .ok()?;
-    if text.len() as u64 > MAX_PREFERENCE_BYTES {
-        return None;
-    }
-    parse_order(&text)
+    (text.len() as u64 <= limit).then_some(text)
+}
+
+pub fn load_order() -> Option<Vec<String>> {
+    parse_order(&read_preference(MAX_PREFERENCE_BYTES)?)
 }
 
 /// Saves `order` (left to right). Always writes v2.
 pub fn save_order(order: &[String]) -> Result<(), String> {
-    // Unique per call: a counter alone restarts at 0 in a new process that reuses a pid, so a
-    // stale temp from a crashed run could still collide. Nanoseconds make the name fresh.
-    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !order_is_valid(order) {
         return Err("invalid RandR connector preference".to_owned());
     }
     let dest = preference_path().ok_or("XDG config directory unavailable")?;
+    write_preference_atomic(
+        "display-order",
+        &dest,
+        &format!("order={}\n", order.join(",")),
+    )
+}
+
+/// Atomically replaces `dest` with `text`: a unique temporary in the same directory, a flush
+/// before the rename and a directory flush after it. `preference` names the file in the
+/// cleanup diagnostics. An existing destination symlink is never followed.
+pub(crate) fn write_preference_atomic(
+    preference: &str,
+    dest: &std::path::Path,
+    text: &str,
+) -> Result<(), String> {
+    // Unique per call: a counter alone restarts at 0 in a new process that reuses a pid, so a
+    // stale temp from a crashed run could still collide. Nanoseconds make the name fresh.
+    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = dest.parent().ok_or("invalid config directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let id = TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -95,13 +112,13 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         .mode(0o600)
         .open(&temp)
         .map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(format!("order={}\n", order.join(",")).as_bytes()) {
+    if let Err(e) = file.write_all(text.as_bytes()) {
         if let Err(cleanup) = std::fs::remove_file(&temp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "flamewm: display-order stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+                "flamewm: {preference} stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
             );
         }
         return Err(e.to_string());
@@ -114,19 +131,19 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "flamewm: display-order stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+                "flamewm: {preference} stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
             );
         }
         return Err(e.to_string());
     }
     drop(file);
-    if let Err(e) = std::fs::rename(&temp, &dest) {
+    if let Err(e) = std::fs::rename(&temp, dest) {
         if let Err(cleanup) = std::fs::remove_file(&temp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "flamewm: display-order stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+                "flamewm: {preference} stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
             );
         }
         return Err(e.to_string());

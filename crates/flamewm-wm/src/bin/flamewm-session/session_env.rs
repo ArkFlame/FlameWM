@@ -1,5 +1,6 @@
 use super::*;
 use flamewm_reactor::pidfd;
+use flamewm_session_core::display_layout;
 use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill};
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
@@ -712,9 +713,10 @@ fn current_user_environment() -> Result<String, String> {
 ///   process environment, which already has the keyring variables merged in and is captured
 ///   before the KDE identity is cleared. Input: that environment plus `ManagerBaseline`, gated on
 ///   both probes succeeding. It finishes before the WM and portal activation start.
-/// - `DisplayQuery` (`xrandr --query`): reads the saved order file and X server state only.
-/// - `DisplayApply` (`xrandr --output ... --right-of ...`): input is `DisplayQuery`'s output. It
-///   reads no session environment, so it shares a wave with `ActivationPublish`.
+/// - `DisplayQuery` (`xrandr`): reads the saved layout file and X server state only.
+/// - `DisplayApply` (`xrandr --output ...`): input is `DisplayQuery`'s output. It restores the
+///   saved mode, rate, rotation, position and primary for the connected outputs. It reads no
+///   session environment, so it shares a wave with `ActivationPublish`.
 ///
 /// Graph: {`BusctlProbe`, `ManagerBaseline`, `DisplayQuery`} ->
 /// {`ActivationPublish`, `DisplayApply`}.
@@ -825,37 +827,6 @@ pub(super) fn run_pre_wm_waves(
     done
 }
 
-/// The `xrandr` arguments that chain the saved order left to right, or `None` when any saved
-/// connector is not connected and active in `query` (`xrandr --query` output). A stale saved
-/// order never mode-sets the outputs or blocks the login.
-pub(super) fn display_order_arguments(order: &[String], query: &str) -> Option<Vec<String>> {
-    let connected = |connector: &str| {
-        query.lines().any(|line| {
-            line.strip_prefix(connector).is_some_and(|rest| {
-                rest.starts_with(" connected ")
-                    && rest
-                        .split_whitespace()
-                        .any(|token| token.contains('x') && token.contains('+'))
-            })
-        })
-    };
-    if !order.iter().all(|connector| connected(connector)) {
-        return None;
-    }
-    let arguments: Vec<String> = order
-        .windows(2)
-        .flat_map(|pair| {
-            [
-                "--output".to_owned(),
-                pair[1].clone(),
-                "--right-of".to_owned(),
-                pair[0].clone(),
-            ]
-        })
-        .collect();
-    (!arguments.is_empty()).then_some(arguments)
-}
-
 fn program_command(
     program: &str,
     arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
@@ -926,25 +897,27 @@ fn report_display_order(result: std::io::Result<Output>) {
     match result.map(|output| output.status) {
         Ok(status) if status.success() => (),
         Ok(status) => {
-            eprintln!("{SESSION_LOG_PREFIX}: monitor order restore rejected: {status}");
+            eprintln!("{SESSION_LOG_PREFIX}: monitor layout restore rejected: {status}");
         }
-        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: monitor order restore unavailable: {error}"),
+        Err(error) => {
+            eprintln!("{SESSION_LOG_PREFIX}: monitor layout restore unavailable: {error}");
+        }
     }
 }
 
-/// Runs the pre-WM probes, the activation publish and the saved monitor order as dependency
+/// Runs the pre-WM probes, the activation publish and the saved monitor layout as dependency
 /// waves. Returns the activation baseline when the user manager was synchronized; the restore
 /// path uses it. Replaces the serial `sync_activation_environment` and the old display restore.
 pub(super) fn run_pre_wm_commands(
     environment: &BTreeMap<String, String>,
 ) -> Option<ActivationEnvironmentSnapshot> {
-    let order = flamewm_session_core::display_order::load_order();
+    let store = display_layout::load_store();
     let mut steps = vec![
         PreWmStep::BusctlProbe,
         PreWmStep::ManagerBaseline,
         PreWmStep::ActivationPublish,
     ];
-    if order.is_some() {
+    if !store.is_empty() {
         steps.extend([PreWmStep::DisplayQuery, PreWmStep::DisplayApply]);
     }
     let mut activation = None;
@@ -953,7 +926,9 @@ pub(super) fn run_pre_wm_commands(
         PreWmStep::ManagerBaseline => {
             Some(program_command("systemctl", ["--user", "show-environment"]))
         }
-        PreWmStep::DisplayQuery => Some(program_command("xrandr", ["--query"])),
+        // Plain `xrandr` lists connectors, state and modes; `--query` omits the modes needed
+        // to reject a saved mode the server no longer offers.
+        PreWmStep::DisplayQuery => Some(program_command("xrandr", Vec::<&str>::new())),
         PreWmStep::ActivationPublish => {
             let (snapshot, command) = prepare_activation_publish(environment, results)?;
             activation = Some(snapshot);
@@ -961,10 +936,10 @@ pub(super) fn run_pre_wm_commands(
         }
         PreWmStep::DisplayApply => {
             let query = results.remove(&PreWmStep::DisplayQuery)?.ok()?;
-            let arguments = display_order_arguments(
-                order.as_deref()?,
-                &String::from_utf8_lossy(&query.stdout),
-            )?;
+            let query =
+                display_layout::DisplayQuery::parse(&String::from_utf8_lossy(&query.stdout));
+            let lid = display_layout::read_lid_state();
+            let arguments = display_layout::restore_arguments(&store, &query, lid)?;
             Some(program_command("xrandr", arguments))
         }
     });
@@ -1006,8 +981,11 @@ mod wave_tests {
     };
     use super::*;
 
-    const QUERY: &str = "DP-1 connected primary 1920x1080+0+0 (normal left inverted)\n\
-        HDMI-1 connected 1920x1080+1920+0 (normal left inverted)\n\
+    const QUERY: &str = "Screen 0: minimum 8 x 8, current 3840 x 1080, maximum 32767 x 32767\n\
+        DP-1 connected primary 1920x1080+0+0 (normal left inverted) 527mm x 296mm\n\
+        \x201920x1080     60.00*+  59.94\n\
+        HDMI-1 connected 1920x1080+1920+0 (normal left inverted) 527mm x 296mm\n\
+        \x201920x1080     60.00*+  50.00\n\
         DP-2 disconnected (normal left inverted)\n";
 
     fn names(order: &[&str]) -> Vec<String> {
@@ -1053,7 +1031,7 @@ mod wave_tests {
     }
 
     #[test]
-    fn without_a_saved_order_only_the_activation_chain_is_planned() {
+    fn without_a_saved_layout_only_the_activation_chain_is_planned() {
         assert_eq!(
             pre_wm_waves(&[BusctlProbe, ManagerBaseline, ActivationPublish]),
             vec![vec![BusctlProbe, ManagerBaseline], vec![ActivationPublish]]
@@ -1071,34 +1049,57 @@ mod wave_tests {
     }
 
     #[test]
-    fn display_order_chains_each_output_right_of_its_predecessor() {
-        let order = names(&["DP-1", "HDMI-1"]);
+    fn saved_layout_restores_mode_rate_position_and_primary() {
+        let store = display_layout::LayoutStore::parse(
+            "layout=3\n\
+             DP-1 mode=1920x1080 rate=59940 pos=0x0 primary\n\
+             HDMI-1 mode=1920x1080 rate=60000 pos=1920x0\n",
+        );
+        let query = display_layout::DisplayQuery::parse(QUERY);
         assert_eq!(
-            display_order_arguments(&order, QUERY),
+            display_layout::restore_arguments(&store, &query, display_layout::LidState::Open),
+            Some(names(&[
+                "--output",
+                "DP-1",
+                "--mode",
+                "1920x1080",
+                "--rate",
+                "59.94",
+                "--pos",
+                "0x0",
+                "--primary",
+                "--output",
+                "HDMI-1",
+                "--mode",
+                "1920x1080",
+                "--rate",
+                "60",
+                "--pos",
+                "1920x0",
+            ]))
+        );
+    }
+
+    #[test]
+    fn legacy_order_still_chains_left_to_right() {
+        let store = display_layout::LayoutStore::parse("order=DP-1,HDMI-1\n");
+        let query = display_layout::DisplayQuery::parse(QUERY);
+        assert_eq!(
+            display_layout::restore_arguments(&store, &query, display_layout::LidState::Open),
             Some(names(&["--output", "HDMI-1", "--right-of", "DP-1"]))
         );
     }
 
     #[test]
-    fn display_order_is_skipped_when_a_saved_output_is_missing_or_inactive() {
+    fn a_missing_saved_output_never_blocks_login() {
+        // DP-2 is saved but disconnected: only DP-1 remains, and a lone connected output has
+        // nothing to arrange, so no xrandr call is made.
+        let store = display_layout::LayoutStore::parse("order=DP-1,DP-2\n");
+        let query = display_layout::DisplayQuery::parse(QUERY);
         assert_eq!(
-            display_order_arguments(&names(&["DP-1", "DP-3"]), QUERY),
+            display_layout::restore_arguments(&store, &query, display_layout::LidState::Open),
             None
         );
-        assert_eq!(
-            display_order_arguments(&names(&["DP-1", "DP-2"]), QUERY),
-            None
-        );
-        let no_mode = "DP-1 connected (normal left inverted)\nHDMI-1 connected (normal)\n";
-        assert_eq!(
-            display_order_arguments(&names(&["DP-1", "HDMI-1"]), no_mode),
-            None
-        );
-    }
-
-    #[test]
-    fn single_output_needs_no_xrandr_call() {
-        assert_eq!(display_order_arguments(&names(&["DP-1"]), QUERY), None);
     }
 
     #[test]
