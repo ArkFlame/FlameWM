@@ -1594,6 +1594,15 @@ fn taskbar_indicator_keys_default_on_and_round_trip_off() {
 }
 
 #[test]
+fn notification_indicator_defaults_to_relevant_and_preserves_explicit_always_show() {
+    assert!(ProductSettings::default().taskbar_notifications_only_when_relevant);
+    let settings = load("revision=2\ntaskbarNotificationsOnlyWhenRelevant=false\n")
+        .expect("valid notification visibility setting");
+    assert!(!settings.taskbar_notifications_only_when_relevant);
+    assert!(assert_round_trip(&settings).contains("taskbarNotificationsOnlyWhenRelevant=false\n"));
+}
+
+#[test]
 fn legacy_file_without_taskbar_widget_keys_loads_defaults() {
     let parsed =
         load("revision=1\naccent=#EF4048\ntaskbarHeight=44\n").expect("legacy taskbar file");

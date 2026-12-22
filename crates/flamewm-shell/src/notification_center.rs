@@ -362,7 +362,6 @@ fn visible(id: &'static str, shown: bool) -> Node {
 struct GroupIds {
     root: String,
     app: String,
-    count: String,
     mute: String,
     more: String,
 }
@@ -400,7 +399,6 @@ fn center_ids() -> &'static CenterIds {
             let g = format!("nc-group-{}", group + 1);
             GroupIds {
                 app: format!("{g}-app"),
-                count: format!("{g}-count"),
                 mute: format!("{g}-mute"),
                 more: format!("{g}-more"),
                 root: g,
@@ -437,8 +435,8 @@ fn node_capacity(view: &CenterView, actions: impl Fn(&CenterItem) -> ActionState
             count += 1 + MAX_ITEM_SLOTS + 1;
             continue;
         };
-        // Group root, app, count, mute.
-        count += 4;
+        // Group root, app, mute.
+        count += 3;
         for item_slot in 0..MAX_ITEM_SLOTS {
             // Item root, two urgency markers, progress meter, focus ring, action row, two actions.
             count += 8;
@@ -484,7 +482,6 @@ fn project(
             continue;
         };
         out.push(text(group_ids.app.as_str(), clip(&group.app_name)));
-        out.push(text(group_ids.count.as_str(), group.count.to_string()));
         out.push(text(
             group_ids.mute.as_str(),
             if group.muted { "Unmute" } else { "Mute" },
@@ -853,11 +850,37 @@ mod tests {
         }
         let projected = nodes_with_focus(&view(&history), None);
         assert!(projected.contains(&visible("nc-empty", false)));
-        assert!(projected.contains(&text("nc-group-1-count", "4")));
+        assert!(!projected.iter().any(|node| matches!(
+            node,
+            Node::Text { id: "nc-group-1-count", .. }
+        )));
         assert!(projected.contains(&text("nc-group-1-mute", "Mute")));
         assert!(projected.contains(&text("nc-group-1-more", "+1 more")));
         assert!(projected.contains(&visible("nc-group-1-more", true)));
         assert!(projected.contains(&visible("nc-group-2", false)));
+    }
+
+    #[test]
+    fn newest_dismiss_button_follows_mute_in_each_group_header() {
+        for group in 1..=MAX_GROUP_SLOTS {
+            let mute = format!("id=\"nc-group-{group}-mute\"");
+            let dismiss = format!("id=\"nc-item-{group}-1-dismiss\"");
+            let item = format!("id=\"nc-item-{group}-1\"");
+            let count = format!("id=\"nc-group-{group}-count\"");
+            assert!(!TEMPLATE.contains(&count));
+            let mute_at = TEMPLATE.find(&mute).expect("mute button");
+            let dismiss_at = TEMPLATE.find(&dismiss).expect("dismiss button");
+            let item_at = TEMPLATE.find(&item).expect("notification row");
+            assert!(mute_at < dismiss_at && dismiss_at < item_at);
+            assert_eq!(TEMPLATE.matches(&dismiss).count(), 1);
+            assert_eq!(
+                Command::parse(&format!("notification.center.item.{group}.1.dismiss")),
+                Some(Command::DismissItem {
+                    group: group - 1,
+                    item: 0
+                })
+            );
+        }
     }
 
     #[test]
