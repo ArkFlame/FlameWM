@@ -622,7 +622,7 @@ preflight_libs() { # bin -> 0 clean; non-zero when a missing-lib record was writ
     return "$rc"
 }
 
-session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fallback was selected and run
+session_preflight_missing_libs() { # [binary] -> returns 0 when clean; otherwise runs safe mode and exits with its status
     local binary="${1:-$SESSION}" missing lib works degraded
     command -v ldd >/dev/null 2>&1 || return 0
     [[ -x "$binary" ]] || return 0
@@ -640,8 +640,10 @@ session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fal
     # hands off to the next stage instead of returning the old exit-78 dead end.
     session_preflight_record preflight fail missing_libs 78 \
         "$(chain_works safe)" "$(chain_degraded safe)" "next=safe"
+    # Exit with the fallback's status. A return here would read as "libraries clean" to the caller, and a
+    # successful safe-mode run (exit 0) would then start the same binary that cannot load its libraries.
     run_safe_mode
-    return $?
+    exit $?
 }
 
 if (( CHAIN_WANTED )); then
@@ -668,7 +670,7 @@ if [[ ! -x "$SESSION" ]]; then
 fi
 # Graceful startup check: name unresolved libraries or a too-old C library, then take the next
 # fallback stage rather than exiting with a dead session.
-session_preflight_missing_libs "$SESSION" || exit $?
+session_preflight_missing_libs "$SESSION"
 # Preflight report only: no bridge, no components.
 if [[ "${1:-}" == "--check" ]]; then exec "$SESSION" --check; fi
 BRIDGE="${FLAMEWM_SERVICES_BINARY:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-desktop-services}"
