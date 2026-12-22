@@ -123,7 +123,8 @@ def notification_owned() -> bool:
         return False
     try:
         result = subprocess.run(
-            [busctl, "--user", "--no-pager", "--no-legend", "list"],
+            # --acquired: activatable-only names are listed too and must not count as an owner.
+            [busctl, "--user", "--no-pager", "--no-legend", "--acquired", "list"],
             capture_output=True, text=True, timeout=3, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):

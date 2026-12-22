@@ -262,6 +262,23 @@ class Integration(unittest.TestCase):
                 self.assertNotIn(dep, rec)
 
 
+class NotificationOwnership(unittest.TestCase):
+    def run_owned(self, stdout):
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr='')
+        with mock.patch.object(services.shutil, 'which', return_value='/usr/bin/busctl'), \
+                mock.patch.object(services.subprocess, 'run', return_value=completed) as run:
+            owned = services.notification_owned()
+        return owned, run.call_args.args[0]
+
+    def test_queries_only_acquired_names(self):
+        _, argv = self.run_owned('')
+        self.assertIn('--acquired', argv)
+
+    def test_owner_line_counts(self):
+        owned, _ = self.run_owned('org.freedesktop.Notifications 1234 dunst user :1.5 - - -\n')
+        self.assertTrue(owned)
+
+
 if __name__ == '__main__':
     unittest.main()
 
