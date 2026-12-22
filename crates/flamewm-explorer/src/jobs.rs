@@ -746,12 +746,7 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
     let flushed = sync_parent(to).and_then(|()| sync_parent(from));
     // A process that held the source open can still have written to it between the verification and
     // the park. The copy is already published, so keep the parked original instead of deleting it.
-    // A re-walk that fails counts as a change (keeping is the safe side); one cut short by a
-    // cancellation is not reported as a failed move, so it finishes as it did before this check.
-    let unchanged = match tree_fingerprint(&parked, cancel) {
-        Ok(after) => after == before,
-        Err(_) => cancel.is_cancelled(),
-    };
+    let unchanged = parked_unchanged(tree_fingerprint(&parked, cancel), before);
     // The copy is at `to` from here on, so these are warnings: returning `Err` would hide the move from
     // the journal and the cut clipboard while the destination already holds it.
     let kept = match (flushed, unchanged) {
@@ -770,6 +765,12 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         "moved to {}, but the original could not be removed; it is kept at {}: {error}",
         to.display(), parked.display()));
     Ok(Moved { warning })
+}
+
+/// Whether the parked original still matches `before`. A re-walk that did not finish (cancelled, or an
+/// unreadable entry) proves nothing, so it counts as a change and the original is kept.
+fn parked_unchanged(after: io::Result<u64>, before: u64) -> bool {
+    matches!(after, Ok(now) if now == before)
 }
 
 /// Order-independent fingerprint of every entry under `root` (path, size, mtime, inode, ctime, without following
@@ -1536,6 +1537,15 @@ mod tests {
         undo(&entry).unwrap();
         assert_eq!(fs::read(src.join("a")).unwrap(), b"moving");
         assert!(!dst.join("a (2)").exists());
+    }
+
+    #[test]
+    fn unfinished_recheck_keeps_the_parked_original() {
+        assert!(parked_unchanged(Ok(7), 7));
+        assert!(!parked_unchanged(Ok(8), 7));
+        // A cancelled re-walk checked nothing: it must not pass for an unchanged source.
+        assert!(!parked_unchanged(Err(cancelled()), 7));
+        assert!(!parked_unchanged(Err(io::Error::other("unreadable")), 7));
     }
 
     #[test]
