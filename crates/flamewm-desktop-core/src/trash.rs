@@ -128,7 +128,7 @@ impl Trash {
         // `read_dir` follows a symlinked `files`/`info`, and the loops below would then delete the
         // link target's contents. Refuse, as `ensure_private_dir` does for every other operation.
         for dir in [&files_dir, &info_dir] {
-            match fs::symlink_metadata(&dir) {
+            match fs::symlink_metadata(dir) {
                 Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                     return Err(FlameError::new(
                         ErrorCode::PermissionDenied,
@@ -435,7 +435,10 @@ mod tests {
         // A sticky `.Trash` directory is used with the uid beneath it.
         fs::create_dir_all(top.join(".Trash")).unwrap();
         fs::set_permissions(top.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
-        assert_eq!(top_directory_base(top, 1000), top.join(".Trash").join("1000"));
+        assert_eq!(
+            top_directory_base(top, 1000),
+            top.join(".Trash").join("1000")
+        );
         // A non-sticky `.Trash` is unsafe: fall back to `.Trash-<uid>`.
         fs::set_permissions(top.join(".Trash"), fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(top_directory_base(top, 1000), top.join(".Trash-1000"));

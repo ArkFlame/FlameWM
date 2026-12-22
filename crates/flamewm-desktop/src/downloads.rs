@@ -13,8 +13,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_downloads_core::{
-    Category, MAX_MOVES_PER_TICK, NoticeLatch, Placement, STABLE_AFTER, classify, is_candidate_name,
-    load_notice, move_into_category, move_into_category_without_copy, persist_notice,
+    Category, MAX_MOVES_PER_TICK, NoticeLatch, Placement, STABLE_AFTER, classify,
+    is_candidate_name, load_notice, move_into_category, move_into_category_without_copy,
+    persist_notice,
 };
 use flamewm_reactor::{Ping, WakeDeadline};
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask, Watches};

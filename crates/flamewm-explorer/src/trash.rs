@@ -481,18 +481,23 @@ mod tests {
             .expect("record found by its stored name");
         assert_eq!(found.original, top.join("Docs/report.txt"));
         // Not a direct child of `files/`, or no record: nothing is found.
-        assert!(entry_for_stored(&base, &base.join("info/report.txt.trashinfo"))
-            .unwrap()
-            .is_none());
-        assert!(entry_for_stored(&base, &base.join("files/missing.txt"))
-            .unwrap()
-            .is_none());
+        assert!(
+            entry_for_stored(&base, &base.join("info/report.txt.trashinfo"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            entry_for_stored(&base, &base.join("files/missing.txt"))
+                .unwrap()
+                .is_none()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn per_mount_record_cannot_leave_its_volume() {
-        let root = std::env::temp_dir().join(format!("flamewm-trash-escape-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("flamewm-trash-escape-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let top = root.join("usb");
         let outside = root.join("outside");
@@ -527,7 +532,8 @@ mod tests {
 
     #[test]
     fn symlinked_per_mount_base_is_refused() {
-        let root = std::env::temp_dir().join(format!("flamewm-trash-linkbase-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("flamewm-trash-linkbase-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let top = root.join("usb");
         let elsewhere = root.join("elsewhere");
@@ -546,7 +552,10 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         assert_eq!(mount_trash_base(&root, 1000), None);
         fs::create_dir_all(root.join(".Trash-1000/files")).unwrap();
-        assert_eq!(mount_trash_base(&root, 1000), Some(root.join(".Trash-1000")));
+        assert_eq!(
+            mount_trash_base(&root, 1000),
+            Some(root.join(".Trash-1000"))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
