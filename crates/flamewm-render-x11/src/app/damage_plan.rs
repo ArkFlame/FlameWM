@@ -147,15 +147,16 @@ pub(crate) fn bounding_region(regions: &[PixelRegion]) -> Option<PixelRegion> {
 
 /// Chooses the exact-damage repaint (Expose or forwarded Region damage). `scene_identical` is true
 /// only when the rebuilt command list is known equal to the backbuffer (a retained-paint cache
-/// hit); `base_valid` is the planning base latch. Anything not provably exact is `Full`: an exact
-/// rect is repainted by replaying every content command over the restored backdrop, which equals a
-/// Full paint of that rect only when the rest of the frame is current.
+/// hit) and no backdrop or clip state changed since, the proof `cache_skip` takes; `base_valid` is
+/// the planning base latch. Anything not provably exact is `Full`: an exact rect is repainted by
+/// replaying every content command over the restored backdrop, which equals a Full paint of that
+/// rect only when the rest of the frame is current.
 ///
 /// The document-driven incremental path stays opt-in (`region_enabled` in [`plan_region_paint`])
 /// because an incremental frame regressed terminal updates. Exact damage whose scene is provably
 /// identical is a different case: the rects name pixels that changed on screen while the retained
-/// scene did not, so they are safe for every surface and this planner does not consult that
-/// opt-in.
+/// scene did not, so the caller's `scene_identical` is the only gate and this planner does not
+/// consult that opt-in.
 pub(crate) fn plan_expose_paint(
     damage: SurfaceDamage,
     viewport: (u32, u32),

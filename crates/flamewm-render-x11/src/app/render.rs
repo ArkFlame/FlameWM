@@ -340,6 +340,9 @@ impl X11App {
         if !cache_valid {
             self.ensure_xft();
             let Some(layout) = self.layout.as_mut() else {
+                // The latched Expose rects were consumed above and are not repainted by this failed
+                // frame: latch a Full so the next frame repaints them.
+                self.region_force_full = true;
                 return Err("redraw has no retained layout".to_owned());
             };
             // Paint text widths (glyph runs and layout) come from the same Xft measure as layout.
@@ -595,12 +598,17 @@ impl X11App {
         // damaged rects over the restored backdrop. Anything less certain keeps the Full path,
         // which repaints every pixel.
         let mut expose_exact = false;
+        // The proof `cache_skip` takes: a cache hit alone does not cover backdrops or a clip context.
+        let scene_identical = cache_valid
+            && (self.window_backdrop_pixmap.is_none() || backdrop_unchanged)
+            && self.clip_stack.is_empty()
+            && surface_backdrop_unchanged;
         match super::damage_plan::plan_expose_paint(
             exact_damage,
             (self.width, self.height),
             base_valid,
             force_full,
-            cache_valid,
+            scene_identical,
         ) {
             super::damage_plan::ExposePlan::Absent => {}
             super::damage_plan::ExposePlan::Full => plan = RedrawPlan::Full,
