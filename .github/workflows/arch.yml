@@ -85,7 +85,9 @@ jobs:
         run: cat session.log || true
       - name: Visual checks on one and two screens
         run: |
-          pacman -S --noconfirm --needed xorg-server xf86-video-dummy xorg-xrandr xdotool imagemagick xterm python-xlib
+          # xorg-fonts-misc supplies the "-misc-fixed-" core font xterm opens by default; without it
+          # xterm exits at startup ("cannot load font") and the client window the checks drive is gone.
+          pacman -S --noconfirm --needed xorg-server xf86-video-dummy xorg-xrandr xdotool imagemagick xterm python-xlib xorg-fonts-misc
           python3 -I tools/flamewm_visual_tests.py --layout both --display 93 --out visual
       - name: Upload visual check screenshots
         if: always()
