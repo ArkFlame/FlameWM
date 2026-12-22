@@ -804,10 +804,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if pending.is_empty() {
             return Ok(());
         }
-        self.client.refresh_settings().map_err(control_error)?;
+        // Queued on the control worker like every other write, so these cannot overtake a write
+        // already queued there, and the worker's cache sees them.
         let mut first_error = None;
         for (key, value) in pending {
-            if let Err(error) = self.client.apply_setting(key, value).map_err(control_error) {
+            let job = SettingsJob::SetSetting {
+                key: key.to_owned(),
+                value,
+            };
+            if let Err(error) = self.submit_job(job, JobFollow::None) {
                 first_error.get_or_insert(error);
             }
         }

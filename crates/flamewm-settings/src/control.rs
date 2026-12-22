@@ -211,7 +211,8 @@ pub(crate) struct SettingsReply {
 
 /// What the settings worker publishes: a finished job, or why it stopped.
 pub(crate) enum SettingsWorkerEvent {
-    Done(SettingsReply),
+    /// Boxed: a reply carries a whole settings state, far larger than `Lost`.
+    Done(Box<SettingsReply>),
     /// The worker could not connect and has stopped. The next action starts a new one.
     Lost(String),
 }
@@ -280,7 +281,7 @@ fn run_settings_worker(jobs: &Receiver<(u64, SettingsJob)>, replies: &Sender<Set
             result,
             state: client.state(),
         };
-        publish_background_completion(replies, SettingsWorkerEvent::Done(reply));
+        publish_background_completion(replies, SettingsWorkerEvent::Done(Box::new(reply)));
     }
 }
 

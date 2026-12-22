@@ -64,6 +64,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Queues one job. Without a worker the job runs on this thread and its result is returned now.
     pub(crate) fn submit_job(&mut self, job: SettingsJob, follow: JobFollow) -> Result<(), String> {
+        self.show_planned(&follow);
         if self.settings_worker.is_none() && self.settings_worker_enabled {
             self.settings_worker = SettingsWorker::start().ok();
         }
@@ -119,7 +120,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             };
             match event {
                 Ok(SettingsWorkerEvent::Done(reply)) => {
-                    let (job_changed, error) = self.adopt_finished_job(reply);
+                    let (job_changed, error) = self.adopt_finished_job(*reply);
                     changed |= job_changed;
                     if let Some(error) = error {
                         errors.push(error);
@@ -194,7 +195,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.settings_worker = None;
         self.queued_settings.clear();
         if !self.pending_jobs.is_empty() {
-            self.pending_jobs.clear();
+            let dropped = std::mem::take(&mut self.pending_jobs);
+            for pending in &dropped {
+                self.refuse_plan(&pending.follow);
+            }
             errors.push(message.to_owned());
         }
         // A capture whose reply never comes must not leave key handling armed.
@@ -210,24 +214,51 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 if matches!(follow, JobFollow::CommitHotkey) {
                     self.hotkey_armed = true;
                 }
+                self.refuse_plan(&follow);
                 Err(error)
             }
         }
     }
 
+    /// Shows the display plan a job sets, as soon as it is queued. A UI action that clears the plan
+    /// (begin, revert, primary) then cannot be undone by this job's reply landing afterwards.
+    fn show_planned(&mut self, follow: &JobFollow) {
+        match follow {
+            JobFollow::Arrangement(layout) => self.pending_arrangement = Some(layout.clone()),
+            JobFollow::Rotation(output, rotation) => {
+                self.pending_rotation = Some((output.clone(), *rotation));
+            }
+            _ => {}
+        }
+    }
+
+    /// Clears the plan a refused or lost job showed, unless a later job has replaced it.
+    fn refuse_plan(&mut self, follow: &JobFollow) {
+        match follow {
+            JobFollow::Arrangement(layout) if self.pending_arrangement.as_ref() == Some(layout) => {
+                self.pending_arrangement = None;
+            }
+            JobFollow::Rotation(output, rotation)
+                if self
+                    .pending_rotation
+                    .as_ref()
+                    .is_some_and(|(pending, turn)| pending == output && turn == rotation) =>
+            {
+                self.pending_rotation = None;
+            }
+            _ => {}
+        }
+    }
+
     fn complete_job(&mut self, follow: JobFollow) -> Result<(), String> {
         match follow {
-            JobFollow::None | JobFollow::CommitHotkey | JobFollow::PanelsRead(_) => Ok(()),
+            JobFollow::None
+            | JobFollow::CommitHotkey
+            | JobFollow::PanelsRead(_)
+            | JobFollow::Arrangement(_)
+            | JobFollow::Rotation(..) => Ok(()),
             JobFollow::ArmHotkey => {
                 self.hotkey_armed = true;
-                Ok(())
-            }
-            JobFollow::Arrangement(layout) => {
-                self.pending_arrangement = Some(layout);
-                Ok(())
-            }
-            JobFollow::Rotation(output, rotation) => {
-                self.pending_rotation = Some((output, rotation));
                 Ok(())
             }
             JobFollow::KeepDisplay { persist } => {
