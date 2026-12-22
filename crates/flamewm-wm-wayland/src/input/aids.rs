@@ -3,8 +3,9 @@
 //! bus snapshot, so both read the same keys with the same defaults.
 
 use flamewm_api::settings::{
-    POINTER_SPEED_MAX, POINTER_SPEED_MIN, SettingsSnapshot, setting_bool, setting_integer,
+    POINTER_SPEED_MAX, POINTER_SPEED_MIN, SettingValue, SettingsSnapshot, setting_bool,
 };
+use flamewm_api::settings_groups::effective_value;
 use flamewm_platform::settings::{HotCornerAction, ProductSettings};
 use flamewm_window_core::hot_corner::hot_corners_from_snapshot;
 
@@ -22,16 +23,22 @@ pub(crate) struct Aids {
 
 impl Aids {
     pub(crate) fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
-        let speed = setting_integer(snapshot, "pointerSpeed", 0)
-            .clamp(i64::from(POINTER_SPEED_MIN), i64::from(POINTER_SPEED_MAX));
+        // Group members resolve through their switch (`cursorCustom`), as the startup read does
+        // through `ProductSettings::effective()`. A raw read here would disagree with startup.
+        let speed = match effective_value(snapshot, "pointerSpeed") {
+            Some(SettingValue::Integer(value)) => value,
+            _ => 0,
+        }
+        .clamp(i64::from(POINTER_SPEED_MIN), i64::from(POINTER_SPEED_MAX));
+        let raw_input = matches!(
+            effective_value(snapshot, "pointerRawInput"),
+            Some(SettingValue::Boolean(true))
+        );
         Self {
             sticky_keys: setting_bool(snapshot, "stickyKeys", false),
             shake_to_locate: setting_bool(snapshot, "shakeToLocate", false),
             hot_corners: hot_corners_from_snapshot(snapshot),
-            pointer: (
-                i8::try_from(speed).unwrap_or(0),
-                setting_bool(snapshot, "pointerRawInput", false),
-            ),
+            pointer: (i8::try_from(speed).unwrap_or(0), raw_input),
         }
     }
 
