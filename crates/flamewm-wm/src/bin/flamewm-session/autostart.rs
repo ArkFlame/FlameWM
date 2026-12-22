@@ -360,7 +360,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn deprecated_field_codes_are_dropped_not_rejected() {
         let entry = parse_entry("[Desktop Entry]\nExec=app %D %N --flag %m %v\n").unwrap();
         assert_eq!(
@@ -397,7 +396,7 @@ mod tests {
         );
         let unknown = parse_entry("[Desktop Entry]\nExec=app %z\n").unwrap();
         assert!(command_words(unknown.exec.as_deref().unwrap(), &unknown).is_none());
->    }
+    }
 
     #[test]
     fn entries_skip_non_regular_desktop_files() {
