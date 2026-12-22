@@ -644,7 +644,7 @@ fn uses_upper_group(base: c_ulong, shift: bool, caps: bool) -> bool {
     // Letters of every script (Latin, Cyrillic, Greek) shift under Caps Lock, as xkb's ALPHABETIC
     // type does. Only characters with a one-character case pair count, so ß (whose upper form is
     // "SS") keeps its base level and does not pick up the shifted '?' of its key.
-    let letter = keysym_char(u64::from(base)).is_some_and(has_case_pair);
+    let letter = keysym_char(base).is_some_and(has_case_pair);
     shift != (letter && caps)
 }
 
@@ -741,7 +741,7 @@ unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
         KEYSYM_BACKSPACE => Some(Key::Backspace),
         KEYSYM_ESCAPE => Some(Key::Escape),
         KEYSYM_F1..=KEYSYM_F4 => Some(Key::Function((keysym - KEYSYM_F1) as u8 + 1)),
-        _ => keysym_char(u64::from(keysym)).map(Key::Char),
+        _ => keysym_char(keysym).map(Key::Char),
     }
 }
 
