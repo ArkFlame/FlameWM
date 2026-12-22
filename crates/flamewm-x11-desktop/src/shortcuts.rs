@@ -358,6 +358,8 @@ pub struct ShortcutGrabs {
     /// Bumped each time a commit makes a new `active` set, so lookups cached per generation stay
     /// valid only while the active grabs are unchanged.
     generation: u64,
+    /// Last set that `prepare` resolved successfully. Kept so a keymap change can re-resolve it.
+    desired: Option<BTreeMap<String, KeyBinding>>,
 }
 
 impl ShortcutGrabs {
@@ -368,6 +370,7 @@ impl ShortcutGrabs {
             staged: None,
             degraded: false,
             generation: 0,
+            desired: None,
         }
     }
 
@@ -390,7 +393,19 @@ impl ShortcutGrabs {
     ) -> FlameResult<()> {
         self.staged = None;
         self.staged = Some(build_staged(desired, lookup)?);
+        self.desired = Some(desired.clone());
         Ok(())
+    }
+
+    /// Stages the last prepared set again against `lookup`, so keysyms that moved to other
+    /// keycodes (a keymap change) are grabbed where they now are. `Ok(false)` when nothing was
+    /// prepared yet. Commit the staged set to make it active.
+    pub fn reresolve(&mut self, lookup: &dyn KeycodeLookup) -> FlameResult<bool> {
+        let Some(desired) = self.desired.clone() else {
+            return Ok(false);
+        };
+        self.prepare(&desired, lookup)?;
+        Ok(true)
     }
 
     /// Makes the staged set active, touching only the grabs that differ. A grab the active set
@@ -763,6 +778,33 @@ mod tests {
         // stages when no configured binding owns it. The bare Super binding adds none.
         assert_eq!(backend.grab_calls, 8);
         assert!(backend.held.contains(&base_grab(70, MOD_ALT)));
+    }
+
+    #[test]
+    fn reresolve_moves_grabs_to_the_keycode_the_keysym_now_has() {
+        let mut grabs = ShortcutGrabs::new();
+        let mut backend = FakeBackend::default();
+        install(&mut grabs, &mut backend, &[("Other", "Super+a")]);
+        assert!(backend.held.contains(&base_grab(38, MOD_SUPER)));
+
+        // Keymap change: the `a` keysym moved from keycode 38 to 39.
+        let mut moved = FakeLookup::standard();
+        moved.0.insert(keysym_for_name("a").unwrap(), vec![39]);
+        moved.0.insert(keysym_for_name("A").unwrap(), vec![39]);
+        assert!(grabs.reresolve(&moved).unwrap());
+        grabs.commit(&mut backend).unwrap();
+
+        assert!(backend.held.contains(&base_grab(39, MOD_SUPER)));
+        assert!(!backend.held.contains(&base_grab(38, MOD_SUPER)));
+        assert_eq!(grabs.action_for_key(39, MOD_SUPER), Some("Other"));
+        assert_eq!(grabs.action_for_key(38, MOD_SUPER), None);
+    }
+
+    #[test]
+    fn reresolve_without_a_prepared_set_does_nothing() {
+        let mut grabs = ShortcutGrabs::new();
+        assert!(!grabs.reresolve(&FakeLookup::standard()).unwrap());
+        assert!(!grabs.has_staged());
     }
 
     #[test]

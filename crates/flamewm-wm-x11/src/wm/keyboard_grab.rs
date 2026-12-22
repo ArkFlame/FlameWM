@@ -91,6 +91,16 @@ fn legacy_rect(rect: flamewm_api::Rect) -> Rect {
 }
 
 impl<C: Connection> Wm<'_, C> {
+    /// The server's keyboard mapping changed (`setxkbmap`, `xmodmap`, a layout switch). Drops the
+    /// keysym table, rebuilds the raw modifier map, and moves the passive hotkey grabs to the keycodes
+    /// that now carry their keysyms.
+    pub(super) fn keyboard_mapping_changed(&mut self) -> Result<(), ReplyError> {
+        self.keymap.invalidate();
+        self.reload_raw_modifiers()?;
+        crate::ports::refresh_shortcut_keycodes(self.conn, self.screen().root);
+        Ok(())
+    }
+
     pub(super) fn begin_keyboard_move(&mut self) -> Result<(), ReplyError> {
         self.begin_keyboard_grab(Mode::Move)
     }

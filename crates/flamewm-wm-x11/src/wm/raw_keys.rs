@@ -420,13 +420,7 @@ impl<C: Connection> Wm<'_, C> {
         if super::key_diag_enabled() {
             eprintln!("flamewm: raw keys selected opcode={opcode}");
         }
-        let mapping = self.conn.get_modifier_mapping()?.reply()?;
-        let mut modifiers = ModifierState::from_mapping(
-            usize::from(mapping.keycodes_per_modifier()),
-            &mapping.keycodes,
-        );
-        let pointer = self.conn.query_pointer(self.screen().root)?.reply()?;
-        modifiers.seed(u16::from(pointer.mask));
+        let modifiers = self.read_modifier_state()?;
         self.raw_keys = Some(RawKeys {
             opcode,
             modifiers,
@@ -437,6 +431,31 @@ impl<C: Connection> Wm<'_, C> {
             memo: LookupMemo::default(),
         });
         Ok(())
+    }
+
+    /// Rebuilds the modifier map after a `MappingNotify`, so a key remapped at runtime (Caps Lock to
+    /// Control, a layout switch) is seen as the modifier it is now. No-op before the raw feed exists.
+    pub(super) fn reload_raw_modifiers(&mut self) -> Result<(), ReplyError> {
+        if self.raw_keys.is_none() {
+            return Ok(());
+        }
+        let modifiers = self.read_modifier_state()?;
+        if let Some(raw) = self.raw_keys.as_mut() {
+            raw.modifiers = modifiers;
+        }
+        Ok(())
+    }
+
+    /// The modifier map from the server, with held bits seeded from the live pointer mask.
+    fn read_modifier_state(&self) -> Result<ModifierState, ReplyError> {
+        let mapping = self.conn.get_modifier_mapping()?.reply()?;
+        let mut modifiers = ModifierState::from_mapping(
+            usize::from(mapping.keycodes_per_modifier()),
+            &mapping.keycodes,
+        );
+        let pointer = self.conn.query_pointer(self.screen().root)?.reply()?;
+        modifiers.seed(u16::from(pointer.mask));
+        Ok(modifiers)
     }
 
     /// Replaces the root's raw selection on all master devices: key press/release always, raw

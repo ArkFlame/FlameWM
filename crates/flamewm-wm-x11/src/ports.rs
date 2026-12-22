@@ -802,6 +802,34 @@ pub(crate) fn shortcut_grab_generation() -> u64 {
     shortcut_grabs().generation()
 }
 
+/// Re-resolves the active hotkeys after the server's keyboard mapping changed. Grabs hold keycodes
+/// that were looked up from keysyms at prepare time, so a keymap change leaves them on the keys that
+/// no longer produce the bound keysym. Does nothing before any hotkey set was prepared. A failure is
+/// logged and the previous grabs stay active.
+pub(crate) fn refresh_shortcut_keycodes<C: Connection>(conn: &C, root: Window) {
+    let table = match read_keyboard_table(conn) {
+        Ok(table) => table,
+        Err(error) => {
+            eprintln!("flamewm: keymap changed; shortcuts not refreshed: {}", error.message);
+            return;
+        }
+    };
+    let mut grabs = shortcut_grabs();
+    match grabs.reresolve(&table) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            eprintln!("flamewm: keymap changed; shortcuts not refreshed: {}", error.message);
+            return;
+        }
+    }
+    let mut backend = XGrabBackend::new(conn, root);
+    if let Err(error) = grabs.commit(&mut backend) {
+        grabs.rollback(&mut backend);
+        eprintln!("flamewm: keymap changed; shortcut refresh failed: {}", error.message);
+    }
+}
+
 impl ShortcutPort for X11Desktop {
     fn prepare_shortcuts(&mut self, desired: &BTreeMap<String, KeyBinding>) -> FlameResult<()> {
         let table = read_keyboard_table(&*self.conn)?;
