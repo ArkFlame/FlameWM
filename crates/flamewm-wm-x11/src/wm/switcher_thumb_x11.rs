@@ -695,8 +695,8 @@ mod tests {
         // Production path: handle_damage_notify -> switcher_damaged -> provider.damage.
         provider.damage(client);
         assert!(
-            provider.request(key, monotonic_ms()).is_none(),
-            "damaged preview is not served"
+            provider.request(key, monotonic_ms()).is_some(),
+            "a damaged preview keeps its last frame on screen"
         );
         assert_eq!(
             pump(&mut provider, &mut budget),
