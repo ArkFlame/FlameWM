@@ -4,7 +4,7 @@
 //! writes the same libinput driver properties on every slave pointer: `libinput Accel Speed` (one
 //! float, `percent / 100`) and `libinput Accel Profile Enabled` (adaptive, then flat).
 //!
-//! The XInput2 requests are written by hand, as in `wm/raw_keys.rs`. The x11rb `xinput` feature
+//! The `XInput2` requests are written by hand, as in `wm/raw_keys.rs`. The x11rb `xinput` feature
 //! would also turn the raw key and motion records, which the WM reads as unknown events, into typed
 //! variants, and that would stop the raw key feed.
 //!
@@ -66,7 +66,7 @@ pub(crate) fn note_devices_changed() {
     }
 }
 
-/// True for an `XI_HierarchyChanged` generic event from the XInput `opcode`.
+/// True for an `XI_HierarchyChanged` generic event from the `XInput` `opcode`.
 pub(crate) fn is_hierarchy_event(bytes: &[u8], opcode: u8) -> bool {
     bytes.len() >= 10
         && bytes[0] & 0x7f == GE_GENERIC_EVENT
@@ -113,23 +113,31 @@ pub(crate) fn turn(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> 
         &xi_request(opcode, XI_QUERY_DEVICE, &[0; 4]),
     )?);
     for device in devices {
-        let atoms = property_atoms(&xi_reply(
-            conn,
-            &xi_request(opcode, XI_LIST_PROPERTIES, &device_body(device)),
-        )?);
-        if atoms.contains(&speed_atom) {
-            change_property(conn, opcode, device, speed_atom, float_atom, 32, &speed)?;
-        }
-        if atoms.contains(&profile_atom) {
-            change_property(
+        // A device can be unplugged between the query and these requests. Its error is logged here,
+        // so the remaining pointers still get their values.
+        let written = (|| -> Result<(), ReplyError> {
+            let atoms = property_atoms(&xi_reply(
                 conn,
-                opcode,
-                device,
-                profile_atom,
-                integer_atom,
-                8,
-                &profile,
-            )?;
+                &xi_request(opcode, XI_LIST_PROPERTIES, &device_body(device)),
+            )?);
+            if atoms.contains(&speed_atom) {
+                change_property(conn, opcode, device, speed_atom, float_atom, 32, &speed)?;
+            }
+            if atoms.contains(&profile_atom) {
+                change_property(
+                    conn,
+                    opcode,
+                    device,
+                    profile_atom,
+                    integer_atom,
+                    8,
+                    &profile,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            eprintln!("flamewm: pointer settings not written to device {device}: {error}");
         }
     }
     Ok(())
@@ -219,7 +227,7 @@ pub(crate) fn change_property_request(
     xi_request(opcode, XI_CHANGE_PROPERTY, &body)
 }
 
-/// Request bytes with the 4-byte header: XInput major opcode, minor opcode, and length in 4-byte
+/// Request bytes with the 4-byte header: `XInput` major opcode, minor opcode, and length in 4-byte
 /// units, which includes the header.
 fn xi_request(opcode: u8, minor: u8, body: &[u8]) -> Vec<u8> {
     let units = u16::try_from((4 + body.len()) / 4).unwrap_or(0);
@@ -249,7 +257,7 @@ fn xi_reply(conn: &impl RequestConnection, request: &[u8]) -> Result<Vec<u8>, Re
     Ok(cookie.raw_reply()?.as_ref().to_vec())
 }
 
-/// Major opcode of the XInput extension, or `None` when the server has no XInput.
+/// Major opcode of the `XInput` extension, or `None` when the server has no `XInput`.
 fn xinput_opcode(conn: &impl RequestConnection) -> Result<Option<u8>, ReplyError> {
     let reply = conn.query_extension(b"XInputExtension")?.reply()?;
     Ok(reply.present.then_some(reply.major_opcode))
