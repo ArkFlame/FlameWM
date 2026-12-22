@@ -270,7 +270,8 @@ impl PanelService {
 
     #[must_use]
     pub fn snapshot(&self) -> PanelsSnapshot {
-        let panels = self
+        let primary = self.manager.primary_output();
+        let mut panels: Vec<PanelSnapshot> = self
             .manager
             .panels()
             .map(|panel| PanelSnapshot {
@@ -282,6 +283,10 @@ impl PanelService {
                 window: panel.window_rect(),
             })
             .collect();
+        // The manager is keyed by connector name, so its order is not the display primary.
+        // The shell reads `panels[0]` as the primary (dock, startup popups, work area), so
+        // the RandR primary goes first; the stable sort keeps the rest in key order.
+        panels.sort_by_key(|panel| primary != Some(&panel.output));
         let tasks = self
             .tasks
             .entries()
@@ -384,6 +389,36 @@ mod tests {
         };
         assert!(service.sync_outputs(&third));
         assert_eq!(service.snapshot().panels.len(), 1);
+    }
+
+    #[test]
+    fn randr_primary_panel_leads_the_snapshot_regardless_of_connector_name() {
+        // Key order puts "DP-1" before "eDP-1", but the shell treats panels[0] as primary.
+        let mut service = PanelService::default();
+        let output = |name: &str, x: i32, primary: bool| OutputSnapshot {
+            id: OutputId::new(name),
+            connector: name.to_owned(),
+            edid_identity: String::new(),
+            connected: true,
+            primary,
+            geometry: Rect::new(x, 0, 1920, 1080),
+            current_mode: ModeId(1),
+            modes: Vec::new(),
+            shell_scale_percent: 100,
+            rotation: flamewm_api::display::Rotation::Normal,
+        };
+        assert!(service.sync_outputs(&DisplaySnapshot {
+            generation: 1,
+            outputs: vec![output("DP-1", 0, false), output("eDP-1", 1920, true)],
+            pending: None,
+        }));
+        let ids: Vec<OutputId> = service
+            .snapshot()
+            .panels
+            .iter()
+            .map(|panel| panel.output.clone())
+            .collect();
+        assert_eq!(ids, vec![OutputId::new("eDP-1"), OutputId::new("DP-1")]);
     }
 
     #[test]
