@@ -182,6 +182,13 @@ impl Service {
         }
     }
 
+    /// Kernel `rfkill` uevent: re-reads the Bluetooth switch, then publishes the snapshot if the block
+    /// changed. The revision moves only on a change, so `drain_bluetooth` skips the republish otherwise.
+    pub(super) fn drain_rfkill_uevent(&self) {
+        self.bluetooth.borrow().refresh_rfkill();
+        self.drain_bluetooth();
+    }
+
     /// Dispatches `BlueZ` replies and signals, then publishes the Bluetooth snapshot when it changed.
     /// Same drain order as the X11 runtime: reply consumption, then snapshot.
     pub(super) fn drain_bluetooth(&self) {

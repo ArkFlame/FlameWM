@@ -118,13 +118,22 @@ pub fn rfkill_is_blocked(soft: bool, hard: bool) -> bool {
     soft || hard
 }
 
+/// `class/bluetooth` under sysfs: one directory per adapter, each holding its rfkill switches.
+const SYSFS_BLUETOOTH: &str = "/sys/class/bluetooth";
+
 /// Reads the adapter rfkill switches from sysfs; unreadable switches mean "not blocked".
-/// Mirrors `vela_bt_adapter_switch` in `.vendor/vela-main/bluetooth/src/rfkill.c`. No polling.
+/// Mirrors `vela_bt_adapter_switch` in `.vendor/vela-main/bluetooth/src/rfkill.c`. Read on demand
+/// only: the caller re-reads on a kernel `rfkill` uevent or an adapter change, never on a timer.
 fn adapter_rfkill_blocked(adapter: &str) -> bool {
+    adapter_rfkill_blocked_in(std::path::Path::new(SYSFS_BLUETOOTH), adapter)
+}
+
+/// [`adapter_rfkill_blocked`] under an explicit sysfs root, so tests can use a fake tree.
+fn adapter_rfkill_blocked_in(root: &std::path::Path, adapter: &str) -> bool {
     if !is_adapter_name(adapter) {
         return false;
     }
-    let Ok(entries) = std::fs::read_dir(format!("/sys/class/bluetooth/{adapter}")) else {
+    let Ok(entries) = std::fs::read_dir(root.join(adapter)) else {
         return false;
     };
     for entry in entries.flatten() {
@@ -973,7 +982,12 @@ pub struct BluetoothDeviceControl {
     link: RefCell<BusLink>,
     state: RefCell<BluetoothState>,
     dormant: DormantWatch,
-    rfkill_blocked: bool,
+    /// Adapter rfkill block, refreshed on kernel `rfkill` uevents and adapter changes (never on a timer).
+    rfkill_blocked: Cell<bool>,
+    /// Adapter path `rfkill_blocked` was last read for; a different observed adapter re-reads it.
+    rfkill_adapter: RefCell<String>,
+    /// sysfs `class/bluetooth` root the switches are read from (`SYSFS_BLUETOOTH` in production).
+    rfkill_root: PathBuf,
     /// Persisted explicit user choice, read once at connect; `None` leaves the system default.
     power_intent: Option<PowerIntent>,
     power_store: Option<PathBuf>,
@@ -997,7 +1011,9 @@ impl BluetoothDeviceControl {
             }),
             state: RefCell::new(BluetoothState::new(adapter_object(DEFAULT_ADAPTER))),
             dormant,
-            rfkill_blocked: adapter_rfkill_blocked(DEFAULT_ADAPTER),
+            rfkill_blocked: Cell::new(adapter_rfkill_blocked(DEFAULT_ADAPTER)),
+            rfkill_adapter: RefCell::new(adapter_object(DEFAULT_ADAPTER)),
+            rfkill_root: PathBuf::from(SYSFS_BLUETOOTH),
             power_intent: power_store.as_deref().and_then(bluetooth_power::load),
             power_store,
             power_restore: RefCell::new(StartupPowerRestore::default()),
@@ -1086,10 +1102,32 @@ impl BluetoothDeviceControl {
     }
 
     /// Counter of snapshot-visible state changes. Equal values mean `snapshot()` would return the
-    /// same content, so callers can skip it. Rfkill is fixed at connect and does not bump it.
+    /// same content, so callers can skip it. A changed rfkill block bumps it via `refresh_rfkill`.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.state.borrow().revision
+    }
+
+    /// Re-reads the rfkill switches of the adapter `BlueZ` reports. The caller runs it on each kernel
+    /// `rfkill` uevent, and `on_ready` runs it when the observed adapter changes, so a block applied or
+    /// lifted after startup is seen. The revision moves only when the flag changes.
+    pub fn refresh_rfkill(&self) {
+        let path = self.state.borrow().adapter_path.clone();
+        let adapter = path.rsplit('/').next().unwrap_or(DEFAULT_ADAPTER);
+        let blocked = adapter_rfkill_blocked_in(&self.rfkill_root, adapter);
+        *self.rfkill_adapter.borrow_mut() = path;
+        if self.rfkill_blocked.get() != blocked {
+            self.rfkill_blocked.set(blocked);
+            self.state.borrow_mut().bump();
+        }
+    }
+
+    /// Re-reads rfkill only when the observed adapter differs from the one it was last read for.
+    fn sync_rfkill_adapter(&self) {
+        let changed = self.state.borrow().adapter_path != *self.rfkill_adapter.borrow();
+        if changed {
+            self.refresh_rfkill();
+        }
     }
 
     /// Latest adapter and device state. Empty and unpowered until the first reply arrives.
@@ -1097,10 +1135,11 @@ impl BluetoothDeviceControl {
     pub fn snapshot(&self) -> BluetoothSnapshot {
         let shared = self.state.borrow().cached_snapshot();
         let mut snapshot = (*shared).clone();
-        if self.rfkill_blocked {
+        let blocked = self.rfkill_blocked.get();
+        if blocked {
             snapshot.available = false;
         }
-        snapshot.blocked = self.rfkill_blocked;
+        snapshot.blocked = blocked;
         snapshot
     }
 
@@ -1160,6 +1199,7 @@ impl BluetoothDeviceControl {
             // The match rules survive a daemon restart on the bus; only the object list is stale.
             self.request_objects()?;
         }
+        self.sync_rfkill_adapter();
         self.restore_startup_power();
         Ok(count)
     }
@@ -1255,7 +1295,7 @@ impl BluetoothDeviceControl {
         let adapter = {
             let mut state = self.state.borrow_mut();
             state.expire_pending(Instant::now());
-            if want && (!state.available || !state.powered || self.rfkill_blocked) {
+            if want && (!state.available || !state.powered || self.rfkill_blocked.get()) {
                 return Ok(false);
             }
             if state.discovery_settled(&state.adapter_path, want) {
@@ -1316,7 +1356,7 @@ impl BluetoothDeviceControl {
             let _ = self.set_discovering(false);
         }
         let state = self.state.borrow();
-        if !state.available || self.rfkill_blocked || state.powered == powered {
+        if !state.available || self.rfkill_blocked.get() || state.powered == powered {
             return Ok(());
         }
         let link = self.link.borrow();
@@ -1694,6 +1734,74 @@ mod tests {
         })
     }
 
+    /// A fresh fake `class/bluetooth` root under the temp dir; the caller removes it.
+    fn fake_rfkill_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-rfkill-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn write_switch(root: &std::path::Path, adapter: &str, switch: &str, soft: &str) {
+        let dir = root.join(adapter).join(switch);
+        std::fs::create_dir_all(&dir).expect("switch dir");
+        std::fs::write(dir.join("soft"), soft).expect("soft");
+        std::fs::write(dir.join("hard"), "0\n").expect("hard");
+    }
+
+    #[test]
+    fn rfkill_block_follows_the_sysfs_switch_between_snapshots() {
+        let root = fake_rfkill_root("follow");
+        write_switch(&root, "hci0", "rfkill0", "0\n");
+        let control = BluetoothDeviceControl {
+            link: absent_link(1, None),
+            state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
+            dormant: DormantWatch::new().expect("pair"),
+            rfkill_blocked: Cell::new(adapter_rfkill_blocked_in(&root, "hci0")),
+            rfkill_adapter: RefCell::new(ADAPTER.to_owned()),
+            rfkill_root: root.clone(),
+            power_intent: None,
+            power_store: None,
+            power_restore: RefCell::new(StartupPowerRestore::default()),
+            user_power_toggled: Cell::new(false),
+            pending_power: Cell::new(None),
+        };
+        assert!(!control.snapshot().blocked);
+
+        // A block applied after startup is seen by the next refresh and moves the revision.
+        let unblocked = control.revision();
+        write_switch(&root, "hci0", "rfkill0", "1\n");
+        control.refresh_rfkill();
+        assert!(control.snapshot().blocked);
+        assert!(!control.snapshot().available);
+        assert_ne!(control.revision(), unblocked);
+
+        // A lifted block clears the flag without a restart.
+        let blocked = control.revision();
+        write_switch(&root, "hci0", "rfkill0", "0\n");
+        control.refresh_rfkill();
+        assert!(!control.snapshot().blocked);
+        assert_ne!(control.revision(), blocked);
+
+        // An unchanged switch leaves the revision alone, so no republish happens.
+        let settled = control.revision();
+        control.refresh_rfkill();
+        assert_eq!(control.revision(), settled);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rfkill_reads_the_adapter_bluez_selected_not_a_fixed_hci0() {
+        let root = fake_rfkill_root("hci1");
+        write_switch(&root, "hci1", "rfkill2", "1\n");
+        assert!(adapter_rfkill_blocked_in(&root, "hci1"));
+        // hci0 has no switch here, so a hard-wired hci0 read would wrongly report "not blocked".
+        assert!(!adapter_rfkill_blocked_in(&root, "hci0"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn absent_bus_rejects_requests_without_panicking() {
         let dormant = DormantWatch::new().expect("pair");
@@ -1701,7 +1809,9 @@ mod tests {
             link: absent_link(1, None),
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
-            rfkill_blocked: false,
+            rfkill_blocked: Cell::new(false),
+            rfkill_adapter: RefCell::new(ADAPTER.to_owned()),
+            rfkill_root: PathBuf::from(SYSFS_BLUETOOTH),
             power_intent: None,
             power_store: None,
             power_restore: RefCell::new(StartupPowerRestore::default()),
@@ -1724,7 +1834,9 @@ mod tests {
             link: absent_link(1, None),
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
-            rfkill_blocked: false,
+            rfkill_blocked: Cell::new(false),
+            rfkill_adapter: RefCell::new(ADAPTER.to_owned()),
+            rfkill_root: PathBuf::from(SYSFS_BLUETOOTH),
             power_intent: None,
             power_store: None,
             power_restore: RefCell::new(StartupPowerRestore::default()),
@@ -1743,7 +1855,9 @@ mod tests {
             link: absent_link(1, Some(Instant::now() + wait)),
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant: DormantWatch::new().expect("pair"),
-            rfkill_blocked: false,
+            rfkill_blocked: Cell::new(false),
+            rfkill_adapter: RefCell::new(ADAPTER.to_owned()),
+            rfkill_root: PathBuf::from(SYSFS_BLUETOOTH),
             power_intent: None,
             power_store: None,
             power_restore: RefCell::new(StartupPowerRestore::default()),

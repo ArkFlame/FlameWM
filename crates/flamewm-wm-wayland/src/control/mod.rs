@@ -318,10 +318,17 @@ pub fn install(
                         }
                         return Ok(PostAction::Remove);
                     }
-                    if flamewm_integrations_linux::device_watch::drain_power_supply(socket)
+                    let events =
+                        flamewm_integrations_linux::device_watch::drain_kernel_events(socket);
+                    if events.power_supply
                         && let Some(service) = state.control.clone()
                     {
                         service.drain_power_uevent();
+                    }
+                    if events.rfkill
+                        && let Some(service) = state.control.clone()
+                    {
+                        service.drain_rfkill_uevent();
                     }
                     Ok(PostAction::Continue)
                 },

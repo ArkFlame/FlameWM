@@ -199,9 +199,10 @@ fn run_session(
     let mut power_registration = register(LinuxIntegrationSource::Power);
     let mut power_profiles_registration = register(LinuxIntegrationSource::PowerProfiles);
     let _bluetooth_registration = register(LinuxIntegrationSource::Bluetooth);
-    // Battery, event-driven first: a kernel `power_supply` uevent (battery or AC change) reads
-    // sysfs immediately. With this source live the 60 s fallback poll is disarmed, so an idle
-    // session has no battery wakeups; without netlink the poll stays as the only source.
+    // Kernel uevents, event-driven: a `power_supply` uevent (battery or AC change) reads sysfs
+    // immediately, and an `rfkill` uevent (a radio switch changed) re-reads the Bluetooth block.
+    // With this source live the 60 s battery fallback poll is disarmed, so an idle session has no
+    // battery wakeups; without netlink the poll stays as the only source.
     let uevent_socket = flamewm_integrations_linux::device_watch::open_kernel_uevents();
     let _power_uevent_registration = match uevent_socket {
         Ok(uevents) => {
@@ -216,10 +217,17 @@ fn run_session(
                         }
                         return FdAction::Remove;
                     }
-                    if flamewm_integrations_linux::device_watch::drain_power_supply(source)
+                    let events =
+                        flamewm_integrations_linux::device_watch::drain_kernel_events(source);
+                    if (events.power_supply || events.rfkill)
                         && let Some(runtime) = integrations_for_uevent.borrow_mut().as_mut()
                     {
-                        runtime.refresh_power_sysfs_uevent(Instant::now());
+                        if events.power_supply {
+                            runtime.refresh_power_sysfs_uevent(Instant::now());
+                        }
+                        if events.rfkill {
+                            runtime.refresh_bluetooth_rfkill();
+                        }
                     }
                     FdAction::Continue
                 },
@@ -448,6 +456,12 @@ fn run_session(
     let power_cpu_due_for_hook = Rc::new(Cell::new(None::<Instant>));
     // Backlight freshness deadline: the panel is re-read only once it has passed (None reads now).
     let brightness_read_due_for_hook = Rc::new(Cell::new(None::<Instant>));
+    // Queued SetBrightness replies and their deadline are drained from the reactor, never on the turn.
+    let brightness_wake = brightness_wake::BrightnessWake::new(
+        reactor.borrow().handle(),
+        Rc::clone(&integrations),
+        Rc::clone(&brightness_read_due_for_hook),
+    );
     let published_revisions_for_hook = Rc::new(Cell::new(PublishedIntegrationRevisions::default()));
     let host_for_hook = Rc::clone(&host);
     let control_for_hook = Rc::clone(&control);
@@ -597,6 +611,8 @@ fn run_session(
                 let reconciled = integrations.reconcile()?;
                 // Sysfs battery poll, armed as a reactor wake below; a no-op until it is due.
                 integrations.poll_power_sysfs(Instant::now());
+                // Arms the reply watch and deadline timer for brightness writes queued by the last turn.
+                brightness_wake.arm(integrations);
                 // Snapshots are rebuilt only when their revision moved since the last publish;
                 // an equal revision means the update would be a no-op. The first turn always
                 // publishes because the stored revisions start as `None`.
@@ -1093,6 +1109,7 @@ fn keep_first_error<T>(slot: &RefCell<Option<T>>, error: T) {
 fn any_from_flame(error: flamewm_api::FlameError) -> AnyError {
     Box::new(std::io::Error::other(error.to_string()))
 }
+mod brightness_wake;
 mod control;
 mod providers;
 mod settings;

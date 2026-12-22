@@ -22,7 +22,7 @@ use crate::power::power_rate_mw;
 pub const POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
 
 /// Fallback sysfs cadence. The compositor reads sysfs on each kernel `power_supply` uevent
-/// (`device_watch::drain_power_supply`), so this timer only matters on hosts without netlink.
+/// (`device_watch::drain_kernel_events`), so this timer only matters on hosts without netlink.
 /// One minute keeps that fallback at one wakeup per minute. Never shorter than 30 s.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -144,12 +144,24 @@ fn read_battery(reader: &mut AttrReader, dir: &Path) -> Option<Battery> {
     }
     let percent = percent_in(reader);
     let state = state_of(reader.text("status"));
-    let power_uw = reader.u64("power_now").filter(|value| *value > 0);
+    let power_uw = reader
+        .u64("power_now")
+        .or_else(|| power_from_current_voltage(reader))
+        .filter(|value| *value > 0);
     Some(Battery {
         percent,
         state,
         power_uw,
     })
+}
+
+/// Microwatts from `current_now` (µA) × `voltage_now` (µV), for batteries that expose no `power_now`.
+/// The product is in picowatts, so it is divided by 10^6. `u128` keeps the product from overflowing.
+fn power_from_current_voltage(reader: &mut AttrReader) -> Option<u64> {
+    let current = reader.u64("current_now")?;
+    let voltage = reader.u64("voltage_now")?;
+    let microwatts = u128::from(current) * u128::from(voltage) / 1_000_000;
+    Some(u64::try_from(microwatts).unwrap_or(u64::MAX))
 }
 
 /// Percentage from the first readable field: `capacity`, energy, charge, then `capacity_level`.
@@ -515,7 +527,9 @@ impl SysfsPower {
 
 /// Picks the battery source for the indicator. A system battery found in sysfs wins; otherwise a
 /// present `UPower` display device; otherwise sysfs (available, no battery) or `UPower` as-is.
-/// The `UPower` battery menu CPU sample is carried over whichever source wins.
+/// The `UPower` battery menu CPU sample is carried over whichever source wins. The sysfs reader has
+/// no time-remaining estimate and may have no rate, so `UPower`'s rate and estimates fill those gaps
+/// when it reports the same battery state. A sysfs value, when present, always wins.
 #[must_use]
 pub fn merge_power(sysfs: PowerSnapshot, upower: PowerSnapshot) -> PowerSnapshot {
     let chosen = if sysfs.present {
@@ -527,10 +541,16 @@ pub fn merge_power(sysfs: PowerSnapshot, upower: PowerSnapshot) -> PowerSnapshot
     } else {
         upower
     };
-    PowerSnapshot {
+    let mut merged = PowerSnapshot {
         cpu_percent: upower.cpu_percent,
         ..chosen
+    };
+    if upower.present && upower.state == merged.state {
+        merged.power_rate_mw = merged.power_rate_mw.or(upower.power_rate_mw);
+        merged.time_to_empty_secs = merged.time_to_empty_secs.or(upower.time_to_empty_secs);
+        merged.time_to_full_secs = merged.time_to_full_secs.or(upower.time_to_full_secs);
     }
+    merged
 }
 
 #[cfg(test)]
@@ -616,6 +636,24 @@ mod tests {
         assert_eq!(snapshot.percent, 75);
         assert_eq!(snapshot.state, PowerState::Discharging);
         assert_eq!(snapshot.power_rate_mw, Some(8000));
+    }
+
+    #[test]
+    fn current_and_voltage_give_the_rate_when_power_now_is_missing() {
+        let sysfs = FakeSysfs::new("current-voltage");
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "60"),
+                ("status", "Discharging"),
+                ("current_now", "2000000"),
+                ("voltage_now", "12000000"),
+            ],
+        );
+        let snapshot = read_power_supply(&sysfs.root);
+        // 2 A × 12 V = 24 W.
+        assert_eq!(snapshot.power_rate_mw, Some(24_000));
     }
 
     #[test]
@@ -878,6 +916,52 @@ mod tests {
         assert!(
             POLL_INTERVAL <= Duration::from_secs(120),
             "{POLL_INTERVAL:?}"
+        );
+    }
+
+    #[test]
+    fn merge_carries_upower_rate_and_estimates_into_a_sysfs_battery() {
+        let sysfs_battery = PowerSnapshot {
+            available: ServiceAvailability::Available,
+            present: true,
+            percent: 40,
+            state: PowerState::Discharging,
+            cpu_percent: None,
+            power_rate_mw: None,
+            time_to_empty_secs: None,
+            time_to_full_secs: None,
+        };
+        let upower_battery = PowerSnapshot {
+            cpu_percent: Some(3),
+            power_rate_mw: Some(9_500),
+            time_to_empty_secs: Some(7_200),
+            time_to_full_secs: None,
+            ..sysfs_battery
+        };
+        let merged = merge_power(sysfs_battery, upower_battery);
+        assert_eq!(merged.power_rate_mw, Some(9_500));
+        assert_eq!(merged.time_to_empty_secs, Some(7_200));
+        assert_eq!(merged.time_to_full_secs, None);
+        assert_eq!(merged.cpu_percent, Some(3));
+
+        // A sysfs rate is authoritative when present.
+        let sysfs_with_rate = PowerSnapshot {
+            power_rate_mw: Some(8_000),
+            ..sysfs_battery
+        };
+        assert_eq!(
+            merge_power(sysfs_with_rate, upower_battery).power_rate_mw,
+            Some(8_000)
+        );
+
+        // UPower estimates for another battery state describe a different flow: not carried.
+        let charging_upower = PowerSnapshot {
+            state: PowerState::Charging,
+            ..upower_battery
+        };
+        assert_eq!(
+            merge_power(sysfs_battery, charging_upower).time_to_empty_secs,
+            None
         );
     }
 

@@ -371,16 +371,59 @@ impl LinuxIntegrationRuntime {
         self.bluetooth.revision()
     }
 
+    /// A kernel `rfkill` uevent arrived: re-reads the Bluetooth switch. The revision moves only on a change.
+    pub fn refresh_bluetooth_rfkill(&self) {
+        self.bluetooth.refresh_rfkill();
+    }
+
     /// Reads the panel backlight on demand; the generation only moves when the observed
     /// percent changes, so a stale-key fence is stable between turns.
     pub fn brightness_snapshot(&mut self) -> BrightnessSnapshot {
         self.brightness.snapshot()
     }
 
-    /// Routes one brightness action to the panel device.
+    /// Routes one brightness action to the panel device. Queued: the logind call is sent without
+    /// waiting, and the reactor drains its reply through [`Self::drain_brightness`], so the compositor
+    /// thread never blocks on logind (up to its 2 s timeout).
     pub fn set_brightness(&mut self, action: BrightnessAction) -> FlameResult<()> {
-        self.brightness
-            .set_percent(action.percent, action.generation)
+        self.brightness.set_queued(true);
+        let result = self
+            .brightness
+            .set_percent(action.percent, action.generation);
+        self.brightness.set_queued(false);
+        result
+    }
+
+    /// System-bus fd carrying queued `SetBrightness` replies. Handed out once, so the reactor watches
+    /// it a single time; `None` when there is no bus or it was already handed out.
+    #[must_use]
+    pub fn brightness_reply_fd(&self) -> Option<std::os::fd::RawFd> {
+        if self.brightness.wake_armed() {
+            return None;
+        }
+        let fd = self.brightness.bus_fd()?;
+        self.brightness.mark_wake_armed();
+        Some(fd)
+    }
+
+    /// Deadline of the oldest queued brightness write, when no deadline timer is armed yet. Claims
+    /// the single timer: the caller must arm it, or call [`Self::release_brightness_timer`].
+    #[must_use]
+    pub fn claim_brightness_deadline(&self) -> Option<std::time::Instant> {
+        let deadline = self.brightness.earliest_deadline()?;
+        self.brightness.claim_timer().then_some(deadline)
+    }
+
+    /// Releases the deadline timer claim once its timer has fired or could not be armed.
+    pub fn release_brightness_timer(&self) {
+        self.brightness.release_timer();
+    }
+
+    /// Reads the queued brightness replies and expires overdue ones. Returns `true` when a queued
+    /// write finished, so the caller re-reads the panel level for publication.
+    pub fn drain_brightness(&mut self) -> bool {
+        self.brightness.drain_reply();
+        self.brightness.take_completed()
     }
 
     /// One CPU sample while the battery menu is open. Returns true when the published value changed.

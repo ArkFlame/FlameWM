@@ -34,23 +34,43 @@ pub fn is_power_supply_uevent(datagram: &[u8]) -> bool {
         .any(|field| field == b"SUBSYSTEM=power_supply")
 }
 
+/// True when a kernel uevent datagram belongs to the rfkill class: a radio switch (Bluetooth, Wi-Fi, …)
+/// changed state. The kernel emits one on every switch change, so it replaces polling the sysfs switch.
+#[must_use]
+pub fn is_rfkill_uevent(datagram: &[u8]) -> bool {
+    datagram
+        .split(|byte| *byte == 0)
+        .any(|field| field == b"SUBSYSTEM=rfkill")
+}
+
+/// The kernel uevent classes the session reacts to, from one drain of the socket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelEvents {
+    /// A battery or AC adapter changed state.
+    pub power_supply: bool,
+    /// A radio switch changed state, so a Bluetooth block may have been applied or lifted.
+    pub rfkill: bool,
+}
+
 /// Opens the kernel uevent multicast socket, non-blocking, for a calloop readiness source. The caller
-/// owns it and drains it with [`drain_power_supply`]. Fails in a sandbox without netlink, where the
+/// owns it and drains it with [`drain_kernel_events`]. Fails in a sandbox without netlink, where the
 /// caller falls back to its timer.
 pub fn open_kernel_uevents() -> io::Result<OwnedFd> {
     uevent_socket()
 }
 
-/// Reads every queued uevent from a socket from [`open_kernel_uevents`]; returns true when one of them
-/// concerns the power-supply class. Stops at the first would-block, so it never waits.
+/// Reads every queued uevent from a socket from [`open_kernel_uevents`] and reports which classes
+/// arrived. Stops at the first would-block, so it never waits.
 #[must_use]
-pub fn drain_power_supply(socket: &OwnedFd) -> bool {
+pub fn drain_kernel_events(socket: &OwnedFd) -> KernelEvents {
     let mut buffer = [0_u8; 8192];
-    let mut power = false;
+    let mut events = KernelEvents::default();
     while let Ok((_, len)) = recv(socket, &mut buffer[..], RecvFlags::empty()) {
-        power |= is_power_supply_uevent(&buffer[..len]);
+        let datagram = &buffer[..len];
+        events.power_supply |= is_power_supply_uevent(datagram);
+        events.rfkill |= is_rfkill_uevent(datagram);
     }
-    power
+    events
 }
 
 fn uevent_socket() -> io::Result<OwnedFd> {
@@ -175,6 +195,15 @@ mod tests {
         assert!(is_power_supply_uevent(battery));
         assert!(!is_power_supply_uevent(block));
         assert!(!is_power_supply_uevent(b"SUBSYSTEM=power_supplyx\0"));
+    }
+
+    #[test]
+    fn only_rfkill_uevents_reread_the_radio_switch() {
+        let switch = b"change@/devices/platform/x/rfkill0\0ACTION=change\0SUBSYSTEM=rfkill\0";
+        let battery = b"change@/devices/platform/x/power_supply/BAT0\0SUBSYSTEM=power_supply\0";
+        assert!(is_rfkill_uevent(switch));
+        assert!(!is_rfkill_uevent(battery));
+        assert!(!is_rfkill_uevent(b"SUBSYSTEM=rfkillx\0"));
     }
 
     #[test]
