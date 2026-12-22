@@ -10,25 +10,12 @@ pub(super) fn add_app_compatibility_environment(
     processes: &mut [ProcessPlan],
     existing_env: &BTreeMap<String, String>,
 ) {
-    let version = flamewm_session_core::resolve_browser_kwallet_version(existing_env);
+    let selection = existing_env.get("FLAMEWM_BRAVE_PASSWORD_STORE");
     for process in processes {
-        if let Some(version) = version {
-            // Only explicit or inherited KDE provenance is a browser hint.
-            process
-                .environment
-                .insert("KDE_SESSION_VERSION".to_owned(), version.to_owned());
-        }
-        if let Some(selection) = existing_env.get("FLAMEWM_BRAVE_PASSWORD_STORE") {
+        if let Some(selection) = selection {
             process
                 .environment
                 .insert("FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(), selection.clone());
-        } else if let Some(version) = version {
-            // Preserve the trusted KDE provenance after removing the global
-            // KDE identity from session children.
-            process.environment.insert(
-                "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-                format!("kwallet{version}"),
-            );
         }
     }
 }

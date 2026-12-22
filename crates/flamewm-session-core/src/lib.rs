@@ -443,8 +443,8 @@ pub fn is_brave_desktop_id(id: &str) -> bool {
     matches!(id, "brave-browser.desktop" | "brave-browser-stable.desktop" | "com.brave.Browser.desktop")
 }
 
-/// Resolve a browser backend only from explicit selection or a KDE session
-/// identity. Installed daemons alone do not establish a profile's key.
+/// Resolve Brave's backend only from an explicit selection. Session identity
+/// and installed daemons do not establish a profile's encryption key.
 #[must_use]
 pub fn resolve_browser_kwallet_version(
     environment: &BTreeMap<String, String>,
@@ -453,22 +453,10 @@ pub fn resolve_browser_kwallet_version(
         .get("FLAMEWM_BRAVE_PASSWORD_STORE")
         .map(String::as_str)
     {
-        Some("kwallet5") => return Some("5"),
-        Some("kwallet6") => return Some("6"),
-        Some(_) => return None,
-        None => {}
+        Some("kwallet5") => Some("5"),
+        Some("kwallet6") => Some("6"),
+        _ => None,
     }
-    if environment
-        .get("XDG_CURRENT_DESKTOP")
-        .is_some_and(|desktop| desktop.split(':').any(|part| part == "KDE"))
-    {
-        return match environment.get("KDE_SESSION_VERSION").map(String::as_str) {
-            Some("5") => Some("5"),
-            Some("6") => Some("6"),
-            _ => None,
-        };
-    }
-    None
 }
 
 #[cfg(test)]
@@ -485,14 +473,14 @@ mod browser_provenance_tests {
     }
 
     #[test]
-    fn browser_wallet_requires_explicit_or_kde_session_provenance() {
+    fn browser_wallet_requires_explicit_profile_selection() {
         let mut env = BTreeMap::from([
             ("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned()),
             ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
         ]);
         assert_eq!(resolve_browser_kwallet_version(&env), None);
         env.insert("XDG_CURRENT_DESKTOP".to_owned(), "KDE".to_owned());
-        assert_eq!(resolve_browser_kwallet_version(&env), Some("6"));
+        assert_eq!(resolve_browser_kwallet_version(&env), None);
         env.insert(
             "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
             "kwallet5".to_owned(),

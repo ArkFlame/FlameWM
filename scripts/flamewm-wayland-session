@@ -1082,12 +1082,8 @@ fi
 # Session identity is stated here instead of inherited: a display manager hands the greeter's own
 # values to the login session, and a stale `XDG_SESSION_TYPE=x11` or another desktop's name would
 # make clients pick the wrong toolkit path or the wrong integration.
-# Preserve explicit KDE provenance before removing the greeter identity.
-if [[ -z ${FLAMEWM_BRAVE_PASSWORD_STORE+x} && ${XDG_CURRENT_DESKTOP:-} == *KDE* ]]; then
-    case ${KDE_SESSION_VERSION:-} in
-        5|6) export FLAMEWM_BRAVE_PASSWORD_STORE="kwallet$KDE_SESSION_VERSION" ;;
-    esac
-fi
+# Browser profile encryption cannot be inferred from the greeter's identity.
+# Preserve an explicit FLAMEWM_BRAVE_PASSWORD_STORE if supplied.
 unset KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID
 export XDG_SESSION_TYPE=wayland
 desktop_note=""
