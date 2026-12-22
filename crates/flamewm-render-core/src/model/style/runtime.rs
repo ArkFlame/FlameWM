@@ -446,6 +446,19 @@ impl RuntimeDocument {
         Ok(())
     }
 
+    /// Scales every computed font size by `scale` (1.0 = unchanged), before the global offset.
+    pub fn set_ui_text_scale(&mut self, scale: f32) -> Result<(), String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err("UI text scale must be a positive finite factor".to_string());
+        }
+        if self.ui_text_scale != scale {
+            self.ui_text_scale = scale;
+            self.bump_font_revision();
+            self.touch();
+        }
+        Ok(())
+    }
+
     /// Global on/off for the shared text shadow token; off paints every text run without it.
     pub fn set_ui_text_shadow(&mut self, enabled: bool) {
         if self.ui_text_shadow != enabled {
@@ -549,8 +562,9 @@ impl RuntimeDocument {
         let has_geometry = geometry.is_some();
         let has_style = style_override.is_some();
         let is_visible = self.is_visible(index);
-        let needs_font_adjust =
-            self.ui_font_size_offset != 0.0 || (self.ui_font_bold && base_style.font_weight < 600);
+        let needs_font_adjust = self.ui_font_size_offset != 0.0
+            || self.ui_text_scale != 1.0
+            || (self.ui_font_bold && base_style.font_weight < 600);
         let group = self.group_opacity_factor(index);
         if !has_geometry && !has_style && is_visible && !needs_font_adjust && group == 1.0 {
             return std::borrow::Cow::Borrowed(base_style);
@@ -592,7 +606,8 @@ impl RuntimeDocument {
             apply!(flex_direction, font_size, font_weight);
             apply!(overflow_x, overflow_y);
         }
-        style.font_size = (style.font_size + self.ui_font_size_offset).max(6.0);
+        style.font_size =
+            (style.font_size * self.ui_text_scale + self.ui_font_size_offset).max(6.0);
         if self.ui_font_bold && style.font_weight < 600 {
             style.font_weight = 600;
         }

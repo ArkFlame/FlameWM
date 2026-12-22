@@ -113,5 +113,5 @@ fn night_light_schedule_shows_fixed_times_whenever_the_schedule_is_on() {
     application.sync(&mut document).expect("sync schedule");
     assert!(document.visible["night-shift-start-row"]);
     assert!(document.visible["night-shift-end-row"]);
-    assert!(!document.visible.contains_key("night-shift-mode-row"));
+    assert!(document.visible["night-shift-mode-row"]);
 }

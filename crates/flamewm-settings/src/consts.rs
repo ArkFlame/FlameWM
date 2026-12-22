@@ -26,6 +26,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "a11y-high-contrast-on",
     "a11y-reduced-motion-on",
     "a11y-sticky-keys-on",
+    "a11y-slow-keys-on",
     "a11y-shake-locate-on",
     "anim-start-on",
     "anim-window-on",
@@ -117,6 +118,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "stickyKeys",
         "a11y-sticky-keys-on",
         "a11y-sticky-keys-off",
+        false,
+    ),
+    (
+        "slowKeys",
+        "a11y-slow-keys-on",
+        "a11y-slow-keys-off",
         false,
     ),
     (

@@ -394,6 +394,7 @@ struct FontLayoutState {
     size_offset_bits: u32,
     bold: bool,
     scale_bits: u32,
+    text_scale_bits: u32,
 }
 
 /// Cloning is derived, so memo-adjacent interior state is copied per document, never shared:
@@ -491,6 +492,8 @@ pub struct RuntimeDocument {
     pub(super) ui_font_family: String,
     pub(super) ui_font_size_offset: f32,
     pub(super) ui_font_bold: bool,
+    /// Multiplier on every computed font size (1.0 = unchanged); the shell's text-size setting.
+    pub(super) ui_text_scale: f32,
     /// Global text-shadow gate; off suppresses every text shadow at paint time.
     pub(super) ui_text_shadow: bool,
     pub(super) ui_scale: f32,
@@ -591,6 +594,7 @@ impl RuntimeDocument {
             ui_font_family: "IBM Plex Sans".to_string(),
             ui_font_size_offset: 0.0,
             ui_font_bold: false,
+            ui_text_scale: 1.0,
             ui_text_shadow: true,
             ui_scale: 1.0,
             attribute_overrides: FastMap::default(),
@@ -725,6 +729,7 @@ impl RuntimeDocument {
             && stored.size_offset_bits == self.ui_font_size_offset.to_bits()
             && stored.bold == self.ui_font_bold
             && stored.scale_bits == self.ui_scale.to_bits()
+            && stored.text_scale_bits == self.ui_text_scale.to_bits()
     }
 
     /// Snapshots the current font inputs for storage. Callers take this only when a state is
@@ -735,6 +740,7 @@ impl RuntimeDocument {
             size_offset_bits: self.ui_font_size_offset.to_bits(),
             bold: self.ui_font_bold,
             scale_bits: self.ui_scale.to_bits(),
+            text_scale_bits: self.ui_text_scale.to_bits(),
         }
     }
 
@@ -775,6 +781,7 @@ impl RuntimeDocument {
         mix(&mut hash, &self.ui_font_size_offset.to_bits().to_le_bytes());
         mix(&mut hash, &[u8::from(self.ui_font_bold)]);
         mix(&mut hash, &self.ui_scale.to_bits().to_le_bytes());
+        mix(&mut hash, &self.ui_text_scale.to_bits().to_le_bytes());
         self.font_stamp_cache.set(Some((self.font_revision, hash)));
         hash
     }

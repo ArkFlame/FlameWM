@@ -92,6 +92,7 @@ mod tests {
         "keyboard-layout-pt",
         "keyboard-layout-br",
         "window-margin-value",
+        "text-scale-value",
         "taskbar-floating-margin-value",
         "taskbar-floating-radius-value",
         "wallpaper-fit-value",

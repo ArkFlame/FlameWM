@@ -43,11 +43,15 @@ pub(super) fn toplevel_metadata(
         .unwrap_or_default()
 }
 
-/// Minutes after local midnight for the Night Shift schedule.
-pub(super) fn now_minutes() -> u32 {
-    use chrono::{Local, Timelike};
+/// The local clock the Night Shift schedule resolves against: minute of day, day of year, UTC offset.
+pub(super) fn local_clock() -> flamewm_api::blue_light::LocalClock {
+    use chrono::{Datelike, Local, Timelike};
     let now = Local::now();
-    now.hour() * 60 + now.minute()
+    flamewm_api::blue_light::LocalClock {
+        minutes: now.hour() * 60 + now.minute(),
+        day_of_year: now.ordinal(),
+        utc_offset_minutes: now.offset().local_minus_utc() / 60,
+    }
 }
 
 pub(super) fn to_api_rect(rect: crate::model::Rect) -> Rect {
@@ -286,6 +290,37 @@ impl Service {
         changed
     }
 
+    /// Arms one timer for the next Night Shift boundary. An idle Wayland loop has no timer of its
+    /// own, so a scheduled window would otherwise flip only on the next input or bus wake. A new
+    /// config replaces the pending timer; the timer re-arms itself from its callback.
+    pub(super) fn arm_blue_light_wake(&self, state: &State) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if let Some(token) = self.blue_light_wake.take() {
+            state.loop_handle.remove(token);
+        }
+        let Some(config) = self.blue_light_config.get() else {
+            return;
+        };
+        let Some(delay) = flamewm_api::blue_light::refresh_delay(config, local_clock()) else {
+            return;
+        };
+        let inserted = state.loop_handle.insert_source(
+            Timer::from_duration(delay),
+            |_, (), state| {
+                if let Some(service) = state.control.clone() {
+                    service.blue_light_wake.set(None);
+                    service.sync_chrome_settings(state);
+                    service.arm_blue_light_wake(state);
+                }
+                TimeoutAction::Drop
+            },
+        );
+        match inserted {
+            Ok(token) => self.blue_light_wake.set(Some(token)),
+            Err(error) => eprintln!("flamewm-wayland: blue light wake could not be armed: {error}"),
+        }
+    }
+
     /// Pushes the settings-derived chrome into the model and the render caches.
     ///
     /// The chrome is applied only when `PlatformHost::settings_generation` moved, so an unchanged
@@ -300,6 +335,7 @@ impl Service {
             self.blue_light_config.set(Some(
                 flamewm_api::blue_light::BlueLightConfig::from_snapshot(&snapshot),
             ));
+            self.arm_blue_light_wake(state);
             Self::apply_chrome_settings(state, snapshot);
             self.settings_sync_key.set(Some(generation));
         }
@@ -336,7 +372,8 @@ impl Service {
         // Blue light filter: the compositor has no DRM gamma ramp through Smithay, so it paints the
         // shared amber veil instead. One comparison per turn keeps this off the paint path.
         if let Some(config) = self.blue_light_config.get() {
-            let blue_light = resolve_at(config, now_minutes()).intensity;
+            let blue_light =
+                flamewm_api::blue_light::resolve_at(config, local_clock()).intensity;
             if state.blue_light_intensity != blue_light {
                 state.blue_light_intensity = blue_light;
                 // The intensity is a lane of the DRM scene cache's veil stamp, so an

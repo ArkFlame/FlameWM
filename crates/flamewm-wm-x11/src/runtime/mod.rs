@@ -835,9 +835,9 @@ fn run_session(
                 crate::wm::next_wait_timeout(now_ms, host.display_transaction_deadline_ms());
             // A scheduled blue-light filter flips on the clock, not on an event: arm the boundary as
             // a wake and keep whichever deadline is nearer.
-            if let Some(delay) = crate::blue_light::next_refresh_delay(
+            if let Some(delay) = flamewm_api::blue_light::refresh_delay(
                 crate::blue_light::config(),
-                crate::blue_light::now_minutes(),
+                crate::blue_light::local_clock(),
             ) {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }

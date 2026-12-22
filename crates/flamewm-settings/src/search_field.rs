@@ -214,6 +214,7 @@ const FIELD_SEARCH: [(&str, &[&str]); 19] = [
         "accessibility",
         &[
             "high contrast",
+            "text scale",
             "reduced motion",
             "sticky keys",
             "shake to locate",

@@ -287,6 +287,10 @@ pub trait UiDocumentAccess {
     fn ui_font_defaults(&mut self, _size_offset: f32, _bold: bool) -> Result<(), String> {
         Ok(())
     }
+    /// Scales every font size by `scale` (1.0 = unchanged). Documents without support ignore it.
+    fn ui_text_scale(&mut self, _scale: f32) -> Result<(), String> {
+        Ok(())
+    }
     /// Global on/off for the shared text shadow. Documents without support ignore it.
     fn ui_text_shadow(&mut self, _enabled: bool) -> Result<(), String> {
         Ok(())
@@ -460,6 +464,10 @@ impl UiDocument {
 
     pub fn ui_font_defaults(&mut self, size_offset: f32, bold: bool) -> Result<(), String> {
         self.document.set_ui_font_defaults(size_offset, bold)
+    }
+
+    pub fn ui_text_scale(&mut self, scale: f32) -> Result<(), String> {
+        self.document.set_ui_text_scale(scale)
     }
 
     pub fn ui_text_shadow(&mut self, enabled: bool) -> Result<(), String> {
@@ -641,6 +649,10 @@ macro_rules! document_access_methods {
 
         fn ui_font_defaults(&mut self, size_offset: f32, bold: bool) -> Result<(), String> {
             self.document.set_ui_font_defaults(size_offset, bold)
+        }
+
+        fn ui_text_scale(&mut self, scale: f32) -> Result<(), String> {
+            self.document.set_ui_text_scale(scale)
         }
 
         fn ui_text_shadow(&mut self, enabled: bool) -> Result<(), String> {

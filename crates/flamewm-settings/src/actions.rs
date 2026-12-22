@@ -336,6 +336,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 83] = [
     "highContrast",
     "reducedMotion",
     "stickyKeys",
+    "slowKeys",
     "shakeToLocate",
     "reduceTransparency",
     "showContentWhileDragging",
@@ -767,6 +768,14 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.lock.clock.12h" => Ok(SettingsAction::TextSelect {
             key: "lockClockFormat",
             value: "12h",
+        }),
+        "settings.night-shift.mode.manual" => Ok(SettingsAction::TextSelect {
+            key: "nightShiftMode",
+            value: "manual",
+        }),
+        "settings.night-shift.mode.sunset" => Ok(SettingsAction::TextSelect {
+            key: "nightShiftMode",
+            value: "sunset",
         }),
         "settings.fullscreen.scaling.stretch" => Ok(SettingsAction::TextSelect {
             key: "fullscreenScaling",

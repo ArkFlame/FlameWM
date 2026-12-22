@@ -263,6 +263,7 @@ impl Service {
             settings_sync_key: std::cell::Cell::new(None),
             resource_settings_generation: std::cell::Cell::new(None),
             blue_light_config: std::cell::Cell::new(None),
+            blue_light_wake: std::cell::Cell::new(None),
         })
     }
 

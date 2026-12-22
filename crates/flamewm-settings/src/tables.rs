@@ -76,7 +76,7 @@ pub(crate) struct IntegerStepper {
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 17] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 18] = [
     IntegerStepper {
         slug: "corner-radius",
         key: "cornerRadiusPx",
@@ -100,6 +100,14 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 17] = [
         step: 1,
         minimum: 1,
         maximum: 4,
+    },
+    IntegerStepper {
+        slug: "text-scale",
+        key: "textScalePercent",
+        unit: ValueUnit::Percent,
+        step: 5,
+        minimum: 100,
+        maximum: 200,
     },
     IntegerStepper {
         slug: "window-margin",

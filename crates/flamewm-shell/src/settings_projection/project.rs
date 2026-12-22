@@ -43,6 +43,9 @@ pub fn project(
         integer_setting(snapshot, "fontSizeOffset", 0) as f32,
         bool_setting(snapshot, "fontBold", false),
     )?;
+    document.ui_text_scale(
+        integer_setting(snapshot, "textScalePercent", 100).clamp(100, 200) as f32 / 100.0,
+    )?;
     // A dark text shadow reads as a halo on the light chrome, so Light draws none.
     let light = flamewm_ui_core::glass::appearance_from_settings(snapshot).light;
     document.ui_text_shadow(bool_setting(snapshot, "textShadow", true) && !light)?;

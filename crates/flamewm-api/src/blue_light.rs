@@ -4,6 +4,9 @@
 //! window and the applied colour cannot drift between X11, Wayland, and the preview. Nothing here
 //! touches a display: the session decides how to apply the returned ramp.
 
+use std::time::Duration;
+
+use crate::blue_light_sun::night_window;
 use crate::settings::{SettingValue, SettingsSnapshot, boolean_value};
 
 /// Key of the filter intensity (0..=100). `0` is neutral; `100` is the warmest step.
@@ -20,6 +23,12 @@ pub const NIGHT_SHIFT_START_KEY: &str = "nightShiftStart";
 
 /// Key of the schedule end, as minutes after local midnight (0..=1439).
 pub const NIGHT_SHIFT_END_KEY: &str = "nightShiftEnd";
+
+/// Key of the schedule source: `manual` uses the start and end minutes, `sunset` follows the sun.
+pub const NIGHT_SHIFT_MODE_KEY: &str = "nightShiftMode";
+
+/// Key of the weather location. Its latitude and longitude place the sun for the `sunset` mode.
+pub const WEATHER_LOCATION_KEY: &str = "weatherLocation";
 
 /// Default intensity: a visible but gentle warm shift.
 pub const DEFAULT_INTENSITY: u8 = 40;
@@ -45,17 +54,50 @@ impl BlueLightState {
     }
 }
 
-/// The configured filter values, independent of the current time.
+/// Latitude and longitude in degrees, east positive, of the weather location.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coordinates {
+    pub latitude_deg: f64,
+    pub longitude_deg: f64,
+}
+
+/// The local reading a schedule needs: the minute of the day, the day of the year (`1..=366`) that
+/// positions the sun, and the UTC offset in minutes that turns sunrise into local time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalClock {
+    pub minutes: u32,
+    pub day_of_year: u32,
+    pub utc_offset_minutes: i32,
+}
+
+impl LocalClock {
+    /// A reading for a manual schedule, where only the minute of the day matters.
+    #[must_use]
+    pub const fn at_minutes(minutes: u32) -> Self {
+        Self {
+            minutes,
+            day_of_year: 1,
+            utc_offset_minutes: 0,
+        }
+    }
+}
+
+/// The configured filter values. `schedule` and `sunset` decide the window; the clock decides
+/// whether the window is open now (see [`resolve_at`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlueLightConfig {
     /// Slider value, already clamped to `0..=100`.
     pub intensity: u8,
     /// `nightShift`: the feature is enabled at all.
     pub night_shift: bool,
-    /// `nightShiftSchedule`: the enabled state follows the start/end window.
+    /// `nightShiftSchedule`: the enabled state follows the window.
     pub schedule: bool,
     pub start_minutes: u32,
     pub end_minutes: u32,
+    /// `nightShiftMode` is `sunset`: the window runs from sunset to sunrise at `location`.
+    pub sunset: bool,
+    /// The `weatherLocation` coordinates; `None` when unset or unreadable.
+    pub location: Option<Coordinates>,
 }
 
 impl Default for BlueLightConfig {
@@ -66,6 +108,8 @@ impl Default for BlueLightConfig {
             schedule: false,
             start_minutes: DEFAULT_START_MINUTES,
             end_minutes: DEFAULT_END_MINUTES,
+            sunset: false,
+            location: None,
         }
     }
 }
@@ -86,8 +130,29 @@ impl BlueLightConfig {
                 .unwrap_or(defaults.start_minutes),
             end_minutes: minutes_value(snapshot, NIGHT_SHIFT_END_KEY)
                 .unwrap_or(defaults.end_minutes),
+            sunset: text_value(snapshot, NIGHT_SHIFT_MODE_KEY) == Some("sunset"),
+            location: text_value(snapshot, WEATHER_LOCATION_KEY).and_then(parse_location),
         }
     }
+}
+
+fn text_value<'a>(snapshot: &'a SettingsSnapshot, key: &str) -> Option<&'a str> {
+    match snapshot.values.get(key) {
+        Some(SettingValue::Text(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// Reads the first two fields of a `weatherLocation` value, `latitude<TAB>longitude<TAB>...`, the
+/// encoding `flamewm_weather` writes. Range checks happen where the sun is computed.
+fn parse_location(text: &str) -> Option<Coordinates> {
+    let mut fields = text.splitn(3, '\t');
+    let latitude_deg = fields.next()?.parse::<f64>().ok()?;
+    let longitude_deg = fields.next()?.parse::<f64>().ok()?;
+    (latitude_deg.is_finite() && longitude_deg.is_finite()).then_some(Coordinates {
+        latitude_deg,
+        longitude_deg,
+    })
 }
 
 fn percent_value(snapshot: &SettingsSnapshot, key: &str) -> Option<u8> {
@@ -150,15 +215,39 @@ pub(crate) const fn schedule_active(
     }
 }
 
-/// Resolves the filter for `now_minutes`: the schedule decides whether the filter is applied, and
-/// the slider decides how warm it is.
+/// The `[start, end)` window in force on the day `clock` reads.
+///
+/// `sunset` gives sunset to sunrise at the weather location. Without a usable location, or in polar
+/// day or night where the sun does not cross the horizon, the manual minutes apply instead, so the
+/// filter never silently stops following its schedule.
 #[must_use]
-pub fn resolve_at(config: BlueLightConfig, now_minutes: u32) -> BlueLightState {
+pub fn window_at(config: BlueLightConfig, clock: LocalClock) -> (u32, u32) {
+    if config.sunset {
+        let sun = config.location.and_then(|location| {
+            night_window(
+                location.latitude_deg,
+                location.longitude_deg,
+                clock.day_of_year,
+                clock.utc_offset_minutes,
+            )
+        });
+        if let Some(window) = sun {
+            return window;
+        }
+    }
+    (config.start_minutes, config.end_minutes)
+}
+
+/// Resolves the filter at `clock`: the schedule decides whether the filter is applied, and the
+/// slider decides how warm it is.
+#[must_use]
+pub fn resolve_at(config: BlueLightConfig, clock: LocalClock) -> BlueLightState {
     if !config.night_shift {
         return BlueLightState::default();
     }
     let inside = if config.schedule {
-        schedule_active(now_minutes, config.start_minutes, config.end_minutes)
+        let (start, end) = window_at(config, clock);
+        schedule_active(clock.minutes, start, end)
     } else {
         true
     };
@@ -166,6 +255,34 @@ pub fn resolve_at(config: BlueLightConfig, now_minutes: u32) -> BlueLightState {
         intensity: if inside { config.intensity.min(100) } else { 0 },
         scheduled_inside: config.schedule && inside,
     }
+}
+
+/// Time until the filter next changes on its own, or `None` when nothing can flip without a user
+/// action: no schedule, the feature off, or an empty window.
+///
+/// Both sessions arm one wake for this delay instead of polling. It is capped at an hour, so a clock
+/// step or a time-zone change cannot leave the filter stale until the next midnight, and floored at
+/// one second.
+#[must_use]
+pub fn refresh_delay(config: BlueLightConfig, clock: LocalClock) -> Option<Duration> {
+    if !config.night_shift || !config.schedule {
+        return None;
+    }
+    let (start, end) = window_at(config, clock);
+    if start == end {
+        return None;
+    }
+    let seconds = u64::from(seconds_to_boundary(clock.minutes, start, end));
+    Some(Duration::from_secs(seconds.clamp(1, 3_600)))
+}
+
+/// Seconds until either boundary of the window is crossed, floored at one minute: the second hand
+/// is unknown here, so a boundary that is right now waits a full minute.
+fn seconds_to_boundary(now_minutes: u32, start: u32, end: u32) -> u32 {
+    let now = now_minutes % MINUTES_PER_DAY;
+    // Distance forward in the day to each boundary; 0 means "right now", which is a real crossing.
+    let forward = |target: u32| (target + MINUTES_PER_DAY - now) % MINUTES_PER_DAY;
+    forward(start).min(forward(end)).max(1) * 60
 }
 
 /// One channel's ramp multiplier in thousandths of full scale.
@@ -395,8 +512,8 @@ mod tests {
             schedule: false,
             ..BlueLightConfig::default()
         };
-        assert_eq!(resolve_at(config, 0), BlueLightState::default());
-        assert!(!resolve_at(config, 0).is_active());
+        assert_eq!(resolve_at(config, LocalClock::at_minutes(0)), BlueLightState::default());
+        assert!(!resolve_at(config, LocalClock::at_minutes(0)).is_active());
     }
 
     #[test]
@@ -408,7 +525,7 @@ mod tests {
             ..BlueLightConfig::default()
         };
         for now in [0, 12 * 60, 23 * 60] {
-            let state = resolve_at(config, now);
+            let state = resolve_at(config, LocalClock::at_minutes(now));
             assert_eq!(state.intensity, 60);
             assert!(
                 !state.scheduled_inside,
@@ -425,11 +542,163 @@ mod tests {
             schedule: true,
             start_minutes: 22 * 60,
             end_minutes: 6 * 60,
+            ..BlueLightConfig::default()
         };
-        assert_eq!(resolve_at(config, 23 * 60).intensity, 70);
-        assert!(resolve_at(config, 23 * 60).scheduled_inside);
-        assert_eq!(resolve_at(config, 12 * 60).intensity, 0);
-        assert!(!resolve_at(config, 12 * 60).scheduled_inside);
+        assert_eq!(resolve_at(config, LocalClock::at_minutes(23 * 60)).intensity, 70);
+        assert!(resolve_at(config, LocalClock::at_minutes(23 * 60)).scheduled_inside);
+        assert_eq!(resolve_at(config, LocalClock::at_minutes(12 * 60)).intensity, 0);
+        assert!(!resolve_at(config, LocalClock::at_minutes(12 * 60)).scheduled_inside);
+    }
+
+    fn scheduled() -> BlueLightConfig {
+        BlueLightConfig {
+            intensity: 60,
+            night_shift: true,
+            schedule: true,
+            start_minutes: 22 * 60,
+            end_minutes: 6 * 60,
+            ..BlueLightConfig::default()
+        }
+    }
+
+    /// Only an enabled schedule can flip on its own, so only it arms a wake.
+    #[test]
+    fn a_wake_is_armed_only_for_an_enabled_schedule() {
+        let noon = LocalClock::at_minutes(12 * 60);
+        assert!(refresh_delay(scheduled(), noon).is_some());
+        let unscheduled = BlueLightConfig {
+            schedule: false,
+            ..scheduled()
+        };
+        assert_eq!(refresh_delay(unscheduled, noon), None);
+        let off = BlueLightConfig {
+            night_shift: false,
+            ..scheduled()
+        };
+        assert_eq!(refresh_delay(off, noon), None);
+        let empty = BlueLightConfig {
+            start_minutes: 9 * 60,
+            end_minutes: 9 * 60,
+            ..scheduled()
+        };
+        assert_eq!(refresh_delay(empty, noon), None, "an empty window never flips");
+    }
+
+    /// The delay lands on the boundary and never exceeds the one-hour cap.
+    #[test]
+    fn the_armed_delay_lands_on_a_boundary_within_the_cap() {
+        let at = LocalClock::at_minutes;
+        // 21:00 with a 22:00 start: one hour, exactly the cap.
+        assert_eq!(refresh_delay(scheduled(), at(21 * 60)), Some(Duration::from_secs(3_600)));
+        // 05:59 with a 06:00 end: one minute.
+        assert_eq!(refresh_delay(scheduled(), at(5 * 60 + 59)), Some(Duration::from_secs(60)));
+        // 12:00: the 22:00 start is ten hours away, so the cap applies.
+        assert_eq!(refresh_delay(scheduled(), at(12 * 60)), Some(Duration::from_secs(3_600)));
+    }
+
+    #[test]
+    fn the_boundary_distance_wraps_over_midnight() {
+        assert_eq!(seconds_to_boundary(22 * 60, 22 * 60, 6 * 60), 60);
+        assert_eq!(seconds_to_boundary(21 * 60, 22 * 60, 6 * 60), 3_600);
+        assert_eq!(seconds_to_boundary(3 * 60, 22 * 60, 6 * 60), 3 * 3_600);
+        assert_eq!(seconds_to_boundary(5 * 60 + 59, 22 * 60, 6 * 60), 60);
+    }
+
+    const BERLIN: Coordinates = Coordinates {
+        latitude_deg: 52.52,
+        longitude_deg: 13.405,
+    };
+
+    fn sunset_config(location: Option<Coordinates>) -> BlueLightConfig {
+        BlueLightConfig {
+            intensity: 70,
+            night_shift: true,
+            schedule: true,
+            // The stored manual minutes that sunset mode must not use.
+            start_minutes: 22 * 60,
+            end_minutes: 6 * 60,
+            sunset: true,
+            location,
+        }
+    }
+
+    /// Midsummer in Berlin: the window comes from the sun (evening sunset, early sunrise), not from
+    /// the stored 22:00..06:00, and the slider applies only inside it.
+    #[test]
+    fn sunset_mode_follows_the_sun_at_the_weather_location() {
+        let clock = LocalClock {
+            minutes: 23 * 60,
+            day_of_year: 172,
+            utc_offset_minutes: 120,
+        };
+        let (start, end) = window_at(sunset_config(Some(BERLIN)), clock);
+        assert!(
+            (19 * 60..23 * 60).contains(&start),
+            "sunset at {}",
+            format_minutes(start)
+        );
+        assert!(
+            (3 * 60..6 * 60 + 30).contains(&end),
+            "sunrise at {}",
+            format_minutes(end)
+        );
+        assert_ne!((start, end), (22 * 60, 6 * 60));
+        assert_eq!(
+            resolve_at(sunset_config(Some(BERLIN)), clock).intensity,
+            70
+        );
+        let noon = LocalClock {
+            minutes: 12 * 60,
+            ..clock
+        };
+        assert_eq!(resolve_at(sunset_config(Some(BERLIN)), noon).intensity, 0);
+    }
+
+    /// Polar day has no sunset and no location means no sun: both use the manual minutes.
+    #[test]
+    fn sunset_mode_falls_back_to_manual_minutes_without_a_sunset() {
+        let svalbard = Coordinates {
+            latitude_deg: 78.2,
+            longitude_deg: 15.6,
+        };
+        let clock = LocalClock {
+            minutes: 12 * 60,
+            day_of_year: 172,
+            utc_offset_minutes: 120,
+        };
+        assert_eq!(
+            window_at(sunset_config(Some(svalbard)), clock),
+            (22 * 60, 6 * 60)
+        );
+        assert_eq!(window_at(sunset_config(None), clock), (22 * 60, 6 * 60));
+    }
+
+    #[test]
+    fn config_reads_the_sunset_mode_and_weather_coordinates() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot.values.insert(
+            NIGHT_SHIFT_MODE_KEY.into(),
+            SettingValue::Text("sunset".into()),
+        );
+        snapshot.values.insert(
+            WEATHER_LOCATION_KEY.into(),
+            SettingValue::Text("52.52\t13.405\tDE\tBerlin".into()),
+        );
+        let config = BlueLightConfig::from_snapshot(&snapshot);
+        assert!(config.sunset);
+        assert_eq!(config.location, Some(BERLIN));
+
+        snapshot.values.insert(
+            NIGHT_SHIFT_MODE_KEY.into(),
+            SettingValue::Text("manual".into()),
+        );
+        snapshot.values.insert(
+            WEATHER_LOCATION_KEY.into(),
+            SettingValue::Text("nan\t13\tDE\tX".into()),
+        );
+        let config = BlueLightConfig::from_snapshot(&snapshot);
+        assert!(!config.sunset);
+        assert_eq!(config.location, None);
     }
 
     #[test]
@@ -464,6 +733,7 @@ mod tests {
                 schedule: true,
                 start_minutes: 1_320,
                 end_minutes: 360,
+                ..BlueLightConfig::default()
             }
         );
 

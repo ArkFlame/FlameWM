@@ -213,6 +213,8 @@ pub struct Service {
     /// Blue-light config resolved from the settings the last applied sync read. The time of day is
     /// still resolved on every turn from this copy, so the schedule moves without a settings read.
     blue_light_config: std::cell::Cell<Option<flamewm_api::blue_light::BlueLightConfig>>,
+    /// The pending calloop timer for the next Night Shift boundary; see `arm_blue_light_wake`.
+    blue_light_wake: std::cell::Cell<Option<RegistrationToken>>,
     /// `State::clipboard_history_revision` the host was last given. `None` until the first turn,
     /// so the first turn always publishes the list.
     clipboard_sent: std::cell::Cell<Option<(u64, bool)>>,

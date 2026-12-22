@@ -104,7 +104,16 @@ pub fn project_global_font_defaults(
 ) -> Result<(), String> {
     let (size_offset, bold) = global_font_defaults(snapshot);
     document.ui_font_defaults(size_offset, bold)?;
+    document.ui_text_scale(text_scale(snapshot))?;
     document.ui_text_shadow(text_shadow_enabled(snapshot))
+}
+
+/// `textScalePercent` (100..=200, default 100) as a font-size factor.
+fn text_scale(snapshot: &SettingsSnapshot) -> f32 {
+    match snapshot.values.get("textScalePercent") {
+        Some(SettingValue::Integer(value)) => (*value).clamp(100, 200) as f32 / 100.0,
+        _ => 1.0,
+    }
 }
 
 fn text_shadow_enabled(snapshot: &SettingsSnapshot) -> bool {
