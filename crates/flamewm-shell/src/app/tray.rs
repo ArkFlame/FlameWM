@@ -5,7 +5,11 @@ use super::*;
 
 impl ShellLoop {
     /// Reproject the tray on the transition between empty and nonempty history.
-    pub(crate) fn set_notifications_present(&mut self, runtime: &mut SurfaceRuntime, present: bool) {
+    pub(crate) fn set_notifications_present(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        present: bool,
+    ) {
         if !crate::entry::settings_projection::set_notifications_present(present) {
             return;
         }
