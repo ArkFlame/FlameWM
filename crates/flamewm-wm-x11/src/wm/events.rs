@@ -1373,12 +1373,12 @@ impl<C: Connection> Wm<'_, C> {
                 // application activates only on the current desktop and otherwise asks
                 // for attention. Restore of an iconic client is handled inside.
                 self.focus_activation(event.window, data[0])?;
-            } else if self.clients.contains_key(&event.window) {
+            } else if self.clients.contains_key(&event.window)
+                && focus_guard::needs_attention(event.window, self.active)
+            {
                 // A blocked activation asks for attention instead of taking focus. The active
                 // window already has focus, so it is never flagged.
-                if focus_guard::needs_attention(event.window, self.active) {
-                    self.update_demands_attention(event.window, |_| true)?;
-                }
+                self.update_demands_attention(event.window, |_| true)?;
             }
         } else if event.type_ == self.atoms.net_wm_moveresize
             && self.clients.contains_key(&event.window)
