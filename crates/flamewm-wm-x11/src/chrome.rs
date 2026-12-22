@@ -7,7 +7,7 @@ use flamewm_skin::palette::Rgb;
 use flamewm_skin::recipes::decoration::{ButtonShape, ButtonTokens, ChromeTokens, DecorationStyle};
 use flamewm_skin::recipes::window_chrome::{self as recipe, WINDOW_CHROME, WindowControlRole};
 use flamewm_skin::recipes::window_control::{
-    ControlKind, ControlState, control_colors, glyph_origin, hover_disk_coverage, rest_plate,
+    ControlKind, ControlState, control_colors, glyph_origin, hover_disk_coverage,
 };
 
 /// Skin-owned titlebar height (flamewm-skin RWR 0.0.9 chrome titlebar).
@@ -669,7 +669,6 @@ pub fn control_backplates_for(
         FrameControl::MaximizeRestore,
         FrameControl::Close,
     ];
-    let ink = flamewm_skin::palette::ink_palette_on(tokens.titlebar_bg);
     let mut plates = Vec::with_capacity(3);
     for (index, control) in controls.into_iter().enumerate() {
         let button = tokens.buttons[index];
@@ -682,36 +681,10 @@ pub fn control_backplates_for(
         let Ok(cell_w) = u16::try_from(rect.w) else {
             continue;
         };
-        // Circle/square at rest: a subtle resting plate. Square hover/pressed: the full cell.
+        // Square hover/pressed: the full cell. Both shapes rest without a plate.
         // Circle hover/pressed: the disk is baked into the glyph raster (`paint_fill_behind`).
         let (x, y, width, height, corners, rgb, alpha) = match (button.shape, material) {
-            // Circle rests bare: no backplate until the hover disk, which is baked into the glyph.
-            (ButtonShape::Square, ControlMaterial::Rest) => {
-                let inset = (titlebar_height / 8).max(1);
-                let Some(width) = cell_w.checked_sub(inset * 2).filter(|w| *w > 0) else {
-                    continue;
-                };
-                let Some(height) = titlebar_height.checked_sub(inset * 2).filter(|h| *h > 0) else {
-                    continue;
-                };
-                let radius = (height / 4).max(1).min(width / 2);
-                let corners = ControlCorners {
-                    top_left: radius,
-                    top_right: radius,
-                    bottom_right: radius,
-                    bottom_left: radius,
-                };
-                let (rgb, alpha) = rest_plate_bytes(ink);
-                (
-                    rect.x + i32::from(inset),
-                    i32::from(inset),
-                    width,
-                    height,
-                    corners,
-                    rgb,
-                    alpha,
-                )
-            }
+            (ButtonShape::Square, ControlMaterial::Rest) => continue,
             (ButtonShape::Square, _) => {
                 let radius = (titlebar_height / 5)
                     .max(1)
@@ -769,12 +742,6 @@ pub fn control_backplates_for(
         });
     }
     plates
-}
-
-/// Resting plate colour and alpha as the byte triple the composite paints.
-fn rest_plate_bytes(ink: flamewm_skin::palette::Palette) -> ([u8; 3], u8) {
-    let (Rgb(rgb), alpha) = rest_plate(ink);
-    ([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8], alpha)
 }
 
 /// Glyph edge of one titlebar control: the metrics scaled to this titlebar height, clamped to the

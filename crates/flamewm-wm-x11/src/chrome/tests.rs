@@ -2,7 +2,6 @@
 
 use super::*;
 use flamewm_skin::recipes::decoration::corner_radius;
-use flamewm_skin::recipes::window_control::REST_PLATE_ALPHA;
 
 fn put(snapshot: &mut SettingsSnapshot, key: &str, value: SettingValue) {
     snapshot.values.insert(key.to_owned(), value);
@@ -333,7 +332,7 @@ fn windows11_square_hover_coverage_at_100_135_200_percent() {
                 };
                 let plates =
                     control_backplates_for(600, height, outer_radius, Some(control), None, &tokens);
-                assert_eq!(plates.len(), 3, "resting controls keep their tiles");
+                assert_eq!(plates.len(), 1, "only the hovered control has a tile");
                 let plate = plates
                     .iter()
                     .find(|plate| plate.control == control)
@@ -446,10 +445,10 @@ fn frame_backplates_blend_over_wallpaper_and_leave_adjacent_pixels_unchanged() {
         &[30, 40, 50, 255],
         "adjacent cell stays untouched"
     );
-    assert_ne!(
+    assert_eq!(
         at(380, 15),
         &[30, 40, 50, 255],
-        "close rest tile is painted"
+        "close control stays bare at rest"
     );
 }
 
@@ -527,32 +526,17 @@ fn circle_style_rests_bare_and_hover_disk_is_concentric_with_glyph() {
 }
 
 #[test]
-fn square_style_rests_on_inset_rounded_tiles_and_hover_fills_the_cell() {
+fn square_style_rests_bare_and_hover_fills_only_the_active_cell() {
     use crate::frame::model::FrameControl;
     let mut tokens = ChromeTokens::default();
     for button in &mut tokens.buttons {
         button.shape = ButtonShape::Square;
     }
     let rest = control_backplates_for(400, 31, 12, None, None, &tokens);
-    assert_eq!(rest.len(), 3);
-    for plate in &rest {
-        let w = usize::from(plate.width);
-        let h = usize::from(plate.height);
-        assert_eq!(plate.y, 3, "rest tile is inset from the titlebar top");
-        assert_eq!(
-            plate.height,
-            31 - 6,
-            "rest tile is inset from the titlebar bottom"
-        );
-        assert_eq!(plate.coverage[(h / 2) * w + w / 2], REST_PLATE_ALPHA);
-        assert_eq!(plate.coverage[0], 0, "rounded tile: corner is cut");
-        assert_eq!(
-            plate.coverage[(h / 2) * w],
-            REST_PLATE_ALPHA,
-            "mid-height edge is covered"
-        );
-    }
+    assert!(rest.is_empty(), "no square backplate at rest");
     let hover = control_backplates_for(400, 31, 12, Some(FrameControl::Minimize), None, &tokens);
+    assert_eq!(hover.len(), 1);
+    assert_eq!(hover[0].control, FrameControl::Minimize);
     assert_eq!(hover[0].y, 0);
     assert_eq!(hover[0].height, 31);
     let hw = usize::from(hover[0].width);

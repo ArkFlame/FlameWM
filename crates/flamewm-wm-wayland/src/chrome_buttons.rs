@@ -7,7 +7,7 @@
 use flamewm_skin::recipes::decoration::ButtonShape;
 use flamewm_skin::recipes::window_chrome::{WINDOW_CHROME, WindowControlRole};
 use flamewm_skin::recipes::window_control::{
-    ControlKind, ControlState, control_colors, glyph_origin, hover_disk_coverage, rest_plate,
+    ControlKind, ControlState, control_colors, glyph_origin, hover_disk_coverage,
 };
 
 use crate::model::Button;
@@ -39,8 +39,7 @@ pub(crate) fn glyph_edge() -> u32 {
 /// `cell = (x0, x1)` is the control's full, unclipped horizontal span. The glyph box and its hover
 /// disk are both `edge` squares at `glyph_origin` inside that span and the bar height, so the
 /// disk centre is the glyph centre by construction. Circle styles rest bare and draw the disk
-/// only at hover/press. Square plates are rounded tiles inset in the cell, resting at a low alpha
-/// and filled at hover/press.
+/// only at hover/press. Square plates are filled at hover/press and rest bare.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_control(
     pixels: &mut [u8],
@@ -59,13 +58,12 @@ pub(crate) fn paint_control(
     );
     let ink = titlebar_ink();
     let colors = control_colors(control_kind(button), state, ink);
-    let (rest_rgb, rest_alpha) = rest_plate(ink);
     let h = height as i32;
     let origin_x = glyph_origin(cell.0, cell.1 - cell.0, edge);
     let origin_y = glyph_origin(0, h, edge);
     if let (ButtonShape::Square, _) = (shape, state) {
         let fill = match state {
-            ControlState::Rest => Some((rest_rgb.0, rest_alpha)),
+            ControlState::Rest => None,
             _ => colors.background.map(|fill| (fill.0, 255)),
         };
         if let Some((rgb, alpha)) = fill {
@@ -503,7 +501,7 @@ mod tests {
     #[test]
     fn circle_rests_bare_with_no_hover_circle_painted() {
         // At rest the circle style paints exactly what the bare default style paints: the glyph
-        // only. The old resting disk (alpha REST_PLATE_ALPHA) is gone.
+        // only.
         let circle = rest_at(ButtonShape::Circle);
         assert_eq!(circle, rest_at(ButtonShape::Default));
         // Pixel inside the would-be disk, above the minimize bar, is untouched.
@@ -612,14 +610,8 @@ mod tests {
     }
 
     #[test]
-    fn square_rests_on_an_inset_rounded_tile() {
+    fn square_rests_without_a_plate() {
         let pixels = rest_at(ButtonShape::Square);
-        // Tile spans the cell minus the inset, so the cell edge stays clear.
-        assert_eq!(px(&pixels, 20, 20)[3], 0, "cell edge outside the tile");
-        assert_eq!(
-            px(&pixels, 40, 20)[3],
-            flamewm_skin::recipes::window_control::REST_PLATE_ALPHA
-        );
-        assert_eq!(px(&pixels, 26, 6)[3], 0, "rounded tile corner is cut");
+        assert_eq!(pixels, rest_at(ButtonShape::Default));
     }
 }
