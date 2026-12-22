@@ -35,7 +35,7 @@ use flamewm_desktop_core::model::{
 use flamewm_desktop_core::persistence::LayoutStore;
 use flamewm_desktop_core::presentation::{
     BlankDesktopAction, blank_context_menu, blank_menu_parts, clamp_menu_anchor,
-    confirm_menu_parts, context_menu_size, entry_menu_parts, parts_menu_rect, sticky_menu_parts,
+    confirm_menu_parts, context_menu_size, entry_menu_parts, sticky_menu_parts,
 };
 use flamewm_desktop_core::selection::{
     SelectionModel, blank_press_clears, blank_release_keeps_selection, double_click_opens,
