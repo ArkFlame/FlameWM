@@ -97,7 +97,7 @@ impl State {
         self.keys.iter().find_map(|(key, index)| {
             (!self.resolved.contains_key(key)
                 || self.retries.get(key).is_some_and(|retry| retry.due <= now))
-                .then(|| (key.clone(), latest.streams[*index].clone(), self.epoch))
+            .then(|| (key.clone(), latest.streams[*index].clone(), self.epoch))
         })
     }
 
@@ -121,10 +121,7 @@ impl State {
         if enriched {
             self.retries.remove(&key);
         } else {
-            let attempts = self
-                .retries
-                .remove(&key)
-                .map_or(0, |retry| retry.attempts);
+            let attempts = self.retries.remove(&key).map_or(0, |retry| retry.attempts);
             if let Some(delay) = MISS_RETRY_DELAYS.get(attempts) {
                 self.retries.insert(
                     key.clone(),
