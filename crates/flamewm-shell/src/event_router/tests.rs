@@ -445,16 +445,13 @@ fn start_query_stops_at_the_shared_launcher_bound() {
     use super::route::extend_start_query;
     use crate::launcher::LAUNCHER_QUERY_MAX_CHARS;
     let mut query = String::new();
-    extend_start_query(&mut query, "ab\u{7}c");
+    assert!(extend_start_query(&mut query, "ab\u{7}c"));
     assert_eq!(query, "abc", "control characters are dropped");
+    assert!(!extend_start_query(&mut query, "\u{7}\u{1b}"), "control-only input appends nothing");
     let pasted = "é".repeat(LAUNCHER_QUERY_MAX_CHARS * 4);
-    extend_start_query(&mut query, &pasted);
+    assert!(extend_start_query(&mut query, &pasted));
     assert_eq!(query.chars().count(), LAUNCHER_QUERY_MAX_CHARS);
     assert!(query.starts_with("abc"));
-    extend_start_query(&mut query, "zz");
-    assert_eq!(
-        query.chars().count(),
-        LAUNCHER_QUERY_MAX_CHARS,
-        "a full query takes no more input"
-    );
+    assert!(!extend_start_query(&mut query, "zz"), "a full query takes no more input");
+    assert_eq!(query.chars().count(), LAUNCHER_QUERY_MAX_CHARS);
 }

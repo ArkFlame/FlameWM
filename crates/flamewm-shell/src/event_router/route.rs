@@ -641,10 +641,11 @@ impl ShellLoop {
                 // path; its typed copy must not also land in the query.
                 " " if self.start_session_row().is_some() => {}
                 value if !value.is_empty() => {
-                    extend_start_query(&mut self.start_query, value);
-                    self.start_selection.reset();
-                    self.start_scroll = 0;
-                    self.project_start(runtime)?;
+                    if extend_start_query(&mut self.start_query, value) {
+                        self.start_selection.reset();
+                        self.start_scroll = 0;
+                        self.project_start(runtime)?;
+                    }
                 }
                 _ => {}
             }
@@ -1044,7 +1045,10 @@ pub(super) fn escape_clears_start_query(start_open: bool, query: &str) -> bool {
 /// Appends typed text to the Start query: control characters are dropped and the query
 /// stops at the shared bound (`LAUNCHER_QUERY_MAX_CHARS`, the same cap as the launcher),
 /// so a pasted megabyte cannot grow the query that every keystroke re-filters and projects.
-pub(super) fn extend_start_query(query: &mut String, typed: &str) {
+/// Returns false when nothing was appended, so the caller skips the re-filter.
+pub(super) fn extend_start_query(query: &mut String, typed: &str) -> bool {
     let room = crate::launcher::LAUNCHER_QUERY_MAX_CHARS.saturating_sub(query.chars().count());
+    let before = query.len();
     query.extend(typed.chars().filter(|c| !c.is_control()).take(room));
+    query.len() != before
 }
