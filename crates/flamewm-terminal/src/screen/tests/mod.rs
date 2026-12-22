@@ -106,6 +106,19 @@ fn scroll_region_limits_linefeed_scrolling_and_keeps_outside_rows() {
 }
 
 #[test]
+fn scroll_region_bottom_past_the_screen_is_clamped_not_ignored() {
+    let mut screen = Screen::new(5, 5, 100);
+    feed(&mut screen, b"1\r\n2\r\n3\r\n4\r\n5");
+    // Bottom 99 on a 5-row screen clamps to row 5, so the region is rows 3..=5 and the top margin still applies.
+    feed(&mut screen, b"\x1b[2;4r\x1b[3;99r\x1b[5;1H\n");
+    assert_eq!(text(&screen, 0), "1");
+    assert_eq!(text(&screen, 1), "2");
+    assert_eq!(text(&screen, 2), "4");
+    assert_eq!(text(&screen, 3), "5");
+    assert_eq!(text(&screen, 4), "");
+}
+
+#[test]
 fn reverse_index_at_top_of_region_scrolls_down() {
     let mut screen = Screen::new(3, 3, 10);
     feed(&mut screen, b"a\r\nb\r\nc\x1b[1;1H\x1bM");

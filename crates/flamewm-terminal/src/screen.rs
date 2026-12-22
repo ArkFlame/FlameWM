@@ -1307,8 +1307,13 @@ impl Perform for Screen {
             (None, [], b'm') => self.sgr(params),
             (None, [], b'r') => {
                 let top = n1(0) - 1;
-                let bottom = if p(1) == 0 { self.rows - 1 } else { p(1) - 1 };
-                if top < bottom && bottom < self.rows {
+                // A bottom margin past the last row is clamped to it, not allowed to void the whole sequence.
+                let bottom = if p(1) == 0 {
+                    self.rows - 1
+                } else {
+                    (p(1) - 1).min(self.rows - 1)
+                };
+                if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
                     self.set_cursor(0, 0);
