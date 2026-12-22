@@ -1739,7 +1739,10 @@ impl ShellLoop {
         let Some(slot) = frame.slots.get(index).copied() else {
             return;
         };
-        let items = flamewm_shell_core::dock::menu_items(entry.pinned, entry.running);
+        let mut items = flamewm_shell_core::dock::menu_items(entry.pinned, entry.running);
+        if !dock::can_keep_in_dock(&entry.app_id) {
+            items.retain(|item| *item != flamewm_shell_core::dock::DockMenuAction::KeepInDock);
+        }
         let scale = rect.2 as f32 / frame.width.max(1.0);
         let (w, h) = (180.0 * scale, (items.len() as f32 * 28.0 + 10.0) * scale);
         let (w, h) = (w.round() as i32, h.round() as i32);
@@ -1869,6 +1872,7 @@ impl ShellLoop {
                 let mut ids = pinned_ids;
                 if !ids.contains(&entry.app_id)
                     && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
+                    && dock::can_keep_in_dock(&entry.app_id)
                 {
                     ids.push(entry.app_id.clone());
                     self.persist_dock_pins(ids);

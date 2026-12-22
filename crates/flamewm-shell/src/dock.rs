@@ -195,6 +195,29 @@ pub fn running_apps(windows: &[WindowSnapshot]) -> Vec<String> {
     apps
 }
 
+/// Whether a running app id can be pinned. `dock.pinned` only stores ids that
+/// `is_valid_dock_app_id` accepts; the settings write rejects the whole list otherwise.
+#[must_use]
+pub fn can_keep_in_dock(app_id: &str) -> bool {
+    flamewm_platform::settings::is_valid_dock_app_id(app_id)
+}
+
+#[cfg(test)]
+mod keep_in_dock_tests {
+    use super::can_keep_in_dock;
+
+    #[test]
+    fn keep_offers_only_ids_the_settings_store_accepts() {
+        assert!(can_keep_in_dock("org.gnome.Nautilus"));
+        assert!(can_keep_in_dock("firefox_esr-1"));
+        assert!(!can_keep_in_dock(""));
+        assert!(!can_keep_in_dock("Minecraft Launcher"));
+        assert!(!can_keep_in_dock("a,b"));
+        assert!(!can_keep_in_dock("chrome-example.com/app"));
+        assert!(!can_keep_in_dock(&"x".repeat(129)));
+    }
+}
+
 /// Dock layout for the current settings and windows, cut to `capacity` slots (see
 /// [`slot_capacity`]). Pinned entries are kept first, then running apps, and Trash always keeps
 /// the last slot, so a full dock drops running apps before it drops Trash.
