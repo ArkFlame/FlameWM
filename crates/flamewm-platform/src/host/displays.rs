@@ -120,7 +120,9 @@ impl<E: EnginePorts> PlatformHost<E> {
     fn persist_output_scale(&mut self, output: &OutputId, percent: u16) -> FlameResult<()> {
         let keys = self.engine.scale_keys(output);
         if keys.is_empty() {
-            return Err(FlameError::unsupported("display output has no persisted scale key"));
+            return Err(FlameError::unsupported(
+                "display output has no persisted scale key",
+            ));
         }
         // Keep only the prior values of the affected keys, not a copy of the whole scale table.
         let mut prior = {
