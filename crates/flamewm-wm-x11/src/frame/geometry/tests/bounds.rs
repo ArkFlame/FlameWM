@@ -102,26 +102,11 @@ fn oversize_cursor_window_preserves_reachable_titlebar() {
 }
 
 #[test]
-fn initial_cursor_policy_preserves_all_special_client_origins() {
-    let origin = RootPoint::new(0, 0);
-    assert!(can_place_near_pointer(false, true, false, free(), origin));
-    assert!(!can_place_near_pointer(true, true, false, free(), origin));
-    assert!(!can_place_near_pointer(false, false, false, free(), origin));
-    assert!(!can_place_near_pointer(false, true, true, free(), origin));
-    assert!(!can_place_near_pointer(
-        false,
-        true,
-        false,
-        free(),
-        RootPoint::new(-1920, 0)
-    ));
-    assert!(!can_place_near_pointer(
-        false,
-        true,
-        false,
-        free(),
-        RootPoint::new(200, 130)
-    ));
+fn initial_cursor_policy_preserves_explicit_and_special_windows() {
+    assert!(can_place_near_pointer(false, true, false, free()));
+    assert!(!can_place_near_pointer(true, true, false, free()));
+    assert!(!can_place_near_pointer(false, false, false, free()));
+    assert!(!can_place_near_pointer(false, true, true, free()));
     assert!(!can_place_near_pointer(
         false,
         true,
@@ -130,8 +115,23 @@ fn initial_cursor_policy_preserves_all_special_client_origins() {
             position_specified: true,
             ..free()
         },
-        origin,
     ));
+}
+
+#[test]
+fn remembered_frame_follows_pointer_output_and_stays_in_work_area() {
+    let left = RootRect::new(0, 0, 1360, 740);
+    let right = RootRect::new(1360, 0, 1600, 870);
+    let frame = RootRect::new(1500, 100, 800, 600);
+    assert_eq!(
+        relocate_remembered_frame(frame, right, left),
+        RootRect::new(140, 100, 800, 600)
+    );
+    assert_eq!(
+        relocate_remembered_frame(RootRect::new(2800, 500, 800, 600), right, left),
+        RootRect::new(560, 140, 800, 600)
+    );
+    assert_eq!(relocate_remembered_frame(frame, right, right), frame);
 }
 
 #[test]
