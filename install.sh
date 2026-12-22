@@ -114,7 +114,8 @@ use_release() {
 
 # apt_install PACKAGES...: refresh the package index first, since a fresh container or VM can have empty or stale lists.
 apt_install() {
-    pkg apt-get update
+    # A repository without a Release file makes update exit non-zero; the lists already present can still install.
+    pkg apt-get update || say "apt-get update failed; installing from the package lists already present"
     pkg apt-get install -y "$@"
 }
 
@@ -145,7 +146,7 @@ fetch_release() {
 }
 
 install_deb_deps() {
-    if [ "$DRY_RUN" = 1 ]; then say "+ apt-get install -y <Depends of $DEB>"; return; fi
+    if [ "$DRY_RUN" = 1 ]; then apt_install "<Depends of $DEB>"; return; fi
     deps=$(dpkg-deb -f "$1" Depends | sed 's/([^)]*)//g; s/,/ /g')
     # shellcheck disable=SC2086
     # fontconfig (font picker, fc-list) and hicolor-icon-theme (icon fallback) are Recommends in the .deb but the doctor FAILs without them
