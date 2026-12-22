@@ -850,7 +850,9 @@ impl<C: Connection> Wm<'_, C> {
             // ICCCM urgency asks for attention on a window the user is not using. The WM only
             // sets its demands-attention state and never rewrites the client's WM_HINTS. Focus
             // clears that state.
-            if hints.is_some_and(|fetched| fetched.urgent) && self.active != Some(window) {
+            if hints.is_some_and(|fetched| fetched.urgent)
+                && focus_guard::needs_attention(window, self.active)
+            {
                 self.update_demands_attention(window, |_| true)?;
             }
         }
@@ -1368,8 +1370,11 @@ impl<C: Connection> Wm<'_, C> {
                 // for attention. Restore of an iconic client is handled inside.
                 self.focus_activation(event.window, data[0])?;
             } else if self.clients.contains_key(&event.window) {
-                // A blocked activation asks for attention instead of taking focus.
-                self.update_demands_attention(event.window, |_| true)?;
+                // A blocked activation asks for attention instead of taking focus. The active
+                // window already has focus, so it is never flagged.
+                if focus_guard::needs_attention(event.window, self.active) {
+                    self.update_demands_attention(event.window, |_| true)?;
+                }
             }
         } else if event.type_ == self.atoms.net_wm_moveresize
             && self.clients.contains_key(&event.window)

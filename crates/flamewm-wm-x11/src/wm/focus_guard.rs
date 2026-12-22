@@ -44,6 +44,12 @@ pub(super) fn is_transient_of_active<T: Copy + PartialEq>(
     matches!((transient_for, active), (Some(owner), Some(active)) if owner == active)
 }
 
+/// Whether `target` may be flagged `_NET_WM_STATE_DEMANDS_ATTENTION`. The active window is the one
+/// the user is looking at, so it never gets the flag: nothing would clear it until a refocus.
+pub(super) fn needs_attention<T: PartialEq>(target: T, active: Option<T>) -> bool {
+    active != Some(target)
+}
+
 /// An explicit `_NET_ACTIVE_WINDOW` request is honoured after recent user input only from a pager.
 pub(super) fn active_request_may_focus(source: u32, recent_input: bool) -> bool {
     source == SOURCE_PAGER || !recent_input
@@ -104,6 +110,13 @@ mod tests {
         assert!(map_may_take_focus(false, true, false));
         assert!(map_may_take_focus(true, false, false));
         assert!(map_may_take_focus(true, true, true));
+    }
+
+    #[test]
+    fn active_window_never_needs_attention() {
+        assert!(!needs_attention(7_u32, Some(7)));
+        assert!(needs_attention(7_u32, Some(8)));
+        assert!(needs_attention(7_u32, None));
     }
 
     #[test]
