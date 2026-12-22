@@ -281,6 +281,8 @@ mod usage_settings_tests;
 mod weather_tint_settings_tests;
 #[cfg(test)]
 mod workspace_osd_settings_tests;
+#[cfg(test)]
+mod workspace_wrap_settings_tests;
 
 #[cfg(test)]
 mod outline_default_tests {

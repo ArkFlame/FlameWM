@@ -23,7 +23,7 @@ impl State {
             return;
         }
         if let Some(direction) = workspace_direction(action) {
-            if let Some(target) = self.model.workspace_step(direction)
+            if let Some(target) = self.model.workspace_step(direction, self.workspace_wrap)
                 && self.model.switch_workspace(target)
             {
                 self.refocus();

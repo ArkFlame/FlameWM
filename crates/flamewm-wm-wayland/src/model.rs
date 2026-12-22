@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use flamewm_api::shortcuts::KeyBinding;
-use flamewm_api::workspace::{GridDirection, MAX_WORKSPACES, grid_neighbor};
+use flamewm_api::workspace::{GridDirection, MAX_WORKSPACES, workspace_neighbor};
 use flamewm_window_core::edge_resize::{Axis, move_shared_edge};
 use flamewm_window_core::keyboard_tile::Direction;
 use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
@@ -942,9 +942,10 @@ impl WindowModel {
         }
     }
 
-    /// Workspace neighbour in the shared two-row grid; `None` is a deliberate no-op.
-    pub fn workspace_step(&self, direction: GridDirection) -> Option<usize> {
-        grid_neighbor(self.current, self.count, direction)
+    /// Workspace neighbour in the shared two-row grid; `wrap` is the `workspaceWrap` setting.
+    /// `None` is a deliberate no-op when the edge stops the move.
+    pub fn workspace_step(&self, direction: GridDirection, wrap: bool) -> Option<usize> {
+        workspace_neighbor(self.current, self.count, direction, wrap)
     }
 
     /// Switch workspace; returns `false` when the target is invalid or already current.

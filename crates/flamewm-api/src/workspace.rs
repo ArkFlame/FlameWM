@@ -204,6 +204,60 @@ pub fn grid_neighbor(index: usize, count: usize, direction: GridDirection) -> Op
     grid_index(row, column, count)
 }
 
+/// Neighbour of `index` in `direction` when the grid wraps at its edges.
+///
+/// Left/right search the current row from its opposite edge and take the first occupied cell.
+/// A row with no other workspace (the single column of two or three workspaces) instead wraps
+/// through the other occupied cells of the column, so two workspaces alternate with left/right.
+/// Up/down wrap through the other row of the same column. The result is never `index` itself;
+/// `None` only when no other workspace can be reached in that direction.
+#[must_use]
+pub fn grid_neighbor_wrapping(
+    index: usize,
+    count: usize,
+    direction: GridDirection,
+) -> Option<usize> {
+    let position = grid_position(index, count)?;
+    let columns = workspace_columns(count);
+    let forward = matches!(direction, GridDirection::Right | GridDirection::Down);
+    let cycle = |step: usize, len: usize, at: usize| {
+        if forward {
+            (at + step) % len
+        } else {
+            (at + len - step) % len
+        }
+    };
+    let across_row = || {
+        (1..columns).find_map(|step| {
+            grid_index(position.row, cycle(step, columns, position.column), count)
+        })
+    };
+    let across_column = || {
+        (1..WORKSPACE_ROWS).find_map(|step| {
+            grid_index(cycle(step, WORKSPACE_ROWS, position.row), position.column, count)
+        })
+    };
+    match direction {
+        GridDirection::Left | GridDirection::Right => across_row().or_else(across_column),
+        GridDirection::Up | GridDirection::Down => across_column(),
+    }
+}
+
+/// Workspace reached by `direction` from `index`, edge-limited or wrapping as configured.
+#[must_use]
+pub fn workspace_neighbor(
+    index: usize,
+    count: usize,
+    direction: GridDirection,
+    wrap: bool,
+) -> Option<usize> {
+    if wrap {
+        grid_neighbor_wrapping(index, count, direction)
+    } else {
+        grid_neighbor(index, count, direction)
+    }
+}
+
 /// `_NET_WM_DESKTOP` value a window must carry after `plan`, or `None` when unchanged.
 /// Sticky (`0xFFFF_FFFF`) and out-of-range values are left alone.
 #[must_use]
@@ -334,5 +388,58 @@ mod tests {
         assert_eq!(grid_neighbor(4, 4, GridDirection::Left), None);
         assert_eq!(grid_index(2, 0, 18), None);
         assert_eq!(grid_index(0, 9, 18), None);
+    }
+
+    #[test]
+    fn wrapping_row_moves_reach_the_opposite_edge() {
+        // Six workspaces 1 2 3 / 4 5 6: each row wraps to its far cell.
+        assert_eq!(grid_neighbor_wrapping(2, 6, GridDirection::Right), Some(0));
+        assert_eq!(grid_neighbor_wrapping(0, 6, GridDirection::Left), Some(2));
+        assert_eq!(grid_neighbor_wrapping(5, 6, GridDirection::Right), Some(3));
+        assert_eq!(grid_neighbor_wrapping(3, 6, GridDirection::Left), Some(5));
+        assert_eq!(grid_neighbor_wrapping(1, 6, GridDirection::Right), Some(2));
+        // Four workspaces 1 2 / 3 4 wrap inside their two-cell rows.
+        assert_eq!(grid_neighbor_wrapping(1, 4, GridDirection::Right), Some(0));
+        assert_eq!(grid_neighbor_wrapping(0, 4, GridDirection::Left), Some(1));
+    }
+
+    #[test]
+    fn wrapping_column_moves_reach_the_other_row() {
+        assert_eq!(grid_neighbor_wrapping(0, 6, GridDirection::Up), Some(3));
+        assert_eq!(grid_neighbor_wrapping(3, 6, GridDirection::Down), Some(0));
+        assert_eq!(grid_neighbor_wrapping(5, 6, GridDirection::Down), Some(2));
+        assert_eq!(grid_neighbor_wrapping(2, 6, GridDirection::Up), Some(5));
+    }
+
+    #[test]
+    fn wrapping_odd_tail_skips_empty_cells() {
+        // Five workspaces 1 2 3 / 4 5: the row of 4 has no cell right of 5, so it wraps to 4.
+        assert_eq!(grid_neighbor_wrapping(4, 5, GridDirection::Right), Some(3));
+        assert_eq!(grid_neighbor_wrapping(3, 5, GridDirection::Left), Some(4));
+        // Nothing sits under 3, so Down/Up have no workspace to wrap to.
+        assert_eq!(grid_neighbor_wrapping(2, 5, GridDirection::Down), None);
+        assert_eq!(grid_neighbor_wrapping(2, 5, GridDirection::Up), None);
+    }
+
+    #[test]
+    fn wrapping_pair_and_single_topologies_alternate_horizontally() {
+        // Two workspaces form one column: left/right wrap through the other workspace.
+        assert_eq!(grid_neighbor_wrapping(1, 2, GridDirection::Right), Some(0));
+        assert_eq!(grid_neighbor_wrapping(0, 2, GridDirection::Left), Some(1));
+        assert_eq!(grid_neighbor_wrapping(0, 2, GridDirection::Down), Some(1));
+        assert_eq!(grid_neighbor_wrapping(1, 2, GridDirection::Down), Some(0));
+        // Three workspaces: the lone lower cell wraps to the upper one in its column.
+        assert_eq!(grid_neighbor_wrapping(2, 3, GridDirection::Right), Some(0));
+        // A single workspace has nowhere to go.
+        assert_eq!(grid_neighbor_wrapping(0, 1, GridDirection::Left), None);
+        assert_eq!(grid_neighbor_wrapping(0, 1, GridDirection::Down), None);
+    }
+
+    #[test]
+    fn workspace_neighbor_selects_edge_limited_or_wrapping_mode() {
+        assert_eq!(workspace_neighbor(2, 6, GridDirection::Right, false), None);
+        assert_eq!(workspace_neighbor(2, 6, GridDirection::Right, true), Some(0));
+        assert_eq!(workspace_neighbor(1, 2, GridDirection::Right, false), None);
+        assert_eq!(workspace_neighbor(1, 2, GridDirection::Right, true), Some(0));
     }
 }

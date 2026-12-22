@@ -737,6 +737,8 @@ pub struct State {
     pub(crate) sticky: flamewm_platform::sticky_keys::StickyKeys,
     /// `pointerSpeed` and `pointerRawInput` as last synced; libinput pointers are configured from it.
     pub(crate) pointer_controls: (i8, bool),
+    /// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges, as on X11.
+    pub(crate) workspace_wrap: bool,
     /// `shakeToLocate`: enlarges the cursor on a shake and restores it when the window ends.
     pub(crate) shake: crate::input::shake_locate::ShakeState,
     /// `hotCorner.*`: dwell detection and the actions run when a dwell completes.
@@ -1032,7 +1034,8 @@ impl State {
             snap_preview_enabled,
             sticky: flamewm_platform::sticky_keys::StickyKeys::new(aids.sticky_keys),
             pointer_controls: aids.pointer,
-            shake: crate::input::shake_locate::ShakeState::new(aids.shake_to_locate),
+            workspace_wrap: aids.workspace_wrap,
+            shake:crate::input::shake_locate::ShakeState::new(aids.shake_to_locate),
             hot_corner: crate::input::hot_corner::HotCornerState::new(aids.hot_corners),
             colour_filter: Default::default(),
             colour_program: None,

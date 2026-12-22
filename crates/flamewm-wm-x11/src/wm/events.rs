@@ -260,7 +260,8 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_WINDOW_MINIMIZE => self.on_active(Self::minimize)?,
             ACTION_WINDOW_MAXIMIZE => self.on_active(Self::toggle_maximize)?,
             // Arrow shortcuts follow the product two-row grid: left/right stay inside the
-            // current row, up/down switch rows, and a missing neighbour is a no-op.
+            // current row, up/down switch rows. `workspaceWrap` (default on) wraps at the edges;
+            // when off, a missing neighbour is a no-op.
             ACTION_WORKSPACE_LEFT
             | ACTION_WORKSPACE_RIGHT
             | ACTION_WORKSPACE_UP
@@ -269,6 +270,7 @@ impl<C: Connection> Wm<'_, C> {
                     self.current_workspace,
                     self.workspace_count,
                     action.as_str(),
+                    crate::live_settings::workspace_wrap(),
                 ) {
                     self.switch_workspace(target)?;
                 }

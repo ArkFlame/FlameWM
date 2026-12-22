@@ -251,12 +251,18 @@ pub(crate) fn key_diag_enabled() -> bool {
 }
 
 /// Workspace a navigation shortcut must activate in the product two-row grid, or `None` when the
-/// action is not a workspace shortcut or the grid has no neighbour in that direction. Left/right
-/// stay inside the current row and up/down switch rows; a missing neighbour is a deliberate no-op,
-/// never a wrap. The grid itself is owned by `flamewm_api::workspace`.
-fn workspace_shortcut_target(current: usize, count: usize, action: &str) -> Option<usize> {
-    flamewm_api::shortcuts::workspace_direction(action)
-        .and_then(|direction| flamewm_api::workspace::grid_neighbor(current, count, direction))
+/// action is not a workspace shortcut or the grid has no neighbour in that direction. `wrap` is the
+/// live `workspaceWrap` switch: when off, the grid edges stop the move instead. The grid itself is
+/// owned by `flamewm_api::workspace`.
+fn workspace_shortcut_target(
+    current: usize,
+    count: usize,
+    action: &str,
+    wrap: bool,
+) -> Option<usize> {
+    flamewm_api::shortcuts::workspace_direction(action).and_then(|direction| {
+        flamewm_api::workspace::workspace_neighbor(current, count, direction, wrap)
+    })
 }
 
 const WM_STATE_WITHDRAWN: u32 = 0;

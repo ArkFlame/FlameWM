@@ -53,9 +53,18 @@ static AUDIO_RAISE_MAXIMUM: AtomicBool = AtomicBool::new(false);
 /// `stickyKeys`: modifier latch for shortcut matching. Off by default, so the key path is unchanged.
 static STICKY_KEYS: AtomicBool = AtomicBool::new(false);
 
+/// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges (default on).
+const DEFAULT_WORKSPACE_WRAP: bool = true;
+static WORKSPACE_WRAP: AtomicBool = AtomicBool::new(DEFAULT_WORKSPACE_WRAP);
+
 /// Live `stickyKeys` switch read on every key record.
 pub(crate) fn sticky_keys_enabled() -> bool {
     STICKY_KEYS.load(Ordering::Relaxed)
+}
+
+/// Live `workspaceWrap` switch read on every directional workspace shortcut.
+pub(crate) fn workspace_wrap() -> bool {
+    WORKSPACE_WRAP.load(Ordering::Relaxed)
 }
 
 /// `shakeToLocate`: a pointer shake enlarges the cursor. Off by default, so no motion feed.
@@ -210,6 +219,10 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
     );
     STICKY_KEYS.store(
         setting_bool(snapshot, "stickyKeys", false),
+        Ordering::Relaxed,
+    );
+    WORKSPACE_WRAP.store(
+        setting_bool(snapshot, "workspaceWrap", DEFAULT_WORKSPACE_WRAP),
         Ordering::Relaxed,
     );
     SHAKE_TO_LOCATE.store(
