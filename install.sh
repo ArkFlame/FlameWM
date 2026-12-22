@@ -257,11 +257,15 @@ activate() {
     fi
     _session_wrapper=$PREFIX/libexec/flamewm/flamewm-session-wrapper
     _session_link=$PREFIX/bin/x-session-manager
-    if [ -x "$_session_wrapper" ] && ! { [ -e "$_session_link" ] || [ -L "$_session_link" ]; } \
-        && command -v update-alternatives >/dev/null 2>&1 \
-        && update-alternatives --install "$_session_link" x-session-manager "$_session_wrapper" 10 >/dev/null 2>&1; then
-        printf '%s\tx-session-manager\t%s\n' "$_session_link" "$_session_wrapper" >>"$TMP/alternatives"
-        say "registered $_session_link (x-session-manager)"
+    if [ -x "$_session_wrapper" ] && ! { [ -e "$_session_link" ] || [ -L "$_session_link" ]; }; then
+        if command -v update-alternatives >/dev/null 2>&1 \
+            && update-alternatives --install "$_session_link" x-session-manager "$_session_wrapper" 10 >/dev/null 2>&1; then
+            printf '%s\tx-session-manager\t%s\n' "$_session_link" "$_session_wrapper" >>"$TMP/alternatives"
+            say "registered $_session_link (x-session-manager)"
+        else
+            # The alternative is system-wide and needs root; say what to run instead of failing silently.
+            say "x-session-manager not registered; run: sudo update-alternatives --install $_session_link x-session-manager $_session_wrapper 10"
+        fi
     fi
 }
 
