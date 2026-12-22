@@ -2,9 +2,12 @@
 
 Status: policy done and tested in `crates/flamewm-wm-wayland/src/protocols/security_context.rs`
 (`may_see_global`, `data_control_visible`, `sandbox_from_context`, `is_flatpak`, `is_valid_flatpak_app_id`,
-`desktop_id_for_sandbox`). Not wired: the registry changes below belong to the owners of `state/mod.rs`,
-`handlers.rs`, `main.rs`, `lock_global.rs`, `screencopy.rs` and `protocols/compat.rs`. Nothing in this
-file has been compiled (no cargo by workers); the owner runs the gates.
+`desktop_id_for_sandbox`). Sections 1 to 4 are wired: `compat.rs` owns `client_kind` and
+`global_visible`, and every privileged global the compositor creates is filtered through them. Smithay
+has no filter for `zwp_keyboard_shortcuts_inhibit_manager_v1`, so that one stays visible and
+`sync_shortcuts_inhibitor` never activates it for a sandboxed client. Section 5 is half done: data
+control is hidden from sandboxed clients, but still advertised to the others while the session is locked.
+Runtime check: `cargo run -p flamewm-wm-wayland --example sandbox_globals_client` inside a session.
 
 References: smithay `.vendor/smithay-master/src/wayland/security_context/mod.rs` (`SecurityContextState::new`
 takes a `Fn(&Client) -> bool` filter that hides the manager global; `SecurityContextHandler::context_created`
