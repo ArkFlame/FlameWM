@@ -87,6 +87,11 @@ fn shell_words(input: &str) -> Option<Vec<String>> {
     let mut started = false;
     for ch in input.chars() {
         if escaped {
+            // Inside double quotes only `"`, `\`, `` ` `` and `$` are escapable. Before any other
+            // character the backslash is literal, so `"echo \d"` keeps `\d` as Exec quoting does.
+            if quote == Some('"') && !matches!(ch, '"' | '\\' | '`' | '$') {
+                word.push('\\');
+            }
             word.push(ch);
             escaped = false;
             started = true;
@@ -334,6 +339,19 @@ mod tests {
             delay("[Desktop Entry]\nExec=app\nX-GNOME-Autostart-Delay=soon\nX-FlameWM-Delay=30\n"),
             0
         );
+    }
+
+    #[test]
+    fn double_quoted_backslash_is_literal_before_ordinary_characters() {
+        assert_eq!(
+            shell_words(r#"sh -c "echo \d""#).unwrap(),
+            vec!["sh", "-c", r"echo \d"]
+        );
+        assert_eq!(
+            shell_words(r#""a\"b\\c\$d\`""#).unwrap(),
+            vec![r#"a"b\c$d`"#]
+        );
+        assert_eq!(shell_words(r"a\ b").unwrap(), vec!["a b"]);
     }
 
     #[test]
