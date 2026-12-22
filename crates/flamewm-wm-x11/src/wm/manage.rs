@@ -956,7 +956,13 @@ impl<C: Connection> Wm<'_, C> {
             first_error.get_or_insert(error);
         }
         // Remember the normal (non-snapped, non-maximized) frame for the next window of this app.
-        if let Some(client) = self.clients.get(&window) {
+        // A transient (dialog) shares its app's WM_CLASS, so its frame must not overwrite the
+        // main window's memory; `recall` never restores a transient from it either.
+        if let Some(client) = self
+            .clients
+            .get(&window)
+            .filter(|c| c.transient_for.is_none())
+        {
             let rect = client.placement.floating_restore.to_legacy();
             self.window_config.borrow_mut().remember(
                 &client.wm_class,
