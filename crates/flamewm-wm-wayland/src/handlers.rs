@@ -2216,6 +2216,9 @@ impl State {
         parent: &WlSurface,
     ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
         let output = self.output_handle_of(parent);
+        // `layer_geometry` reads the location only a fresh arrange sets. Arrange before taking the
+        // layer map lock: it locks the same maps.
+        self.arrange_layers_if_dirty();
         let map = layer_map_for_output(&output);
         let layer = map.layer_for_surface(parent, WindowSurfaceType::TOPLEVEL)?;
         let at = map.layer_geometry(layer)?.loc;

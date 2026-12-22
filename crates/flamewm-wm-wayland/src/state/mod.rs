@@ -1465,7 +1465,7 @@ impl State {
     /// Arranges every layer map once after a layer change. `arrange` walks each layer surface tree
     /// and its popups, so it must not run per work-area read: only a layer event or an output size
     /// change makes it stale.
-    fn arrange_layers_if_dirty(&self) {
+    pub(crate) fn arrange_layers_if_dirty(&self) {
         let size = (self.output_size.w, self.output_size.h);
         if !self.layer_layout_dirty.replace(false) && self.arranged_output_size.get() == size {
             return;
