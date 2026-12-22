@@ -1059,6 +1059,37 @@ mod keyboard_tests {
         }
     }
 
+    #[test]
+    fn dismiss_is_beside_mute_in_the_rendered_center() {
+        use flamewm_ui_x11::UiDocumentAccess;
+        const ARTIFACT: &[u8] =
+            include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification-center.rwr"));
+        const VIEWPORT: (f32, f32) = (380.0, 520.0);
+        let mut document = flamewm_ui_x11::decode_document(ARTIFACT).unwrap();
+        let mut view = two_groups();
+        view.groups[0].app_name = "Firefox".into();
+        view.groups[0].items[0].summary = "Download complete".into();
+        view.groups[0].items[0].body = "The file is ready".into();
+        view.groups[1].app_name = "Mail".into();
+        for node in nodes_with_focus(&view, None) {
+            match node {
+                Node::Text { id, value } => document.text_ref(id, &value).unwrap(),
+                Node::Visible { id, shown } => document.visible(id, shown).unwrap(),
+                Node::Meter { id, value } => document.visible(id, value.is_some()).unwrap(),
+            }
+        }
+        let mute = document.layout_box_by_id("nc-group-1-mute", VIEWPORT).unwrap();
+        let dismiss = document.layout_box_by_id("nc-item-1-1-dismiss", VIEWPORT).unwrap();
+        assert!(dismiss.0 >= mute.0 + mute.2, "mute {mute:?}, dismiss {dismiss:?}");
+        assert!((dismiss.1 - mute.1).abs() < 2.0, "mute {mute:?}, dismiss {dismiss:?}");
+        if let Some(path) = std::env::var_os("FLAMEWM_NOTIFICATION_SHOT") {
+            let frame = flamewm_ui_x11::test_support::paint_popup_software(
+                document, VIEWPORT, [30, 33, 35, 255],
+            );
+            std::fs::write(path, frame).unwrap();
+        }
+    }
+
     fn key(name: &str) -> String {
         format!("\u{1f}{name}\u{1f}")
     }
