@@ -203,7 +203,9 @@ fn main() {
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .collect();
         if mode == "--finish-kwallet-login" {
-            session_app_compat::finalize_pam_kwallet_login(&environment);
+            if !session_app_compat::finalize_pam_kwallet_login(&environment) {
+                std::process::exit(EXIT_CONFIG);
+            }
             return;
         }
         let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
