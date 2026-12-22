@@ -50,16 +50,22 @@ pub fn browser_password_store<'a>(args: impl IntoIterator<Item = &'a str>) -> Br
 }
 
 /// Whether environment words before the program select a KDE identity. Only leading `env`
-/// and `NAME=value` words are environment; later words are program arguments or URIs.
+/// (bare or by path) and `NAME=value` words are environment; later words are program arguments
+/// or URIs.
 #[must_use]
 pub fn explicit_desktop_identity<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
     args.into_iter()
-        .take_while(|arg| *arg == "env" || is_environment_assignment(arg))
+        .take_while(|arg| is_env_program(arg) || is_environment_assignment(arg))
         .any(|arg| {
             arg.starts_with("XDG_CURRENT_DESKTOP=")
                 || arg.starts_with("XDG_SESSION_DESKTOP=")
                 || arg.starts_with("KDE_SESSION_VERSION=")
         })
+}
+
+/// `env` as a bare word or the last component of a path such as `/usr/bin/env`.
+fn is_env_program(arg: &str) -> bool {
+    arg.rsplit('/').next() == Some("env")
 }
 
 fn is_environment_assignment(arg: &str) -> bool {
@@ -109,6 +115,11 @@ mod tests {
     fn desktop_identity_comes_only_from_leading_environment() {
         assert!(explicit_desktop_identity([
             "env",
+            "XDG_CURRENT_DESKTOP=KDE",
+            "brave"
+        ]));
+        assert!(explicit_desktop_identity([
+            "/usr/bin/env",
             "XDG_CURRENT_DESKTOP=KDE",
             "brave"
         ]));
