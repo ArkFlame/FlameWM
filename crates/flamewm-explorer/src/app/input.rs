@@ -1708,6 +1708,7 @@ impl ExplorerApp {
                             if !view::is_sorted_by(&self.model.tab().entries, self.column_sort) {
                                 self.model.tab_mut().sort_entries(self.column_sort);
                             }
+                            self.model.tab_mut().partial = truncated;
                             if truncated {
                                 self.model.status = flamewm_explorer::truncated_notice();
                             }
@@ -1758,6 +1759,7 @@ impl ExplorerApp {
                     )
                 {
                     self.model.tab_mut().loading = false;
+                    self.model.tab_mut().partial = false;
                     self.model.status.clear();
                     return;
                 }
@@ -1768,6 +1770,7 @@ impl ExplorerApp {
                     // The worker sorted in the display column order; re-sort here only when the user
                     // changed the column while this listing was being read.
                     let tab = self.model.tab_mut();
+                    tab.partial = truncated;
                     if !tab.sorted {
                         if view::is_sorted_by(&tab.entries, self.column_sort) {
                             tab.sorted = true;

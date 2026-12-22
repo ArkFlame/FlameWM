@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use flamewm_render_compiler::{
     CompileOptions, CompileOutput, compile_file, decode, encode, rerun_tree, stage_tree,
 };
+use flamewm_widgets_core::widget_grid::{MAX_GRID_COLS, MAX_GRID_ROWS};
 
 #[path = "ui_contract.rs"]
 mod ui_contract;
@@ -272,9 +273,9 @@ fn aligned_line(id: &str, class: &str, content: &str) -> String {
     )
 }
 
-/// Grid-overlay capacity: 32 columns by 18 rows. Must match `MAX_GRID_COLS` and `MAX_GRID_ROWS` in
-/// `flamewm-widgets-core`'s `widget_grid` (a build script cannot import them without a build-dependency).
-const WIDGET_OVERLAY_CELLS: usize = 32 * 18;
+/// Grid-overlay capacity: one hidden outline per cell of the largest grid
+/// `GridMetrics::for_work_area` can return, so the pool follows the grid instead of a copied number.
+const WIDGET_OVERLAY_CELLS: usize = MAX_GRID_COLS as usize * MAX_GRID_ROWS as usize;
 
 fn widget_slots() -> String {
     (1..=WIDGET_SLOTS)

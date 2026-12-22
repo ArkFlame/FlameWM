@@ -82,10 +82,7 @@ pub(super) fn project_slots(
             projection::clear_item(document, index)?;
         }
     }
-    project_overflow_note(
-        document,
-        state.model.item_count().saturating_sub(SLOT_COUNT),
-    )?;
+    project_overflow_note(document, state.model.item_count().saturating_sub(SLOT_COUNT))?;
     state.projected_cache = Some(cache);
     state.slots_primed = true;
     Ok(())
@@ -99,14 +96,17 @@ fn project_overflow_note(
 ) -> Result<(), String> {
     document.visible("desktop-overflow", hidden > 0)?;
     if hidden > 0 {
-        let text = if hidden == 1 {
-            "1 more item not shown".to_owned()
-        } else {
-            format!("{hidden} more items not shown")
-        };
-        document.text_ref("desktop-overflow", &text)?;
+        document.text_ref("desktop-overflow", &overflow_notice(hidden))?;
     }
     Ok(())
+}
+
+fn overflow_notice(hidden: usize) -> String {
+    if hidden == 1 {
+        "1 more item not shown".to_owned()
+    } else {
+        format!("{hidden} more items not shown")
+    }
 }
 
 /// Every projection input of one desktop tile; equal values yield identical document writes.
@@ -296,5 +296,12 @@ mod slot_input_tests {
         assert!(slot_expects_key(Some(&current), &current));
         assert!(!slot_expects_key(Some(&current), &stale));
         assert!(!slot_expects_key(None, &current));
+    }
+
+    #[test]
+    fn overflow_notice_counts_hidden_items() {
+        assert_eq!(overflow_notice(1), "1 more item not shown");
+        assert_eq!(overflow_notice(2), "2 more items not shown");
+        assert_eq!(overflow_notice(872), "872 more items not shown");
     }
 }

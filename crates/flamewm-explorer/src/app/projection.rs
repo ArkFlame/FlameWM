@@ -1188,7 +1188,18 @@ impl ExplorerApp {
         };
         doc.text_ref("status-message", status)?;
         let count = cached_count(tab.entries.len(), tab.selected_paths.len());
-        doc.text_ref("status-count", count.as_str())?;
+        // A capped listing keeps its mark here: the status message is replaced by the next action.
+        let partial_count = tab.partial.then(|| {
+            format!(
+                "{} · first {} shown",
+                count.as_str(),
+                flamewm_explorer::MAX_LISTED_ENTRIES
+            )
+        });
+        doc.text_ref(
+            "status-count",
+            partial_count.as_deref().unwrap_or_else(|| count.as_str()),
+        )?;
         // Free space and usage come from an off-thread statvfs sample (see `space_for`); the bar
         // fills by the share of the filesystem in use. Nothing here touches the filesystem.
         let space = self.space_for(tab.path());

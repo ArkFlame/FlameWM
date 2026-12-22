@@ -35,6 +35,7 @@ inotify.workspace = true
 
 [build-dependencies]
 flamewm-render-compiler = { path = "../flamewm-render-compiler" }
+flamewm-widgets-core = { path = "../flamewm-widgets-core" }
 
 [lints]
 workspace = true

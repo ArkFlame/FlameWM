@@ -336,6 +336,9 @@ pub struct Tab {
     /// (the UI restores it when the chunk provably continues the order) and one full sort at the end
     /// of the listing sets it again.
     pub sorted: bool,
+    /// True when `entries` holds only the first `MAX_LISTED_ENTRIES` rows of a larger folder. Kept
+    /// on the tab, unlike the status message, so later status text cannot hide it.
+    pub partial: bool,
     /// Bumped by every entries mutation; keys the projection cache.
     revision: u64,
     /// Bumped when entries change in a way `filter_cache` and `path_index` cannot extend: a
@@ -352,7 +355,7 @@ pub struct Tab {
     staged: Vec<Entry>,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new() } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, partial:false, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new() } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
