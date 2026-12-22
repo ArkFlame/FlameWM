@@ -458,8 +458,8 @@ impl FontCache {
     }
 
     /// The face that draws `c`: `None` is the chosen font, `Some(i)` is `faces[i]`. A character the chosen font
-    /// maps to glyph 0 (.notdef, drawn as an empty box) is looked up once among the installed fonts; a character
-    /// no installed font maps stays on the chosen font and draws as before.
+    /// maps to glyph 0 (.notdef, drawn as an empty box) is looked up once among the installed fonts. A visible
+    /// character no installed font draws stays on the chosen font, so it paints the .notdef placeholder.
     fn face_index(&mut self, key: &GlyphKey) -> Option<usize> {
         let (c, style) = key;
         if self.font.lookup_glyph_index(*c) != 0 {
@@ -482,7 +482,8 @@ impl FontCache {
 
     /// Opens the installed faces fontconfig names for `c`, in its order, and reports the first that maps `c` and
     /// draws ink. A colour-only face (bitmap emoji) maps `c` with no outline, so a later face may draw it instead.
-    /// When no candidate draws ink, the first face that maps `c` is kept, so zero-width characters stay as before.
+    /// When no candidate draws ink, a blank or zero-width `c` keeps the first mapped face, so its advance is
+    /// unchanged. A visible `c` returns `None`: the chosen font draws its own .notdef box, not an empty gap.
     fn load_fallback(&mut self, c: char, language: Option<&str>) -> Option<usize> {
         let mut first_mapped = None;
         for file in fallback_font_files(c, language) {
@@ -497,11 +498,14 @@ impl FontCache {
                 return Some(index);
             }
             if first_mapped.is_none() {
-                first_mapped = Some(file);
+                first_mapped = Some((file, font.metrics(c, INK_PROBE_PX).advance_width));
             }
         }
+        let (file, advance) = first_mapped?;
+        if advance > 0.0 && is_visible_char(c) {
+            return None;
+        }
         // Reopened by path: opening later candidates may have reset the face table, which invalidates indices.
-        let file = first_mapped?;
         self.open_face(&file)
     }
 
@@ -708,6 +712,12 @@ const INK_PROBE_PX: f32 = 16.0;
 fn draws_ink(font: &Font, c: char) -> bool {
     let metrics = font.metrics(c, INK_PROBE_PX);
     metrics.width > 0 && metrics.height > 0
+}
+
+/// Whether `c` is meant to be seen. Spaces, controls and soft hyphens are blank by design, so a blank glyph for
+/// them stays blank instead of drawing a placeholder box.
+fn is_visible_char(c: char) -> bool {
+    !(c.is_whitespace() || c.is_control() || c == '\u{AD}')
 }
 
 /// A font family chosen for one element (the Settings Fonts preview). [`FamilyId::resolve`] asks
@@ -1711,6 +1721,16 @@ mod tests {
         .expect("bundled DejaVuSansMono fallback must parse");
         assert!(draws_ink(&font, 'A'));
         assert!(!draws_ink(&font, ' '));
+    }
+
+    #[test]
+    fn blank_characters_keep_their_advance_instead_of_a_placeholder() {
+        assert!(is_visible_char('🚀'));
+        assert!(is_visible_char('A'));
+        assert!(!is_visible_char(' '));
+        assert!(!is_visible_char('\u{3000}'));
+        assert!(!is_visible_char('\t'));
+        assert!(!is_visible_char('\u{AD}'));
     }
 
     #[test]
