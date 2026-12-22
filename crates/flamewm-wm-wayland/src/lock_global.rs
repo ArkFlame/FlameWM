@@ -4,17 +4,18 @@
 //! session is for the compositor to offer `ext_session_lock_manager_v1`. This module owns that
 //! one call so the compositor and its test install the global the same way.
 
-use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::wayland::session_lock::SessionLockManagerState;
 
-/// Creates the session-lock global on `display`, admitting every client.
+/// Creates the session-lock global on `display` for the clients `filter` admits.
 ///
-/// A single-seat session has nobody to arbitrate between. Smithay refuses a second lock while a
-/// live holder owns the session (answered with `finished`) and only the holder can unlock, so the
-/// filter admits all clients.
+/// Smithay refuses a second lock while a live holder owns the session (answered with `finished`)
+/// and only the holder can unlock. A dead holder leaves the lock open to takeover by any client that
+/// can bind this global, so the compositor's filter must keep sandboxed clients out.
 #[must_use]
-pub fn install<D>(display: &DisplayHandle) -> SessionLockManagerState
+pub fn install<D, F>(display: &DisplayHandle, filter: F) -> SessionLockManagerState
 where
+    F: for<'c> Fn(&'c Client) -> bool + Send + Sync + 'static,
     D: smithay::wayland::session_lock::SessionLockHandler
         + smithay::reexports::wayland_server::Dispatch<
             smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
@@ -30,5 +31,5 @@ where
         >
         + 'static,
 {
-    SessionLockManagerState::new::<D, _>(display, |_| true)
+    SessionLockManagerState::new::<D, F>(display, filter)
 }

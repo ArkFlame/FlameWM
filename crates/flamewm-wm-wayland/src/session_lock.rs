@@ -33,12 +33,20 @@ pub struct LockedOutput {
     pub surface: LockSurface,
 }
 
+fn install_lock_global(
+    display: &smithay::reexports::wayland_server::DisplayHandle,
+) -> SessionLockManagerState {
+    crate::lock_global::install::<State, _>(display, |client| {
+        crate::compat::global_visible(client, "ext_session_lock_manager_v1")
+    })
+}
+
 impl State {
-    /// Creates the lock global. Every client may lock: a single-seat nested session has nobody to
-    /// arbitrate between. Smithay refuses a second lock while a live holder owns the session, and
-    /// only that holder can unlock; a dead holder leaves the session locked and open to takeover.
+    /// Creates the lock global. Every client outside a sandbox may lock. Smithay refuses a second
+    /// lock while a live holder owns the session, and only that holder can unlock; a dead holder
+    /// leaves the session locked and open to takeover.
     pub fn init_session_lock(&mut self) {
-        self.session_lock = Some(crate::lock_global::install::<State>(&self.display));
+        self.session_lock = Some(install_lock_global(&self.display));
     }
 
     /// Starts the lock client for the lock shortcut. Nothing launches when no client resolves, so the
@@ -210,7 +218,7 @@ impl SessionLockHandler for State {
         }
         let display = self.display.clone();
         self.session_lock
-            .get_or_insert_with(|| crate::lock_global::install::<State>(&display))
+            .get_or_insert_with(|| install_lock_global(&display))
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
