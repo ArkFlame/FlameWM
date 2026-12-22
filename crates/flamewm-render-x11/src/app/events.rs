@@ -57,7 +57,7 @@ fn keyboard_text(symbol: u64, input_text: Option<&str>) -> Option<String> {
     match symbol {
         XK_BACK_SPACE => Some("\u{8}".to_string()),
         XK_DELETE => Some("\u{7f}".to_string()),
-        XK_RETURN => Some("\n".to_string()),
+        XK_RETURN | XK_KP_ENTER => Some("\n".to_string()),
         XK_ESCAPE => Some("\u{1b}".to_string()),
         _ => printable_text(symbol, input_text),
     }

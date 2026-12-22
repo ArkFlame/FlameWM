@@ -46,6 +46,17 @@ fn control_text_from_the_input_method_is_not_typed_text() {
 }
 
 #[test]
+fn keypad_enter_submits_like_return() {
+    // The keypad Enter keysym reports "\r" from the input method, which is filtered as control text,
+    // so it must map to "\n" explicitly for the polkit card and every keyboard.input field.
+    assert_eq!(
+        keyboard_text(XK_KP_ENTER, Some("\r")),
+        Some("\n".to_string())
+    );
+    assert_eq!(keyboard_text(XK_KP_ENTER, None), Some("\n".to_string()));
+}
+
+#[test]
 fn plain_altgr_and_alt_keys_carry_text_while_ctrl_and_super_do_not() {
     assert!(inserts_text(0));
     assert!(inserts_text(SHIFT_MASK));

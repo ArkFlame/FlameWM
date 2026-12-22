@@ -529,6 +529,7 @@ pub const XK_DELETE: u64 = 0xffff;
 pub const XK_TAB: u64 = 0xff09;
 pub const XK_SPACE: u64 = 0x0020;
 pub const XK_RETURN: u64 = 0xff0d;
+pub const XK_KP_ENTER: u64 = 0xff8d;
 pub const XK_ESCAPE: u64 = 0xff1b;
 pub const XK_LEFT: u64 = 0xff51;
 pub const XK_UP: u64 = 0xff52;
