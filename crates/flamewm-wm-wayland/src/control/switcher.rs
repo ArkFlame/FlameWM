@@ -250,9 +250,16 @@ fn prune_gone(switcher: &mut Switcher, exists: impl Fn(WindowId) -> bool) {
     switcher.selected = highlighted
         .and_then(|id| switcher.order.iter().position(|known| *known == id))
         .unwrap_or_else(|| {
-            switcher
+            let clamped = switcher
                 .selected
-                .min(switcher.order.len().saturating_sub(1))
+                .min(switcher.order.len().saturating_sub(1));
+            // The Desktop row is last. A lost highlight must not land on it (it hides every window
+            // when committed), so the real window above it takes the highlight, as in the X11 prune.
+            if switcher.order.get(clamped) == Some(&DESKTOP_ENTRY) && clamped > 0 {
+                clamped - 1
+            } else {
+                clamped
+            }
         });
 }
 
@@ -997,6 +1004,16 @@ mod thumb_tests {
         prune_gone(&mut switcher, |id| id != 30);
         assert_eq!(switcher.order, vec![10, 20]);
         assert_eq!(switcher.selected, 1);
+    }
+
+    #[test]
+    fn lost_highlight_never_clamps_onto_the_desktop_row() {
+        // Highlight on 20, the last real window; once 20 is destroyed the clamp would land on the
+        // Desktop row. The window above it takes the highlight instead.
+        let mut switcher = switcher_over(&[10, 20, DESKTOP_ENTRY], 1);
+        prune_gone(&mut switcher, |id| id != 20);
+        assert_eq!(switcher.order, vec![10, DESKTOP_ENTRY]);
+        assert_eq!(switcher.selected, 0);
     }
 
     #[test]
