@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Source trees that shape compiled output, relative to this crate's manifest directory.
-const SOURCE_ROOTS: [&str; 3] = [
+/// Source trees that shape compiled output, relative to this crate's manifest directory. The fonts
+/// tree holds the fallback face `flamewm-render-core` embeds with `include_bytes!`.
+const SOURCE_ROOTS: [&str; 4] = [
     "src",
     "../flamewm-render-core/src",
     "../flamewm-image-core/src",
+    "../../assets/fonts",
 ];
 
 fn main() {
