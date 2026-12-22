@@ -336,7 +336,10 @@ mod tests {
                 },
             ),
         ];
-        assert_eq!(joined_px(rect(0, 0, 3200, 1080), &touched), Some((4800, 1620)));
+        assert_eq!(
+            joined_px(rect(0, 0, 3200, 1080), &touched),
+            Some((4800, 1620))
+        );
     }
 
     /// The shared part maps into the 1.5x output's own pixels; an output it misses yields nothing.
