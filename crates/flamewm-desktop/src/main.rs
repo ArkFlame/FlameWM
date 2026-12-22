@@ -375,7 +375,8 @@ pub fn main() -> Result<(), String> {
             scheduler: None,
             window_scan: game_mode,
         };
-        widgets::set_game_mode_flag(&mut state, game_mode_suspends(&state.settings, seeded));
+        let suspends = game_mode_suspends(&state.settings, seeded);
+        widgets::set_game_mode_flag(&mut state, suspends);
         refresh_launchers(&mut state);
         update_gauges(&state);
         state
