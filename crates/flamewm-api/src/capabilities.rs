@@ -31,13 +31,12 @@ pub mod names {
     pub const ENGINE_FULLSCREEN_MONITORS: &str = "engine.fullscreen-monitors";
     pub const ENGINE_INTERACTIVE_MOVERESIZE: &str = "engine.interactive-moveresize";
     pub const ENGINE_RANDR_TOPOLOGY: &str = "engine.randr-topology";
-    pub const ENGINE_XEMBED_TRAY: &str = "engine.xembed-tray";
     /// The compositor draws the desktop selection rubber band itself (Wayland only). Not in
     /// `CURRENT_CAPABILITIES`: `PlatformHost::capabilities` adds it for the backend that supports it.
     pub const DESKTOP_MARQUEE_OVERLAY: &str = "desktop.marquee-overlay";
 }
 
-pub const CURRENT_CAPABILITIES: [&str; 31] = [
+pub const CURRENT_CAPABILITIES: [&str; 30] = [
     names::PANEL_MULTI_OUTPUT,
     names::PANEL_PER_OUTPUT_SCALE,
     names::TASKBAR_ORDERING,
@@ -68,7 +67,6 @@ pub const CURRENT_CAPABILITIES: [&str; 31] = [
     names::ENGINE_FULLSCREEN_MONITORS,
     names::ENGINE_INTERACTIVE_MOVERESIZE,
     names::ENGINE_RANDR_TOPOLOGY,
-    names::ENGINE_XEMBED_TRAY,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +123,13 @@ mod tests {
     #[test]
     fn current_capabilities_include_workspace_transactions() {
         assert!(Capabilities::current().has(names::WORKSPACE_TRANSACTIONS));
+    }
+
+    #[test]
+    fn xembed_tray_is_not_advertised_without_an_xembed_host() {
+        // No XEmbed (_NET_SYSTEM_TRAY) host exists; the tray is StatusNotifier-only.
+        assert!(!Capabilities::current().has("engine.xembed-tray"));
+        assert_eq!(CURRENT_CAPABILITIES.len(), Capabilities::current().items().len());
     }
 
     #[test]
