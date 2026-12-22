@@ -183,6 +183,7 @@ fn entries(user: &Path) -> BTreeMap<OsString, (PathBuf, bool)> {
             if path
                 .extension()
                 .is_some_and(|extension| extension == "desktop")
+                && path.metadata().is_ok_and(|meta| meta.is_file())
                 && let Some(id) = path.file_name()
             {
                 result.insert(id.to_os_string(), (path, is_user));
@@ -212,10 +213,11 @@ pub(crate) fn run(home: &Path) {
         .collect::<Vec<_>>();
     for (key, (path, _user)) in entries(&user_dir) {
         let id = key.to_string_lossy().into_owned();
-        let text = match fs::read_to_string(&path) {
+        let text = match flamewm_api::safe_config::read_text(&path) {
             Ok(text) => text,
-            Err(error) => {
-                eprintln!("autostart {id}: cannot read: {error}");
+            Err(failure) => {
+                let reason = flamewm_api::safe_config::failure_reason(failure);
+                eprintln!("autostart {id}: cannot read: {reason}");
                 continue;
             }
         };
@@ -321,5 +323,25 @@ mod tests {
             command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
             ["/path with spaces/app", "--name=Hello", "%"]
         );
+    }
+
+    #[test]
+    fn entries_skip_non_regular_desktop_files() {
+        let root = std::env::temp_dir().join(format!("flamewm-autostart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create fixture directory");
+        fs::write(root.join("real.desktop"), "[Desktop Entry]\nExec=app\n").expect("write entry");
+        fs::create_dir(root.join("dir.desktop")).expect("create directory entry");
+        let fifo = root.join("fifo.desktop");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let found = entries(&root);
+        assert!(found.contains_key(&OsString::from("real.desktop")));
+        assert!(!found.contains_key(&OsString::from("dir.desktop")));
+        assert!(!found.contains_key(&OsString::from("fifo.desktop")));
+        fs::remove_dir_all(&root).expect("remove fixture");
     }
 }

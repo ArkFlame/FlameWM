@@ -137,12 +137,11 @@ fn kde_mime_defaults(
         );
     let mut merged = BTreeMap::new();
     for path in paths {
-        if let Ok(contents) = fs::read_to_string(path)
-            && contents.len() <= 1_048_576 {
-                for (mime, apps) in defaults_from_kde(&contents) {
-                    merged.entry(mime).or_insert(apps);
-                }
+        if let Ok(contents) = flamewm_api::safe_config::read_text(&path) {
+            for (mime, apps) in defaults_from_kde(&contents) {
+                merged.entry(mime).or_insert(apps);
             }
+        }
     }
     merged
 }
@@ -165,20 +164,19 @@ fn kde_mime_associations(
         );
     let mut merged = BTreeMap::<(String, String), Vec<String>>::new();
     for path in paths {
-        if let Ok(contents) = fs::read_to_string(path)
-            && contents.len() <= 1_048_576 {
-                for (key, ids) in associations_from_kde(&contents) {
-                    let existing = merged.entry(key).or_default();
-                    for id in ids {
-                        if existing.contains(&id) {
-                            continue;
-                        }
-                        // KDE's first file wins ordering; lower-priority IDs remain
-                        // available in Open With without changing the default.
-                        existing.push(id);
+        if let Ok(contents) = flamewm_api::safe_config::read_text(&path) {
+            for (key, ids) in associations_from_kde(&contents) {
+                let existing = merged.entry(key).or_default();
+                for id in ids {
+                    if existing.contains(&id) {
+                        continue;
                     }
+                    // KDE's first file wins ordering; lower-priority IDs remain
+                    // available in Open With without changing the default.
+                    existing.push(id);
                 }
             }
+        }
     }
     merged
 }
@@ -201,20 +199,19 @@ fn user_removed_associations(
         );
     let mut removed = BTreeMap::<String, Vec<String>>::new();
     for path in paths {
-        if let Ok(contents) = fs::read_to_string(path)
-            && contents.len() <= 1_048_576 {
-                for ((section, mime), ids) in associations_from_kde(&contents) {
-                    if section != "[Removed Associations]" {
-                        continue;
-                    }
-                    let current = removed.entry(mime).or_default();
-                    for id in ids {
-                        if !current.contains(&id) {
-                            current.push(id);
-                        }
+        if let Ok(contents) = flamewm_api::safe_config::read_text(&path) {
+            for ((section, mime), ids) in associations_from_kde(&contents) {
+                if section != "[Removed Associations]" {
+                    continue;
+                }
+                let current = removed.entry(mime).or_default();
+                for id in ids {
+                    if !current.contains(&id) {
+                        current.push(id);
                     }
                 }
             }
+        }
     }
     removed
 }
@@ -497,13 +494,13 @@ pub fn configure(
                 .iter()
                 .filter(|dir| *dir != &data_dir)
                 .map(|dir| dir.join("applications").join(id))
-                .find_map(|path| fs::read_to_string(path).ok())
-                && contents.len() <= 1_048_576 && contents.contains("[Desktop Entry]")
-                    && let Err(error) =
-                        atomic_owned_file(&destination, &brave_desktop_entry(&contents, version))
-                    {
-                        eprintln!("flamewm-session: Brave overlay {id} unavailable: {error}");
-                    }
+                .find_map(|path| flamewm_api::safe_config::read_text(&path).ok())
+            && contents.contains("[Desktop Entry]")
+            && let Err(error) =
+                atomic_owned_file(&destination, &brave_desktop_entry(&contents, version))
+        {
+            eprintln!("flamewm-session: Brave overlay {id} unavailable: {error}");
+        }
     }
     for plan in processes {
         let config = plan
@@ -770,5 +767,20 @@ mod tests {
         .expect("legacy fixture");
         remove_owned_brave_override(&root).expect("remove legacy file");
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn oversized_kde_mime_file_is_not_parsed() {
+        let root =
+            std::env::temp_dir().join(format!("flamewm-mime-oversized-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create fixture directory");
+        let content = format!(
+            "[Default Applications]\ntext/plain=kate.desktop;\n{}\n",
+            "#".repeat(flamewm_api::safe_config::MAX_CONFIG_BYTES as usize)
+        );
+        fs::write(root.join("kde-mimeapps.list"), content).expect("write oversized fixture");
+        assert!(kde_mime_defaults(&root, &root, &[], &[]).is_empty());
+        fs::remove_dir_all(&root).expect("remove fixture");
     }
 }
