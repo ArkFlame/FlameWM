@@ -113,9 +113,12 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 `policykit-1` is `present` on Ubuntu 24.04 noble and `source_only` on 26.04
 resolute, 26.10 stonking and Debian 13 trixie; `polkitd` is `present` on all
 four. This is why the deb Recommends `polkitd | policykit-1` instead of
-depending on the transitional binary. The repeatable native-APT matrix
-(`scripts/check-package-matrix`) independently passed on Ubuntu
-22.04/24.04/24.10/25.04/25.10/26.04/26.10 and Debian 12/13.
+depending on the transitional binary. The 2026-12-07 native-APT matrix
+(`scripts/check-package-matrix`) passed on Ubuntu
+22.04/24.04/24.10/25.04/25.10/26.04/26.10 and Debian 12/13. The default
+target list no longer includes Ubuntu 25.04 or 25.10: those series are EOL
+(2026-01-15 and 2026-07-09). `--only` can still name them; the script then
+uses `old-releases.ubuntu.com`.
 
 ## Deliberately not declared
 

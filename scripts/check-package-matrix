@@ -11,7 +11,7 @@ VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
 DEB="$ROOT/.target/dist/flamewm_${VERSION}_amd64.deb"
 EVIDENCE="$ROOT/.agents/runtime/package-matrix"
 TARGETS=(
-    ubuntu:22.04 ubuntu:24.04 ubuntu:24.10 ubuntu:25.04 ubuntu:25.10
+    ubuntu:22.04 ubuntu:24.04 ubuntu:24.10
     ubuntu:26.04 ubuntu:26.10 debian:12 debian:13
 )
 
@@ -33,11 +33,13 @@ done
 command -v docker >/dev/null || { echo 'MATRIX-ERROR: docker is required for isolated target APT' >&2; exit 2; }
 mkdir -p "$EVIDENCE"
 
-# Only 24.10 has moved to old-releases so far; 25.04/25.10 are still on the
-# normal archive. Recheck lifecycle before extending this list.
+# Retired Ubuntu series live on old-releases.ubuntu.com. 25.04 reached EOL on
+# 2026-01-15 and 25.10 on 2026-07-09, so neither stays in the default target
+# list. --only can still name them; is_eol then rewrites the archive.
+# Recheck lifecycle before extending this list.
 is_eol() {
     case "$1" in
-        ubuntu:24.10) return 0 ;;
+        ubuntu:24.10|ubuntu:25.04|ubuntu:25.10) return 0 ;;
         *) return 1 ;;
     esac
 }
