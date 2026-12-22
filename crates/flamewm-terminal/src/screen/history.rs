@@ -125,17 +125,20 @@ impl History {
         let mut text_len: usize = 0;
         let mut groups: usize = 0;
         let mut style: Option<(Color, Color, u16)> = None;
+        let mut marked = false;
         for cell in line {
             text_len += cell.ch.len_utf8();
+            marked |= cell.mark != 0;
             let next = (cell.fg, cell.bg, cell.attrs);
             if style != Some(next) {
                 groups += 1;
                 style = Some(next);
             }
         }
-        // A line with no cells or a single style packs as text alone; several styles add one run per group.
+        // A line with no cells or a single style packs as text alone; several styles add one run per group. The packed
+        // forms keep only the chars, so a line carrying combining marks stays plain to keep them.
         let cost = packed_cost(text_len, groups.max(1));
-        if cost >= std::mem::size_of_val(line) {
+        if marked || cost >= std::mem::size_of_val(line) {
             let mut cells = free.cells(line.len());
             cells.extend_from_slice(line);
             return Self::Plain(cells);
@@ -211,6 +214,7 @@ impl History {
                 fg: *fg,
                 bg: *bg,
                 attrs: *attrs,
+                mark: 0,
             })),
             Self::Packed { text, runs } => {
                 let mut chars = text.chars();
@@ -222,6 +226,7 @@ impl History {
                             fg: run.fg,
                             bg: run.bg,
                             attrs: run.attrs,
+                            mark: 0,
                         });
                     }
                 }
@@ -242,6 +247,7 @@ mod tests {
             fg,
             bg: Color::Default,
             attrs,
+            mark: 0,
         }
     }
 

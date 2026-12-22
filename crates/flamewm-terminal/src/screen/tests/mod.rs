@@ -499,3 +499,69 @@ fn delete_lines_at_top_of_full_screen_does_not_capture_scrollback() {
     assert_eq!(screen.scrollback_len(), 0);
     assert_eq!(text(&screen, 0), "2");
 }
+
+#[test]
+fn ed3_clears_scrollback_and_keeps_the_visible_screen() {
+    let mut screen = Screen::new(10, 2, 100);
+    feed(&mut screen, b"old\r\nnew\r\nkeep");
+    assert_eq!(screen.scrollback_len(), 1);
+    feed(&mut screen, b"\x1b[3J");
+    assert_eq!(screen.scrollback_len(), 0);
+    assert_eq!(text(&screen, 0), "new");
+    assert_eq!(text(&screen, 1), "keep");
+}
+
+#[test]
+fn combining_marks_attach_to_the_base_cell() {
+    let mut screen = Screen::new(10, 2, 100);
+    feed(&mut screen, "e\u{301}x".as_bytes());
+    assert_eq!(screen.line(0)[0].ch, 'e');
+    assert_eq!(screen.combining_marks(&screen.line(0)[0]), ['\u{301}'].as_slice());
+    assert_eq!(screen.line(0)[1].ch, 'x');
+    assert!(screen.combining_marks(&screen.line(0)[1]).is_empty());
+    assert_eq!(screen.cursor(), (0, 2));
+}
+
+#[test]
+fn spacing_marks_join_their_consonant_and_wide_bases_take_marks_on_the_lead() {
+    let mut screen = Screen::new(10, 2, 100);
+    // DEVANAGARI KA then VOWEL SIGN I: the matra occupies no cell of its own.
+    feed(&mut screen, "\u{915}\u{93f}".as_bytes());
+    assert_eq!(screen.cursor(), (0, 1));
+    assert_eq!(screen.combining_marks(&screen.line(0)[0]), ['\u{93f}'].as_slice());
+    // A mark after a wide glyph lands on its lead cell, not on the spacer.
+    feed(&mut screen, "漢\u{301}".as_bytes());
+    assert_eq!(screen.line(0)[1].ch, '漢');
+    assert_eq!(screen.combining_marks(&screen.line(0)[1]), ['\u{301}'].as_slice());
+    assert!(screen.combining_marks(&screen.line(0)[2]).is_empty());
+}
+
+#[test]
+fn format_controls_are_dropped_and_do_not_attach() {
+    let mut screen = Screen::new(10, 2, 100);
+    feed(&mut screen, "a\u{200b}b".as_bytes());
+    assert_eq!(text(&screen, 0), "ab");
+    assert!(screen.combining_marks(&screen.line(0)[0]).is_empty());
+}
+
+#[test]
+fn combining_marks_survive_scrolling_into_scrollback() {
+    let mut screen = Screen::new(4, 1, 100);
+    feed(&mut screen, "e\u{301}\r\nz".as_bytes());
+    let line = screen.line_abs(0).unwrap();
+    assert_eq!(line[0].ch, 'e');
+    assert_eq!(screen.combining_marks(&line[0]), ['\u{301}'].as_slice());
+}
+
+#[test]
+fn east_asian_wide_and_zero_width_widths_follow_the_tables() {
+    assert_eq!(char_width('\u{1F680}'), 2);
+    assert_eq!(char_width('\u{1F6D1}'), 2);
+    assert_eq!(char_width('\u{1FA70}'), 2);
+    assert_eq!(char_width('\u{1F6C6}'), 1);
+    assert_eq!(char_width('\u{1F900}'), 1);
+    assert_eq!(char_width('\u{301}'), 0);
+    assert_eq!(char_width('\u{93f}'), 0);
+    assert_eq!(char_width('\u{200b}'), 0);
+    assert_eq!(char_width('\u{ad}'), 1);
+}

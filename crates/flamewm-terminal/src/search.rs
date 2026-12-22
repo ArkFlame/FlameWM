@@ -292,12 +292,14 @@ mod tests {
                 fg: crate::screen::Color::Default,
                 bg: crate::screen::Color::Default,
                 attrs: attr::WIDE,
+                mark: 0,
             },
             Cell {
                 ch: ' ',
                 fg: crate::screen::Color::Default,
                 bg: crate::screen::Color::Default,
                 attrs: attr::SPACER,
+                mark: 0,
             },
         ];
         assert_eq!(line_chars(&line), vec!['漢', '\0']);

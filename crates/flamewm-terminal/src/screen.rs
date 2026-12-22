@@ -2,7 +2,7 @@
 //! the replies the host owes the child (DSR, DA). Input arrives through the `Perform` trait from `parser`.
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::parser::Perform;
 
@@ -15,7 +15,7 @@ mod sgr;
 pub use self::cell::{Cell, Color, Line, Pen, attr};
 use self::cell::{blank_line, history_len};
 pub use self::charset::char_width;
-use self::charset::dec_graphics;
+use self::charset::{dec_graphics, is_combining};
 use self::history::History;
 pub use self::modes::{CursorShape, MouseMode};
 use self::sgr::extended_color;
@@ -105,7 +105,15 @@ pub struct Screen {
     rep_budget: usize,
     /// Bumped by every change to cell content, scroll, resize or scrollback. Kept across `ESC c`, so it only grows.
     generation: u64,
+    /// Combining sequences a cell's `mark` indexes. Entry 0 is the empty sequence, so a zeroed `mark` means none.
+    /// Reset with the scrollback (`ESC c`), so no retained line outlives the entries it names.
+    marks: Vec<Vec<char>>,
+    /// Interns `marks`: one index per distinct sequence, so repeated combining text costs no new entries.
+    mark_index: HashMap<Vec<char>, u16>,
 }
+
+/// Most zero-width scalars one cell keeps. Further marks are dropped, which bounds what a Zalgo-style line can cost.
+const MAX_MARKS_PER_CELL: usize = 8;
 
 /// Default tab stops: every eighth column, excluding column 0.
 fn default_tabs(cols: usize) -> Vec<bool> {
@@ -159,6 +167,8 @@ impl Screen {
             last_char: None,
             rep_budget: REP_BATCH_BUDGET,
             generation: 0,
+            marks: vec![Vec::new()],
+            mark_index: HashMap::new(),
         }
     }
 
@@ -689,11 +699,60 @@ impl Screen {
         }
     }
 
+    /// Zero-width scalars attached to `cell`, in order. Empty for an ordinary cell, which never reads the table.
+    #[must_use]
+    pub fn combining_marks(&self, cell: &Cell) -> &[char] {
+        match self.marks.get(usize::from(cell.mark)) {
+            Some(marks) => marks.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// Index of an interned mark sequence, or `None` once the table is full (the mark is then dropped).
+    fn intern_marks(&mut self, seq: Vec<char>) -> Option<u16> {
+        if let Some(&index) = self.mark_index.get(&seq) {
+            return Some(index);
+        }
+        let index = u16::try_from(self.marks.len()).ok()?;
+        self.mark_index.insert(seq.clone(), index);
+        self.marks.push(seq);
+        Some(index)
+    }
+
+    /// Attaches a combining scalar to the cell it modifies: the cell before the cursor, or the last cell of a line
+    /// waiting to wrap, with a WIDE lead taken in place of its SPACER. A line start has no base, so the scalar is
+    /// dropped, as every zero-width scalar was before.
+    fn attach_mark(&mut self, mark: char) {
+        let row = self.row;
+        let mut base = if self.wrap_next {
+            self.col
+        } else if self.col > 0 {
+            self.col - 1
+        } else {
+            return;
+        };
+        if self.grid()[row][base].attrs & attr::SPACER != 0 && base > 0 {
+            base -= 1;
+        }
+        let mut seq = self.combining_marks(&self.grid()[row][base]).to_vec();
+        if seq.len() >= MAX_MARKS_PER_CELL {
+            return;
+        }
+        seq.push(mark);
+        let Some(index) = self.intern_marks(seq) else {
+            return;
+        };
+        self.row_mut(row)[base].mark = index;
+    }
+
     fn put_char(&mut self, c: char) {
         // A wide glyph needs two cells, but a one-column grid has only one: clamp the width so the write stays
         // inside the line and the glyph is stored as a single cell without a WIDE/SPACER pair.
         let width = char_width(c).min(self.cols);
         if width == 0 {
+            if is_combining(c) {
+                self.attach_mark(c);
+            }
             return;
         }
         if self.wrap_next && self.autowrap {
@@ -727,12 +786,14 @@ impl Screen {
             fg: pen.fg,
             bg: pen.bg,
             attrs: pen.attrs | if width == 2 { attr::WIDE } else { 0 },
+            mark: 0,
         };
         let spacer = Cell {
             ch: ' ',
             fg: pen.fg,
             bg: pen.bg,
             attrs: attr::SPACER | pen.attrs,
+            mark: 0,
         };
         let grid = self.grid();
         let unchanged =
@@ -977,6 +1038,7 @@ impl Perform for Screen {
                 fg: pen.fg,
                 bg: pen.bg,
                 attrs: pen.attrs,
+                mark: 0,
             };
             let (changed, left_spacer, right_wide) = {
                 let grid = if self.alt_active {
@@ -1143,7 +1205,7 @@ impl Perform for Screen {
                         self.scrollback_drops = self.scrollback_drops.saturating_add(1);
                         self.mark_all();
                     }
-                    self.erase_lines(0, self.rows);
+                    // ED 3 leaves the visible screen alone (xterm: "Erase Saved Lines"); only ED 2 blanks it.
                 }
                 _ => {}
             },

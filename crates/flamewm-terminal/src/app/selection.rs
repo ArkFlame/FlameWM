@@ -182,6 +182,7 @@ impl App {
                 let cell = &line[col];
                 if cell.attrs & crate::screen::attr::SPACER == 0 {
                     out.push(cell.ch);
+                    out.extend(screen.combining_marks(cell).iter().copied());
                 }
             }
             // Trim this line's trailing blanks only, so a later empty line still adds its own newline.

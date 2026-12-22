@@ -27,6 +27,9 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub attrs: u16,
+    /// Index into the screen's combining-mark table: the zero-width scalars that follow `ch` in this cell. 0 means none,
+    /// so ordinary text never touches the table. Read it through `Screen::combining_marks`.
+    pub mark: u16,
 }
 
 impl Cell {
@@ -37,6 +40,7 @@ impl Cell {
             fg: Color::Default,
             bg,
             attrs: 0,
+            mark: 0,
         }
     }
 }

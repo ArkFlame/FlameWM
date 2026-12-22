@@ -183,6 +183,9 @@ fn runs_for_line(
     let block = options.cursor_shape == CursorShape::Block;
     let mut n = 0;
     let mut col = 0;
+    // Whether the previous cell's run carries combining marks. Such a run holds only its own cell, so the next cell
+    // starts a fresh run: the grid splits runs by char index, and a mark is one char more than one cell.
+    let mut prev_marked = false;
     // A scrollback line keeps the width it was captured at: after the window narrows it is wider than the pane, and
     // its cells past the pane edge must not be painted.
     let visible = line.len().min(screen.cols());
@@ -207,9 +210,16 @@ fn runs_for_line(
                 '\u{258f}'
             };
         }
+        // Marks belong to the base glyph; a cursor bar stands in for the character, so it drops them.
+        let marks: &[char] = if ch == cell.ch {
+            screen.combining_marks(cell)
+        } else {
+            &[]
+        };
         let bold = cell.attrs & attr::BOLD != 0;
         let bg_drawn = bg_visible(bg, palette);
         if let Some(rects) = glyph_rects(ch, fg, bg) {
+            prev_marked = false;
             if bg_drawn.is_some() {
                 push_text(
                     runs,
@@ -221,7 +231,9 @@ fn runs_for_line(
                         fg,
                         bg: bg_drawn,
                         bold,
+                        marks: &[],
                     },
+                    true,
                 );
             }
             if !extend_bands(&mut runs[..n], col, &rects) {
@@ -236,6 +248,7 @@ fn runs_for_line(
                             fg: colour,
                             bg: Some(colour),
                             bold,
+                            marks: &[],
                         },
                         Some(arm),
                     );
@@ -252,8 +265,11 @@ fn runs_for_line(
                     fg,
                     bg: bg_drawn,
                     bold,
+                    marks,
                 },
+                !prev_marked,
             );
+            prev_marked = !marks.is_empty();
         }
         col += width;
     }
@@ -541,17 +557,21 @@ fn mark_live(screen: &Screen, top: usize, live: usize, stale: &mut [u32], epoch:
 }
 
 /// One text cell as a run, merged into the previous run when colours and weight match.
-struct Text {
+struct Text<'a> {
     col: usize,
     cells: usize,
     ch: char,
     fg: u32,
     bg: Option<u32>,
     bold: bool,
+    /// Combining scalars of `ch`, drawn after it in the same run.
+    marks: &'a [char],
 }
 
-fn push_text(runs: &mut Vec<Run>, n: &mut usize, cell: Text) {
-    let mergeable = *n > 0 && {
+/// Appends a text cell to the previous run when colours and weight match. `may_merge` is false after a run that
+/// carries combining marks, and a cell with marks never merges, so such a run stays one cell wide.
+fn push_text(runs: &mut Vec<Run>, n: &mut usize, cell: Text<'_>, may_merge: bool) {
+    let mergeable = may_merge && cell.marks.is_empty() && *n > 0 && {
         let last = &runs[*n - 1];
         last.shape.is_none()
             && last.fg == cell.fg
@@ -570,12 +590,13 @@ fn push_text(runs: &mut Vec<Run>, n: &mut usize, cell: Text) {
 
 /// Writes one run at `runs[*n]`, reusing that slot's `String` capacity when the buffer already holds one from an
 /// earlier row, then advances `n`.
-fn push_new_run(runs: &mut Vec<Run>, n: &mut usize, cell: Text, shape: Option<Arm>) {
+fn push_new_run(runs: &mut Vec<Run>, n: &mut usize, cell: Text<'_>, shape: Option<Arm>) {
     let i = *n;
     if i < runs.len() {
         let mut text = std::mem::take(&mut runs[i].text);
         text.clear();
         text.push(cell.ch);
+        text.extend(cell.marks.iter().copied());
         runs[i] = Run {
             col: cell.col,
             cells: cell.cells,
@@ -586,10 +607,12 @@ fn push_new_run(runs: &mut Vec<Run>, n: &mut usize, cell: Text, shape: Option<Ar
             shape,
         };
     } else {
+        let mut text = cell.ch.to_string();
+        text.extend(cell.marks.iter().copied());
         runs.push(Run {
             col: cell.col,
             cells: cell.cells,
-            text: cell.ch.to_string(),
+            text,
             fg: cell.fg,
             bg: cell.bg,
             bold: cell.bold,
