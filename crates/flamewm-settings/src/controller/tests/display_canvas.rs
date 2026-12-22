@@ -75,8 +75,9 @@ fn canvas_renders_one_positioned_node_per_output_with_selection_and_labels() {
 #[test]
 fn pointer_drag_previews_snap_then_release_commits_one_keep_revert_arrangement() {
     let (requests, mut transport) = recording_transport();
+    // Page load, then the keep-time topology refresh inside the arrangement job. Press, drag and
+    // the canvas build read the cached mirror and send nothing.
     transport.responses.extend([
-        Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Transaction(flamewm_api::TransactionId(40))),
@@ -295,9 +296,9 @@ fn escape_during_pointer_drag_restores_the_node_and_sends_nothing() {
 #[test]
 fn return_key_keeps_a_nudged_layout_as_one_arrangement_request() {
     let (requests, mut transport) = recording_transport();
-    // Page load, canvas start, keep-time refresh, then the arrangement transaction.
+    // Page load, then the keep-time topology refresh inside the arrangement job, then the transaction.
+    // The nudge builds the canvas from the cached mirror and sends nothing.
     transport.responses.extend([
-        Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Transaction(flamewm_api::TransactionId(41))),
