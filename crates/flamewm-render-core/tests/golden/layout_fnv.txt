@@ -40,9 +40,9 @@ shell/dock-label.html 320x240 nodes=3 fnv=06965682ca8bae85
 shell/dock-menu.html 1280x800 nodes=14 fnv=5a39facf29ee67a3
 shell/dock-menu.html 701x438 nodes=14 fnv=595a6ddce9a2b823
 shell/dock-menu.html 320x240 nodes=14 fnv=a8311ef55733dc9b
-shell/notification-center.html 1280x800 nodes=321 fnv=42f5ecf731e320d3
-shell/notification-center.html 701x438 nodes=321 fnv=a2f1a701e7e622df
-shell/notification-center.html 320x240 nodes=321 fnv=25ff74ede029aea3
+shell/notification-center.html 1280x800 nodes=311 fnv=de6456b1f520ff65
+shell/notification-center.html 701x438 nodes=311 fnv=f8d8901011a52c61
+shell/notification-center.html 320x240 nodes=311 fnv=9d07ad46992712f5
 shell/polkit.html 1280x800 nodes=38 fnv=9e3d4eb4d0b80a61
 shell/polkit.html 701x438 nodes=38 fnv=94de1459b350d844
 shell/polkit.html 320x240 nodes=38 fnv=f0b2c12fadf58a99
