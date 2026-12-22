@@ -195,6 +195,16 @@ pub fn parse_binding(normalized: &str) -> FlameResult<KeyChord> {
 /// server and by fakes in tests.
 pub trait KeycodeLookup {
     fn keycodes_for(&self, keysym: u32) -> Vec<u8>;
+
+    /// Keycodes that produce `keysym`, each with the modifier bits its level needs: `MOD_SHIFT`
+    /// for a keysym on the Shift level (column 1), none otherwise. A grab on the unshifted
+    /// keycode would fire on the plain key, so the level must be part of the grab.
+    fn keycode_levels_for(&self, keysym: u32) -> Vec<(u8, u16)> {
+        self.keycodes_for(keysym)
+            .into_iter()
+            .map(|keycode| (keycode, 0))
+            .collect()
+    }
 }
 
 /// Snapshot of the server keyboard mapping (`GetKeyboardMapping`).
@@ -218,16 +228,27 @@ impl KeyboardTable {
 
 impl KeycodeLookup for KeyboardTable {
     fn keycodes_for(&self, keysym: u32) -> Vec<u8> {
+        self.keycode_levels_for(keysym)
+            .into_iter()
+            .map(|(keycode, _)| keycode)
+            .collect()
+    }
+
+    fn keycode_levels_for(&self, keysym: u32) -> Vec<(u8, u16)> {
         if self.keysyms_per_keycode == 0 {
             return Vec::new();
         }
         self.keysyms
             .chunks(self.keysyms_per_keycode)
             .enumerate()
-            .filter(|(_, row)| row.contains(&keysym))
-            .filter_map(|(index, _)| {
+            .filter_map(|(index, row)| {
+                // The first column holding the keysym decides the level: column 0 is unshifted,
+                // column 1 is the Shift level. Columns 2 and up (AltGr) keep the unshifted grab.
+                let column = row.iter().position(|&symbol| symbol == keysym)?;
                 let offset = u8::try_from(index).ok()?;
-                self.min_keycode.checked_add(offset)
+                let keycode = self.min_keycode.checked_add(offset)?;
+                let level = if column == 1 { MOD_SHIFT } else { 0 };
+                Some((keycode, level))
             })
             .collect()
     }
@@ -295,7 +316,9 @@ pub fn is_bare_typing_chord(chord: KeyChord) -> bool {
 }
 
 /// Resolves a chord to every keycode that produces its keysym, expanded over
-/// the `NumLock` and `CapsLock` variants so locked keyboards still fire.
+/// the `NumLock` and `CapsLock` variants so locked keyboards still fire. A keysym on the Shift
+/// level adds `MOD_SHIFT` to its grab, so the chord the user types (`Super+Shift+&` for `Super+1`
+/// on AZERTY) is the one that fires.
 ///
 /// A bare typing key resolves to no grab at all: `XGrabKey` would swallow the key everywhere.
 pub fn resolve(
@@ -309,7 +332,7 @@ pub fn resolve(
         );
         return Ok(Vec::new());
     }
-    let keycodes = lookup.keycodes_for(chord.keysym);
+    let keycodes = lookup.keycode_levels_for(chord.keysym);
     // An optional XF86 media key that this keyboard map lacks (VM, minimal keymap) is skipped on
     // its own: failing here would abort the whole grab set and leave the session with no shortcuts.
     if keycodes.is_empty() && is_optional_keysym(chord.keysym) {
@@ -324,13 +347,13 @@ pub fn resolve(
     }
     let variants = [0, MOD_LOCK, MOD_NUM_LOCK, MOD_LOCK | MOD_NUM_LOCK];
     let mut entries = Vec::new();
-    for keycode in keycodes {
+    for (keycode, level) in keycodes {
         for variant in variants {
             entries.push(Entry {
                 action: action.to_owned(),
                 grab: Grab {
                     keycode,
-                    modifiers: chord.modifiers | variant,
+                    modifiers: chord.modifiers | level | variant,
                     sync: matches!(action, ACTION_KEYBOARD_MOVE | ACTION_KEYBOARD_RESIZE),
                 },
                 optional: is_optional_keysym(chord.keysym),
@@ -1371,6 +1394,52 @@ mod tests {
         assert_eq!(table.keycodes_for(0x41), vec![9]);
         assert_eq!(table.keycodes_for(0xff51), vec![10]);
         assert_eq!(table.keycodes_for(0x62), []);
+    }
+
+    #[test]
+    fn shifted_level_keysym_grabs_with_shift_not_the_plain_key() {
+        // AZERTY: keycode 10 types `&` unshifted and `1` on the Shift level.
+        let table = KeyboardTable::new(8, 2, vec![0xff1b, 0, 0x61, 0x41, 0x26, 0x31]);
+        assert_eq!(table.keycode_levels_for(0x31), vec![(10, MOD_SHIFT)]);
+        assert_eq!(table.keycode_levels_for(0x26), vec![(10, 0)]);
+        let action = "DesktopOne";
+        let mut grabs = ShortcutGrabs::new();
+        grabs
+            .prepare(&desired(&[(action, "Super+1")]), &table)
+            .expect("Super+1 resolves on the AZERTY row");
+        let mut backend = FakeBackend::default();
+        grabs.commit(&mut backend).expect("grabs commit");
+        assert_eq!(grabs.action_for_key(10, MOD_SUPER), None, "plain & must not fire");
+        assert_eq!(
+            grabs.action_for_key(10, MOD_SUPER | MOD_SHIFT),
+            Some(action),
+            "Super+Shift+& is the typed Super+1"
+        );
+        assert!(backend.held.contains(&Grab {
+            keycode: 10,
+            modifiers: MOD_SUPER | MOD_SHIFT,
+            sync: false,
+        }));
+    }
+
+    #[test]
+    fn german_zero_and_equal_on_one_key_grab_with_different_shift_bits() {
+        // German: keycode 19 types `0` unshifted and `=` on the Shift level.
+        let table = KeyboardTable::new(19, 2, vec![0x30, 0x3d]);
+        let mut grabs = ShortcutGrabs::new();
+        grabs
+            .prepare(
+                &desired(&[("Zero", "Super+Alt+0"), ("ZoomIn", "Super+Alt+equal")]),
+                &table,
+            )
+            .expect("both chords resolve on keycode 19");
+        let mut backend = FakeBackend::default();
+        grabs.commit(&mut backend).expect("grabs commit");
+        assert_eq!(grabs.action_for_key(19, MOD_SUPER | MOD_ALT), Some("Zero"));
+        assert_eq!(
+            grabs.action_for_key(19, MOD_SUPER | MOD_ALT | MOD_SHIFT),
+            Some("ZoomIn")
+        );
     }
 
     #[test]
