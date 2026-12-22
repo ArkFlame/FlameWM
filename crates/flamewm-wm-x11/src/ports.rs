@@ -679,14 +679,42 @@ impl InputPort for X11Desktop {
     }
 }
 
+/// Queues an application launch on a worker so the caller (the WM reactor or the
+/// control-call dispatch on it) never waits for the browser secret probe or the
+/// spawn. The log carries the failure, as with the other detached launch workers.
+fn spawn_application_launch(
+    launch: impl FnOnce() -> FlameResult<()> + Send + 'static,
+) -> FlameResult<()> {
+    std::thread::Builder::new()
+        .name("flamewm-app-launch".to_owned())
+        .spawn(move || {
+            if let Err(error) = launch() {
+                eprintln!("flamewm-wm-x11: application launch failed: {error}");
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| {
+            FlameError::new(
+                ErrorCode::IoFailure,
+                format!("start application launch worker: {error}"),
+            )
+        })
+}
+
 impl ApplicationPort for X11Desktop {
     fn launch(
         &mut self,
         app: &DesktopAppId,
         options: &ApplicationLaunchOptions,
     ) -> FlameResult<()> {
+        // A locked KWallet makes the probe sleep for up to ~2 s before the spawn, and this
+        // call arrives inside the control D-Bus fd callback on the reactor; queue it instead.
         // Shared catalog with refresh-on-miss: an app installed after WM start still launches.
-        flamewm_applications::launch_application_resolved(app, options)
+        let app = app.clone();
+        let options = options.clone();
+        spawn_application_launch(move || {
+            flamewm_applications::launch_application_resolved(&app, &options)
+        })
     }
     fn launch_uri(&mut self, uri: &str) -> FlameResult<()> {
         let target = guarded_open_target(uri)
@@ -979,5 +1007,41 @@ mod guarded_open_target_tests {
     fn empty_and_nul_values_are_refused() {
         assert_eq!(guarded_open_target(""), None);
         assert_eq!(guarded_open_target("https://a\0b"), None);
+    }
+}
+
+#[cfg(test)]
+mod application_launch_worker_tests {
+    use super::{FlameError, spawn_application_launch};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn launch_runs_off_the_calling_thread() {
+        let (sender, receiver) = mpsc::channel();
+        let caller = std::thread::current().id();
+        spawn_application_launch(move || {
+            let _ = sender.send(std::thread::current().id());
+            Ok(())
+        })
+        .expect("launch worker starts");
+        let worker = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker runs the launch");
+        assert_ne!(caller, worker);
+    }
+
+    #[test]
+    fn a_failed_launch_is_logged_instead_of_returned() {
+        // A locked wallet fails on the worker, after the control call already answered.
+        let (sender, receiver) = mpsc::channel();
+        spawn_application_launch(move || {
+            let _ = sender.send(());
+            Err(FlameError::unavailable("wallet locked"))
+        })
+        .expect("launch worker starts");
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker runs the launch");
     }
 }
