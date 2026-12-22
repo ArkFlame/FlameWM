@@ -51,8 +51,8 @@ pub(super) fn wallet_ready(version: &str) -> Result<&'static str, String> {
         "6" => ("6", "org.kde.kwalletd6"),
         _ => return Err("browser wallet backend is unknown".to_owned()),
     };
-    let owner = wallet_owner(&bus, service)?
-        .ok_or_else(|| format!("KWallet {selected} is not running"))?;
+    let owner =
+        wallet_owner(&bus, service)?.ok_or_else(|| format!("KWallet {selected} is not running"))?;
     let path = if selected == "6" {
         "/modules/kwalletd6"
     } else {
@@ -253,8 +253,8 @@ mod tests {
 
     #[test]
     fn unknown_backend_never_probes_or_guesses() {
-        let error = check_kwallet_with("unknown", |_| panic!("unknown backend probed"))
-            .unwrap_err();
+        let error =
+            check_kwallet_with("unknown", |_| panic!("unknown backend probed")).unwrap_err();
         assert!(error.to_string().contains("FLAMEWM_BRAVE_PASSWORD_STORE"));
         assert!(check_kwallet_with("auto", |_| panic!("automatic backend probed")).is_err());
     }
