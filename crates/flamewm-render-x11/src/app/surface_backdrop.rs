@@ -535,6 +535,9 @@ pub(crate) struct NodeBackdropCache {
     used: HashSet<u32>,
     /// Scratch for pixmaps freed by the last `finish_frame` / `drain`; reused across frames.
     freed: Vec<Pixmap>,
+    /// Set by the planner for one full paint whose command diff proves the backdrops unchanged
+    /// (`node_backdrops_proven`). Cleared when that paint ends.
+    pub(crate) reuse: bool,
 }
 
 impl NodeBackdropCache {
@@ -555,6 +558,17 @@ impl NodeBackdropCache {
             .get(&node)
             .filter(|entry| entry.key == key)
             .map(|entry| entry.pixmap)
+    }
+
+    /// Pixmap for `node` on a full paint the planner proved (`reuse`) to sample an unchanged scene,
+    /// so the backbuffer capture is skipped. `None` when not proven or no entry matches `key`; the
+    /// caller then captures. Marks the node used so `finish_frame` keeps the entry.
+    pub(crate) fn reused(&mut self, node: u32, key: NodeBackdropKey) -> Option<Pixmap> {
+        if !self.reuse {
+            return None;
+        }
+        self.used.insert(node);
+        self.cached(node, key)
     }
 
     /// Stores `pixmap` for `node`; returns the replaced pixmap for the caller to free.
@@ -724,24 +738,40 @@ impl X11App {
             blur_percent,
             opacity,
         };
-        let Ok(capture) =
-            crate::backdrop::capture_drawable_rect(self.display, u64::from(self.backbuffer), clip)
-        else {
-            return Ok(());
-        };
-        let pixmap = match self.node_backdrops.hit(node, key, &capture.pixels) {
+        // A full paint the planner proved unchanged under this node reuses the stored blur without
+        // reading the backbuffer back; otherwise capture and compare the pixels as before.
+        let pixmap = match self.node_backdrops.reused(node, key) {
             Some(pixmap) => pixmap,
             None => {
-                let Some(words) =
-                    node_backdrop_words(&capture.pixels, clip, rect, radius, blur_percent, opacity)
-                else {
+                let Ok(capture) = crate::backdrop::capture_drawable_rect(
+                    self.display,
+                    u64::from(self.backbuffer),
+                    clip,
+                ) else {
                     return Ok(());
                 };
-                let pixmap = unsafe { self.upload_argb_pixmap(&words, clip.2, clip.3)? };
-                if let Some(old) = self.node_backdrops.store(node, key, capture.pixels, pixmap) {
-                    unsafe { crate::native::xresource::free_pixmap_raw(self.display, old) };
+                match self.node_backdrops.hit(node, key, &capture.pixels) {
+                    Some(pixmap) => pixmap,
+                    None => {
+                        let Some(words) = node_backdrop_words(
+                            &capture.pixels,
+                            clip,
+                            rect,
+                            radius,
+                            blur_percent,
+                            opacity,
+                        ) else {
+                            return Ok(());
+                        };
+                        let pixmap = unsafe { self.upload_argb_pixmap(&words, clip.2, clip.3)? };
+                        if let Some(old) =
+                            self.node_backdrops.store(node, key, capture.pixels, pixmap)
+                        {
+                            unsafe { crate::native::xresource::free_pixmap_raw(self.display, old) };
+                        }
+                        pixmap
+                    }
                 }
-                pixmap
             }
         };
         let Some(xrender) = self.xrender.as_mut() else {

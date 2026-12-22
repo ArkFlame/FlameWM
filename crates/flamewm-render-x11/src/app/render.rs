@@ -495,6 +495,26 @@ impl X11App {
             };
             self.render_counters.note_plan_input(&plan_input);
             let translucent = plan_input.translucent;
+            // A hover-driven full paint may reuse the stored node blurs without a backbuffer capture
+            // when the base is unchanged and the command diff proves the scene under each node
+            // unchanged (`node_backdrops_proven`). Document-driven frames keep the capture.
+            let node_backdrop_reuse = interaction_only
+                && plan_input.viewport_unchanged
+                && !plan_input.backdrops
+                && plan_input.surface_backdrop_unchanged
+                && !plan_input.full_latched
+                && plan_input.base_valid
+                && previous.as_ref().is_some_and(|old| {
+                    fresh
+                        .iter()
+                        .any(|command| matches!(command, PaintCommand::NodeBackdrop { .. }))
+                        && super::damage_plan::node_backdrops_proven(
+                            &old.commands,
+                            &fresh,
+                            (self.width, self.height),
+                            scale,
+                        )
+                });
             // Exact strips from the span walk when it proved them; the full-list diff is the
             // fallback for frames the span path declined (shape/clip change, filtered spans).
             let interaction_regions = if interaction_only {
@@ -711,6 +731,8 @@ impl X11App {
             Some(_) if paranoid_damage::enabled() => Some(unsafe { self.read_backbuffer_pixels() }),
             _ => None,
         };
+        // `paint_full` consumes and clears this flag; the next line clears it for region frames.
+        self.node_backdrops.reuse = node_backdrop_reuse;
         let (used, visits) = match region_done {
             // Paranoid: the region paint is still reported as used; the full frame is what gets presented.
             Some(done) if paranoid_region.is_none() => done,
@@ -722,6 +744,7 @@ impl X11App {
                 self.paint_full(document, scale)?
             }),
         };
+        self.node_backdrops.reuse = false;
         match paranoid_region {
             Some(Ok(region_px)) => unsafe { self.paranoid_compare_full(&region_px) },
             Some(Err(error)) => eprintln!("FLAMEWM_PARANOID readback failed reason={error}"),

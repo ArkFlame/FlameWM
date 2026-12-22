@@ -492,7 +492,20 @@ fn node_backdrops_replayable(
     {
         return true;
     }
-    if !interaction_only || scaled_paint_path_active() {
+    interaction_only && node_backdrops_proven(old, new, viewport, scale)
+}
+
+/// The command walk behind [`node_backdrops_replayable`], without its interaction-only gate. A full
+/// paint uses it when the caller proved the base (viewport, window and surface backdrops, validity)
+/// unchanged and the cache entry was blurred from `old`'s scene, so `paint_node_backdrop` may skip
+/// the backbuffer capture.
+pub(crate) fn node_backdrops_proven(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+    scale: f32,
+) -> bool {
+    if scaled_paint_path_active() {
         return false;
     }
     let mut affected: Option<PixelRegion> = None;
@@ -4986,6 +4999,28 @@ mod node_backdrop_replay_tests {
             VIEW,
             1.0
         ));
+    }
+
+    /// A full paint's proof has no interaction gate: an identical list and a change clear of the
+    /// glass keep the blur, while a changed glass or a change over the glass clip do not.
+    #[test]
+    fn full_paint_proof_skips_capture_only_when_the_glass_sees_no_change() {
+        let old = vec![fill(0.0), glass(), fill(20.0)];
+        assert!(node_backdrops_proven(&old, &old, VIEW, 1.0));
+
+        let mut below = old.clone();
+        below[0] = fill(1.0);
+        assert!(node_backdrops_proven(&old, &below, VIEW, 1.0));
+
+        let mut over = old.clone();
+        over[0] = fill_at(12.0, 12.0);
+        assert!(!node_backdrops_proven(&old, &over, VIEW, 1.0));
+
+        let mut resized = old.clone();
+        if let PaintCommand::NodeBackdrop { rect, .. } = &mut resized[1] {
+            rect.width = 60.0;
+        }
+        assert!(!node_backdrops_proven(&old, &resized, VIEW, 1.0));
     }
 }
 

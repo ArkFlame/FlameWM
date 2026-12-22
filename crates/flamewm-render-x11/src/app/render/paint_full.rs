@@ -121,6 +121,8 @@ impl X11App {
         scale: f32,
     ) -> Result<u64, String> {
         let result = unsafe { self.paint_full_phases(document, scale) };
+        // The planner's backdrop proof covers this paint only.
+        self.node_backdrops.reuse = false;
         if result.is_err() {
             // A Full paint that stopped early never reached `finish_node_backdrops`, so its node marks
             // and entries are unvouched. Drop them all: a region replay must not reuse a blur that no
