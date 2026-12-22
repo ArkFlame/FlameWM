@@ -27,13 +27,14 @@ command -v cargo >/dev/null 2>&1 || fail 'cargo not found'
 
 # The binaries scripts/package installs; built from the fast profile only. flamewm-apps carries
 # the WM, desktop, shell, settings, explorer and terminal (installed as hard links to it).
-BINARIES=(flamewm-apps flamewm-assistant flamewm-imageviewer flamewm-archiver flamewm-audio-helper flamewm-session flamewm-screenshot flamewm-render-x11 flamewm-render-compile
+BINARIES=(flamewm-apps flamewm-assistant flamewm-imageviewer flamewm-archiver flamewm-audio-helper flamewm-session flamewm-browser-guard flamewm-screenshot flamewm-render-x11 flamewm-render-compile
     flamewm-render-inspect flamewm-lock flamewm-wayland)
 bin_args=()
 for binary in "${BINARIES[@]}"; do bin_args+=(--bin "$binary"); done
 
-# Clear only the dev distribution; the production dist is never removed here.
-rm -rf "$ROOT/.target/dev-dist"
+# Keep other development artifacts. The packager replaces the matching output.
+DEV_OUTPUT_ROOT="${FLAMEWM_DEV_OUTPUT_ROOT:-$ROOT/.target}"
+[[ "$DEV_OUTPUT_ROOT" == /* ]] || fail 'FLAMEWM_DEV_OUTPUT_ROOT must be absolute'
 
 start=$(date +%s)
 printf 'dev-deb: CARGO_TARGET_DIR=%s jobs=%s profile=fast\n' "$CARGO_TARGET_DIR" "$CARGO_BUILD_JOBS"
@@ -44,7 +45,8 @@ done
 "$ROOT/scripts/package"
 
 version="$("$ROOT/scripts/version")"
-deb="$ROOT/.target/dev-dist/flamewm_${version}~dev_amd64.deb"
+arch="$(dpkg --print-architecture)"
+deb="$DEV_OUTPUT_ROOT/dev-dist/flamewm_${version}~dev_${arch}.deb"
 [[ -f "$deb" ]] || fail "missing development package: $deb"
 contents="$(dpkg-deb --contents "$deb")"
 for binary in "${BINARIES[@]}"; do

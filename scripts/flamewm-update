@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Install a package through the native package manager, then request a scoped
+# shell/desktop refresh from the running FlameWM session.
+set -euo pipefail
+umask 077
+
+fail() { printf 'flamewm-update: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<'EOF'
+Usage
+  flamewm update [--install-only]
+  flamewm update --source DIR [--pull] [--install-only]
+  flamewm update --package FILE [--install-only]
+  flamewm update --reload-only
+
+The default updates the installed Debian package from configured APT sources.
+Set FLAMEWM_SOURCE_DIR to use a local checkout by default. --source builds a
+development .deb from the checkout. --pull first fast-forwards a clean checkout
+to its configured upstream. --package accepts a local .deb or Arch package.
+Package installation uses the normal package manager authorization prompts.
+The running WM, compositor and application windows remain in place. Changes to
+those components take effect at the next login. The first upgrade to a build
+with live reload requires a new session before reload can be used.
+EOF
+}
+
+source_dir= package= mode= pull=0 install_only=0 reload_only=0
+while (($#)); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --source|--package)
+            (($# >= 2)) && [[ -n "$2" ]] || fail "$1 requires a path"
+            [[ -z "$mode" ]] || fail 'choose only one source or package'
+            mode="${1#--}"
+            if [[ "$mode" == source ]]; then source_dir="$2"; else package="$2"; fi
+            shift 2 ;;
+        --pull) pull=1; shift ;;
+        --install-only) install_only=1; shift ;;
+        --reload-only) reload_only=1; shift ;;
+        *) fail "unknown argument $1, see --help" ;;
+    esac
+done
+[[ "$pull" == 0 || "$mode" == source ]] || fail '--pull requires --source'
+[[ "$reload_only" == 0 || ( -z "$mode" && "$install_only" == 0 ) ]] \
+    || fail '--reload-only cannot be combined with installation options'
+if [[ -z "$mode" && "$reload_only" == 0 && -n "${FLAMEWM_SOURCE_DIR:-}" ]]; then
+    mode=source
+    source_dir="$FLAMEWM_SOURCE_DIR"
+fi
+[[ "$EUID" != 0 ]] || fail 'run as the desktop user, the package manager will request authorization'
+bindir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+session="$bindir/flamewm-session"
+command -v flock >/dev/null || fail 'flock is required'
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/flamewm/update"
+mkdir -p "$cache"
+exec 9>"$cache/lock"
+flock -n 9 || fail 'another update is already running'
+
+if [[ "$install_only" == 0 ]]; then
+    [[ -x "$session" ]] || fail 'the installed session helper is missing'
+    "$session" --check-reload-components \
+        || fail 'no compatible live session is available, use --install-only and start a new FlameWM session'
+fi
+if [[ "$reload_only" == 1 ]]; then
+    exec "$session" --reload-components
+fi
+
+as_root() { sudo -- "$@"; }
+command -v sudo >/dev/null || fail 'sudo is required for package installation'
+output=
+cleanup() { [[ -z "$output" ]] || rm -rf -- "$output"; }
+trap cleanup EXIT
+
+if [[ "$mode" == source ]]; then
+    source_dir="$(realpath -e -- "$source_dir")"
+    [[ -x "$source_dir/scripts/dev-deb" && -f "$source_dir/Cargo.toml" ]] \
+        || fail 'source must be a complete FlameWM checkout'
+    if [[ "$pull" == 1 ]]; then
+        status="$(git -C "$source_dir" status --porcelain)" || fail 'cannot inspect the checkout'
+        [[ -z "$status" ]] \
+            || fail 'refusing to pull into a dirty checkout'
+        git -C "$source_dir" pull --ff-only
+    fi
+    command -v dpkg-deb >/dev/null || fail 'dpkg-deb is required for a development build'
+    output="$(mktemp -d "$cache/build.XXXXXXXX")"
+    export FLAMEWM_DEV_OUTPUT_ROOT="$output"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/cargo}"
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
+    [[ "$CARGO_TARGET_DIR" == /* ]] || fail 'CARGO_TARGET_DIR must be absolute'
+    "$source_dir/scripts/dev-deb"
+    version="$("$source_dir/scripts/version")"
+    package="$output/dev-dist/flamewm_${version}~dev_$(dpkg --print-architecture).deb"
+    mode=package
+fi
+
+if [[ "$mode" == package ]]; then
+    package="$(realpath -e -- "$package")"
+    [[ -f "$package" ]] || fail 'package must be a regular file'
+    case "$package" in
+        *.deb)
+            [[ "$(dpkg-deb --field "$package" Package)" == flamewm ]] \
+                || fail 'the package is not flamewm'
+            [[ "$(dpkg-deb --field "$package" Architecture)" == "$(dpkg --print-architecture)" ]] \
+                || fail 'package architecture does not match this machine'
+            expected="$(dpkg-deb --field "$package" Version)"
+            as_root apt-get install --reinstall "$package"
+            [[ "$(dpkg-query -W -f='${Status}' flamewm)" == 'install ok installed' \
+                && "$(dpkg-query -W -f='${Version}' flamewm)" == "$expected" ]] \
+                || fail 'installed package identity does not match the requested package' ;;
+        *.pkg.tar.*)
+            command -v pacman >/dev/null || fail 'pacman is required for an Arch package'
+            read -r name expected < <(pacman -Qp -- "$package")
+            [[ "$name" == flamewm && -n "$expected" ]] || fail 'the package is not flamewm'
+            as_root pacman -U -- "$package"
+            [[ "$(pacman -Q flamewm)" == "flamewm $expected" ]] \
+                || fail 'installed package identity does not match the requested package' ;;
+        *) fail 'expected a .deb or Arch .pkg.tar.* package' ;;
+    esac
+else
+    command -v apt-get >/dev/null && command -v dpkg-query >/dev/null \
+        || fail 'use --package with your distribution package or install it with the native manager'
+    [[ "$(dpkg-query -W -f='${Status}' flamewm 2>/dev/null)" == 'install ok installed' ]] \
+        || fail 'flamewm is not installed as an APT package'
+    before="$(dpkg-query -W -f='${Version}' flamewm)"
+    as_root apt-get update
+    as_root apt-get install --only-upgrade flamewm
+    after="$(dpkg-query -W -f='${Version}' flamewm)"
+    if [[ "$before" == "$after" ]]; then
+        printf 'flamewm-update: no package version change\n'
+        exit 0
+    fi
+fi
+
+if [[ "$install_only" == 1 ]]; then
+    printf 'flamewm-update: installed, live reload was not requested\n'
+else
+    "$session" --reload-components \
+        || fail 'package installed, but live reload failed, check the session and retry --reload-only'
+    printf 'flamewm-update: desktop components refreshed\n'
+fi
