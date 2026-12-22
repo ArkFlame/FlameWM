@@ -288,7 +288,7 @@ pub fn main() -> Result<(), String> {
         .map_err(|error| format!("watch desktop directory: {error}"))?;
     let workspace = query_workspaces_on(&startup_client);
     let weather = query_weather_feed_on(&startup_client);
-    let game_mode = query_game_mode_on(&startup_client);
+    let game_mode = query_game_mode_on(&startup_client, &settings);
     drop(startup_client);
     let drop_destination = directory.clone();
     let state_cell = std::rc::Rc::new(std::cell::RefCell::new({
@@ -371,7 +371,8 @@ pub fn main() -> Result<(), String> {
         };
         // Seed the shell game-mode fact so widgets start suspended when a fullscreen game already
         // has focus; the suspend edge runs on the first turn.
-        widgets::set_game_mode_flag(&mut state, game_mode);
+        let seeded = game_mode_suspends(&state.settings, GameFacts { scheduler: None, window_scan: game_mode });
+        widgets::set_game_mode_flag(&mut state, seeded);
         refresh_launchers(&mut state);
         update_gauges(&state);
         state
@@ -811,18 +812,32 @@ impl GameFacts {
     }
 }
 
+/// A focused fullscreen window counts as game mode unless its app is in `gameModeExclusions`, the
+/// same window fact the shell's game-mode scan uses.
+fn is_game_window(settings: &SettingsSnapshot, window: &flamewm_api::window::WindowSnapshot) -> bool {
+    window.focused
+        && window.state == flamewm_api::window::WindowState::Fullscreen
+        && !flamewm_api::settings::game_mode_excluded(settings, window.app_id.as_str())
+}
+
+/// What the desktop suspends widgets for: the verdict, gated by the Performance "Fullscreen game
+/// mode" switch the shell applies to its own game-mode edge.
+fn game_mode_suspends(settings: &SettingsSnapshot, facts: GameFacts) -> bool {
+    setting_bool(settings, "fullscreenGameModeEnabled", true) && facts.verdict()
+}
+
 /// Startup read of the focused-fullscreen verdict that `WindowsSnapshotChanged` carries, so a game
 /// already focused at launch suspends widgets without waiting for the next window change. An
 /// unreachable shell leaves the flag clear, which is the previous default.
-fn query_game_mode_on(client: &Result<ControlClient, String>) -> bool {
+fn query_game_mode_on(client: &Result<ControlClient, String>, settings: &SettingsSnapshot) -> bool {
     const STARTUP_WINDOWS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
     let Ok(client) = client else {
         return false;
     };
     match client.call_with_timeout(&ControlRequest::GetWindows, STARTUP_WINDOWS_TIMEOUT) {
-        Ok(ControlResponse::Windows(windows)) => windows.iter().any(|window| {
-            window.focused && window.state == flamewm_api::window::WindowState::Fullscreen
-        }),
+        Ok(ControlResponse::Windows(windows)) => {
+            windows.iter().any(|window| is_game_window(settings, window))
+        }
         Ok(response) => {
             eprintln!("desktop: startup GetWindows returned {response:?}; game mode clear");
             false
@@ -930,6 +945,9 @@ fn register_workspace_signals(
                                     }
                                 }
                                 state.settings = snapshot;
+                                // The Performance switch and the exclusions ride in this snapshot.
+                                let suspends = game_mode_suspends(&state.settings, facts.get());
+                                widgets::set_game_mode_flag(&mut state, suspends);
                                 if visual_changed {
                                     state.settings_visual_dirty = true;
                                 }
@@ -986,14 +1004,12 @@ fn register_workspace_signals(
                                 // fullscreen window. Every snapshot is complete, so the scan is
                                 // replaced, never accumulated; the WM verdict still wins when cached.
                                 let mut facts_now = facts.get();
-                                facts_now.window_scan = windows.iter().any(|window| {
-                                    window.focused
-                                        && window.state
-                                            == flamewm_api::window::WindowState::Fullscreen
-                                });
-                                facts.set(facts_now);
                                 let mut state = state_cell.borrow_mut();
-                                widgets::set_game_mode_flag(&mut state, facts_now.verdict());
+                                facts_now.window_scan =
+                                    windows.iter().any(|window| is_game_window(&state.settings, window));
+                                facts.set(facts_now);
+                                let suspends = game_mode_suspends(&state.settings, facts_now);
+                                widgets::set_game_mode_flag(&mut state, suspends);
                             }
                             flamewm_control_wire::ControlSignal::ResourceStatusChanged {
                                 fullscreen_active,
@@ -1004,7 +1020,8 @@ fn register_workspace_signals(
                                 facts_now.scheduler = fullscreen_active;
                                 facts.set(facts_now);
                                 let mut state = state_cell.borrow_mut();
-                                widgets::set_game_mode_flag(&mut state, facts_now.verdict());
+                                let suspends = game_mode_suspends(&state.settings, facts_now);
+                                widgets::set_game_mode_flag(&mut state, suspends);
                             }
                             _ => {}
                         }
@@ -1022,7 +1039,8 @@ fn register_workspace_signals(
                         if facts_now.scheduler.take().is_some() {
                             facts.set(facts_now);
                             let mut state = state_cell.borrow_mut();
-                            widgets::set_game_mode_flag(&mut state, facts_now.verdict());
+                            let suspends = game_mode_suspends(&state.settings, facts_now);
+                            widgets::set_game_mode_flag(&mut state, suspends);
                         }
                     }
                     FdAction::Continue
@@ -1595,5 +1613,32 @@ mod watcher_reduce_tests {
             vec![OsString::from("old.desktop"), OsString::from("new.desktop")]
         );
         assert!(dirty.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod game_mode_gate_tests {
+    use super::*;
+
+    fn snapshot(switch: Option<bool>) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot { revision: 1, values: BTreeMap::new() };
+        if let Some(on) = switch {
+            snapshot.values.insert("fullscreenGameModeEnabled".into(), SettingValue::Boolean(on));
+        }
+        snapshot
+    }
+
+    #[test]
+    fn the_performance_switch_gates_the_fullscreen_verdict() {
+        let scan_only = GameFacts { scheduler: None, window_scan: true };
+        assert!(game_mode_suspends(&snapshot(Some(true)), scan_only));
+        assert!(!game_mode_suspends(&snapshot(Some(false)), scan_only), "switch off: no suspend");
+        assert!(game_mode_suspends(&snapshot(None), scan_only), "a missing switch defaults on");
+
+        let wm_clear = GameFacts { scheduler: Some(false), window_scan: true };
+        assert!(!game_mode_suspends(&snapshot(None), wm_clear), "the WM verdict wins over the scan");
+        let wm_fullscreen = GameFacts { scheduler: Some(true), window_scan: false };
+        assert!(game_mode_suspends(&snapshot(None), wm_fullscreen));
+        assert!(!game_mode_suspends(&snapshot(Some(false)), wm_fullscreen), "switch off gates the WM verdict");
     }
 }

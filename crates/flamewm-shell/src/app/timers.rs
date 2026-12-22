@@ -273,14 +273,18 @@ impl ShellLoop {
         let game_edge = {
             let verdict = self.game_mode.fullscreen_verdict(|| {
                 let snapshot = self.shell.snapshot();
-                flamewm_shell::game_mode::focused_fullscreen(snapshot.windows.iter().map(
-                    |window| {
-                        (
-                            window.focused,
-                            window.state == flamewm_api::window::WindowState::Fullscreen,
-                        )
-                    },
-                ))
+                flamewm_shell::game_mode::focused_fullscreen(
+                    snapshot
+                        .windows
+                        .iter()
+                        .filter(|window| !self.game_mode_excludes(window.app_id.as_str()))
+                        .map(|window| {
+                            (
+                                window.focused,
+                                window.state == flamewm_api::window::WindowState::Fullscreen,
+                            )
+                        }),
+                )
             });
             // The Performance "Fullscreen game mode" switch gates every shell consumer, which
             // all read `GameMode::active`.

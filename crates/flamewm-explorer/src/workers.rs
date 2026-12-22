@@ -548,8 +548,10 @@ pub(crate) fn history_step(
     };
     let total = group.len();
     let label = jobs::describe_group(&group);
-    let jobs::Applied { done, rest, error } = jobs::apply_group(&group, undoing, trash);
+    let jobs::Applied { done, rest, error, warnings } = jobs::apply_group(&group, undoing, trash);
     let count = done.len();
+    // A moved item that went through can still leave its parked original behind; say where it is.
+    let note = if warnings.is_empty() { String::new() } else { format!(". {}", warnings.join("; ")) };
     // Entries that went through move to the other stack; the ones not reached stay where they were.
     if undoing {
         if !done.is_empty() { journal.push_redo(done); }
@@ -560,11 +562,11 @@ pub(crate) fn history_step(
     }
     let verb = if undoing { "Undid" } else { "Redid" };
     match error {
-        None => Ok(format!("{verb}: {label}")),
+        None => Ok(format!("{verb}: {label}{note}")),
         Some(error) if count == 0 => {
-            Err(format!("{} failed: {error}", if undoing { "Undo" } else { "Redo" }))
+            Err(format!("{} failed: {error}{note}", if undoing { "Undo" } else { "Redo" }))
         }
-        Some(error) => Err(format!("{verb} {count} of {total} items; stopped: {error}")),
+        Some(error) => Err(format!("{verb} {count} of {total} items; stopped: {error}{note}")),
     }
 }
 pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {

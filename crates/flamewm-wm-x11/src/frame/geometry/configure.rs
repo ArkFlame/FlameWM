@@ -179,19 +179,20 @@ pub fn may_restore_remembered_frame(
     !adopt && !is_transient && !has_rule_size && !hints.position_specified
 }
 
-/// Only the unpositioned first map of a normal top-level window may follow the mouse.
-/// A non-zero pre-map origin without position flags is ambiguous: it may have
+/// Only the unpositioned first map of a top-level window that takes the default placement may follow
+/// the mouse: a normal window, or a utility window without a parent (KWin also gives those the default
+/// policy). A non-zero pre-map origin without position flags is ambiguous: it may have
 /// come from an application `ConfigureWindow`, so we conservatively preserve it.
 #[must_use]
 pub fn can_place_near_pointer(
     adopt: bool,
-    is_normal: bool,
+    uses_default_placement: bool,
     is_transient: bool,
     hints: ClientSizeHints,
     client_origin: RootPoint,
 ) -> bool {
     !adopt
-        && is_normal
+        && uses_default_placement
         && !is_transient
         && !hints.position_specified
         && client_origin == RootPoint::new(0, 0)

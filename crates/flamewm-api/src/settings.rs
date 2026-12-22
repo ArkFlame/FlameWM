@@ -182,6 +182,20 @@ pub fn setting_text(snapshot: &SettingsSnapshot, key: &str, default: &str) -> St
     text_value(snapshot, key).map_or_else(|| default.to_owned(), str::to_owned)
 }
 
+/// True when `app_id` is listed in the `gameModeExclusions` text setting (comma-separated app ids). A
+/// listed app's fullscreen window is not game mode. Matching trims and ignores ASCII case, as the
+/// scheduler's exclusions do, and allocates nothing: it runs on every game-mode tick.
+#[must_use]
+pub fn game_mode_excluded(snapshot: &SettingsSnapshot, app_id: &str) -> bool {
+    let app_id = app_id.trim();
+    !app_id.is_empty()
+        && text_value(snapshot, "gameModeExclusions").is_some_and(|list| {
+            list.split(',')
+                .map(str::trim)
+                .any(|entry| !entry.is_empty() && entry.eq_ignore_ascii_case(app_id))
+        })
+}
+
 /// `fullscreenScaling`: how a fullscreen client that keeps its own mode size fills the output.
 /// `Stretch` (default) fills both axes, `Fit` keeps the aspect with letterbox bars, `Integer` keeps
 /// the aspect at a whole-number scale and falls back to `Fit` when the client is larger than the output.
@@ -297,6 +311,23 @@ mod typed_reader_tests {
         assert_eq!(setting_text(&snapshot, "blank", "d"), "d");
         assert_eq!(setting_text(&snapshot, "s", "d"), "x");
         assert_eq!(text_value(&snapshot, "s"), Some("x"));
+    }
+
+    #[test]
+    fn game_mode_exclusions_match_listed_apps_case_insensitively() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert!(!game_mode_excluded(&snapshot, "org.example.Game"), "no list exempts nothing");
+        snapshot.values.insert(
+            "gameModeExclusions".into(),
+            SettingValue::Text(" org.example.Game , ,dosbox ".into()),
+        );
+        assert!(game_mode_excluded(&snapshot, "org.example.Game"));
+        assert!(game_mode_excluded(&snapshot, "ORG.EXAMPLE.GAME"));
+        assert!(game_mode_excluded(&snapshot, "dosbox"));
+        assert!(!game_mode_excluded(&snapshot, "org.example"), "whole ids only");
+        assert!(!game_mode_excluded(&snapshot, ""), "a window without an app id is never listed");
+        snapshot.values.insert("gameModeExclusions".into(), SettingValue::Text("  ".into()));
+        assert!(!game_mode_excluded(&snapshot, "dosbox"), "blank list exempts nothing");
     }
 
     #[test]

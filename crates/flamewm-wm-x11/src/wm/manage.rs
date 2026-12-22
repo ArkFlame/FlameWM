@@ -573,7 +573,7 @@ impl<C: Connection> Wm<'_, C> {
             // let a transient X11 failure prevent mapping the application.
             let pointer = crate::frame::geometry::can_place_near_pointer(
                 adopt,
-                kind == WindowKind::Normal,
+                matches!(kind, WindowKind::Normal | WindowKind::Utility),
                 transient_for.is_some(),
                 hints,
                 origin,

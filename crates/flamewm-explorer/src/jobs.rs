@@ -201,9 +201,9 @@ pub fn record(entries: impl IntoIterator<Item = Undo>) {
     if let Ok(mut journal) = journal().lock() { journal.record(entries); }
 }
 
-/// Reverse one journal entry. Every reversal refuses to overwrite.
-pub fn undo(entry: &Undo) -> io::Result<()> {
-    undo_with(entry, &mut |_| Err(io::Error::other("no Trash available"))).map(drop)
+/// Reverse one journal entry. Every reversal refuses to overwrite. Returns the cleanup warning, if any.
+pub fn undo(entry: &Undo) -> io::Result<Option<String>> {
+    undo_with(entry, &mut |_| Err(io::Error::other("no Trash available"))).map(|(_, warning)| warning)
 }
 
 /// Refuses to act on `path` when it no longer holds the object recorded as `recorded`.
@@ -219,11 +219,12 @@ fn ensure_unchanged(path: &Path, recorded: Option<FileId>) -> io::Result<()> {
 }
 
 /// Reverse one journal entry. `trash` moves a path to the Trash and returns the restorable entry (used for copies).
-/// Returns the entry to keep on the redo stack, with the identity it now has.
+/// Returns the entry to keep on the redo stack, with the identity it now has, and the cleanup warning of a
+/// reversed move: when the parked original could not be removed, it is still on disk and the warning names it.
 pub fn undo_with(
     entry: &Undo,
     trash: &mut dyn FnMut(&Path) -> io::Result<Undo>,
-) -> io::Result<Undo> {
+) -> io::Result<(Undo, Option<String>)> {
     match entry {
         Undo::Moved { from, to, id } => {
             ensure_unchanged(to, *id)?;
@@ -231,41 +232,42 @@ pub fn undo_with(
             if let Some(parent) = from.parent() { let _ = fs::create_dir_all(parent); }
             // An undo of a cross-device move needs the copy-then-remove path; move_publish
             // stays a plain no-replace rename unless the rename reports EXDEV.
-            move_publish(to, from, false, &CancellationToken::new(), &mut |_| {})?;
-            Ok(Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(from) })
+            let moved = move_publish(to, from, false, &CancellationToken::new(), &mut |_| {})?;
+            Ok((Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(from) }, moved.warning))
         }
-        Undo::Created { path } => fs::remove_dir(path).map(|()| entry.clone()),
+        Undo::Created { path } => fs::remove_dir(path).map(|()| (entry.clone(), None)),
         Undo::Trashed { original, stored, info, .. } => {
             // The original folder may be gone since the trash; put it back first.
             if let Some(parent) = original.parent() { let _ = fs::create_dir_all(parent); }
             rename_into(stored, original, false)?;
             let _ = fs::remove_file(info);
-            Ok(entry.clone())
+            Ok((entry.clone(), None))
         }
         Undo::Copied { to, id, .. } => {
             ensure_unchanged(to, *id)?;
-            trash(to).map(|_| entry.clone())
+            trash(to).map(|_| (entry.clone(), None))
         }
     }
 }
 
-/// Re-applies an undone entry. Returns the entry to keep on the undo stack (a trashed item gets a new Trash record).
-pub fn redo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<Undo> {
+/// Re-applies an undone entry. Returns the entry to keep on the undo stack (a trashed item gets a new Trash record)
+/// and the cleanup warning of a re-applied move, as in [`undo_with`].
+pub fn redo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<(Undo, Option<String>)> {
     match entry {
         Undo::Moved { from, to, id } => {
             ensure_unchanged(from, *id)?;
             // Same EXDEV fallback as undo: a redo may also cross devices.
-            move_publish(from, to, false, &CancellationToken::new(), &mut |_| {})?;
-            Ok(Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(to) })
+            let moved = move_publish(from, to, false, &CancellationToken::new(), &mut |_| {})?;
+            Ok((Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(to) }, moved.warning))
         }
-        Undo::Created { path } => fs::create_dir(path).map(|()| entry.clone()),
+        Undo::Created { path } => fs::create_dir(path).map(|()| (entry.clone(), None)),
         Undo::Trashed { original, id, .. } => {
             ensure_unchanged(original, *id)?;
-            trash(original)
+            trash(original).map(|next| (next, None))
         }
         Undo::Copied { from, to, .. } => {
             copy_publish(from, to, false, &CancellationToken::new(), &mut |_| {})?;
-            Ok(Undo::Copied { from: from.clone(), to: to.clone(), id: FileId::of(to) })
+            Ok((Undo::Copied { from: from.clone(), to: to.clone(), id: FileId::of(to) }, None))
         }
     }
 }
@@ -279,6 +281,8 @@ pub struct Applied {
     pub rest: Vec<Undo>,
     /// The refusal that stopped the group, if any. The entry that raised it is in `rest`.
     pub error: Option<io::Error>,
+    /// Cleanup warnings of entries that went through, e.g. a parked original that could not be removed.
+    pub warnings: Vec<String>,
 }
 
 /// Reverses (`undoing`) or re-applies a whole group. Undo runs newest-first and redo runs oldest-first,
@@ -289,12 +293,16 @@ pub fn apply_group(group: &[Undo], undoing: bool,
     let len = group.len();
     let mut applied = Vec::with_capacity(len);
     let mut error = None;
+    let mut warnings = Vec::new();
     let mut reached = 0;
     while reached < len {
         let index = if undoing { len - 1 - reached } else { reached };
         let result = if undoing { undo_with(&group[index], trash) } else { redo_with(&group[index], trash) };
         match result {
-            Ok(next) => applied.push((index, next)),
+            Ok((next, warning)) => {
+                applied.push((index, next));
+                warnings.extend(warning);
+            }
             Err(refusal) => { error = Some(refusal); break; }
         }
         reached += 1;
@@ -302,7 +310,7 @@ pub fn apply_group(group: &[Undo], undoing: bool,
     applied.sort_unstable_by_key(|(index, _)| *index);
     let done = applied.into_iter().map(|(_, next)| next).collect();
     let rest = if undoing { group[..len - reached].to_vec() } else { group[reached..].to_vec() };
-    Applied { done, rest, error }
+    Applied { done, rest, error, warnings }
 }
 
 fn cancelled() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, "cancelled") }
@@ -1566,7 +1574,7 @@ mod tests {
         journal.push_redo(group);
         // Redo copies it back from the source.
         let group = journal.take_redo().unwrap();
-        let next = redo_with(&group[0], &mut fake_trash).unwrap();
+        let (next, _) = redo_with(&group[0], &mut fake_trash).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"data");
         // The redo copy is a new object, so the entry carries its fresh identity.
         let copied = Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) };
@@ -1651,12 +1659,12 @@ mod tests {
         let mut no_trash = |_: &Path| -> io::Result<Undo> {
             Err(io::Error::other("no trash in test"))
         };
-        let undone = undo_with(&entry, &mut no_trash).unwrap();
+        let (undone, _) = undo_with(&entry, &mut no_trash).unwrap();
         assert_eq!(fs::read(&from).unwrap(), b"data");
         assert!(!to.exists());
         let moved_back = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&from) };
         assert_eq!(undone, moved_back);
-        let redone = redo_with(&undone, &mut no_trash).unwrap();
+        let (redone, _) = redo_with(&undone, &mut no_trash).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"data");
         assert_eq!(redone, Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(&to) });
     }
@@ -1752,6 +1760,39 @@ mod tests {
         assert_eq!(fs::read(to.join("sub/f")).unwrap(), b"kept");
         assert_eq!(fs::read(parked.join("sub/f")).unwrap(), b"kept");
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn undo_of_a_cross_device_move_surfaces_the_parked_original_warning() {
+        let scratch = Scratch::new("undo-warn");
+        let src_dir = scratch.path().join("src");
+        let dest_dir = scratch.path().join("dest");
+        let src = src_dir.join("tree");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir(&dest_dir).unwrap();
+        fs::write(src.join("sub/f"), b"kept").unwrap();
+        let to = dest_dir.join("tree");
+
+        FORCE_CROSS_DEVICE.with(|flag| flag.set(true));
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest_dir, true, Conflict::KeepBoth,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.completed, 1, "{outcome:?}");
+        FAIL_REMOVE.with(|flag| flag.set(true));
+        let mut no_trash = |_: &Path| -> io::Result<Undo> { Err(io::Error::other("no trash in test")) };
+        let applied = apply_group(&outcome.undo, true, &mut no_trash);
+        FORCE_CROSS_DEVICE.with(|flag| flag.set(false));
+        FAIL_REMOVE.with(|flag| flag.set(false));
+
+        let parked = fs::read_dir(&dest_dir).unwrap().filter_map(Result::ok).map(|entry| entry.path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".flamewm-part-"))
+            .expect("the reversed move leaves its parked original beside the destination");
+        assert!(applied.error.is_none(), "{applied:?}");
+        assert_eq!(applied.done.len(), 1, "{applied:?}");
+        assert_eq!(applied.warnings.len(), 1, "{applied:?}");
+        assert!(applied.warnings[0].contains(&parked.display().to_string()), "{applied:?}");
+        assert_eq!(fs::read(src.join("sub/f")).unwrap(), b"kept");
+        assert_eq!(fs::read(parked.join("sub/f")).unwrap(), b"kept");
+        assert!(!to.exists());
     }
 
     #[test]

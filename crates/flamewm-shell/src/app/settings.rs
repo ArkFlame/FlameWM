@@ -101,6 +101,13 @@ impl ShellLoop {
         })
     }
 
+    /// Whether `app_id` is exempt from game mode by the `gameModeExclusions` list.
+    pub(crate) fn game_mode_excludes(&self, app_id: &str) -> bool {
+        self.settings_cache
+            .as_ref()
+            .is_some_and(|snapshot| flamewm_api::settings::game_mode_excluded(snapshot, app_id))
+    }
+
     /// Applies a settings snapshot. Borrowed so a repeated or older snapshot costs no deep clone
     /// before the equality guard rejects it.
     pub(crate) fn apply_settings_snapshot(&mut self, snapshot: &SettingsSnapshot) {
