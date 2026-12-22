@@ -188,7 +188,8 @@ pub(super) fn browser_launch_command(
     let chromium_entry =
         app_id.is_some_and(|id| flamewm_session_core::CHROMIUM_DESKTOP_IDS.contains(&id.as_str()));
     let other_chromium = chromium_entry
-        && app_id.is_some_and(|id| !flamewm_session_core::is_brave_desktop_id(id.as_str()));
+        && app_id.is_some_and(|id| !flamewm_session_core::is_brave_desktop_id(id.as_str()))
+        && !is_brave_program(program);
     let explicit_desktop =
         flamewm_session_core::explicit_desktop_identity(args.iter().map(String::as_str));
     use flamewm_session_core::BrowserPasswordStore as Store;
@@ -209,8 +210,7 @@ pub(super) fn browser_launch_command(
         match explicit {
             Store::KWallet5 => Some("5"),
             Store::KWallet6 => Some("6"),
-            Store::Other => None,
-            Store::Unspecified => None,
+            Store::Other | Store::Unspecified => None,
             Store::Ambiguous => Some("unknown"),
         }
     } else {
@@ -260,6 +260,14 @@ mod tests {
         let argv = vec!["chromium".to_owned(), "--password-store=basic".to_owned()];
         let command = browser_launch_command("chromium", &argv, Some(&id)).unwrap();
         assert_eq!(command.get_program(), "chromium");
+    }
+
+    #[test]
+    fn brave_binary_under_chromium_desktop_id_keeps_brave_guard() {
+        let id = DesktopAppId::new("chromium.desktop");
+        let argv = vec!["brave-browser".to_owned()];
+        let command = browser_launch_command("brave-browser", &argv, Some(&id)).unwrap();
+        assert_eq!(command.get_program(), "flamewm-browser-guard");
     }
 
     #[test]
