@@ -88,8 +88,9 @@ pub(crate) fn handle_event(
                     mutation_dispatcher,
                 );
             }
-            if let Some(bounds) = wheel_bounds(state)
-                && convert_wheel::in_hub(action.x - bounds.x as f32, action.y - bounds.y as f32)
+            if let Some((local_x, local_y)) = wheel_bounds(state)
+                .map(|bounds| wheel_local(state, bounds, action.x, action.y))
+                && convert_wheel::in_hub(local_x, local_y)
             {
                 let next = state.wheel_mode.next();
                 return with_popup_document(state, |popup, state| {

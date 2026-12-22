@@ -1747,6 +1747,8 @@ impl ShellLoop {
             eprintln!("flamewm-shell: dock menu open refused: dock not synced");
             return;
         };
+        // The menu is clamped to the output it opens on; an edge slot must not push it off screen.
+        let mut output_bounds = None;
         {
             let snapshot = self.shell.snapshot();
             let fresh = snapshot.panels.panels.first().and_then(|panel| {
@@ -1756,6 +1758,7 @@ impl ShellLoop {
                     .iter()
                     .find(|o| o.id == panel.output)?;
                 let geometry = output.geometry;
+                output_bounds = Some(geometry);
                 let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
                 let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
                 let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
@@ -1810,7 +1813,9 @@ impl ShellLoop {
                 rect.1 + (slot.y * scale) as i32,
             ),
         };
-        let geometry = (x, y, w.max(1) as u32, h.max(1) as u32);
+        let wanted = flamewm_api::Rect::new(x, y, w.max(1), h.max(1));
+        let placed = output_bounds.map_or(wanted, |bounds| wanted.clamp_inside(bounds));
+        let geometry = (placed.x, placed.y, placed.width as u32, placed.height as u32);
         let menu = match self.dock_menu {
             Some(menu) => {
                 let _ = runtime.move_resize(menu, geometry.0, geometry.1, geometry.2, geometry.3);

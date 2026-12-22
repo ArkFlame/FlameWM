@@ -326,11 +326,14 @@ pub(crate) fn sync_menu(
                 .and_then(|id| state.model.items().find(|item| &item.id == id))
                 .map(|item| item.path.clone());
             let mode = state.wheel_mode;
-            let size = (328, 328);
+            // The wheel is authored in logical px, but its window and hit tests use the scaled
+            // extent: the document is scaled by the same percent, so a 328 px window clipped it.
+            let logical = convert_wheel::WHEEL_SIZE as i32;
+            let physical = scale_menu_px(logical, menu_grid.visual_scale_percent());
             let placed = clamp_menu_anchor(
                 menu_bounds,
-                Rect::new(menu_anchor.x, menu_anchor.y, size.0, size.1),
-                size,
+                Rect::new(menu_anchor.x, menu_anchor.y, physical, physical),
+                (physical, physical),
             );
             let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
@@ -355,7 +358,11 @@ pub(crate) fn sync_menu(
                     set_wheel_slot_labels(popup_document, mode, path.as_deref())?;
                     popup_document.text_ref("convert-wheel-hub-text", mode.label())?;
                     popup_document.position("desktop-convert-wheel", 0.0, 0.0)?;
-                    popup_document.size("desktop-convert-wheel", size.0 as f32, size.1 as f32)?;
+                    popup_document.size(
+                        "desktop-convert-wheel",
+                        logical as f32,
+                        logical as f32,
+                    )?;
                     // Same Surfaces palette/transparency/blur as Start and other menus;
                     // force a round mask because this control is a radial wheel.
                     projection::project_menu_surface(
@@ -484,6 +491,12 @@ pub(crate) fn sync_menu(
 
 /// The document uses logical pixels while the native window and work area use
 /// device pixels. Scale the outer size before clamping the window to the work area.
+/// Device-px extent of a logical desktop-px extent at `percent` (half up). A menu window is placed
+/// at this size while its document is scaled by the same percent, so both must agree.
+pub(crate) fn scale_menu_px(value: i32, percent: u16) -> i32 {
+    ((i64::from(value) * i64::from(percent) + 50) / 100).clamp(0, i64::from(i32::MAX)) as i32
+}
+
 fn scaled_menu_geometry(
     work_area: Rect,
     anchor: Point,
@@ -491,10 +504,10 @@ fn scaled_menu_geometry(
     percent: u16,
 ) -> (flamewm_api::Size, Rect) {
     let logical = context_menu_size(parts, flamewm_ui_core::context_menu::MIN_ROW_WIDTH);
-    let scale = |value: i32| {
-        ((i64::from(value) * i64::from(percent) + 50) / 100).clamp(0, i64::from(i32::MAX)) as i32
-    };
-    let physical = (scale(logical.width), scale(logical.height));
+    let physical = (
+        scale_menu_px(logical.width, percent),
+        scale_menu_px(logical.height, percent),
+    );
     let placed = clamp_menu_anchor(
         work_area,
         Rect::new(anchor.x, anchor.y, physical.0, physical.1),

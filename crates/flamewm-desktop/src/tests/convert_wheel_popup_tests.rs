@@ -96,6 +96,17 @@ fn wheel_opens_at_the_pointer_and_clamps_inside_the_output() {
 }
 
 #[test]
+fn wheel_window_scales_with_its_document_and_stays_inside_the_output() {
+    let area = work_area();
+    for (percent, size) in [(100, 328), (125, 410), (150, 492), (200, 656)] {
+        assert_eq!(scale_menu_px(WHEEL_SIZE, percent), size);
+    }
+    let corner = clamp_menu_anchor(area, Rect::new(1915, 1075, 656, 656), (656, 656));
+    assert_eq!((corner.width, corner.height), (656, 656));
+    assert!(corner.right() <= area.right() && corner.bottom() <= area.bottom());
+}
+
+#[test]
 fn switching_to_another_popup_menu_hides_the_wheel_root() {
     let mut doc = RecordingUiDoc::default();
     hide_other_popup_roots(&mut doc, "sticky-menu").expect("hide others");
