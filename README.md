@@ -182,7 +182,7 @@ Wayland build and nested test:
 
 ```bash
 ./scripts/build-deb                        # release build with DRM support
-flamewm-wayland --backend=nested           # nested window in your current session
+FLAMEWM_WAYLAND_BACKEND=nested flamewm-wayland   # nested window in your current session
 ```
 
 Performance numbers come from release builds only. Debug builds are not evidence.
