@@ -29,8 +29,18 @@ jobs:
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           chown -R builder: "$GITHUB_WORKSPACE"
+      - name: Record runner resources
+        run: |
+          nproc
+          free -m
+          df -h "$GITHUB_WORKSPACE"
+      # The release profile is fat LTO with codegen-units=1 (Cargo.toml), so each workspace binary
+      # links the whole dependency graph in one rustc. Cargo's default of one job per CPU runs four of
+      # those links at once on a 4-CPU, 16 GB runner, and the kernel OOM killer SIGKILLs one (exit 137).
+      # CARGO_BUILD_JOBS is passed through `env` because sudo resets the environment. CI only: the
+      # shipped binaries are unchanged; only the build parallelism (and so build time) differs.
       - name: Build, verify and lint the package
-        run: sudo -u builder -H ./scripts/build-arch --syncdeps --noconfirm
+        run: sudo -u builder -H env CARGO_BUILD_JOBS=2 ./scripts/build-arch --syncdeps --noconfirm
       - name: Install the package
         run: |
           package="$(find .target/arch/packages -name 'flamewm-git-[0-9]*.pkg.tar.zst' ! -name '*-debug-*')"

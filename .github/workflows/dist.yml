@@ -38,7 +38,8 @@ jobs:
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           chown -R builder: "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          sudo -u builder -H ./scripts/build-arch --syncdeps --noconfirm
+          # Same fat-LTO link memory limit as arch.yml: cap parallel cargo jobs (CI only, see arch.yml).
+          sudo -u builder -H env CARGO_BUILD_JOBS=2 ./scripts/build-arch --syncdeps --noconfirm
           test -n "$(find .target/dist -name 'flamewm-git-[0-9]*.pkg.tar.zst')"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
