@@ -1045,7 +1045,19 @@ impl<C: Connection> Wm<'_, C> {
                 *slot = None;
             }
         }
-        self.rounded_clients.remove(&window);
+        if self.rounded_clients.remove(&window) && restore_to_root {
+            // A client handed back to the root outlives the WM: the corner mask installed by
+            // `clear_frame_shape` must not keep its own corners transparent. A `None` source
+            // mask resets the bounding shape to the window's default (unshaped).
+            let _ = self.conn.shape_mask(
+                x11rb::protocol::shape::SO::SET,
+                x11rb::protocol::shape::SK::BOUNDING,
+                window,
+                0,
+                0,
+                x11rb::NONE,
+            );
+        }
         if restore_to_root {
             let _ = self.conn.grab_server();
             let _ = self.conn.change_save_set(SetMode::DELETE, window);
