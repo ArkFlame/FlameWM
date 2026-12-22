@@ -612,7 +612,9 @@ fn placed_entry_ignores_menu_only_visibility_keys() {
         .unwrap()
         .unwrap();
     assert_eq!(placed.icon(), "shortcut-icon");
-    let placed_text = DesktopEntry::from_placed_text(&path, text).unwrap().unwrap();
+    let placed_text = DesktopEntry::from_placed_text(&path, text)
+        .unwrap()
+        .unwrap();
     assert_eq!(placed_text.icon(), "shortcut-icon");
     fs::remove_dir_all(root).unwrap();
 }
@@ -625,8 +627,16 @@ fn placed_entry_still_rejects_hidden_and_unavailable_try_exec() {
                    TryExec=/nonexistent/flamewm-placed-test\n";
     let hidden_path = write_entry(&root, "placed-hidden.desktop", hidden);
     let missing_path = write_entry(&root, "placed-missing.desktop", missing);
-    assert!(DesktopEntry::from_placed_text(&hidden_path, hidden).unwrap().is_none());
-    assert!(DesktopEntry::from_placed_text(&missing_path, missing).unwrap().is_none());
+    assert!(
+        DesktopEntry::from_placed_text(&hidden_path, hidden)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        DesktopEntry::from_placed_text(&missing_path, missing)
+            .unwrap()
+            .is_none()
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
