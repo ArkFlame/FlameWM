@@ -1206,6 +1206,12 @@ fn theme_root_allowed(dir: &Path) -> bool {
 /// True when `dir` is a proper descendant of `base`. A base that exists is compared canonically, so
 /// a symlinked base such as a redirected `/tmp` still matches its real location.
 fn strictly_within(dir: &Path, base: PathBuf) -> bool {
+    // An empty base (an empty TMPDIR or XDG_RUNTIME_DIR) has no components, so `starts_with` would
+    // accept every absolute directory. A relative base can never prefix an absolute one, so only an
+    // absolute base is compared.
+    if !base.is_absolute() {
+        return false;
+    }
     let base = std::fs::canonicalize(&base).unwrap_or(base);
     dir != base.as_path() && dir.starts_with(&base)
 }
@@ -1895,5 +1901,13 @@ mod tests {
         ] {
             assert!(!theme_root_allowed(Path::new(refused)), "{refused}");
         }
+    }
+
+    #[test]
+    fn empty_or_relative_base_never_admits_a_directory() {
+        let dir = Path::new("/usr/share/icons/hicolor");
+        assert!(!strictly_within(dir, PathBuf::new()));
+        assert!(!strictly_within(dir, PathBuf::from("share")));
+        assert!(strictly_within(dir, PathBuf::from("/usr/share")));
     }
 }
