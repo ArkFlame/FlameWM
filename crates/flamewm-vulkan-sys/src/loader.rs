@@ -40,33 +40,39 @@ impl VulkanLoader {
         Self::open_from(&LIBRARY_CANDIDATES)
     }
 
-    /// Opens the first candidate that loads and exports `vkGetInstanceProcAddr`.
+    /// Opens the first candidate that loads and exports `vkGetInstanceProcAddr`. A candidate that
+    /// fails either step is skipped; the error from the last one tried is returned.
     pub fn open_from(candidates: &[&str]) -> Result<Self, VkError> {
-        let mut last = String::from("no candidates given");
+        let mut last = VkError::LibraryNotFound(String::from("no candidates given"));
         for &name in candidates {
-            // SAFETY: loading the Vulkan loader runs its constructors. It is the system library
-            // the caller asked for, not attacker-controlled input.
-            match unsafe { Library::new(name) } {
-                Ok(library) => {
-                    let get_instance_proc_addr = {
-                        // SAFETY: the symbol is the loader's exported entry point, typed by the
-                        // `vulkan_core.h` signature in `ffi`. The copied pointer is only used
-                        // while `library` is kept alive in the returned struct.
-                        let symbol = unsafe {
-                            library.get::<PfnGetInstanceProcAddr>(b"vkGetInstanceProcAddr\0")
-                        }
-                        .map_err(|e| VkError::MissingSymbol(format!("{name}: {e}")))?;
-                        *symbol
-                    };
-                    return Ok(Self {
-                        library,
-                        get_instance_proc_addr,
-                    });
-                }
-                Err(e) => last = format!("{name}: {e}"),
+            match Self::load(name) {
+                Ok(loader) => return Ok(loader),
+                Err(err) => last = err,
             }
         }
-        Err(VkError::LibraryNotFound(last))
+        Err(last)
+    }
+
+    /// Loads one library and resolves its loader entry point. On failure the library is dropped,
+    /// which unloads it again.
+    fn load(name: &str) -> Result<Self, VkError> {
+        // SAFETY: loading the Vulkan loader runs its constructors. It is the system library
+        // the caller asked for, not attacker-controlled input.
+        let library = unsafe { Library::new(name) }
+            .map_err(|e| VkError::LibraryNotFound(format!("{name}: {e}")))?;
+        let get_instance_proc_addr = {
+            // SAFETY: the symbol is the loader's exported entry point, typed by the
+            // `vulkan_core.h` signature in `ffi`. The copied pointer is only used
+            // while `library` is kept alive in the returned struct.
+            let symbol =
+                unsafe { library.get::<PfnGetInstanceProcAddr>(b"vkGetInstanceProcAddr\0") }
+                    .map_err(|e| VkError::MissingSymbol(format!("{name}: {e}")))?;
+            *symbol
+        };
+        Ok(Self {
+            library,
+            get_instance_proc_addr,
+        })
     }
 
     /// The library handle, kept so the function pointers stay mapped.
@@ -436,6 +442,19 @@ mod tests {
         let err = VulkanLoader::open_from(&["/nonexistent/flamewm-test/libvulkan-absent.so"])
             .err()
             .expect("absent library must not load");
+        assert!(matches!(err, VkError::LibraryNotFound(ref detail) if detail.contains("absent")));
+    }
+
+    #[test]
+    fn library_without_the_loader_entry_point_does_not_stop_the_search() {
+        // libc loads wherever glibc does but exports no `vkGetInstanceProcAddr`. The search must
+        // move on to the next candidate and report that one's failure, not stop at the symbol.
+        let err = VulkanLoader::open_from(&[
+            "libc.so.6",
+            "/nonexistent/flamewm-test/libvulkan-absent.so",
+        ])
+        .err()
+        .expect("no candidate provides the loader");
         assert!(matches!(err, VkError::LibraryNotFound(ref detail) if detail.contains("absent")));
     }
 
