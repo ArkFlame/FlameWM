@@ -13,13 +13,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::render::Fixed;
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
-use x11rb::CURRENT_TIME;
 
 /// 16.16 fixed-point value for `1.0` (the third diagonal element of the matrix).
 const FIXED_ONE: Fixed = 1 << 16;
@@ -431,6 +431,9 @@ mod tests {
         let inverse = plan_scale(150, 1920, 1080).unwrap().transform[0][0];
         let magnified = [FIXED_ONE, 0, 6_553_600, 0, FIXED_ONE, 0, 0, 0, FIXED_ONE];
         let composed = with_output_scale(magnified, inverse);
-        assert_eq!(composed, [inverse, 0, 6_553_600, 0, inverse, 0, 0, 0, FIXED_ONE]);
+        assert_eq!(
+            composed,
+            [inverse, 0, 6_553_600, 0, inverse, 0, 0, 0, FIXED_ONE]
+        );
     }
 }
