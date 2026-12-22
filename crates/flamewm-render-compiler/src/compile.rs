@@ -106,6 +106,7 @@ fn compile_file_in(
             &html,
             options,
             crate::utilities::UTILITIES_REVISION,
+            env!("FLAMEWM_RENDER_COMPILER_REVISION"),
         )
     });
     if let (Some(dir), Some(key)) = (cache_dir, key) {
@@ -125,9 +126,10 @@ fn compile_file_in(
     Ok(output)
 }
 
-/// Hashes every input that changes the compiled output: compiler version, utility table revision,
-/// options, page HTML, expanded CSS, and the bytes of each `src` image. `None` when an image cannot
-/// be read, so the compile reports that error rather than caching around it.
+/// Hashes every input that changes the compiled output: compiler version, compiler source revision
+/// (from `build.rs`), utility table revision, options, page HTML, expanded CSS, and the bytes of
+/// each `src` image. `None` when an image cannot be read, so the compile reports that error rather
+/// than caching around it.
 fn cache_key(
     html_source: &str,
     css: &str,
@@ -135,9 +137,12 @@ fn cache_key(
     html: &ParsedHtml,
     options: CompileOptions,
     utilities_revision: u64,
+    compiler_revision: &str,
 ) -> Option<u64> {
     let mut input = Vec::with_capacity(html_source.len() + css.len() + 64);
     input.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    input.push(0);
+    input.extend_from_slice(compiler_revision.as_bytes());
     input.push(0);
     input.extend_from_slice(&utilities_revision.to_le_bytes());
     input.push(0);

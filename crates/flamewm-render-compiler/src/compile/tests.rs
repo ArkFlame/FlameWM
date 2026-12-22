@@ -527,10 +527,35 @@ fn cache_key_changes_with_utilities_revision() {
             &html,
             CompileOptions::default(),
             revision,
+            "rev",
         )
     };
     assert!(key(1).is_some());
     assert_eq!(key(1), key(1));
     assert_ne!(key(1), key(2));
     assert_ne!(key(crate::utilities::UTILITIES_REVISION), key(0));
+}
+
+#[test]
+fn cache_key_changes_with_compiler_revision() {
+    let source = "<p class=\"flex\"></p>";
+    let html = crate::html::parse_html(source).unwrap();
+    let key = |revision: &str| {
+        cache_key(
+            source,
+            "",
+            std::path::Path::new("."),
+            &html,
+            CompileOptions::default(),
+            0,
+            revision,
+        )
+    };
+    assert_eq!(key("a"), key("a"));
+    assert_ne!(key("a"), key("b"));
+    // The build script emits the revision as 16 hex digits; the real value must have that shape.
+    let built = env!("FLAMEWM_RENDER_COMPILER_REVISION");
+    assert_eq!(built.len(), 16);
+    assert!(built.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(key(built).is_some());
 }
