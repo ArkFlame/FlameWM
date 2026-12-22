@@ -553,6 +553,14 @@ impl StartModel {
 
     pub fn replace_applications(&mut self, applications: Vec<DesktopApplication>) {
         self.applications = applications;
+        // Keep the `set_favorites` invariant: a favorite whose application left the catalog must
+        // not keep the Favorites row visible over an empty flyout.
+        let known = &self.applications;
+        self.favorites.retain(|id| {
+            known
+                .iter()
+                .any(|application| application.id.as_str() == id)
+        });
         self.rebuild();
     }
 
@@ -1136,6 +1144,20 @@ mod tests {
         assert_eq!(model.favorites(), ["gimp.desktop", "calc.desktop"]);
         model.set_favorites(vec!["ghost.desktop".into()]);
         assert_eq!(model.favorites().len(), 0);
+        assert_eq!(model.category_view(StartCategory::Favorites).len(), 0);
+    }
+
+    #[test]
+    fn rescan_drops_favorites_of_removed_applications() {
+        let mut model = StartModel::new(vec![
+            named("calc.desktop", "Calculator", &[]),
+            named("gimp.desktop", "GIMP", &[]),
+        ]);
+        model.set_favorites(vec!["gimp.desktop".into(), "calc.desktop".into()]);
+        model.replace_applications(vec![named("calc.desktop", "Calculator", &[])]);
+        assert_eq!(model.favorites(), ["calc.desktop"]);
+        model.replace_applications(vec![named("gimp.desktop", "GIMP", &[])]);
+        assert!(model.favorites().is_empty());
         assert_eq!(model.category_view(StartCategory::Favorites).len(), 0);
     }
 
