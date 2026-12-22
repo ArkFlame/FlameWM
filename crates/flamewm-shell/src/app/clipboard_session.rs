@@ -94,6 +94,7 @@ impl ShellLoop {
             // The control wire has no per-entry delete, so Delete clears the whole history.
             // shortcut: Delete clears all entries; revisit when a per-entry remove control call lands.
             "Delete" | "KP_Delete" => {
+                flamewm_shell::control_actions::discard_clipboard_lists();
                 flamewm_shell::control_actions::enqueue_action(
                     self.dispatcher.as_ref(),
                     ControlRequest::ClearClipboardHistory,

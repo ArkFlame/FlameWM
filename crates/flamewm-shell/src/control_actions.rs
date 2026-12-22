@@ -164,6 +164,15 @@ pub fn take_clipboard_list_outcomes(
     CLIPBOARD_LIST_OUTCOMES.with(|outcomes| outcomes.borrow_mut().drain(..).collect())
 }
 
+/// Forgets the clipboard list queries still in flight and any reply not yet taken. Call it when
+/// the user clears the history: a reply to a query sent before the clear would otherwise refill
+/// the popup with entries that were just removed. The late reply then finds no pending id and is
+/// counted as a generic success.
+pub fn discard_clipboard_lists() {
+    PENDING_CLIPBOARD_LISTS.with(|pending| pending.borrow_mut().clear());
+    CLIPBOARD_LIST_OUTCOMES.with(|outcomes| outcomes.borrow_mut().clear());
+}
+
 /// Enqueue a Start-menu launch and remember the app name against the queue
 /// id so the matching result can be correlated. A refused enqueue is recorded
 /// as an immediate failed outcome. Never blocks.
@@ -420,6 +429,16 @@ mod tests {
             lane: MutationLane::Settings,
             outcome: Ok(ControlResponse::Settings(snapshot)),
         }
+    }
+
+    #[test]
+    fn discarded_clipboard_list_query_leaves_no_reply_to_apply() {
+        PENDING_CLIPBOARD_LISTS.with(|pending| pending.borrow_mut().push(77));
+        CLIPBOARD_LIST_OUTCOMES
+            .with(|outcomes| outcomes.borrow_mut().push_back(Err("stale".to_owned())));
+        discard_clipboard_lists();
+        assert_eq!(take_clipboard_list_outcomes().len(), 0);
+        PENDING_CLIPBOARD_LISTS.with(|pending| assert_eq!(pending.borrow().len(), 0));
     }
 
     // FAILURE PATH: with no control dispatcher the popup action is not dropped; it becomes a
