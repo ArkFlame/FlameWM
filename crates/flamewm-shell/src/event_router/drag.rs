@@ -54,8 +54,12 @@ pub(super) fn create_app_shortcut(app_id: &flamewm_api::DesktopAppId) -> Result<
     let shortcut =
         flamewm_desktop_core::file_actions::copy_shortcut_entry(&desktop, file_name, source)
             .map_err(|error| format!("copy application shortcut: {error}"))?;
-    flamewm_applications::mark_desktop_file_trusted(&shortcut)
-        .map_err(|error| format!("mark {} executable: {error}", shortcut.display()))?;
+    // Only a launcher the catalog already trusts gets the executable bit. Copying an untrusted
+    // entry leaves it refused on the Desktop until the user marks it themselves.
+    if flamewm_applications::desktop_file_is_trusted(source) {
+        flamewm_applications::mark_desktop_file_trusted(&shortcut)
+            .map_err(|error| format!("mark {} executable: {error}", shortcut.display()))?;
+    }
     Ok(shortcut)
 }
 
