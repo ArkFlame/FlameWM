@@ -760,9 +760,6 @@ fn start_falls_back_to_defaults_for_malformed_settings_value() {
 
 #[test]
 fn settings_notice_falls_back_to_the_per_user_log() {
-    use std::ffi::OsStr;
-    use std::path::{Path, PathBuf};
-
     let no_home: Option<&Path> = None;
     assert_eq!(
         super::settings_notice_log(1234, None, no_home),
