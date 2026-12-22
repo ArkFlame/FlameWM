@@ -923,12 +923,16 @@ fn count_meta(path: &Path, meta: &fs::Metadata, depth: usize, cancel: &Cancellat
 
 /// Whether a batch needs its byte total before it runs. A move whose sources all sit on the destination
 /// device is one rename per top-level source, so no tree is read and the walk is skipped. A copy, a
-/// cross-device move, or a source or destination that cannot be stat'ed still needs the count.
+/// cross-device move, a move onto a folder that already exists in the destination (a merge walks that
+/// tree), or a source or destination that cannot be stat'ed still needs the count.
 #[must_use] pub fn batch_needs_count(sources: &[PathBuf], directory: &Path, move_it: bool) -> bool {
     if !move_it { return true; }
     let Ok(destination) = fs::metadata(directory) else { return true };
     sources.iter().any(|source| {
-        !fs::symlink_metadata(source).is_ok_and(|meta| meta.dev() == destination.dev())
+        let merges = source.file_name().is_none_or(|name| {
+            fs::symlink_metadata(directory.join(name)).is_ok_and(|meta| meta.is_dir())
+        });
+        merges || !fs::symlink_metadata(source).is_ok_and(|meta| meta.dev() == destination.dev())
     })
 }
 
@@ -1247,6 +1251,9 @@ mod tests {
         // A source or destination that cannot be stat'ed is not proven local, so it still counts.
         assert!(batch_needs_count(&[src.join("missing")], &dst, true));
         assert!(batch_needs_count(&sources, &scratch.path().join("absent"), true));
+        // A folder that would merge into an entry already in the destination walks that tree.
+        fs::create_dir_all(dst.join("tree")).unwrap();
+        assert!(batch_needs_count(&sources, &dst, true));
     }
 
     fn staging_left(dir: &Path) -> usize {
