@@ -315,6 +315,8 @@ pub enum Start {
     Create { out: PathBuf, inputs: Vec<PathBuf> },
 }
 
+/// Status text when a new job is requested while another one still runs.
+const BUSY_STATUS: &str = "Busy: cancel the running job first";
 /// Status text for a cancelled create: the library removed its `.partial` output.
 const CANCELLED_CREATE: &str = "Cancelled, partial output removed";
 /// Status text for a cancelled zip or tar extraction: the library keeps the entries it finished.
@@ -596,7 +598,7 @@ impl App {
         work: Work,
     ) -> Result<(), String> {
         if self.job.is_some() {
-            self.set_status("Busy: cancel the running job first", false);
+            self.set_status(BUSY_STATUS, false);
             return Ok(());
         }
         let wake = self.wake.try_clone().map_err(|error| error.to_string())?;
@@ -681,6 +683,11 @@ impl App {
         let Some(archive) = self.archive.clone() else {
             return Ok(());
         };
+        // A refused request must not replace the selection a password retry would reuse.
+        if self.job.is_some() {
+            self.set_status(BUSY_STATUS, false);
+            return Ok(());
+        }
         let dest = free_destination(&archive);
         self.set_status(format!("Extracting to {}", dest.display()), false);
         let what = format!("Extracted to {}", dest.display());
@@ -1623,6 +1630,29 @@ mod tests {
             cancelled_extract_text(Path::new("a.7z")),
             CANCELLED_EXTRACT_7Z
         );
+    }
+
+    /// A refused extract leaves the running job's selection and status alone, so a password retry
+    /// for that job still extracts what it was started with.
+    #[test]
+    fn refused_extract_keeps_the_running_selection() {
+        let (mut app, _rx) = idle_app();
+        app.archive = Some(PathBuf::from("/x/a.zip"));
+        app.last_selection = vec![PathBuf::from("first")];
+        let (release, gate) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = gate.recv();
+        });
+        app.job = Some(Running {
+            cancel: CancelToken::new(),
+            worker,
+        });
+        app.extract(vec![PathBuf::from("second")])
+            .expect("a refused extract is not an error");
+        assert_eq!(app.last_selection, vec![PathBuf::from("first")]);
+        assert_eq!(app.status, BUSY_STATUS);
+        drop(release);
+        app.join_job();
     }
 
     /// Encrypted zip: no password opens the prompt, a wrong one reopens it, the right one extracts.
