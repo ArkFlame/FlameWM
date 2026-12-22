@@ -118,6 +118,9 @@ pub(crate) struct DockStage {
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
     layout_cache: Option<DockLayoutCache>,
+    /// Values, rect and orientation last written to the dock status strip. Cleared while the
+    /// taskbar owns the status items (or before the first strip write).
+    status: projection::DockStatusCache,
     /// Apps whose launch request is still in flight, with the instant it was submitted. A repeat
     /// click for the same app is dropped until one hop period passes; the guard is per app, so
     /// another app can still launch. Once the app has a window the dock focuses instead of
@@ -200,6 +203,9 @@ struct DockLayoutKey {
     output: (i32, i32, i32, i32, u16),
     /// Auto-hide animation state: eased offset bits and whether it is fully hidden.
     autohide: (u32, bool),
+    /// Status strip width in CSS px (bits): the strip grows and shrinks as items appear, so a
+    /// cached frame without its width would clip or gap the bar.
+    status: u32,
 }
 
 /// Last layout and frame computed for one `DockLayoutKey`.
@@ -398,6 +404,12 @@ impl ShellLoop {
         // Peek the one flag the idle test needs; the full settings (which allocate the pinned
         // app list) are built only for a real rebuild.
         let auto_hide = dock::dock_auto_hide(self.settings_cache.as_ref());
+        // The dock owns the status tray while the taskbar is off, so a system-only change
+        // (volume, battery, clock, network) must reach the strip instead of being skipped.
+        let status_shown = self
+            .settings_cache
+            .as_ref()
+            .is_some_and(|settings| !taskbar_enabled(settings));
         // A catalog refresh changes pinned-app names and icons without any shell domain change.
         // The shared catalog read (Arc/RwLock) is the last term, so unchanged motion stays cheap.
         !force
@@ -405,6 +417,7 @@ impl ShellLoop {
             && !changed.windows
             && !changed.workspaces
             && !changed.panels
+            && !(status_shown && changed.system)
             && self.dock_settings_key
                 == Some((self.settings_revision, self.settings_cache.is_some()))
             && (!auto_hide || !self.dock_stage.autohide_dirty)
@@ -448,6 +461,7 @@ impl ShellLoop {
             // a stale `dock_drag` pins the dock open and blocks the idle early-out.
             self.dock_drag = None;
             self.dock_bounce = None;
+            self.dock_press_focus = None;
             self.dock_settings_key = None;
             if let Some(surface) = self.dock_surface.take() {
                 let _ = runtime.destroy(surface);
@@ -595,6 +609,15 @@ impl ShellLoop {
         }
         let geometry = output.geometry;
         let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
+        // The taskbar keeps its strip when the dock shares its edge, unless `taskbar.enabled` is
+        // off; with the taskbar off the dock carries the status tray instead.
+        let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
+        let items = crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
+        let status_width = if taskbar_shown {
+            0.0
+        } else {
+            projection::dock_status_width(&snapshot.system, items)
+        };
         // Layout and frame are the expensive part of a menu-open tick: pointer motion keeps
         // calling sync_dock, so reuse them while every input but the menu itself is unchanged.
         let layout_key = DockLayoutKey {
@@ -608,6 +631,7 @@ impl ShellLoop {
                 output.shell_scale_percent,
             ),
             autohide: autohide_key(self.dock_stage.autohide),
+            status: status_width.to_bits(),
         };
         // Windows are not in the key: a changed window domain bypasses the cache instead of
         // fingerprinting the whole list. The entry is dropped on a bypass so a later call with
@@ -626,18 +650,17 @@ impl ShellLoop {
         } else {
             let layout = dock::layout_for(&settings, &snapshot.windows);
             let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
-            let frame = dock::dock_frame(
+            let frame = dock::dock_frame_with_status(
                 &running,
                 layout.separator_after,
                 layout.trash_separator_after,
                 settings.icon_size,
                 settings.edge,
+                status_width,
             );
             (layout, frame)
         };
         let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
-        // The taskbar keeps its strip when the dock shares its edge, unless `taskbar.enabled` is off.
-        let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
         let inset = if taskbar_shown && dock_edge(panel.edge) == settings.edge {
             if settings.edge.is_vertical() {
                 panel.geometry.width
@@ -837,6 +860,32 @@ impl ShellLoop {
                 self.dock_last = None;
             }
         }
+        match frame.status {
+            Some(rect) => {
+                let outcome = runtime.with_document(surface, |document| {
+                    projection::project_dock_status(
+                        document,
+                        &snapshot.system,
+                        items,
+                        scale.to_bits(),
+                        (rect.x, rect.y, rect.w, rect.h),
+                        settings.edge.is_vertical(),
+                        &mut self.dock_stage.status,
+                    )
+                });
+                match outcome {
+                    Ok(true) => {
+                        let _ = runtime.redraw(surface);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("flamewm-shell: dock status projection failed: {error:?}");
+                        self.dock_stage.status.clear();
+                    }
+                }
+            }
+            None => self.dock_stage.status.clear(),
+        }
         self.place_dock(
             runtime,
             (surface, reveal),
@@ -848,7 +897,7 @@ impl ShellLoop {
                 auto_hide: settings.auto_hide,
                 reserve_space: settings.reserve_space,
                 squared: settings.squared_corners,
-                shown: !layout.entries.is_empty(),
+                shown: !layout.entries.is_empty() || status_width > 0.0,
                 model,
             },
         );
@@ -1293,12 +1342,71 @@ impl ShellLoop {
             })
             .flatten();
         let (x, y) = (event.action.x, event.action.y);
+        let action = event.action.action.as_str();
+        // Status nodes (only present while the taskbar is off) reuse the taskbar's popover
+        // controls. No dock slot owns these actions, so resolve them before the slot branches.
+        if slot.is_none()
+            && event.action.phase == ActionPhase::Release
+            && event.action.inside
+            && event.action.button == 1
+            && matches!(
+                action,
+                "volume.open"
+                    | "network.open"
+                    | "bluetooth.open"
+                    | "battery.open"
+                    | "clock.open"
+            )
+        {
+            let snapshot = self.shell.snapshot();
+            let Some(panel) = snapshot.panels.panels.first() else {
+                return Ok(());
+            };
+            let output = panel.output.clone();
+            let interaction = flamewm_shell::runtime::InteractionContext {
+                source_surface: event.surface,
+                output: output.clone(),
+                display_generation: snapshot.displays.generation,
+                panels_revision: snapshot.panels.revision,
+            };
+            // Mirror the panel route: the popover is placed against the output the click came from.
+            self.shell.select_panel_output(output);
+            self.shell.dispatch_with_context(action, interaction);
+            return self.apply_controls(runtime);
+        }
         if event.action.phase == ActionPhase::Hover {
             self.dock_pointer(runtime, PointerSurface::Dock, event.action.inside);
         }
+        // Press-time focus for this slot, consumed on release (a secondary release also clears
+        // it). It must be read before the match so the click handling below can use it.
+        let focus_before = if event.action.phase == ActionPhase::Release {
+            self.dock_press_focus
+                .take()
+                .filter(|(pressed, _)| Some(*pressed) == slot)
+                .and_then(|(_, focus)| focus)
+        } else {
+            None
+        };
         match event.action.phase {
             ActionPhase::Press => {
                 self.close_dock_menu(runtime);
+                // Capture focus now, before the click can change it: the release decides from the
+                // press-time focus so a dock click cannot first focus the app and then treat it
+                // as already focused (which would never minimise).
+                self.dock_press_focus = slot.and_then(|n| {
+                    let entry = self.dock_entries.get(n.wrapping_sub(1))?;
+                    let snapshot = self.shell.snapshot();
+                    let focus = snapshot
+                        .windows
+                        .iter()
+                        .find(|w| {
+                            !w.skip_taskbar
+                                && w.focused
+                                && w.app_id.as_str() == entry.app_id.as_str()
+                        })
+                        .map(|w| w.reference);
+                    Some((n, focus))
+                });
                 let pinned_count = self.dock_entries.iter().take_while(|e| e.pinned).count();
                 self.dock_drag = slot
                     .filter(|n| event.action.button == 1 && *n >= 1 && *n <= pinned_count)
@@ -1423,7 +1531,7 @@ impl ShellLoop {
                     ));
                 }
             }
-            dock::click_request(&entry.app_id, windows)
+            dock::click_request(&entry.app_id, windows, focus_before)
         };
         self.submit(request);
         Ok(())
@@ -2165,6 +2273,7 @@ mod dock_layout_key_tests {
             catalog: Some(3),
             output: (0, 0, 1920, 1080, 100),
             autohide: (0, false),
+            status: 0,
         }
     }
 
@@ -2217,6 +2326,13 @@ mod dock_layout_key_tests {
             base,
             DockLayoutKey {
                 autohide: (1, false),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                status: 30.0_f32.to_bits(),
                 ..base
             }
         );

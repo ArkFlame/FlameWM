@@ -102,6 +102,7 @@ pub(crate) use panel::pager_active_fill;
 pub(crate) use panel::project_panel;
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
+pub use panel::{dock_status_width, project_dock_status, DockStatusCache};
 pub use panel::{
     brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
     project_battery_menu, project_battery_tray, project_brightness_row, project_power_profile_row,

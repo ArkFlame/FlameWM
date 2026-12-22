@@ -1504,12 +1504,29 @@ pub(crate) fn apply_tray_state(
     document.visible("tray-pause-icon", state.pause_icon)?;
     document.visible("tray-assistant", state.assistant)?;
     project_tray_button(document, "tray-assistant", state.assistant)?;
-    document.visible("tray-volume", state.volume)?;
+    // The status items are shared with the dock's status strip (taskbar disabled); one helper
+    // owns their visibility and glyphs so the two surfaces cannot drift.
+    apply_status_tray(document, state)?;
     project_tray_button(document, "tray-volume", state.volume)?;
+    project_tray_button(document, "tray-network", state.network)?;
+    project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
+    document.visible("tray-notifications", state.notifications)?;
+    project_tray_button(document, "tray-notifications", state.notifications)?;
+    document.visible("show-desktop", state.desktop)?;
+    Ok(())
+}
+
+/// Status-item nodes shared by the panel tray and the dock status strip. Writes visibility,
+/// the Wi-Fi glyph raster and the battery glyph; the caller owns the button geometry because a
+/// vertical dock sizes the same items differently from a horizontal panel.
+pub(crate) fn apply_status_tray(
+    document: &mut impl UiDocumentAccess,
+    state: &TrayState,
+) -> Result<(), String> {
+    document.visible("tray-volume", state.volume)?;
     document.visible("tray-volume-icon", !state.muted)?;
     document.visible("tray-volume-muted-icon", state.muted)?;
     document.visible("tray-network", state.network)?;
-    project_tray_button(document, "tray-network", state.network)?;
     apply_wifi_tray_image(
         document,
         state.wifi_icon,
@@ -1517,12 +1534,8 @@ pub(crate) fn apply_tray_state(
         state.device_scale_bits,
     )?;
     document.visible("tray-bluetooth", state.bluetooth)?;
-    project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
-    document.visible("tray-notifications", state.notifications)?;
-    project_tray_button(document, "tray-notifications", state.notifications)?;
     apply_battery_tray(document, state.battery)?;
     document.visible("clock-button", state.clock)?;
-    document.visible("show-desktop", state.desktop)?;
     Ok(())
 }
 
@@ -1560,6 +1573,118 @@ pub(crate) fn project_status_tray_with_device_scale(
         document,
         &tray_state(system, items, usage_fits, device_scale_bits),
     )
+}
+
+/// Retained key for the dock status strip: the tray values plus the strip rect and edge
+/// orientation. Geometry is part of the key because a rebuild must rewrite positions even when
+/// the values did not change. Private: the shell binary holds it through [`DockStatusCache`].
+pub(crate) type DockStatusRetained = (TrayState, (f32, f32, f32, f32), bool);
+
+/// Opaque retained state for the dock status strip. The key type carries a private [`TrayState`],
+/// so consumers outside this module hold the wrapper and only pass it back to
+/// [`project_dock_status`].
+#[derive(Default)]
+pub struct DockStatusCache {
+    key: Option<DockStatusRetained>,
+}
+
+impl DockStatusCache {
+    /// Drops the retained state, so the next projection rewrites every status node.
+    pub fn clear(&mut self) {
+        self.key = None;
+    }
+}
+
+/// Width (CSS px) the dock status strip needs for `items`: four 30 px status buttons plus the
+/// 74 px clock, each only while the same rules that gate the taskbar tray show it. Zero means
+/// no item is visible, so the dock lays out without a strip. Unscaled CSS px: the dock lays out in
+/// its own px, not in the taskbar's bar-height factor.
+#[must_use]
+pub fn dock_status_width(
+    system: &flamewm_api::system::SystemSnapshot,
+    items: TaskbarItems,
+) -> f32 {
+    let state = tray_state(system, items, None, 0);
+    let mut width = 0.0;
+    for shown in [
+        state.volume,
+        state.network,
+        state.bluetooth,
+        state.battery.tray,
+    ] {
+        if shown {
+            width += TRAY_BUTTON_WIDTH;
+        }
+    }
+    if state.clock {
+        width += CLOCK_WIDTH;
+    }
+    width
+}
+
+/// Projects the shared status items into the dock document at `status` (CSS px), laid out in
+/// writing order: volume, network, Bluetooth, battery, clock. Reuses [`apply_status_tray`] for
+/// visibility and glyphs, and [`crate::dock::status_item_rects`] for geometry. Returns whether
+/// anything was written; `cache` suppresses the whole pass while values and geometry match.
+pub fn project_dock_status(
+    document: &mut impl UiDocumentAccess,
+    system: &flamewm_api::system::SystemSnapshot,
+    items: TaskbarItems,
+    device_scale_bits: u32,
+    status: (f32, f32, f32, f32),
+    vertical: bool,
+    cache: &mut DockStatusCache,
+) -> Result<bool, String> {
+    let state = tray_state(system, items, None, device_scale_bits);
+    let key = (state, status, vertical);
+    if cache.key.as_ref() == Some(&key) {
+        return Ok(false);
+    }
+    // A failed write must not leave a key that claims the document matches the new state.
+    cache.key = None;
+    apply_status_tray(document, &state)?;
+    let extents = [
+        if state.volume { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.network { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.bluetooth { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.battery.tray { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.clock { CLOCK_WIDTH } else { 0.0 },
+    ];
+    let rects = crate::dock::status_item_rects(
+        crate::dock::Rect {
+            x: status.0,
+            y: status.1,
+            w: status.2,
+            h: status.3,
+        },
+        extents,
+        vertical,
+    );
+    for (id, rect) in [
+        "tray-volume",
+        "tray-network",
+        "tray-bluetooth",
+        "tray-battery",
+        "clock-button",
+    ]
+    .into_iter()
+    .zip(rects)
+    {
+        if let Some(rect) = rect {
+            document.position(id, rect.x, rect.y)?;
+            document.size(id, rect.w, rect.h)?;
+        }
+    }
+    if state.clock {
+        document.font_size("clock-time", CLOCK_TIME_FONT)?;
+        document.font_size("clock-date", CLOCK_DATE_FONT)?;
+        // The clock text and date visibility are project-time values, not tray-state values;
+        // applying them here means the first status projection is complete without waiting for
+        // the next clock tick. Later ticks reuse the shared clock timer.
+        project_clock(document)?;
+    }
+    cache.key = Some(key);
+    Ok(true)
 }
 
 /// Tray battery glyph node ids in `BATTERY_GLYPHS` order: `(plain, charging)`.

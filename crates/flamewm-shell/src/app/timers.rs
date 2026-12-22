@@ -510,8 +510,24 @@ impl ShellLoop {
                     // the first panel. Later panels reuse that answer: a changed time is written
                     // to them too (the cache would otherwise skip them), and an unchanged time
                     // repaints nothing.
+                    // The dock carries the same clock while the taskbar (and its panels) is off;
+                    // one shared cadence updates whichever surface shows it. No extra timer.
+                    let taskbar_on =
+                        self.settings_cache.as_ref().is_none_or(taskbar_enabled);
+                    let dock_clock = !taskbar_on
+                        && flamewm_shell::dock::dock_enabled(self.settings_cache.as_ref())
+                        && crate::entry::settings_projection::taskbar_items(
+                            self.settings_cache.as_ref(),
+                        )
+                        .clock;
+                    let dock_handle = if dock_clock { self.dock_surface } else { None };
                     let mut time_changed: Option<bool> = None;
-                    for handle in self.surfaces.panel_handles() {
+                    for handle in self
+                        .surfaces
+                        .panel_handles()
+                        .filter(|_| taskbar_on)
+                        .chain(dock_handle)
+                    {
                         let changed =
                             runtime.with_document(handle, |document| -> Result<bool, String> {
                                 if write_date {
@@ -656,12 +672,14 @@ impl ShellLoop {
     /// `None`, so it costs neither wakeups nor panel repaints.
     pub(super) fn rearm_clock(&mut self, now: Instant, now_epoch_ms: u64) {
         let display = self.clock_display_cached();
-        // A disabled taskbar hides every panel surface (`apply_taskbar_enabled`), so no clock
-        // deadline or panel repaint is armed while the panel is hidden. `taskbar.enabled` is a
-        // settings key, so re-enabling bumps `settings_revision` and re-arms on the next tick.
+        // A disabled taskbar hides every panel surface (`apply_taskbar_enabled`), so the dock
+        // carries the clock instead. `taskbar.enabled` and `dock.enabled` are settings keys, so
+        // toggling either bumps `settings_revision` and re-arms on the next tick.
         let taskbar_on = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
-        let shown = taskbar_on
-            && crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).clock;
+        let items = crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
+        let dock_on =
+            !taskbar_on && flamewm_shell::dock::dock_enabled(self.settings_cache.as_ref());
+        let shown = (taskbar_on || dock_on) && items.clock;
         // Anchor the monotonic deadline on the tick-entry sample pair: `now` was taken
         // after `now_epoch_ms`, so the deadline never lands before the boundary the
         // same tick's projection displays. A hidden clock still re-arms to `None`:

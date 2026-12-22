@@ -201,6 +201,10 @@ pub(crate) struct ShellLoop {
     pub(crate) dock_trash_full: bool,
     /// Pending launch hop: the dock slot index and its bounce state.
     pub(crate) dock_bounce: Option<(usize, flamewm_shell_core::dock::LaunchBounce)>,
+    /// Focus captured when a dock slot was pressed: `(slot, focused window before the click)`.
+    /// The release decides minimise/restore from this, so a dock click cannot first focus the app
+    /// and then see it as focused (and so a multi-window app minimises the exact pressed window).
+    pub(crate) dock_press_focus: Option<(usize, Option<flamewm_api::WindowRef>)>,
     pub(crate) dock_catalog: Option<Vec<dock::CatalogEntry>>,
     pub(crate) dock_drag: Option<dock::DockDrag>,
     pub(crate) dock_menu: Option<flamewm_ui_x11::SurfaceHandle>,
@@ -387,6 +391,7 @@ impl ShellLoop {
             dock_settings_key: None,
             dock_trash_full: false,
             dock_bounce: None,
+            dock_press_focus: None,
             dock_catalog: None,
             dock_drag: None,
             dock_menu: None,

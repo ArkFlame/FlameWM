@@ -232,31 +232,53 @@ pub fn trash_files_dir() -> std::path::PathBuf {
     trash_data_home().join("Trash/files")
 }
 
-/// Click on an app slot: restore a minimised window, focus a running one, or
-/// launch an app with no window. Uses the most recent focused window first.
+/// Click on an app slot. The window that held focus when the dock press arrived is minimised; a
+/// minimised window is restored; a visible one is activated; an app with no window is launched.
+///
+/// `focus_before` is the press-time focus. The release must not decide from the focus it finds
+/// now, because the press may already have changed it. Without press-time focus on this app a
+/// click never minimises, so only a press that found the window focused can minimise it.
 #[must_use]
-pub fn click_request(app_id: &str, windows: &[WindowSnapshot]) -> ControlRequest {
-    // One pass: take the focused match immediately, else remember the first candidate. The old
-    // two-pass form re-scanned every window when no focused window matched.
+pub fn click_request(
+    app_id: &str,
+    windows: &[WindowSnapshot],
+    focus_before: Option<flamewm_api::WindowRef>,
+) -> ControlRequest {
+    let mut focused = None;
+    let mut minimized = None;
     let mut fallback = None;
     for window in windows
         .iter()
         .filter(|w| !w.skip_taskbar && w.app_id.as_str() == app_id)
     {
-        if window.focused {
-            return activate_or_restore(window);
+        if focus_before == Some(window.reference) {
+            return minimize_or_restore(window);
+        }
+        if focused.is_none() && window.focused {
+            focused = Some(window);
+        }
+        if minimized.is_none() && window.state == WindowState::Minimized {
+            minimized = Some(window);
         }
         if fallback.is_none() {
             fallback = Some(window);
         }
     }
-    fallback.map_or_else(
+    focused.or(minimized).or(fallback).map_or_else(
         || ControlRequest::LaunchApplication {
             app: flamewm_api::DesktopAppId::new(app_id),
             options: ApplicationLaunchOptions::default(),
         },
         activate_or_restore,
     )
+}
+
+fn minimize_or_restore(window: &WindowSnapshot) -> ControlRequest {
+    if window.state == WindowState::Minimized {
+        ControlRequest::RestoreWindow(window.reference)
+    } else {
+        ControlRequest::MinimizeWindow(window.reference)
+    }
 }
 
 fn activate_or_restore(window: &WindowSnapshot) -> ControlRequest {
@@ -303,6 +325,9 @@ pub struct DockFrame {
     pub labels: Vec<Rect>,
     /// Group and trash separators, in slot order; at most two.
     pub separators: Vec<Rect>,
+    /// Status strip (volume, network, Bluetooth, battery, clock) appended after the slots when
+    /// the taskbar is disabled; `None` when the taskbar owns the status tray.
+    pub status: Option<Rect>,
     pub edge: Edge,
 }
 
@@ -316,11 +341,52 @@ pub fn dock_frame(
     icon: f32,
     edge: Edge,
 ) -> DockFrame {
+    dock_frame_with_status(
+        running,
+        separator_after,
+        trash_separator_after,
+        icon,
+        edge,
+        0.0,
+    )
+}
+
+/// [`dock_frame`] with a status strip of `status_width` CSS px appended after the slots. The dock
+/// uses this when the taskbar is disabled, so the same status items keep a home; a zero width
+/// lays out the app-only bar.
+#[must_use]
+pub fn dock_frame_with_status(
+    running: &[bool],
+    separator_after: Option<usize>,
+    trash_separator_after: Option<usize>,
+    icon: f32,
+    edge: Edge,
+    status_width: f32,
+) -> DockFrame {
+    let status_width = status_width.max(0.0);
     let count = running.len().min(MAX_SLOTS);
     let slot = icon + 2.0 * GAP;
     let vertical = edge.is_vertical();
-    let main = count as f32 * slot + 2.0 * PAD;
+    let main = count as f32 * slot + 2.0 * PAD + status_width;
     let cross = slot + 2.0 * PAD;
+    let status = (status_width > 0.0).then(|| {
+        let along = PAD + count as f32 * slot;
+        if vertical {
+            Rect {
+                x: 0.0,
+                y: along,
+                w: cross,
+                h: status_width,
+            }
+        } else {
+            Rect {
+                x: along,
+                y: 0.0,
+                w: status_width,
+                h: cross,
+            }
+        }
+    });
     let (width, height, bar) = if vertical {
         (
             cross,
@@ -450,8 +516,40 @@ pub fn dock_frame(
         dots,
         labels,
         separators,
+        status,
         edge,
     }
+}
+
+/// Rectangles of up to five status items inside `status`, in writing order: volume, network,
+/// Bluetooth, battery, clock. `extents` are the item lengths along the bar (CSS px); zero hides
+/// the item. The items span the bar's full cross axis, so a status button is as easy to hit as a
+/// dock slot. Pure so the layout is testable without a document.
+#[must_use]
+pub fn status_item_rects(status: Rect, extents: [f32; 5], vertical: bool) -> [Option<Rect>; 5] {
+    let mut along = 0.0;
+    extents.map(|extent| {
+        if extent <= 0.0 {
+            return None;
+        }
+        let rect = if vertical {
+            Rect {
+                x: status.x,
+                y: status.y + along,
+                w: status.w,
+                h: extent,
+            }
+        } else {
+            Rect {
+                x: status.x + along,
+                y: status.y,
+                w: extent,
+                h: status.h,
+            }
+        };
+        along += extent;
+        Some(rect)
+    })
 }
 
 /// Device-px placement of a dock surface on `output` (device px). `inset` is
@@ -640,6 +738,20 @@ pub fn project_dock(
             None => document.visible(id, false)?,
         }
     }
+    // The status items are projected separately when the dock bar has a status strip. Without
+    // one (the taskbar owns them) the dock document must not keep a stale status from before a
+    // taskbar toggle.
+    if frame.status.is_none() {
+        for id in [
+            "tray-volume",
+            "tray-network",
+            "tray-bluetooth",
+            "tray-battery",
+            "clock-button",
+        ] {
+            document.visible(id, false)?;
+        }
+    }
     Ok(())
 }
 
@@ -683,6 +795,93 @@ pub fn reserve_thickness(reserve_space: bool, auto_hide: bool, bar_css: f32, sca
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_api::{DesktopAppId, OutputId, Rect, WindowRef, WorkspaceRef};
+
+    fn click_window(id: u64, app: &str, state: WindowState, focused: bool) -> WindowSnapshot {
+        WindowSnapshot {
+            reference: WindowRef::new(id, 1),
+            title: String::new(),
+            app_id: DesktopAppId::new(app),
+            outer_geometry: Rect::new(0, 0, 10, 10),
+            restore_geometry: Rect::new(0, 0, 10, 10),
+            state,
+            sticky: false,
+            focused,
+            workspace: WorkspaceRef::new(0, 1),
+            output: OutputId::new("A"),
+            state_generation: 1,
+            unresponsive: false,
+            skip_taskbar: false,
+            attention: false,
+        }
+    }
+
+    #[test]
+    fn dock_click_minimizes_the_focused_window_then_restores_it() {
+        let focused = click_window(1, "app", WindowState::Normal, true);
+        let windows = [focused.clone()];
+        let request = click_request("app", &windows, Some(focused.reference));
+        let expected = ControlRequest::MinimizeWindow(WindowRef::new(1, 1));
+        assert_eq!(request, expected);
+        // Second click: the window is minimised, so nothing held focus at press.
+        let mut minimized = focused;
+        minimized.state = WindowState::Minimized;
+        minimized.focused = false;
+        let request = click_request("app", &[minimized], None);
+        let expected = ControlRequest::RestoreWindow(WindowRef::new(1, 1));
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn dock_click_minimizes_the_press_time_window_of_a_multi_window_app() {
+        // The press focused window 2; by release the shell reports window 1 focused.
+        let windows = [
+            click_window(1, "app", WindowState::Normal, true),
+            click_window(2, "app", WindowState::Normal, false),
+        ];
+        let request = click_request("app", &windows, Some(WindowRef::new(2, 1)));
+        let expected = ControlRequest::MinimizeWindow(WindowRef::new(2, 1));
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn dock_click_without_press_focus_never_minimizes_a_focused_window() {
+        // Focus that appeared between press and release is not a minimise request.
+        let windows = [click_window(1, "app", WindowState::Normal, true)];
+        let request = click_request("app", &windows, None);
+        let expected = ControlRequest::ActivateWindow(WindowRef::new(1, 1));
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn dock_click_restores_a_minimized_window_before_activating_a_visible_one() {
+        let windows = [
+            click_window(1, "app", WindowState::Normal, false),
+            click_window(2, "app", WindowState::Minimized, false),
+        ];
+        let request = click_request("app", &windows, None);
+        let expected = ControlRequest::RestoreWindow(WindowRef::new(2, 1));
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn dock_click_activates_an_unfocused_visible_window() {
+        let windows = [click_window(1, "app", WindowState::Normal, false)];
+        let request = click_request("app", &windows, None);
+        let expected = ControlRequest::ActivateWindow(WindowRef::new(1, 1));
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn dock_click_launches_when_no_window_matches() {
+        let windows = [click_window(1, "other", WindowState::Normal, true)];
+        let request = click_request("app", &windows, Some(WindowRef::new(1, 1)));
+        let expected = ControlRequest::LaunchApplication {
+            app: DesktopAppId::new("app"),
+            options: ApplicationLaunchOptions::default(),
+        };
+        assert_eq!(request, expected);
+    }
 
     #[test]
     fn dock_defaults_are_32_px_without_auto_hide_and_rounded() {
@@ -949,6 +1148,79 @@ mod tests {
             reveal_rect((100, 8, 500, 90), output, Edge::Top, 1.0),
             (100, 0, 500, 3)
         );
+    }
+}
+
+#[cfg(test)]
+mod status_layout_tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn status_strip_extends_the_bar_after_the_slots() {
+        let app_only = dock_frame(&[true], None, None, 32.0, Edge::Bottom);
+        let with_status = dock_frame_with_status(&[true], None, None, 32.0, Edge::Bottom, 100.0);
+        assert_eq!(app_only.status, None);
+        assert_eq!(with_status.status, Some(rect(44.0, 0.0, 100.0, 50.0)));
+        assert_eq!(with_status.width, app_only.width + 100.0);
+        assert_eq!(with_status.height, app_only.height);
+        assert_eq!(with_status.bar.w, with_status.width);
+    }
+
+    #[test]
+    fn a_vertical_status_strip_grows_the_bar_downward() {
+        let frame = dock_frame_with_status(&[true], None, None, 32.0, Edge::Left, 100.0);
+        assert_eq!(frame.width, 50.0);
+        assert_eq!(frame.height, 150.0);
+        assert_eq!(frame.status, Some(rect(0.0, 44.0, 50.0, 100.0)));
+    }
+
+    #[test]
+    fn a_zero_width_strip_keeps_the_app_only_frame() {
+        let plain = dock_frame(&[true, false], Some(0), None, 32.0, Edge::Right);
+        let zero = dock_frame_with_status(&[true, false], Some(0), None, 32.0, Edge::Right, 0.0);
+        assert_eq!(plain, zero);
+        assert_eq!(zero.status, None);
+    }
+
+    #[test]
+    fn status_items_stack_in_writing_order_without_gaps() {
+        let status = rect(10.0, 2.0, 100.0, 40.0);
+        let rects = status_item_rects(status, [30.0, 0.0, 30.0, 0.0, 40.0], false);
+        assert_eq!(rects[0], Some(rect(10.0, 2.0, 30.0, 40.0)));
+        assert_eq!(rects[1], None);
+        assert_eq!(rects[2], Some(rect(40.0, 2.0, 30.0, 40.0)));
+        assert_eq!(rects[3], None);
+        assert_eq!(rects[4], Some(rect(70.0, 2.0, 40.0, 40.0)));
+    }
+
+    #[test]
+    fn a_vertical_status_strip_stacks_items_down_the_bar() {
+        let status = rect(0.0, 10.0, 40.0, 100.0);
+        let rects = status_item_rects(status, [30.0, 0.0, 30.0, 0.0, 40.0], true);
+        assert_eq!(rects[0], Some(rect(0.0, 10.0, 40.0, 30.0)));
+        assert_eq!(rects[1], None);
+        assert_eq!(rects[2], Some(rect(0.0, 40.0, 40.0, 30.0)));
+        assert_eq!(rects[3], None);
+        assert_eq!(rects[4], Some(rect(0.0, 70.0, 40.0, 40.0)));
+    }
+
+    #[test]
+    fn no_enabled_status_item_leaves_the_dock_without_a_strip() {
+        let items = crate::projection::TaskbarItems {
+            volume: false,
+            network: false,
+            bluetooth: false,
+            battery: false,
+            clock: false,
+            ..crate::projection::TaskbarItems::default()
+        };
+        let system = flamewm_api::system::SystemSnapshot::default();
+        let width = crate::projection::dock_status_width(&system, items);
+        assert_eq!(width, 0.0);
     }
 }
 

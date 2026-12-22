@@ -350,6 +350,10 @@ input { cursor:text; }
 .dock-icon { position:absolute; left:0px; top:0px; width:0px; height:0px; }
 .dock-dot { position:absolute; left:0px; top:0px; width:0px; height:0px; border-radius:2px; background:var(--accent); }
 .dock-separator { position:absolute; left:0px; top:0px; width:0px; height:0px; background:var(--rim); }
+/* Status strip (taskbar disabled): positions and sizes are written by the shell, reusing the
+   panel tray's nodes, glyph rules and popups. */
+.dock-status-item { position:absolute; left:0px; top:0px; box-sizing:border-box; padding:0px; border:0px; background:transparent; }
+.dock-status-item .clock-time, .dock-status-item .clock-date { width:100%; }
 
 .dock-menu { position:absolute; left:0px; top:0px; width:100%; height:100%; box-sizing:border-box; padding:var(--sp-2); display:flex; flex-direction:column; background:transparent; border:1px solid var(--rim); border-radius:var(--radius-md); }
 .dock-menu-item { box-sizing:border-box; width:100%; height:28px; padding:0px 10px; display:flex; align-items:center; background:transparent; border:0px; border-radius:var(--radius-sm); color:var(--text); cursor:default; }
