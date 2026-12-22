@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Screenshot FlameWM inside a private Xvfb with a throwaway HOME and D-Bus session.
+# Usage: scripts/shot-nested OUT.png [BINARY [ARGS...]]
+# Starts the WM, the desktop and the shell, then BINARY if given. Build first.
+set -u
+[[ $# -ge 1 ]] || { sed -n '2,4p' "$0" >&2; exit 2; }
+out=$(realpath -m "$1"); shift
+bin=${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target}/debug
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/home" "$tmp/run"
+chmod 700 "$tmp/run"
+env -i PATH="$bin:/usr/bin:/bin" HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run" LANG=C.UTF-8 \
+    SIZE="${SHOT_SIZE:-1280x800}" SETTLE="${SHOT_SETTLE:-6}" OUT="$out" LOG="${out%.png}.log" \
+    timeout 90 dbus-run-session -- bash -c '
+    exec 3>"$HOME/../display"
+    Xvfb -displayfd 3 -screen 0 "${SIZE}x24" -nolisten tcp 2>/dev/null &
+    xvfb=$!
+    timeout 20 tail -c +1 -f "$HOME/../display" | head -n1 >"$HOME/../number"
+    export DISPLAY=":$(cat "$HOME/../number")"
+    : >"$LOG"
+    pids=()
+    for component in flamewm flamewm-desktop flamewm-shell; do
+        "$component" >>"$LOG" 2>&1 & pids+=($!)
+        sleep 1
+    done
+    if (($#)); then "$@" >>"$LOG" 2>&1 & pids+=($!); fi
+    sleep "$SETTLE"
+    import -window root "$OUT"
+    kill "${pids[@]}" "$xvfb" 2>/dev/null
+    wait 2>/dev/null
+' shot "$@"
