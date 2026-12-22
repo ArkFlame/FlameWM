@@ -28,7 +28,8 @@ class Pass25DesktopCoreRecoveryTests(unittest.TestCase):
     def test_build_deb_preflights_source_manifest_before_gate_and_cargo(self):
         script = (ROOT / 'scripts/build-deb').read_text()
         preflight = script.index('scripts/package-source-archive --check "$ROOT" packaging/source-manifest.txt')
-        self.assertLess(script.index('rm -rf "${DEB_LANE_ARTIFACTS[@]}"'), preflight)
+        # Anchor on the startup cleanup: the EXIT trap body also contains an rm -rf of the same array.
+        self.assertLess(script.index('rm -rf "${DEB_LANE_ARTIFACTS[@]}"\nmkdir -p "$DIST"'), preflight)
         self.assertLess(preflight, script.index('tools/ensure_desktop_conversion_cargo.py'))
         self.assertLess(preflight, script.index('cargo build --release --workspace'))
 

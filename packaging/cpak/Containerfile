@@ -17,19 +17,25 @@ RUN ./scripts/package --stage /payload \
 FROM docker.io/library/archlinux:base
 RUN pacman -Syu --noconfirm --needed \
       bash coreutils dbus fontconfig ttf-dejavu libdrm libglvnd libinput libpulse libx11 libxcomposite \
-      libxcursor libxext libxft libxi libxkbcommon libxrender mesa python seatd systemd-libs \
+      libxcursor libxext libxft libxi libxkbcommon libxrender mesa pam pambase python seatd systemd-libs wayland \
     && pacman -Scc --noconfirm
 COPY --from=build /payload/ /
-# Missing-library gate on the shipped binaries, mirroring the ldd check in .github/workflows/arch.yml.
+# Missing-library gate, mirroring the ldd check in .github/workflows/arch.yml: every ELF file under
+# /usr/bin and /usr/lib/flamewm must resolve its shared libraries, and the two named binaries must exist.
 RUN set -eu; \
-    for binary in /usr/bin/flamefetch /usr/bin/flamewm-terminal; do \
-      test -x "$binary"; \
-      if ldd "$binary" | grep -q 'not found'; then \
+    test -x /usr/bin/flamefetch; \
+    test -x /usr/bin/flamewm-terminal; \
+    elf="$(printf '\177ELF')"; \
+    failed=0; \
+    for binary in $(find /usr/bin /usr/lib/flamewm -type f 2>/dev/null); do \
+      [ "$(head -c 4 "$binary")" = "$elf" ] || continue; \
+      if ldd "$binary" 2>/dev/null | grep -q 'not found'; then \
         ldd "$binary" >&2; \
         echo "FLAMEWM-CPAK-ERROR: unresolved shared libraries in $binary" >&2; \
-        exit 1; \
+        failed=1; \
       fi; \
-    done
+    done; \
+    exit "$failed"
 LABEL org.opencontainers.image.title="FlameWM Terminal" \
       org.opencontainers.image.source="https://github.com/ArkFlame/FlameWM" \
       org.opencontainers.image.licenses="LGPL-2.0-only AND MIT AND LGPL-3.0-or-later AND GPL-3.0-only"
