@@ -1087,22 +1087,31 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         Ok(managed) => match self.chooser_target {
                             // The first write lands before the mode write, so a failed
                             // mode write is still a partial apply that must resync the UI.
-                            ChooserTarget::Wallpaper => self
-                                .client
-                                .set_wallpaper(managed)
-                                .map_err(control_error)
-                                .and_then(|()| {
-                                    wallpaper_changed = true;
-                                    self.apply_text("wallpaperMode", "custom".to_owned())
-                                }),
+                            ChooserTarget::Wallpaper => {
+                                let previous = self.text_setting("wallpaper").unwrap_or_default();
+                                self.client
+                                    .set_wallpaper(managed.clone())
+                                    .map_err(control_error)
+                                    .and_then(|()| {
+                                        wallpaper_changed = true;
+                                        self.apply_text("wallpaperMode", "custom".to_owned())
+                                    })
+                                    .and_then(|()| {
+                                        self.release_managed_copy("wallpaper", &previous, &managed)
+                                    })
+                            }
                             ChooserTarget::LockBackground => self
-                                .apply_text("lockBackgroundImage", managed)
+                                .replace_managed_copy("lockBackgroundImage", managed)
                                 .and_then(|()| {
                                     wallpaper_changed = true;
                                     self.apply_text("lockBackgroundMode", "custom".to_owned())
                                 }),
-                            ChooserTarget::Avatar => self.apply_text("avatarImage", managed),
-                            ChooserTarget::StartIcon => self.replace_start_icon(managed),
+                            ChooserTarget::Avatar => {
+                                self.replace_managed_copy("avatarImage", managed)
+                            }
+                            ChooserTarget::StartIcon => {
+                                self.replace_managed_copy("customStartIcon", managed)
+                            }
                         },
                         Err(error) => Err(error),
                     };
@@ -1893,9 +1902,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             SettingsAction::StartIconChoose => self.start_file_chooser(ChooserTarget::StartIcon)?,
             SettingsAction::StartIconClear => {
-                let previous = self.text_setting("customStartIcon")?;
-                self.apply_text("customStartIcon", String::new())?;
-                remove_managed_media(&previous)?;
+                self.replace_managed_copy("customStartIcon", String::new())?;
             }
             SettingsAction::ThemePickerOpen(kind) => self.theme_picker = Some(kind),
             SettingsAction::ThemePickerClose => self.theme_picker = None,
@@ -1934,7 +1941,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.start_file_chooser(ChooserTarget::Avatar)?;
             }
             SettingsAction::AvatarClear => {
-                self.apply_text("avatarImage", String::new())?;
+                self.replace_managed_copy("avatarImage", String::new())?;
             }
             SettingsAction::LockPreview => {
                 self.start_session_preview_async(SessionAction::LockPreview)?;

@@ -223,14 +223,40 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
-    /// Points `customStartIcon` at `managed` and deletes the previous managed copy when it differs.
-    pub(crate) fn replace_start_icon(&mut self, managed: String) -> Result<(), String> {
-        let previous = self.text_setting("customStartIcon")?;
-        self.apply_text("customStartIcon", managed.clone())?;
-        if previous != managed {
-            remove_managed_media(&previous)?;
+    /// Points the text setting `key` at `managed` (empty clears it), then deletes the previous managed
+    /// copy once nothing else names it.
+    pub(crate) fn replace_managed_copy(
+        &mut self,
+        key: &str,
+        managed: String,
+    ) -> Result<(), String> {
+        let previous = self.text_setting(key).unwrap_or_default();
+        self.apply_text(key, managed.clone())?;
+        self.release_managed_copy(key, &previous, &managed)
+    }
+
+    /// Deletes the managed copy `previous` after `key` moved from it to `current`. Imports are
+    /// content-addressed, so one file can back several settings: it stays while any other stored
+    /// text value names it. Unmanaged and empty paths are left alone by `remove_managed_media`.
+    pub(crate) fn release_managed_copy(
+        &self,
+        key: &str,
+        previous: &str,
+        current: &str,
+    ) -> Result<(), String> {
+        if previous == current || previous.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let referenced_elsewhere = self.client.settings().is_some_and(|snapshot| {
+            snapshot.values.iter().any(|(other, value)| {
+                other.as_str() != key
+                    && matches!(value, SettingValue::Text(text) if text == previous)
+            })
+        });
+        if referenced_elsewhere {
+            return Ok(());
+        }
+        remove_managed_media(previous)
     }
 
     pub(crate) fn apply_text(&mut self, key: &str, value: String) -> Result<(), String> {

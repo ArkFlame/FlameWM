@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Deletes the managed copy behind a cleared Start icon. Empty, unmanaged and
+/// Deletes a managed media copy no longer referenced by settings. Empty, unmanaged and
 /// already-missing paths are left alone; the store never deletes foreign files.
 pub(crate) fn remove_managed_media(path: &str) -> Result<(), String> {
     if path.is_empty() {
@@ -17,7 +17,7 @@ pub(crate) fn remove_managed_media(path: &str) -> Result<(), String> {
     }
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("remove start icon copy: {error}"))
+            Err(format!("remove managed media copy: {error}"))
         }
         _ => Ok(()),
     }

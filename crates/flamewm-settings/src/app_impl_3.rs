@@ -478,16 +478,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
         let accent = self.accent()?;
-        let night_mode = self.text_setting("nightShiftMode").ok();
-        highlight_options(
-            document,
-            night_mode.as_deref(),
-            &[
-                ("manual", "night-shift-mode-manual"),
-                ("sunset", "night-shift-mode-sunset"),
-            ],
-            accent,
-        )?;
         let fullscreen = self.text_setting("fullscreenScaling").ok();
         highlight_options(
             document,
@@ -628,18 +618,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ],
             accent,
         )?;
-        let profile = self.text_setting("gameModeProfile").ok();
-        highlight_options(
-            document,
-            profile.as_deref(),
-            &[
-                ("off", "performance-profile-off"),
-                ("balanced", "performance-profile-balanced"),
-                ("aggressive", "performance-profile-aggressive"),
-                ("custom", "performance-profile-custom"),
-            ],
-            accent,
-        )?;
         Ok(())
     }
 
@@ -659,11 +637,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "gameModeQuotasEnabled",
                 "hard-cpu-quota-on",
                 "hard-cpu-quota-off",
-            ),
-            (
-                "fullscreenGameModeEnabled",
-                "fullscreen-game-mode-on",
-                "fullscreen-game-mode-off",
             ),
             (
                 "stickyNotesEnabled",
@@ -687,7 +660,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "a11y-reduced-motion-off",
             ),
             ("stickyKeys", "a11y-sticky-keys-on", "a11y-sticky-keys-off"),
-            ("slowKeys", "a11y-slow-keys-on", "a11y-slow-keys-off"),
             (
                 "shakeToLocate",
                 "a11y-shake-locate-on",
@@ -1026,10 +998,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let scheduled = self.bool_setting("nightShiftSchedule");
                 document.visible("blue-light-row", night_shift)?;
                 document.visible("night-shift-schedule-row", night_shift)?;
-                document.visible("night-shift-mode-row", night_shift && scheduled)?;
-                let manual = self.text_setting("nightShiftMode").ok().as_deref() != Some("sunset");
-                document.visible("night-shift-start-row", night_shift && scheduled && manual)?;
-                document.visible("night-shift-end-row", night_shift && scheduled && manual)?;
+                document.visible("night-shift-start-row", night_shift && scheduled)?;
+                document.visible("night-shift-end-row", night_shift && scheduled)?;
                 if let Some(value) = text("wallpaperFit") {
                     document.text("wallpaper-fit-value", wallpaper_fit_label(&value))?;
                 }

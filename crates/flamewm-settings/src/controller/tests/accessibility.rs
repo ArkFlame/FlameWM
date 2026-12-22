@@ -70,7 +70,6 @@ fn accessibility_toggles_write_booleans() {
         "highContrast",
         "reducedMotion",
         "stickyKeys",
-        "slowKeys",
         "shakeToLocate",
     ] {
         let (requests, mut transport) = recording_transport();
@@ -100,87 +99,19 @@ fn accessibility_toggles_write_booleans() {
 }
 
 #[test]
-fn text_scale_steps_write_integer_five_percent_steps_within_100_to_200() {
-    for (start, action, expected, label) in [
-        (100, "settings.text-scale.up", Some(105), "105%"),
-        (105, "settings.text-scale.down", Some(100), "100%"),
-        // A step already at the bound writes nothing (cd160aa45); the label stays correct.
-        (100, "settings.text-scale.down", None, "100%"),
-        (198, "settings.text-scale.up", Some(200), "200%"),
-    ] {
-        let (requests, mut transport) = recording_transport();
-        transport.responses.extend([
-            Ok(ControlResponse::Settings(accessibility_snapshot(
-                1,
-                "textScalePercent",
-                SettingValue::Integer(start),
-            ))),
-            Ok(ControlResponse::Settings(accessibility_snapshot(
-                2,
-                "textScalePercent",
-                SettingValue::Integer(expected.unwrap_or(start)),
-            ))),
-        ]);
-        let mut application = settings_application(transport);
-        let mut document = ProbeDocument::default();
-        application
-            .handle_action(&release(action), &mut document)
-            .expect("text scale step");
-        let written = written_values(&requests, "textScalePercent");
-        assert_eq!(
-            written,
-            expected
-                .map(SettingValue::Integer)
-                .into_iter()
-                .collect::<Vec<_>>(),
-            "{action} from {start}"
-        );
-        application.sync(&mut document).expect("sync label");
-        assert_eq!(document.texts["text-scale-value"], label, "{action} label");
-    }
-}
-
-#[test]
-fn night_light_schedule_selects_canonical_mode_and_hides_manual_times_for_sunset() {
-    for (initial, target) in [("manual", "sunset"), ("sunset", "manual")] {
-        let (requests, mut transport) = recording_transport();
-        let snapshot = |revision, mode: &str| {
-            let mut snapshot = accessibility_snapshot(
-                revision,
-                "nightShiftMode",
-                SettingValue::Text(mode.to_owned()),
-            );
-            snapshot
-                .values
-                .insert("nightShift".into(), SettingValue::Boolean(true));
-            snapshot
-                .values
-                .insert("nightShiftSchedule".into(), SettingValue::Boolean(true));
-            snapshot
-        };
-        transport.responses.extend([
-            Ok(ControlResponse::Settings(snapshot(1, initial))),
-            Ok(ControlResponse::Settings(snapshot(2, target))),
-        ]);
-        let mut application = settings_application(transport);
-        let mut document = ProbeDocument::default();
-        application
-            .handle_action(
-                &release(&format!("settings.night-shift.mode.{target}")),
-                &mut document,
-            )
-            .expect("select schedule");
-        application.sync(&mut document).expect("sync schedule");
-        assert_eq!(
-            written_values(&requests, "nightShiftMode"),
-            vec![SettingValue::Text(target.to_owned())]
-        );
-        assert!(document.visible["night-shift-mode-row"]);
-        assert_eq!(
-            document.visible["night-shift-start-row"],
-            target == "manual"
-        );
-        assert_eq!(document.visible["night-shift-end-row"], target == "manual");
-        assert!(document.highlighted[&format!("night-shift-mode-{target}")]);
-    }
+fn night_light_schedule_shows_fixed_times_whenever_the_schedule_is_on() {
+    let (_requests, mut transport) = recording_transport();
+    let mut snapshot = accessibility_snapshot(1, "nightShift", SettingValue::Boolean(true));
+    snapshot
+        .values
+        .insert("nightShiftSchedule".into(), SettingValue::Boolean(true));
+    transport
+        .responses
+        .push_back(Ok(ControlResponse::Settings(snapshot)));
+    let mut application = settings_application(transport);
+    let mut document = ProbeDocument::default();
+    application.sync(&mut document).expect("sync schedule");
+    assert!(document.visible["night-shift-start-row"]);
+    assert!(document.visible["night-shift-end-row"]);
+    assert!(!document.visible.contains_key("night-shift-mode-row"));
 }

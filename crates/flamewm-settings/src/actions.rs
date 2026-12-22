@@ -320,10 +320,9 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 85] = [
+pub(crate) const TOGGLE_KEYS: [&str; 83] = [
     "adaptivePriorityEnabled",
     "gameModeQuotasEnabled",
-    "fullscreenGameModeEnabled",
     "taskbar.enabled",
     "dock.enabled",
     "dock.reserveSpace",
@@ -337,7 +336,6 @@ pub(crate) const TOGGLE_KEYS: [&str; 85] = [
     "highContrast",
     "reducedMotion",
     "stickyKeys",
-    "slowKeys",
     "shakeToLocate",
     "reduceTransparency",
     "showContentWhileDragging",
@@ -770,14 +768,6 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             key: "lockClockFormat",
             value: "12h",
         }),
-        "settings.night-shift.mode.manual" => Ok(SettingsAction::TextSelect {
-            key: "nightShiftMode",
-            value: "manual",
-        }),
-        "settings.night-shift.mode.sunset" => Ok(SettingsAction::TextSelect {
-            key: "nightShiftMode",
-            value: "sunset",
-        }),
         "settings.fullscreen.scaling.stretch" => Ok(SettingsAction::TextSelect {
             key: "fullscreenScaling",
             value: "stretch",
@@ -887,22 +877,6 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.wallpaper.fit" => Ok(SettingsAction::TextCycle {
             key: "wallpaperFit",
             values: &WALLPAPER_FITS,
-        }),
-        "settings.performance.profile.off" => Ok(SettingsAction::TextSelect {
-            key: "gameModeProfile",
-            value: "off",
-        }),
-        "settings.performance.profile.balanced" => Ok(SettingsAction::TextSelect {
-            key: "gameModeProfile",
-            value: "balanced",
-        }),
-        "settings.performance.profile.aggressive" => Ok(SettingsAction::TextSelect {
-            key: "gameModeProfile",
-            value: "aggressive",
-        }),
-        "settings.performance.profile.custom" => Ok(SettingsAction::TextSelect {
-            key: "gameModeProfile",
-            value: "custom",
         }),
         "settings.screensaver.mode.ribbons" => Ok(SettingsAction::TextSelect {
             key: "screensaverMode",
