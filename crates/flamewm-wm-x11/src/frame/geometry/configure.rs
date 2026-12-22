@@ -189,10 +189,7 @@ pub fn can_place_near_pointer(
     is_transient: bool,
     hints: ClientSizeHints,
 ) -> bool {
-    !adopt
-        && uses_default_placement
-        && !is_transient
-        && !hints.position_specified
+    !adopt && uses_default_placement && !is_transient && !hints.position_specified
 }
 
 /// Move a remembered frame to the pointer's work area while retaining its

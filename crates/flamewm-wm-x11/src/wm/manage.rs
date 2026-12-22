@@ -568,7 +568,9 @@ impl<C: Connection> Wm<'_, C> {
         .map(|reply| RootPoint::new(i32::from(reply.root_x), i32::from(reply.root_y)));
         let pointer_work = pointer.map(|point| {
             self.output_for_point(point.x, point.y, Rect::new(point.x, point.y, 1, 1))
-                .map_or(placement_work, |output| RootRect::from_legacy(output.work_area))
+                .map_or(placement_work, |output| {
+                    RootRect::from_legacy(output.work_area)
+                })
         });
         let frame_rect = if let Some(position) = rule_position {
             // An explicit rule position is relative to the chosen output's work area origin,
