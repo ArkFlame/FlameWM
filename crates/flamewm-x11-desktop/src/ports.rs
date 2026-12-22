@@ -333,7 +333,7 @@ impl ApplicationPort for X11Desktop {
 impl SessionPort for X11Desktop {
     fn session_capabilities(&self) -> SessionCapabilities {
         SessionCapabilities {
-            lock: Path::new("/usr/bin/loginctl").exists(),
+            lock: lock_action_available(),
             logout: session_logout_supported(),
             suspend: flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Suspend)
                 .is_some(),

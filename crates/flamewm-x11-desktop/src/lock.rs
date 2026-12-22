@@ -355,6 +355,26 @@ pub(super) fn current_lock_program() -> LockProgram {
     resolve_lock_program(exe_dir.as_deref(), path_var.as_deref())
 }
 
+/// Whether the Lock action can run at all, for the session capabilities. A `flamewm-lock` client
+/// is enough on its own; otherwise the `loginctl` fallback must be on `PATH`. Gating on
+/// `/usr/bin/loginctl` alone hid Lock on hosts without that binary (sysvinit, runit, antiX) even
+/// though the client was installed and `start_lock_screen` would run it.
+#[must_use]
+pub fn lock_action_available() -> bool {
+    let path_var = std::env::var_os("PATH");
+    lock_action_available_with(&current_lock_program(), path_var.as_deref())
+}
+
+fn lock_action_available_with(program: &LockProgram, path_var: Option<&OsStr>) -> bool {
+    match program {
+        LockProgram::Screen(_) => true,
+        // `Command::new("loginctl")` resolves through `PATH`, so the probe does the same.
+        LockProgram::Loginctl => path_var.is_some_and(|path| {
+            std::env::split_paths(path).any(|dir| dir.join("loginctl").is_file())
+        }),
+    }
+}
+
 /// Argument vector for the preview lock: it takes no grabs and exits on any input.
 pub(super) const LOCK_PREVIEW_ARGS: &[&str] = &["--preview"];
 
@@ -602,6 +622,22 @@ mod lock_resolution_tests {
             resolve_lock_program(Some(&exe), None),
             LockProgram::Loginctl
         );
+    }
+
+    #[test]
+    fn lock_is_available_with_a_client_or_a_loginctl_on_path() {
+        let client_only = temp_dir("avail-client");
+        let with_loginctl = temp_dir("avail-loginctl");
+        std::fs::write(with_loginctl.join("loginctl"), b"#!/bin/sh\n").expect("write loginctl");
+        let bare_path = std::env::join_paths([&client_only]).expect("join");
+        let loginctl_path = std::env::join_paths([&client_only, &with_loginctl]).expect("join");
+        let client = LockProgram::Screen(client_only.join(LOCK_SCREEN_BINARY));
+
+        assert!(!lock_action_available_with(&LockProgram::Loginctl, Some(&bare_path)));
+        assert!(!lock_action_available_with(&LockProgram::Loginctl, None));
+        assert!(lock_action_available_with(&LockProgram::Loginctl, Some(&loginctl_path)));
+        assert!(lock_action_available_with(&client, Some(&bare_path)));
+        assert!(lock_action_available_with(&client, None));
     }
 }
 #[cfg(test)]
