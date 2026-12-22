@@ -1,0 +1,124 @@
+//! `idleDisplayOffMinutes` on X11: the X server turns the outputs off after that much idle time.
+//!
+//! Only the server's DPMS timeouts are written. The server runs the idle clock
+//! (`os/WaitFor.c`, `ScreenSaverTimeoutExpire`) and wakes on any input
+//! (`hw/xfree86/common/xf86Events.c`), so the WM keeps no timer and no poll. Standby and suspend
+//! stay at 0, which the server skips, so the outputs go straight to off after `minutes * 60`.
+//!
+//! The server's DPMS state is saved before the first write and put back when the feature turns
+//! off, and when the WM exits (see [`restore_on_exit`]).
+
+use std::error::Error;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use x11rb::connection::RequestConnection;
+use x11rb::protocol::dpms::ConnectionExt as _;
+
+/// Live `idleDisplayOffMinutes` (0 = off), published from the settings sync point.
+static DESIRED_MINUTES: AtomicU16 = AtomicU16::new(0);
+/// Minutes last applied. Equal to `DESIRED_MINUTES` when a turn has nothing to write.
+static APPLIED_MINUTES: AtomicU16 = AtomicU16::new(0);
+/// The server's DPMS state before this module first wrote to it; `None` while the feature is off.
+static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Saved {
+    enabled: bool,
+    standby: u16,
+    suspend: u16,
+    off: u16,
+}
+
+/// Publishes the live minutes. The next [`apply`] writes them to the server.
+pub(crate) fn set_live(minutes: u16) {
+    DESIRED_MINUTES.store(minutes, Ordering::Relaxed);
+}
+
+/// `(standby, suspend, off)` DPMS timeouts in seconds for `minutes`. Standby and suspend are
+/// zero, so the server skips them and the outputs turn off at the single `off` deadline.
+#[must_use]
+pub(crate) fn timeouts_for(minutes: u16) -> (u16, u16, u16) {
+    (0, 0, minutes.saturating_mul(60))
+}
+
+/// Writes the live minutes when they changed; two atomic loads and no X round trip otherwise.
+/// The value is recorded before the write, so a failing server is not retried on every turn; the
+/// next settings change retries it.
+pub(crate) fn apply(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
+    let desired = DESIRED_MINUTES.load(Ordering::Relaxed);
+    if desired == APPLIED_MINUTES.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    APPLIED_MINUTES.store(desired, Ordering::Relaxed);
+    if desired == 0 {
+        restore(conn)
+    } else {
+        write(conn, desired)
+    }
+}
+
+/// Puts back the server's DPMS state if this module changed it. Called when the WM exits.
+pub(crate) fn restore_on_exit(conn: &impl RequestConnection) {
+    APPLIED_MINUTES.store(0, Ordering::Relaxed);
+    if let Err(error) = restore(conn) {
+        eprintln!("flamewm: DPMS state not restored on exit: {error}");
+    }
+}
+
+fn write(conn: &impl RequestConnection, minutes: u16) -> Result<(), Box<dyn Error>> {
+    let mut saved = saved_state();
+    if saved.is_none() {
+        if !conn.dpms_capable()?.reply()?.capable {
+            eprintln!("flamewm: X server has no DPMS; idleDisplayOffMinutes has no effect");
+            return Ok(());
+        }
+        conn.dpms_get_version(1, 2)?.reply()?;
+        let info = conn.dpms_info()?.reply()?;
+        let times = conn.dpms_get_timeouts()?.reply()?;
+        *saved = Some(Saved {
+            enabled: info.state,
+            standby: times.standby_timeout,
+            suspend: times.suspend_timeout,
+            off: times.off_timeout,
+        });
+    }
+    // Timeouts only act while DPMS is enabled, and enabling an enabled server is a no-op.
+    conn.dpms_enable()?.check()?;
+    let (standby, suspend, off) = timeouts_for(minutes);
+    conn.dpms_set_timeouts(standby, suspend, off)?.check()?;
+    Ok(())
+}
+
+fn restore(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
+    let mut saved = saved_state();
+    let Some(state) = saved.take() else {
+        return Ok(());
+    };
+    conn.dpms_set_timeouts(state.standby, state.suspend, state.off)?
+        .check()?;
+    if !state.enabled {
+        conn.dpms_disable()?.check()?;
+    }
+    Ok(())
+}
+
+fn saved_state() -> MutexGuard<'static, Option<Saved>> {
+    SAVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeouts_for;
+
+    #[test]
+    fn off_means_no_timeouts() {
+        assert_eq!(timeouts_for(0), (0, 0, 0));
+    }
+
+    #[test]
+    fn minutes_become_seconds_on_the_off_deadline_only() {
+        assert_eq!(timeouts_for(15), (0, 0, 900));
+        assert_eq!(timeouts_for(240), (0, 0, 14_400));
+    }
+}

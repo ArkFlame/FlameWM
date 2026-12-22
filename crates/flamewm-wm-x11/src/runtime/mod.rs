@@ -482,6 +482,13 @@ fn run_session(
             idle_lock_for_hook
                 .borrow_mut()
                 .turn(&reactor_for_hook, conn.as_ref(), root);
+            // Display-off timeouts and pointer acceleration: free unless their live value changed.
+            if let Err(error) = crate::display_off::apply(conn.as_ref()) {
+                eprintln!("flamewm: idle display-off update failed: {error}");
+            }
+            if let Err(error) = crate::pointer_input::turn(conn.as_ref()) {
+                eprintln!("flamewm: pointer acceleration update failed: {error}");
+            }
             // Blue light filter: a no-op unless the committed intensity differs from the last
             // upload, so this costs one thread-local read per turn.
             if let Err(error) =

@@ -58,6 +58,9 @@ pub(super) fn publish_settings_snapshot(
     crate::live_settings::sync(snapshot);
     sync_window_decoration(snapshot);
     sync_idle_lock_timeout(snapshot);
+    // Applied on the WM loop turn, and only when the committed value changed.
+    crate::display_off::set_live(flamewm_api::settings::idle_display_off_minutes(snapshot));
+    crate::pointer_input::set_live(snapshot);
     // The filter itself is applied on the WM loop turn; this only records the committed values.
     crate::blue_light::set_config(flamewm_api::blue_light::BlueLightConfig::from_snapshot(
         snapshot,

@@ -409,6 +409,13 @@ impl<C: Connection> Wm<'_, C> {
         );
         self.hot_corner.root_motion = motion;
         self.send_root_xi_select(opcode, motion)?;
+        // Device attach and remove, so a pointer plugged in later gets the pointer settings. Not
+        // fatal: a failure here must not cost the raw escape keys.
+        if let Err(error) =
+            crate::pointer_input::select_device_changes(self.conn, self.screen().root, opcode)
+        {
+            eprintln!("flamewm: device change events not selected: {error}");
+        }
 
         if super::key_diag_enabled() {
             eprintln!("flamewm: raw keys selected opcode={opcode}");
@@ -461,6 +468,10 @@ impl<C: Connection> Wm<'_, C> {
         let Some(opcode) = self.raw_keys.as_ref().map(|raw| raw.opcode) else {
             return Ok(());
         };
+        if crate::pointer_input::is_hierarchy_event(bytes, opcode) {
+            crate::pointer_input::note_devices_changed();
+            return Ok(());
+        }
         if is_raw_motion(bytes, opcode) {
             let shake = live_settings::shake_to_locate_enabled();
             if shake {
