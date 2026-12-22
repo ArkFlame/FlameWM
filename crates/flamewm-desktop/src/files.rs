@@ -56,7 +56,12 @@ fn create_shortcut_entry(source: &Path, directory: &Path) -> Result<(), String> 
     let destination = shortcut_destination(directory, &file_name);
     if source.extension().and_then(|value| value.to_str()) == Some("desktop") {
         copy_new(source, &destination)
-            .map_err(|error| format!("copy {}: {error}", destination.display()))
+            .map_err(|error| format!("copy {}: {error}", destination.display()))?;
+        if flamewm_applications::desktop_file_is_trusted(source) {
+            flamewm_applications::mark_desktop_file_trusted(&destination)
+                .map_err(|error| format!("mark {} executable: {error}", destination.display()))?;
+        }
+        Ok(())
     } else {
         std::os::unix::fs::symlink(source, &destination)
             .map_err(|error| format!("symlink {}: {error}", destination.display()))
@@ -301,6 +306,29 @@ mod tests {
         );
         fs::write(&file, vec![b'#'; USER_DIRS_MAX_BYTES as usize + 1]).unwrap();
         assert_eq!(read_user_dirs(&file), None, "an oversized file is ignored");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_shortcut_copy_keeps_the_trust_of_its_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("flamewm-files-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let desktop = dir.join("Desktop");
+        fs::create_dir_all(&desktop).unwrap();
+        for (name, mode) in [("trusted.desktop", 0o755), ("download.desktop", 0o644)] {
+            let source = dir.join(name);
+            fs::write(&source, "[Desktop Entry]\n").unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+            create_shortcut_entry(&source, &desktop).unwrap();
+            let copy = shortcut_destination(&dir, name);
+            let copy = desktop.join(copy.file_name().unwrap());
+            assert_eq!(
+                flamewm_applications::desktop_file_is_trusted(&copy),
+                flamewm_applications::desktop_file_is_trusted(&source),
+                "{name}"
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
