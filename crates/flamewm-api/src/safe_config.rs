@@ -149,10 +149,7 @@ pub fn quarantine(path: &Path, epoch_secs: u64) -> io::Result<PathBuf> {
                 "config quarantine path must name a file",
             )
         })?;
-        if fs::symlink_metadata(&candidate).is_ok() {
-            continue;
-        }
-        match fs::rename(path, &candidate) {
+        match move_no_replace(path, &candidate) {
             Ok(()) => {
                 prune_quarantine(path);
                 return Ok(candidate);
@@ -165,6 +162,31 @@ pub fn quarantine(path: &Path, epoch_secs: u64) -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "no free config quarantine name",
     ))
+}
+
+/// Move `from` to `to`, failing with `AlreadyExists` instead of replacing `to`. `rename(2)` would
+/// silently replace a copy another process made in the meantime, so a hard link (atomic and
+/// no-replace) is used first. Filesystems without hard links fall back to a check then a rename.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => match fs::remove_file(from) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = fs::remove_file(to);
+                Err(error)
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "config quarantine name is taken",
+                ));
+            }
+            fs::rename(from, to)
+        }
+    }
 }
 
 /// Keep the newest [`KEEP_QUARANTINED`] `<stem>.corrupt-*` siblings by (epoch, attempt). Deletion
@@ -435,6 +457,22 @@ mod tests {
         assert!(kept.contains(&"widget.corrupt-102.conf".to_owned()));
         assert!(!kept.contains(&"widget.corrupt-101.conf".to_owned()));
         assert!(!kept.contains(&"widget.corrupt-100.conf".to_owned()));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn move_no_replace_never_overwrites_an_existing_name() {
+        let dir = temp_dir("no-replace");
+        let from = dir.join("widget.conf");
+        let to = dir.join("widget.corrupt-100.conf");
+        fs::write(&from, b"bad bytes").expect("write source");
+        fs::write(&to, b"earlier copy").expect("write target");
+
+        let error = move_no_replace(&from, &to).expect_err("an existing name must be refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).expect("read target"), b"earlier copy");
+        assert_eq!(fs::read(&from).expect("read source"), b"bad bytes");
         fs::remove_dir_all(&dir).ok();
     }
 
