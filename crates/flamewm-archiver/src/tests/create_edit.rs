@@ -189,6 +189,25 @@ fn cancel_mid_create_removes_partial_output() {
 }
 
 #[test]
+fn cancel_before_the_counting_walk_stops_without_reporting_or_leaving_files() {
+    let dir = Scratch::new("cancel-before-walk");
+    make_tree(dir.path());
+    let archive = dir.path().join("pre.zip");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    // The constructor's starting snapshot is only sent once the counting walk has finished, so a
+    // cancel that lands before the walk must produce no progress at all.
+    let mut snapshots = 0usize;
+    let mut sink = |_: Progress| snapshots += 1;
+    let err = create(&archive, &[dir.path().join("tree")], &cancel, &mut sink).unwrap_err();
+    assert!(matches!(err, ArchiveError::Cancelled), "got {err}");
+    assert_eq!(snapshots, 0, "no progress is reported for a cancelled walk");
+    assert!(!archive.exists());
+    assert!(!dir.path().join(".pre.zip.partial").exists());
+    assert!(!dir.path().join(".pre.zip.partial.sources").exists());
+}
+
+#[test]
 fn remove_and_add_rewrite_archive() {
     let dir = Scratch::new("edit");
     make_tree(dir.path());

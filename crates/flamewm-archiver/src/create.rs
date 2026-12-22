@@ -97,7 +97,8 @@ where
         armed: true,
     };
     let spool = spool_path_for(&partial);
-    let (totals, _spool_guard) = count_and_spool(inputs, &spool, &[out, &partial, &spool])?;
+    let (totals, _spool_guard) =
+        count_and_spool(inputs, &spool, &[out, &partial, &spool], cancel)?;
     let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let mut summary = Summary {
         skipped: totals.skipped,
@@ -284,6 +285,7 @@ fn count_and_spool(
     inputs: &[PathBuf],
     spool_path: &Path,
     outputs: &[&Path],
+    cancel: &CancelToken,
 ) -> Result<(InputTotals, SpoolGuard)> {
     // `create_new` refuses an existing path (including a symlink), so a foreign
     // file at the spool name is never truncated; the guard exists only once this
@@ -293,7 +295,7 @@ fn count_and_spool(
         .create_new(true)
         .open(spool_path)?;
     let guard = SpoolGuard(spool_path.to_path_buf());
-    let totals = count_and_spool_inner(inputs, spool_file, outputs)?;
+    let totals = count_and_spool_inner(inputs, spool_file, outputs, cancel)?;
     Ok((totals, guard))
 }
 
@@ -301,6 +303,7 @@ fn count_and_spool_inner(
     inputs: &[PathBuf],
     spool_file: File,
     outputs: &[&Path],
+    cancel: &CancelToken,
 ) -> Result<InputTotals> {
     let mut spool = BufWriter::new(spool_file);
     let mut walk = Walk::new(inputs)?;
@@ -312,6 +315,10 @@ fn count_and_spool_inner(
         skipped: 0,
     };
     for source in walk.by_ref() {
+        // The walk can stat a whole input tree; a cancel must not wait for it to finish.
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
         let source = source?;
         if !source.is_dir && is_own_output(&source.disk, outputs) {
             continue;
