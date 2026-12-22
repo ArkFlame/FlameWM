@@ -915,6 +915,21 @@ fn motion_is_reported_only_in_drag_or_any_modes() {
 }
 
 #[test]
+fn bare_pointer_move_is_never_a_left_drag() {
+    // No button held: 1002 (drag) stays silent, 1003 (any) reports "no button" (35), never button 1 motion (32).
+    assert!(mouse_report(true, 0, UiActionPhase::Hover, 1, 1, MouseMode::Press).is_none());
+    assert!(mouse_report(true, 0, UiActionPhase::Hover, 1, 1, MouseMode::Drag).is_none());
+    assert_eq!(
+        mouse_report(true, 0, UiActionPhase::Hover, 1, 1, MouseMode::Any).unwrap(),
+        b"\x1b[<35;2;2M".to_vec()
+    );
+    assert_eq!(
+        mouse_report(false, 0, UiActionPhase::Hover, 0, 0, MouseMode::Any).unwrap(),
+        vec![0x1b, b'[', b'M', 67, 33, 33]
+    );
+}
+
+#[test]
 fn x10_reports_release_as_button_three_and_offsets_coordinates() {
     let release = mouse_report(false, 0, UiActionPhase::Release, 0, 0, MouseMode::Press).unwrap();
     assert_eq!(release, vec![0x1b, b'[', b'M', 35, 33, 33]);

@@ -36,14 +36,15 @@ pub fn mouse_report(
     row: usize,
     mode: MouseMode,
 ) -> Option<Vec<u8>> {
-    let motion = matches!(phase, UiActionPhase::Motion | UiActionPhase::Hover);
-    if motion && !matches!(mode, MouseMode::Drag | MouseMode::Any) {
-        return None;
-    }
     let (code, release) = match phase {
         UiActionPhase::Press => (u16::from(button), false),
         UiActionPhase::Release => (u16::from(button), true),
-        _ if motion => (u16::from(button) + 32, false),
+        // Button motion (1002 and 1003): the button code plus the motion flag 32.
+        UiActionPhase::Motion if matches!(mode, MouseMode::Drag | MouseMode::Any) => {
+            (u16::from(button) + 32, false)
+        }
+        // A bare move (no button held) is reported only in any-motion mode, as "no button" (3 + 32).
+        UiActionPhase::Hover if mode == MouseMode::Any => (3 + 32, false),
         _ => return None,
     };
     // X10 has no release code of its own: a release is reported as button 3.
@@ -277,7 +278,12 @@ impl App {
             && !shift
         {
             let button = event.button.saturating_sub(1).min(2) as u8;
-            if let Some(bytes) = mouse_report(sgr, button, event.phase, pane_col, pane_row, mode) {
+            // A motion with no button held is a bare pointer move, not a left-button drag.
+            let phase = match event.phase {
+                UiActionPhase::Motion if event.button == 0 => UiActionPhase::Hover,
+                phase => phase,
+            };
+            if let Some(bytes) = mouse_report(sgr, button, phase, pane_col, pane_row, mode) {
                 // A report only goes to the child. Nothing the terminal projects changes here: any visible effect
                 // comes back as PTY output, which marks the backlog dirty and commits its own frame.
                 self.send_to(target, bytes);
