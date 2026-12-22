@@ -106,7 +106,9 @@ impl SettingsWriter {
                 match crate::settings::persist_settings(&path, &snapshot) {
                     crate::settings::PersistOutcome::Durable => {
                         if reported.take().is_some() {
-                            report_line("flamewm: settings saved again; the earlier write failure is cleared");
+                            report_line(
+                                "flamewm: settings saved again; the earlier write failure is cleared",
+                            );
                         }
                         Ok(())
                     }

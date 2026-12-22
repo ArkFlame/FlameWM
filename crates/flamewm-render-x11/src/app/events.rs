@@ -327,12 +327,7 @@ fn inserts_text(state: u32) -> bool {
 
 /// Typed-key payload `modifiers US key US text`, e.g. `Ctrl\x1fa\x1f` for Ctrl+A (no text).
 /// Text is present only when `inserts_text` allows it; the key name is always set.
-fn typed_key_payload(
-    state: u32,
-    symbol: u64,
-    input_text: Option<&str>,
-    payload: &mut String,
-) {
+fn typed_key_payload(state: u32, symbol: u64, input_text: Option<&str>, payload: &mut String) {
     payload.clear();
     for (index, modifier) in normalized_modifiers(state).enumerate() {
         if index > 0 {

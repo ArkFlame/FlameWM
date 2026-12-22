@@ -241,11 +241,12 @@ impl TrayWatcher {
     /// has failed, since `AboutToShow` is optional). The reply arrives through `on_ready`; collect
     /// it with `take_layout`. A new request drops any earlier reply.
     pub fn request_layout(&mut self, key: &ItemKey, menu_path: &str) -> FlameResult<()> {
-        let call = Message::new_method_call(key.service(), menu_path, MENU_INTERFACE, "AboutToShow")
-            .map_err(|error| {
-                flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
-            })?
-            .append1(0i32);
+        let call =
+            Message::new_method_call(key.service(), menu_path, MENU_INTERFACE, "AboutToShow")
+                .map_err(|error| {
+                    flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
+                })?
+                .append1(0i32);
         let serial = self.pump.send(call)?;
         self.state.begin_layout(key, menu_path, serial);
         Ok(())
@@ -685,9 +686,8 @@ impl WatcherState {
     /// `MenuNode` tree is held at a time.
     fn begin_layout(&mut self, key: &ItemKey, menu_path: &str, serial: u32) {
         self.layouts.clear();
-        self.pending.retain(|_, pending| {
-            !matches!(pending, Pending::Layout(_) | Pending::AboutToShow(..))
-        });
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Layout(_) | Pending::AboutToShow(..)));
         self.pending.insert(
             serial,
             Pending::AboutToShow(key.clone(), menu_path.to_owned()),
@@ -712,9 +712,10 @@ impl WatcherState {
 impl Pending {
     fn key(&self) -> &ItemKey {
         match self {
-            Self::Props(key, _) | Self::Owner(key) | Self::Layout(key) | Self::AboutToShow(key, _) => {
-                key
-            }
+            Self::Props(key, _)
+            | Self::Owner(key)
+            | Self::Layout(key)
+            | Self::AboutToShow(key, _) => key,
         }
     }
 
@@ -751,9 +752,7 @@ fn text_from_wire(entry: &mut Iter<'_>) -> Option<String> {
 /// Wire form of the `ToolTip` title, `v (sa(iiay)ss)`: element 2 is kept, and the icon name and
 /// the `a(iiay)` icons are stepped over without being decoded.
 fn tooltip_title_from_wire(entry: &mut Iter<'_>) -> Option<String> {
-    let mut fields = entry
-        .recurse(ArgType::Variant)?
-        .recurse(ArgType::Struct)?;
+    let mut fields = entry.recurse(ArgType::Variant)?.recurse(ArgType::Struct)?;
     fields.next();
     fields.next();
     let title = fields.get::<&str>()?;
@@ -781,9 +780,9 @@ fn menu_props_from_wire(fields: &mut Iter<'_>) -> Option<BTreeMap<String, MenuVa
 fn menu_value_from_wire(entry: &mut Iter<'_>) -> Option<MenuValue> {
     let mut variant = entry.recurse(ArgType::Variant)?;
     match variant.arg_type() {
-        ArgType::String => variant.get::<&str>().map(|text| {
-            MenuValue::Str(truncate_on_boundary(text, MAX_ITEM_TEXT_BYTES).to_owned())
-        }),
+        ArgType::String => variant
+            .get::<&str>()
+            .map(|text| MenuValue::Str(truncate_on_boundary(text, MAX_ITEM_TEXT_BYTES).to_owned())),
         ArgType::Boolean => variant.get::<bool>().map(MenuValue::Bool),
         ArgType::Int32 => variant.get::<i32>().map(MenuValue::Int),
         _ => None,

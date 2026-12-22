@@ -30,7 +30,9 @@ pub type Time = c_ulong;
 pub type Bool = c_int;
 pub type Status = c_int;
 /// Opaque X input method and input context handles (`XIM`, `XIC`).
+#[allow(clippy::upper_case_acronyms)] // Xlib names
 pub type XIM = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 pub type XIC = *mut c_void;
 
 #[repr(C)]

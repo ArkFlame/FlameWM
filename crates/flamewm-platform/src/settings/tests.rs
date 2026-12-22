@@ -995,12 +995,22 @@ fn clamped_parse_ignores_values_it_cannot_read_and_keeps_the_rest() {
          panel.edge.DP-1=left-ish\ntitlebarCloseStyle=round\ntitlebarMinimizeStyle=square\n\
          taskbarOpacity=lots\n"
     );
-    assert!(load(&text).is_err(), "strict load still rejects these values");
+    assert!(
+        load(&text).is_err(),
+        "strict load still rejects these values"
+    );
     let parsed = load_clamped(&text);
     assert_eq!(parsed.accent_opacity, 40, "other keys survive");
     assert_eq!(parsed.per_output_scale.get("DP-1"), Some(&150));
-    assert_eq!(parsed.per_output_scale.len(), 1, "bad scale rows are dropped");
-    assert!(parsed.panel_edges.is_empty(), "unknown panel edge is dropped");
+    assert_eq!(
+        parsed.per_output_scale.len(),
+        1,
+        "bad scale rows are dropped"
+    );
+    assert!(
+        parsed.panel_edges.is_empty(),
+        "unknown panel edge is dropped"
+    );
     assert_eq!(
         parsed.titlebar_button_style, "square",
         "only the readable legacy style counts"
@@ -1011,7 +1021,10 @@ fn clamped_parse_ignores_values_it_cannot_read_and_keeps_the_rest() {
 fn clamped_parse_resets_unknown_enum_values_to_their_defaults() {
     let text = "revision=2\ntaskbarMaterialMode=neon\ncolourFilter=sepia\ndecoration=neon\n\
         keyboardLayout=klingon\naccentOpacity=40\n";
-    assert!(load(text).is_err(), "strict load still rejects these values");
+    assert!(
+        load(text).is_err(),
+        "strict load still rejects these values"
+    );
     let parsed = load_clamped(text);
     let defaults = default_settings();
     assert_eq!(parsed.taskbar_material_mode, defaults.taskbar_material_mode);

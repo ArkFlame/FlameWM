@@ -31,7 +31,8 @@ pub struct Query {
 /// Only the keyword is compared; the rest of the token keeps its case because indexed paths do.
 fn strip_keyword<'a>(token: &'a str, keyword: &str) -> Option<&'a str> {
     let head = token.get(..keyword.len())?;
-    head.eq_ignore_ascii_case(keyword).then(|| &token[keyword.len()..])
+    head.eq_ignore_ascii_case(keyword)
+        .then(|| &token[keyword.len()..])
 }
 
 impl Query {
@@ -684,7 +685,10 @@ mod tests {
         assert_eq!(upper.scope.as_deref(), Some("/home/u/Work"));
         assert_eq!(upper, Query::parse("in:~/Work/ 2024", "/home/u"));
         assert_eq!(Query::parse("Type:PDF", "/h").types, ["pdf"]);
-        assert_eq!(Query::parse("In:/Mixed/Case", "/h").scope.as_deref(), Some("/Mixed/Case"));
+        assert_eq!(
+            Query::parse("In:/Mixed/Case", "/h").scope.as_deref(),
+            Some("/Mixed/Case")
+        );
         // A multi-byte character across the keyword boundary must neither panic nor match.
         assert_eq!(Query::parse("ééx", "/h").terms, ["ééx"]);
     }

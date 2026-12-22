@@ -135,7 +135,8 @@ impl ConfigStore {
                     }
                 }
                 "taskbarOpacity" => {
-                    if let Some(opacity) = tolerate(Slot::from_text(value, key), clamp_ranges, key)? {
+                    if let Some(opacity) = tolerate(Slot::from_text(value, key), clamp_ranges, key)?
+                    {
                         snapshot.taskbar_opacity = opacity;
                     }
                 }

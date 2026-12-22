@@ -1736,10 +1736,8 @@ mod tests {
 
     /// A fresh fake `class/bluetooth` root under the temp dir; the caller removes it.
     fn fake_rfkill_root(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "flamewm-rfkill-{tag}-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("flamewm-rfkill-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         root
     }

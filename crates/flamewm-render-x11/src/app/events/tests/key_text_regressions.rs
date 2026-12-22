@@ -10,10 +10,7 @@ fn payload(state: u32, symbol: u64, input_text: Option<&str>) -> String {
 fn input_method_text_wins_over_keysym_for_legacy_and_composed_keys() {
     // Greek alpha (0x7e1) has no keysym-to-character path, so only the input method can type it.
     assert_eq!(printable_text(0x7e1, Some("α")), Some("α".to_string()));
-    assert_eq!(
-        payload(0, 0x7e1, Some("α")),
-        "\u{1f}Keysym(0x7e1)\u{1f}α"
-    );
+    assert_eq!(payload(0, 0x7e1, Some("α")), "\u{1f}Keysym(0x7e1)\u{1f}α");
     // A composed character (dead acute then e) arrives as the method's text for the `e` press.
     assert_eq!(printable_text(0x65, Some("é")), Some("é".to_string()));
     // Without the method's text the keysym's own character is still typed.

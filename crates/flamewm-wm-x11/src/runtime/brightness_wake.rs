@@ -98,7 +98,10 @@ impl BrightnessWake {
     fn schedule(&self, runtime: &LinuxIntegrationRuntime, deadline: Instant) {
         let delay = deadline.saturating_duration_since(Instant::now());
         let wake = self.clone();
-        if let Err(error) = self.reactor.register_timer(delay, move || wake.on_deadline()) {
+        if let Err(error) = self
+            .reactor
+            .register_timer(delay, move || wake.on_deadline())
+        {
             runtime.release_brightness_timer();
             eprintln!("flamewm: brightness timeout unavailable: {error}");
         }

@@ -182,7 +182,11 @@ impl ProductSettings {
             TASKBAR_MATERIAL_MODES,
             &defaults.taskbar_material_mode,
         );
-        changed |= reset_unknown(&mut self.colour_filter, COLOUR_FILTERS, &defaults.colour_filter);
+        changed |= reset_unknown(
+            &mut self.colour_filter,
+            COLOUR_FILTERS,
+            &defaults.colour_filter,
+        );
         changed |= reset_unknown(
             &mut self.zoom_follow_mode,
             ZOOM_FOLLOW_MODES,
@@ -537,7 +541,10 @@ mod tests {
             }
             let mut stranger = ProductSettings::default();
             set(&mut stranger, "not-a-listed-value");
-            assert!(stranger.validate().is_err(), "a stranger must fail validate");
+            assert!(
+                stranger.validate().is_err(),
+                "a stranger must fail validate"
+            );
             assert!(stranger.clamp_ranges(), "the clamped path resets it");
             assert!(stranger.validate().is_ok(), "and the reset passes validate");
         }
