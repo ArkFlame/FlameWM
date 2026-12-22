@@ -139,9 +139,8 @@ struct ScanCache {
     total: usize,
     query: String,
     match_case: bool,
-    /// First line the scan did not read: the whole screen unless the match cap stopped it.
-    scanned: usize,
-    /// Scrollback lines that were final when read: the scrollback length, bounded by `scanned`.
+    /// Scrollback lines that were final when read: the scrollback length, bounded by the lines the scan reached (the
+    /// match cap can stop it early).
     stable: usize,
     /// Scrollback drops and rewinds, and alt-screen state, when read. A drop renumbers lines; a rewind or an alt switch
     /// can name other lines without one.
@@ -179,14 +178,10 @@ impl Search {
         self.matches.get(self.current).copied()
     }
 
-    /// Rescans `screen` only when its content, line count or the query changed since the last scan.
-    pub fn refresh(&mut self, screen: &Screen) {
-        self.refresh_counting(screen);
-    }
-
-    /// `refresh`, returning how many lines the scan read (zero when the cache held). Output that only appends to the
-    /// scrollback reads the live rows and the new lines, not the whole scrollback.
-    fn refresh_counting(&mut self, screen: &Screen) -> usize {
+    /// Rescans `screen` only when its content, line count or the query changed since the last scan. Returns how many
+    /// lines the scan read (zero when the cache held). Output that only appends to the scrollback reads the live rows
+    /// and the new lines, not the whole scrollback.
+    pub fn refresh(&mut self, screen: &Screen) -> usize {
         let generation = screen.generation();
         let total = screen.total_lines();
         let hit = self.cache.as_ref().is_some_and(|cache| {
@@ -236,7 +231,6 @@ impl Search {
             total: screen.total_lines(),
             query: self.query.clone(),
             match_case: self.match_case,
-            scanned,
             stable: history.min(scanned),
             drops,
             rewinds,
@@ -464,20 +458,20 @@ mod tests {
             ..Search::default()
         };
         assert_eq!(
-            search.refresh_counting(&screen),
+            search.refresh(&screen),
             screen.total_lines(),
             "the first scan reads everything"
         );
         assert_eq!(search.matches, full_scan(&screen, "line"));
         assert_eq!(
-            search.refresh_counting(&screen),
+            search.refresh(&screen),
             0,
             "a frame with no change reads nothing"
         );
         // Each new line scrolls one line into history: the scan reads that line and the live rows only.
         for i in 200..230 {
             parser.advance(format!("line {i}\r\n").as_bytes(), &mut screen);
-            assert_eq!(search.refresh_counting(&screen), screen.rows() + 1);
+            assert_eq!(search.refresh(&screen), screen.rows() + 1);
             assert_eq!(search.matches, full_scan(&screen, "line"));
         }
     }
@@ -497,11 +491,11 @@ mod tests {
         // The scrollback is full, so each new line evicts one: the scan reads the live rows and the line it moves.
         for i in 100..130 {
             parser.advance(format!("line {i}\r\n").as_bytes(), &mut screen);
-            assert_eq!(search.refresh_counting(&screen), screen.rows() + 1);
+            assert_eq!(search.refresh(&screen), screen.rows() + 1);
             assert_eq!(search.matches, full_scan(&screen, "line"));
         }
         screen.clear_scrollback();
-        assert_eq!(search.refresh_counting(&screen), screen.total_lines());
+        assert_eq!(search.refresh(&screen), screen.total_lines());
         assert_eq!(search.matches, full_scan(&screen, "line"));
     }
 }
