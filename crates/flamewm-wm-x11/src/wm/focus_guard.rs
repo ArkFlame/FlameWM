@@ -192,7 +192,14 @@ mod tests {
         assert!(!user_time_forbids_focus(Some(1234)));
         assert!(!user_time_forbids_focus(None));
         // Veto beats every other grant: no active window, transient, or a startup launch.
-        assert!(!map_focus_allowed(false, false, true, Some(0), Some(9), None));
+        assert!(!map_focus_allowed(
+            false,
+            false,
+            true,
+            Some(0),
+            Some(9),
+            None
+        ));
         assert!(!map_focus_allowed(false, false, false, Some(0), None, None));
     }
 
@@ -206,10 +213,31 @@ mod tests {
     #[test]
     fn user_time_from_the_last_input_grants_focus_after_recent_input() {
         // The client stamped the click the WM saw at 1000: that click's own window may focus.
-        assert!(map_focus_allowed(true, true, false, Some(1000), None, Some(1000)));
-        assert!(map_focus_allowed(true, true, false, Some(1500), None, Some(1000)));
+        assert!(map_focus_allowed(
+            true,
+            true,
+            false,
+            Some(1000),
+            None,
+            Some(1000)
+        ));
+        assert!(map_focus_allowed(
+            true,
+            true,
+            false,
+            Some(1500),
+            None,
+            Some(1000)
+        ));
         // A stamp older than the last input is stale: the recent-input block still applies.
-        assert!(!map_focus_allowed(true, true, false, Some(900), None, Some(1000)));
+        assert!(!map_focus_allowed(
+            true,
+            true,
+            false,
+            Some(900),
+            None,
+            Some(1000)
+        ));
         // Wrapping clock: a stamp just after the 2^32 wrap is newer than one just before it.
         assert!(time_not_before(3, Some(u32::MAX - 2)));
         assert!(!time_not_before(u32::MAX - 2, Some(3)));
@@ -218,7 +246,14 @@ mod tests {
     #[test]
     fn startup_launch_grants_focus_after_recent_input() {
         assert_eq!(startup_id_time("firefox-4242_TIME98765"), Some(98_765));
-        assert!(map_focus_allowed(true, true, false, None, Some(98_765), None));
+        assert!(map_focus_allowed(
+            true,
+            true,
+            false,
+            None,
+            Some(98_765),
+            None
+        ));
     }
 
     #[test]
@@ -227,6 +262,13 @@ mod tests {
         assert_eq!(startup_id_time("app_TIME"), None);
         assert_eq!(startup_id_time("app_TIMEx12"), None);
         assert_eq!(startup_id_time("app_TIME12x"), None);
-        assert!(!map_focus_allowed(true, true, false, None, startup_id_time("app"), None));
+        assert!(!map_focus_allowed(
+            true,
+            true,
+            false,
+            None,
+            startup_id_time("app"),
+            None
+        ));
     }
 }
