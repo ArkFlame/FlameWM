@@ -443,6 +443,53 @@ mod ui_scale_tests {
     }
 
     #[test]
+    fn clipped_overflow_below_its_clip_box_is_not_hit() {
+        // A 40x20 `overflow: hidden` box holds a 40x40 action: the bottom half is painted away
+        // and must not answer the pointer, while the visible top half still does.
+        let document = fixture_document(
+            vec![
+                CompiledNode {
+                    first_child: Some(1),
+                    ..fixture_node(NodeKind::Element, "", "", None)
+                },
+                CompiledNode {
+                    parent: Some(0),
+                    first_child: Some(2),
+                    style: Style {
+                        width: Length::Px(40.0),
+                        height: Length::Px(20.0),
+                        overflow_y: Overflow::Hidden,
+                        ..Style::default()
+                    }
+                    .into(),
+                    ..fixture_node(NodeKind::Element, "clip", "", None)
+                },
+                CompiledNode {
+                    parent: Some(1),
+                    action: "activate".to_string().into(),
+                    style: Style {
+                        width: Length::Px(40.0),
+                        height: Length::Px(40.0),
+                        background: ColorValue::Literal(Color::WHITE),
+                        ..Style::default()
+                    }
+                    .into(),
+                    ..fixture_node(NodeKind::Element, "button", "", None)
+                },
+            ],
+            Vec::new(),
+        );
+        let layout = crate::layout::LayoutEngine::compute(
+            &document,
+            100.0,
+            100.0,
+            InteractionState::default(),
+        );
+        assert_eq!(layout.hit_test_action(&document, 10.0, 10.0), Some(2));
+        assert_eq!(layout.hit_test_action(&document, 10.0, 30.0), None);
+    }
+
+    #[test]
     fn ui_scale_rejects_non_finite_and_non_positive_values() {
         let mut document = clickable_document();
         for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {

@@ -151,11 +151,47 @@ impl LayoutResult {
                 }
                 continue;
             };
-            if layout_box.rect.contains(x, y) && document.is_effectively_visible(index as u32) {
+            if layout_box.rect.contains(x, y)
+                && document.is_effectively_visible(index as u32)
+                && self.inside_clipping_ancestors(document, index as u32, x, y)
+            {
                 return Some(index as u32);
             }
         }
         None
+    }
+
+    /// Clipped content is not a hit target: the point must lie inside the box of every clipping
+    /// ancestor, as paint clips it there (CSS hit testing; `.vendor/creamui-main` intersects each
+    /// hit rect with its `effective_clip`). Boxes already carry scroll translation, so an
+    /// ancestor's box is its visible viewport.
+    fn inside_clipping_ancestors(
+        &self,
+        document: &RuntimeDocument,
+        index: u32,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let mut current = index;
+        while let Some(parent) = document
+            .document
+            .nodes
+            .get(current as usize)
+            .and_then(|node| node.parent)
+        {
+            let style = document.runtime_style_cow(parent, InteractionState::default());
+            let parent_box = self
+                .boxes
+                .get(parent as usize)
+                .map(|entry| entry.rect)
+                .unwrap_or_default();
+            if crate::paint::scroll_clip(&style, parent_box).is_some() && !parent_box.contains(x, y)
+            {
+                return false;
+            }
+            current = parent;
+        }
+        true
     }
 }
 
