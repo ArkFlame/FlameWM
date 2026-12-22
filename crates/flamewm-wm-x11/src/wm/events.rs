@@ -244,7 +244,7 @@ impl<C: Connection> Wm<'_, C> {
             // `action` borrows the local `matched` string, so no clone is needed across the
             // &mut self calls below.
             self.claim_escape_chord(event.time, event.detail);
-            return self.dispatch_escape_chord(action);
+            return self.dispatch_escape_chord(action, state);
         }
         // The bare Start-bound Super tap is driven by the raw feed, so no passive press reaches
         // here as a tap. Any passive press completes or cancels a pending tap.
@@ -411,16 +411,20 @@ impl<C: Connection> Wm<'_, C> {
         Ok(false)
     }
 
-    /// Runs an escape chord from either feed.
-    pub(super) fn dispatch_escape_chord(&mut self, action: &str) -> Result<(), ReplyError> {
+    /// Runs an escape chord from either feed. `pressed` is the modifier state of the press.
+    pub(super) fn dispatch_escape_chord(
+        &mut self,
+        action: &str,
+        pressed: u16,
+    ) -> Result<(), ReplyError> {
         let outcome = self.super_tap.press_other();
         self.apply_super_tap(outcome);
         match action {
             // Without the raw feed there is no release to commit on, so keep the direct switch.
             ACTION_WINDOW_SWITCH if self.raw_keys.is_none() => self.switch_window(),
-            ACTION_WINDOW_SWITCH => self.switcher_step(switcher::Step::Next),
+            ACTION_WINDOW_SWITCH => self.switcher_step(switcher::Step::Next, pressed),
             ACTION_WINDOW_SWITCH_PREV if self.raw_keys.is_none() => self.switch_window(),
-            ACTION_WINDOW_SWITCH_PREV => self.switcher_step(switcher::Step::Prev),
+            ACTION_WINDOW_SWITCH_PREV => self.switcher_step(switcher::Step::Prev, pressed),
             // Window-management chords are inert while the session is locked.
             ACTION_SHOW_DESKTOP | ACTION_SHOW_DESKTOP_CTRL_ALT | ACTION_FULLSCREEN_ESCAPE
                 if self.session_is_locked() =>

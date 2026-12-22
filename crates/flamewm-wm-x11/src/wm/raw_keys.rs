@@ -597,7 +597,7 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         raw.claim.claim(key.time, key.keycode);
-        self.dispatch_escape_chord(&action)
+        self.dispatch_escape_chord(&action, state)
     }
 
     /// Passive-path hook: true when the raw feed already handled this `KeyPress`.

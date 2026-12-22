@@ -98,10 +98,23 @@ pub(crate) fn switcher_order(
 /// never count as part of it.
 pub(crate) const CHORD_MODS: u16 = MOD_ALT;
 
-/// True while any chord modifier is still held. `held` is the server-side modifier state with
+/// Modifiers that anchor an open session to the chord that opened it. Alt wins whenever it was
+/// pressed, so an extra Super or Ctrl never changes the default release. Otherwise the chord's own
+/// modifiers anchor it (a rebound Super+Tab), except Shift, which only reverses the direction. A
+/// bare key falls back to `CHORD_MODS`. Lock bits and mouse-button bits never anchor.
+pub(crate) fn chord_anchor(pressed: u16) -> u16 {
+    let held = pressed & 0x00ff & !(MOD_LOCK | MOD_NUM_LOCK);
+    if held & CHORD_MODS != 0 {
+        return CHORD_MODS;
+    }
+    let anchor = held & !flamewm_x11_desktop::shortcuts::MOD_SHIFT;
+    if anchor == 0 { CHORD_MODS } else { anchor }
+}
+
+/// True while any modifier in `anchor` is still held. `held` is the server-side modifier state with
 /// the lock bits ignored, so `NumLock` or `CapsLock` on a locked keyboard never keeps the switcher open.
-pub(crate) fn chord_held(held: u16) -> bool {
-    held & !(MOD_LOCK | MOD_NUM_LOCK) & CHORD_MODS != 0
+pub(crate) fn chord_held(held: u16, anchor: u16) -> bool {
+    held & !(MOD_LOCK | MOD_NUM_LOCK) & anchor != 0
 }
 
 /// The switcher may open only while the session is unlocked.
@@ -137,6 +150,8 @@ pub(crate) struct Switcher {
     hold: KeyboardHold,
     /// Result of the DAMAGE version query, asked once per WM lifetime instead of once per window.
     damage_version: Option<bool>,
+    /// Modifiers whose release commits the open session (see `chord_anchor`).
+    chord: u16,
 }
 
 /// Sends one request per item before reading any reply, so a batch costs one round trip instead
@@ -184,7 +199,18 @@ impl Switcher {
             selected,
             presses: 1,
         });
+        self.chord = CHORD_MODS;
         true
+    }
+
+    /// Sets the modifiers whose release commits the session just opened.
+    pub(crate) fn set_chord(&mut self, anchor: u16) {
+        self.chord = anchor;
+    }
+
+    /// Modifiers whose release commits the open session.
+    pub(crate) fn chord(&self) -> u16 {
+        self.chord
     }
 
     /// One more selection press. Wraps around the list.
@@ -497,8 +523,9 @@ pub(crate) fn carry_pixels(previous: Option<ControlSignal>, entries: &mut [Switc
 }
 
 impl<C: Connection> Wm<'_, C> {
-    /// Alt+Tab press. Opens the switcher on the first press, steps it on later ones.
-    pub(super) fn switcher_step(&mut self, step: Step) -> Result<(), ReplyError> {
+    /// Alt+Tab press. Opens the switcher on the first press, steps it on later ones. `pressed` is
+    /// the modifier state of the press; it anchors the session when it opens.
+    pub(super) fn switcher_step(&mut self, step: Step, pressed: u16) -> Result<(), ReplyError> {
         // Both key feeds land here: a locked session never opens or steps the switcher.
         if !lock_permits_switcher(self.session_is_locked()) {
             return if self.switcher.is_open() {
@@ -514,6 +541,7 @@ impl<C: Connection> Wm<'_, C> {
             if !self.switcher.open(windows, step) {
                 return Ok(());
             }
+            self.switcher.set_chord(chord_anchor(pressed));
             // Thumbnails read each window's redirected pixmap; an unredirected frame cannot be
             // named for that. Restore before the first capture (no-op unless the gate is on).
             self.restore_all_frame_redirects();
@@ -596,7 +624,7 @@ impl<C: Connection> Wm<'_, C> {
     /// modifier state after the release. Both the raw feed and the grab's own `KeyRelease` call this;
     /// the second call finds the session closed.
     pub(super) fn switcher_chord_released(&mut self, held: u16) -> Result<(), ReplyError> {
-        if self.switcher.is_open() && !chord_held(held) {
+        if self.switcher.is_open() && !chord_held(held, self.switcher.chord()) {
             return self.switcher_commit();
         }
         Ok(())
@@ -864,7 +892,7 @@ impl<C: Connection> Wm<'_, C> {
             keysym,
             state & flamewm_x11_desktop::shortcuts::MOD_SHIFT != 0,
         ) {
-            SwitcherKey::Step(step) => self.switcher_step(step),
+            SwitcherKey::Step(step) => self.switcher_step(step, state),
             SwitcherKey::Commit => self.switcher_commit(),
             SwitcherKey::Cancel => self.switcher_cancel(),
             SwitcherKey::Ignore => Ok(()),
@@ -994,7 +1022,7 @@ impl<C: Connection> Wm<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flamewm_x11_desktop::shortcuts::{MOD_CONTROL, MOD_SHIFT};
+    use flamewm_x11_desktop::shortcuts::{MOD_CONTROL, MOD_SHIFT, MOD_SUPER};
 
     #[test]
     fn batch_map_sends_everything_before_reading_anything() {
@@ -1122,21 +1150,66 @@ mod tests {
     fn chord_held_ignores_lock_bits_in_every_combination() {
         let locks = [0, MOD_LOCK, MOD_NUM_LOCK, MOD_LOCK | MOD_NUM_LOCK];
         for lock in locks {
-            assert!(chord_held(MOD_ALT | lock), "alt held with lock {lock:04x}");
             assert!(
-                chord_held(MOD_ALT | MOD_SHIFT | lock),
+                chord_held(MOD_ALT | lock, CHORD_MODS),
+                "alt held with lock {lock:04x}"
+            );
+            assert!(
+                chord_held(MOD_ALT | MOD_SHIFT | lock, CHORD_MODS),
                 "alt+shift with lock {lock:04x}"
             );
-            assert!(!chord_held(lock), "lock alone never holds the chord");
             assert!(
-                !chord_held(MOD_SHIFT | lock),
+                !chord_held(lock, CHORD_MODS),
+                "lock alone never holds the chord"
+            );
+            assert!(
+                !chord_held(MOD_SHIFT | lock, CHORD_MODS),
                 "shift alone is not the chord"
             );
             assert!(
-                !chord_held(MOD_CONTROL | lock),
+                !chord_held(MOD_CONTROL | lock, CHORD_MODS),
                 "ctrl alone is not the chord"
             );
         }
+    }
+
+    #[test]
+    fn chord_anchor_follows_the_pressed_chord() {
+        // Alt+Tab and Alt+Shift+Tab keep the Alt anchor, whatever else is held with it.
+        assert_eq!(chord_anchor(MOD_ALT), MOD_ALT);
+        assert_eq!(chord_anchor(MOD_ALT | MOD_SHIFT), MOD_ALT);
+        assert_eq!(chord_anchor(MOD_ALT | MOD_SUPER), MOD_ALT);
+        // A rebound Super+Tab anchors on Super; Shift only reverses the direction.
+        assert_eq!(chord_anchor(MOD_SUPER), MOD_SUPER);
+        assert_eq!(chord_anchor(MOD_SUPER | MOD_SHIFT), MOD_SUPER);
+        assert_eq!(chord_anchor(MOD_CONTROL), MOD_CONTROL);
+        // Locks and mouse-button bits never anchor; a bare key falls back to Alt.
+        assert_eq!(chord_anchor(MOD_SUPER | MOD_NUM_LOCK | 0x100), MOD_SUPER);
+        assert_eq!(chord_anchor(0), CHORD_MODS);
+        assert_eq!(chord_anchor(MOD_SHIFT), CHORD_MODS);
+        assert_eq!(chord_anchor(MOD_LOCK), CHORD_MODS);
+    }
+
+    #[test]
+    fn rebound_chord_holds_until_its_own_modifier_is_released() {
+        let mut switcher = Switcher::default();
+        assert!(switcher.open(vec![1, 2, 3], Step::Next));
+        switcher.set_chord(chord_anchor(MOD_SUPER));
+        // Releasing Tab while Super is still held keeps the session open.
+        assert!(chord_held(MOD_SUPER, switcher.chord()));
+        // Alt is not the anchor, so releasing it does not commit a Super+Tab session.
+        assert!(chord_held(MOD_SUPER | MOD_ALT, switcher.chord()));
+        assert!(!chord_held(MOD_ALT, switcher.chord()));
+    }
+
+    #[test]
+    fn a_new_open_restores_the_alt_anchor() {
+        let mut switcher = Switcher::default();
+        switcher.open(vec![1, 2], Step::Next);
+        switcher.set_chord(MOD_SUPER);
+        switcher.cancel();
+        assert!(switcher.open(vec![1, 2], Step::Next));
+        assert_eq!(switcher.chord(), CHORD_MODS);
     }
 
     #[test]
@@ -1212,7 +1285,10 @@ mod tests {
         let mut switcher = Switcher::default();
         switcher.open(vec![0x10, 0x20], Step::Next);
         switcher.set_hold(KeyboardHold::Pending);
-        assert!(!chord_held(0), "the released chord ends the session");
+        assert!(
+            !chord_held(0, CHORD_MODS),
+            "the released chord ends the session"
+        );
         assert_eq!(switcher.commit(), Some(0x20));
         assert_eq!(switcher.take_hold(), KeyboardHold::Pending);
 
