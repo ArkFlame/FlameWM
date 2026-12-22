@@ -1260,6 +1260,7 @@ dependencies = [
 name = "flamewm-usage"
 version = "0.2.58"
 dependencies = [
+ "flamewm-api",
  "serde_json",
 ]
 

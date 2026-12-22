@@ -8,6 +8,7 @@ repository.workspace = true
 description = "FlameWM AI subscription usage: pure provider model, payload parsers and reset countdowns"
 
 [dependencies]
+flamewm-api = { path = "../flamewm-api" }
 serde_json = { workspace = true }
 
 [lints]

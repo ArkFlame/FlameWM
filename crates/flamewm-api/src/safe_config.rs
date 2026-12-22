@@ -68,12 +68,13 @@ pub fn failure_reason(failure: ReadFailure) -> &'static str {
     }
 }
 
-/// Read at most one byte past the limit so an oversized file is detected without loading it whole.
-pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
-    // O_NONBLOCK so opening a FIFO that has no writer (a planted `*.desktop` or config name) cannot
-    // block this thread forever; a regular file ignores the flag. Only regular files are read.
+/// Opens `path` for reading and accepts only a regular file. `O_NONBLOCK` makes opening a FIFO with
+/// no writer (a planted `*.desktop` or config name) return at once instead of blocking this thread
+/// forever; a regular file ignores the flag. The type check runs on the opened handle, so a name
+/// swapped for a FIFO after a `stat` cannot slip through.
+pub fn open_regular_file(path: &Path) -> io::Result<fs::File> {
     const O_NONBLOCK: i32 = 0o4000;
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NONBLOCK)
         .open(path)?;
@@ -83,6 +84,12 @@ pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
+    Ok(file)
+}
+
+/// Read at most one byte past the limit so an oversized file is detected without loading it whole.
+pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = open_regular_file(path)?;
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(MAX_CONFIG_BYTES + 1)
@@ -599,5 +606,29 @@ mod tests {
     fn atomic_write_rejects_path_without_a_file_name() {
         let error = atomic_write_text(Path::new("/"), "x").expect_err("no file name");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn open_regular_file_refuses_a_fifo_without_blocking() {
+        let dir = temp_dir("fifo");
+        let fifo = dir.join("planted.desktop");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let (sent, received) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let outcome = open_regular_file(&path).map(drop).map_err(|e| e.kind());
+            let _ = sent.send(outcome);
+        });
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open_regular_file returned without blocking");
+        assert_eq!(outcome, Err(io::ErrorKind::InvalidData));
+        let read = read_bounded(&fifo).map_err(|e| e.kind());
+        assert_eq!(read, Err(io::ErrorKind::InvalidData));
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

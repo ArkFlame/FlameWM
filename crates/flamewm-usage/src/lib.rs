@@ -35,7 +35,8 @@ pub fn claude_token(home: &Path, config_dir: Option<&str>) -> Option<String> {
     let dir = config_dir
         .filter(|d| !d.is_empty())
         .map_or_else(|| home.join(".claude"), Into::into);
-    parse_claude_credentials(&std::fs::read_to_string(dir.join(".credentials.json")).ok()?)
+    let body = flamewm_api::safe_config::read_text(&dir.join(".credentials.json")).ok()?;
+    parse_claude_credentials(&body)
 }
 
 /// Command Code API key from `COMMAND_CODE_API_KEY`, trimmed; `None` when empty or unset.
@@ -58,8 +59,8 @@ pub fn codex_credentials(
     let dir = codex_home
         .filter(|d| !d.is_empty())
         .map_or_else(|| home.join(".codex"), Into::into);
-    let root: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("auth.json")).ok()?).ok()?;
+    let text = flamewm_api::safe_config::read_text(&dir.join("auth.json")).ok()?;
+    let root: Value = serde_json::from_str(&text).ok()?;
     let tokens = root.get("tokens")?;
     let token = tokens.get("access_token")?.as_str()?.trim();
     if token.is_empty() {
@@ -269,7 +270,7 @@ pub fn claude_credential_state(
     let dir = config_dir
         .filter(|d| !d.is_empty())
         .map_or_else(|| home.join(".claude"), Into::into);
-    std::fs::read_to_string(dir.join(".credentials.json"))
+    flamewm_api::safe_config::read_text(&dir.join(".credentials.json"))
         .map_or(CredentialState::Missing, |body| {
             parse_claude_credential_state(&body, now_ms)
         })
@@ -492,6 +493,37 @@ mod tests {
         assert_eq!(claude_token(&root.join("empty"), None), None);
         assert_eq!(commandcode_token(Some("  ")), None);
         assert_eq!(commandcode_token(Some(" key ")).as_deref(), Some("key"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn credential_files_over_the_cap_or_not_regular_read_as_missing() {
+        let root = std::env::temp_dir().join(format!("flamewm-usage-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let claude = root.join(".claude");
+        let codex = root.join(".codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        // Valid JSON padded past the shared config cap: it must be refused, never parsed.
+        let padded = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"t"}},"tokens":{{"access_token":"t"}}}}{}"#,
+            " ".repeat(flamewm_api::safe_config::MAX_CONFIG_BYTES as usize)
+        );
+        std::fs::write(claude.join(".credentials.json"), &padded).unwrap();
+        std::fs::write(codex.join("auth.json"), &padded).unwrap();
+        assert_eq!(claude_token(&root, None), None);
+        assert_eq!(codex_credentials(&root, None), None);
+        assert_eq!(claude_credential_state(&root, None, 0), CredentialState::Missing);
+        // A FIFO planted under the credential name is refused instead of blocking the reader.
+        let credentials = claude.join(".credentials.json");
+        std::fs::remove_file(&credentials).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&credentials)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(claude_token(&root, None), None);
+        assert_eq!(claude_credential_state(&root, None, 0), CredentialState::Missing);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -65,10 +65,10 @@ fn create_shortcut_entry(source: &Path, directory: &Path) -> Result<(), String> 
 
 /// Copies `source` to a path that must not exist yet (`create_new`), keeping the permission bits like
 /// `fs::copy`. A file that appeared since the name was picked is never truncated; a failed copy removes
-/// only the file this call created.
+/// only the file this call created. A non-regular source (FIFO, device) is refused before reading.
 fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut input = fs::File::open(source)?;
+    let mut input = flamewm_api::safe_config::open_regular_file(source)?;
     let mode = input.metadata()?.mode() & 0o777;
     let mut output = fs::OpenOptions::new()
         .write(true)
@@ -242,5 +242,35 @@ pub(crate) fn entry_row_id(action: EntryMenuAction) -> &'static str {
         EntryMenuAction::Convert => "menu-row-convert",
         EntryMenuAction::Properties => "menu-row-properties",
         EntryMenuAction::Delete => "menu-row-delete",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_new_refuses_a_fifo_source_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("flamewm-files-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("planted.desktop");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let destination = dir.join("copy.desktop");
+        let (sent, received) = std::sync::mpsc::channel();
+        let (from, to) = (fifo.clone(), destination.clone());
+        std::thread::spawn(move || {
+            let _ = sent.send(copy_new(&from, &to).map_err(|error| error.kind()));
+        });
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("copy_new returned without blocking");
+        assert_eq!(outcome, Err(std::io::ErrorKind::InvalidData));
+        assert!(!destination.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

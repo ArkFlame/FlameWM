@@ -161,6 +161,11 @@ fn copy_tree(source: &Path, destination: &Path, sync: bool) -> Result<(), String
         }
         return Ok(());
     }
+    // `fs::copy` opens the source, and opening a FIFO with no writer blocks forever. Only regular
+    // files are copied; devices, sockets and FIFOs are refused before any open.
+    if !meta.is_file() {
+        return Err(format!("{}: special file not copied", source.display()));
+    }
     fs::copy(source, destination).map_err(|error| format!("{}: {error}", source.display()))?;
     // A cross-device move unlinks the source next: the copy must be on disk before that.
     if sync {
@@ -647,6 +652,33 @@ mod tests {
         assert!(message.contains(&dst.display().to_string()), "{message}");
 
         unlock(&dst);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_refuses_a_fifo_inside_a_folder_without_blocking() {
+        let root = temp_dir("fifo-copy");
+        let source = root.join("folder");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), b"x").unwrap();
+        let fifo = source.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        // A FIFO with no writer would block `fs::copy` forever: run the copy off-thread, with a timeout.
+        let (sent, received) = std::sync::mpsc::channel();
+        let (from, to) = (source.clone(), root.join("copy"));
+        std::thread::spawn(move || {
+            let _ = sent.send(copy_tree(&from, &to, false));
+        });
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("copy_tree returned without blocking");
+        let message = outcome.unwrap_err();
+        assert_eq!(message, format!("{}: special file not copied", fifo.display()));
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -323,18 +323,35 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
         Ok(()) => Ok(()),
         Err(Errno::EXIST) => Err(RenameFailure::Exists),
         Err(Errno::XDEV) => Err(RenameFailure::CrossDevice),
-        // Filesystems without RENAME_NOREPLACE: check-then-rename, bounded by the caller's retry.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
-            if fs::symlink_metadata(to).is_ok() {
-                Err(RenameFailure::Exists)
-            } else {
-                fs::rename(from, to).map_err(RenameFailure::Failed)
-            }
-        }
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => move_by_link(from, to),
         Err(other) => Err(RenameFailure::Failed(io::Error::from_raw_os_error(
             other.raw_os_error(),
         ))),
     }
+}
+
+/// No-replace move for filesystems without `RENAME_NOREPLACE`. A hard link is the atomic primitive:
+/// `linkat` fails with `EEXIST` when the target exists, so nothing is replaced. The source name is
+/// unlinked only after the link exists; if that unlink fails, the new name is removed and the file
+/// stays where it was.
+fn move_by_link(from: &Path, to: &Path) -> Result<(), RenameFailure> {
+    use rustix::fs::{AtFlags, CWD, linkat};
+    use rustix::io::Errno;
+    if let Err(error) = linkat(CWD, from, CWD, to, AtFlags::empty()) {
+        let code = error.raw_os_error();
+        return Err(if code == Some(Errno::EXIST.raw_os_error()) {
+            RenameFailure::Exists
+        } else if code == Some(Errno::XDEV.raw_os_error()) {
+            RenameFailure::CrossDevice
+        } else {
+            RenameFailure::Failed(error)
+        });
+    }
+    fs::remove_file(from).map_err(|error| {
+        // `to` is a second name for the same inode, so removing it leaves the source data intact.
+        let _ = fs::remove_file(to);
+        RenameFailure::Failed(error)
+    })
 }
 
 /// `fs::copy` replacement that never follows a planted entry at `to`: any existing name is removed
@@ -450,6 +467,26 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn move_by_link_never_replaces_a_target_that_already_exists() {
+        let root = unique_test_root("move-by-link");
+        fs::create_dir_all(&root).unwrap();
+        let from = root.join("download.bin");
+        let taken = root.join("taken.bin");
+        let free = root.join("free.bin");
+        fs::write(&from, b"incoming").unwrap();
+        fs::write(&taken, b"already here").unwrap();
+
+        assert!(matches!(move_by_link(&from, &taken), Err(RenameFailure::Exists)));
+        assert_eq!(fs::read(&taken).unwrap(), b"already here");
+        assert_eq!(fs::read(&from).unwrap(), b"incoming");
+
+        assert!(move_by_link(&from, &free).is_ok());
+        assert!(!from.exists());
+        assert_eq!(fs::read(&free).unwrap(), b"incoming");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
