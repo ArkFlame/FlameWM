@@ -168,7 +168,8 @@ pub fn project_context_menu(
         }
         crate::ContextMenuKind::StartApp(app) => {
             // Row 0 is the favorite toggle for the current state (the hidden pair member is
-            // cleared); row 1 is Properties. The keyboard highlight selects between them.
+            // cleared); row 1 is Properties. The keyboard highlight selects between them; with no
+            // highlight yet neither row is marked, as on every other row menu.
             let favorite = start_favorites.iter().any(|id| id == app.as_str());
             let (shown, hidden) = if favorite {
                 ("context-start-remove", "context-start-add")
@@ -178,13 +179,9 @@ pub fn project_context_menu(
             document.visible(shown, true)?;
             document.visible(hidden, false)?;
             document.visible("context-start-properties", true)?;
-            mark_menu_row(document, shown, overflow_highlight != Some(1))?;
+            mark_menu_row(document, shown, overflow_highlight == Some(0))?;
             mark_menu_row(document, hidden, false)?;
-            mark_menu_row(
-                document,
-                "context-start-properties",
-                overflow_highlight == Some(1),
-            )?;
+            mark_menu_row(document, "context-start-properties", overflow_highlight == Some(1))?;
         }
     }
     Ok(())
@@ -269,6 +266,39 @@ mod tests {
             recorded.attribute("context-workspace-insert-after", "aria-disabled"),
             Some("false")
         );
+    }
+
+    #[test]
+    fn start_app_rows_are_highlighted_only_by_the_keyboard_highlight() {
+        let state = ContextMenuState {
+            kind: ContextMenuKind::StartApp(flamewm_api::DesktopAppId::new("org.example.editor")),
+            revision: 1,
+            output: None,
+            interaction: None,
+            anchor: None,
+        };
+        let selected = |highlight: Option<usize>| {
+            let mut inner = NullDocument;
+            let mut document = Recording::new(&mut inner);
+            project_context_menu(
+                &mut document,
+                &ShellSnapshot::default(),
+                &SettingsSnapshot::new(1),
+                Some(&state),
+                &[],
+                highlight,
+            )
+            .unwrap();
+            let recorded = document.recorded;
+            (
+                recorded.attribute("context-start-add", "aria-selected") == Some("true"),
+                recorded.attribute("context-start-properties", "aria-selected") == Some("true"),
+            )
+        };
+        // Nothing is highlighted until an arrow key moves the highlight, matching Enter's no-op.
+        assert_eq!(selected(None), (false, false));
+        assert_eq!(selected(Some(0)), (true, false));
+        assert_eq!(selected(Some(1)), (false, true));
     }
 
     #[test]
