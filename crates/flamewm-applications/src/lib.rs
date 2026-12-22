@@ -96,6 +96,18 @@ mod desktop_label_metadata_tests {
         assert_eq!(desktop_file_display_name(&file).as_deref(), Some("Correct"));
         std::fs::remove_file(file).unwrap();
     }
+    #[test]
+    fn display_name_decodes_desktop_entry_escapes_like_the_launcher_parser() {
+        assert_eq!(
+            desktop_entry_display_name("[Desktop Entry]\nName=Tom\\sJerry\n").as_deref(),
+            Some("Tom Jerry")
+        );
+        assert_eq!(
+            desktop_entry_display_name("[Desktop Entry]\nName=A\\\\B\n").as_deref(),
+            Some("A\\B")
+        );
+        assert_eq!(desktop_entry_display_name("[Desktop Entry]\nName=\\s\n"), None);
+    }
 }
 
 #[cfg(test)]

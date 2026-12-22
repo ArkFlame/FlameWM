@@ -36,7 +36,11 @@ pub fn desktop_entry_display_name(contents: &str) -> Option<String> {
     let labels = desktop_entry_labels(contents, "Name");
     let env = |name: &str| std::env::var(name).ok();
     let locales = locale_preference_from_env(&env);
+    // Same order as the launcher parser: string escapes decode first, then an
+    // all-whitespace result (e.g. `Name=\s`) counts as no name.
     select_localized(&labels, "Name", &locales)
+        .map(|value| unescape_string_value(&value))
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// Collects `key` and `key[locale]` values from the `[Desktop Entry]` group. Empty values are ignored.
