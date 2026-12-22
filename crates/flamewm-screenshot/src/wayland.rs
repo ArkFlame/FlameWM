@@ -28,6 +28,7 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::{
 };
 
 use crate::capture::{Image, Rect};
+use crate::outputs::{self, Grid, Output};
 
 /// A screencopy attempt that reached the compositor and did not produce pixels. `Ok(None)` from
 /// the capture functions is the separate "protocol not available" case and is never an error.
@@ -120,6 +121,30 @@ fn xrgb_to_rgba(src: &[u8], width: u32, height: u32, y_invert: bool) -> Option<V
     xrgb_to_rgba_in_place(&mut out, width, height, y_invert).then_some(out)
 }
 
+/// What the compositor has reported about one bound `wl_output`, filled in by its events.
+struct OutputState {
+    id: ObjectId,
+    /// Position in the logical layout, from `wl_output.geometry`.
+    x: i32,
+    y: i32,
+    /// Physical size of the current mode, from `wl_output.mode`; `(0, 0)` until reported.
+    mode: (u32, u32),
+    /// Integer scale from `wl_output.scale`; 1 until reported.
+    scale: u32,
+}
+
+impl OutputState {
+    fn new(id: ObjectId) -> Self {
+        Self {
+            id,
+            x: 0,
+            y: 0,
+            mode: (0, 0),
+            scale: 1,
+        }
+    }
+}
+
 /// What the compositor announced and reported for one frame.
 #[derive(Default)]
 struct Frame {
@@ -145,9 +170,11 @@ struct Client {
     /// `copy`, cleared on that frame's `ready` or `failed`: screencopy never promises a
     /// `wl_buffer.release`, so the frame event is the only reliable end of use.
     busy_buffer: Option<ObjectId>,
-    /// Refresh of the output's `current` mode, in millihertz, as the last `wl_output.mode` with the
+    /// Refresh of the first output's `current` mode, in millihertz, as its `wl_output.mode` with the
     /// current flag reported it. `None` until such an event arrives.
     output_refresh_millihz: Option<i32>,
+    /// Every bound output, in the same order as `Screencopy::outputs`.
+    outputs: Vec<OutputState>,
 }
 
 /// Geometry and format a cached shm slot was created for. A slot is reused only on an exact match.
@@ -222,7 +249,8 @@ pub struct Screencopy {
     qh: QueueHandle<Client>,
     client: Client,
     manager: ZwlrScreencopyManagerV1,
-    output: WlOutput,
+    /// Every advertised output, in registry order; the index addresses one of them in `capture_*`.
+    outputs: Vec<WlOutput>,
     shm: WlShm,
     /// Recycled RGBA buffer for region captures, handed back through [`Screencopy::recycle`].
     spare: Vec<u8>,
@@ -237,9 +265,9 @@ impl Drop for Screencopy {
 }
 
 impl Screencopy {
-    /// Connects once and binds the screencopy globals once.
+    /// Connects once, binds the screencopy manager and every output once, and learns their layout.
     ///
-    /// `Ok(None)` means no configured Wayland connection, shm or screencopy output.
+    /// `Ok(None)` means no configured Wayland connection, shm, screencopy or output global.
     /// Connection, registry and bind errors do not permit reading the X11 root.
     pub fn connect() -> Result<Option<Self>, String> {
         if std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -248,15 +276,21 @@ impl Screencopy {
             return Ok(None);
         }
         let conn = Connection::connect_to_env().map_err(|e| format!("wayland connection: {e}"))?;
-        let (globals, queue) =
+        let (globals, mut queue) =
             registry_queue_init::<Client>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
         let qh = queue.handle();
         let Some(manager) = bind_optional::<ZwlrScreencopyManagerV1>(&globals, &qh, 1..=3)? else {
             return Ok(None);
         };
-        let Some(output) = bind_optional::<WlOutput>(&globals, &qh, 1..=4)? else {
+        let mut client = Client::connected();
+        let outputs = bind_outputs(&globals, &qh, &mut client);
+        if outputs.is_empty() {
             return Ok(None);
-        };
+        }
+        // One roundtrip delivers the geometry, mode and scale events sent after each bind.
+        queue
+            .roundtrip(&mut client)
+            .map_err(|e| format!("wayland outputs: {e}"))?;
         let shm: WlShm = match globals.bind(&qh, 1..=1, ()) {
             Ok(shm) => shm,
             Err(error) => {
@@ -269,13 +303,35 @@ impl Screencopy {
             _globals: globals,
             queue,
             qh,
-            client: Client::connected(),
+            client,
             manager,
-            output,
+            outputs,
             shm,
             spare: Vec::new(),
             slot: None,
         }))
+    }
+
+    /// Every bound output in registry order, with its logical rectangle and scale. An output whose
+    /// mode has not arrived has an empty rectangle, which the callers skip.
+    #[must_use]
+    pub fn layout(&self) -> Vec<Output> {
+        self.client
+            .outputs
+            .iter()
+            .map(|state| {
+                let (w, h) = state.mode;
+                Output {
+                    rect: Rect {
+                        x: state.x,
+                        y: state.y,
+                        w: w / state.scale,
+                        h: h / state.scale,
+                    },
+                    scale: state.scale,
+                }
+            })
+            .collect()
     }
 
     /// Refresh of the captured output in millihertz. One roundtrip delivers the `wl_output.mode`
@@ -287,21 +343,52 @@ impl Screencopy {
             .filter(|millihz| *millihz > 0)
     }
 
-    /// Captures one full output on the existing connection.
-    ///
-    /// `Ok(Some)` is a frame. `Err` means screencopy exists but this capture failed, including a
-    /// session an earlier error already invalidated: the caller must not fall back to X11 then.
-    pub fn capture(&mut self) -> Result<Option<Image>, ScreencopyError> {
-        self.capture_until(&AtomicBool::new(false))
+    /// Every bound output in one capture each, joined into a canvas with [`outputs::compose`]. A
+    /// single output is returned as its own frame. `Ok(None)` when no output has a mode yet.
+    fn capture_all(&mut self) -> Result<Option<Captured>, ScreencopyError> {
+        let layout = self.layout();
+        let Some(canvas) = outputs::canvas(&layout) else {
+            return Ok(None);
+        };
+        let mut parts = Vec::with_capacity(layout.len());
+        for (index, output) in layout.iter().enumerate() {
+            if output.is_empty() {
+                continue;
+            }
+            let Some(image) = self.capture_output_until(index, &AtomicBool::new(false))? else {
+                return Ok(None);
+            };
+            let grid = Grid {
+                rect: output.rect,
+                px: (image.width, image.height),
+            };
+            parts.push((grid, image));
+        }
+        if let [_] = parts.as_slice() {
+            let (grid, image) = parts.remove(0);
+            return Ok(Some(Captured { grid, image }));
+        }
+        let image = outputs::compose(canvas, &parts).ok_or_else(|| {
+            ScreencopyError::Failed("desktop capture exceeds the raw-frame size limit".into())
+        })?;
+        Ok(Some(Captured {
+            grid: canvas,
+            image,
+        }))
     }
 
-    /// Wait for compositor approval without reading the raw frame back into userspace.
-    fn probe(&mut self) -> Result<(u32, u32), ScreencopyError> {
-        self.capture_with(&AtomicBool::new(false), |_, (w, h, _), _| Ok((w, h)))?
+    /// Wait for compositor approval of a copy of output `index`, without reading the frame back.
+    fn probe(&mut self, index: usize) -> Result<(u32, u32), ScreencopyError> {
+        self.capture_with(&AtomicBool::new(false), index, |_, (w, h, _), _| Ok((w, h)))?
             .ok_or_else(|| ScreencopyError::Failed("recording probe cancelled".into()))
     }
 
-    pub fn capture_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, ScreencopyError> {
+    /// Captures output `index` as one frame, cancellable through `stop`.
+    pub fn capture_output_until(
+        &mut self,
+        index: usize,
+        stop: &AtomicBool,
+    ) -> Result<Option<Image>, ScreencopyError> {
         // The spare travels through the readback closure, which `receive` may
         // drop uncalled (cancellation) or an error arm may short-circuit.
         // Cancellation keeps the session usable, so the buffer must survive
@@ -310,7 +397,7 @@ impl Screencopy {
         // Restoring on an invalidating `Err` is harmless: that session never
         // captures again, but the allocation is not dropped early either.
         let spare = std::cell::RefCell::new(std::mem::take(&mut self.spare));
-        let result = self.capture_with(stop, |file, (width, height, len), y_invert| {
+        let result = self.capture_with(stop, index, |file, (width, height, len), y_invert| {
             // Every byte is overwritten by the read below, so only the length
             // change needs work: a recycled buffer is reused without a fresh
             // full-frame allocation or zero fill.
@@ -335,7 +422,7 @@ impl Screencopy {
         result
     }
 
-    /// Captures only `rect` (output coordinates) of a frame whose size must equal `expected`.
+    /// Captures only `rect` (pixels of output `index`) of a frame whose size must equal `expected`.
     ///
     /// The compositor still fills the whole shm frame, but only the selected rows are read back,
     /// into a buffer recycled through [`Screencopy::recycle`]. The outer `Err` is a broken session;
@@ -344,15 +431,16 @@ impl Screencopy {
     pub fn capture_region_until(
         &mut self,
         stop: &AtomicBool,
+        index: usize,
         rect: Rect,
         expected: (u32, u32),
     ) -> Result<Option<Result<Image, String>>, ScreencopyError> {
-        // As in `capture_until`: a cancellation, or the geometry/region
+        // As in `capture_output_until`: a cancellation, or the geometry/region
         // mismatches below, return without consuming the spare while leaving
         // the session usable, so keep it in a cell and restore the unconsumed
         // buffer afterwards instead of dropping it with the closure.
         let spare = std::cell::RefCell::new(std::mem::take(&mut self.spare));
-        let result = self.capture_with(stop, |file, (width, height, _), y_invert| {
+        let result = self.capture_with(stop, index, |file, (width, height, _), y_invert| {
             if (width, height) != expected {
                 return Ok(Err(
                     "screencopy output geometry changed during recording".into()
@@ -388,6 +476,7 @@ impl Screencopy {
     fn capture_with<T>(
         &mut self,
         stop: &AtomicBool,
+        index: usize,
         readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
     ) -> Result<Option<T>, ScreencopyError> {
         if !self.client.available {
@@ -395,7 +484,10 @@ impl Screencopy {
                 "screencopy session was invalidated by an earlier error".into(),
             ));
         }
-        let frame = self.manager.capture_output(1, &self.output, &self.qh, ());
+        let Some(output) = self.outputs.get(index) else {
+            return Err(ScreencopyError::Failed("no such output".into()));
+        };
+        let frame = self.manager.capture_output(1, output, &self.qh, ());
         if !self.client.begin_capture(frame.id()) {
             return Err(ScreencopyError::Failed(
                 "screencopy session was invalidated by an earlier error".into(),
@@ -425,35 +517,111 @@ impl Screencopy {
     }
 }
 
-/// Captures the whole output with a short-lived session, for callers without a reusable handle.
+/// One captured frame and the root-space grid it covers. For a single output the grid is that output;
+/// for the desktop it is the canvas that every output was pasted into.
+pub struct Captured {
+    pub grid: Grid,
+    pub image: Image,
+}
+
+/// A recording probe: the session that approved a copy of `output`, and the grid that output covers.
+pub struct Probe {
+    pub session: Screencopy,
+    pub output: usize,
+    pub grid: Grid,
+}
+
+fn no_output() -> ScreencopyError {
+    ScreencopyError::Failed("no output holds the capture target".into())
+}
+
+/// Captures every output with a short-lived session and joins them into one desktop frame.
 ///
 /// `Ok(None)` means the Wayland path is not available here. `Err` means setup or capture
 /// was refused or failed; pass the result through [`decide`] and never substitute the X11 root.
-pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
+pub fn capture_desktop() -> Result<Option<Captured>, ScreencopyError> {
     let connected = Screencopy::connect().map_err(ScreencopyError::Failed)?;
     match connected {
-        Some(mut session) => session.capture(),
+        Some(mut session) => session.capture_all(),
         None => Ok(None),
     }
 }
 
-/// The probed output: the session and its pixel size, or `None` when no output is available.
-type ProbeOutput = Result<Option<(Screencopy, (u32, u32))>, ScreencopyError>;
+/// [`capture_desktop`] as a plain frame, for callers that only need the pixels.
+pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
+    capture_desktop().map(|desktop| desktop.map(|desktop| desktop.image))
+}
 
-/// Refresh of the Wayland output in millihertz, for pacing a screencast. `None` when there is no
-/// Wayland connection, no screencopy or output global, or no current mode; the caller then paces
+/// Captures the single output that `select` picks from the layout, as its own frame.
+/// `Ok(None)` and `Err` mean the same as in [`capture_desktop`].
+pub fn capture_selected(
+    select: impl FnOnce(&[Output]) -> Option<usize>,
+) -> Result<Option<Captured>, ScreencopyError> {
+    let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
+        return Ok(None);
+    };
+    let layout = session.layout();
+    let index = select(&layout).ok_or_else(no_output)?;
+    let rect = layout.get(index).ok_or_else(no_output)?.rect;
+    let Some(image) = session.capture_output_until(index, &AtomicBool::new(false))? else {
+        return Ok(None);
+    };
+    let grid = Grid {
+        rect,
+        px: (image.width, image.height),
+    };
+    Ok(Some(Captured { grid, image }))
+}
+
+/// Refresh of the first Wayland output in millihertz, for pacing a screencast. `None` when there is
+/// no Wayland connection, no screencopy or output global, or no current mode; the caller then paces
 /// at its default.
 pub fn output_refresh_millihz() -> Option<i32> {
     let mut session = Screencopy::connect().ok()??;
     session.refresh_millihz()
 }
 
-pub fn probe_output() -> ProbeOutput {
+/// Connects, lets `select` pick the output from the layout, and waits for the compositor to approve
+/// a copy of it. `Ok(None)` is the unavailable case; `Err` is refused or broken and must not fall back.
+pub fn probe_output(
+    select: impl FnOnce(&[Output]) -> Option<usize>,
+) -> Result<Option<Probe>, ScreencopyError> {
     let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
         return Ok(None);
     };
-    let size = session.probe()?;
-    Ok(Some((session, size)))
+    let layout = session.layout();
+    let output = select(&layout).ok_or_else(no_output)?;
+    let rect = layout.get(output).ok_or_else(no_output)?.rect;
+    let size = session.probe(output)?;
+    Ok(Some(Probe {
+        session,
+        output,
+        grid: Grid { rect, px: size },
+    }))
+}
+
+/// Binds every advertised `wl_output`, in registry order. `GlobalList::bind` takes only the first
+/// one, which left every other monitor out of the capture.
+fn bind_outputs(
+    globals: &GlobalList,
+    qh: &QueueHandle<Client>,
+    client: &mut Client,
+) -> Vec<WlOutput> {
+    let advertised: Vec<(u32, u32)> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|global| global.interface == "wl_output")
+            .map(|global| (global.name, global.version))
+            .collect()
+    });
+    advertised
+        .into_iter()
+        .map(|(name, version)| {
+            // Version 4 is the newest `wl_output` this crate generates bindings for.
+            let output: WlOutput = globals.registry().bind(name, version.min(4), qh, ());
+            client.outputs.push(OutputState::new(output.id()));
+            output
+        })
+        .collect()
 }
 
 /// Binds `I` if the compositor advertises it, `None` otherwise.
@@ -664,7 +832,7 @@ fn region_within((width, height): (u32, u32), rect: Rect) -> bool {
 /// Keeps whichever buffer has the larger allocation, so recycling never shrinks a warm buffer.
 ///
 /// The spare's length is part of that warmth: nothing on the hand-back paths
-/// (`capture_until`/`capture_region_until` error and cancellation arms, and
+/// (`capture_output_until`/`capture_region_until` error and cancellation arms, and
 /// [`Screencopy::recycle`]) truncates, clears or shrinks it, and the readbacks
 /// resize it to exactly the frame length before filling it, so a steady-size
 /// capture's `resize(len, 0)` is a no-op rather than a per-frame zero fill.
@@ -791,17 +959,41 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for Client {
 impl Dispatch<WlOutput, ()> for Client {
     fn event(
         state: &mut Self,
-        _: &WlOutput,
+        proxy: &WlOutput,
         event: wl_output::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Only the current mode sets the refresh; advertised non-current modes are ignored.
-        if let wl_output::Event::Mode { flags, refresh, .. } = event
-            && matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current))
-        {
-            state.output_refresh_millihz = Some(refresh);
+        let is_first = state.outputs.first().is_some_and(|first| first.id == proxy.id());
+        let Some(output) = state.outputs.iter_mut().find(|output| output.id == proxy.id()) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                output.x = x;
+                output.y = y;
+            }
+            // Only the current mode counts; advertised non-current modes are ignored.
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } if matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current)) => {
+                output.mode = (
+                    u32::try_from(width).unwrap_or(0),
+                    u32::try_from(height).unwrap_or(0),
+                );
+                // The refresh pacing a screencast uses is the first output's, as it always was.
+                if is_first {
+                    state.output_refresh_millihz = Some(refresh);
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                output.scale = u32::try_from(factor).unwrap_or(1).max(1);
+            }
+            _ => {}
         }
     }
 }

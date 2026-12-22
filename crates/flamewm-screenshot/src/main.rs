@@ -4,6 +4,7 @@
 mod capture;
 mod clipboard;
 mod notify;
+mod outputs;
 mod portal;
 mod record;
 mod region;
@@ -359,17 +360,27 @@ fn new_file(
     Ok(())
 }
 
+/// What a selection resolved to: the rectangle in pixels of the frame that holds it, that frame when
+/// screencopy supplied one, whether the frame is screencopy's, and where the frame sits in root space.
+/// The X11 root frame needs no grid because its pixels are root pixels.
+type Selection = (Rect, Option<Image>, bool, Option<outputs::Grid>);
+
 fn selection(
     conn: &x11rb::rust_connection::RustConnection,
     screen: usize,
     mode: Mode,
     backend: &dyn capture::Capture,
-) -> Result<(Rect, Option<Image>, bool), String> {
+) -> Result<Selection, String> {
     let root = conn.setup().roots[screen].root;
     let full = capture::root_bounds(conn, screen);
     match mode {
-        Mode::Full => Ok((full, None, false)),
-        Mode::Screen => Ok((capture::current_screen(conn, root, full)?, None, false)),
+        Mode::Full => Ok((full, None, false, None)),
+        Mode::Screen => Ok((
+            capture::current_screen(conn, root, full)?,
+            None,
+            false,
+            None,
+        )),
         Mode::Active | Mode::Window => {
             let window = if mode == Mode::Active {
                 capture::active_window(conn, root)?
@@ -379,30 +390,44 @@ fn selection(
             let rect = capture::window_rect(conn, root, window)?
                 .intersect(full)
                 .ok_or("window is offscreen")?;
-            // An XWayland window rect maps onto the composited output. Cropping screencopy
-            // captures the pixels the user sees; native Wayland windows have no X11 handle and
-            // remain unaddressable here (see --help).
-            if let Some(image) = wayland::capture_output()? {
-                let mapped =
-                    region::scale_rect(rect, (full.w, full.h), (image.width, image.height));
-                return Ok((mapped, Some(image), true));
+            // An XWayland window rect is in root space. Screencopy frames are per output, so the
+            // window is cropped from the output that holds most of it. Native Wayland windows have
+            // no X11 handle and remain unaddressable here (see --help).
+            if let Some(selected) =
+                wayland::capture_selected(|layout| outputs::index_for_rect(layout, rect))?
+            {
+                let mapped = outputs::root_to_px(selected.grid, rect);
+                return Ok((mapped, Some(selected.image), true, Some(selected.grid)));
             }
-            Ok((rect, None, false))
+            Ok((rect, None, false, None))
         }
         Mode::Region => {
             // The X11 root never holds native Wayland windows, so on a Wayland session the frozen
             // frame comes from screencopy. A screencopy failure is reported, not replaced by black.
             // The flag records the source: an X11 root frame is still an X11 root frame.
-            let (full_image, from_screencopy) = match wayland::capture_output()? {
-                Some(image) => (image, true),
-                None => (backend.capture(full)?, false),
+            let (full_image, from_screencopy, grid) = match wayland::capture_desktop()? {
+                Some(desktop) => (desktop.image, true, Some(desktop.grid)),
+                None => (backend.capture(full)?, false, None),
             };
             let Some(rect) = ui::select_region(conn, screen, &full_image)? else {
                 return Err("cancelled".into());
             };
-            Ok((rect, Some(full_image), from_screencopy))
+            Ok((rect, Some(full_image), from_screencopy, grid))
         }
     }
+}
+
+/// The output `--screen` means: the one the pointer is on. A single output needs no pointer, and
+/// without an X11 connection the pointer cannot be placed, so `None` reports that.
+fn pointer_output(layout: &[outputs::Output]) -> Option<usize> {
+    if layout.len() <= 1 {
+        return Some(0);
+    }
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let full = capture::root_bounds(&conn, screen);
+    let pointer_screen = capture::current_screen(&conn, root, full).ok()?;
+    outputs::index_for_rect(layout, pointer_screen)
 }
 
 /// Creates the output file exclusively (mode 0600) so that this process owns it. An existing
@@ -624,7 +649,13 @@ fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(o.delay);
         }
         delayed = true;
-        if let Some(image) = wayland::capture_output()? {
+        let frame = match o.mode {
+            Mode::Screen => {
+                wayland::capture_selected(pointer_output)?.map(|selected| selected.image)
+            }
+            _ => wayland::capture_output()?,
+        };
+        if let Some(image) = frame {
             if o.cursor {
                 eprintln!("FlameWM: --cursor is not drawn on Wayland screencopy captures");
             }
@@ -642,7 +673,8 @@ fn run(args: &[String]) -> Result<(), String> {
     if !delayed && o.delay > Duration::ZERO {
         std::thread::sleep(o.delay);
     }
-    let (rect, full_image, from_screencopy) = match selection(&conn, screen, o.mode, &backend) {
+    let (rect, full_image, from_screencopy, grid) = match selection(&conn, screen, o.mode, &backend)
+    {
         Ok(found) => found,
         Err(e) if e == "cancelled" => {
             eprintln!("FlameWM: screenshot cancelled");
@@ -670,7 +702,13 @@ fn run(args: &[String]) -> Result<(), String> {
         // One probe fixes the output geometry for the whole recording. Only an absent screencopy
         // protocol falls back to the X11 root; a refused or failed screencopy (for example a locked
         // session) aborts before any frame is written, because the root would expose hidden windows.
-        let probe = match wayland::decide(wayland::probe_output()) {
+        // Screencopy reads one output at a time, so the probe takes the output that holds the region
+        // in root space, and the region is then rewritten in that output's own pixels. The X11 root
+        // path already has root pixels.
+        let root = grid.map_or(rect, |grid| outputs::px_to_root(grid, rect));
+        let probe = match wayland::decide(wayland::probe_output(|layout| {
+            outputs::index_for_rect(layout, root)
+        })) {
             wayland::Decision::Captured(probe) => Some(probe),
             wayland::Decision::Fallback => None,
             wayland::Decision::Refuse(error) => {
@@ -679,6 +717,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 ));
             }
         };
+        let rect = probe
+            .as_ref()
+            .map_or(root, |probe| outputs::root_to_px(probe.grid, root));
         let make_source = record::frames(rect, probe)?;
         let stats = record_video(
             rect,

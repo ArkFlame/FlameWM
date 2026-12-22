@@ -678,6 +678,7 @@ fn check_screencopy_rect((width, height): (u32, u32), rect: Rect) -> Result<(), 
 pub struct ScreencopyFrames {
     rect: Rect,
     size: (u32, u32),
+    output: usize,
     session: crate::wayland::Screencopy,
 }
 
@@ -693,7 +694,7 @@ impl FrameSource for ScreencopyFrames {
         // timestamp the session happened to set at buffer construction.
         Ok(self
             .session
-            .capture_region_until(stop, self.rect, self.size)?
+            .capture_region_until(stop, self.output, self.rect, self.size)?
             // The session reports a per-frame failure inside the option: surface it as the
             // frame error instead of treating it as "no frame".
             .transpose()?
@@ -737,20 +738,22 @@ impl FrameSource for Source {
     }
 }
 
-/// Transfers the approved Wayland source or opens an X11 connection on the capture worker.
+/// Transfers the approved Wayland source or opens an X11 connection on the capture worker. `rect` is in
+/// pixels of the probed output.
 pub fn frames(
     rect: Rect,
-    probe: Option<(crate::wayland::Screencopy, (u32, u32))>,
+    probe: Option<crate::wayland::Probe>,
 ) -> Result<impl FnOnce() -> Result<Source, String> + Send, String> {
-    if let Some((_, size)) = &probe {
-        check_screencopy_rect(*size, rect)?;
+    if let Some(probe) = &probe {
+        check_screencopy_rect(probe.grid.px, rect)?;
     }
     Ok(move || match probe {
         None => x11_frames(rect)().map(Source::X11),
-        Some((session, size)) => Ok(Source::Screencopy(ScreencopyFrames {
+        Some(probe) => Ok(Source::Screencopy(ScreencopyFrames {
             rect,
-            size,
-            session,
+            size: probe.grid.px,
+            output: probe.output,
+            session: probe.session,
         })),
     })
 }
