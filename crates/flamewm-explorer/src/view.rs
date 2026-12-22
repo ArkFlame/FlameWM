@@ -237,26 +237,22 @@ where
     if prefix.is_empty() || len == 0 {
         return None;
     }
-    // ASCII keystrokes cover the common path without allocating a lowercase prefix; the
-    // case-insensitive byte comparison also avoids folding each candidate name.
-    let ascii_prefix = prefix.is_ascii();
     // Fold per character, like `starts_with_lowercase` folds the names: `str::to_lowercase` maps a
     // word-final Σ to ς, so "ΟΣ" became "ος" and never matched the name "ΟΣΟΣ" folded to "οσοσ".
-    let unicode_prefix = (!ascii_prefix).then(|| {
-        prefix
-            .chars()
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    });
+    // One short prefix string per keystroke is the only allocation; the names are never copied.
+    let folded: String = prefix.chars().flat_map(char::to_lowercase).collect();
+    let ascii_prefix = prefix.is_ascii();
     let from = from.min(len);
     // A match before `from` is only used when the wrapped scan finds nothing at or after it.
     let mut wrap = None;
     for (index, name) in names.enumerate() {
-        let matches = if ascii_prefix {
+        // The byte fast path is exact only for an ASCII name: a non-ASCII name can fold to ASCII
+        // ("K" U+212A folds to "k", "İ" to "i" + a combining mark), so it takes the folding path.
+        let matches = if ascii_prefix && name.is_ascii() {
             name.get(..prefix.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
         } else {
-            starts_with_lowercase(name, unicode_prefix.as_deref().unwrap_or_default())
+            starts_with_lowercase(name, &folded)
         };
         if matches {
             if index >= from {
@@ -616,6 +612,20 @@ mod tests {
         assert_eq!(matched("ΟΣΟΣ.T"), Some(0));
         assert_eq!(matched("άλ"), Some(1));
         assert_eq!(matched("ΟΣΑ"), None);
+    }
+
+    #[test]
+    fn typeahead_matches_a_non_ascii_name_by_its_ascii_prefix() {
+        // U+212A KELVIN SIGN folds to "k" and U+0130 folds to "i" plus a combining mark: an ASCII
+        // prefix must match them as the folding path does, not fail on the byte fast path.
+        let names = ["\u{212A}elvin.txt", "\u{130}stanbul.txt", "Other.txt"];
+        let matched =
+            |prefix: &str| typeahead_match_iter(names.iter().copied(), names.len(), prefix, 0);
+        assert_eq!(matched("k"), Some(0));
+        assert_eq!(matched("K"), Some(0));
+        assert_eq!(matched("i"), Some(1));
+        assert_eq!(matched("o"), Some(2));
+        assert_eq!(matched("x"), None);
     }
 
     #[test]
