@@ -8,8 +8,11 @@ profile files still exist.
 ## FlameWM behavior
 
 FlameWM keeps its session identity as FlameWM to avoid starting KDE-only
-services such as KScreen. For recognized Chromium desktop entries, the session
+services such as KScreen. For recognized Brave desktop entries, the session
 overlay and application catalog use `flamewm-browser-guard` before launching.
+Other Chromium browsers retain their normal launch behavior when no password
+store switch is present. Explicit KWallet switches are checked, and ambiguous
+switches are paused. Brave's setting cannot establish their existing backend.
 The guard checks the selected KWallet daemon and existing wallet's open status
 without reading secrets or activating a wallet service. The check runs in the
 helper process so it cannot block the window manager's event loop.
@@ -51,6 +54,11 @@ catalog checks recognized desktop IDs even when they invoke wrappers. External
 launchers that directly execute a user-owned desktop entry can bypass the
 guard. Electron apps and terminal launches can also bypass it. Configure the
 original backend explicitly in those applications as needed.
+
+Unqualified non-Brave Chromium launches are unguarded because their original
+backend is unknown. To protect one, specify its verified existing KWallet
+generation in that browser's desktop command. Explicit non-KWallet choices
+remain unchanged.
 
 A source change cannot restore deleted cookies. Do not reset wallets, delete
 browser profiles, or change encryption backends to troubleshoot. Keep existing
