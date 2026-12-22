@@ -342,8 +342,10 @@ impl PowerUi {
     }
 
     /// Asks again while every answer so far was the fail-closed default, at most once per
-    /// [`CAPABILITIES_RETRY`]. A session that really has no capabilities costs one bus call
-    /// per interval; a transient failure no longer disables the power row for the whole lock.
+    /// [`CAPABILITIES_RETRY`] of accumulated tick time. Ticks reach the loop only on non-idle
+    /// turns, so an idle lock sees the safety-net tick (about every 10 s) and asks then. A session
+    /// that really has no capabilities costs one bus call per such tick; a transient failure no
+    /// longer disables the power row for the whole lock.
     fn retry_capabilities(&mut self) -> Effect {
         if self.capabilities != SessionCapabilities::default()
             || self.capabilities_age < CAPABILITIES_RETRY
