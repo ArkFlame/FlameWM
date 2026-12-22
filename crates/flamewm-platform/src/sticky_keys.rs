@@ -48,20 +48,17 @@ pub struct KeyEvent {
     pub mods: u8,
 }
 
-/// Latch state. At most one modifier is latched at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Latch {
-    Idle,
-    /// Applies to the next non-modifier key press, then clears.
-    Armed(Modifier),
-    /// Applies to every non-modifier key press until tapped again.
-    Locked(Modifier),
-}
-
 /// Sticky-keys state. Default is idle and disabled.
+///
+/// Each modifier latches on its own, as XKB's `latched_mods` mask does, so Shift and Ctrl can both
+/// apply to one key (tap Shift, tap Ctrl, press Z for Ctrl+Shift+Z).
+/// Invariant: `armed & locked == 0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StickyKeys {
-    state: Latch,
+    /// Modifier bits that apply to the next non-modifier key press, then clear.
+    armed: u8,
+    /// Modifier bits that apply to every non-modifier key press until tapped again.
+    locked: u8,
     enabled: bool,
 }
 
@@ -75,7 +72,8 @@ impl StickyKeys {
     #[must_use]
     pub const fn new(enabled: bool) -> Self {
         Self {
-            state: Latch::Idle,
+            armed: 0,
+            locked: 0,
             enabled,
         }
     }
@@ -84,7 +82,7 @@ impl StickyKeys {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.state = Latch::Idle;
+            self.clear();
         }
     }
 
@@ -92,20 +90,22 @@ impl StickyKeys {
     /// keys typed on the lock screen never pass the filter, so a latch must not survive into the
     /// first shortcut after unlock.
     pub fn clear(&mut self) {
-        self.state = Latch::Idle;
+        self.armed = 0;
+        self.locked = 0;
     }
 
+    /// Modifier bits currently latched, armed or locked.
     #[must_use]
-    pub const fn latch(&self) -> Latch {
-        self.state
+    pub const fn latched(&self) -> u8 {
+        self.armed | self.locked
     }
 
     /// Processes one key event and returns the event to forward.
     ///
     /// - A modifier press arms it. A second press of the same modifier locks it. Another press of a
-    ///   locked modifier releases the lock.
-    /// - A non-modifier key press gets the latched modifier bit. An armed latch then clears; a locked
-    ///   latch stays.
+    ///   locked modifier releases the lock. Other modifiers keep their own latches.
+    /// - A non-modifier key press gets every latched modifier bit. Armed bits then clear; locked
+    ///   bits stay.
     /// - Releases and disabled state pass the event through unchanged.
     pub fn on_key(&mut self, event: KeyEvent) -> KeyEvent {
         if !self.enabled || !event.pressed {
@@ -113,27 +113,25 @@ impl StickyKeys {
         }
         match event.key {
             Key::Modifier(modifier) => {
-                self.state = match self.state {
-                    Latch::Locked(held) if held == modifier => Latch::Idle,
-                    Latch::Armed(held) if held == modifier => Latch::Locked(modifier),
-                    _ => Latch::Armed(modifier),
-                };
+                let bit = modifier.bit();
+                if self.locked & bit != 0 {
+                    self.locked &= !bit;
+                } else if self.armed & bit != 0 {
+                    self.armed &= !bit;
+                    self.locked |= bit;
+                } else {
+                    self.armed |= bit;
+                }
                 event
             }
-            Key::Other => match self.state {
-                Latch::Idle => event,
-                Latch::Armed(modifier) => {
-                    self.state = Latch::Idle;
-                    KeyEvent {
-                        mods: event.mods | modifier.bit(),
-                        ..event
-                    }
-                }
-                Latch::Locked(modifier) => KeyEvent {
-                    mods: event.mods | modifier.bit(),
+            Key::Other => {
+                let latched = self.latched();
+                self.armed = 0;
+                KeyEvent {
+                    mods: event.mods | latched,
                     ..event
-                },
-            },
+                }
+            }
         }
     }
 }
@@ -161,7 +159,7 @@ mod tests {
     #[test]
     fn default_is_disabled_and_idle() {
         let sticky = StickyKeys::default();
-        assert_eq!(sticky.latch(), Latch::Idle);
+        assert_eq!(sticky.latched(), 0);
         assert_eq!(sticky, StickyKeys::new(false));
     }
 
@@ -170,15 +168,11 @@ mod tests {
         let mut sticky = StickyKeys::new(true);
         let shift = press(Key::Modifier(Modifier::Shift));
         assert_eq!(sticky.on_key(shift), shift);
-        assert_eq!(sticky.latch(), Latch::Armed(Modifier::Shift));
+        assert_eq!(sticky.latched(), SHIFT);
 
         let out = sticky.on_key(other());
         assert_eq!(out.mods, SHIFT, "the next key carries Shift");
-        assert_eq!(
-            sticky.latch(),
-            Latch::Idle,
-            "Shift is released after one key"
-        );
+        assert_eq!(sticky.latched(), 0, "Shift is released after one key");
 
         assert_eq!(sticky.on_key(other()).mods, 0, "following key is plain");
     }
@@ -188,15 +182,38 @@ mod tests {
         let mut sticky = StickyKeys::new(true);
         sticky.on_key(ctrl());
         sticky.on_key(ctrl());
-        assert_eq!(sticky.latch(), Latch::Locked(Modifier::Ctrl));
+        assert_eq!(sticky.latched(), CTRL);
 
         assert_eq!(sticky.on_key(other()).mods, CTRL, "c carries Ctrl");
         assert_eq!(sticky.on_key(other()).mods, CTRL, "v still carries Ctrl");
-        assert_eq!(sticky.latch(), Latch::Locked(Modifier::Ctrl));
+        assert_eq!(sticky.latched(), CTRL);
 
         sticky.on_key(ctrl());
-        assert_eq!(sticky.latch(), Latch::Idle, "third Ctrl tap releases");
+        assert_eq!(sticky.latched(), 0, "third Ctrl tap releases");
         assert_eq!(sticky.on_key(other()).mods, 0);
+    }
+
+    #[test]
+    fn sticky_keys_shift_and_ctrl_latch_together_for_one_key() {
+        let mut sticky = StickyKeys::new(true);
+        sticky.on_key(press(Key::Modifier(Modifier::Shift)));
+        sticky.on_key(ctrl());
+        assert_eq!(sticky.latched(), SHIFT | CTRL, "both taps stay armed");
+
+        assert_eq!(sticky.on_key(other()).mods, SHIFT | CTRL, "Ctrl+Shift+z");
+        assert_eq!(sticky.latched(), 0);
+    }
+
+    #[test]
+    fn sticky_keys_locked_modifier_stays_while_another_arms() {
+        let mut sticky = StickyKeys::new(true);
+        sticky.on_key(ctrl());
+        sticky.on_key(ctrl());
+        sticky.on_key(press(Key::Modifier(Modifier::Shift)));
+        assert_eq!(sticky.latched(), CTRL | SHIFT);
+
+        assert_eq!(sticky.on_key(other()).mods, CTRL | SHIFT);
+        assert_eq!(sticky.on_key(other()).mods, CTRL, "the lock survives");
     }
 
     #[test]
@@ -209,7 +226,7 @@ mod tests {
             mods: 0,
         };
         assert_eq!(sticky.on_key(release), release);
-        assert_eq!(sticky.latch(), Latch::Armed(Modifier::Ctrl));
+        assert_eq!(sticky.latched(), CTRL);
     }
 
     #[test]
@@ -218,7 +235,7 @@ mod tests {
         let shift = press(Key::Modifier(Modifier::Shift));
         assert_eq!(sticky.on_key(shift), shift);
         assert_eq!(sticky.on_key(shift), shift);
-        assert_eq!(sticky.latch(), Latch::Idle);
+        assert_eq!(sticky.latched(), 0);
         assert_eq!(sticky.on_key(other()), other());
     }
 
@@ -227,7 +244,7 @@ mod tests {
         let mut sticky = StickyKeys::new(true);
         sticky.on_key(ctrl());
         sticky.set_enabled(false);
-        assert_eq!(sticky.latch(), Latch::Idle);
+        assert_eq!(sticky.latched(), 0);
         assert_eq!(sticky.on_key(other()).mods, 0);
     }
 }
