@@ -1386,13 +1386,7 @@ impl State {
             let renderer_state = data.lock().ok()?;
             Self::commit_from_renderer_state(&renderer_state)
         })?;
-        crate::presentation::Presentation::build(
-            &commit,
-            &placement,
-            output,
-            crate::presentation::presentation_generation(),
-        )
-        .ok()
+        crate::presentation::Presentation::build(&commit, &placement, output).ok()
     }
 
     /// Plain committed values from smithay's renderer state. Smithay has already resolved the

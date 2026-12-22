@@ -1,4 +1,4 @@
-//! Canonical typed presentation mapping for one (surface, output, generation).
+//! Canonical typed presentation mapping for one (surface, output).
 //!
 //! Spaces, in forward order:
 //! - [`BufferPx`]: raw buffer pixels as committed.
@@ -493,10 +493,9 @@ pub fn to_device_rect(r: Rect<OutputPhysical>) -> Option<(i32, i32, i32, i32)> {
     Some((x0, y0, w, h))
 }
 
-/// The composed presentation of one (surface, placement, output, generation).
+/// The composed presentation of one (surface, placement, output).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Presentation {
-    pub generation: u64,
     /// Buffer pixels to output device pixels.
     pub buffer_forward: Affine<BufferPx, OutputPhysical>,
     /// Surface logical to output device pixels: the single forward map.
@@ -517,7 +516,6 @@ impl Presentation {
         commit: &SurfaceCommit,
         placement: &Placement,
         output: &OutputSpec,
-        generation: u64,
     ) -> Result<Self, &'static str> {
         let buffer_to_surface = buffer_to_surface(commit)?;
         let surface = surface_size(commit)?;
@@ -540,7 +538,6 @@ impl Presentation {
         let client_origin_physical = output_to_physical
             .apply(global_to_output.apply(placement.to_global(Point::new(0.0, 0.0))));
         Ok(Self {
-            generation,
             buffer_forward,
             forward,
             inverse,
@@ -843,7 +840,7 @@ mod tests {
         let fitted = fit(Size::new(800.0, 600.0), target, AspectPolicy::Stretch).unwrap();
         let placement = fullscreen_placement(&fitted, Size::new(800.0, 600.0)).unwrap();
         let out = output((0.0, 0.0), (1366, 768), 1.0, Transform::Normal);
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         assert!(close(p.to_output(Point::new(400.0, 300.0)), 683.0, 384.0));
         assert!(close(p.to_surface(Point::new(683.0, 384.0)), 400.0, 300.0));
         let picked = p.pick(Point::new(683.0, 384.0)).unwrap();
@@ -861,11 +858,10 @@ mod tests {
         let fitted = fit(Size::new(800.0, 600.0), target, AspectPolicy::Stretch).unwrap();
         let placement = fullscreen_placement(&fitted, Size::new(800.0, 600.0)).unwrap();
         let out = output((1366.0, 0.0), (1366, 768), 1.0, Transform::Normal);
-        let p = Presentation::build(&c, &placement, &out, 2).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         assert!(close(p.to_output(Point::new(400.0, 300.0)), 683.0, 384.0));
         let global = Point::new(1366.0 + 683.0, 384.0);
         assert!(close(p.pick(global).unwrap(), 400.0, 300.0));
-        assert_eq!(p.generation, 2);
     }
 
     #[test]
@@ -873,7 +869,7 @@ mod tests {
         let c = commit((1366, 768), 1, Transform::Normal);
         let placement = Placement::new(Point::new(-1366.0, 0.0), (1.0, 1.0), None).unwrap();
         let out = output((-1366.0, 0.0), (1366, 768), 1.0, Transform::Normal);
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         assert!(close(p.to_output(Point::new(0.0, 0.0)), 0.0, 0.0));
         assert!(close(p.to_output(Point::new(1365.0, 767.0)), 1365.0, 767.0));
         // Global (-1, 5) is one pixel left of the output's left edge's neighbour: client x 1365.
@@ -894,7 +890,7 @@ mod tests {
         let c = commit((800, 600), 1, Transform::Normal);
         let placement = fullscreen_placement(&fitted, Size::new(800.0, 600.0)).unwrap();
         let out = output((0.0, 0.0), (1366, 768), 1.0, Transform::Normal);
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         assert!(p.pick(Point::new(100.0, 384.0)).is_none(), "left bar");
         assert!(p.pick(Point::new(1300.0, 384.0)).is_none(), "right bar");
         assert!(close(
@@ -952,7 +948,7 @@ mod tests {
         assert_eq!(out.logical_size().unwrap().w, 768.0);
         let c = commit((100, 100), 1, Transform::Normal);
         let placement = Placement::new(Point::new(0.0, 0.0), (1.0, 1.0), None).unwrap();
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         // Desktop (0,0) -> panel (h - y, x) with area 768x1366 = (1366, 0).
         assert!(close(p.to_output(Point::new(0.0, 0.0)), 1366.0, 0.0));
         let back = p.to_surface(p.to_output(Point::new(12.0, 34.0)));
@@ -965,7 +961,7 @@ mod tests {
         assert_eq!(out.logical_size().unwrap().w, 1366.0);
         let c = commit((800, 600), 1, Transform::Normal);
         let placement = Placement::new(Point::new(0.0, 0.0), (1.0, 1.0), None).unwrap();
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         let phys = p.to_output(Point::new(400.0, 300.0));
         assert!(close(phys, 600.0, 450.0));
         assert_eq!(to_device_px(Point::new(0.5, 2.5)), Some((1, 3)));
@@ -1003,7 +999,7 @@ mod tests {
         let c = commit((1366, 768), 1, Transform::Normal);
         let placement = Placement::new(Point::new(0.0, 0.0), (1.0, 1.0), None).unwrap();
         let out = output((0.0, 0.0), (1366, 768), 1.0, Transform::Normal);
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         assert!(p.is_identity());
         let q = p.to_output(Point::new(12.5, 7.25));
         assert_eq!((q.x, q.y), (12.5, 7.25));
@@ -1017,7 +1013,7 @@ mod tests {
             let out = output((-1366.0, 40.0), (1366, 768), 1.25, t);
             let c = commit((320, 200), 2, Transform::_270);
             let placement = Placement::new(Point::new(-100.0, 20.0), (2.0, 1.5), None).unwrap();
-            let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+            let p = Presentation::build(&c, &placement, &out).unwrap();
             let q = p.to_surface(p.to_output(Point::new(33.0, 17.0)));
             assert!(close(q, 33.0, 17.0), "{t:?}: {q:?}");
         }
@@ -1047,20 +1043,17 @@ mod tests {
         let placement = Placement::new(Point::new(0.0, 0.0), (1.0, 1.0), None).unwrap();
         let out = output((0.0, 0.0), (1366, 768), 1.0, Transform::Normal);
         assert!(
-            Presentation::build(&commit((0, 10), 1, Transform::Normal), &placement, &out, 1)
-                .is_err()
+            Presentation::build(&commit((0, 10), 1, Transform::Normal), &placement, &out).is_err()
         );
         assert!(
-            Presentation::build(&commit((10, 10), 0, Transform::Normal), &placement, &out, 1)
-                .is_err()
+            Presentation::build(&commit((10, 10), 0, Transform::Normal), &placement, &out).is_err()
         );
         let bad_scale = output((0.0, 0.0), (1366, 768), 0.0, Transform::Normal);
         assert!(
             Presentation::build(
                 &commit((10, 10), 1, Transform::Normal),
                 &placement,
-                &bad_scale,
-                1
+                &bad_scale
             )
             .is_err()
         );
@@ -1069,8 +1062,7 @@ mod tests {
             Presentation::build(
                 &commit((10, 10), 1, Transform::Normal),
                 &placement,
-                &bad_mode,
-                1
+                &bad_mode
             )
             .is_err()
         );
@@ -1079,7 +1071,7 @@ mod tests {
             loc: Point::new(0.0, 0.0),
             size: Size::new(0.0, 4.0),
         });
-        assert!(Presentation::build(&bad_src, &placement, &out, 1).is_err());
+        assert!(Presentation::build(&bad_src, &placement, &out).is_err());
     }
 
     #[test]
@@ -1096,7 +1088,7 @@ mod tests {
         .unwrap();
         let placement = fullscreen_placement(&fitted, Size::new(800.0, 600.0)).unwrap();
         let out = output((0.0, 0.0), (1366, 768), 1.0, Transform::Normal);
-        let p = Presentation::build(&c, &placement, &out, 1).unwrap();
+        let p = Presentation::build(&c, &placement, &out).unwrap();
         assert!((p.stretch().0 - 1366.0 / 800.0).abs() < EPS);
         assert!(close(p.client_origin_physical(), 0.0, 0.0));
         assert!(!p.is_identity());
