@@ -149,6 +149,8 @@ impl DisplayPort for X11Desktop {
             }
             let modes = shared::display_modes(&info.modes, &resource_modes);
             let crtc = info.crtc;
+            // A realised output scale presents the logical framebuffer, not the physical mode.
+            let scale = crate::output_scale::applied_for(&String::from_utf8_lossy(&info.name));
             let (geometry, current_mode) = if crtc != 0 {
                 let c = self
                     .conn
@@ -156,12 +158,15 @@ impl DisplayPort for X11Desktop {
                     .map_err(FlameError::io)?
                     .reply()
                     .map_err(FlameError::io)?;
+                let (width, height) = scale.map_or((c.width, c.height), |(plan, _)| {
+                    (plan.logical_width, plan.logical_height)
+                });
                 (
                     Rect::new(
                         i32::from(c.x),
                         i32::from(c.y),
-                        i32::from(c.width),
-                        i32::from(c.height),
+                        i32::from(width),
+                        i32::from(height),
                     ),
                     ModeId(u64::from(c.mode)),
                 )
@@ -189,7 +194,7 @@ impl DisplayPort for X11Desktop {
                 geometry,
                 current_mode,
                 modes,
-                shell_scale_percent: 100,
+                shell_scale_percent: scale.map_or(100, |(_, percent)| percent),
 
                 rotation: flamewm_api::display::Rotation::Normal,
             });

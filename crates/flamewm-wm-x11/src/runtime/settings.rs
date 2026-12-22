@@ -58,6 +58,8 @@ pub(super) fn publish_settings_snapshot(
     crate::blue_light::set_invert(flamewm_api::blue_light::gamma_inverts(snapshot));
     crate::zoom::set_committed(crate::zoom::committed_from_snapshot(snapshot));
     crate::zoom::set_follow(crate::zoom::follow_from_snapshot(snapshot));
+    // Realised on the WM loop turn (`output_scale::apply`) when the committed scales change.
+    crate::output_scale::set_live(crate::output_scale::scales_from_snapshot(snapshot));
     if let Some(observer) = observer.borrow_mut().as_mut() {
         observer(snapshot);
     }

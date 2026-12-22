@@ -495,6 +495,11 @@ fn run_session(
             {
                 eprintln!("flamewm: blue light filter update failed: {error}");
             }
+            // Output scale: a no-op unless the committed scales changed. Runs before the
+            // magnifier, whose matrix is composed with it.
+            if let Err(error) = crate::output_scale::apply(conn.as_ref(), root) {
+                eprintln!("flamewm: output scale update failed: {error}");
+            }
             // Magnifier output: a no-op unless the runtime level differs from the last send.
             if let Err(error) =
                 crate::zoom_transform::apply(conn.as_ref(), root, crate::zoom::level())

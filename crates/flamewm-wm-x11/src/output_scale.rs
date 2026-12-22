@@ -9,12 +9,46 @@
 //! Planning is pure data with no native handles, so the arithmetic is unit-tested without
 //! an X server.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use x11rb::connection::Connection as _;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::render::Fixed;
+use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::rust_connection::RustConnection;
+use x11rb::CURRENT_TIME;
 
 /// 16.16 fixed-point value for `1.0` (the third diagonal element of the matrix).
 const FIXED_ONE: Fixed = 1 << 16;
+
+thread_local! {
+    /// Per-output scales from the settings snapshot, keyed by connector name.
+    static LIVE: RefCell<BTreeMap<String, u16>> = const { RefCell::new(BTreeMap::new()) };
+    /// Set when `LIVE` changed and the root has not caught up. Starts set, so the first turn also
+    /// clears any scale a crashed WM left on the server.
+    static DIRTY: Cell<bool> = const { Cell::new(true) };
+    /// The scale the root and the CRTC currently realise.
+    static APPLIED: RefCell<Option<Applied>> = const { RefCell::new(None) };
+}
+
+/// A scale realised on the server: the output it covers, its percent and plan, and the physical
+/// root size to return to when the scale is released.
+#[derive(Debug, Clone)]
+struct Applied {
+    output: String,
+    percent: u16,
+    plan: ScalePlan,
+    root_before: (u16, u16),
+}
+
+/// The CRTC-scanned output a scale can apply to. Only a single active output is scaled.
+struct SingleOutput {
+    name: String,
+    physical: (u16, u16),
+}
 
 /// Pure `RandR` scale plan for one output. Contains no native handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +109,195 @@ fn logical_dimension(physical: u16, percent: u16) -> u16 {
 fn scan_extent(entry: Fixed, mode: u16) -> i64 {
     let scaled = i64::from(entry) * i64::from(mode);
     (scaled + i64::from(FIXED_ONE) - 1) / i64::from(FIXED_ONE)
+}
+
+/// Records the committed per-output scales. Only a change marks the root for an update, so an
+/// unchanged settings sync costs nothing on the loop.
+pub(crate) fn set_live(scales: BTreeMap<String, u16>) {
+    LIVE.with(|live| {
+        let mut live = live.borrow_mut();
+        if *live != scales {
+            *live = scales;
+            DIRTY.with(|dirty| dirty.set(true));
+        }
+    });
+}
+
+/// The `scale.<output>` entries of a settings snapshot, keyed by connector name.
+#[must_use]
+pub(crate) fn scales_from_snapshot(snapshot: &SettingsSnapshot) -> BTreeMap<String, u16> {
+    snapshot
+        .values
+        .iter()
+        .filter_map(|(key, value)| {
+            let output = key.strip_prefix("scale.")?;
+            let SettingValue::Integer(percent) = value else {
+                return None;
+            };
+            Some((output.to_owned(), u16::try_from(*percent).ok()?))
+        })
+        .collect()
+}
+
+/// The 1/scale diagonal the server holds for the scale applied to the root; identity when none.
+#[must_use]
+pub(crate) fn inverse() -> Fixed {
+    APPLIED.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(FIXED_ONE, |applied| applied.plan.transform[0][0])
+    })
+}
+
+/// The output's plan and percent when a scale is applied to it, for the display snapshot.
+#[must_use]
+pub(crate) fn applied_for(output: &str) -> Option<(ScalePlan, u16)> {
+    APPLIED.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|applied| applied.output == output)
+            .map(|applied| (applied.plan, applied.percent))
+    })
+}
+
+/// Composes a magnifier matrix with the output scale: `m * diag(inverse, inverse, 1)`. The scale
+/// maps output pixels to logical framebuffer pixels first, so the magnifier keeps working in
+/// logical units and its translation is unchanged.
+#[must_use]
+pub(crate) fn with_output_scale(m: [Fixed; 9], inverse: Fixed) -> [Fixed; 9] {
+    [
+        fixed_mul(m[0], inverse),
+        0,
+        m[2],
+        0,
+        fixed_mul(m[4], inverse),
+        m[5],
+        m[6],
+        m[7],
+        m[8],
+    ]
+}
+
+/// Product of two 16.16 values.
+fn fixed_mul(a: Fixed, b: Fixed) -> Fixed {
+    (i64::from(a) * i64::from(b) / i64::from(FIXED_ONE)) as Fixed
+}
+
+/// Root sizes for a realisation: `(grow, settle)`. The root first grows to cover both the current
+/// and the target size, so the transform can be sent while the old scan region still fits. It then
+/// settles on the target. A shrink must send the transform before the resize, or the server
+/// refuses it (`SetScreenSize` checks every CRTC's transformed bounds).
+#[must_use]
+fn root_extents(current: (u16, u16), target: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+    ((current.0.max(target.0), current.1.max(target.1)), target)
+}
+
+/// Brings the root and the scanning CRTC in line with the committed scales. A no-op unless the
+/// scales changed since the last call. Called on the WM loop turn. A failed realisation is returned
+/// once and not retried every turn; the next committed change tries again.
+pub(crate) fn apply(conn: &RustConnection, root: Window) -> Result<(), ReplyError> {
+    if !DIRTY.with(Cell::get) {
+        return Ok(());
+    }
+    DIRTY.with(|dirty| dirty.set(false));
+    let scales = LIVE.with(|live| live.borrow().clone());
+    realise(conn, root, &scales)
+}
+
+/// Drops any scale: restores the physical root and the identity transform. Called on WM exit.
+pub(crate) fn release(conn: &RustConnection, root: Window) -> Result<(), ReplyError> {
+    realise(conn, root, &BTreeMap::new())
+}
+
+/// Realises `scales` on `root`: the root grows, the rest transform is sent, then the root settles on
+/// its final size. The next loop turn re-sends any magnifier view against the settled root.
+fn realise(
+    conn: &RustConnection,
+    root: Window,
+    scales: &BTreeMap<String, u16>,
+) -> Result<(), ReplyError> {
+    let crtcs = crate::blue_light::crtcs_for_root(conn, root)?;
+    let single = match crtcs.as_slice() {
+        [crtc] => single_output(conn, *crtc)?,
+        _ => None,
+    };
+    let previous = APPLIED.with(|slot| slot.borrow().clone());
+    let current = root_size(conn, root)?;
+    let root_before = match (&previous, &single) {
+        (Some(applied), _) => applied.root_before,
+        (None, Some(output)) => output.physical,
+        (None, None) => current,
+    };
+    let next = single.as_ref().and_then(|output| {
+        let percent = *scales.get(&output.name)?;
+        let plan = plan_output_scale(scales, &output.name, output.physical.0, output.physical.1)?;
+        Some(Applied {
+            output: output.name.clone(),
+            percent,
+            plan,
+            root_before,
+        })
+    });
+    let target = next.as_ref().map_or(root_before, |applied| {
+        (applied.plan.logical_width, applied.plan.logical_height)
+    });
+    let (grow, settle) = root_extents(current, target);
+    let millimetres = screen_millimetres(conn, root);
+    if grow != current {
+        set_screen_size(conn, root, grow, millimetres)?;
+    }
+    APPLIED.with(|slot| *slot.borrow_mut() = next);
+    crate::zoom_transform::send_rest(conn, root)?;
+    if settle != grow {
+        set_screen_size(conn, root, settle, millimetres)?;
+    }
+    conn.flush()?;
+    Ok(())
+}
+
+/// The output scanned by `crtc` with its physical mode size. `None` when the CRTC drives no output.
+fn single_output(conn: &RustConnection, crtc: u32) -> Result<Option<SingleOutput>, ReplyError> {
+    let info = conn.randr_get_crtc_info(crtc, CURRENT_TIME)?.reply()?;
+    let Some(&output) = info.outputs.first() else {
+        return Ok(None);
+    };
+    let name = conn
+        .randr_get_output_info(output, CURRENT_TIME)?
+        .reply()?
+        .name;
+    Ok(Some(SingleOutput {
+        name: String::from_utf8_lossy(&name).into_owned(),
+        physical: (info.width, info.height),
+    }))
+}
+
+fn root_size(conn: &RustConnection, root: Window) -> Result<(u16, u16), ReplyError> {
+    let geometry = conn.get_geometry(root)?.reply()?;
+    Ok((geometry.width, geometry.height))
+}
+
+/// The screen's physical size, kept for every `SetScreenSize`: the server rejects zero.
+fn screen_millimetres(conn: &RustConnection, root: Window) -> (u32, u32) {
+    conn.setup()
+        .roots
+        .iter()
+        .find(|screen| screen.root == root)
+        .map_or((1, 1), |screen| {
+            (
+                u32::from(screen.width_in_millimeters).max(1),
+                u32::from(screen.height_in_millimeters).max(1),
+            )
+        })
+}
+
+fn set_screen_size(
+    conn: &RustConnection,
+    root: Window,
+    size: (u16, u16),
+    millimetres: (u32, u32),
+) -> Result<(), ReplyError> {
+    conn.randr_set_screen_size(root, size.0, size.1, millimetres.0, millimetres.1)?
+        .check()
 }
 
 #[cfg(test)]
@@ -160,5 +383,45 @@ mod tests {
         );
         assert_eq!(plan_output_scale(&scales, "HDMI-1", 1920, 1080), None);
         assert_eq!(plan_output_scale(&scales, "DP-9", 1920, 1080), None);
+    }
+
+    #[test]
+    fn scales_come_from_scale_keys_only() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot
+            .values
+            .insert("scale.eDP-1".to_owned(), SettingValue::Integer(150));
+        snapshot
+            .values
+            .insert("scale.HDMI-1".to_owned(), SettingValue::Integer(-5));
+        snapshot
+            .values
+            .insert("textScalePercent".to_owned(), SettingValue::Integer(150));
+        assert_eq!(
+            scales_from_snapshot(&snapshot),
+            BTreeMap::from([("eDP-1".to_owned(), 150_u16)])
+        );
+    }
+
+    #[test]
+    fn root_grows_before_a_shrinking_transform_and_settles_last() {
+        // 150% -> 100% on 1920x1080: the transform is sent on the old root, then the root shrinks.
+        assert_eq!(
+            root_extents((1280, 720), (1920, 1080)),
+            ((1920, 1080), (1920, 1080))
+        );
+        // 100% -> 150%: the root shrinks to the logical size only after the transform is sent.
+        assert_eq!(
+            root_extents((1920, 1080), (1280, 720)),
+            ((1920, 1080), (1280, 720))
+        );
+    }
+
+    #[test]
+    fn output_scale_composes_under_the_magnifier_keeping_the_translation() {
+        let inverse = plan_scale(150, 1920, 1080).unwrap().transform[0][0];
+        let magnified = [FIXED_ONE, 0, 6_553_600, 0, FIXED_ONE, 0, 0, 0, FIXED_ONE];
+        let composed = with_output_scale(magnified, inverse);
+        assert_eq!(composed, [inverse, 0, 6_553_600, 0, inverse, 0, 0, 0, FIXED_ONE]);
     }
 }

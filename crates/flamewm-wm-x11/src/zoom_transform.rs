@@ -82,6 +82,11 @@ fn is_identity(m: [Fixed; 9]) -> bool {
     m == IDENTITY
 }
 
+/// What the server holds at rest: the identity, scaled by the output scale when one is applied.
+fn rest() -> [Fixed; 9] {
+    crate::output_scale::with_output_scale(IDENTITY, crate::output_scale::inverse())
+}
+
 /// Whether `apply` must talk to the server. Level 1.0 with identity already sent is a no-op, so the
 /// per-turn geometry and pointer round trips are skipped. `force` bypasses the check.
 pub(crate) fn needs_apply(level: f64, last_sent_identity: bool, force: bool) -> bool {
@@ -91,10 +96,11 @@ pub(crate) fn needs_apply(level: f64, last_sent_identity: bool, force: bool) -> 
 /// Sends the viewport for `zoom` and the committed follow mode to every scanning crtc of `root`.
 /// A no-op when the resulting matrix is already on the server.
 pub(crate) fn apply(conn: &RustConnection, root: Window, zoom: f64) -> Result<bool, ReplyError> {
-    let sent_identity = SENT.with(Cell::get).is_some_and(is_identity);
-    if !needs_apply(zoom, sent_identity, false) {
-        // Identity is already on the server at 1.0; clearing LAST matches what a full pass would leave
-        // for any later zoom, since the zoom filter in `previous` would discard the 1.0 entry anyway.
+    let sent_rest = SENT.with(Cell::get).is_some_and(|sent| sent == rest());
+    if !needs_apply(zoom, sent_rest, false) {
+        // The rest matrix is already on the server at 1.0; clearing LAST matches what a full pass
+        // would leave for any later zoom, since the zoom filter in `previous` would discard the 1.0
+        // entry anyway.
         LAST.with(|slot| slot.set(None));
         return Ok(false);
     }
@@ -113,7 +119,23 @@ pub(crate) fn apply(conn: &RustConnection, root: Window, zoom: f64) -> Result<bo
         .map(|(_, origin)| origin);
     let view = zoom::viewport(zoom::follow(), size, zoom, pointer, previous);
     LAST.with(|slot| slot.set(Some((zoom, (view.x, view.y)))));
-    let matrix = magnify_matrix(view, size);
+    let matrix = crate::output_scale::with_output_scale(
+        magnify_matrix(view, size),
+        crate::output_scale::inverse(),
+    );
+    send(conn, root, matrix)
+}
+
+/// Puts the rest matrix (identity under the current output scale) on every scanning crtc, with no
+/// magnifier. Used when the output scale changes the root size: its viewport would be sized from a
+/// root that is about to shrink, so the scale alone is the only safe transform for that step.
+pub(crate) fn send_rest(conn: &RustConnection, root: Window) -> Result<bool, ReplyError> {
+    LAST.with(|slot| slot.set(None));
+    send(conn, root, rest())
+}
+
+/// Sends `matrix` to every scanning crtc of `root`. A no-op when the server already holds it.
+fn send(conn: &RustConnection, root: Window, matrix: [Fixed; 9]) -> Result<bool, ReplyError> {
     if SENT.with(Cell::get) == Some(matrix) {
         return Ok(false);
     }
@@ -161,6 +183,10 @@ impl ResetOnExit {
 
 impl Drop for ResetOnExit {
     fn drop(&mut self) {
+        // The root returns to its physical size first; `restore` then sends the plain identity.
+        if let Err(error) = crate::output_scale::release(&self.conn, self.root) {
+            eprintln!("flamewm: output scale reset failed: {error}");
+        }
         restore(&self.conn, self.root);
     }
 }
