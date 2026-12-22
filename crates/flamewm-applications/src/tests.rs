@@ -833,3 +833,16 @@ fn mime_cache_key_keeps_bare_names_apart_from_extensions() {
         mime_cache_key(OsStr::new("/a/x.txt"))
     );
 }
+
+#[test]
+fn mime_cache_key_keeps_compound_suffixes_apart_from_their_last_part() {
+    use std::ffi::OsStr;
+    assert_eq!(mime_cache_key(OsStr::new("/a/backup.tar.gz")), "tar.gz");
+    assert_eq!(mime_cache_key(OsStr::new("/b/Notes.TAR.GZ")), "tar.gz");
+    assert_eq!(mime_cache_key(OsStr::new("/b/notes.gz")), "gz");
+    assert_eq!(mime_cache_key(OsStr::new("/a/.tar.gz")), "/.tar.gz");
+    assert_ne!(
+        mime_cache_key(OsStr::new("/a/backup.tar.gz")),
+        mime_cache_key(OsStr::new("/b/notes.gz"))
+    );
+}

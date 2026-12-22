@@ -48,16 +48,15 @@ pub(super) static MIME_BY_EXTENSION: std::sync::Mutex<
     Option<std::collections::BTreeMap<String, String>>,
 > = std::sync::Mutex::new(None);
 
-/// Cache key for `target`: its lowercase extension, or for a name without one the whole name
-/// behind a `/`. A `/` occurs in neither an extension nor a file name, so the two never collide.
+/// Cache key for `target`: the lowercase text after the first dot of its file name, so
+/// `a.tar.gz` keys as `tar.gz` and not as its last part `gz` (a different MIME type). A name
+/// without that text, such as `Makefile` or a hidden `.bashrc`, keys as the whole name behind a
+/// `/`. A `/` occurs in no file name, so the two forms never collide.
 pub(super) fn mime_cache_key(target: &std::ffi::OsStr) -> String {
-    let path = Path::new(target);
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) => ext.to_ascii_lowercase(),
-        None => format!(
-            "/{}",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ),
+    let name = Path::new(target).file_name().unwrap_or_default();
+    match name.to_str().and_then(|name| name.split_once('.')) {
+        Some((stem, suffix)) if !stem.is_empty() => suffix.to_ascii_lowercase(),
+        _ => format!("/{}", name.to_string_lossy()),
     }
 }
 
