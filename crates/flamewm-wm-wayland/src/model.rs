@@ -602,19 +602,33 @@ impl WindowModel {
         self.windows.iter_mut().find(|w| w.id == id)
     }
 
-    /// Default placement: cascade per workspace so new windows do not stack exactly.
+    /// Default placement: cascade per workspace inside `area`, the work area of the output the new
+    /// window opens on, so new windows do not stack exactly and never start off that output.
+    pub fn cascade_rect(&self, workspace: usize, area: Rect) -> Rect {
+        self.cascade_rect_sized(workspace, area, DEFAULT_W, DEFAULT_H)
+    }
+
+    /// [`Self::cascade_rect`] for a client rect of `w` x `h`, for clients that size themselves.
     ///
-    /// The cascade step is a frame origin; the client rect sits below it by the titlebar band, so
-    /// the band is only reserved when the model draws one.
-    pub fn cascade_rect(&self, workspace: usize) -> Rect {
+    /// The cascade step is a frame origin, offset from `area`'s origin; the client rect sits below
+    /// it by the titlebar band, so the band is only reserved when the model draws one. The frame is
+    /// then kept inside `area` with the X11 initial-map rule: an oversize frame anchors top-left.
+    pub fn cascade_rect_sized(&self, workspace: usize, area: Rect, w: i32, h: i32) -> Rect {
         let n = self
             .windows
             .iter()
-            .filter(|w| w.workspace == workspace)
+            .filter(|window| window.workspace == workspace)
             .count() as i32;
         let step = 30 * (n % 10);
         let band = if self.titlebars { TITLEBAR_HEIGHT } else { 0 };
-        Rect::new(60 + step, 60 + step + band, DEFAULT_W, DEFAULT_H)
+        let frame_x = fit_span(area.x.saturating_add(60 + step), w, area.x, area.w);
+        let frame_y = fit_span(
+            area.y.saturating_add(60 + step),
+            h.saturating_add(band),
+            area.y,
+            area.h,
+        );
+        Rect::new(frame_x, frame_y.saturating_add(band), w, h)
     }
 
     pub fn add(&mut self, id: WindowId, rect: Rect, workspace: usize) {

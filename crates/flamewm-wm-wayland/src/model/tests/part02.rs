@@ -225,15 +225,45 @@ fn configure_leaves_floating_and_restore_geometry_alone() {
 #[test]
 fn cascade_reserves_the_band_only_with_titlebars() {
     let mut model = WindowModel::new(1);
-    let with_band = model.cascade_rect(0);
+    let with_band = model.cascade_rect(0, SCREEN);
     assert_eq!(with_band.y, 60 + TITLEBAR_HEIGHT);
     model.configure(false, 0);
-    let without_band = model.cascade_rect(0);
+    let without_band = model.cascade_rect(0, SCREEN);
     assert_eq!(without_band.y, 60);
     assert_eq!(
         without_band,
         Rect::new(with_band.x, 60, with_band.w, with_band.h)
     );
+}
+
+/// A new window opens on the output it is placed for: on a second output to the right, the cascade
+/// starts inside that output, not at the global (60, 60) origin of the first.
+#[test]
+fn cascade_opens_inside_the_output_it_is_placed_on() {
+    let right = Rect::new(1920, 0, 1280, 1024);
+    let first = WindowModel::new(1).cascade_rect(0, right);
+    assert_eq!(first.x, right.x + 60);
+    assert_eq!(first.y, 60 + TITLEBAR_HEIGHT);
+
+    // Ten windows cover every cascade step (it wraps at ten); each frame must stay on `right`.
+    let mut model = WindowModel::new(1);
+    for id in 1..=10 {
+        let rect = model.cascade_rect(0, right);
+        let frame_top = rect.y - TITLEBAR_HEIGHT;
+        assert!(rect.x >= right.x && rect.x + rect.w <= right.x + right.w);
+        assert!(frame_top >= right.y && rect.y + rect.h <= right.y + right.h);
+        model.add(id, rect, 0);
+    }
+}
+
+/// A frame larger than its output anchors to the output's top-left, as the X11 initial map does,
+/// so its controls stay reachable. Negative origins (an output left of the primary) work too.
+#[test]
+fn oversize_cascade_anchors_to_its_output_top_left() {
+    let small = Rect::new(-1000, 0, 300, 200);
+    let placed = WindowModel::new(1).cascade_rect(0, small);
+    assert_eq!(placed.x, small.x);
+    assert_eq!(placed.y, TITLEBAR_HEIGHT);
 }
 
 #[test]

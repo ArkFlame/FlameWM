@@ -1782,13 +1782,16 @@ impl State {
     fn manage_x11(&mut self, window: X11Surface, properties: Option<MapProperties>) {
         let id = self.alloc_id();
         let workspace = self.model.current_workspace();
-        let cascade = self.model.cascade_rect(workspace);
+        // Same policy as a Wayland toplevel: cascade inside the work area of the pointer's output.
+        let area = self.work_area_on(&self.output_name_under_pointer());
         let geometry = window.geometry();
         let (w, h) = if geometry.size.w > 0 && geometry.size.h > 0 {
             (geometry.size.w, geometry.size.h)
         } else {
-            (cascade.w, cascade.h)
+            let fallback = self.model.cascade_rect(workspace, area);
+            (fallback.w, fallback.h)
         };
+        let cascade = self.model.cascade_rect_sized(workspace, area, w, h);
         // Fullscreen set before the map arrives as state, not as a later request, or implied by an
         // exact cover of its output. Menus never qualify.
         let explicit = window.is_fullscreen()

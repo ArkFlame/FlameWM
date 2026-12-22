@@ -26,6 +26,14 @@ pub(super) fn clamp_into_output(rect: Rect, output: Rect) -> Rect {
     Rect::new(fitted.x, fitted.y, fitted.width, fitted.height)
 }
 
+/// Start of a `len`-long span wanted at `start`, kept inside `[lo, lo + extent)`.
+///
+/// A span longer than the extent anchors to `lo`, so its controls stay reachable. This is the rule
+/// X11's initial map uses (`clamp_span`), so both backends place a new window the same way.
+pub(super) fn fit_span(start: i32, len: i32, lo: i32, extent: i32) -> i32 {
+    start.clamp(lo, lo.saturating_add(extent.saturating_sub(len).max(0)))
+}
+
 /// Keeps a pointer position on the last pixel row and column of `output`.
 ///
 /// An output with no usable area leaves the point unchanged, like `clamp_into_output`.

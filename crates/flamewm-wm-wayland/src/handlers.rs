@@ -984,13 +984,18 @@ impl XdgShellHandler for State {
         }
         let id = self.alloc_id();
         let workspace = self.model.current_workspace();
-        let mut rect = self.model.cascade_rect(workspace);
-        let mut name = self.output_name_under_pointer();
+        // The window opens on one output, inside that output's work area. The surface's output and
+        // the rect come from the same value, so they cannot disagree.
         // Debug seam: with virtual outputs configured, new windows open on the newest one.
-        if let Some((virtual_name, origin)) = self.debug_outputs.newest() {
-            rect = crate::model::Rect::new(origin.x + rect.x, origin.y + rect.y, rect.w, rect.h);
-            name = virtual_name;
-        }
+        let (name, area) = match self.debug_outputs.newest() {
+            Some(virtual_output) => virtual_output,
+            None => {
+                let name = self.output_name_under_pointer();
+                let area = self.work_area_on(&name);
+                (name, area)
+            }
+        };
+        let rect = self.model.cascade_rect(workspace, area);
         self.model.add(id, rect, workspace);
         // xdg-decoration objects can only be created after the toplevel exists, so at this point no
         // object is bound. KWin-style default: the client draws its own frame until it asks otherwise.
