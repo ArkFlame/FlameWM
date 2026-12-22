@@ -76,30 +76,38 @@ fn run() {
     if let Some(power) = power.as_mut() {
         power.start();
     }
-    let mut lid = lid_of(power.as_ref());
+    let mut lid = power.as_ref().and_then(PowerProvider::lid_closed);
     // The login restore already applied the current set and lid; only a later change adapts.
     let mut handled = topology_key(&current_state(lid));
     loop {
         // Events the X connection already buffered do not make its socket readable again, so they
-        // are drained before the blocking wait.
-        let Some(mut randr) = drain_randr(&connection) else {
+        // are drained first. A change found here skips the wait and is applied at once.
+        let Some(mut changed) = drain_randr(&connection) else {
             return;
         };
-        let Some(bus_ready) = wait_for_wake(&connection, power.as_ref()) else {
-            return;
-        };
-        if bus_ready && let Some(power) = power.as_mut() {
-            // A failed bus read is logged by the provider, which then reports the lid unknown.
-            let _ = power.on_ready();
+        if !changed {
+            match wait_for_wake(&connection, power.as_ref()) {
+                None => return,
+                Some(BusWake::Quiet) => {}
+                Some(BusWake::Ready) => {
+                    if let Some(power) = power.as_mut() {
+                        // A failed bus read is logged by the provider, which then drops its pump.
+                        let _ = power.on_ready();
+                    }
+                }
+                // A hung-up bus stays readable forever, so it is dropped rather than polled again.
+                // The last lid reading is kept.
+                Some(BusWake::Hangup) => power = None,
+            }
+            let Some(after_wait) = drain_randr(&connection) else {
+                return;
+            };
+            changed = after_wait;
         }
-        let Some(after_wait) = drain_randr(&connection) else {
-            return;
-        };
-        randr |= after_wait;
-        let now = lid_of(power.as_ref());
+        let now = power.as_ref().map_or(lid, PowerProvider::lid_closed);
         let lid_moved = now != lid;
         lid = now;
-        if !randr && !lid_moved {
+        if !changed && !lid_moved {
             continue;
         }
         let state = current_state(lid);
@@ -109,10 +117,6 @@ fn run() {
             apply(&state);
         }
     }
-}
-
-fn lid_of(power: Option<&PowerProvider>) -> Option<bool> {
-    power.and_then(PowerProvider::lid_closed)
 }
 
 /// Drains every queued X event without blocking. `Some(true)` when a RandR change was among them;
@@ -129,9 +133,20 @@ fn drain_randr(connection: &RustConnection) -> Option<bool> {
     }
 }
 
-/// Blocks until the X socket or the `UPower` bus is ready. `Some(true)` when the bus is among the
-/// ready descriptors; `None` when the X connection is gone or the wait itself fails.
-fn wait_for_wake(connection: &RustConnection, power: Option<&PowerProvider>) -> Option<bool> {
+/// What woke the watcher on the `UPower` side of the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusWake {
+    /// The bus was not among the ready descriptors.
+    Quiet,
+    /// The bus has traffic to read or room to write.
+    Ready,
+    /// The bus hung up or failed.
+    Hangup,
+}
+
+/// Blocks until the X socket or the `UPower` bus is ready. `None` when the X connection is gone or
+/// the wait itself fails.
+fn wait_for_wake(connection: &RustConnection, power: Option<&PowerProvider>) -> Option<BusWake> {
     let bus = power.map(PowerProvider::watch);
     let bus_fd = bus.map(|watch| BorrowedRawFd(watch.fd));
     let bus_flags = if bus.is_some_and(|watch| watch.events.contains(FdEvents::WRITABLE)) {
@@ -150,14 +165,21 @@ fn wait_for_wake(connection: &RustConnection, power: Option<&PowerProvider>) -> 
             Err(_) => return None,
         }
     }
-    let x_gone = fds[0]
-        .revents()
-        .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
-    let bus_ready = fds.get(1).is_some_and(|fd| {
-        fd.revents()
-            .intersects(PollFlags::IN | PollFlags::OUT | PollFlags::HUP | PollFlags::ERR)
-    });
-    (!x_gone).then_some(bus_ready)
+    let failed = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    if fds[0].revents().intersects(failed) {
+        return None;
+    }
+    let Some(bus_poll) = fds.get(1) else {
+        return Some(BusWake::Quiet);
+    };
+    let revents = bus_poll.revents();
+    Some(if revents.intersects(failed) {
+        BusWake::Hangup
+    } else if revents.intersects(PollFlags::IN | PollFlags::OUT) {
+        BusWake::Ready
+    } else {
+        BusWake::Quiet
+    })
 }
 
 fn topology_key((query, lid): &(DisplayQuery, LidState)) -> TopologyKey {
