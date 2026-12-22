@@ -367,24 +367,25 @@ pub fn terminal_program() -> String {
 /// emulator: `kitty` and `xdg-terminal-exec` take the command directly, `gnome-terminal`
 /// takes `--`, and the others take `-e`. Only `FlameWM` Terminal receives `cwd`.
 #[must_use]
-pub fn terminal_command(terminal: &str, command: &[String], cwd: Option<&Path>) -> Vec<String> {
+pub fn terminal_command(terminal: &str, command: &[String], cwd: Option<&Path>) -> Vec<OsString> {
     let base = Path::new(terminal)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(terminal);
-    let mut argv = vec![terminal.to_owned()];
+    let mut argv = vec![OsString::from(terminal)];
     if base == FLAMEWM_TERMINAL
         && let Some(dir) = cwd
     {
-        argv.push("--working-directory".to_owned());
-        argv.push(dir.to_string_lossy().into_owned());
+        argv.push(OsString::from("--working-directory"));
+        // Keep the directory as OsString: a lossy UTF-8 copy would point at a different path.
+        argv.push(dir.as_os_str().to_owned());
     }
     match base {
         "kitty" | "xdg-terminal-exec" => {}
-        "gnome-terminal" => argv.push("--".to_owned()),
-        _ => argv.push("-e".to_owned()),
+        "gnome-terminal" => argv.push(OsString::from("--")),
+        _ => argv.push(OsString::from("-e")),
     }
-    argv.extend(command.iter().cloned());
+    argv.extend(command.iter().map(OsString::from));
     argv
 }
 
@@ -396,7 +397,15 @@ pub fn wrap_terminal_entry(command: &[String]) -> FlameResult<Vec<String>> {
             format!("no terminal emulator found; install {FLAMEWM_TERMINAL}"),
         )
     })?;
-    Ok(terminal_command(&terminal, command, None))
+    // No cwd here, and the terminal and command are already `String`s, so this only fails on a malformed program name.
+    terminal_command(&terminal, command, None)
+        .into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|_| {
+                FlameError::new(ErrorCode::InvalidArgument, "terminal argv is not UTF-8")
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -453,8 +462,13 @@ mod tests {
     fn terminal_command_flags_per_emulator() {
         let cmd = vec!["htop".to_owned(), "-d".to_owned(), "5".to_owned()];
         let cwd = Path::new("/home/u/work");
+        let utf8 = |argv: Vec<OsString>| -> Vec<String> {
+            argv.into_iter()
+                .map(|arg| arg.into_string().expect("utf-8 argv"))
+                .collect()
+        };
         assert_eq!(
-            terminal_command("/opt/flamewm-terminal", &cmd, Some(cwd)),
+            utf8(terminal_command("/opt/flamewm-terminal", &cmd, Some(cwd))),
             [
                 "/opt/flamewm-terminal",
                 "--working-directory",
@@ -466,17 +480,27 @@ mod tests {
             ]
         );
         assert_eq!(
-            terminal_command("gnome-terminal", &cmd, None),
+            utf8(terminal_command("gnome-terminal", &cmd, None)),
             ["gnome-terminal", "--", "htop", "-d", "5"]
         );
         assert_eq!(
-            terminal_command("kitty", &cmd, None),
+            utf8(terminal_command("kitty", &cmd, None)),
             ["kitty", "htop", "-d", "5"]
         );
         assert_eq!(
-            terminal_command("xterm", &cmd, Some(cwd)),
+            utf8(terminal_command("xterm", &cmd, Some(cwd))),
             ["xterm", "-e", "htop", "-d", "5"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flamewm_terminal_keeps_non_utf8_working_directory_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let dir = PathBuf::from(OsString::from_vec(b"/home/u/caf\xe9".to_vec()));
+        let argv = terminal_command(FLAMEWM_TERMINAL, &[], Some(&dir));
+        assert_eq!(argv[2].as_bytes(), b"/home/u/caf\xe9");
     }
 
     fn write_script(path: &Path) {

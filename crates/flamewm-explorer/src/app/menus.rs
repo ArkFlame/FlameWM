@@ -155,7 +155,7 @@ impl ExplorerApp {
         let program = flamewm_applications::terminal::terminal_program();
         let mut argv =
             flamewm_applications::terminal::terminal_command(&program, &[], Some(&directory));
-        if argv.len() > 1 && matches!(argv.last().map(String::as_str), Some("-e" | "--")) {
+        if argv.len() > 1 && matches!(argv.last(), Some(arg) if arg == "-e" || arg == "--") {
             argv.pop();
         }
         // An empty command list means no emulator resolved; report it instead of indexing argv[0].
@@ -163,7 +163,7 @@ impl ExplorerApp {
             self.model.status = "Terminal unavailable".into();
             return;
         };
-        let mut command = Command::new(executable.as_str());
+        let mut command = Command::new(executable);
         command.args(&argv[1..]).current_dir(&directory);
         self.model.status = match flamewm_applications::spawn_reaped(&mut command) {
             Ok(_) => "Opened terminal".into(),

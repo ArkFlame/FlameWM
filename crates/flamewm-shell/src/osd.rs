@@ -19,7 +19,6 @@ const COMPILED_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-osd
 
 pub const OSD_WIDTH: i32 = 215;
 pub const OSD_HEIGHT: i32 = 37;
-pub const OSD_RADIUS: i32 = 18;
 pub const TRACK_W: i32 = 129;
 pub const TRACK_H: i32 = 5;
 pub const HOLD: Duration = Duration::from_millis(1200);
@@ -736,6 +735,9 @@ fn paint_icons(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// Card corner radius declared in `ui/shell/osd.html`; production code reads only the document.
+    const OSD_RADIUS: i32 = 18;
 
     fn settings_with_workspace_osd(value: Option<bool>) -> SettingsSnapshot {
         let mut values = BTreeMap::new();

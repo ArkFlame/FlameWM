@@ -47,7 +47,6 @@ fn window_backdrop(snapshot: Option<&SettingsSnapshot>) -> WindowBackdrop {
     }
 }
 
-/// Packaged asset root for the default wallpaper: the install prefix, else the source checkout.
 #[cfg(test)]
 mod tests {
     use super::*;
