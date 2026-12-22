@@ -45,8 +45,8 @@ mod cases {
         let backend = slot.as_mut().expect("backend");
         let text = "Settings and Explorer";
         for scale in [1.05_f32, 1.25, 1.5, 1.75, 1.95] {
-            for size in 9..=16 {
-                let size = size as f32;
+            for size in 9_u8..=16 {
+                let size = f32::from(size);
                 let logical = scoped_text_measure(Some(&mut *backend), scale, || {
                     flamewm_render_core::text_layout::layout_text(
                         text,
