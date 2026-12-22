@@ -883,11 +883,13 @@ impl BluetoothState {
             if message.msg_type() == MessageType::MethodReturn {
                 if want {
                     self.owned_discovery.insert(adapter.clone());
+                    if self.discovering.insert(adapter, true) != Some(true) {
+                        self.bump();
+                    }
                 } else {
+                    // Another client may still discover after our stop, and BlueZ then emits no
+                    // signal, so the reported state is left as it is.
                     self.owned_discovery.remove(&adapter);
-                }
-                if self.discovering.insert(adapter, want) != Some(want) {
-                    self.bump();
                 }
             }
             return Ok(true);
@@ -1782,6 +1784,20 @@ mod tests {
         );
         assert!(state.apply_signal(&ended));
         assert!(!state.owns_discovery(ADAPTER));
+
+        // Our stop succeeds while another client still discovers: ownership ends, but the
+        // reported state waits for BlueZ's own signal instead of being forced to false.
+        state.discovering.insert(ADAPTER.to_owned(), true);
+        state.owned_discovery.insert(ADAPTER.to_owned());
+        let mut stop = discovery_message(DEFAULT_ADAPTER, false).expect("stop");
+        stop.set_serial(10);
+        state
+            .discovery_pending
+            .insert(10, (ADAPTER.to_owned(), false, Instant::now()));
+        let stop_reply = Message::new_method_return(&stop).expect("return");
+        assert!(state.absorb(&stop_reply).expect("absorb"));
+        assert!(!state.owns_discovery(ADAPTER));
+        assert_eq!(state.discovering.get(ADAPTER), Some(&true));
     }
 
     /// Facade whose link has no pump, with the given backoff, so `on_ready`/`lose_bus` stay pure.
