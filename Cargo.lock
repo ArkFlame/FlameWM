@@ -1011,6 +1011,7 @@ name = "flamewm-platform"
 version = "0.2.58"
 dependencies = [
  "flamewm-api",
+ "flamewm-reactor",
  "flamewm-session-core",
  "rustix 1.1.6",
 ]

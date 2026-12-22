@@ -20,6 +20,7 @@ pub mod shake;
 pub mod shortcuts;
 pub mod sticky_keys;
 mod storage;
+pub mod subprocess;
 pub mod system;
 pub mod task;
 pub mod workspace;

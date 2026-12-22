@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 flamewm-api = { path = "../flamewm-api" }
+# pidfd waits for bounded subprocesses; the reactor crate owns the descriptor helpers.
+flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-session-core = { path = "../flamewm-session-core" }
 rustix = { workspace = true, features = ["fs"] }
 

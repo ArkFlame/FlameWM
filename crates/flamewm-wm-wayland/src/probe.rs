@@ -16,9 +16,10 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{Command, Output};
 use std::time::Duration;
+
+use flamewm_platform::subprocess;
 
 use crate::{Backend, select_backend};
 
@@ -510,22 +511,14 @@ fn ldconfig_cache() -> Option<String> {
 /// Upper bound for one probe subprocess; a hung session service must not hang the probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Runs a probe command with stdin closed and output captured. `None` on spawn failure,
-/// non-zero is left to the caller, and on timeout the caller stops waiting. The waiter thread
-/// still reaps the child if it exits later.
+/// Runs a probe command with stdin closed and output captured through the shared bounded
+/// subprocess helper. `None` on spawn failure or timeout; a non-zero exit is left to the caller.
+/// A child that outlives `timeout` is killed and reaped, so a hung session service cannot
+/// outlive the probe.
 fn output_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<Output> {
-    let child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    receiver.recv_timeout(timeout).ok()?.ok()
+    let mut command = Command::new(program);
+    command.args(args);
+    subprocess::output_bounded(&mut command, timeout).ok()
 }
 
 /// Runs `busctl --system` with a bounded timeout; `None` on any failure.

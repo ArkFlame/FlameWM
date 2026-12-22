@@ -1,6 +1,5 @@
 use super::*;
-use rustix::event::{PollFd, PollFlags};
-use std::os::fd::OwnedFd;
+use flamewm_platform::subprocess::{KILL_REAP_LIMIT, reap_after_kill, wait_bounded};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 
@@ -8,7 +7,6 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 const SIGNAL_QUEUE_CAP: usize = 16;
 /// A signal program that runs longer than this is killed so later signals still run.
 const SIGNAL_DEADLINE: Duration = Duration::from_secs(30);
-const SIGNAL_POLL: Duration = Duration::from_millis(20);
 
 /// One queued control signal; owned fields keep the worker independent of compositor state.
 struct SignalRequest {
@@ -16,64 +14,6 @@ struct SignalRequest {
     args: Vec<String>,
     display: Option<u32>,
     socket: String,
-}
-
-/// Budget left in a `deadline` that started `elapsed` ago; zero once it is spent.
-fn remaining_budget(deadline: Duration, elapsed: Duration) -> Duration {
-    deadline.saturating_sub(elapsed)
-}
-
-/// Waits for `child` up to `deadline`. When a pidfd can be opened the wait blocks on it for the
-/// remaining budget, so the exit wakes the thread at once; otherwise it falls back to polling
-/// `try_wait` every `poll`. On timeout the child is killed and reaped, so one hung program never
-/// blocks the worker's queue.
-fn wait_bounded(child: &mut Child, deadline: Duration, poll: Duration) -> std::io::Result<()> {
-    let start = Instant::now();
-    let pidfd = rustix::process::pidfd_open(
-        rustix::process::Pid::from_child(child),
-        rustix::process::PidfdFlags::empty(),
-    )
-    .ok();
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        let left = remaining_budget(deadline, start.elapsed());
-        if left.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("still running after {deadline:?}; killed"),
-            ));
-        }
-        let blocked = pidfd
-            .as_ref()
-            .is_some_and(|fd| wait_readable(fd, left).is_ok());
-        if !blocked {
-            std::thread::sleep(poll.min(left));
-        }
-    }
-}
-
-/// Blocks until `fd` reports readable (a pidfd is readable once its process has exited) or until
-/// `budget` runs out. An interrupted poll counts as a wake-up; the caller re-checks the deadline.
-fn wait_readable(fd: &OwnedFd, budget: Duration) -> rustix::io::Result<()> {
-    let timeout = poll_timeout(budget);
-    let mut fds = [PollFd::new(fd, PollFlags::IN)];
-    match rustix::event::poll(&mut fds, Some(&timeout)) {
-        Ok(_) => Ok(()),
-        Err(error) if error == rustix::io::Errno::INTR => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Converts a budget into the `Timespec` that `rustix::event::poll` takes.
-fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
-    rustix::time::Timespec {
-        tv_sec: budget.as_secs() as _,
-        tv_nsec: budget.subsec_nanos().into(),
-    }
 }
 
 /// One lazily started worker drains signals sequentially, so a key never pays for fork/exec or
@@ -109,10 +49,19 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
                     }
                     match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
                         Ok(mut child) => {
-                            if let Err(error) =
-                                wait_bounded(&mut child, SIGNAL_DEADLINE, SIGNAL_POLL)
-                            {
-                                eprintln!("flamewm-wayland: {} {error}", request.program);
+                            match wait_bounded(&mut child, SIGNAL_DEADLINE) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
+                                    eprintln!(
+                                        "flamewm-wayland: {} still running after {SIGNAL_DEADLINE:?}; {}",
+                                        request.program,
+                                        if reaped { "killed" } else { "abandoned" }
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!("flamewm-wayland: {} {error}", request.program);
+                                }
                             }
                         }
                         Err(error) => {
@@ -288,54 +237,5 @@ impl State {
                 eprintln!("flamewm-wayland: signal queue unavailable");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remaining_budget_counts_down_and_stops_at_zero() {
-        let deadline = Duration::from_secs(30);
-        assert_eq!(
-            remaining_budget(deadline, Duration::from_secs(4)),
-            Duration::from_secs(26)
-        );
-        assert_eq!(remaining_budget(deadline, deadline), Duration::ZERO);
-        assert_eq!(
-            remaining_budget(deadline, Duration::from_secs(31)),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn wait_bounded_kills_a_hung_child_at_the_deadline() {
-        let mut child = Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn sleep");
-        let started = Instant::now();
-        let result = wait_bounded(
-            &mut child,
-            Duration::from_millis(150),
-            Duration::from_millis(5),
-        );
-        let error = result.expect_err("hung child must time out");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "deadline not honoured"
-        );
-        assert!(
-            child.try_wait().expect("reaped").is_some(),
-            "child must be reaped"
-        );
-    }
-
-    #[test]
-    fn wait_bounded_returns_ok_for_a_fast_child() {
-        let mut child = Command::new("true").spawn().expect("spawn true");
-        assert!(wait_bounded(&mut child, Duration::from_secs(5), Duration::from_millis(5)).is_ok());
     }
 }
