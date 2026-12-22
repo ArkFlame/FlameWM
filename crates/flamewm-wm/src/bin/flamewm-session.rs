@@ -556,7 +556,9 @@ fn execute() -> Result<(), String> {
             let started = start_optional(&mut role_plans[index], parent, &stop_requested)?;
             running.push(started);
             if index == 2 {
-                autostart::run(&home);
+                // The Desktop role's environment: the same XDG overlays, keyring and appearance values
+                // that its own children receive.
+                autostart::run(&home, &role_plans[1].environment);
             }
         }
         write_ready_marker();

@@ -7,8 +7,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+use flamewm_api::paths::XdgDirs;
+
+use super::session_env::apply_session_environment;
 
 const DELAY_KEY: &str = "X-GNOME-Autostart-Delay";
 const FALLBACK_DELAY_KEY: &str = "X-FlameWM-Delay";
@@ -125,7 +130,8 @@ fn command_words(exec: &str, entry: &Entry) -> Option<Vec<String>> {
             match chars.next()? {
                 '%' => value.push('%'),
                 'c' => value.push_str(entry.name.as_deref().unwrap_or("")),
-                'f' | 'u' | 'F' | 'U' | 'i' | 'k' => {}
+                // Deprecated codes (%d %D %n %N %v %m) are removed, not rejected, per the Desktop Entry spec.
+                'f' | 'u' | 'F' | 'U' | 'i' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
                 _ => return None,
             }
         }
@@ -168,13 +174,32 @@ fn eligible(entry: &Entry, desktops: &[String]) -> bool {
         && entry.try_exec.as_deref().is_none_or(executable_exists)
 }
 
+/// Autostart directories in XDG precedence order: `$XDG_CONFIG_HOME` first, then each
+/// `$XDG_CONFIG_DIRS` entry. Resolved by the same `XdgDirs` rules as the settings page, so the
+/// launcher and Startup Applications agree on which entries exist.
+fn autostart_roots(home: &Path, environment: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let xdg = XdgDirs::from_lookup(|key| {
+        if key == "HOME" {
+            return Some(home.as_os_str().to_owned());
+        }
+        environment
+            .get(key)
+            .map(OsString::from)
+            .or_else(|| env::var_os(key))
+    });
+    xdg.config_dir()
+        .into_iter()
+        .chain(xdg.config_dirs().iter().map(PathBuf::as_path))
+        .map(|root| root.join("autostart"))
+        .collect()
+}
+
 // Keyed by the raw file name: two distinct non-UTF-8 names must not collapse into one entry.
-fn entries(user: &Path) -> BTreeMap<OsString, (PathBuf, bool)> {
+// The first root in precedence order that holds a name wins, so a user copy masks a system one.
+fn entries(roots: &[PathBuf]) -> BTreeMap<OsString, PathBuf> {
     let mut result = BTreeMap::new();
-    for (dir, is_user) in [
-        (PathBuf::from("/etc/xdg/autostart"), false),
-        (user.to_path_buf(), true),
-    ] {
+    // Lowest precedence first, so each higher-precedence file of the same name replaces it.
+    for dir in roots.iter().rev() {
         let Ok(files) = fs::read_dir(dir) else {
             continue;
         };
@@ -186,7 +211,7 @@ fn entries(user: &Path) -> BTreeMap<OsString, (PathBuf, bool)> {
                 && path.metadata().is_ok_and(|meta| meta.is_file())
                 && let Some(id) = path.file_name()
             {
-                result.insert(id.to_os_string(), (path, is_user));
+                result.insert(id.to_os_string(), path);
             }
         }
     }
@@ -199,19 +224,20 @@ fn merged_entry(user: Option<&str>, system: Option<&str>) -> Option<Entry> {
     parse_entry(selected)
 }
 
-pub(crate) fn run(home: &Path) {
+/// Launches the XDG autostart entries with the Desktop role's session environment (`environment`),
+/// so they see the same XDG overlays, keyring variables and appearance values as the session's own children.
+pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
     if env::var("FLAMEWM_NO_AUTOSTART").as_deref() == Ok("1") {
         return;
     }
-    let user_dir = env::var_os("XDG_CONFIG_HOME")
-        .map_or_else(|| home.join(".config"), PathBuf::from)
-        .join("autostart");
+    let roots = autostart_roots(home, environment);
     let desktops = env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_else(|_| "FlameWM".to_owned())
         .split(':')
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    for (key, (path, _user)) in entries(&user_dir) {
+    let environment = Arc::new(environment.clone());
+    for (key, path) in entries(&roots) {
         let id = key.to_string_lossy().into_owned();
         let text = match flamewm_api::safe_config::read_text(&path) {
             Ok(text) => text,
@@ -231,6 +257,7 @@ pub(crate) fn run(home: &Path) {
         }
         let delay = entry.delay;
         let thread_id = id.clone();
+        let environment = Arc::clone(&environment);
         let launch = move || {
             if delay > 0 {
                 thread::sleep(Duration::from_secs(delay));
@@ -241,13 +268,14 @@ pub(crate) fn run(home: &Path) {
                 return;
             };
             let program = args.remove(0);
-            match Command::new(program)
+            let mut command = Command::new(program);
+            command
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+                .stderr(Stdio::null());
+            apply_session_environment(&mut command, &environment);
+            match command.spawn() {
                 Ok(mut child) => {
                     // Reap on a detached thread: autostart apps run for the whole session.
                     let _ = thread::Builder::new()
@@ -326,6 +354,31 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_field_codes_are_dropped_not_rejected() {
+        let entry = parse_entry("[Desktop Entry]\nExec=app %D %N --flag %m %v\n").unwrap();
+        assert_eq!(
+            command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
+            ["app", "--flag"]
+        );
+    }
+
+    #[test]
+    fn autostart_roots_follow_xdg_config_dirs_and_reject_relative_home() {
+        let environment = BTreeMap::from([
+            ("XDG_CONFIG_HOME".to_owned(), "relative/config".to_owned()),
+            ("XDG_CONFIG_DIRS".to_owned(), "/opt/a:/opt/b".to_owned()),
+        ]);
+        assert_eq!(
+            autostart_roots(Path::new("/home/user"), &environment),
+            [
+                PathBuf::from("/home/user/.config/autostart"),
+                PathBuf::from("/opt/a/autostart"),
+                PathBuf::from("/opt/b/autostart"),
+            ]
+        );
+    }
+
+    #[test]
     fn entries_skip_non_regular_desktop_files() {
         let root = std::env::temp_dir().join(format!("flamewm-autostart-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -338,7 +391,7 @@ mod tests {
             .status()
             .expect("run mkfifo");
         assert!(status.success());
-        let found = entries(&root);
+        let found = entries(std::slice::from_ref(&root));
         assert!(found.contains_key(&OsString::from("real.desktop")));
         assert!(!found.contains_key(&OsString::from("dir.desktop")));
         assert!(!found.contains_key(&OsString::from("fifo.desktop")));

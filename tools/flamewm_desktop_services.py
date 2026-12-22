@@ -174,8 +174,12 @@ def choose_autostart(
     The full provider plan scans /proc, the D-Bus owner table and the service
     directories; computing it twice per login only to discard everything but
     autostart is wasted startup CPU.
+
+    dex is the autostart owner on Wayland only. On X11, flamewm-session launches
+    the XDG autostart entries itself with the session environment; running dex
+    here as well started every entry twice.
     """
-    if not is_flamewm(env):
+    if not is_flamewm(env) or env.get("FLAMEWM_WAYLAND_SESSION") != "1":
         return None
     dex = executable("dex", find)
     # Use the upstream parser for OnlyShowIn/Hidden/TryExec; do not implement

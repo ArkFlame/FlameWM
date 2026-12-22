@@ -28,7 +28,8 @@ integration = load(HOOK, 'integration')
 
 class Services(unittest.TestCase):
     def setUp(self):
-        self.env = {'XDG_CURRENT_DESKTOP': 'FlameWM', 'PATH': '/usr/bin'}
+        # dex owns autostart only in the Wayland session; X11 is covered by test_x11_autostart_is_not_dex.
+        self.env = {'XDG_CURRENT_DESKTOP': 'FlameWM', 'PATH': '/usr/bin', 'FLAMEWM_WAYLAND_SESSION': '1'}
         self.find = lambda program: f'/test/bin/{program}' if program in ('dex', 'lxqt-policykit-agent', 'xfce4-notifyd') else None
         self.choose = lambda **kwargs: services.choose_programs(
             self.env, find=self.find, process_active=lambda names: False,
@@ -48,6 +49,13 @@ class Services(unittest.TestCase):
         self.assertEqual(selected['polkit'], ['/test/bin/lxqt-policykit-agent'])
         self.assertEqual(selected['notifications'], ['/test/bin/xfce4-notifyd'])
         self.assertEqual(self.env['XDG_CURRENT_DESKTOP'], 'FlameWM')
+
+    def test_x11_autostart_is_not_dex(self):
+        self.env.pop('FLAMEWM_WAYLAND_SESSION')
+        self.assertIsNone(services.choose_autostart(self.env, self.find))
+        self.assertIsNone(self.choose()['autostart'])
+        self.env['FLAMEWM_WAYLAND_SESSION'] = '1'
+        self.assertEqual(self.choose()['autostart'], ['/test/bin/dex', '--autostart', '--environment', 'FlameWM'])
 
     def test_uses_existing_polkit_agent(self):
         plan = services.choose_programs(self.env, self.find, lambda names: 'lxqt-policykit-agent' in names, lambda: False, lambda: False)
