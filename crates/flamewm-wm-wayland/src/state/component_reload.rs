@@ -1,7 +1,7 @@
 //! Own only the shell and desktop started with XWayland. The compositor and
 //! other autostart applications never participate in a component reload.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -199,8 +199,9 @@ fn reload(components: &mut [Component], display: u32) -> Result<(), String> {
         .iter()
         .map(|_| Readiness::new())
         .collect::<Result<Vec<_>, _>>()?;
+    // Stop dependents first (shell, then desktop), matching the X11 supervisor.
     let mut errors = Vec::new();
-    for component in components.iter_mut() {
+    for component in components.iter_mut().rev() {
         if let Err(error) = component.stop() {
             errors.push(error);
         }

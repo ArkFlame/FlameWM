@@ -1,7 +1,8 @@
 # Updating a running FlameWM session
 
 Run `flamewm update --help` for the available modes. The command runs as the
-desktop user and asks the native package manager for authorization when needed.
+desktop user and runs package installation through `sudo`, so its password prompt
+appears when needed.
 It checks for a compatible session before installing and requests a scoped
 reload only after installation succeeds.
 

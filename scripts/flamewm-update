@@ -17,7 +17,7 @@ The default updates the installed Debian package from configured APT sources.
 Set FLAMEWM_SOURCE_DIR to use a local checkout by default. --source builds a
 development .deb from the checkout. --pull first fast-forwards a clean checkout
 to its configured upstream. --package accepts a local .deb or Arch package.
-Package installation uses the normal package manager authorization prompts.
+Package installation runs through sudo, so its authorization prompt appears.
 The running WM, compositor and application windows remain in place. Changes to
 those components take effect at the next login. The first upgrade to a build
 with live reload requires a new session before reload can be used.
