@@ -11,6 +11,16 @@ use x11rb::rust_connection::RustConnection;
 /// Shortest readiness wait slice: a zero remainder still blocks once in `poll` before re-checking.
 const MINIMUM_WAIT: Duration = Duration::from_millis(1);
 
+/// First session-control bootstrap retry after EWMH reports the WM ready; doubles per attempt.
+pub(super) const CONTROL_BOOTSTRAP_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+pub(super) const CONTROL_BOOTSTRAP_MAX_BACKOFF: Duration = Duration::from_secs(1);
+/// Session control is optional: past this window after EWMH readiness, the WM is accepted without it.
+pub(super) const CONTROL_BOOTSTRAP_WINDOW: Duration = Duration::from_secs(3);
+
+pub(super) fn next_control_backoff(current: Duration) -> Duration {
+    (current * 2).min(CONTROL_BOOTSTRAP_MAX_BACKOFF)
+}
+
 /// Read end of the self-pipe written by the signal handlers for SIGCHLD and stop signals.
 pub(super) static WAKEUP: OnceLock<UnixStream> = OnceLock::new();
 
@@ -162,11 +172,14 @@ pub(super) fn check_parent(
     }
 }
 
+/// Waits out the startup grace window. `Ok(None)` means the child survived it. `Ok(Some(reason))`
+/// means it exited inside the window: a supervised exit for the caller to handle, not a supervisor
+/// failure. `Err` is reserved for real supervisor errors (parent death, stop, broken wakeup pipe).
 pub(super) fn startup_grace(
     child: &mut Running,
     parent: rustix::process::Pid,
     stop_requested: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let until = Instant::now() + STARTUP_GRACE;
     while Instant::now() < until {
         check_parent(parent, stop_requested)?;
@@ -175,15 +188,15 @@ pub(super) fn startup_grace(
             .try_wait()
             .map_err(|error| child_error(child, "check startup", error))?
         {
-            return Err(format!(
+            return Ok(Some(format!(
                 "{:?} at {} exited during startup: {status}",
                 child.plan.role,
                 child.plan.program.display()
-            ));
+            )));
         }
         wait_for_wakeup(Some(until.saturating_duration_since(Instant::now())))?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn wait_ready(
@@ -194,6 +207,10 @@ pub(super) fn wait_ready(
     let deadline = Instant::now() + READY_TIMEOUT;
     let mut last_error = String::from("readiness not yet available");
     let mut ewmh_seen = false;
+    // Session control gets a bounded window that opens when EWMH first reports the WM ready.
+    let mut control_window_end: Option<Instant> = None;
+    let mut control_backoff = CONTROL_BOOTSTRAP_INITIAL_BACKOFF;
+    let mut control: Option<ControlClient> = None;
     let mut watch = ReadinessWatch::open();
     loop {
         if Instant::now() >= deadline {
@@ -231,11 +248,18 @@ pub(super) fn wait_ready(
                     );
                     return Ok(());
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
+                let window_end = *control_window_end
+                    .get_or_insert_with(|| Instant::now() + CONTROL_BOOTSTRAP_WINDOW);
+                let now = Instant::now();
+                if now >= window_end {
+                    session_diagnostics::log(
+                        "window manager",
+                        "session control did not answer within its bootstrap window; continuing without session control",
+                    );
+                    return Ok(());
                 }
-                match control_ready(remaining) {
+                let timeout = window_end.min(deadline).saturating_duration_since(now);
+                match control_ready(&mut control, timeout) {
                     Ok(true) if Instant::now() < deadline => return Ok(()),
                     Ok(true) => break,
                     Ok(false) => {
@@ -252,15 +276,15 @@ pub(super) fn wait_ready(
         if remaining.is_zero() {
             break;
         }
-        if !wait_for_ready_event(
-            watch.as_ref(),
-            if ewmh_seen {
-                // The control socket has no event source: keep the short retry once the WM is up.
-                readiness_wait_timeout(remaining).min(Duration::from_millis(100))
-            } else {
-                readiness_wait_timeout(remaining)
-            },
-        )? {
+        let wait = if ewmh_seen {
+            // The control bus has no event source: retry with doubling backoff once the WM is up.
+            let wait = remaining.min(control_backoff);
+            control_backoff = next_control_backoff(control_backoff);
+            wait
+        } else {
+            remaining
+        };
+        if !wait_for_ready_event(watch.as_ref(), readiness_wait_timeout(wait))? {
             watch = None;
         }
     }
@@ -323,11 +347,23 @@ pub(super) fn session_bus_absent_for(
     }
 }
 
-pub(super) fn control_ready(timeout: Duration) -> Result<bool, String> {
+/// Bootstrap probe for session control. The connection is kept in `client` and reused by every
+/// attempt; it is only (re)established when missing, instead of once per probe.
+pub(super) fn control_ready(
+    client: &mut Option<ControlClient>,
+    timeout: Duration,
+) -> Result<bool, String> {
     if timeout.is_zero() {
         return Ok(false);
     }
-    let client = ControlClient::connect(BusKind::Session).map_err(|error| error.to_string())?;
+    if client.is_none() {
+        let connected =
+            ControlClient::connect(BusKind::Session).map_err(|error| error.to_string())?;
+        *client = Some(connected);
+    }
+    let client = client
+        .as_ref()
+        .ok_or_else(|| "session control connection missing".to_owned())?;
     match client
         .call_with_timeout(&ControlRequest::GetShellBootstrap, timeout)
         .map_err(|error| error.message)?

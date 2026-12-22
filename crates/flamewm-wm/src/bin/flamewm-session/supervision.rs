@@ -73,13 +73,16 @@ pub(super) fn start_optional(
     if session_diagnostics::is_runnable(&plan.program) {
         match spawn(plan.clone()) {
             Ok(mut running) => match startup_grace(&mut running, parent, stop_requested) {
-                Ok(()) => return Ok(running),
-                Err(error) if running.child.try_wait().ok().flatten().is_none() => {
-                    // Bounded reap, as in stop_role: a child in uninterruptible sleep is abandoned.
-                    let _ = reap_after_kill(&mut running.child, KILL_REAP_LIMIT);
+                Ok(None) => return Ok(running),
+                Ok(Some(exit)) => session_diagnostics::log(label, &exit),
+                Err(error) => {
+                    // Supervisor abort. A child still alive is reaped (bounded, as in stop_role):
+                    // in uninterruptible sleep it is abandoned.
+                    if running.child.try_wait().ok().flatten().is_none() {
+                        let _ = reap_after_kill(&mut running.child, KILL_REAP_LIMIT);
+                    }
                     return Err(error);
                 }
-                Err(error) => session_diagnostics::log(label, &error),
             },
             Err(error) => session_diagnostics::log(label, &error),
         }
@@ -240,6 +243,7 @@ pub(super) fn supervise(
                     wait_backoff(delay, parent, stop_requested)?;
                     let plan = role_plans[index].clone();
                     let supervisor = children[index].supervisor.clone();
+                    check_stop(stop_requested)?;
                     let child = match spawn(plan.clone()) {
                         Ok(child) => child,
                         Err(error) => {
@@ -262,6 +266,11 @@ pub(super) fn supervise(
                     children[index].supervisor = supervisor;
                     if index == 0 {
                         if let Err(error) = wait_ready(&mut children[0], parent, stop_requested) {
+                            // A stop during WM restart is not a WM failure: no record, no fallback,
+                            // no dependents. The caller's cleanup stops the WM in `children`.
+                            if error == SHUTDOWN_SIGNAL {
+                                return Err(error);
+                            }
                             let recovery = abort_recovery(
                                 SessionRole::WindowManager,
                                 &error,
@@ -271,24 +280,36 @@ pub(super) fn supervise(
                             );
                             record_failure(&recovery.record);
                             let _ = stop_role(&mut children[0]);
+                            check_stop(stop_requested)?;
                             children[0] = spawn(fallback_plan(&role_plans[0], &log_path_text()))?;
                         }
                         // Dependents reuse the original launch plans, strictly after WM readiness.
                         for plan in role_plans.iter().skip(1) {
+                            check_stop(stop_requested)?;
                             children.push(spawn(plan.clone())?);
                             let child = children.last_mut().ok_or_else(|| {
                                 "supervisor invariant violated: spawned dependent is missing after WM restart".to_owned()
                             })?;
-                            startup_grace(child, parent, stop_requested)?;
+                            // An exit inside the grace window stays in `children`; the next scan
+                            // supervises it like any other exit.
+                            if let Some(exit) = startup_grace(child, parent, stop_requested)? {
+                                session_diagnostics::log(role_label(plan.role), &exit);
+                            }
                         }
-                    } else {
-                        startup_grace(&mut children[index], parent, stop_requested)?;
-                        if index == 1 && children.len() == 2 {
-                            children.push(spawn(role_plans[2].clone())?);
-                            let child = children.last_mut().ok_or_else(|| {
-                                "supervisor invariant violated: spawned shell is missing after desktop restart".to_owned()
-                            })?;
-                            startup_grace(child, parent, stop_requested)?;
+                    } else if let Some(exit) =
+                        startup_grace(&mut children[index], parent, stop_requested)?
+                    {
+                        // Left pending for the next scan, which restarts it. No shell is started
+                        // beside a desktop that just exited.
+                        session_diagnostics::log(role_label(plan.role), &exit);
+                    } else if index == 1 && children.len() == 2 {
+                        check_stop(stop_requested)?;
+                        children.push(spawn(role_plans[2].clone())?);
+                        let child = children.last_mut().ok_or_else(|| {
+                            "supervisor invariant violated: spawned shell is missing after desktop restart".to_owned()
+                        })?;
+                        if let Some(exit) = startup_grace(child, parent, stop_requested)? {
+                            session_diagnostics::log(role_label(SessionRole::Shell), &exit);
                         }
                     }
                 }

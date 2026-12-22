@@ -1,5 +1,7 @@
 use super::*;
-use flamewm_session_core::{Keyring, ProcessSupervisorPolicy, SessionRole, SupervisorPolicy};
+use flamewm_session_core::{
+    Keyring, ProcessPlan, ProcessSupervisorPolicy, SessionRole, SupervisorPolicy,
+};
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -372,6 +374,57 @@ fn supporting_wm_check_requires_matching_nonzero_self_reference() {
     assert!(!supporting_wm_check_is_valid(Some(42), None));
     assert!(!supporting_wm_check_is_valid(Some(42), Some(43)));
     assert!(!supporting_wm_check_is_valid(Some(0), Some(0)));
+}
+
+fn running_test_child(program: &str, arguments: &[&str]) -> Running {
+    Running {
+        plan: ProcessPlan {
+            role: SessionRole::Desktop,
+            program: PathBuf::from(program),
+            arguments: arguments.iter().map(|argument| (*argument).to_owned()).collect(),
+            environment: BTreeMap::new(),
+            required: false,
+        },
+        child: Command::new(program)
+            .args(arguments)
+            .spawn()
+            .expect("spawn test child"),
+        supervisor: ProcessSupervisorPolicy::default(),
+    }
+}
+
+#[test]
+fn startup_grace_reports_an_exit_inside_the_window_as_a_supervised_exit() {
+    let parent = getppid().expect("test process has a parent");
+    let mut running = running_test_child("/bin/false", &[]);
+    running.child.wait().expect("wait for /bin/false");
+    // An exit in the window is data for the caller, not a supervisor error.
+    let exit = startup_grace(&mut running, parent, &AtomicBool::new(false))
+        .expect("exit inside the grace window must not abort the supervisor");
+    assert!(exit.is_some_and(|reason| reason.contains("exited during startup")));
+    // The restart path leaves the exit pending and relies on the next scan seeing it again.
+    assert!(running.child.try_wait().expect("try_wait").is_some());
+}
+
+#[test]
+fn stop_during_wm_readiness_is_a_shutdown_not_a_wm_failure() {
+    let parent = getppid().expect("test process has a parent");
+    let mut running = running_test_child("/bin/true", &[]);
+    let error = wait_ready(&mut running, parent, &AtomicBool::new(true))
+        .expect_err("a stop request must abort WM readiness");
+    assert_eq!(error, SHUTDOWN_SIGNAL);
+    let _ = running.child.wait();
+}
+
+#[test]
+fn control_bootstrap_backoff_doubles_from_100ms_to_a_one_second_cap() {
+    let mut delay = CONTROL_BOOTSTRAP_INITIAL_BACKOFF;
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        waits.push(delay.as_millis());
+        delay = next_control_backoff(delay);
+    }
+    assert_eq!(waits, [100, 200, 400, 800, 1000, 1000]);
 }
 
 #[test]

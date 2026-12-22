@@ -423,6 +423,12 @@ fn start_wm_or_fallback(
                 running.push(child);
                 return Ok(());
             }
+            Err(error) if error == SHUTDOWN_SIGNAL => {
+                // A stop during WM startup is not a WM failure: no record, no backoff, no fallback.
+                // The WM is not yet in `running`, so it is stopped here.
+                let _ = stop_role(&mut child);
+                return Err(error);
+            }
             Err(error) => {
                 let observed = child.child.try_wait().ok().flatten();
                 let exit = observed.map_or(ChildExit::ExitCode(1), status_to_exit);
