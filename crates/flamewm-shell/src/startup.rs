@@ -811,6 +811,11 @@ pub(super) fn execute() -> Result<(), String> {
     // shell's shared wake.
     let tray_wake = reactor.owned_wake_deadline();
     let tray_wake_host = tray_host.clone();
+    // Polkit-only slot: a prompt must fail at its own deadline even when the system bus is quiet,
+    // so the loop wakes there. The tick replaces it on every turn, `None` when nothing is pending.
+    let polkit_wake = reactor.owned_wake_deadline();
+    let tick_polkit = polkit.clone();
+    let tick_polkit_dialog = Rc::clone(&state.borrow().polkit_dialog);
     let mut notification_dnd_projected = None;
     let mut volume_tooltip_projected = None;
     let mut battery_tooltip_projected = None;
@@ -843,6 +848,16 @@ pub(super) fn execute() -> Result<(), String> {
             move |runtime| {
                 if tick_profile.swap(false, Ordering::Acquire) {
                     let _ = flamewm_profiler::report_window();
+                }
+                // Expire prompts that reached their deadline before the card is synced, so the
+                // dismissed prompt closes in this same turn. Replies and events go out now.
+                if let Some(agent) = tick_polkit.as_ref() {
+                    let mut agent = agent.borrow_mut();
+                    if let Err(error) = agent.expire_due(std::time::Instant::now()) {
+                        eprintln!("flamewm-shell: polkit expiry reply failed: {error}");
+                    }
+                    drain_polkit_prompts(&mut agent, &tick_polkit_dialog);
+                    polkit_wake.set(agent.next_deadline());
                 }
                 let observer = badge_tick.borrow().live_observer();
                 let pointer = if tick_state.borrow().needs_output_pointer() {

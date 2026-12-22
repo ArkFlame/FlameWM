@@ -262,6 +262,17 @@ impl AgentSessions {
         stale.len()
     }
 
+    /// The instant the oldest pending prompt expires, or `None` with nothing pending. Expiry is
+    /// driven by this deadline, not by bus traffic, so an idle bus cannot keep a prompt open.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|pending| pending.since)
+            .min()
+            .map(|since| since + PROMPT_TIMEOUT)
+    }
+
     /// Takes the replies to send on the bus, in the order they were decided.
     pub fn take_outbox(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.outbox)
@@ -737,6 +748,23 @@ impl PolkitAgent {
         Ok(visited)
     }
 
+    /// The instant the oldest unanswered prompt times out, or `None` with no prompt pending.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.sessions.next_deadline()
+    }
+
+    /// Fails every prompt past [`PROMPT_TIMEOUT`] at `now` and sends the replies. Called by the
+    /// shell when [`Self::next_deadline`] fires, so a prompt expires with no bus traffic.
+    ///
+    /// # Errors
+    /// Returns the bus error when a reply cannot be queued on the bus.
+    pub fn expire_due(&mut self, now: Instant) -> FlameResult<usize> {
+        let expired = self.sessions.expire(&mut self.queue, now, PROMPT_TIMEOUT);
+        flush(&self.pump, &mut self.sessions)?;
+        Ok(expired)
+    }
+
     /// Takes the prompt events queued since the last call, in arrival order.
     pub fn take_events(&mut self) -> Vec<PolkitEvent> {
         self.queue.drain().collect()
@@ -1120,6 +1148,27 @@ mod tests {
         assert_eq!(prompt.dismissed, vec!["t".to_owned()]);
         assert_eq!(sessions.take_outbox()[0].msg_type(), MessageType::Error);
         assert_eq!(sessions.expire(&mut prompt, later, PROMPT_TIMEOUT), 0);
+    }
+
+    #[test]
+    fn prompt_expires_exactly_at_its_deadline_without_bus_traffic() {
+        let mut sessions = AgentSessions::default();
+        let mut prompt = MockPrompt::default();
+        assert_eq!(sessions.next_deadline(), None, "nothing pending, nothing to wake for");
+        sessions
+            .begin(
+                &mut prompt,
+                parse_begin(&begin_items("k")).expect("p"),
+                replies("k"),
+            )
+            .expect("begin");
+        let deadline = sessions.next_deadline().expect("pending prompt has a deadline");
+        let just_before = deadline - Duration::from_nanos(1);
+        assert_eq!(sessions.expire(&mut prompt, just_before, PROMPT_TIMEOUT), 0);
+        assert_eq!(sessions.expire(&mut prompt, deadline, PROMPT_TIMEOUT), 1);
+        assert_eq!(sessions.take_outbox()[0].msg_type(), MessageType::Error);
+        assert_eq!(prompt.dismissed, vec!["k".to_owned()]);
+        assert_eq!(sessions.next_deadline(), None);
     }
 
     #[test]
