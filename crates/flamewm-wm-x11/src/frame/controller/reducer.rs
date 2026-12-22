@@ -277,7 +277,10 @@ pub fn reduce_owned(
                     None => (state, Vec::new()),
                 };
                 state.session.cancel();
-                effects.extend([FrameEffect::Ungrab, FrameEffect::SnapPreview { target: None }]);
+                effects.extend([
+                    FrameEffect::Ungrab,
+                    FrameEffect::SnapPreview { target: None },
+                ]);
                 if !contents {
                     effects.insert(0, FrameEffect::DragOutline { rect: None });
                 }
@@ -320,11 +323,7 @@ pub(super) fn within_title_click_slop(previous: RootPoint, pointer: RootPoint) -
 }
 
 /// Whether `pointer` completes a title double click with the pending first click.
-fn title_double_click_completes(
-    state: &ControllerState,
-    pointer: RootPoint,
-    time_ms: u32,
-) -> bool {
+fn title_double_click_completes(state: &ControllerState, pointer: RootPoint, time_ms: u32) -> bool {
     state.last_title_click.is_some_and(|prev| {
         let elapsed = time_ms.wrapping_sub(prev.time_ms);
         prev.client == state.client

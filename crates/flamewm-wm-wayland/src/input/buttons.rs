@@ -159,7 +159,11 @@ impl State {
                 let dragged = !within_double_click_slop(pointer, release);
                 let completes = titlebar
                     && completes_double_click(
-                        self.last_title_click, id, time_ms, release.0, release.1,
+                        self.last_title_click,
+                        id,
+                        time_ms,
+                        release.0,
+                        release.1,
                     );
                 if dragged && !completes {
                     let candidate = clamp_move_candidate(

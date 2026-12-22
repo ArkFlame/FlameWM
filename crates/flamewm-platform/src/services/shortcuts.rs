@@ -393,10 +393,8 @@ mod effective_registry_tests {
         use flamewm_api::shortcuts::{ACTION_WINDOW_CLOSE_CTRL_Q, ACTION_WINDOW_FULLSCREEN};
 
         // Saved before WindowCloseCtrlQ existed: the user already owns Ctrl+Q for another action.
-        let persisted = BTreeMap::from([(
-            ACTION_WINDOW_FULLSCREEN.to_owned(),
-            "Ctrl+Q".to_owned(),
-        )]);
+        let persisted =
+            BTreeMap::from([(ACTION_WINDOW_FULLSCREEN.to_owned(), "Ctrl+Q".to_owned())]);
         let effective = effective_registry(&persisted, false).expect("valid");
         assert_eq!(
             effective.binding(ACTION_WINDOW_FULLSCREEN),

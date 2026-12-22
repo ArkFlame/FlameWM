@@ -156,11 +156,18 @@ fn reverted_live_move_leaves_a_maximized_window_restorable() {
         1,
         Rect::new(floating.x + 5, floating.y + 1, floating.w, floating.h),
     );
-    assert_ne!(model.get(1).unwrap().rect, maximized, "the live move moved the rect");
+    assert_ne!(
+        model.get(1).unwrap().rect,
+        maximized,
+        "the live move moved the rect"
+    );
     assert!(model.revert_move(1, press));
     assert_eq!(model.get(1).unwrap().rect, maximized);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
-    assert!(!model.revert_move(1, press), "a second revert finds nothing to undo");
+    assert!(
+        !model.revert_move(1, press),
+        "a second revert finds nothing to undo"
+    );
     model.toggle_maximize(1, work);
     assert_eq!(model.get(1).unwrap().mode, Mode::Normal);
     assert_eq!(model.get(1).unwrap().rect, floating);
