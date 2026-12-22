@@ -485,14 +485,14 @@ pub(crate) fn sync_menu(
     Ok(())
 }
 
-/// The document uses logical pixels while the native window and work area use
-/// device pixels. Scale the outer size before clamping the window to the work area.
 /// Device-px extent of a logical desktop-px extent at `percent` (half up). A menu window is placed
 /// at this size while its document is scaled by the same percent, so both must agree.
 pub(crate) fn scale_menu_px(value: i32, percent: u16) -> i32 {
     ((i64::from(value) * i64::from(percent) + 50) / 100).clamp(0, i64::from(i32::MAX)) as i32
 }
 
+/// The document uses logical pixels while the native window and work area use
+/// device pixels. Scale the outer size before clamping the window to the work area.
 fn scaled_menu_geometry(
     work_area: Rect,
     anchor: Point,
