@@ -82,12 +82,37 @@ struct WallpaperRequest {
     fit: WallpaperFit,
     monitors: Vec<Rect>,
     share: bool,
+    /// Identity of the file behind the frame on screen for these inputs; `None` when nothing is
+    /// presented. The worker stats the file and skips the decode when the identity is unchanged.
+    known: Option<SourceIdentity>,
+}
+
+/// The fields the decode cache keys a source on, read from one `stat`. A rewritten or replaced file
+/// changes at least one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ctime: (i64, i64),
+}
+
+fn source_identity(path: &Path) -> Option<SourceIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(SourceIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    })
 }
 
 impl WallpaperRequest {
-    /// True when both requests name the same path, fit, canvas and output layout. The generation is
-    /// deliberately excluded. The file's own identity (mtime, length, inode) is not part of this: the
-    /// worker's decode cache checks it, so a changed file is never served from an old raster.
+    /// True when both requests name the same path, fit, canvas and output layout. The generation and
+    /// the file identity are deliberately excluded: the identity travels in `known`.
     fn same_inputs(&self, other: &Self) -> bool {
         self.canvas == other.canvas
             && self.path == other.path
@@ -100,7 +125,8 @@ impl WallpaperRequest {
 #[derive(Debug)]
 struct WallpaperCompletion {
     request: WallpaperRequest,
-    result: Result<WallpaperRaster, WallpaperDiagnostic>,
+    /// `None` when the file still has the presented identity: nothing was decoded.
+    result: Option<Result<WallpaperRaster, WallpaperDiagnostic>>,
 }
 
 #[derive(Debug)]
@@ -134,8 +160,8 @@ pub enum PollOutcome {
     Applied { generation: u64 },
     Failed { generation: u64 },
     Stale { generation: u64 },
-    /// A repeat of the presented layout whose file is unchanged: the worker returned the frame already
-    /// on screen. The presentation and its generation stay as they are, and nothing is repainted.
+    /// A repeat of the presented layout whose file is unchanged: the worker found the identity of the
+    /// frame on screen and decoded nothing. The presentation and its generation stay as they are.
     Unchanged { generation: u64 },
 }
 
@@ -152,8 +178,8 @@ pub struct WallpaperLoader {
     /// instead of restarting the worker.
     canvas: (u32, u32),
     state: WallpaperState,
-    /// Inputs that produced the image in `state`. A repeat of the same path/fit/monitors/share
-    /// reuses that decoded raster instead of decoding and uploading the same pixels again.
+    /// Inputs that produced the image in `state`, with the file identity it was decoded from. A repeat
+    /// of the same inputs over an unchanged file reuses that frame instead of decoding it again.
     applied: Option<WallpaperRequest>,
     requested: Option<WallpaperRequest>,
 }
@@ -204,9 +230,9 @@ impl WallpaperLoader {
 
     /// Requests either a separately fitted copy on each output or one shared root canvas. The UI turn
     /// never touches the filesystem: it only queues the request. A repeat of a request already pending
-    /// is answered with that generation. A repeat of the presented layout goes to the worker, which
-    /// revalidates the file through the decode cache and returns the same raster, so the poll reports
-    /// [`PollOutcome::Unchanged`] and stages no repaint.
+    /// is answered with that generation. A repeat of the presented layout goes to the worker with the
+    /// presented file identity; the worker stats the file and, when it is unchanged, answers
+    /// [`PollOutcome::Unchanged`] without decoding, so nothing is repainted.
     pub fn request_layout(
         &mut self,
         path: impl Into<PathBuf>,
@@ -214,13 +240,14 @@ impl WallpaperLoader {
         monitors: &[Rect],
         share: bool,
     ) -> Result<u64, LoaderClosed> {
-        let request = WallpaperRequest {
+        let mut request = WallpaperRequest {
             generation: self.next_generation.saturating_add(1),
             canvas: self.canvas,
             path: path.into(),
             fit,
             monitors: monitors.to_vec(),
             share,
+            known: None,
         };
         let mut state = self.control.lock();
         if state.shutdown {
@@ -230,6 +257,12 @@ impl WallpaperLoader {
             && requested.same_inputs(&request)
         {
             return Ok(requested.generation);
+        }
+        if self.state.diagnostic.is_none()
+            && let Some(applied) = self.applied.as_ref()
+            && applied.same_inputs(&request)
+        {
+            request.known.clone_from(&applied.known);
         }
         // A different source makes the memoized frames of the old one dead weight: drop them now
         // so the old full-resolution data is not held beside the next decode.
@@ -327,21 +360,12 @@ impl WallpaperLoader {
         drop(worker_state);
         self.requested = None;
         let WallpaperCompletion { request, result } = completion;
+        let Some(result) = result else {
+            // The file is the one already on screen: keep the presented generation, stage no repaint.
+            self.applied = Some(request);
+            return PollOutcome::Unchanged { generation };
+        };
         match result {
-            Ok(image)
-                if self.state.diagnostic.is_none()
-                    && matches!(
-                        &self.state.presentation,
-                        WallpaperPresentation::Image(current)
-                            if current.source == image.source
-                                && Arc::ptr_eq(&current.pixels, &image.pixels)
-                    ) =>
-            {
-                // The decode cache returned the frame already on screen: the file and the inputs are
-                // unchanged. Keep the presented generation and stage no repaint.
-                self.applied = Some(request);
-                PollOutcome::Unchanged { generation }
-            }
             Ok(image) => {
                 self.state = WallpaperState {
                     generation,
@@ -443,14 +467,27 @@ fn wallpaper_worker(
             }
             state.pending.take()
         };
-        let Some(request) = request else {
+        let Some(mut request) = request else {
             continue;
         };
         let cancelled = || {
             let state = control.lock();
             state.shutdown || request.generation != state.latest_generation
         };
-        let result = load_wallpaper(&request, request.canvas, &packaged_root, &cancelled);
+        // One stat, off the UI turn. An unchanged file keeps the frame on screen: nothing is decoded.
+        let identity = source_identity(&resolved_path(&request.path, &packaged_root));
+        let result = if identity.is_some() && identity == request.known {
+            None
+        } else {
+            Some(load_wallpaper(
+                &request,
+                request.canvas,
+                &packaged_root,
+                &cancelled,
+            ))
+        };
+        // Taken before the decode: a file rewritten meanwhile mismatches on the next repeat.
+        request.known = identity;
         let mut state = control.lock();
         if state.shutdown {
             return;
@@ -475,6 +512,15 @@ fn is_default_wallpaper(path: &Path) -> bool {
     path.as_os_str().is_empty() || path.to_str().is_some_and(|text| text.trim().is_empty())
 }
 
+/// The file a request reads: the packaged default for an empty or blank path, else the path itself.
+fn resolved_path(path: &Path, packaged_root: &Path) -> PathBuf {
+    if is_default_wallpaper(path) {
+        packaged_root.join(DEFAULT_WALLPAPER_PATH)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn load_wallpaper(
     request: &WallpaperRequest,
     target: (u32, u32),
@@ -482,11 +528,7 @@ fn load_wallpaper(
     cancelled: &impl Fn() -> bool,
 ) -> Result<WallpaperRaster, WallpaperDiagnostic> {
     let packaged = is_default_wallpaper(&request.path);
-    let path = if packaged {
-        packaged_root.join(DEFAULT_WALLPAPER_PATH)
-    } else {
-        request.path.clone()
-    };
+    let path = resolved_path(&request.path, packaged_root);
     let result = if packaged || is_supported_wallpaper(&path) {
         decode_bytes_at(&path, request, target, cancelled)
     } else {
@@ -895,9 +937,9 @@ mod tests {
     #[test]
     fn identical_layout_request_reuses_the_decoded_raster() {
         // CONTRACT: re-requesting the layout already presented must not decode or repaint again. The
-        // worker revalidates the file through the decode cache, which returns the same frame; the poll
-        // reports Unchanged and keeps the presented generation.
-        // FAILURE MUTATION: bump the generation unconditionally; this test turns red.
+        // worker compares the file identity with the presented one; the poll reports Unchanged and keeps
+        // the presented generation.
+        // FAILURE MUTATION: drop the `known` identity from the request; this test turns red.
         let path = temp_path("ppm");
         ppm(&path, [10, 20, 30]);
         let mut loader = WallpaperLoader::new(1, 1, packaged_root()).expect("start loader");
@@ -946,6 +988,73 @@ mod tests {
     }
 
     #[test]
+    fn identical_per_output_request_is_unchanged_without_recompose() {
+        // CONTRACT: the per-output placement (several monitors, not one full root) also answers an
+        // unchanged repeat with Unchanged; it used to recompose, copy and repaint the same pixels.
+        // FAILURE MUTATION: drop the `known` identity from the request; this test turns red.
+        let path = temp_path("ppm");
+        ppm(&path, [10, 20, 30]);
+        let mut loader = WallpaperLoader::new(2, 1, packaged_root()).expect("start loader");
+        let monitors = [Rect::new(0, 0, 1, 1), Rect::new(1, 0, 1, 1)];
+        let first = loader
+            .request_layout(&path, WallpaperFit::Fill, &monitors, false)
+            .expect("first request");
+        wait_applied(&mut loader, first);
+        let WallpaperPresentation::Image(presented) = loader.state().presentation.clone() else {
+            panic!("image expected");
+        };
+        let repeated = loader
+            .request_layout(&path, WallpaperFit::Fill, &monitors, false)
+            .expect("repeated request");
+        assert_eq!(
+            wait_for(&mut loader, repeated),
+            PollOutcome::Unchanged {
+                generation: repeated
+            },
+        );
+        assert_eq!(loader.state().generation, first);
+        assert!(matches!(
+            &loader.state().presentation,
+            WallpaperPresentation::Image(image) if Arc::ptr_eq(&image.pixels, &presented.pixels)
+        ));
+        loader.shutdown();
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rewritten_file_at_the_same_path_is_applied() {
+        // CONTRACT: an edit to the wallpaper file under an unchanged path and layout is picked up by the
+        // next repeat; the identity check must not serve the old raster.
+        // FAILURE MUTATION: answer every repeat with Unchanged; this test turns red.
+        let path = temp_path("ppm");
+        ppm(&path, [10, 20, 30]);
+        let mut loader = WallpaperLoader::new(1, 1, packaged_root()).expect("start loader");
+        let first = loader
+            .request_layout(&path, WallpaperFit::Fill, &[], true)
+            .expect("first request");
+        wait_applied(&mut loader, first);
+        ppm(&path, [200, 100, 50]);
+        // A distinct mtime makes the identity move even on a coarse-timestamp filesystem.
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)))
+            .expect("set rewritten mtime");
+        let second = loader
+            .request_layout(&path, WallpaperFit::Fill, &[], true)
+            .expect("repeated request");
+        wait_applied(&mut loader, second);
+        match &loader.state().presentation {
+            WallpaperPresentation::Image(image) => assert_eq!(*image.pixels, [200, 100, 50, 255]),
+            WallpaperPresentation::DefaultBlackWatermark | WallpaperPresentation::Solid(_) => {
+                panic!("rewritten image was not applied")
+            }
+        }
+        loader.shutdown();
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn resize_retargets_the_canvas_exactly_once() {
         // CONTRACT: a root resize retargets the existing worker in place; an equal extent is a
         // no-op so a repeated display signal cannot restart the decode.
@@ -987,6 +1096,7 @@ mod tests {
             fit: WallpaperFit::Fill,
             monitors: Vec::new(),
             share: true,
+            known: None,
         };
         let mut resized = request.clone();
         resized.canvas = (2560, 1440);
@@ -1169,6 +1279,7 @@ mod tests {
             fit: WallpaperFit::Fill,
             monitors: Vec::new(),
             share: true,
+            known: None,
         };
         {
             let mut state = loader.control.lock();
@@ -1176,12 +1287,12 @@ mod tests {
             state.stale_generation = Some(1);
             state.completion = Some(WallpaperCompletion {
                 request,
-                result: Ok(WallpaperRaster {
+                result: Some(Ok(WallpaperRaster {
                     source: "new.ppm".into(),
                     width: 1,
                     height: 1,
                     pixels: Arc::new(vec![0, 0, 0, 255]),
-                }),
+                })),
             });
         }
         assert_eq!(loader.poll(), PollOutcome::Applied { generation: 2 });
