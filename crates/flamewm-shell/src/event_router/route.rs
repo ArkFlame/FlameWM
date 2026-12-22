@@ -523,7 +523,7 @@ impl ShellLoop {
                     // Space activates only a highlighted session row (same dispatch as a
                     // pointer release on it); with none highlighted it keeps its old
                     // fall-through, so app rows and the query text path are unchanged.
-                    if let Some(row) = self.start_session_row() {
+                    if let Some(row) = self.start_session_keyboard_row() {
                         self.shell
                             .dispatch_with_context(row.action_id(), interaction.clone());
                         self.apply_controls(runtime)?;
@@ -533,7 +533,7 @@ impl ShellLoop {
                 if key == "Return" || key == "KP_Enter" {
                     // A highlighted session row owns Enter ahead of the app slot: dispatch
                     // its action id exactly as a pointer release on the row does below.
-                    if let Some(row) = self.start_session_row() {
+                    if let Some(row) = self.start_session_keyboard_row() {
                         self.shell
                             .dispatch_with_context(row.action_id(), interaction.clone());
                         self.apply_controls(runtime)?;
@@ -639,7 +639,7 @@ impl ShellLoop {
                 "\n" => {}
                 // Space already activated a highlighted session row on the ui.key Press
                 // path; its typed copy must not also land in the query.
-                " " if self.start_session_row().is_some() => {}
+                " " if self.start_session_keyboard_row().is_some() => {}
                 value if !value.is_empty() => {
                     if extend_start_query(&mut self.start_query, value) {
                         self.start_selection.reset();

@@ -924,13 +924,23 @@ impl ShellLoop {
         Ok(())
     }
 
-    /// The session row currently holding hover or keyboard identity, if any.
-    /// Activation keys read the row; the projection paint reads the kind too.
+    /// The session row currently holding hover or keyboard identity, if any. Keys
+    /// activate through `start_session_keyboard_row`; the projection paint reads the kind too.
     pub(crate) fn start_session_row(&self) -> Option<SessionRow> {
         let row = self.start_session_highlight?.row;
         // A capability change can hide the highlighted row without a
         // reprojection running first; activation must not dispatch it.
         self.is_visible_start_session_row(row).then_some(row)
+    }
+
+    /// The session row the keyboard owns: the only one Space and Enter may activate. A
+    /// pointer hover highlights a row too, and a stray Space or Enter must not turn that
+    /// hover into a session action (Shut Down on an empty search).
+    pub(crate) fn start_session_keyboard_row(&self) -> Option<SessionRow> {
+        let highlight = self.start_session_highlight?;
+        let keyboard_owned = highlight.kind == SessionHighlightKind::Keyboard;
+        (keyboard_owned && self.is_visible_start_session_row(highlight.row))
+            .then_some(highlight.row)
     }
 
     /// Pointer over session row `row`: it takes the one highlight, so the app-slot
@@ -1635,6 +1645,15 @@ mod tests {
                 "{node} keyboard action"
             );
         }
+    }
+
+    #[test]
+    fn space_and_enter_activate_only_a_keyboard_owned_session_row() {
+        // A pointer hover owns the same row identity; the key paths must read the
+        // keyboard-only accessor, or a stray Space on an empty search runs Shut Down.
+        let route = include_str!("../event_router/route.rs");
+        assert!(!route.contains("self.start_session_row()"));
+        assert_eq!(route.matches("self.start_session_keyboard_row()").count(), 3);
     }
 
     #[test]
