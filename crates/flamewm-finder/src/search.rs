@@ -27,17 +27,24 @@ pub struct Query {
     scope_lower: Option<String>,
 }
 
+/// Strips an ASCII filter keyword such as `in:` from the front of `token`, ignoring its case.
+/// Only the keyword is compared; the rest of the token keeps its case because indexed paths do.
+fn strip_keyword<'a>(token: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = token.get(..keyword.len())?;
+    head.eq_ignore_ascii_case(keyword).then(|| &token[keyword.len()..])
+}
+
 impl Query {
     #[must_use]
     pub fn parse(input: &str, home: &str) -> Self {
         let mut query = Self::default();
         for token in input.split_whitespace() {
-            if let Some(ext) = token.to_lowercase().strip_prefix("type:") {
-                let ext = ext.trim_start_matches('.');
+            if let Some(ext) = strip_keyword(token, "type:") {
+                let ext = ext.trim_start_matches('.').to_lowercase();
                 if !ext.is_empty() {
-                    query.types.push(ext.to_owned());
+                    query.types.push(ext);
                 }
-            } else if let Some(folder) = token.strip_prefix("in:") {
+            } else if let Some(folder) = strip_keyword(token, "in:") {
                 let folder = match folder.strip_prefix('~') {
                     Some(rest) if home == "/" => format!("/{}", rest.trim_start_matches('/')),
                     Some(rest) => format!("{}{rest}", home.trim_end_matches('/')),
@@ -668,6 +675,18 @@ mod tests {
         assert_eq!(query.types, ["pdf"]);
         assert_eq!(query.scope.as_deref(), Some("/home/u/Work"));
         assert!(Query::parse("   ", "/h").is_empty());
+    }
+
+    #[test]
+    fn filter_keywords_ignore_case_and_keep_folder_case() {
+        let upper = Query::parse("IN:~/Work/ 2024", "/home/u");
+        assert_eq!(upper.terms, ["2024"]);
+        assert_eq!(upper.scope.as_deref(), Some("/home/u/Work"));
+        assert_eq!(upper, Query::parse("in:~/Work/ 2024", "/home/u"));
+        assert_eq!(Query::parse("Type:PDF", "/h").types, ["pdf"]);
+        assert_eq!(Query::parse("In:/Mixed/Case", "/h").scope.as_deref(), Some("/Mixed/Case"));
+        // A multi-byte character across the keyword boundary must neither panic nor match.
+        assert_eq!(Query::parse("ééx", "/h").terms, ["ééx"]);
     }
 
     #[test]
