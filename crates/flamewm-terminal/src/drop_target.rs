@@ -183,18 +183,19 @@ impl App {
     /// pasted or reported, so the caller projects a frame.
     pub fn poll_ark_drops(&mut self) -> bool {
         let mut ready: Vec<(PathBuf, ArkDropDone)> = Vec::new();
-        self.ark_drops.retain_mut(|pending| match pending.done.try_recv() {
-            Ok(done) => {
-                ready.push((std::mem::take(&mut pending.dir), done));
-                false
-            }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => {
-                let stopped = Err(ExtractError::Failed("extraction worker stopped".into()));
-                ready.push((std::mem::take(&mut pending.dir), stopped));
-                false
-            }
-        });
+        self.ark_drops
+            .retain_mut(|pending| match pending.done.try_recv() {
+                Ok(done) => {
+                    ready.push((std::mem::take(&mut pending.dir), done));
+                    false
+                }
+                Err(TryRecvError::Empty) => true,
+                Err(TryRecvError::Disconnected) => {
+                    let stopped = Err(ExtractError::Failed("extraction worker stopped".into()));
+                    ready.push((std::mem::take(&mut pending.dir), stopped));
+                    false
+                }
+            });
         let changed = !ready.is_empty();
         for (dir, result) in ready {
             match result {
@@ -221,7 +222,9 @@ impl App {
         for job in pending {
             // The worker reports only after its staging folder is gone, so the wait keeps the removal
             // below from racing an in-flight commit.
-            let _ = job.done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let _ = job
+                .done
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()));
             let _ = std::fs::remove_dir_all(job.dir);
         }
         for dir in self.ark_dirs.drain(..) {
