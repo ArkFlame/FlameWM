@@ -37,6 +37,18 @@ expect "artifact: source (main)" "$out"
 expect "cargo build --release --workspace --locked --features flamewm-wm-wayland/drm" "$out"
 expect "+ register x-session-manager and link" "$out"
 
+# Every runtime depends= entry of the Arch PKGBUILD must also be installed by the source route (ARCH_DEPS).
+arch_deps=$(sed -n "s/^ARCH_DEPS='\(.*\)'$/\1/p" "$INSTALL")
+pkgbuild_deps=$(sed -n '/^depends=(/,/^)/p' "$ROOT/packaging/arch/PKGBUILD" | sed -n "s/^ *'\([^']*\)'.*/\1/p")
+[ -n "$arch_deps" ] || fail "could not read ARCH_DEPS from install.sh"
+[ -n "$pkgbuild_deps" ] || fail "could not read depends= from packaging/arch/PKGBUILD"
+for dep in $pkgbuild_deps; do
+    case " $arch_deps " in
+        *" $dep "*) ;;
+        *) fail "packaging/arch/PKGBUILD depends on $dep but install.sh ARCH_DEPS does not install it" ;;
+    esac
+done
+
 out=$(plan debian --ref main) || fail "debian dry-run exited non-zero"
 expect "distribution debian -> apt" "$out"
 expect "apt-get install -y" "$out"
