@@ -93,6 +93,14 @@ fn has_non_derived_same_revision_change(
 }
 
 impl ShellLoop {
+    /// The Performance "Fullscreen game mode" switch. Defaults on, as `ProductSettings` does, so
+    /// the shell keeps its fullscreen suppression until a snapshot says otherwise.
+    pub(crate) fn fullscreen_gamemode_enabled(&self) -> bool {
+        self.settings_cache.as_ref().is_none_or(|snapshot| {
+            flamewm_api::settings::setting_bool(snapshot, "fullscreenGameModeEnabled", true)
+        })
+    }
+
     /// Applies a settings snapshot. Borrowed so a repeated or older snapshot costs no deep clone
     /// before the equality guard rejects it.
     pub(crate) fn apply_settings_snapshot(&mut self, snapshot: &SettingsSnapshot) {

@@ -381,7 +381,9 @@ impl Default for ProductSettings {
             show_content_while_dragging: false,
             fullscreen_scaling: FullscreenScaling::Stretch,
             adaptive_priority: false,
-            fullscreen_gamemode: false,
+            // On: the shell has always suppressed surfaces in fullscreen, so the default keeps
+            // that behaviour now that the switch is read.
+            fullscreen_gamemode: true,
             hard_quota_opt_in: false,
             game_mode_profile: GameModeProfile::Balanced,
             game_mode_exclusions: GameModeExclusions::default(),

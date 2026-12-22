@@ -57,6 +57,17 @@ wire_enum!(GameModeProfile {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameModeExclusions(pub Vec<String>);
 
+/// The Aggressive profile's per-class CPU weights: fullscreen and foreground work gets the
+/// largest share and background work the smallest. These values are a chosen table, not
+/// a fixed spec; Balanced stays the built-in table.
+const AGGRESSIVE_CLASS_WEIGHTS: flamewm_api::resource_policy::ClassWeights =
+    flamewm_api::resource_policy::ClassWeights {
+        fullscreen: 10_000,
+        foreground: 1_000,
+        visible: 200,
+        background: 1,
+    };
+
 /// Resource scheduler preferences; a quota is effective only after explicit opt-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceSchedulerPrefs {
@@ -76,9 +87,23 @@ impl ResourceSchedulerPrefs {
     /// priority is on, so `enabled` mirrors that gate; quota control needs an explicit opt-in.
     #[must_use]
     pub fn runner_prefs(&self) -> flamewm_api::resource_worker::Prefs {
+        let class_weights = match self.profile {
+            GameModeProfile::Off => None,
+            GameModeProfile::Balanced => Some(flamewm_api::resource_policy::ClassWeights::BALANCED),
+            GameModeProfile::Aggressive => Some(AGGRESSIVE_CLASS_WEIGHTS),
+            GameModeProfile::Custom => Some(flamewm_api::resource_policy::ClassWeights {
+                fullscreen: self.fullscreen_weight,
+                foreground: self.foreground_weight,
+                visible: self.visible_weight,
+                background: self.background_weight,
+            }),
+        };
         flamewm_api::resource_worker::Prefs {
             enabled: self.adaptive_priority,
             quota_opt_in: self.background_quota_percent.is_some(),
+            class_weights,
+            // Read only when quota opt-in is set; the sampler clamps it to 1..=100.
+            quota_percent: self.background_quota_percent.unwrap_or(0),
         }
     }
 }

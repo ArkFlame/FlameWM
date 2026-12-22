@@ -180,6 +180,42 @@ impl PriorityClass {
     }
 }
 
+/// CPU weights the scheduler writes per class. `Critical` is not tunable: a profile changes how
+/// strongly the other classes are favoured but never demotes a protected workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassWeights {
+    /// Weight of a focused true fullscreen workload.
+    pub fullscreen: u16,
+    /// Weight of a focused workload.
+    pub foreground: u16,
+    /// Weight of a visible or conservatively uncertain workload.
+    pub visible: u16,
+    /// Weight of a hidden or windowless workload.
+    pub background: u16,
+}
+
+impl ClassWeights {
+    /// The built-in weights; the Balanced profile and the default settings use them.
+    pub const BALANCED: Self = Self {
+        fullscreen: PriorityClass::FullscreenBoost.weight(),
+        foreground: PriorityClass::Foreground.weight(),
+        visible: PriorityClass::Visible.weight(),
+        background: PriorityClass::Background.weight(),
+    };
+
+    /// The weight written for `class`.
+    #[must_use]
+    pub const fn weight(self, class: PriorityClass) -> u16 {
+        match class {
+            PriorityClass::Background => self.background,
+            PriorityClass::Visible => self.visible,
+            PriorityClass::Foreground => self.foreground,
+            PriorityClass::FullscreenBoost => self.fullscreen,
+            PriorityClass::Critical => class.weight(),
+        }
+    }
+}
+
 /// Desired class and preliminary quota eligibility for one unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnitPlan {

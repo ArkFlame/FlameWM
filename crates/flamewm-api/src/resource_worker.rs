@@ -1,17 +1,33 @@
 //! Caller-driven coordination of resource policy and sampling.
 
 use crate::resource_policy::{
-    Policy, PriorityClass, ResourcePlan, SessionId, WindowResourceSnapshot,
+    ClassWeights, Policy, PriorityClass, ResourcePlan, SessionId, WindowResourceSnapshot,
 };
 use crate::resource_sampler::{self, Decision, Input, SamplerState, Stamp};
 
 /// Resource control preferences.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefs {
     /// Whether resource control is enabled.
     pub enabled: bool,
     /// Whether quota control is explicitly permitted.
     pub quota_opt_in: bool,
+    /// Weights to write per class, or `None` to write none (the Off profile).
+    pub class_weights: Option<ClassWeights>,
+    /// Share of each quota period, in percent, that a background quota may take.
+    pub quota_percent: u8,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quota_opt_in: false,
+            class_weights: Some(ClassWeights::BALANCED),
+            // Matches the `backgroundQuotaPercent` settings default.
+            quota_percent: 10,
+        }
+    }
 }
 
 /// Work to be performed by the resource owner.

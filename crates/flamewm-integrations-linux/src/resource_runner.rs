@@ -630,11 +630,14 @@ impl Runner {
                         })
                         .map(|(id, _)| id.clone())
                         .collect();
-                    self.targets = plan
-                        .units
-                        .iter()
-                        .map(|(id, unit)| (id.clone(), unit.class.weight()))
-                        .collect();
+                    self.targets = match self.prefs.class_weights {
+                        Some(weights) => plan
+                            .units
+                            .iter()
+                            .map(|(id, unit)| (id.clone(), weights.weight(unit.class)))
+                            .collect(),
+                        None => BTreeMap::new(),
+                    };
                     Vec::new()
                 }
                 Action::ReadFacts { .. } => self.read_facts(now_us),
@@ -666,6 +669,7 @@ impl Runner {
             active: true,
             quota_opt_in: self.prefs.quota_opt_in
                 && authority.is_some_and(|granted| granted.quota().is_some()),
+            quota_percent: self.prefs.quota_percent,
             recovery_ready: self.facts.recovery_ready() && authority.is_some(),
             capacity_cores: self.facts.capacity_cores(),
             units: self.facts.unit_facts(now_us / 1000),

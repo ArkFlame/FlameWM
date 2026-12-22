@@ -71,6 +71,9 @@ pub enum PsiState {
     Unavailable,
 }
 
+/// Length of one quota period, in microseconds.
+const QUOTA_PERIOD_US: u64 = 100_000;
+
 /// Complete current policy facts; quota opt-in defaults to false.
 #[derive(Clone, Debug)]
 pub struct Context {
@@ -82,6 +85,8 @@ pub struct Context {
     pub active: bool,
     /// Explicit permission to consider quotas.
     pub quota_opt_in: bool,
+    /// Share of each quota period a background quota may take, in percent; clamped to 1..=100.
+    pub quota_percent: u8,
     /// Recovery and the durable lease journal are ready.
     pub recovery_ready: bool,
     /// Conservative effective capacity after all ancestor constraints.
@@ -381,6 +386,7 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                     state.context.as_ref().is_none_or(|old| {
                         old.active != ctx.active
                             || old.quota_opt_in != ctx.quota_opt_in
+                            || old.quota_percent != ctx.quota_percent
                             || old.recovery_ready != ctx.recovery_ready
                             || old.capacity_cores != ctx.capacity_cores
                             || old.units != ctx.units
@@ -621,8 +627,8 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                 unit: key,
                 stamp,
                 lease,
-                quota_us: 10_000,
-                period_us: 100_000,
+                quota_us: QUOTA_PERIOD_US * u64::from(ctx.quota_percent.clamp(1, 100)) / 100,
+                period_us: QUOTA_PERIOD_US,
             });
         }
     }

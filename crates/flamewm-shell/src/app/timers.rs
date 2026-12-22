@@ -282,7 +282,10 @@ impl ShellLoop {
                     },
                 ))
             });
-            self.game_mode.observe(verdict)
+            // The Performance "Fullscreen game mode" switch gates every shell consumer, which
+            // all read `GameMode::active`.
+            let enabled = self.fullscreen_gamemode_enabled();
+            self.game_mode.observe(verdict && enabled)
         };
         if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
             self.clock_settings_key = None;
