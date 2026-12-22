@@ -193,7 +193,8 @@ fn spawn_with_readiness(
     })
 }
 
-fn check_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<(), String> {
+// A stopped or retired desktop or shell is not a reason to refuse: the reload relaunches it.
+fn check_components(children: &[Running], plans: &[ProcessPlan]) -> Result<(), String> {
     if children.len() != 3
         || plans.len() != 3
         || children[1].plan.role != SessionRole::Desktop
@@ -206,19 +207,6 @@ fn check_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<(
     for plan in &plans[1..] {
         if !session_diagnostics::is_runnable(&plan.program) {
             return Err(format!("{} is not executable", plan.program.display()));
-        }
-    }
-    for child in &mut children[1..] {
-        if child
-            .child
-            .try_wait()
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Err(format!(
-                "{} is no longer running",
-                role_label(child.plan.role)
-            ));
         }
     }
     Ok(())
