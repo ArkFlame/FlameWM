@@ -167,6 +167,11 @@ impl SurfaceController {
         rect: (i32, i32, u32, u32),
         blur: u8,
     ) -> Result<Option<LiveSurfaceFrame>, String> {
+        // Popups and overlays need an independent composition cache. Sharing
+        // the dock's scene makes each surface invalidate the other's target.
+        if self.instance_ref(id)?.role != SurfaceRole::Dock {
+            return self.popup_live_backdrop(id, rect, blur);
+        }
         let window = self.instance_mut(id)?.app.window;
         let (display, screen) = (self.display, self.screen);
         if self.live_scene.is_none() {
