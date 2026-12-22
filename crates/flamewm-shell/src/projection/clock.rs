@@ -53,6 +53,10 @@ thread_local! {
     /// tick asks for the same instant and presentation.
     static CLOCK_TEXT_CACHE: std::cell::RefCell<Option<(ClockTextKey, std::rc::Rc<ClockTexts>)>> =
         const { std::cell::RefCell::new(None) };
+    /// Display of the last configured clock projection. Panel and dock status rebuilds
+    /// carry no settings, so they reuse it rather than the product default.
+    static CONFIGURED_CLOCK: std::cell::Cell<ClockDisplay> =
+        std::cell::Cell::new(ClockDisplay::default());
 }
 
 fn clock_text_key(now: DateTime<Local>, display: ClockDisplay) -> ClockTextKey {
@@ -124,10 +128,15 @@ pub fn clock_time_text(display: ClockDisplay, now: DateTime<Local>) -> String {
     now.format(time_pattern(display)).to_string()
 }
 
-/// Panel rebuild paths carry no settings; the settings projection re-applies the
-/// configured clock on the next settings pass and on every clock tick.
+/// Panel and dock rebuild paths carry no settings. They reuse the display of the last configured
+/// projection, so a rebuild keeps the 12-hour, seconds and date-visibility settings instead of
+/// resetting the clock to the product default until the next midnight or settings change.
 pub fn project_clock(document: &mut impl UiDocumentAccess) -> Result<(), String> {
-    project_clock_at(document, Local::now(), ClockDisplay::default())
+    project_clock_at(
+        document,
+        Local::now(),
+        CONFIGURED_CLOCK.with(std::cell::Cell::get),
+    )
 }
 
 pub fn project_clock_at(
@@ -156,6 +165,7 @@ pub fn project_clock_time_at(
     now: DateTime<Local>,
     display: ClockDisplay,
 ) -> Result<(), String> {
+    CONFIGURED_CLOCK.with(|configured| configured.set(display));
     with_clock_texts(now, display, |texts| {
         document.text_ref("clock-time", &texts.time)
     })
@@ -173,7 +183,7 @@ pub(super) fn month_name(month: u8) -> &'static str {
 
 #[cfg(test)]
 mod clock_display_tests {
-    use super::{clock_time_text, ClockDisplay, ClockFormat};
+    use super::{ClockDisplay, ClockFormat, clock_time_text};
     use chrono::{Local, TimeZone};
 
     fn at(hour: u32, minute: u32, second: u32) -> chrono::DateTime<Local> {
@@ -233,5 +243,21 @@ mod clock_display_tests {
         assert_eq!(defaults.format, ClockFormat::TwentyFour);
         assert!(!defaults.show_seconds);
         assert!(defaults.show_date);
+    }
+
+    #[test]
+    fn rebuild_projection_keeps_last_configured_clock() {
+        use flamewm_ui_x11::test_support::RecordingUiDoc;
+        let mut configured_doc = RecordingUiDoc::default();
+        let configured = ClockDisplay {
+            show_date: false,
+            ..display(ClockFormat::Twelve, false)
+        };
+        super::project_clock_time_at(&mut configured_doc, at(14, 5, 9), configured)
+            .expect("configured projection succeeds");
+        let mut rebuilt = RecordingUiDoc::default();
+        super::project_clock(&mut rebuilt).expect("rebuild projection succeeds");
+        let time = rebuilt.texts.get("clock-time").expect("time written");
+        assert!(time.ends_with("AM") || time.ends_with("PM"), "{time}");
     }
 }
