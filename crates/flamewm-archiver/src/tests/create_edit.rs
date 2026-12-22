@@ -101,6 +101,16 @@ fn suffix_stripping_prefers_the_longest_extension() {
     assert_eq!(Format::strip_suffix("a.txt"), None);
 }
 
+/// Suffixes match ASCII case-insensitively, like `Format::detect`, so the folder name drops them.
+#[test]
+fn suffix_stripping_ignores_ascii_case() {
+    assert_eq!(Format::strip_suffix("Photos.ZIP"), Some("Photos"));
+    assert_eq!(Format::strip_suffix("backup.TAR.GZ"), Some("backup"));
+    assert_eq!(Format::strip_suffix("a.Tgz"), Some("a"));
+    assert_eq!(Format::strip_suffix(".zip"), Some(""));
+    assert_eq!(Format::strip_suffix("z"), None);
+}
+
 #[test]
 fn unix_mode_survives_round_trip_for_each_format() {
     use std::os::unix::fs::PermissionsExt;

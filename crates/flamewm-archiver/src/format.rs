@@ -52,9 +52,14 @@ impl Format {
     /// `name` without its archive suffix, when the name carries one.
     #[must_use]
     pub fn strip_suffix(name: &str) -> Option<&str> {
-        SUFFIXES
-            .iter()
-            .find_map(|(suffix, _)| name.strip_suffix(suffix))
+        // Same ASCII case rule as `detect`, so `Photos.ZIP` strips like `Photos.zip`. The matched
+        // bytes are ASCII, so the cut always lands on a char boundary.
+        SUFFIXES.iter().find_map(|(suffix, _)| {
+            let cut = name.len().checked_sub(suffix.len())?;
+            name.as_bytes()[cut..]
+                .eq_ignore_ascii_case(suffix.as_bytes())
+                .then(|| &name[..cut])
+        })
     }
 
     fn from_name(name: &str) -> Option<Self> {
