@@ -47,3 +47,17 @@ push, merge, close, or amend another agent's commit. One commit per issue: `fix(
 The reported symptom cannot happen any more on current main, a test would fail without your change, and you can
 name what is still unproven. Say "not fixed" or "needs hardware/live session" rather than guess. Report in the
 format your role file gives, nothing else.
+
+## Self-review loop (required before any commit is landed)
+Loop until one full pass finds nothing, at most 4 passes; then report the number of passes.
+1. Re-read your whole diff (`git diff origin/main`) as if someone else wrote it.
+2. Correctness: root cause really fixed; edge cases, errors, races, both backends, every caller.
+3. Compile and lint by reading (section above), tests included. A test must fail without the change.
+4. Quality: search for an existing helper before keeping new code; delete what is not needed; simplest and
+   cheapest version (CPU, wakeups, allocations, I/O); local naming and style.
+5. Fix what you found, then start the pass again from 1.
+An independent reviewer still checks the result: self-review does not replace it.
+
+## Improving the loop
+If a review or build catches a defect class this brief does not list, add one line for it under
+"Compile in your head" (orchestrator or reviewer only), so later agents check for it.
