@@ -343,20 +343,40 @@ mod tests {
     fn rotation_swaps_the_extent_only_on_quarter_turns() {
         let (width, height) = (1920, 1080);
         assert_eq!(
-            rotated_extent(width, height, randr::Rotation::ROTATE0, randr::Rotation::ROTATE0),
+            rotated_extent(
+                width,
+                height,
+                randr::Rotation::ROTATE0,
+                randr::Rotation::ROTATE0
+            ),
             (1920, 1080)
         );
         assert_eq!(
-            rotated_extent(width, height, randr::Rotation::ROTATE0, randr::Rotation::ROTATE180),
+            rotated_extent(
+                width,
+                height,
+                randr::Rotation::ROTATE0,
+                randr::Rotation::ROTATE180
+            ),
             (1920, 1080)
         );
         assert_eq!(
-            rotated_extent(width, height, randr::Rotation::ROTATE0, randr::Rotation::ROTATE270),
+            rotated_extent(
+                width,
+                height,
+                randr::Rotation::ROTATE0,
+                randr::Rotation::ROTATE270
+            ),
             (1080, 1920)
         );
         // A panel already shown in portrait returns to its native landscape size.
         assert_eq!(
-            rotated_extent(1080, 1920, randr::Rotation::ROTATE90, randr::Rotation::ROTATE0),
+            rotated_extent(
+                1080,
+                1920,
+                randr::Rotation::ROTATE90,
+                randr::Rotation::ROTATE0
+            ),
             (1920, 1080)
         );
     }
