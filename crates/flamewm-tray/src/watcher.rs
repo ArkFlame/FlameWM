@@ -1115,15 +1115,74 @@ fn pixmaps_from_wire(entry: &mut Iter<'_>) -> Option<Vec<IconPixmap>> {
 fn themed_icon_file(root: &str, name: &str) -> Option<String> {
     // A name with a separator (an absolute `IconName`, say) cannot be a file inside the theme
     // directory; walking the whole budget for it would only miss.
-    if name.is_empty() || name.contains('/') || !usable_theme_root(root) {
+    if name.is_empty() || name.contains('/') {
         return None;
     }
+    let dir = theme_root_dir(root)?;
     let mut budget = MAX_THEME_SCAN_ENTRIES;
-    let path = find_named_icon(Path::new(root), name, MAX_THEME_SCAN_DEPTH, &mut budget)?;
+    let path = find_named_icon(&dir, name, MAX_THEME_SCAN_DEPTH, &mut budget)?;
     if std::fs::metadata(&path).ok()?.len() > MAX_THEME_ICON_BYTES {
         return None;
     }
     path.to_str().map(str::to_owned)
+}
+
+/// The canonical directory an item's `IconThemePath` names, when the tray may walk it. The root is
+/// canonicalised before the allow check, so a symlink cannot carry it out of an allowed place.
+fn theme_root_dir(root: &str) -> Option<PathBuf> {
+    if !usable_theme_root(root) {
+        return None;
+    }
+    let dir = std::fs::canonicalize(root).ok()?;
+    theme_root_allowed(&dir).then_some(dir)
+}
+
+/// Whether a canonical directory may be an item's icon directory: a private temp or runtime
+/// directory below its base (Electron, Flatpak and AppImage keep their icons there), or an
+/// `icons`/`pixmaps` directory below a standard data root. Anything else is refused, so an item
+/// cannot make the tray walk arbitrary parts of the disk.
+fn theme_root_allowed(dir: &Path) -> bool {
+    let private_bases = [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ]
+    .into_iter()
+    .chain(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
+    if private_bases
+        .into_iter()
+        .any(|base| strictly_within(dir, base))
+    {
+        return true;
+    }
+    let icon_dir = dir.components().any(|part| {
+        matches!(
+            part,
+            Component::Normal(name) if name == "icons" || name == "pixmaps" || name == ".icons"
+        )
+    });
+    if !icon_dir {
+        return false;
+    }
+    let mut data_bases = vec![
+        PathBuf::from("/usr/share"),
+        PathBuf::from("/usr/local/share"),
+        PathBuf::from("/var/lib/flatpak"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        data_bases.push(home.join(".local/share"));
+        data_bases.push(home.join(".icons"));
+    }
+    data_bases
+        .into_iter()
+        .any(|base| strictly_within(dir, base))
+}
+
+/// True when `dir` is a proper descendant of `base`. A base that exists is compared canonically, so
+/// a symlinked base such as a redirected `/tmp` still matches its real location.
+fn strictly_within(dir: &Path, base: PathBuf) -> bool {
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    dir != base.as_path() && dir.starts_with(&base)
 }
 
 /// An absolute, plain directory path: no `..`, no `.`, no NUL, and bounded in length. An item
@@ -1773,5 +1832,28 @@ mod tests {
         let title = props_from_reply(&reply, Refresh::TITLE).expect("a{sv} reply");
         assert!(!title.contains_key("IconThemePath"));
         assert!(title.contains_key("Title"));
+    }
+
+    #[test]
+    fn icon_theme_root_is_limited_to_private_and_icon_directories() {
+        for allowed in [
+            "/usr/share/icons/hicolor",
+            "/usr/local/share/pixmaps/app",
+            "/tmp/.org.chromium.Chromium.x1/icons",
+            "/var/tmp/.mount_app/usr/share/icons",
+        ] {
+            assert!(theme_root_allowed(Path::new(allowed)), "{allowed}");
+        }
+        for refused in [
+            "/etc",
+            "/etc/icons",
+            "/usr/share/doc/app",
+            "/home/someone/Documents",
+            "/home/someone/Documents/icons",
+            "/tmp",
+            "/tmp-other/icons",
+        ] {
+            assert!(!theme_root_allowed(Path::new(refused)), "{refused}");
+        }
     }
 }
