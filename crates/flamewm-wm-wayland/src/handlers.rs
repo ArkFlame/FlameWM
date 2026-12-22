@@ -490,7 +490,7 @@ impl CompositorHandler for State {
         let (kind, reason) = classify_commit(work, is_cursor, is_hidden, resized);
         // A tty frame-only commit changes no pixels: it owes its frame callback and nothing else. That
         // debt is answered by the tty paint pass as `CallbackOnly`, so no render or flip is spent on it.
-        if reason == InvalidationReason::FrameCallback && self.backend.is_none() {
+        if tty_frame_callback_only(reason, self.backend.is_some()) {
             self.note_frame_callback_owed();
         } else if commit_needs_invalidation(kind, reason, self.backend.is_some()) {
             // A frame-only commit ends in a cursor-scope request that the host-drawn nested path
@@ -836,16 +836,23 @@ fn buffer_format_changed(surface: &WlSurface) -> bool {
     })
 }
 
-/// Whether a classified commit reaches the invalidation path. A tty frame-only commit (no pixels, only
-/// a frame callback) requests no paint: its callback is answered by the tty frame path. The nested
-/// backend keeps the cursor-scope request, because only a host-drawn paint sends its callback.
+/// Whether a tty frame-only commit (no pixels, only a frame callback) owes its callback and nothing else.
+/// Such a commit is recorded as callback debt instead of a repaint, and the tty paint pass answers it as
+/// `CallbackOnly`. The nested backend never takes this path: only a host-drawn paint sends its callback.
+fn tty_frame_callback_only(reason: InvalidationReason, nested: bool) -> bool {
+    reason == InvalidationReason::FrameCallback && !nested
+}
+
+/// Whether a classified commit reaches the invalidation path. The nested backend keeps the cursor-scope
+/// request for a frame-only commit, because only a host-drawn paint sends its callback.
 fn commit_needs_invalidation(
     kind: InvalidationKind,
     _reason: InvalidationReason,
     _nested: bool,
 ) -> bool {
-    // A frame-only commit still owes its client a frame callback, and only a paint answers it. On the tty
-    // the cursor-scope paint is cheap; skipping it left the client waiting for unrelated input (V12).
+    // A frame-only commit still owes its client a frame callback, and only a paint answers it. The tty
+    // never reaches this for a frame-only commit (see `tty_frame_callback_only`). Skipping that paint
+    // left the client waiting for unrelated input (V12).
     kind != InvalidationKind::NoDamage
 }
 
@@ -2513,13 +2520,15 @@ mod tests {
     /// A commit is never automatically a shell change; each kind of actual work stops at
     /// its narrowest category.
     #[test]
-    fn frame_only_commit_requests_a_cursor_scope_paint_on_every_backend() {
-        use super::commit_needs_invalidation;
+    fn frame_only_commit_is_callback_debt_on_tty_and_a_paint_when_nested() {
+        use super::{commit_needs_invalidation, tty_frame_callback_only};
         let frame = (
             InvalidationKind::CursorOnly,
             InvalidationReason::FrameCallback,
         );
-        assert!(commit_needs_invalidation(frame.0, frame.1, false));
+        assert!(tty_frame_callback_only(frame.1, false));
+        assert!(!tty_frame_callback_only(frame.1, true));
+        assert!(!tty_frame_callback_only(InvalidationReason::BufferOrDamage, false));
         assert!(commit_needs_invalidation(frame.0, frame.1, true));
         let content = (
             InvalidationKind::SurfaceLocalPixels,

@@ -1476,7 +1476,6 @@ impl State {
     /// tty: records that a frame-only commit is owed only its frame callback, then pings the
     /// backend so the paint pass answers it. Does not set `redraw_dirty`: that would make the pass
     /// render and queue a flip for a commit that changed no pixels.
-    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn note_frame_callback_owed(&self) {
         FRAME_CALLBACK_OWED.with(|owed| owed.set(true));
         self.ping_drm();
