@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # kab-land COMMIT...: cherry-pick onto the latest origin/main and push, one caller at a time.
 set -euo pipefail
-repo=$(dirname "$(realpath "$(git -C "$(dirname "$0")" rev-parse --git-common-dir)")")
+repo=$(dirname "$(git -C "$(dirname "$(realpath "$0")")" rev-parse --path-format=absolute --git-common-dir)")
 land="$repo-wt/land"
 exec 9>"$repo/.git/kab-land.lock"
 flock 9
