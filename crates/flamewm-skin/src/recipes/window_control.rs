@@ -14,17 +14,6 @@ pub const LIGHT_INVERTED_PRESSED_FILL: Rgb = Rgb(0x0034_3a40);
 /// Pressed fill for close: one step darker than `WINDOW_CHROME.close_hover`.
 pub const CLOSE_PRESSED_FILL: Rgb = Rgb(0x00c4_2b1c);
 
-/// Straight alpha of a resting control plate (circle disk or square tile): the titlebar ink at
-/// about 9%, so the shape reads at rest without a new colour. Both backends paint it.
-pub const REST_PLATE_ALPHA: u8 = 24;
-
-/// Resting plate for the square button style: `(rgb, straight alpha)`. The circle style has no
-/// resting plate; its disk appears only on hover or press.
-#[must_use]
-pub const fn rest_plate(ink: Palette) -> (Rgb, u8) {
-    (ink.text, REST_PLATE_ALPHA)
-}
-
 /// Top-left origin of an `edge`-square control box centred in a cell (`cell_start`, `cell_len`).
 /// Whole-pixel floor, shared by both backends so the glyph and its hover disk land on one grid.
 #[must_use]
