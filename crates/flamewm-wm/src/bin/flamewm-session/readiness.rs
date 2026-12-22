@@ -180,8 +180,23 @@ pub(super) fn startup_grace(
     parent: rustix::process::Pid,
     stop_requested: &AtomicBool,
 ) -> Result<Option<String>, String> {
-    let until = Instant::now() + STARTUP_GRACE;
-    while Instant::now() < until {
+    startup_grace_until(
+        child,
+        parent,
+        stop_requested,
+        Instant::now() + STARTUP_GRACE,
+    )
+}
+
+/// `startup_grace` against a deadline the caller shares with other children. The child is checked
+/// at least once even when `until` has already passed, so an exit is never missed.
+pub(super) fn startup_grace_until(
+    child: &mut Running,
+    parent: rustix::process::Pid,
+    stop_requested: &AtomicBool,
+    until: Instant,
+) -> Result<Option<String>, String> {
+    loop {
         check_parent(parent, stop_requested)?;
         if let Some(status) = child
             .child
@@ -194,9 +209,12 @@ pub(super) fn startup_grace(
                 child.plan.program.display()
             )));
         }
-        wait_for_wakeup(Some(until.saturating_duration_since(Instant::now())))?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        wait_for_wakeup(Some(remaining))?;
     }
-    Ok(None)
 }
 
 pub(super) fn wait_ready(

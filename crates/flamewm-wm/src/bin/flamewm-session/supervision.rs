@@ -1,5 +1,5 @@
 use super::*;
-use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill, wait_bounded};
+use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, wait_bounded};
 
 /// Recovery action for one supervisor abort path, paired with the typed failure record that
 /// describes it. Keeping both in one value lets the supervisor record and act atomically, and
@@ -61,29 +61,14 @@ pub(super) struct Running {
     pub(super) supervisor: ProcessSupervisorPolicy,
 }
 
-/// Starts a non-critical component (desktop or shell). When its binary is missing, cannot be
-/// spawned, or exits during startup, the plan is replaced by the fallback process so the WM and
-/// the other components keep running. Supervision errors and parent death still abort.
-pub(super) fn start_optional(
-    plan: &mut ProcessPlan,
-    parent: Pid,
-    stop_requested: &AtomicBool,
-) -> Result<Running, String> {
+/// Spawns a non-critical component (desktop or shell) without waiting out its startup grace. When
+/// its binary is missing or cannot be spawned, the fallback is started at once. The returned flag is
+/// true when the child still has to pass `settle_optional`.
+pub(super) fn launch_optional(plan: &mut ProcessPlan) -> Result<(Running, bool), String> {
     let label = role_label(plan.role);
     if session_diagnostics::is_runnable(&plan.program) {
         match spawn(plan.clone()) {
-            Ok(mut running) => match startup_grace(&mut running, parent, stop_requested) {
-                Ok(None) => return Ok(running),
-                Ok(Some(exit)) => session_diagnostics::log(label, &exit),
-                Err(error) => {
-                    // Supervisor abort. A child still alive is reaped (bounded, as in stop_role):
-                    // in uninterruptible sleep it is abandoned.
-                    if running.child.try_wait().ok().flatten().is_none() {
-                        let _ = reap_after_kill(&mut running.child, KILL_REAP_LIMIT);
-                    }
-                    return Err(error);
-                }
-            },
+            Ok(running) => return Ok((running, true)),
             Err(error) => session_diagnostics::log(label, &error),
         }
     } else {
@@ -92,8 +77,33 @@ pub(super) fn start_optional(
             &format!("{} is missing or not executable", plan.program.display()),
         );
     }
+    Ok((start_fallback(plan)?, false))
+}
+
+/// Waits for a launched component to pass the startup grace window, which the caller shares with
+/// its siblings. A child that exits inside the window is replaced in place by the fallback, so the
+/// WM and the other components keep running. Supervision errors and parent death still abort; the
+/// caller's cleanup stops `child`.
+pub(super) fn settle_optional(
+    plan: &mut ProcessPlan,
+    child: &mut Running,
+    parent: Pid,
+    stop_requested: &AtomicBool,
+    grace_ends: Instant,
+) -> Result<(), String> {
+    match startup_grace_until(child, parent, stop_requested, grace_ends)? {
+        None => Ok(()),
+        Some(exit) => {
+            session_diagnostics::log(role_label(plan.role), &exit);
+            *child = start_fallback(plan)?;
+            Ok(())
+        }
+    }
+}
+
+fn start_fallback(plan: &mut ProcessPlan) -> Result<Running, String> {
     session_diagnostics::log(
-        label,
+        role_label(plan.role),
         "starting the fallback instead; the session continues",
     );
     *plan = fallback_plan(plan, &log_path_text());

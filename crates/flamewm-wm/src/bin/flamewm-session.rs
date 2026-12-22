@@ -554,16 +554,31 @@ fn execute() -> Result<(), String> {
     let result = (|| {
         check_stop(&stop_requested)?;
         start_wm_or_fallback(&mut running, &mut role_plans, parent, &stop_requested)?;
+        // Desktop and shell need only the ready WM, so both are spawned before either one's startup
+        // grace is waited out: they share one window instead of paying it back to back.
+        let mut awaiting_grace = Vec::with_capacity(2);
         for index in [1, 2] {
             check_stop(&stop_requested)?;
-            let started = start_optional(&mut role_plans[index], parent, &stop_requested)?;
-            running.push(started);
-            if index == 2 {
-                // The Desktop role's environment: the same XDG overlays, keyring and appearance values
-                // that its own children receive.
-                autostart::run(&home, &role_plans[1].environment);
+            let (child, in_grace) = launch_optional(&mut role_plans[index])?;
+            awaiting_grace.push((index, running.len(), in_grace));
+            running.push(child);
+        }
+        let grace_ends = Instant::now() + STARTUP_GRACE;
+        for (index, slot, in_grace) in awaiting_grace {
+            check_stop(&stop_requested)?;
+            if in_grace {
+                settle_optional(
+                    &mut role_plans[index],
+                    &mut running[slot],
+                    parent,
+                    &stop_requested,
+                    grace_ends,
+                )?;
             }
         }
+        // The Desktop role's environment: the same XDG overlays, keyring and appearance values
+        // that its own children receive.
+        autostart::run(&home, &role_plans[1].environment);
         write_ready_marker();
         // The desktop owns its own frames; the layout watcher only reacts to RandR and lid
         // transitions with the saved layout, so the WM's panels and work areas follow it.

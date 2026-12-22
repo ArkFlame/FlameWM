@@ -410,6 +410,20 @@ fn startup_grace_reports_an_exit_inside_the_window_as_a_supervised_exit() {
 }
 
 #[test]
+fn shared_grace_deadline_already_passed_returns_at_once_for_a_live_child() {
+    let parent = getppid().expect("test process has a parent");
+    let mut running = running_test_child("/bin/sleep", &["30"]);
+    let started = Instant::now();
+    // A sibling spent the shared window: the live child is not waited for again.
+    let exit = startup_grace_until(&mut running, parent, &AtomicBool::new(false), started)
+        .expect("a passed deadline is not a supervisor error");
+    assert!(exit.is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let _ = running.child.kill();
+    let _ = running.child.wait();
+}
+
+#[test]
 fn stop_during_wm_readiness_is_a_shutdown_not_a_wm_failure() {
     let parent = getppid().expect("test process has a parent");
     let mut running = running_test_child("/bin/true", &[]);
