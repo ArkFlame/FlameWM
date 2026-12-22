@@ -3,12 +3,13 @@
 use super::*;
 
 pub(super) fn clamp_length(value: f32, min: Length, max: Length, available: f32) -> f32 {
+    // CSS 2.2 §10.4: max-width is applied first, then min-width, so min-width wins a conflict.
     let mut result = value.max(0.0);
-    if let Some(minimum) = min.resolve(available) {
-        result = result.max(minimum);
-    }
     if let Some(maximum) = max.resolve(available) {
         result = result.min(maximum);
+    }
+    if let Some(minimum) = min.resolve(available) {
+        result = result.max(minimum);
     }
     result
 }

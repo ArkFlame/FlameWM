@@ -558,6 +558,58 @@ fn right_and_bottom_anchored_absolute_box_clamps_before_anchoring() {
     assert_eq!(rect.y + rect.height, 200.0);
 }
 
+/// A right-anchored absolute box whose explicit width is below its min-width must also end flush
+/// with the right edge, at the minimum size.
+#[test]
+fn right_anchored_absolute_box_honours_min_width_before_anchoring() {
+    let anchored = Style {
+        position: Position::Absolute,
+        right: Length::Px(0.0),
+        top: Length::Px(0.0),
+        width: Length::Px(50.0),
+        height: Length::Px(20.0),
+        min_width: Length::Px(120.0),
+        ..Style::default()
+    };
+    let root = Style {
+        width: Length::Px(200.0),
+        height: Length::Px(200.0),
+        ..Style::default()
+    };
+    let document = RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes: vec![
+            geometry_node(NodeKind::Element, None, Some(1), None, "root", root),
+            geometry_node(NodeKind::Element, Some(0), None, None, "anchored", anchored),
+        ],
+    })
+    .expect("document validates");
+
+    let layout = LayoutEngine::compute(&document, 200.0, 200.0, InteractionState::default());
+    let rect = layout.boxes[1].rect;
+    assert_eq!((rect.width, rect.height), (120.0, 20.0));
+    assert_eq!(rect.x + rect.width, 200.0);
+}
+
+#[test]
+fn clamp_length_lets_min_win_over_max_like_css() {
+    let px = Length::Px;
+    // Non-conflicting bounds clamp to the nearer limit.
+    assert_eq!(clamp_length(500.0, px(10.0), px(40.0), 200.0), 40.0);
+    assert_eq!(clamp_length(5.0, px(10.0), px(40.0), 200.0), 10.0);
+    assert_eq!(clamp_length(25.0, px(10.0), px(40.0), 200.0), 25.0);
+    // Conflicting bounds (min > max): min-width wins for every input.
+    assert_eq!(clamp_length(50.0, px(80.0), px(40.0), 200.0), 80.0);
+    assert_eq!(clamp_length(500.0, px(80.0), px(40.0), 200.0), 80.0);
+    assert_eq!(clamp_length(10.0, px(80.0), px(40.0), 200.0), 80.0);
+    // Percent bounds resolve against the available size.
+    assert_eq!(clamp_length(150.0, Length::Auto, Length::Percent(0.5), 200.0), 100.0);
+    assert_eq!(clamp_length(150.0, Length::Percent(0.8), Length::Percent(0.5), 200.0), 160.0);
+}
+
 /// An absolute element with no children (a caret-like marker) beside a text box. Repeated
 /// isolated position writes must patch to the same boxes a full compute produces.
 #[test]
