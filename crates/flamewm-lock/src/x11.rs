@@ -43,6 +43,8 @@ const LOCK_MASK: c_uint = 1 << 1;
 /// NumLock. Mod2 is the conventional binding, the same one the WM shortcut code assumes.
 const MOD2_MASK: c_uint = 1 << 4;
 const MOD4_MASK: c_uint = 1 << 6;
+/// ISO Level 3 (AltGr) on the layouts that bind it to Mod5, which is the common case.
+const MOD5_MASK: c_uint = 1 << 7;
 const BUTTON_MASK: c_uint = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
 const DPMS_MODE_ON: u16 = 0;
 const DPMS_MODE_OFF: u16 = 3;
@@ -133,6 +135,13 @@ unsafe extern "C" {
     fn XPending(display: *mut Display) -> c_int;
     fn XNextEvent(display: *mut Display, event: *mut XEventBuffer) -> c_int;
     fn XKeycodeToKeysym(display: *mut Display, keycode: c_uchar, index: c_int) -> c_ulong;
+    /// Keysym of `keycode` in a group and shift level, from XKB; `NoSymbol` (0) when out of range.
+    fn XkbKeycodeToKeysym(
+        display: *mut Display,
+        keycode: c_uchar,
+        group: c_int,
+        level: c_int,
+    ) -> c_ulong;
     fn XGrabKeyboard(
         display: *mut Display,
         grab_window: c_ulong,
@@ -659,8 +668,38 @@ fn keypad_char(keysym: c_ulong) -> Option<Key> {
     Some(Key::Char(character))
 }
 
+/// The keysym `keycode` yields in `group` at `level`: bit 0 is the shift level, bit 1 is ISO Level 3
+/// (AltGr). XKB holds every group, so this reads the layout the user is typing in rather than the
+/// core map's first group alone. A key with fewer groups or levels falls back to group 1 and to the
+/// level without Level 3, as xkb does. Without XKB the core map answers for group 1.
+///
+/// # Safety
+/// `display` must be a live connection.
+unsafe fn keysym_at(
+    display: *mut Display,
+    keycode: c_uchar,
+    group: c_uint,
+    level: c_uint,
+) -> c_ulong {
+    for (g, l) in [
+        (group, level),
+        (0, level),
+        (group, level & 1),
+        (0, level & 1),
+    ] {
+        // SAFETY: the caller guarantees a live display; XKB loads its keyboard map on first use.
+        let keysym = unsafe { XkbKeycodeToKeysym(display, keycode, g as c_int, l as c_int) };
+        if keysym != 0 {
+            return keysym;
+        }
+    }
+    // SAFETY: as above; the core map holds group 1 in columns 0 (plain) and 1 (shifted).
+    unsafe { XKeycodeToKeysym(display, keycode, (level & 1) as c_int) }
+}
+
 /// Maps a key press to a lock key. Only unmodified or Shift-modified printable
-/// keys produce characters; Control, Alt and Super combinations are dropped.
+/// keys produce characters, and ISO Level 3 (AltGr) selects the third level; Control, Alt and
+/// Super combinations are dropped.
 ///
 /// # Safety
 /// `display` must be a live connection and `event` a `KeyPress` from it.
@@ -669,25 +708,25 @@ unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
         return None;
     }
     let shift = event.state & SHIFT_MASK != 0;
+    // The layout group the server reports for this press (XkbGroupForCoreState).
+    let group = (event.state >> 13) & 3;
+    let keycode = event.keycode as c_uchar;
     if event.state & MOD2_MASK != 0 && !shift {
         // With NumLock on, a keypad key's level 1 is its digit or operator (xkb's keypad rule).
         // Other keys have no keypad keysym at level 1, so `keypad_char` returns None for them.
-        // SAFETY: as below.
-        let keypad = unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 1) };
+        // SAFETY: the caller guarantees a live display; the keycode comes from the server.
+        let keypad = unsafe { keysym_at(display, keycode, group, 1) };
         if let Some(key) = keypad_char(keypad) {
             return Some(key);
         }
     }
-    // SAFETY: the caller guarantees a live display; the keycode comes from the server.
-    let base = unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 0) };
+    // SAFETY: as above.
+    let base = unsafe { keysym_at(display, keycode, group, 0) };
     let caps = event.state & LOCK_MASK != 0;
-    let upper = uses_upper_group(base, shift, caps);
-    let keysym = if upper {
-        // SAFETY: as above.
-        unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 1) }
-    } else {
-        base
-    };
+    let level = c_uint::from(uses_upper_group(base, shift, caps))
+        + 2 * c_uint::from(event.state & MOD5_MASK != 0);
+    // SAFETY: as above.
+    let keysym = unsafe { keysym_at(display, keycode, group, level) };
     match keysym {
         KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_LINEFEED => Some(Key::Enter),
         KEYSYM_BACKSPACE => Some(Key::Backspace),
