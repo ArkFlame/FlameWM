@@ -119,17 +119,15 @@ pub const FIRST_BATCH: usize = 256;
 pub const LATER_BATCH: usize = 2048;
 
 /// The one ordering used by every listing: folders first, then `sort`, then name as the tie-break.
+/// Delegates to `view::sort_entries`, the comparator the explorer window sorts with, so a helper
+/// listing and the window never disagree on the order of rows.
 pub fn sort_listing(entries: &mut [Entry], sort: SortBy) {
-    entries.sort_by(|a,b| listing_order(a, b, sort));
-}
-
-fn listing_order(a: &Entry, b: &Entry, sort: SortBy) -> std::cmp::Ordering {
-    b.directory.cmp(&a.directory).then_with(|| match sort {
-        // Allocation-free fold: no per-entry lowercase copy is kept or compared.
-        SortBy::Name => view::natural_name_order(&a.name, &b.name),
-        SortBy::Size => a.size.cmp(&b.size),
-        SortBy::Modified => b.modified.cmp(&a.modified),
-    }).then_with(|| a.name.cmp(&b.name))
+    let column = match sort {
+        SortBy::Name => view::Column::Name,
+        SortBy::Size => view::Column::Size,
+        SortBy::Modified => view::Column::Modified,
+    };
+    view::sort_entries(entries, view::ColumnSort { column, descending: false });
 }
 
 /// Rows per worker batch of the metadata fill; each batch is one stat per row.

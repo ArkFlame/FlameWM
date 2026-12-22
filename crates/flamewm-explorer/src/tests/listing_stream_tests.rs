@@ -323,3 +323,45 @@ fn ui_sort_check_agrees_with_sort_entries() {
     view::sort_entries(&mut entries, by_size);
     assert!(view::is_sorted_by(&entries, by_size));
 }
+
+#[test]
+fn sort_listing_uses_the_window_order_for_every_column() {
+    use std::time::{Duration, SystemTime};
+    let row = |name: &str, size: u64, secs: u64, directory: bool| {
+        Entry::new(
+            PathBuf::from(name),
+            name.to_string(),
+            directory,
+            false,
+            size,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+        )
+    };
+    let rows = vec![
+        row("b", 5, 30, false),
+        row("a", 9, 10, false),
+        row("dir", 0, 20, true),
+        row("c", 1, 20, false),
+    ];
+    for (sort, column) in [
+        (SortBy::Name, Column::Name),
+        (SortBy::Size, Column::Size),
+        (SortBy::Modified, Column::Modified),
+    ] {
+        let mut helper = rows.clone();
+        sort_listing(&mut helper, sort);
+        let mut window = rows.clone();
+        view::sort_entries(
+            &mut window,
+            ColumnSort {
+                column,
+                descending: false,
+            },
+        );
+        assert_eq!(helper, window, "{sort:?} must match the window order");
+    }
+    let mut modified = rows;
+    sort_listing(&mut modified, SortBy::Modified);
+    let names: Vec<&str> = modified.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["dir", "a", "c", "b"], "folders first, then oldest first");
+}
