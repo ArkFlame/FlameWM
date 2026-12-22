@@ -364,12 +364,12 @@ fn selection(
     screen: usize,
     mode: Mode,
     backend: &dyn capture::Capture,
-) -> Result<(Rect, Option<Image>), String> {
+) -> Result<(Rect, Option<Image>, bool), String> {
     let root = conn.setup().roots[screen].root;
     let full = capture::root_bounds(conn, screen);
     match mode {
-        Mode::Full => Ok((full, None)),
-        Mode::Screen => Ok((capture::current_screen(conn, root, full)?, None)),
+        Mode::Full => Ok((full, None, false)),
+        Mode::Screen => Ok((capture::current_screen(conn, root, full)?, None, false)),
         Mode::Active | Mode::Window => {
             let window = if mode == Mode::Active {
                 capture::active_window(conn, root)?
@@ -385,21 +385,22 @@ fn selection(
             if let Some(image) = wayland::capture_output()? {
                 let mapped =
                     region::scale_rect(rect, (full.w, full.h), (image.width, image.height));
-                return Ok((mapped, Some(image)));
+                return Ok((mapped, Some(image), true));
             }
-            Ok((rect, None))
+            Ok((rect, None, false))
         }
         Mode::Region => {
             // The X11 root never holds native Wayland windows, so on a Wayland session the frozen
             // frame comes from screencopy. A screencopy failure is reported, not replaced by black.
-            let full_image = match wayland::capture_output()? {
-                Some(image) => image,
-                None => backend.capture(full)?,
+            // The flag records the source: an X11 root frame is still an X11 root frame.
+            let (full_image, from_screencopy) = match wayland::capture_output()? {
+                Some(image) => (image, true),
+                None => (backend.capture(full)?, false),
             };
             let Some(rect) = ui::select_region(conn, screen, &full_image)? else {
                 return Err("cancelled".into());
             };
-            Ok((rect, Some(full_image)))
+            Ok((rect, Some(full_image), from_screencopy))
         }
     }
 }
@@ -624,6 +625,9 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         delayed = true;
         if let Some(image) = wayland::capture_output()? {
+            if o.cursor {
+                eprintln!("FlameWM: --cursor is not drawn on Wayland screencopy captures");
+            }
             let rect = capture::Rect {
                 x: 0,
                 y: 0,
@@ -638,7 +642,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if !delayed && o.delay > Duration::ZERO {
         std::thread::sleep(o.delay);
     }
-    let (rect, full_image) = match selection(&conn, screen, o.mode, &backend) {
+    let (rect, full_image, from_screencopy) = match selection(&conn, screen, o.mode, &backend) {
         Ok(found) => found,
         Err(e) if e == "cancelled" => {
             eprintln!("FlameWM: screenshot cancelled");
@@ -698,7 +702,6 @@ fn run(args: &[String]) -> Result<(), String> {
         println!("{}", path.display());
         return Ok(());
     }
-    let from_screencopy = full_image.is_some();
     let mut captured = if let Some(full) = full_image {
         full.crop(rect)?
     } else {
