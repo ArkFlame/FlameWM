@@ -312,10 +312,21 @@ impl Finder {
         };
         // The catalog path expands `%f`/`%u` field codes, wraps `Terminal=true` entries, applies
         // `Path=` and coalesces duplicate activations; `app.argv` is the raw tokenized `Exec`.
-        if let Err(error) = flamewm_applications::launch_application_resolved(
+        // Resolution and coalescing run here so an unknown app still fails at once. The spawn,
+        // which can wait on a locked browser wallet, runs on a worker; the worker reports failure.
+        let job = match flamewm_applications::prepare_application_launch(
             &app.id,
             &ApplicationLaunchOptions::default(),
         ) {
+            Ok(job) => job,
+            Err(error) => {
+                eprintln!("flamewm-finder: launch {} failed: {error}", app.id.as_str());
+                return;
+            }
+        };
+        if let Some(job) = job
+            && let Err(error) = flamewm_applications::run_launch_in_background(job)
+        {
             eprintln!("flamewm-finder: launch {} failed: {error}", app.id.as_str());
             return;
         }

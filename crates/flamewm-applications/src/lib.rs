@@ -1,3 +1,4 @@
+mod background_launch;
 mod browser_secrets;
 mod directory_open;
 pub mod launch_feedback;
@@ -13,6 +14,7 @@ use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};
 use flamewm_session_core::{installed_kwallet_generations, resolve_kwallet_version};
 #[cfg(test)]
 use opener::*;
+pub use background_launch::run_launch_in_background;
 pub use opener::{open_target, preferred_file_opener};
 use std::collections::BTreeMap;
 use std::fs;
