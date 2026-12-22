@@ -38,7 +38,7 @@ evidence was captured, so nothing here is Shipped.
 3. X11: RandR code exists in `crates/flamewm-wm-x11/src/wm/outputs.rs`. The
    per-output scale math and apply step now live in
    `crates/flamewm-wm-x11/src/output_scale.rs`: `plan_output_scale` /
-   `plan_scale` compute the scale-up transform and logical framebuffer from the
+   `plan_scale` compute the 1/scale transform and rounded-up logical framebuffer from the
    persisted `per_output_scale`, and `apply_scale` installs the transform,
    framebuffer size and panning through `x11rb` RandR. Unit tests cover the
    planning; wiring the helper into the live X11 topology path and runtime
