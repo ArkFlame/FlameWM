@@ -983,22 +983,15 @@ impl Screen {
                 49 => self.pen.bg = Color::Default,
                 90..=97 => self.pen.fg = Color::Indexed((code - 90 + 8) as u8),
                 100..=107 => self.pen.bg = Color::Indexed((code - 100 + 8) as u8),
-                38 | 48 => {
-                    let (color, consumed) = extended_color(group, params, index);
-                    if let Some(color) = color {
-                        if code == 38 {
-                            self.pen.fg = color;
-                        } else {
-                            self.pen.bg = color;
-                        }
-                    }
-                    index += consumed + 1;
-                    continue;
-                }
-                // Underline colour has no pen slot, but its operands must still be consumed: a semicolon-form
+                // Underline colour (58) has no pen slot, but its operands must still be consumed: a semicolon-form
                 // `58;2;r;g;b` otherwise applies `2` (dim) and any `0` channel (full reset) as SGR codes.
-                58 => {
-                    let (_, consumed) = extended_color(group, params, index);
+                38 | 48 | 58 => {
+                    let (color, consumed) = extended_color(group, params, index);
+                    match (code, color) {
+                        (38, Some(color)) => self.pen.fg = color,
+                        (48, Some(color)) => self.pen.bg = color,
+                        _ => {}
+                    }
                     index += consumed + 1;
                     continue;
                 }
