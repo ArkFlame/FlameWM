@@ -71,6 +71,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # Same fat-LTO memory cap as the arch job above (see arch.yml).
+      FLAMEWM_CPAK_CARGO_JOBS: 2
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Log in to GHCR

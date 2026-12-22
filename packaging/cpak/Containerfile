@@ -1,4 +1,5 @@
-FROM docker.io/library/archlinux:base-devel AS build
+# Base images pinned by index digest (Docker Hub tag metadata, 2026-12-22); refresh deliberately.
+FROM docker.io/library/archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36 AS build
 RUN pacman -Syu --noconfirm --needed \
       rust git pkgconf python \
       dbus fontconfig libdrm libglvnd libinput libpulse libx11 libxcomposite libxcursor \
@@ -10,11 +11,15 @@ WORKDIR /src
 COPY . .
 ENV CARGO_TARGET_DIR=/src/.target \
     CARGO_PROFILE_RELEASE_STRIP=symbols
-RUN cargo build --locked --release --workspace --features flamewm-wm-wayland/drm
+# Optional job cap (build-cpak --cargo-jobs / FLAMEWM_CPAK_CARGO_JOBS), for runners where fat LTO links
+# run out of memory. Empty means cargo's default, so release builds are unchanged.
+ARG CARGO_BUILD_JOBS=
+RUN if [ -z "${CARGO_BUILD_JOBS:-}" ]; then unset CARGO_BUILD_JOBS; fi \
+    && cargo build --locked --release --workspace --features flamewm-wm-wayland/drm
 RUN ./scripts/package --stage /payload \
     && python3 -I tools/cpak_package.py prune /payload
 
-FROM docker.io/library/archlinux:base
+FROM docker.io/library/archlinux:base@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
 RUN pacman -Syu --noconfirm --needed \
       bash coreutils dbus fontconfig ttf-dejavu libdrm libglvnd libinput libpulse libx11 libxcomposite \
       libxcursor libxext libxft libxi libxkbcommon libxrender mesa pam pambase python seatd systemd-libs wayland \

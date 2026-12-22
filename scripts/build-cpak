@@ -25,6 +25,12 @@ while (( $# )); do
 done
 [[ "$IMAGE" =~ ^[a-z0-9][a-z0-9._/:-]*$ && "$IMAGE" != *@* ]] \
     || fail "image name must be a lowercase repository without tag or digest: $IMAGE"
+# Optional cargo parallelism cap for the image build (CI sets 2 on 4-CPU runners; fat LTO links are memory-heavy).
+BUILD_ARGS=()
+if [[ -n "${FLAMEWM_CPAK_CARGO_JOBS:-}" ]]; then
+    [[ "$FLAMEWM_CPAK_CARGO_JOBS" =~ ^[1-9][0-9]*$ ]] || fail "FLAMEWM_CPAK_CARGO_JOBS must be a positive integer"
+    BUILD_ARGS=(--build-arg "CARGO_BUILD_JOBS=$FLAMEWM_CPAK_CARGO_JOBS")
+fi
 
 if [[ -z "$ENGINE" ]]; then
     for candidate in podman docker buildah; do
@@ -70,9 +76,9 @@ cp packaging/cpak/Containerfile "$WORK/Containerfile"
 
 printf 'FLAMEWM-CPAK: building %s from commit %s with %s\n' "$TAG" "$COMMIT" "$ENGINE"
 case "$ENGINE" in
-    podman) podman build --pull=newer -f "$WORK/Containerfile" -t "$TAG" "$CONTEXT" ;;
-    docker) docker build --pull -f "$WORK/Containerfile" -t "$TAG" "$CONTEXT" ;;
-    buildah) buildah bud --pull -f "$WORK/Containerfile" -t "$TAG" "$CONTEXT" ;;
+    podman) podman build --pull=newer "${BUILD_ARGS[@]}" -f "$WORK/Containerfile" -t "$TAG" "$CONTEXT" ;;
+    docker) docker build --pull "${BUILD_ARGS[@]}" -f "$WORK/Containerfile" -t "$TAG" "$CONTEXT" ;;
+    buildah) buildah bud --pull "${BUILD_ARGS[@]}" -f "$WORK/Containerfile" -t "$TAG" "$CONTEXT" ;;
 esac
 
 for binary in /usr/bin/flamewm-terminal /usr/bin/flamefetch; do

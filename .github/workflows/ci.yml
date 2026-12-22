@@ -59,3 +59,15 @@ jobs:
       - run: cargo test --workspace --all-features --all-targets
         env:
           XDG_RUNTIME_DIR: /tmp/flamewm-xdg-runtime
+
+  # Builds the cpak image (no push) and runs its smoke test and ldd gate, so packaging breaks in PRs,
+  # not at release time. Job cap matches arch.yml: fat LTO links OOM at the default parallelism.
+  cpak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the cpak image
+        env:
+          FLAMEWM_CPAK_CARGO_JOBS: 2
+        run: ./scripts/build-cpak --engine docker --image flamewm-terminal
