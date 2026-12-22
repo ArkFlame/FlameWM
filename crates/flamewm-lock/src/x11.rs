@@ -642,9 +642,18 @@ pub fn retry_until(timeout: Duration, mut attempt: impl FnMut() -> bool) -> bool
 #[must_use]
 fn uses_upper_group(base: c_ulong, shift: bool, caps: bool) -> bool {
     // Letters of every script (Latin, Cyrillic, Greek) shift under Caps Lock, as xkb's ALPHABETIC
-    // type does.
-    let letter = keysym_char(u64::from(base)).is_some_and(char::is_alphabetic);
+    // type does. Only characters with a one-character case pair count, so ß (whose upper form is
+    // "SS") keeps its base level and does not pick up the shifted '?' of its key.
+    let letter = keysym_char(u64::from(base)).is_some_and(has_case_pair);
     shift != (letter && caps)
+}
+
+/// Whether `c` maps to exactly one other character in either direction of case.
+fn has_case_pair(c: char) -> bool {
+    fn single_other(mut mapped: impl Iterator<Item = char>, c: char) -> bool {
+        matches!((mapped.next(), mapped.next()), (Some(m), None) if m != c)
+    }
+    single_other(c.to_uppercase(), c) || single_other(c.to_lowercase(), c)
 }
 
 /// The character a keypad keysym types with NumLock on (xkb level 2 of the keypad keys).
@@ -753,6 +762,9 @@ mod tests {
         // Cyrillic_a (0x6c1) is a letter too: Caps Lock types its capital.
         assert!(uses_upper_group(0x6c1, false, true));
         assert!(!uses_upper_group(0x6c1, false, false));
+        // ä (0xe4) has a case pair; ß (0xdf) does not, so Caps Lock leaves it alone.
+        assert!(uses_upper_group(0xe4, false, true));
+        assert!(!uses_upper_group(0xdf, false, true));
     }
 
     #[test]
