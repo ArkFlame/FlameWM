@@ -600,6 +600,36 @@ fn from_file_hidden_is_none() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn placed_entry_ignores_menu_only_visibility_keys() {
+    let root = fixture();
+    let text = "[Desktop Entry]\nType=Application\nName=Shortcut\nIcon=shortcut-icon\nExec=shortcut\n\
+                NoDisplay=true\nOnlyShowIn=NoSuchDesktop;\n";
+    let path = write_entry(&root, "placed.desktop", text);
+    assert!(DesktopEntry::from_file(&path).unwrap().is_none());
+    assert!(DesktopEntry::from_text(&path, text).unwrap().is_none());
+    let placed = DesktopEntry::from_placed_file_with_id(&path, desktop_id_for_path(&path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(placed.icon(), "shortcut-icon");
+    let placed_text = DesktopEntry::from_placed_text(&path, text).unwrap().unwrap();
+    assert_eq!(placed_text.icon(), "shortcut-icon");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placed_entry_still_rejects_hidden_and_unavailable_try_exec() {
+    let root = fixture();
+    let hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nHidden=true\nExec=shortcut\n";
+    let missing = "[Desktop Entry]\nType=Application\nName=Missing\nExec=shortcut\n\
+                   TryExec=/nonexistent/flamewm-placed-test\n";
+    let hidden_path = write_entry(&root, "placed-hidden.desktop", hidden);
+    let missing_path = write_entry(&root, "placed-missing.desktop", missing);
+    assert!(DesktopEntry::from_placed_text(&hidden_path, hidden).unwrap().is_none());
+    assert!(DesktopEntry::from_placed_text(&missing_path, missing).unwrap().is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn identity_catalog() -> ApplicationCatalog {
     fn entry(id: &str, name: &str, wm_class: &str, exec: &str) -> DesktopEntry {
         DesktopEntry {

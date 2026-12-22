@@ -166,9 +166,32 @@ impl DesktopEntry {
         parse_desktop_entry(path, id, false)
     }
 
+    /// [`DesktopEntry::from_file_with_id`] for an entry the user placed explicitly, such as a
+    /// desktop shortcut. Menu-only visibility (`NoDisplay`, `OnlyShowIn`, `NotShowIn`) does not
+    /// apply. `Hidden`, a missing `Exec`, an unusable `Name` and an unavailable `TryExec` still
+    /// reject it.
+    pub fn from_placed_file_with_id(path: &Path, id: DesktopAppId) -> FlameResult<Option<Self>> {
+        parse_desktop_entry(path, id, true)
+    }
+
     /// Parses already-read `.desktop` text as [`DesktopEntry::from_file`] would parse that file.
     /// `path` supplies the id and working-directory context; nothing is read from disk.
     pub fn from_text(path: &Path, text: &str) -> FlameResult<Option<Self>> {
+        Self::from_text_with_visibility(path, text, false)
+    }
+
+    /// [`DesktopEntry::from_text`] with the placed-entry visibility rules of
+    /// [`DesktopEntry::from_placed_file_with_id`].
+    pub fn from_placed_text(path: &Path, text: &str) -> FlameResult<Option<Self>> {
+        Self::from_text_with_visibility(path, text, true)
+    }
+
+    /// `handlers` bypasses the menu-only visibility filters, as in [`parse_desktop_entry`].
+    fn from_text_with_visibility(
+        path: &Path,
+        text: &str,
+        handlers: bool,
+    ) -> FlameResult<Option<Self>> {
         if path.file_name().is_none() {
             return Err(FlameError::invalid("desktop entry path has no file name"));
         }
@@ -176,7 +199,7 @@ impl DesktopEntry {
         else {
             return Ok(None);
         };
-        Ok(parsed.entry(false)?.cloned())
+        Ok(parsed.entry(handlers)?.cloned())
     }
 
     #[must_use]

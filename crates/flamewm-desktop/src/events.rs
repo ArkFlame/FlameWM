@@ -555,7 +555,7 @@ pub(crate) fn open_item_inner(
             // Derive the catalog's canonical id before parsing, so coalescing keys on the
             // same identity a WM or catalog launch uses instead of a bare file name.
             let id = flamewm_applications::desktop_id_for_path(path);
-            let entry = DesktopEntry::from_file_with_id(path, id.clone())
+            let entry = DesktopEntry::from_placed_file_with_id(path, id.clone())
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or_else(|| format!("desktop entry is not launchable: {}", path.display()))?;
             // The browser secret probe sleeps and makes blocking D-Bus calls before the
