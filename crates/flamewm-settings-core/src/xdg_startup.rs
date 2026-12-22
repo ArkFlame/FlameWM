@@ -296,6 +296,29 @@ mod tests {
     }
 
     #[test]
+    fn add_refuses_to_replace_a_user_entry_that_cannot_be_read() {
+        let (root, settings) = roots("unreadable-user");
+        let entry = "[Desktop Entry]\nType=Application\nName=Tool\nExec=tool\n";
+        let path = settings.config_dirs[0].join("autostart/tool.desktop");
+        // Over the config cap, so `startup_entries` cannot list it, yet the file exists.
+        let oversized = "x".repeat(
+            usize::try_from(flamewm_api::safe_config::MAX_CONFIG_BYTES).unwrap() + 1,
+        );
+        fs::write(&path, &oversized).unwrap();
+        let error = settings.add_startup("tool.desktop", entry).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), oversized);
+
+        // Not UTF-8 is unreadable for the same reason and must also survive.
+        let binary = settings.config_dirs[0].join("autostart/binary.desktop");
+        fs::write(&binary, [0xff_u8, 0xfe, 0x00]).unwrap();
+        let error = settings.add_startup("binary.desktop", entry).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&binary).unwrap(), [0xff_u8, 0xfe, 0x00]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn adding_an_installed_app_copies_its_entry_once() {
         let (root, settings) = roots("add-installed");
         install(

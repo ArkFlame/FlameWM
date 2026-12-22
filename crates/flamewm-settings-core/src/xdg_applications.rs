@@ -163,13 +163,20 @@ impl ApplicationSettings {
         {
             return Err(invalid("invalid startup desktop entry"));
         }
-        if self.startup_entries()?.iter().any(|entry| entry.id == id) {
+        let path = self.config_home()?.join("autostart").join(id);
+        // Held across the check and the write so a concurrent add of the same ID cannot slip in
+        // between. The user path itself is checked too: an unreadable or oversized file is not a
+        // listed entry, but it still exists and must not be replaced.
+        let _lock = lock_for_update(&path)?;
+        if fs::symlink_metadata(&path).is_ok()
+            || self.startup_entries()?.iter().any(|entry| entry.id == id)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "autostart entry already exists",
             ));
         }
-        atomic_write(&self.config_home()?.join("autostart").join(id), text)
+        atomic_write(&path, text)
     }
 
     /// Remove a user entry, masking any lower-priority entry rather than reviving it.
