@@ -1006,7 +1006,7 @@ def j12h_violations(root):
     if count != 1:
         found.add(("crates/flamewm-shell-core/src/start_menu.rs", "j12h-g02-single-startmodel"))
     # J12H-G03: borrowed query hot path.
-    for anchor in ("fn filter_view", "fn query_view", "fn slot_view"):
+    for anchor in ("fn filter_view", "fn query_view", "fn filtered_nth"):
         if anchor not in start_menu:
             found.add(("crates/flamewm-shell-core/src/start_menu.rs", "j12h-g03-borrowed-query"))
             break

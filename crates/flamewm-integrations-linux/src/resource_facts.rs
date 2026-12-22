@@ -77,11 +77,6 @@ impl LinuxFactSource {
         self.recovery_ready = ready;
     }
 
-    /// Mutable access so the owning reactor can feed conflict bus observations.
-    pub fn conflicts_mut(&mut self) -> &mut ResourceConflicts {
-        &mut self.conflicts
-    }
-
     /// Conservative effective CPU capacity across every tracked unit, or `None` when any tracked
     /// unit's cpuset or ancestor bandwidth limits cannot be read. With nothing tracked it is `None`.
     #[must_use]

@@ -22,8 +22,6 @@ use smithay::backend::allocator::{Format, Fourcc};
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 #[cfg(feature = "multi-gpu")]
-use smithay::backend::egl::{EGLDevice, EGLDisplay};
-#[cfg(feature = "multi-gpu")]
 use smithay::backend::renderer::ImportAll;
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::renderer::glow::GlowRenderer;
@@ -110,23 +108,6 @@ impl GpuPool {
             .devices()
             .map(|devices| devices.map(|device| *device.node()).collect())
             .map_err(PoolError::Gpu)
-    }
-
-    /// Picks a render node from an existing EGL display, falling back to the scanout card when the
-    /// EGL device is software or has no render node. This is the same test as Anvil's
-    /// `try_initialize_gpu` (udev.rs:806-828), without the unsafe EGL construction.
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
-    pub(crate) fn render_node_for(&self, display: &EGLDisplay, fallback: DrmNode) -> DrmNode {
-        EGLDevice::device_for_display(display)
-            .ok()
-            .and_then(|device| {
-                if device.is_software() {
-                    None
-                } else {
-                    device.try_get_render_node().ok().flatten()
-                }
-            })
-            .unwrap_or(fallback)
     }
 
     /// Returns `None` for a render-on-output pair, leaving the caller's `GlowRenderer` untouched.

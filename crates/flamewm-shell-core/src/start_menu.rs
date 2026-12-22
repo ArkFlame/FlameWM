@@ -770,34 +770,6 @@ impl StartModel {
         Some(&self.applications[index])
     }
 
-    /// Borrowed generation view: category plus ad-hoc query, windowed.
-    #[must_use]
-    pub fn slot_view(
-        &self,
-        category: StartCategory,
-        query: &str,
-        first: usize,
-        count: usize,
-    ) -> Vec<&DesktopApplication> {
-        // Window straight into the cached indices: building the full ranked
-        // list (as `filter_view` does) allocates one row reference per match
-        // per frame just to keep `count` of them.
-        let mut needle = String::new();
-        normalize_into(&mut needle, query);
-        self.with_ranked(category, &needle, |indices| {
-            let end = first.saturating_add(count).min(indices.len());
-            let window = if first < end {
-                &indices[first..end]
-            } else {
-                &[][..]
-            };
-            window
-                .iter()
-                .map(|&index| &self.applications[index])
-                .collect()
-        })
-    }
-
     #[must_use]
     pub fn results(&self) -> Vec<&DesktopApplication> {
         self.query_view(&self.query)
