@@ -1526,6 +1526,43 @@ mod tests {
     }
 
     #[test]
+    fn installed_handlers_are_sorted_within_each_root_and_keep_root_precedence() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-xdg-handlers-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let user = root.join("user");
+        let system = root.join("system");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        let entry = |name: &str| {
+            format!(
+                "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\nMimeType=text/plain;\n"
+            )
+        };
+        // Create the entries out of order, and let a higher-priority root mask one ID.
+        fs::write(system.join("z.desktop"), entry("System Z")).unwrap();
+        fs::write(system.join("b.desktop"), entry("System B")).unwrap();
+        fs::write(user.join("y.desktop"), entry("User Y")).unwrap();
+        fs::write(user.join("a.desktop"), entry("User A")).unwrap();
+        fs::write(user.join("b.desktop"), entry("User B")).unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![root.join("config")],
+            data_dirs: vec![user, system],
+            desktops: Vec::new(),
+        };
+        let ids: Vec<_> = settings
+            .installed_handlers("text/plain")
+            .unwrap()
+            .into_iter()
+            .map(|handler| handler.id)
+            .collect();
+        assert_eq!(ids, ["a.desktop", "b.desktop", "y.desktop", "z.desktop"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn stamp_is_stable_until_a_watched_path_changes() {
         let root = std::env::temp_dir().join(format!(
             "flamewm-xdg-stamp-{}-{}",
