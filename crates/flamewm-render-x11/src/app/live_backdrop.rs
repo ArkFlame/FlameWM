@@ -169,6 +169,9 @@ struct LiveCache {
     attrs: HashMap<Window, Option<FrameRect>>,
     /// Frames whose cached attributes a root event made stale.
     dirty_windows: RefCell<HashSet<Window>>,
+    /// Windows a root event destroyed, unmapped or reparented: their id may be reused, so the
+    /// attributes cached under it and the X resources named after it must be released.
+    gone_windows: RefCell<HashSet<Window>>,
     /// Damage reported since the last refresh: sampled pixels may have changed.
     damaged: Cell<bool>,
     /// Lock property value and when it was read; a PropertyNotify clears it for a fresh read.
@@ -189,6 +192,29 @@ impl LiveCache {
 
     fn invalidate_window(&self, window: Window) {
         self.dirty_windows.borrow_mut().insert(window);
+    }
+
+    /// Queues `window` for eviction: it was unmapped, destroyed or reparented, so nothing keyed by
+    /// its id may outlive this refresh. Only ids with a cached entry are queued — the damage and
+    /// named-pixmap resources are created for frames `frame_rect` cached first — so the queue can
+    /// never outgrow the attribute map it drains.
+    fn mark_gone(&self, window: Window) {
+        if self.attrs.contains_key(&window) {
+            self.gone_windows.borrow_mut().insert(window);
+        }
+    }
+
+    /// Drops the cached attributes and dirty marks of the queued windows and returns them, so the
+    /// caller can free the damage and named-pixmap resources keyed by the same id.
+    fn take_gone(&mut self) -> Vec<Window> {
+        let gone = self.gone_windows.take();
+        for window in &gone {
+            self.attrs.remove(window);
+        }
+        self.dirty_windows
+            .borrow_mut()
+            .retain(|window| !gone.contains(window));
+        gone.into_iter().collect()
     }
 
     fn note_damage(&self) {
@@ -212,6 +238,7 @@ impl LiveCache {
             || self.stack_dirty.get()
             || self.damaged.get()
             || !self.dirty_windows.borrow().is_empty()
+            || !self.gone_windows.borrow().is_empty()
     }
 
     fn clear_invalidation(&self) {
@@ -555,6 +582,11 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
             let window = unsafe { event.xconfigure.window };
             ctx.cache.invalidate_stack();
             ctx.cache.invalidate_window(window);
+            // The id of an unmapped, destroyed or reparented window can be reused; mark it so the
+            // next refresh drops its cached attributes and frees the resources named after it.
+            if matches!(kind, UNMAP_NOTIFY | DESTROY_NOTIFY | REPARENT_NOTIFY) {
+                ctx.cache.mark_gone(window);
+            }
             (true, ctx.frames.contains(&window))
         }
         // CreateNotify (an unmapped child shows nothing), client messages and anything else.
@@ -765,6 +797,17 @@ impl LiveScene {
             self.rect = rect;
             self.last_refresh = Some(Instant::now());
             return Some(LiveFrame::Unchanged);
+        }
+        // A window that left the screen has no viewable attributes to keep and its id may be
+        // reused: drop the cached entry and release every X resource named after it before the
+        // tree is queried or damage is armed again.
+        for window in self.cache.take_gone() {
+            if let Some(damage) = self.damages.remove(&window) {
+                unsafe { (self.extensions.damage_destroy)(display, damage) };
+            }
+            if let Some(named) = self.named.remove(&window) {
+                unsafe { self.free_named(display, named) };
+            }
         }
         let locked = unsafe { self.session_locked(display, false) };
         let frames = unsafe { self.redirected_frames(display) }?;
@@ -1450,6 +1493,41 @@ mod tests {
         assert!(cache.dirty_windows.borrow().contains(&0x400));
         cache.clear_invalidation();
         assert!(!cache.invalidated());
+    }
+
+    #[test]
+    fn unmapped_and_destroyed_windows_are_evicted_from_the_attribute_cache() {
+        let mut cache = LiveCache::default();
+        cache.attrs.insert(0x400, Some((0, 0, 10, 10)));
+        cache.attrs.insert(0x401, Some((0, 0, 20, 20)));
+        cache.dirty_windows.borrow_mut().insert(0x400);
+        let frames = [0x400, 0x401];
+        let behind: [Behind; 0] = [];
+        {
+            let ctx = context(&cache, &frames, &behind, (0, 0, 100, 100));
+            assert_eq!(
+                classify_event(&root_event(UNMAP_NOTIFY, 0x400), &ctx),
+                (true, true)
+            );
+            // Gravity changes do not remove the window: its cached attributes stay.
+            assert_eq!(
+                classify_event(&root_event(GRAVITY_NOTIFY, 0x401), &ctx),
+                (true, true)
+            );
+            assert_eq!(cache.attrs.len(), 2, "gravity kept both cached entries");
+            assert_eq!(
+                classify_event(&root_event(DESTROY_NOTIFY, 0x401), &ctx),
+                (true, true)
+            );
+        }
+        let mut gone = cache.take_gone();
+        gone.sort_unstable();
+        assert_eq!(gone, vec![0x400, 0x401]);
+        assert!(
+            cache.attrs.is_empty(),
+            "the attributes of unmapped and destroyed windows must be evicted"
+        );
+        assert!(!cache.dirty_windows.borrow().contains(&0x400));
     }
 
     #[test]

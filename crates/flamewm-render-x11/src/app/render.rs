@@ -601,7 +601,6 @@ impl X11App {
             base_valid,
             force_full,
             cache_valid,
-            self.region_paint,
         ) {
             super::damage_plan::ExposePlan::Absent => {}
             super::damage_plan::ExposePlan::Full => plan = RedrawPlan::Full,

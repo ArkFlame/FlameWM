@@ -147,27 +147,26 @@ pub(crate) fn bounding_region(regions: &[PixelRegion]) -> Option<PixelRegion> {
 
 /// Chooses the exact-damage repaint (Expose or forwarded Region damage). `scene_identical` is true
 /// only when the rebuilt command list is known equal to the backbuffer (a retained-paint cache
-/// hit); `base_valid` is the planning base latch and `region_enabled` the surface's region-paint
-/// opt-in. Anything not provably exact is `Full`: an exact rect is repainted by replaying every
-/// content command over the restored backdrop, which equals a Full paint of that rect only when
-/// the rest of the frame is current.
+/// hit); `base_valid` is the planning base latch. Anything not provably exact is `Full`: an exact
+/// rect is repainted by replaying every content command over the restored backdrop, which equals a
+/// Full paint of that rect only when the rest of the frame is current.
+///
+/// The document-driven incremental path stays opt-in (`region_enabled` in [`plan_region_paint`])
+/// because an incremental frame regressed terminal updates. Exact damage whose scene is provably
+/// identical is a different case: the rects name pixels that changed on screen while the retained
+/// scene did not, so they are safe for every surface and this planner does not consult that
+/// opt-in.
 pub(crate) fn plan_expose_paint(
     damage: SurfaceDamage,
     viewport: (u32, u32),
     base_valid: bool,
     full_latched: bool,
     scene_identical: bool,
-    region_enabled: bool,
 ) -> ExposePlan {
     if damage.is_empty() {
         return ExposePlan::Absent;
     }
-    if matches!(damage, SurfaceDamage::Full)
-        || !base_valid
-        || full_latched
-        || !scene_identical
-        || !region_enabled
-    {
+    if matches!(damage, SurfaceDamage::Full) || !base_valid || full_latched || !scene_identical {
         return ExposePlan::Full;
     }
     let regions = expose_regions(damage, viewport);
@@ -4686,5 +4685,69 @@ mod visible_extent_tests {
         assert_eq!((cols_lo, cols_hi), (15, 25));
         let ((lo, hi), _) = visible_extent((1000, 1000, 5, 5), region, None);
         assert!(lo >= hi);
+    }
+}
+
+#[cfg(test)]
+mod expose_plan_tests {
+    use super::*;
+
+    const VIEW: (u32, u32) = (100, 80);
+
+    fn expose(x: f32, y: f32, width: f32, height: f32) -> SurfaceDamage {
+        SurfaceDamage::Region(Rect::new(x, y, width, height))
+    }
+
+    fn region(x: i32, y: i32, width: u32, height: u32) -> PixelRegion {
+        PixelRegion {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn exact_expose_paints_only_its_rects_for_any_surface() {
+        // `scene_identical && base_valid`: a menu uncovered an ordinary window. The surface's
+        // document-driven region opt-in is irrelevant here, so the exact rect must survive.
+        assert_eq!(
+            plan_expose_paint(expose(10.0, 5.0, 20.0, 10.0), VIEW, true, false, true),
+            ExposePlan::Regions(vec![region(10, 5, 20, 10)])
+        );
+    }
+
+    #[test]
+    fn expose_keeps_the_full_fallback_for_anything_not_provably_exact() {
+        // Nothing latched: the damage plan decides.
+        assert_eq!(
+            plan_expose_paint(SurfaceDamage::None, VIEW, true, false, true),
+            ExposePlan::Absent
+        );
+        // A Full latch has no exact rects.
+        assert_eq!(
+            plan_expose_paint(SurfaceDamage::Full, VIEW, true, false, true),
+            ExposePlan::Full
+        );
+        // Planning base invalid: a region replay could leave stale pixels outside it.
+        assert_eq!(
+            plan_expose_paint(expose(0.0, 0.0, 10.0, 10.0), VIEW, false, false, true),
+            ExposePlan::Full
+        );
+        // A Full repaint is latched.
+        assert_eq!(
+            plan_expose_paint(expose(0.0, 0.0, 10.0, 10.0), VIEW, true, true, true),
+            ExposePlan::Full
+        );
+        // Cache miss: the rebuilt scene may differ from the backbuffer.
+        assert_eq!(
+            plan_expose_paint(expose(0.0, 0.0, 10.0, 10.0), VIEW, true, false, false),
+            ExposePlan::Full
+        );
+        // Clipped away entirely: nothing to paint.
+        assert_eq!(
+            plan_expose_paint(expose(500.0, 500.0, 10.0, 10.0), VIEW, true, false, true),
+            ExposePlan::Absent
+        );
     }
 }
