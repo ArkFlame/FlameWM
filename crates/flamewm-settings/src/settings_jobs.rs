@@ -11,7 +11,7 @@ use flamewm_api::OutputId;
 use flamewm_api::display::Rotation;
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::settings::SettingValue;
-use flamewm_settings_core::{ControlTransport, SettingsJob, run_settings_job};
+use flamewm_settings_core::{ControlTransport, SettingsJob, run_settings_job_cached};
 
 use crate::control::{SettingsReply, SettingsScope, SettingsWorker, SettingsWorkerEvent};
 use crate::display_layout::{self, Arrangement};
@@ -69,7 +69,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.settings_worker = SettingsWorker::start().ok();
         }
         if self.settings_worker.is_none() {
-            let result = run_settings_job(&mut self.client, job).map_err(control_error);
+            let result = run_settings_job_cached(&mut self.client, job).map_err(control_error);
             return self.finish_job(follow, result);
         }
         self.job_seq += 1;
@@ -113,11 +113,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn poll_settings_jobs(&mut self) -> (bool, Vec<String>) {
         let mut changed = false;
         let mut errors = Vec::new();
-        loop {
-            let event = match self.settings_worker.as_ref() {
-                Some(worker) => worker.try_recv(),
-                None => break,
-            };
+        while let Some(event) = self.settings_worker.as_ref().map(SettingsWorker::try_recv) {
             match event {
                 Ok(SettingsWorkerEvent::Done(reply)) => {
                     let (job_changed, error) = self.adopt_finished_job(*reply);
@@ -279,7 +275,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     .as_ref()
                     .map(|(output, rotation)| (output, *rotation));
                 match display_layout::persist_kept(&plan, snapshot, rotation) {
-                    Ok(_) => Ok(()),
+                    Ok(()) => Ok(()),
                     Err(error) => Err(format!("monitor layout kept, not saved: {error}")),
                 }
             }

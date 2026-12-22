@@ -740,8 +740,8 @@ impl<T: ControlTransport> SettingsClient<T> {
 
 /// One ordered unit of Settings control work. The Settings UI queues these on a control worker
 /// that owns its own connection, so the UI thread never waits on the bus. Each variant maps to one
-/// [`SettingsClient`] method, and [`run_settings_job`] runs the same code on the worker and on the
-/// synchronous fallback. Jobs carry their inputs, so a worker needs no UI state to run them.
+/// [`SettingsClient`] method. The worker runs [`run_settings_job`]; the synchronous fallback runs
+/// [`run_settings_job_cached`]. Jobs carry their inputs, so a worker needs no UI state to run them.
 pub enum SettingsJob {
     SetSetting {
         key: String,
@@ -794,37 +794,64 @@ pub enum SettingsJob {
     RefreshPanels,
 }
 
-/// Runs one job against `client`. A write first refreshes the section it reads its revision from,
-/// so a change made elsewhere is never written over. The job's own refresh and write share the
-/// client's cache, so a later job in the same queue sees this one's result.
+/// Runs one job against `client`, as the control worker does. A write first refreshes the section
+/// it reads its revision from, so a change made elsewhere is never written over. The job's own
+/// refresh and write share the client's cache, so a later job in the same queue sees this one's
+/// result.
 pub fn run_settings_job<T: ControlTransport>(
     client: &mut SettingsClient<T>,
     job: SettingsJob,
 ) -> Result<(), ControlError> {
+    run_job(client, job, true)
+}
+
+/// Runs one job against the client's own cache, with no re-read before a write. This is how the UI
+/// thread ran writes before the control worker existed: each write carries the cached revision. A
+/// display arrangement still reads the displays first, because its plan is checked against them.
+pub fn run_settings_job_cached<T: ControlTransport>(
+    client: &mut SettingsClient<T>,
+    job: SettingsJob,
+) -> Result<(), ControlError> {
+    run_job(client, job, false)
+}
+
+/// Runs `refresh` first when `refresh_first` is set. Only write paths use it: reads always refresh.
+fn maybe_refresh(
+    refresh_first: bool,
+    refresh: impl FnOnce() -> Result<(), ControlError>,
+) -> Result<(), ControlError> {
+    if refresh_first { refresh() } else { Ok(()) }
+}
+
+fn run_job<T: ControlTransport>(
+    client: &mut SettingsClient<T>,
+    job: SettingsJob,
+    refresh_first: bool,
+) -> Result<(), ControlError> {
     match job {
         SettingsJob::SetSetting { key, value } => {
-            client.refresh_settings()?;
+            maybe_refresh(refresh_first, || client.refresh_settings())?;
             client.apply_setting(key, value)
         }
         SettingsJob::ApplySettings(changes) => {
-            client.refresh_settings()?;
+            maybe_refresh(refresh_first, || client.refresh_settings())?;
             client.apply_settings(changes)
         }
         SettingsJob::ResetSection(section) => {
-            client.refresh_settings()?;
+            maybe_refresh(refresh_first, || client.refresh_settings())?;
             client.reset_section(section)
         }
         SettingsJob::SetTaskbarHeight(height) => {
-            client.refresh_settings()?;
+            maybe_refresh(refresh_first, || client.refresh_settings())?;
             client.set_taskbar_height(height)
         }
         SettingsJob::SetShellScale { output, percent } => {
-            client.refresh_displays()?;
+            maybe_refresh(refresh_first, || client.refresh_displays())?;
             select_job_output(client, &output)?;
             client.set_shell_scale(percent)
         }
         SettingsJob::SetPanelEdge { output, edge } => {
-            client.refresh_panels()?;
+            maybe_refresh(refresh_first, || client.refresh_panels())?;
             client.set_panel_edge(output, edge)
         }
         SettingsJob::BeginDisplayMode {
@@ -833,7 +860,7 @@ pub fn run_settings_job<T: ControlTransport>(
             expected_generation,
             now_ms,
         } => {
-            client.refresh_displays()?;
+            maybe_refresh(refresh_first, || client.refresh_displays())?;
             check_generation(client, expected_generation)?;
             select_job_output(client, &output)?;
             client.begin_display_mode(mode, now_ms).map(|_| ())
@@ -848,7 +875,7 @@ pub fn run_settings_job<T: ControlTransport>(
             client.set_display_arrangement(placements, now_ms).map(|_| ())
         }
         SettingsJob::SetPrimaryDisplay { output, now_ms } => {
-            client.refresh_displays()?;
+            maybe_refresh(refresh_first, || client.refresh_displays())?;
             client.set_primary_display(output, now_ms).map(|_| ())
         }
         SettingsJob::SetDisplayRotation {
@@ -856,13 +883,13 @@ pub fn run_settings_job<T: ControlTransport>(
             rotation,
             now_ms,
         } => {
-            client.refresh_displays()?;
+            maybe_refresh(refresh_first, || client.refresh_displays())?;
             client.set_display_rotation(output, rotation, now_ms).map(|_| ())
         }
         SettingsJob::KeepDisplayMode { now_ms } => client.keep_display_mode(now_ms),
         SettingsJob::RevertDisplayMode => client.revert_display_mode(),
         SettingsJob::BeginHotkeyCapture(action) => {
-            client.refresh_shortcuts()?;
+            maybe_refresh(refresh_first, || client.refresh_shortcuts())?;
             client.begin_hotkey_capture(action)
         }
         SettingsJob::CommitHotkeyCapture(binding) => {
@@ -870,12 +897,12 @@ pub fn run_settings_job<T: ControlTransport>(
             if !client.capture_hotkey(&binding) {
                 return Ok(());
             }
-            client.refresh_shortcuts()?;
+            maybe_refresh(refresh_first, || client.refresh_shortcuts())?;
             client.commit_hotkey_capture()
         }
         SettingsJob::CancelHotkeyCapture => client.cancel_hotkey_capture(),
         SettingsJob::ResetHotkey(action) => {
-            client.refresh_shortcuts()?;
+            maybe_refresh(refresh_first, || client.refresh_shortcuts())?;
             client.reset_hotkey(action)
         }
         SettingsJob::RefreshSettings => client.refresh_settings(),

@@ -806,12 +806,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         // Queued on the control worker like every other write, so these cannot overtake a write
         // already queued there, and the worker's cache sees them.
+        if self.settings_worker.is_none() {
+            // Without a worker the writes run here, and the batch re-reads once first, as it did
+            // before the worker existed.
+            self.client.refresh_settings().map_err(control_error)?;
+        }
         let mut first_error = None;
         for (key, value) in pending {
-            let job = SettingsJob::SetSetting {
-                key: key.to_owned(),
-                value,
-            };
+            let job = SettingsJob::SetSetting { key, value };
             if let Err(error) = self.submit_job(job, JobFollow::None) {
                 first_error.get_or_insert(error);
             }
