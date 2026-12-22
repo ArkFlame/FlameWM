@@ -48,10 +48,10 @@ const WAKE_MEMBER: &str = "Wake";
 /// tray's own `AddMatch` call and stays well below libdbus's 25 s default.
 const MATCH_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Bound on the blocking `RequestName` round-trip in [`BusPump::own_name`]. Claiming a
-/// well-known name is a local daemon operation that runs during startup, not on the reactor
-/// thread, so it is a separate call class from [`MATCH_CALL_TIMEOUT`]; the timeout only bounds
-/// how long a slow or hung daemon can stall the caller, well below libdbus's 25 s default.
+/// Default bound on the blocking `RequestName` round-trip in [`BusPump::own_name`]. It suits startup,
+/// where nothing else waits. A caller on a reactor thread must pass a shorter bound to
+/// [`BusPump::own_name_within`]; the bound only caps how long a slow or hung daemon can stall the
+/// caller, and it stays below libdbus's 25 s default.
 const NAME_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. The wake signature (object,
@@ -269,8 +269,13 @@ impl BusPump {
         self.channel.is_connected()
     }
 
-    /// Claim one well-known name before exposing the server object.
+    /// Claim one well-known name before exposing the server object, with the default bound.
     pub fn own_name(&self, name: &str) -> FlameResult<()> {
+        self.own_name_within(name, NAME_CALL_TIMEOUT)
+    }
+
+    /// [`Self::own_name`] with a caller-chosen bound on the blocking round trip.
+    pub fn own_name_within(&self, name: &str, timeout: Duration) -> FlameResult<()> {
         let call = Message::new_method_call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -281,7 +286,7 @@ impl BusPump {
         .append2(name.to_owned(), 0x4_u32);
         let reply = self
             .channel
-            .send_with_reply_and_block(call, NAME_CALL_TIMEOUT)
+            .send_with_reply_and_block(call, timeout)
             .map_err(|error| {
                 FlameError::unavailable(format!("D-Bus name request failed: {error}"))
             })?;

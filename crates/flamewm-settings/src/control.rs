@@ -1,9 +1,9 @@
 use std::os::fd::RawFd;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use flamewm_api::FlameResult;
+use flamewm_api::{ErrorCode, FlameResult};
 use flamewm_api::settings::SettingValue;
 use flamewm_control_core::{ControlError, ControlRequest, ControlResponse};
 use flamewm_control_dbus::{ControlClient, ControlSignalClient};
@@ -15,21 +15,47 @@ use flamewm_settings_core::{
 
 use crate::file_chooser::publish_background_completion;
 
+/// Bound on one request from the Settings UI thread. A service that does not answer inside it is
+/// reported unavailable rather than frozen on for the 10 s background default.
+const SETTINGS_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// After a request finds the service unavailable, requests fail fast for this window instead of
+/// waiting again on every click.
+const SETTINGS_DOWN_WINDOW: Duration = Duration::from_secs(2);
+
 pub struct SettingsControl {
     client: ControlClient,
+    /// Set while the service is considered down; requests before it passes return at once.
+    down_until: Option<Instant>,
 }
 
 impl SettingsControl {
     pub fn connect_session() -> FlameResult<Self> {
         Ok(Self {
             client: ControlClient::connect(BusKind::Session)?,
+            down_until: None,
         })
     }
 }
 
 impl ControlTransport for SettingsControl {
     fn call(&mut self, request: ControlRequest) -> Result<ControlResponse, ControlError> {
-        self.client.call(&request)
+        let now = Instant::now();
+        if self.down_until.is_some_and(|until| now < until) {
+            return Err(ControlError {
+                name: flamewm_control_core::error_name(ErrorCode::Unavailable),
+                code: ErrorCode::Unavailable,
+                message: "control service unavailable, retrying shortly".to_owned(),
+            });
+        }
+        let outcome = self
+            .client
+            .call_with_timeout(&request, SETTINGS_CALL_TIMEOUT);
+        self.down_until = match &outcome {
+            Err(error) if error.code == ErrorCode::Unavailable => Some(now + SETTINGS_DOWN_WINDOW),
+            _ => None,
+        };
+        outcome
     }
 }
 

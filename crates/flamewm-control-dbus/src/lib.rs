@@ -26,14 +26,20 @@ use flamewm_control_wire::{
     WireCall, WireDict, WireReply, WireValue, decode_call, decode_reply, decode_signal_owned,
     encode_call, encode_reply, encode_signal,
 };
-use flamewm_dbus_reactor::{BusKind, BusPump, MessageDisposition};
+use flamewm_dbus_reactor::{BusKind, BusPump, MatchSubscription, MessageDisposition};
 use flamewm_platform::host::PlatformHost;
 
 pub use flamewm_control_core::{IFACE_DISPLAYS, IFACE_SETTINGS};
 pub use flamewm_control_wire::ControlSignal;
 
+/// Bound on the startup `RequestName` round trip. Callers on a reactor thread pass a shorter bound
+/// to [`ControlServer::connect_session_within`].
+const STARTUP_NAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct ControlServer {
     pump: BusPump,
+    /// Owner-change subscription. Dropping the server queues its `RemoveMatch`.
+    owner_changed: MatchSubscription,
     dispatcher: Dispatcher,
     capture_owner: RefCell<CaptureOwner>,
     marquee_owner: RefCell<MarqueeOwner>,
@@ -45,10 +51,17 @@ pub struct ControlServer {
 
 impl ControlServer {
     pub fn connect(pump: BusPump) -> FlameResult<Self> {
-        pump.own_name(flamewm_control_core::BUS_NAME)?;
-        add_match_rule(&pump, OWNER_CHANGED_RULE)?;
+        Self::connect_within(pump, STARTUP_NAME_TIMEOUT)
+    }
+
+    /// Claims the control name, waiting at most `name_timeout` for the daemon's reply. The
+    /// owner-change rule is queued rather than awaited, so it adds no blocking round trip.
+    fn connect_within(pump: BusPump, name_timeout: Duration) -> FlameResult<Self> {
+        pump.own_name_within(flamewm_control_core::BUS_NAME, name_timeout)?;
+        let owner_changed = pump.add_match(OWNER_CHANGED_RULE)?;
         Ok(Self {
             pump,
+            owner_changed,
             dispatcher: Dispatcher::new(),
             capture_owner: RefCell::new(CaptureOwner::default()),
             marquee_owner: RefCell::new(MarqueeOwner::default()),
@@ -60,6 +73,17 @@ impl ControlServer {
 
     pub fn connect_session() -> FlameResult<Self> {
         Self::connect(BusPump::connect(BusKind::Session)?)
+    }
+
+    /// [`Self::connect_session`] with a caller-chosen bound on the name claim.
+    pub fn connect_session_within(name_timeout: Duration) -> FlameResult<Self> {
+        Self::connect_within(BusPump::connect(BusKind::Session)?, name_timeout)
+    }
+
+    /// Whether the bus still has this connection open. Turns false once the daemon closes it.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.pump.is_connected()
     }
 
     /// Attaches the WM's resource status publisher for `ResourceScheduler.Status`.
@@ -1249,7 +1273,9 @@ fn control_error_from_dbus(error: dbus::Error) -> ControlError {
         })
         .unwrap_or(&message);
     let code = match name.as_deref() {
-        Some(DBUS_TIMEOUT_NAME) => ErrorCode::Timeout,
+        // libdbus reports our own call timing out: the service did not answer. That is a transport
+        // fact, so it is Unavailable; the mutation worker and Settings rebuild or back off on it.
+        Some(DBUS_TIMEOUT_NAME) => ErrorCode::Unavailable,
         Some(name) => code_from_error_text(name, text)
             .or_else(|| error_code_for_name(name))
             .unwrap_or(ErrorCode::Unavailable),

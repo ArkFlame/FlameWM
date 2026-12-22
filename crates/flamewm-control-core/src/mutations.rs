@@ -429,10 +429,28 @@ impl ControlMutationQueue {
         self.lock().pending.len()
     }
 
+    /// Closes the queue and cancels every mutation that has not started: each
+    /// gets an `Unavailable` result instead of running after the owner asked to
+    /// stop. The worker still finishes the call it already holds.
     pub fn close(&self) {
-        let mut inner = self.lock();
-        inner.closed = true;
+        let cancelled: Vec<ControlMutation> = {
+            let mut inner = self.lock();
+            inner.closed = true;
+            inner.pending.drain(..).collect()
+        };
         self.pending_cv.notify_all();
+        for mutation in cancelled {
+            // A failed wake write only matters to a reactor that is already gone; shutdown goes on.
+            let _ = self.push_result(ControlMutationResult {
+                id: mutation.id,
+                lane: mutation.lane,
+                outcome: Err(ControlError {
+                    name: super::error_name(ErrorCode::Unavailable),
+                    code: ErrorCode::Unavailable,
+                    message: "mutation cancelled: queue closed before it started".to_owned(),
+                }),
+            });
+        }
         self.result_cv.notify_all();
     }
 }

@@ -301,7 +301,6 @@ fn run_session(
         }
     }));
     let control_now_ms = Rc::new(Cell::new(0_u64));
-    let control_error = Rc::new(RefCell::new(None::<AnyError>));
     let initial_control = control.borrow().clone();
     let control_registration = match initial_control {
         Some(server) => match register_control(
@@ -310,7 +309,6 @@ fn run_session(
             &control,
             &host,
             &control_now_ms,
-            &control_error,
             &settings_observer,
         ) {
             Ok(registration) => Some(registration),
@@ -454,7 +452,6 @@ fn run_session(
     let host_for_hook = Rc::clone(&host);
     let control_for_hook = Rc::clone(&control);
     let control_now_ms_for_hook = Rc::clone(&control_now_ms);
-    let control_error_for_hook = Rc::clone(&control_error);
     let settings_observer_for_hook = Rc::clone(&settings_observer);
     let idle_lock_for_hook = Rc::new(RefCell::new(idle::IdleLock::new()));
     let resource_emitter_for_hook = Rc::clone(&resource_emitter);
@@ -465,9 +462,6 @@ fn run_session(
         &reactor,
         Rc::clone(&icon_service),
         move |wm, conn, screen, changes| {
-            if let Some(error) = control_error_for_hook.borrow_mut().take() {
-                return Err(error);
-            }
             wm.apply_decoration_tokens(crate::chrome::live_chrome_tokens())?;
             wm.apply_transition_settings(crate::animation::live_settings())?;
             let root = conn.setup().roots[screen].root;
@@ -492,7 +486,6 @@ fn run_session(
                 &mut control_link,
                 &host_for_hook,
                 &control_now_ms_for_hook,
-                &control_error_for_hook,
                 &settings_observer_for_hook,
             )?;
             let mut host_guard = host_for_hook.borrow_mut();

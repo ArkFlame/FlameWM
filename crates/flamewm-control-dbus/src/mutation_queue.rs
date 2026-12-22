@@ -77,11 +77,17 @@ fn execute_with_calls(
     second
 }
 
+/// Bound on one mutation call. A stalled WM fails the call after this long, and the worker then fails
+/// the queued work fast until the link is rebuilt, instead of paying the full default per item.
+const MUTATION_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn execute_mutation(
     client: &ControlClient,
     request: &ControlRequest,
 ) -> Result<ControlResponse, ControlError> {
-    execute_with_calls(request, &mut |req| client.call(req))
+    execute_with_calls(request, &mut |req| {
+        client.call_with_timeout(req, MUTATION_CALL_TIMEOUT)
+    })
 }
 
 /// Minimum spacing between bus connect attempts while the worker has no live
@@ -119,10 +125,14 @@ impl<T> BusSlot<T> {
         self.client.as_ref()
     }
 
-    /// Drops the connection after a transport failure; the next due `acquire`
-    /// rebuilds it.
-    fn discard(&mut self) {
-        self.client = None;
+    /// Drops the connection after a transport failure. The rebuild interval
+    /// starts at `now`, so queued work fails fast until it is due. A slot that
+    /// holds no connection is left alone, so a queue of failing items cannot
+    /// keep pushing the rebuild back.
+    fn discard(&mut self, now: Instant) {
+        if self.client.take().is_some() {
+            self.last_attempt = Some(now);
+        }
     }
 }
 
@@ -154,12 +164,13 @@ impl MutationDispatcher {
                         message: "mutation worker bus unavailable".to_owned(),
                     }),
                 };
-                // Unavailable from a call means the transport is gone; rebuild when next due.
+                // Unavailable from a call means the transport is gone or the service stopped
+                // answering; rebuild when next due.
                 if outcome
                     .as_ref()
                     .is_err_and(|error| error.code == ErrorCode::Unavailable)
                 {
-                    slot.discard();
+                    slot.discard(Instant::now());
                 }
                 let _ = queue.push_result(ControlMutationResult {
                     id: mutation.id,
@@ -211,14 +222,13 @@ impl MutationDispatcher {
     /// Close the queue and join the worker. Idempotent; second call is a
     /// no-op. Returns an error only if the worker thread panicked.
     ///
-    /// The worker drains every mutation queued before `close` (the core
-    /// `take_pending` pops pending work before honouring `closed`) and
-    /// `push_result` accepts results after `close`, so by the time the join
-    /// returns every accepted mutation has a result in the queue, still
-    /// drainable via `try_recv_result` after shutdown. A concurrent second
-    /// caller waits for the claiming caller's join instead of returning
-    /// while the drain is still running, which could lose those results if
-    /// it then exits the process.
+    /// Mutations that have not started are cancelled: `close` answers each one
+    /// with an `Unavailable` result instead of running it, so the join waits
+    /// only for the call already in flight, bounded by `MUTATION_CALL_TIMEOUT`.
+    /// Every accepted mutation still gets a result in the queue, drainable via
+    /// `try_recv_result` after shutdown. A concurrent second caller waits for
+    /// the claiming caller's join instead of returning while the worker is
+    /// still running.
     pub fn shutdown(&self) -> FlameResult<()> {
         self.queue.close();
         let handle = self
@@ -320,15 +330,15 @@ mod tests {
         );
         assert_eq!(attempts.get(), 1, "healthy connection is reused");
 
-        slot.discard();
+        let discarded_at = base + Duration::from_millis(20);
+        slot.discard(discarded_at);
         assert!(
-            slot.acquire(base + Duration::from_millis(20), &mut connect)
-                .is_none(),
+            slot.acquire(discarded_at, &mut connect).is_none(),
             "rebuild waits for the interval"
         );
         assert_eq!(attempts.get(), 1);
         assert_eq!(
-            slot.acquire(base + RECONNECT_INTERVAL, &mut connect),
+            slot.acquire(discarded_at + RECONNECT_INTERVAL, &mut connect),
             Some(&2)
         );
         assert_eq!(attempts.get(), 2, "exactly one rebuild");

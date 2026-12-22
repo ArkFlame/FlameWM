@@ -50,13 +50,17 @@ pub(super) struct ControlRegistration {
     pub(super) token: RegistrationToken,
 }
 
+/// Bound on the name claim made on the reactor thread. A healthy daemon answers in milliseconds; a
+/// slow one only delays the next backoff attempt instead of freezing the WM for the default 5 s.
+const CONTROL_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// One connect attempt. A failure is logged and scheduled, never fatal.
 pub(super) fn connect_control_session(
     retry: &mut BusRetry,
     status: Option<&StatusPublisher>,
 ) -> Option<Rc<ControlServer>> {
     let now = Instant::now();
-    match ControlServer::connect_session() {
+    match ControlServer::connect_session_within(CONTROL_NAME_TIMEOUT) {
         Ok(server) => {
             retry.reset(now);
             let server = match status {
@@ -125,6 +129,13 @@ pub(super) fn register_status_wake(
     Ok(token)
 }
 
+/// Drops the shared link after the bus closed it or a bus call failed. `refresh_control` rebuilds it
+/// on the backoff schedule; a lost bus never stops the WM.
+fn drop_control_link(slot: &ControlSlot, reason: impl std::fmt::Display) {
+    eprintln!("flamewm: control D-Bus connection lost, reconnecting: {reason}");
+    *slot.borrow_mut() = None;
+}
+
 /// Emits one control signal when the bus is connected. A failed write drops the link so the
 /// backoff reconnects it; it never stops the WM.
 pub(super) fn emit_control(control: &ControlSlot, signal: &ControlSignal) {
@@ -157,7 +168,6 @@ pub(super) fn register_control(
     slot: &ControlSlot,
     host: &Rc<RefCell<Option<PlatformHost<X11Desktop>>>>,
     now_ms: &Rc<Cell<u64>>,
-    control_error: &Rc<RefCell<Option<AnyError>>>,
     settings_observer: &SharedSettingsObserver,
 ) -> Result<ControlRegistration, AnyError> {
     let watch = server.watch();
@@ -165,15 +175,15 @@ pub(super) fn register_control(
     let slot = Rc::clone(slot);
     let host = Rc::clone(host);
     let now_ms = Rc::clone(now_ms);
-    let control_error = Rc::clone(control_error);
     let settings_observer = Rc::clone(settings_observer);
     let token = reactor.borrow_mut().register_raw_fd_with_action(
         watch.fd,
         interest_for(watch.events),
         move |_, readiness| {
-            if readiness.error || readiness.hangup {
-                eprintln!("flamewm: control D-Bus connection closed, retrying");
-                *slot.borrow_mut() = None;
+            // calloop never reports hangup or error on this path, and libdbus can close the socket
+            // without an error, so liveness is read from the connection itself.
+            if readiness.error || readiness.hangup || !server.is_connected() {
+                drop_control_link(&slot, "connection closed");
                 return FdAction::Remove;
             }
             if !(readiness.readable || readiness.writable) {
@@ -186,27 +196,30 @@ pub(super) fn register_control(
             let panels_before = host.panels_snapshot();
             let displays_before = host.cached_display_snapshot();
             if let Err(error) = server.on_ready(host, now_ms.get()) {
-                keep_first_error(&control_error, Box::new(error));
-                FdAction::Remove
-            } else {
-                publish_settings_snapshot(&settings_observer, &host.settings_snapshot());
-                // Displays first so the shell's display snapshot is current before panel geometry lands.
-                let mut signals = Vec::new();
-                let displays = host.cached_display_snapshot();
-                if displays != displays_before
-                    && let Some(snapshot) = displays
-                {
-                    signals.push(ControlSignal::DisplaysSnapshotChanged { snapshot });
-                }
-                let panels = host.panels_snapshot();
-                if panels != panels_before {
-                    signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
-                }
-                for signal in signals {
-                    emit_control_owned(&slot, signal);
-                }
-                FdAction::Continue
+                drop_control_link(&slot, error);
+                return FdAction::Remove;
             }
+            if !server.is_connected() {
+                drop_control_link(&slot, "connection closed");
+                return FdAction::Remove;
+            }
+            publish_settings_snapshot(&settings_observer, &host.settings_snapshot());
+            // Displays first so the shell's display snapshot is current before panel geometry lands.
+            let mut signals = Vec::new();
+            let displays = host.cached_display_snapshot();
+            if displays != displays_before
+                && let Some(snapshot) = displays
+            {
+                signals.push(ControlSignal::DisplaysSnapshotChanged { snapshot });
+            }
+            let panels = host.panels_snapshot();
+            if panels != panels_before {
+                signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
+            }
+            for signal in signals {
+                emit_control_owned(&slot, signal);
+            }
+            FdAction::Continue
         },
     )?;
     Ok(ControlRegistration {
@@ -223,13 +236,17 @@ pub(super) fn refresh_control(
     link: &mut ControlLink,
     host: &Rc<RefCell<Option<PlatformHost<X11Desktop>>>>,
     now_ms: &Rc<Cell<u64>>,
-    control_error: &Rc<RefCell<Option<AnyError>>>,
     settings_observer: &SharedSettingsObserver,
 ) -> Result<(), AnyError> {
     let mut server = link.slot.borrow().clone();
+    if server.as_ref().is_some_and(|live| !live.is_connected()) {
+        // The bus closed without the reactor reporting it; drop the link so it is rebuilt below.
+        drop_control_link(&link.slot, "connection closed");
+        server = None;
+    }
     if server.is_none() {
         if let Some(registration) = link.registration.take() {
-            // Already removed by the reactor when the bus closed; a stale token is ignored.
+            // The callback may already have removed it when the bus closed; a stale token is ignored.
             let _ = reactor.borrow_mut().remove(registration.token);
         }
         if !link.retry.due(Instant::now()) {
@@ -258,7 +275,6 @@ pub(super) fn refresh_control(
         &link.slot,
         host,
         now_ms,
-        control_error,
         settings_observer,
     )?);
     Ok(())
