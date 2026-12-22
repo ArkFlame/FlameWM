@@ -497,7 +497,7 @@ impl<C: Connection> Wm<'_, C> {
         let placement_work = self.placement_work_area();
         let output_rects = self.output_root_rects();
         let start = crate::client::placement_floating(RootRect::new(0, 0, 1, 1));
-        let initial_req = GeometryRequest {
+        let mut initial_req = GeometryRequest {
             reason: GeometryReason::InitialMap,
             start: PlacementSnapshot {
                 mode: start.mode,
@@ -539,13 +539,36 @@ impl<C: Connection> Wm<'_, C> {
                     .or_else(|| self.output_work_areas.iter().find(|output| output.primary))
                     .map_or(work_root, |output| RootRect::from_legacy(output.work_area))
             });
+        if let Some(work_area) = rule_output_work
+            && !hints.position_specified
+        {
+            initial_req.work_area = work_area;
+        }
         let remembered = self.window_config.borrow().recall(&wm_class).filter(|_| {
             crate::frame::geometry::may_restore_remembered_frame(
                 adopt,
                 transient_for.is_some(),
-                rule_size.is_some() || rule_position.is_some(),
+                rule_size.is_some() || rule_position.is_some() || rule_output_work.is_some(),
                 hints,
             )
+        });
+        // Resolve the pointer's output before restoring a remembered frame.
+        // Explicit output/position rules and transient parents retain priority.
+        let pointer = (rule_output_work.is_none()
+            && rule_position.is_none()
+            && crate::frame::geometry::can_place_near_pointer(
+                adopt,
+                matches!(kind, WindowKind::Normal | WindowKind::Utility),
+                transient_for.is_some(),
+                hints,
+            ))
+        .then(|| self.conn.query_pointer(screen.root).ok()?.reply().ok())
+        .flatten()
+        .filter(|reply| reply.same_screen)
+        .map(|reply| RootPoint::new(i32::from(reply.root_x), i32::from(reply.root_y)));
+        let pointer_work = pointer.map(|point| {
+            self.output_for_point(point.x, point.y, Rect::new(point.x, point.y, 1, 1))
+                .map_or(placement_work, |output| RootRect::from_legacy(output.work_area))
         });
         let frame_rect = if let Some(position) = rule_position {
             // An explicit rule position is relative to the chosen output's work area origin,
@@ -569,10 +592,14 @@ impl<C: Connection> Wm<'_, C> {
             // slid fully into the output it belongs to. The quarter-visible drag rule against the
             // whole-screen box left a rect parked in a gap between outputs on no output at all.
             let work = self.work_area_for_rect(rect);
-            crate::frame::geometry::fit_restore_rect(
-                crate::frame::coords::RootRect::from_legacy(rect),
-                crate::frame::coords::RootRect::from_legacy(work),
-            )
+            let frame = RootRect::from_legacy(rect);
+            let work = RootRect::from_legacy(work);
+            match pointer_work {
+                Some(target) if target != work => {
+                    crate::frame::geometry::relocate_remembered_frame(frame, work, target)
+                }
+                _ => crate::frame::geometry::fit_restore_rect(frame, work),
+            }
         } else if let Some(parent) = centre_over {
             let base = crate::frame::geometry::plan_initial_map(&initial_req, origin, size).frame;
             let (cx, cy) = (
@@ -588,27 +615,8 @@ impl<C: Connection> Wm<'_, C> {
         } else if adopt {
             crate::frame::geometry::plan_adopt(origin, size, extents)
         } else {
-            // One best-effort pointer snapshot per eligible first map; never poll or
-            // let a transient X11 failure prevent mapping the application.
-            let pointer = crate::frame::geometry::can_place_near_pointer(
-                adopt,
-                matches!(kind, WindowKind::Normal | WindowKind::Utility),
-                transient_for.is_some(),
-                hints,
-                origin,
-            )
-            .then(|| self.conn.query_pointer(screen.root).ok()?.reply().ok())
-            .flatten()
-            .filter(|reply| reply.same_screen);
-            match pointer {
-                Some(pointer) => {
-                    let point =
-                        RootPoint::new(i32::from(pointer.root_x), i32::from(pointer.root_y));
-                    let work_area = self
-                        .output_for_point(point.x, point.y, Rect::new(point.x, point.y, 1, 1))
-                        .map_or(placement_work, |output| {
-                            RootRect::from_legacy(output.work_area)
-                        });
+            match (pointer, pointer_work) {
+                (Some(point), Some(work_area)) => {
                     crate::frame::geometry::plan_initial_map_near_pointer(
                         &initial_req,
                         point,
@@ -617,7 +625,7 @@ impl<C: Connection> Wm<'_, C> {
                     )
                     .frame
                 }
-                None => crate::frame::geometry::plan_initial_map(&initial_req, origin, size).frame,
+                _ => crate::frame::geometry::plan_initial_map(&initial_req, origin, size).frame,
             }
         };
         let outer = crate::client::root_to_rect(frame_rect);

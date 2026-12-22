@@ -181,21 +181,31 @@ pub fn may_restore_remembered_frame(
 
 /// Only the unpositioned first map of a top-level window that takes the default placement may follow
 /// the mouse: a normal window, or a utility window without a parent (`KWin` also gives those the default
-/// policy). A non-zero pre-map origin without position flags is ambiguous: it may have
-/// come from an application `ConfigureWindow`, so we conservatively preserve it.
+/// policy). A non-zero pre-map origin alone is not an ICCCM position request.
 #[must_use]
 pub fn can_place_near_pointer(
     adopt: bool,
     uses_default_placement: bool,
     is_transient: bool,
     hints: ClientSizeHints,
-    client_origin: RootPoint,
 ) -> bool {
     !adopt
         && uses_default_placement
         && !is_transient
         && !hints.position_specified
-        && client_origin == RootPoint::new(0, 0)
+}
+
+/// Move a remembered frame to the pointer's work area while retaining its
+/// offset within the original output and its size when possible.
+#[must_use]
+pub fn relocate_remembered_frame(frame: RootRect, from: RootRect, to: RootRect) -> RootRect {
+    let shifted = RootRect::new(
+        to.x.saturating_add(frame.x.saturating_sub(from.x)),
+        to.y.saturating_add(frame.y.saturating_sub(from.y)),
+        frame.w,
+        frame.h,
+    );
+    fit_restore_rect(shifted, to)
 }
 
 /// Gap between the pointer and a window placed beside it.
