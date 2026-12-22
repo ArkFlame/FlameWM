@@ -987,13 +987,12 @@ impl XdgShellHandler for State {
         // The window opens on one output, inside that output's work area. The surface's output and
         // the rect come from the same value, so they cannot disagree.
         // Debug seam: with virtual outputs configured, new windows open on the newest one.
-        let (name, area) = match self.debug_outputs.newest() {
-            Some(virtual_output) => virtual_output,
-            None => {
-                let name = self.output_name_under_pointer();
-                let area = self.work_area_on(&name);
-                (name, area)
-            }
+        let (name, area) = if let Some(virtual_output) = self.debug_outputs.newest() {
+            virtual_output
+        } else {
+            let name = self.output_name_under_pointer();
+            let area = self.work_area_on(&name);
+            (name, area)
         };
         let rect = self.model.cascade_rect(workspace, area);
         self.model.add(id, rect, workspace);
