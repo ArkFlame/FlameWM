@@ -55,7 +55,7 @@ pub(crate) struct PendingJob {
 
 impl<T: ControlTransport> SettingsApplication<T> {
     /// A capture cancelled before its begin's reply lands must not re-arm key handling then, so
-    /// every queued begin loses its arming follow.
+    /// every queued begin loses its arming follow. `submit_job` calls this for every cancel.
     pub(crate) fn disarm_pending_hotkey_arms(&mut self) {
         for pending in &mut self.pending_jobs {
             if matches!(pending.follow, JobFollow::ArmHotkey) {
@@ -76,6 +76,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Queues one job. Without a worker the job runs on this thread and its result is returned now.
     pub(crate) fn submit_job(&mut self, job: SettingsJob, follow: JobFollow) -> Result<(), String> {
+        if matches!(job, SettingsJob::CancelHotkeyCapture) {
+            self.disarm_pending_hotkey_arms();
+        }
         self.show_planned(&follow);
         if self.settings_worker.is_none() && self.settings_worker_enabled {
             self.settings_worker = SettingsWorker::start().ok();
@@ -431,7 +434,8 @@ mod hotkey_arm_tests {
     #[test]
     fn a_begin_reply_landing_after_a_focus_loss_cancel_leaves_the_recorder_disarmed() {
         let mut app = SettingsApplication::new(ScriptedTransport::default());
-        // The begin is queued with its arming follow; focus is lost, so the cancel queues behind it.
+        // The begin is queued with its arming follow; a cancel (focus loss, or another control
+        // clicked) queues behind it, and submit_job disarms the begin as it queues that cancel.
         app.pending_jobs.push_back(PendingJob {
             seq: 1,
             follow: JobFollow::ArmHotkey,
