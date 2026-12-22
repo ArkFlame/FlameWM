@@ -18,6 +18,9 @@ const TORCH_INDEX: &str = "https://download.pytorch.org/whl/cpu";
 const TTS_MODEL: &str = "tts-phonon-local";
 const READY: &str = "ready";
 const LOCK: &str = "setup.lock";
+/// Held by a background run for its whole retry episode, retry delays included. The setup lock is
+/// free between attempts, so without this a second background run would start a full attempt there.
+const EPISODE_LOCK: &str = "background.lock";
 /// One line per state, written by the background setup. Shared with the assistant window.
 pub const STATUS_FILE: &str = "status";
 /// Upstream pip bootstrap, used only when `python3` has no `ensurepip`. Pinned by SHA-256.
@@ -319,15 +322,25 @@ fn step(what: &str, hint: &str, result: Result<(), AssistantError>) -> Result<()
     }
 }
 
-/// Exclusive, non-blocking `flock` on `voice/setup.lock`. The kernel releases it when the file closes,
-/// so a crashed setup never leaves the lock held.
-struct SetupLock {
+/// Exclusive, non-blocking `flock` on a lock file in the voice directory. The kernel releases it
+/// when the file closes, so a crashed process never leaves the lock held.
+pub struct SetupLock {
     /// Held only so the lock lasts until this guard drops.
     _file: File,
 }
 
 impl SetupLock {
-    fn acquire(dir: &Path) -> Result<Self, AssistantError> {
+    /// The lock each setup attempt holds (`voice/setup.lock`).
+    pub fn acquire(dir: &Path) -> Result<Self, AssistantError> {
+        Self::acquire_named(dir, LOCK)
+    }
+
+    /// The lock a background run holds for its whole retry episode (`voice/background.lock`).
+    pub fn acquire_episode(dir: &Path) -> Result<Self, AssistantError> {
+        Self::acquire_named(dir, EPISODE_LOCK)
+    }
+
+    fn acquire_named(dir: &Path, name: &str) -> Result<Self, AssistantError> {
         // O_NOFOLLOW: a symlink planted at the lock name is refused rather than locked through.
         let file = fs::OpenOptions::new()
             .create(true)
@@ -335,7 +348,7 @@ impl SetupLock {
             .truncate(false)
             .mode(0o600)
             .custom_flags(flamewm_api::safe_config::O_NOFOLLOW)
-            .open(dir.join(LOCK))?;
+            .open(dir.join(name))?;
         flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
                 AssistantError::Io(SETUP_BUSY.into())
@@ -344,6 +357,30 @@ impl SetupLock {
             }
         })?;
         Ok(Self { _file: file })
+    }
+}
+
+/// True while a setup attempt or a background run holds its lock. Between two background attempts
+/// only the episode lock is held, so `false` means no setup runs for this directory.
+#[must_use]
+pub fn setup_in_progress(dir: &Path) -> bool {
+    lock_held(dir, LOCK) || lock_held(dir, EPISODE_LOCK)
+}
+
+/// Probes a lock file without waiting. Another open description holding it means held; a missing
+/// file is never held.
+fn lock_held(dir: &Path, name: &str) -> bool {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flamewm_api::safe_config::O_NOFOLLOW)
+        .open(dir.join(name))
+    else {
+        return false;
+    };
+    // A successful probe holds the lock until `file` drops at the end of this function.
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => false,
+        Err(error) => error.kind() == io::ErrorKind::WouldBlock,
     }
 }
 

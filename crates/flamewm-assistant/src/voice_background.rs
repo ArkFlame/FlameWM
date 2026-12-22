@@ -10,12 +10,17 @@ use std::time::Duration;
 
 use flamewm_assistant_core::AssistantError;
 
-use crate::voice_setup::{SETUP_BUSY, STATUS_FILE, default_voice_dir, ready_model, setup_default};
+use crate::voice_setup::{
+    SETUP_BUSY, STATUS_FILE, SetupLock, default_voice_dir, ready_model, setup_default,
+    setup_in_progress,
+};
 
 /// Command-line flag that starts the background setup. Settings passes the same literal.
 pub const ARG: &str = "--voice-setup";
 const ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Reported when a setup stops without leaving the voice ready, such as a killed background run.
+const STOPPED: &str = "voice setup stopped before the voice was ready";
 
 /// Starts `flamewm-assistant --voice-setup` from this binary and does not wait for it. The child
 /// exits when the setup ends, so no thread stays behind.
@@ -32,9 +37,17 @@ pub fn spawn_detached() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the setup with the real runners. Returns at once when voice is already set up.
+/// Runs the setup with the real runners. Returns at once when voice is already set up, or when
+/// another background run holds the episode lock.
 pub fn run() -> Result<(), String> {
     let dir = default_voice_dir().ok_or("no data directory is available for voice files")?;
+    fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    // Held until this function returns, retry delays included, so a second run exits here at once.
+    let _episode = match SetupLock::acquire_episode(&dir) {
+        Ok(lock) => lock,
+        Err(AssistantError::Io(message)) if message == SETUP_BUSY => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
     run_with(&dir, RETRY_DELAY, setup_default)
 }
 
@@ -100,21 +113,23 @@ pub fn read_status(dir: &Path) -> String {
     text.trim().to_owned()
 }
 
-/// True when speech is on and the voice is not ready, so the assistant should start the background
-/// setup. A busy lock or a finished setup makes that process exit at once, so a repeat is harmless.
+/// True when speech is on, the voice is not ready, and no setup is running, so the assistant should
+/// start the background setup. A setup in its retry delay holds the episode lock, so reopening the
+/// assistant during that delay starts nothing.
 #[must_use]
 pub fn startup_setup_needed(speech_on: bool, dir: &Path) -> bool {
-    speech_on && ready_model(dir).is_none()
+    speech_on && ready_model(dir).is_none() && !setup_in_progress(dir)
 }
 
 /// Waits for a setup that another process runs. Reports each new `NN% label` status line, returns
-/// the model once ready, and fails on the final failed attempt or after `timeout`. `sleep` is
-/// injected so tests run without waiting.
+/// the model once ready, and fails on the final failed attempt, once `alive` reports that no setup
+/// runs any more, or after `timeout`. `sleep` and `alive` are injected so tests need not wait.
 pub fn await_ready(
     dir: &Path,
     poll: Duration,
     timeout: Duration,
     sleep: &mut dyn FnMut(Duration),
+    alive: &mut dyn FnMut() -> bool,
     progress: &mut dyn FnMut(u8, &str),
 ) -> Result<PathBuf, AssistantError> {
     let mut waited = Duration::ZERO;
@@ -135,6 +150,16 @@ pub fn await_ready(
         }
         if status.starts_with("failed") && !status.contains("retrying") {
             return Err(AssistantError::Io(status));
+        }
+        if !alive() {
+            // The setup writes its ready marker before it lets go of the lock, so check once more.
+            return match ready_model(dir) {
+                Some(model) => {
+                    progress(100, "Voice ready");
+                    Ok(model)
+                }
+                None => Err(AssistantError::Io(STOPPED.into())),
+            };
         }
         if waited >= timeout {
             return Err(AssistantError::Io(
@@ -283,6 +308,7 @@ mod tests {
                     write_ready(&dir);
                 }
             },
+            &mut || true,
             &mut |percent, label| seen.push((percent, label.to_owned())),
         );
         assert_eq!(result, Ok(dir.join("models").join("tts-phonon-local")));
@@ -315,6 +341,7 @@ mod tests {
                     .unwrap();
                 }
             },
+            &mut || true,
             &mut |_, _| {},
         );
         let error = result.expect_err("final failure must surface");
@@ -333,10 +360,44 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(6),
             &mut |d| waited += d,
+            &mut || true,
             &mut |_, _| {},
         );
         assert!(result.is_err());
         assert_eq!(waited, Duration::from_secs(6));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn await_ready_stops_at_once_when_no_setup_is_left_running() {
+        let dir = scratch("await-dead");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(dir.join(STATUS_FILE), "40% Installing the speech runtimes\n").unwrap();
+        let mut waited = Duration::ZERO;
+        let result = await_ready(
+            &dir,
+            Duration::from_secs(2),
+            Duration::from_secs(90 * 60),
+            &mut |d| waited += d,
+            &mut || false,
+            &mut |_, _| {},
+        );
+        assert_eq!(result, Err(AssistantError::Io(STOPPED.into())));
+        assert_eq!(waited, Duration::ZERO, "a dead setup is reported without waiting");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_background_run_in_its_retry_delay_is_not_started_again() {
+        let dir = scratch("episode");
+        fs::create_dir_all(&dir).expect("dir");
+        let episode = SetupLock::acquire_episode(&dir).expect("episode lock");
+        assert!(!startup_setup_needed(true, &dir), "the held episode lock blocks a second start");
+        drop(episode);
+        assert!(
+            startup_setup_needed(true, &dir),
+            "a finished run lets the next start proceed"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
