@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
-use flamewm_api::{DesktopAppId, FlameResult};
+use flamewm_api::{DesktopAppId, FlameError, FlameResult};
 
 use super::{ApplicationCatalog, spawn_with_startup};
 
@@ -356,12 +356,11 @@ impl DirectorySpawner for SystemSpawner {
     }
 
     fn launch_desktop(&mut self, id: &str, directory: &Path) -> FlameResult<()> {
+        let folder = desktop_folder_arg(directory)?;
         let catalog = ApplicationCatalog::discover_file_handlers()?;
         let app = DesktopAppId::new(id);
         let mut options = ApplicationLaunchOptions::default();
-        options
-            .extra_args
-            .push(directory.to_string_lossy().into_owned());
+        options.extra_args.push(folder);
         // Same in-flight owner as the other launch paths, keyed by the folder being opened:
         // a repeat open of this folder for an app already launching is coalesced, while a
         // different folder is an independent user action.
@@ -369,6 +368,18 @@ impl DirectorySpawner for SystemSpawner {
             .launch_coalesced_target(&app, directory, || catalog.launch(&app, &options))
             .unwrap_or(Ok(()))
     }
+}
+
+/// The folder as the desktop launcher's `String` argument. `ApplicationLaunchOptions` carries
+/// `String`s, so a name that is not UTF-8 cannot be passed byte-exact; a lossy copy would make the
+/// app open a different (non-existent) folder. Such a folder is refused with a clear error instead.
+fn desktop_folder_arg(directory: &Path) -> FlameResult<String> {
+    directory.to_str().map(str::to_owned).ok_or_else(|| {
+        FlameError::invalid(format!(
+            "folder name is not UTF-8, so a desktop app cannot open it: {}",
+            directory.display()
+        ))
+    })
 }
 
 /// Open a folder through `FlameWM`'s own handler resolution. Never calls kde-open/xdg-open.
@@ -551,5 +562,21 @@ mod tests {
                 PathBuf::from("/usr/share/applications/mimeapps.list"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_folder_arg_passes_utf8_and_refuses_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            desktop_folder_arg(Path::new("/home/u/New Folder")).unwrap(),
+            "/home/u/New Folder"
+        );
+        // A lossy copy would be "/home/u/\u{FFFD}", a folder that does not exist.
+        let raw = Path::new(OsStr::from_bytes(b"/home/u/\xff"));
+        let error = desktop_folder_arg(raw).expect_err("non-UTF-8 folder is refused");
+        assert!(error.to_string().contains("not UTF-8"), "{error}");
     }
 }
