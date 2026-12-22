@@ -4996,9 +4996,11 @@ mod tests {
             (crate::model::Rect::new(-1280, 100, 1280, 720), 1.25, 3225, -100, 150),
         ] {
             let start = super::render::physical_point(1300, 20, scale);
+            // Smithay keeps the geometry it is given: the element's physical size is the scaled one.
+            let size = super::render::physical_point(width, 50, scale);
             let element = SolidColorRenderElement::new(
                 Id::new(),
-                Rectangle::new(start, (width, 50).into()),
+                Rectangle::new(start, (size.x, size.y).into()),
                 smithay::backend::renderer::utils::CommitCounter::from(0usize),
                 [1.0, 1.0, 1.0, 1.0],
                 Kind::Unspecified,
