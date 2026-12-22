@@ -27,8 +27,11 @@ pub const OPEN_ACTION: &str = "notification.center.open";
 /// only observed, never consumed, so it still reaches the window beneath.
 pub const OUTSIDE_RELEASE_ACTION: &str = "surface.outside.release";
 
-/// Window in which the opener release that follows an outside-press close is the same click.
-pub const CLOSE_LATCH_TTL: Duration = Duration::from_millis(300);
+/// Window in which the opener release that follows an outside-press close is the same click. The
+/// window is stamped at the press (the outside release is observed on the raw press), so it must
+/// outlast a deliberate hold of the bell: a 300 ms hold otherwise reopened the centre it just closed.
+/// Still short enough that a later, separate bell click is not swallowed.
+pub const CLOSE_LATCH_TTL: Duration = Duration::from_secs(1);
 
 /// True when a secondary-button release on a notification card dismisses it instead of invoking
 /// the body action. Primary and other buttons keep their existing behaviour.
@@ -788,6 +791,10 @@ mod tests {
         ));
         assert_eq!(latch, None, "the latch is single-use");
         assert!(!latch_consumes_open(&mut latch, now));
+
+        // A deliberate hold of the bell: the release lands well after the press that closed it.
+        let mut held = Some(now);
+        assert!(latch_consumes_open(&mut held, now + Duration::from_millis(600)));
 
         let mut stale = Some(now);
         assert!(!latch_consumes_open(
