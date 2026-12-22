@@ -39,4 +39,23 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --all-targets
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # tests/pulse_stress.rs and the PulseAdapter integration need a live PulseAudio-protocol
+      # server; runners have none. Start a headless PulseAudio with a null sink so the real
+      # adapter connects over the Pulse protocol. Nothing is skipped or stubbed.
+      # -n skips the desktop default.pa, so only the listed modules load.
+      - name: Start headless PulseAudio with a null sink
+        env:
+          XDG_RUNTIME_DIR: /tmp/flamewm-xdg-runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          pulseaudio --daemonize=yes --exit-idle-time=-1 --fail=true -n \
+            -L "module-native-protocol-unix" \
+            -L "module-null-sink sink_name=ci_null sink_properties=device.description=CI_Null"
+          pactl set-default-sink ci_null
+          test "$(pactl get-default-sink)" = ci_null
+          pactl info
       - run: cargo test --workspace --all-features --all-targets
+        env:
+          XDG_RUNTIME_DIR: /tmp/flamewm-xdg-runtime
