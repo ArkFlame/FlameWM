@@ -1986,6 +1986,10 @@ pub struct Drm {
     rebuild_attempted_epoch: Option<u64>,
     /// The bounded retry timer, kept so an error can cancel it without waiting for it to fire.
     retry_token: Option<RegistrationToken>,
+    /// The pending kept-fd resume retry timer (`events::arm_kept_fd_retry`). Tracked so a pause, a DRM
+    /// error or a successful resume cancels it, and a newer activation supersedes it instead of
+    /// running a second chain with its own budget.
+    kept_fd_token: Option<RegistrationToken>,
     /// Render, vblank and device work are no-ops while the session is not ours.
     paused: bool,
     /// Why the render gate was last logged as closed, so each transition is reported once.
@@ -2591,6 +2595,9 @@ impl Drm {
         if let Some(token) = self.retry_token.take() {
             self.handle.remove(token);
         }
+        if let Some(token) = self.kept_fd_token.take() {
+            self.handle.remove(token);
+        }
         self.retry_scheduled = false;
         RETRY_IDLE_FALLBACK_USED.set(false);
     }
@@ -2686,6 +2693,11 @@ impl Drm {
         // Queued imports are failed at the paint gate, which owns `State`; quiesce has no State.
         // Remove the timer too: clearing the flag alone lets a pre-pause retry fire after resume.
         if let Some(token) = self.retry_token.take() {
+            self.handle.remove(token);
+        }
+        // A kept-fd resume retry must not run against a seat that was just paused: it would take master
+        // back on a device logind has revoked. The next activation arms a fresh chain.
+        if let Some(token) = self.kept_fd_token.take() {
             self.handle.remove(token);
         }
         self.retry_scheduled = false;

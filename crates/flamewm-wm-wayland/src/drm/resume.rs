@@ -57,6 +57,11 @@ pub(super) fn kept_fd_resume(
         d.handle.remove(token);
     }
     d.retry_scheduled = false;
+    // A pending kept-fd retry is superseded by this resume: left armed, it would run a second attempt
+    // against the device that is now live.
+    if let Some(token) = d.kept_fd_token.take() {
+        d.handle.remove(token);
+    }
     // The session was taken away, so any flip that was in flight is gone and the deadline it
     // consumed says nothing about this one: a resumed startup that never presents gets a fresh,
     // equally bounded one.
@@ -209,6 +214,9 @@ fn rebuild_attempt(
         handle.remove(pending);
     }
     d.retry_scheduled = false;
+    if let Some(pending) = d.kept_fd_token.take() {
+        handle.remove(pending);
+    }
     d.resume_input();
     // Power writes are allowed again: one redraw drains any DPMS wake queued while the seat was away.
     state.request_redraw();

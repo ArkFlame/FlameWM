@@ -224,6 +224,7 @@ pub(super) fn init_backend(
         error_quiesced: false,
         rebuild_attempted_epoch: None,
         retry_token: None,
+        kept_fd_token: None,
         paused: false,
         gate: None,
         retry_scheduled: false,

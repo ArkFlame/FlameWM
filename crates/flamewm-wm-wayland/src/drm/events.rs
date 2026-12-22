@@ -448,11 +448,15 @@ pub(super) fn kept_fd_retry_delay(failed: u32) -> Option<Duration> {
 
 /// Re-arms the notifier on the held fd and schedules the next kept-fd attempt after `failed` failed ones.
 /// Nothing is scheduled once the budget is spent: the device stays paused and a loud line says so.
+/// A chain that is already pending is superseded: its timer is removed, so at most one chain runs.
 fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     let handle = {
         let mut d = drm.borrow_mut();
         if let Err(error) = d.rearm_drm_notifier(drm) {
             eprintln!("flamewm-wayland: drm notifier re-arm after failed resume failed: {error}");
+        }
+        if let Some(token) = d.kept_fd_token.take() {
+            d.handle.remove(token);
         }
         d.handle.clone()
     };
@@ -469,11 +473,14 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
         on_kept_fd_retry(state, &again, failed);
         TimeoutAction::Drop
     }) {
-        Ok(_) => eprintln!(
-            "flamewm-wayland: session resume retry in {}ms detail=kept-fd attempt={}",
-            delay.as_millis(),
-            failed + 1
-        ),
+        Ok(token) => {
+            drm.borrow_mut().kept_fd_token = Some(token);
+            eprintln!(
+                "flamewm-wayland: session resume retry in {}ms detail=kept-fd attempt={}",
+                delay.as_millis(),
+                failed + 1
+            );
+        }
         Err(error) => {
             eprintln!("flamewm-wayland: session resume retry could not be armed: {error}");
         }
@@ -487,6 +494,8 @@ fn on_kept_fd_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, failed: u32) {
     let attempt = failed + 1;
     let resumed = {
         let mut d = drm.borrow_mut();
+        // This timer has fired and drops itself; its token is no longer live.
+        d.kept_fd_token = None;
         if !d.paused {
             return;
         }
