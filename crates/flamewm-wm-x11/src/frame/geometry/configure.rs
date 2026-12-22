@@ -235,7 +235,10 @@ pub fn plan_initial_map_near_pointer(
             near_pointer_axis(frame.y, pointer.y, frame.h, wa.y, wa.h),
         )
     } else {
-        (centre_axis(frame.w, wa.x, wa.w), centre_axis(frame.h, wa.y, wa.h))
+        (
+            centre_axis(frame.w, wa.x, wa.w),
+            centre_axis(frame.h, wa.y, wa.h),
+        )
     };
     GeometryPlan::of(&localized, RootRect::new(x, y, frame.w, frame.h))
 }

@@ -661,8 +661,8 @@ pub struct Moved {
     pub warning: Option<String>,
 }
 
-/// Test seams, per thread: `FORCE_CROSS_DEVICE` takes the copy-then-remove path on one filesystem,
-/// `FAIL_REMOVE` makes every entry removal fail. Absent from release builds.
+// Test seams, per thread: `FORCE_CROSS_DEVICE` takes the copy-then-remove path on one filesystem,
+// `FAIL_REMOVE` makes every entry removal fail. Absent from release builds.
 #[cfg(test)]
 thread_local! {
     static FORCE_CROSS_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
