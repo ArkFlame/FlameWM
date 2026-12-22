@@ -10,7 +10,7 @@ use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::settings::{
     SettingValue, SettingsChange, SettingsSnapshot, SettingsTransaction, setting_bool,
 };
-use flamewm_api::shortcuts::{KeyBinding, ShortcutSnapshot};
+use flamewm_api::shortcuts::ShortcutSnapshot;
 use flamewm_api::system::{SystemAction, SystemSnapshot};
 use flamewm_api::wm_features::{FullscreenMonitorSpan, InteractiveMoveResize};
 use flamewm_api::workspace::WorkspaceSnapshot;
