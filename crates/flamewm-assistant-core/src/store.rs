@@ -660,7 +660,7 @@ mod tests {
                 })
                 .unwrap();
             store.clear().unwrap();
-            assert!(store.is_empty());
+            assert_eq!(store.len(), 0);
             assert_eq!(store.session().model, None);
             let seq = store
                 .append(Role::User, "fresh", None, None, MsgState::Complete)

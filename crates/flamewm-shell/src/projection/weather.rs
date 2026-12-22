@@ -573,12 +573,12 @@ mod panel_tray_tests {
             on.foreground_variables["tray-weather-showers"],
             "--weather-rain"
         );
-        assert!(on.foregrounds.is_empty());
+        assert_eq!(on.foregrounds.len(), 0);
 
         let mut off = flamewm_ui_x11::test_support::RecordingUiDoc::default();
         project_weather_tray(&mut off, &rain, TemperatureUnit::Celsius, true, false).unwrap();
-        assert!(off.foreground_variables.is_empty());
-        assert!(off.foregrounds.is_empty());
+        assert_eq!(off.foreground_variables.len(), 0);
+        assert_eq!(off.foregrounds.len(), 0);
 
         let mut unknown = flamewm_ui_x11::test_support::RecordingUiDoc::default();
         project_weather_tray(
@@ -589,7 +589,7 @@ mod panel_tray_tests {
             true,
         )
         .unwrap();
-        assert!(unknown.foregrounds.is_empty());
+        assert_eq!(unknown.foregrounds.len(), 0);
     }
 
     // REGRESSION: the condition glyph stays centred on the taskbar entry; the temperature pill

@@ -1076,8 +1076,8 @@ mod tests {
         let (_res_tx, res_rx) = sync_channel::<IconResult>(4);
         let mut loader = loader_with_channels(tx, res_rx);
         loader.request(IconTarget::TaskSlot(3), "gone", 24, 24);
-        assert!(loader.pending.is_empty());
-        assert!(loader.retry.is_empty());
+        assert_eq!(loader.pending.len(), 0);
+        assert_eq!(loader.retry.len(), 0);
     }
 
     #[test]
@@ -1098,7 +1098,7 @@ mod tests {
             })
             .expect("queue result");
         assert_eq!(loader.drain_ready().len(), 1);
-        assert!(loader.pending.is_empty());
+        assert_eq!(loader.pending.len(), 0);
     }
 
     #[test]
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(loader.pending.len(), 1);
         assert!(rx.try_recv().is_ok());
         let _ = loader.drain_ready();
-        assert!(loader.retry.is_empty());
+        assert_eq!(loader.retry.len(), 0);
         let WorkerMsg::Icon(reissued) = rx.try_recv().expect("retried request queued") else {
             panic!("expected icon request");
         };
@@ -1143,8 +1143,8 @@ mod tests {
         loader.bump_generation();
         assert!(rx.try_recv().is_ok());
         let _ = loader.drain_ready();
-        assert!(loader.retry.is_empty());
-        assert!(loader.pending.is_empty());
+        assert_eq!(loader.retry.len(), 0);
+        assert_eq!(loader.pending.len(), 0);
     }
 
     #[test]
@@ -1225,7 +1225,7 @@ mod tests {
                 raster: None,
             })
             .expect("queue stale");
-        assert!(loader.drain_ready().is_empty());
+        assert_eq!(loader.drain_ready().len(), 0);
         assert_eq!(loader.stale_drops, 1);
 
         res_tx

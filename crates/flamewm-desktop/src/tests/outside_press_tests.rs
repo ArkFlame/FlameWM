@@ -88,7 +88,7 @@ fn inside_press_leaves_menus_and_pending_delete_untouched() {
         "press inside the wheel must preserve its action target"
     );
     assert!(pending.is_some());
-    assert!(doc.visible.is_empty());
+    assert_eq!(doc.visible.len(), 0);
 }
 
 #[test]
@@ -108,5 +108,5 @@ fn press_while_closed_is_a_noop() {
     .expect("closed");
     assert!(menu.is_none());
     assert!(pending.is_some());
-    assert!(doc.visible.is_empty());
+    assert_eq!(doc.visible.len(), 0);
 }

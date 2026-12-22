@@ -688,7 +688,7 @@ fn dnd_records_but_does_not_toast_until_critical() {
         inbox.notify("chat", "quiet", 1),
         MessageDisposition::Reply(_)
     ));
-    assert!(inbox.notifications.is_empty());
+    assert_eq!(inbox.notifications.len(), 0);
     assert_eq!(inbox.updates.len(), 0);
     assert_eq!(inbox.history.len(), 1);
 
@@ -705,7 +705,7 @@ fn muted_app_is_recorded_without_toast_even_when_critical() {
     let mut inbox = Inbox::new(history);
 
     inbox.notify("spam", "urgent", 2);
-    assert!(inbox.notifications.is_empty());
+    assert_eq!(inbox.notifications.len(), 0);
     assert_eq!(inbox.history.len(), 1);
     assert!(inbox.history.groups()[0].muted);
 }

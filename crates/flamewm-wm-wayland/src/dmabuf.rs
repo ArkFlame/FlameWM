@@ -1772,7 +1772,7 @@ mod tests {
             state.snapshot.as_ref().unwrap()
         ));
         run(&mut state, out, false, 528, 1536);
-        assert!(state.output_slots.is_empty());
+        assert_eq!(state.output_slots.len(), 0);
         assert!(Arc::ptr_eq(
             &state.snapshot_for(Some("DP-1")).unwrap(),
             state.snapshot.as_ref().unwrap()
@@ -1844,7 +1844,7 @@ mod tests {
         lock_import_state().cache_for(0x0100_0080);
         invalidate_cache();
         let state = lock_import_state();
-        assert!(state.caches.is_empty());
+        assert_eq!(state.caches.len(), 0);
         assert_ne!(state.epoch, before);
     }
 

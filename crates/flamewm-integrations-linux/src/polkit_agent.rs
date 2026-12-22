@@ -1060,7 +1060,7 @@ mod tests {
             MessageDisposition::Reply(_)
         ));
         assert_eq!(prompt.dismissed, vec!["c2".to_owned()]);
-        assert!(sessions.is_empty());
+        assert_eq!(sessions.len(), 0);
         let outbox = sessions.take_outbox();
         assert_eq!(outbox.len(), 1, "cancel must complete the pending begin");
         assert_eq!(outbox[0].msg_type(), MessageType::Error);
@@ -1068,7 +1068,7 @@ mod tests {
         // Second cancel for the same cookie is a harmless no-op.
         assert!(!sessions.cancel(&mut prompt, "c2"));
         assert_eq!(prompt.dismissed.len(), 1);
-        assert!(sessions.take_outbox().is_empty());
+        assert_eq!(sessions.take_outbox().len(), 0);
     }
 
     #[test]
@@ -1080,7 +1080,7 @@ mod tests {
             handle_agent_call(&mut sessions, &mut prompt, &begin),
             MessageDisposition::Handled
         ));
-        assert!(sessions.take_outbox().is_empty());
+        assert_eq!(sessions.take_outbox().len(), 0);
         assert!(sessions.finish("s", AuthOutcome::Success).is_some());
         let outbox = sessions.take_outbox();
         assert_eq!(outbox.len(), 1);
@@ -1116,7 +1116,7 @@ mod tests {
             .expect("begin");
         let later = Instant::now() + PROMPT_TIMEOUT + Duration::from_secs(1);
         assert_eq!(sessions.expire(&mut prompt, later, PROMPT_TIMEOUT), 1);
-        assert!(sessions.is_empty());
+        assert_eq!(sessions.len(), 0);
         assert_eq!(prompt.dismissed, vec!["t".to_owned()]);
         assert_eq!(sessions.take_outbox()[0].msg_type(), MessageType::Error);
         assert_eq!(sessions.expire(&mut prompt, later, PROMPT_TIMEOUT), 0);
@@ -1189,7 +1189,7 @@ mod tests {
             _ => panic!("expected an error reply"),
         }
         assert_eq!(sessions.len(), MAX_PENDING_REQUESTS);
-        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
     }
 
     #[test]
@@ -1204,7 +1204,7 @@ mod tests {
             )
             .expect("begin");
         assert!(sessions.cancel(&mut queue, "c"));
-        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
     }
 
     #[test]

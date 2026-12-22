@@ -141,7 +141,7 @@ mod tests {
         };
         let result = reload_then_redefine(&mut session, 0x10, CursorKind::Pointer, "Missing", None);
         assert_eq!(result, Err("reload Missing failed".to_owned()));
-        assert!(session.defines.is_empty());
+        assert_eq!(session.defines.len(), 0);
     }
 
     #[test]

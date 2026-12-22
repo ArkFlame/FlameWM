@@ -992,7 +992,7 @@ mod ops_tests {
         );
         assert!(report.cancelled);
         assert_eq!((report.completed, report.failed), (0, 0));
-        assert!(fake.uploads.borrow().is_empty());
+        assert_eq!(fake.uploads.borrow().len(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 

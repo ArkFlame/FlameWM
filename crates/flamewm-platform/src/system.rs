@@ -1033,7 +1033,7 @@ mod media_key_tests {
         service
             .media_audio_key(MediaAudioKey::VolumeDown, MAX_VOLUME_PERCENT)
             .expect("no-op is ok");
-        assert!(seen.borrow().is_empty());
+        assert_eq!(seen.borrow().len(), 0);
     }
 
     #[test]
@@ -1078,7 +1078,7 @@ mod media_key_tests {
             ErrorCode::Unavailable
         );
         assert!(mute.is_err());
-        assert!(seen.borrow().is_empty());
+        assert_eq!(seen.borrow().len(), 0);
     }
 }
 
@@ -1246,7 +1246,7 @@ mod tests {
                 .perform_action(SystemAction::SetPowerProfile(PowerProfile::Balanced), stale)
                 .is_err()
         );
-        assert!(seen.borrow().is_empty());
+        assert_eq!(seen.borrow().len(), 0);
 
         let _ = service.update_power_profiles(PowerProfilesSnapshot {
             available: true,
@@ -1313,7 +1313,7 @@ mod tests {
         });
         let stale = service.snapshot().revision.wrapping_add(7);
         assert!(service.perform_action(action.clone(), stale).is_err());
-        assert!(seen.borrow().is_empty());
+        assert_eq!(seen.borrow().len(), 0);
         let current = service.snapshot().revision;
         service
             .perform_action(action.clone(), current)
@@ -1430,7 +1430,7 @@ mod tests {
             .media_brightness_key(MediaBrightnessKey::Down)
             .expect_err("no backlight");
         assert_eq!(error.code, ErrorCode::Unavailable);
-        assert!(seen.borrow().is_empty());
+        assert_eq!(seen.borrow().len(), 0);
     }
 
     #[test]

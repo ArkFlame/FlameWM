@@ -110,7 +110,7 @@ fn selecting_a_theme_writes_its_stable_id_and_closes_the_picker() {
         app.execute(SettingsAction::ThemePickerSelect(PickerKind::Icon, 0))
             .is_err()
     );
-    assert!(requests.borrow().is_empty());
+    assert_eq!(requests.borrow().len(), 0);
 
     app.execute(SettingsAction::ThemePickerOpen(PickerKind::Icon))
         .expect("open");

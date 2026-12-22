@@ -805,7 +805,7 @@ mod tests {
     fn walk_with_zero_entry_limit_returns_no_entries() {
         let root = std::env::temp_dir();
         let index = walk(&[root], 0, 1, Duration::from_secs(5));
-        assert!(index.is_empty());
+        assert_eq!(index.len(), 0);
     }
 
     #[test]

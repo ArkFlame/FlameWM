@@ -357,7 +357,7 @@ fn cache_is_bounded_lru_and_caches_failures() {
     assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Failed));
     // A failure lives in its own map, never among the thumbnails.
     assert_eq!(cache.failures.len(), 1);
-    assert!(cache.entries.is_empty());
+    assert_eq!(cache.entries.len(), 0);
     // Filling the thumbnail cache past `CACHE_CAPACITY` evicts the least recently used thumbnail.
     // The failure is not a thumbnail, so the pressure never pushes it out.
     for i in 0..CACHE_CAPACITY {

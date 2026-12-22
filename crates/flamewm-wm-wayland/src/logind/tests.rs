@@ -895,7 +895,7 @@ pub(super) fn prepare_for_sleep_is_queued_apart_from_device_events() {
         vec![SleepEvent::Prepare, SleepEvent::Resumed]
     );
     assert_eq!(session.take_sleep_events(), [] as [SleepEvent; 0]);
-    assert!(session.take_events().is_empty());
+    assert_eq!(session.take_events().len(), 0);
     assert!(session.is_active_flag());
     assert_eq!(fake.pause_acks(), [] as [(u32, u32); 0]);
 

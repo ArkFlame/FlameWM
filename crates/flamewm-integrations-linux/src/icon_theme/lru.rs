@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(cache.get(&"a"), None);
 
         cache.clear();
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
         assert_eq!(cache.get(&"b"), None);
     }
 

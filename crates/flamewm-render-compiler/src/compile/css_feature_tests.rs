@@ -53,7 +53,7 @@ fn calc_rejects_wrong_units_and_mixed_units_per_property() {
 fn calc_in_declarations_compiles_and_bad_calc_fails_the_compile() {
     let source = "<body><style>:root { --gap: 3px; } #a { padding: calc(var(--gap) * 2); width: calc(100% / 2); gap: calc((4px + 2px) / 2); }</style><div id=\"a\"></div></body>";
     let output = compile_str(source, "", CompileOptions::default()).unwrap();
-    assert!(output.warnings.is_empty());
+    assert_eq!(output.warnings.len(), 0);
     let style = style_of_id(&output, "a");
     assert_eq!(style.padding.top, 6.0, "var() inside calc()");
     assert_eq!(style.width, Length::Percent(0.5));

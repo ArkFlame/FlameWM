@@ -367,7 +367,7 @@ mod tests {
     fn short_or_empty_snapshot_returns_no_words_instead_of_panicking() {
         assert!(blurred_argb_words(4, 4, vec![0u8; 10], 100, 100).is_empty());
         assert!(blurred_argb_words_borrowed(4, 4, &[0u8; 10], 100, 100).is_empty());
-        assert!(blurred_argb_words(0, 4, Vec::new(), 100, 100).is_empty());
+        assert_eq!(blurred_argb_words(0, 4, Vec::new(), 100, 100).len(), 0);
         assert!(!snapshot_fits(u32::MAX, u32::MAX, 16));
         assert_eq!(blurred_argb_words(2, 2, vec![9u8; 16], 100, 0).len(), 4);
     }

@@ -355,7 +355,7 @@ mod tests {
     fn oversize_pixmap_is_not_retained() {
         let mut cache = IconCache::with_budget(4);
         assert_eq!(cache.insert(pixmap(1, 1, 9)), None);
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
         assert_eq!(cache.memory_estimate_bytes(), 0);
     }
 
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(cache.memory_estimate_bytes(), 0);
         let _ = cache.insert(pixmap(1, 1, 4));
         cache.clear();
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
         assert_eq!(cache.memory_estimate_bytes(), 0);
     }
 }

@@ -920,7 +920,7 @@ mod tests {
         };
         let error = write_all_nonblocking(&mut socket, b"line\n", |_| true).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(socket.taken.is_empty());
+        assert_eq!(socket.taken.len(), 0);
     }
 
     #[test]

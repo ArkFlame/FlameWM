@@ -564,7 +564,7 @@ fn graph_image_is_rebuilt_only_when_its_inputs_change() {
     // Unchanged samples and size: no image is rebuilt or uploaded.
     doc.images.clear();
     sync_history(&mut doc, &mut graph, &samples, accent, 0, &widget).expect("same");
-    assert!(doc.images.is_empty());
+    assert_eq!(doc.images.len(), 0);
     // A new sample scrolls the graph, so the image is uploaded again.
     samples.cpu_history.push_back(40);
     sync_history(&mut doc, &mut graph, &samples, accent, 0, &widget).expect("changed");

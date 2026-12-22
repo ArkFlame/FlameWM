@@ -2597,7 +2597,7 @@ mod surface_window_cache_tests {
         assert_eq!(cache.get(&8, 1, 2), Hit(None));
         cache.clear();
         assert_eq!(cache.get(&8, 1, 2), Miss);
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]

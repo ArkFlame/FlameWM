@@ -246,7 +246,7 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
-        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
     }
 
     #[test]

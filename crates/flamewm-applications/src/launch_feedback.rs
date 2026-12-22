@@ -491,7 +491,7 @@ mod tests {
         for i in 0..210 {
             let _ = partial.push(7, i == 0, [b'x'; 20]);
         }
-        assert!(partial.messages.is_empty());
+        assert_eq!(partial.messages.len(), 0);
         assert!(parse_message("change: ID=a").is_some());
     }
     #[test]

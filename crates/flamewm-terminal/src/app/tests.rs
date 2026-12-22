@@ -342,7 +342,7 @@ fn the_last_leaf_takes_the_tab_with_it() {
         app.session_event(SessionEvent::Exited { id: first }),
         "the last tab closing ends the window"
     );
-    assert!(app.tabs.is_empty());
+    assert_eq!(app.tabs.len(), 0);
 }
 
 #[test]
@@ -624,7 +624,7 @@ fn closing_a_tab_reaps_every_leaf() {
         .collect();
     assert_eq!(pids.len(), 3);
     app.close_tab(0);
-    assert!(app.tabs.is_empty());
+    assert_eq!(app.tabs.len(), 0);
     // Teardown runs on a detached hangup thread (`PtyProcess::retire`), so the reap lands
     // asynchronously. Wait for each child to leave /proc within a bounded deadline instead of
     // sampling once, which flaked under a loaded test run.
@@ -663,7 +663,7 @@ fn closing_a_pane_leaves_the_other_pane_and_its_tab() {
     assert!(app.pane(second).is_none());
     // The last pane closes the tab.
     app.close_pane();
-    assert!(app.tabs.is_empty());
+    assert_eq!(app.tabs.len(), 0);
     assert!(app.pane(first).is_none());
 }
 

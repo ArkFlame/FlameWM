@@ -1776,7 +1776,7 @@ mod tests {
         let mut journal = Journal::default();
         journal.push_redo(vec![Undo::Created { path: PathBuf::from("/redo") }]);
         journal.record(std::iter::empty());
-        assert!(journal.is_empty());
+        assert_eq!(journal.len(), 0);
         assert!(journal.take_redo().is_some(), "an empty operation keeps the redo history");
     }
 

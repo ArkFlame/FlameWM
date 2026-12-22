@@ -772,7 +772,7 @@ mod tests {
     fn enter_with_type_list_flag_defers_to_property() {
         let decoded = decode_enter([7, (5 << 24) | 1, 0, 0, 0]);
         assert!(decoded.more_types);
-        assert!(decoded.types.is_empty());
+        assert_eq!(decoded.types.len(), 0);
     }
 
     #[test]
@@ -854,7 +854,7 @@ mod tests {
 
         target.enter(&enter(7, 5, [URI as i64, 0, 0]), Some(URI));
         assert_eq!(target.position(8, 1, 1), (Vec::new(), Vec::new()));
-        assert!(target.leave(8).is_empty());
+        assert_eq!(target.leave(8).len(), 0);
         assert_eq!(target.leave(7), vec![DropEvent::Leave]);
         assert_eq!(target.position(7, 1, 1), (Vec::new(), Vec::new()));
     }
@@ -917,7 +917,7 @@ mod tests {
             target.position(7, 1, 1);
             target.drop_requested(7, 5);
             let (events, replies) = target.selection(data);
-            assert!(events.is_empty());
+            assert_eq!(events.len(), 0);
             assert_eq!(
                 replies,
                 vec![Reply::Finished {
@@ -960,8 +960,8 @@ mod tests {
 
     #[test]
     fn uri_list_parse_rejects_bad_escape_without_panicking() {
-        assert!(parse_uri_list(b"file:///bad%zz\r\n").is_empty());
-        assert!(parse_uri_list(b"file:///trunc%2\r\n").is_empty());
+        assert_eq!(parse_uri_list(b"file:///bad%zz\r\n").len(), 0);
+        assert_eq!(parse_uri_list(b"file:///trunc%2\r\n").len(), 0);
     }
 }
 
@@ -1090,7 +1090,7 @@ mod ark_and_guard_tests {
             vec![Reply::Convert { format: 2, time: 9 }]
         );
         let (events, replies) = target.selection_bytes(Some(b"org.kde.ark-42\n".to_vec()));
-        assert!(events.is_empty());
+        assert_eq!(events.len(), 0);
         assert_eq!(replies, vec![Reply::Convert { format: 3, time: 9 }]);
         let (events, replies) = target.selection_bytes(Some(b"/DndExtract".to_vec()));
         assert_eq!(
@@ -1165,7 +1165,7 @@ mod ark_and_guard_tests {
         );
         target.drop_requested(7, 1);
         let (events, replies) = target.selection_bytes(Some(b"../evil".to_vec()));
-        assert!(events.is_empty());
+        assert_eq!(events.len(), 0);
         assert_eq!(
             replies,
             vec![Reply::Finished {

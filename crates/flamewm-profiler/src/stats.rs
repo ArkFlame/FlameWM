@@ -119,8 +119,8 @@ mod tests {
         span::fake_complete("t_wd", 7, 7);
         crate::CounterPoint::new("t_wd_c").increment();
         assert!(!span_aggs_reset().is_empty());
-        assert!(span_aggs_reset().is_empty());
+        assert_eq!(span_aggs_reset().len(), 0);
         assert_eq!(counter_aggs_reset(), vec![("t_wd_c", 1)]);
-        assert!(counter_aggs_reset().is_empty());
+        assert_eq!(counter_aggs_reset().len(), 0);
     }
 }

@@ -307,7 +307,7 @@ mod tests {
             pool.ensure(&key("a")),
             Err(Error::ConnectionLost(_))
         ));
-        assert!(pool.is_empty());
+        assert_eq!(pool.len(), 0);
         pool.ensure(&key("a")).unwrap();
         assert_eq!(pool.len(), 1);
     }

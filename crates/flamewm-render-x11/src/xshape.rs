@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn small_radius_degrades_to_full_rect_rows() {
         assert_eq!(rounded_mask_spans(4, 2, 0), vec![(0, 0, 4), (1, 0, 4)]);
-        assert!(rounded_mask_spans(0, 8, 4).is_empty());
+        assert_eq!(rounded_mask_spans(0, 8, 4).len(), 0);
     }
 
     #[test]

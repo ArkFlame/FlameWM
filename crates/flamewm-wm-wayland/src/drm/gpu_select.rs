@@ -783,7 +783,7 @@ mod tests {
             no_vk.intersect(ApiSet::only(RenderApi::Vulkan)),
             ApiSet::default()
         );
-        assert!(ApiSet::default().is_empty());
+        assert_eq!(ApiSet::default().len(), 0);
         assert!(!ApiSet::only(RenderApi::Cpu).is_empty());
     }
 

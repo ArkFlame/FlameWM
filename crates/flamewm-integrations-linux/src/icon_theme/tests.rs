@@ -354,7 +354,7 @@ fn repeated_unresolvable_name_is_negatively_cached() {
     assert!(first.is_empty(), "nothing resolves in an empty index");
     let (_, cold_misses) = index.stats();
     for _ in 0..4 {
-        assert!(index.candidates("no-such-icon-anywhere", 32).is_empty());
+        assert_eq!(index.candidates("no-such-icon-anywhere", 32).len(), 0);
     }
     let (hits, misses) = index.stats();
     assert_eq!(misses, cold_misses, "a miss is memoized, never re-resolved");

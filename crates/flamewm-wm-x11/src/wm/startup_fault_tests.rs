@@ -110,7 +110,7 @@ fn randr_resources_failure_falls_back_to_root_geometry_with_a_record() {
     let (timestamp, outputs, modes) = empty_randr_resources();
     assert_eq!(timestamp, 0);
     assert_eq!(outputs, [] as [u32; 0]);
-    assert!(modes.is_empty());
+    assert_eq!(modes.len(), 0);
 }
 
 #[test]

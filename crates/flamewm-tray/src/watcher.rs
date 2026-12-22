@@ -1363,7 +1363,7 @@ mod layout_slot_tests {
         state.layouts.insert(first.clone(), LayoutReply::Failed);
 
         state.begin_layout(&second, "/MenuBar", 11);
-        assert!(state.layouts.is_empty());
+        assert_eq!(state.layouts.len(), 0);
         assert_eq!(state.pending.len(), 1);
         assert_eq!(
             state.pending.get(&11),
@@ -1379,8 +1379,8 @@ mod layout_slot_tests {
 
         state.begin_layout(&silent, "/MenuBar", 20);
         state.cancel_layout(&silent);
-        assert!(state.pending.is_empty());
-        assert!(state.layouts.is_empty());
+        assert_eq!(state.pending.len(), 0);
+        assert_eq!(state.layouts.len(), 0);
 
         state.begin_layout(&other, "/MenuBar", 21);
         state.cancel_layout(&silent);

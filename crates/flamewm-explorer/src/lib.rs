@@ -1698,7 +1698,7 @@ mod rubber_band_tests {
         tab.band_begin(false);
         tab.band_update(Some((0, 1)), 4);
         tab.band_release(None, 4);
-        assert!(tab.selected_paths.is_empty());
+        assert_eq!(tab.selected_paths.len(), 0);
         assert!(tab.selected.is_none());
     }
 
@@ -1707,7 +1707,7 @@ mod rubber_band_tests {
         let mut tab = tab_with_rows(2);
         tab.band_begin(false);
         tab.band_update(Some((3, 5)), 4);
-        assert!(tab.selected_paths.is_empty());
+        assert_eq!(tab.selected_paths.len(), 0);
         tab.band_release(Some((3, 5)), 4);
         assert!(tab.selected.is_none());
     }

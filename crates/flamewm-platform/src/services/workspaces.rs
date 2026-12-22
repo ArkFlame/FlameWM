@@ -355,7 +355,7 @@ mod corrupt_count_tests {
 
     #[test]
     fn empty_settings_path_never_resolves_into_the_working_directory() {
-        assert!(count_store_path(Path::new("")).as_os_str().is_empty());
+        assert_eq!(count_store_path(Path::new("")).as_os_str().len(), 0);
         assert_eq!(load_persisted_count(&count_store_path(Path::new(""))), None);
     }
 }

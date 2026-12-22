@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn braille_dots_sit_on_the_two_by_four_grid() {
         // Blank pattern draws nothing; a full pattern is eight dots.
-        assert!(glyph_rects('\u{2800}', 1, 0).expect("braille").is_empty());
+        assert_eq!(glyph_rects('\u{2800}', 1, 0).expect("braille").len(), 0);
         assert_eq!(glyph_rects('\u{28ff}', 1, 0).expect("braille").len(), 8);
         // U+2801 is dot 1: top-left of the 2 by 4 grid.
         let dot = glyph_rects('\u{2801}', 1, 0).expect("braille");

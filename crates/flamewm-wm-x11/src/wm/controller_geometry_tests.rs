@@ -35,7 +35,7 @@ fn client_region_or_output_change_rebuilds() {
     let mut moved = regions();
     moved[8] = None;
     let geometry = cache.fetch(8, children(200), moved, outputs(1920).into_iter());
-    assert!(geometry.region_map.is_empty());
+    assert_eq!(geometry.region_map.len(), 0);
     assert_eq!(cache.rebuilds, 4);
     cache.fetch(8, children(200), moved, outputs(1280).into_iter());
     assert_eq!(cache.rebuilds, 5);

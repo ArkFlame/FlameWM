@@ -1086,7 +1086,7 @@ mod tests {
         )
         .expect("a plan for the panel");
         assert_eq!(plan.outputs.len(), 1);
-        assert!(plan.disable.is_empty());
+        assert_eq!(plan.disable.len(), 0);
     }
 
     #[test]

@@ -360,7 +360,7 @@ fn capture_cache_rejects_oversize_and_drops_on_remove() {
     assert!(cache.is_empty(), "single oversize capture is never kept");
     cache.insert(2, 2, 100);
     cache.remove(2);
-    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
     assert_eq!(cache.bytes(), 0);
 }
 

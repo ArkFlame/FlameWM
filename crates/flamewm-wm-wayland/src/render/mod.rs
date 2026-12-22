@@ -2937,7 +2937,7 @@ mod ring_slice_tests {
         // Nothing noted (hidden or locked: the walk never reaches the band) leaves the default span.
         SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
         let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
-        assert!(recorded.ring.is_empty());
+        assert_eq!(recorded.ring.len(), 0);
         assert_eq!(SceneRing::default().key, None);
     }
 
@@ -3040,7 +3040,7 @@ mod ring_slice_tests {
         }];
         splice_ring(&mut elements, 2, &mut ring, &mut runs, Vec::new(), None);
         assert_eq!(elements, vec![1, 2, 20, 21, 22, 23]);
-        assert!(ring.span.is_empty());
+        assert_eq!(ring.span.len(), 0);
         assert_eq!(ring.key, None);
         assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
     }
@@ -3089,12 +3089,12 @@ mod scene_buffer_tests {
     #[test]
     fn a_returned_scene_buffer_keeps_its_capacity_for_the_next_take() {
         let mut buffer = take_scene_buffer();
-        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
         buffer.reserve(32);
         let capacity = buffer.capacity();
         give_scene_buffer(buffer);
         let again = take_scene_buffer();
-        assert!(again.is_empty());
+        assert_eq!(again.len(), 0);
         assert!(
             again.capacity() >= capacity,
             "steady state reuses the allocation"

@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(buffer.as_str(), "x");
         buffer.backspace();
         buffer.backspace();
-        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
         buffer.push('y');
         buffer.clear();
         assert_eq!(buffer.masked(), "");
@@ -153,7 +153,7 @@ mod tests {
         assert!(backing(&buffer)[3..].iter().all(|&b| b == 0));
         buffer.backspace();
         buffer.backspace();
-        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
         assert!(backing(&buffer).iter().all(|&b| b == 0));
     }
 
@@ -164,7 +164,7 @@ mod tests {
             buffer.push(character);
         }
         buffer.clear();
-        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
         assert_eq!(backing(&buffer).len(), CAPACITY);
         assert!(backing(&buffer).iter().all(|&b| b == 0));
     }

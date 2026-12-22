@@ -1053,7 +1053,7 @@ mod tests {
             previews[0].as_ref().map(|p| p.pixels.as_ref().clone()),
             Some(vec![9, 9, 9, 255])
         );
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
     }
 
     fn frame(open: bool, immediate: bool, count: usize) -> SwitcherFrame {

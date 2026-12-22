@@ -511,7 +511,7 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0)
         );
-        assert!(outline_strips(w, h, r, 0, 0x00ff_ffff, 255).is_empty());
+        assert_eq!(outline_strips(w, h, r, 0, 0x00ff_ffff, 255).len(), 0);
         for y in 0..h {
             for x in 0..w {
                 assert_eq!(ring_coverage(w, h, r, 0, x, y), 0, "{x},{y}");
@@ -608,7 +608,7 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0)
         );
-        assert!(outline_strips(w, h, r, 1, 0x00ff_ffff, 0).is_empty());
+        assert_eq!(outline_strips(w, h, r, 1, 0x00ff_ffff, 0).len(), 0);
     }
 
     #[test]
@@ -883,7 +883,7 @@ mod ring_overlay_tests {
         );
         let huge = RingOverlay::new(8, u32::MAX, 0x00ff_ffff, 255);
         assert!(!huge.fits(u32::MAX, u32::MAX));
-        assert!(huge.corner_rgba(RingCorner::TopLeft).is_empty());
+        assert_eq!(huge.corner_rgba(RingCorner::TopLeft).len(), 0);
         assert!(
             !ring.strips(12, 12).is_empty(),
             "the exact path still draws it"

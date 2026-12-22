@@ -677,15 +677,15 @@ mod tests {
         registry.register(&as_owner(&first), None);
         registry.register(&as_owner(&second), None);
 
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(first.borrow().reloads, ["Breeze"]);
         assert_eq!(second.borrow().reloads, ["Breeze"]);
 
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(first.borrow().reloads.len(), 1);
         assert_eq!(second.borrow().reloads.len(), 1);
 
-        assert!(registry.apply("Adwaita", None).is_empty());
+        assert_eq!(registry.apply("Adwaita", None).len(), 0);
         assert_eq!(first.borrow().reloads, ["Breeze", "Adwaita"]);
         assert_eq!(second.borrow().reloads, ["Breeze", "Adwaita"]);
     }
@@ -696,16 +696,16 @@ mod tests {
         let owner = fake(false);
         registry.register(&as_owner(&owner), Some("Breeze".to_owned()));
 
-        assert!(registry.apply("Breeze", Some(24)).is_empty());
+        assert_eq!(registry.apply("Breeze", Some(24)).len(), 0);
         assert_eq!(owner.borrow().reloads, ["Breeze"]);
         assert_eq!(owner.borrow().sizes, [Some(24)]);
 
         // Same theme and size: no work. A theme-only apply keeps the size and is a no-op.
-        assert!(registry.apply("Breeze", Some(24)).is_empty());
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", Some(24)).len(), 0);
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(owner.borrow().reloads.len(), 1);
 
-        assert!(registry.apply("Breeze", Some(48)).is_empty());
+        assert_eq!(registry.apply("Breeze", Some(48)).len(), 0);
         assert_eq!(owner.borrow().reloads, ["Breeze", "Breeze"]);
         assert_eq!(owner.borrow().sizes, [Some(24), Some(48)]);
     }
@@ -716,7 +716,7 @@ mod tests {
         let owner = fake(false);
         registry.register(&as_owner(&owner), None);
 
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(owner.borrow().sizes, [None]);
     }
 
@@ -726,8 +726,8 @@ mod tests {
         let owner = fake(false);
         registry.register(&as_owner(&owner), Some("McMojave-cursors".to_owned()));
 
-        assert!(registry.apply("McMojave-cursors", None).is_empty());
-        assert!(owner.borrow().reloads.is_empty());
+        assert_eq!(registry.apply("McMojave-cursors", None).len(), 0);
+        assert_eq!(owner.borrow().reloads.len(), 0);
     }
 
     #[test]
@@ -754,9 +754,9 @@ mod tests {
         assert_eq!(registry.apply("Breeze", None).len(), 1);
 
         flaky.borrow_mut().fail = false;
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(flaky.borrow().reloads, ["Breeze", "Breeze"]);
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(flaky.borrow().reloads.len(), 2);
     }
 
@@ -796,7 +796,7 @@ mod tests {
         registry.register(&as_owner(&kept), None);
         drop(gone);
 
-        assert!(registry.apply("Breeze", None).is_empty());
+        assert_eq!(registry.apply("Breeze", None).len(), 0);
         assert_eq!(kept.borrow().reloads, ["Breeze"]);
         assert_eq!(registry.owners.len(), 1);
     }

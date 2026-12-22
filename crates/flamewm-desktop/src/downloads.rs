@@ -1179,7 +1179,7 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(baseline.incomplete);
-        assert!(baseline.names.is_empty());
+        assert_eq!(baseline.names.len(), 0);
     }
 
     #[test]
@@ -1188,7 +1188,7 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let baseline = bounded_baseline(names.into_iter(), 10, FIVE_SECONDS, &cancel);
         assert!(baseline.incomplete);
-        assert!(baseline.names.is_empty());
+        assert_eq!(baseline.names.len(), 0);
     }
 
     #[test]

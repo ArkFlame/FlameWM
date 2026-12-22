@@ -96,7 +96,7 @@ mod paint_revision_tests {
         assert_eq!(doc.revision(), revision);
         assert_eq!(doc.layout_revision(), layout_revision);
         assert_eq!(doc.peek_damage(), SurfaceDamage::None);
-        assert!(doc.scroll_offsets.is_empty());
+        assert_eq!(doc.scroll_offsets.len(), 0);
 
         // Real scrolling still invalidates and the final overscroll is a no-op.
         let result = doc.apply_scroll_delta(0, ScrollDelta { dx: 0.0, dy: 24.0 }, (0.0, 48.0));

@@ -133,16 +133,16 @@ fn saved_scales_are_reported_per_output() {
 /// scale instead of reporting a value the rest of the product would reject.
 #[test]
 fn an_invalid_scale_is_not_reported() {
-    assert!(shell_scales_from("scale.wayland-0=111\n").is_empty());
-    assert!(shell_scales_from("scale.wayland-0=50\n").is_empty());
-    assert!(shell_scales_from("scale.wayland-0=500\n").is_empty());
+    assert_eq!(shell_scales_from("scale.wayland-0=111\n").len(), 0);
+    assert_eq!(shell_scales_from("scale.wayland-0=50\n").len(), 0);
+    assert_eq!(shell_scales_from("scale.wayland-0=500\n").len(), 0);
 }
 
 /// Unreadable settings must degrade to the default scale rather than failing the snapshot.
 #[test]
 fn unparsable_settings_yield_no_saved_scales() {
-    assert!(shell_scales_from("").is_empty());
-    assert!(shell_scales_from("not = [valid").is_empty());
+    assert_eq!(shell_scales_from("").len(), 0);
+    assert_eq!(shell_scales_from("not = [valid").len(), 0);
 }
 /// Logout is offered only when the wrapper owns this process and is still its parent.
 #[test]

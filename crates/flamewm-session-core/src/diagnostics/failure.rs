@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn stage_table_records_one_monotonic_timestamp_per_stage() {
         let mut table = StageTimingTable::new();
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
         assert!(table.note("x11 connect", 12));
         assert!(table.note("window manager", 40));
         assert!(table.note("desktop", 75));
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(record.stage, "preflight");
         assert_eq!(record.code, FailureCode::SubsystemError);
         assert_eq!(record.cause, "preflight failed: no DISPLAY");
-        assert!(record.blast_radius.still_works.is_empty());
+        assert_eq!(record.blast_radius.still_works.len(), 0);
         assert_eq!(record.blast_radius.degraded, ["session"]);
         assert!(!record.fallback_taken);
         assert_eq!(record.timestamp, 21);

@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn identical_facts_produce_no_delta() {
         let delta = diff(&facts("term", "foot"), &facts("term", "foot"));
-        assert!(delta.is_empty());
+        assert_eq!(delta.len(), 0);
     }
 
     #[test]

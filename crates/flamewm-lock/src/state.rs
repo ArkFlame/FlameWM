@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(state.key(Key::Enter, now), Effect::None);
         type_text(&mut state, "secret", now);
         assert_eq!(state.key(Key::Escape, now), Effect::Edited);
-        assert!(state.password().is_empty());
+        assert_eq!(state.password().len(), 0);
         assert_eq!(state.key(Key::Escape, now), Effect::None);
         type_text(&mut state, "x", now);
         assert_eq!(state.key(Key::Enter, now), Effect::Submit);
@@ -195,7 +195,7 @@ mod tests {
         type_text(&mut state, "pw", now);
         let secret = state.begin_authentication();
         assert_eq!(secret.as_str(), "pw");
-        assert!(state.password().is_empty());
+        assert_eq!(state.password().len(), 0);
         assert_eq!(state.status(), Status::Authenticating);
         assert_eq!(state.key(Key::Char('z'), now), Effect::None);
         assert!(!state.accepts_input(now));

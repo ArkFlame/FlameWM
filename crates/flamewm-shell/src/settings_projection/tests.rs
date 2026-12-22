@@ -791,7 +791,7 @@ fn missing_none_or_unsupported_start_icon_keeps_the_packaged_default() {
     std::fs::rename(&path, &renamed).expect("rename fixture");
     project_start_icon(&mut document, Some(renamed.display().to_string())).expect("txt");
     let _ = std::fs::remove_file(&renamed);
-    assert!(document.images.is_empty());
+    assert_eq!(document.images.len(), 0);
 }
 
 #[test]

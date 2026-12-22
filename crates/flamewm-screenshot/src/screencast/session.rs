@@ -642,7 +642,7 @@ mod tests {
             table.create_with_token("", APP, TOKEN),
             Err(Refusal::NoCaller)
         );
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
     }
 
     #[test]
@@ -754,7 +754,7 @@ mod tests {
         created(&mut table, OWNER, TOKEN);
         created(&mut table, OTHER_OWNER, [0x55; 16]);
         assert_eq!(table.close_all(), 2);
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
     }
 
     #[test]

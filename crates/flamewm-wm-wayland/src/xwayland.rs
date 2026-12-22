@@ -2987,7 +2987,7 @@ mod request_dedup_tests {
         let mut index = HashMap::new();
         index.insert(0x30, 7_u64);
         assert!(forget_indexed_id(&mut index, 0x30, 7));
-        assert!(index.is_empty());
+        assert_eq!(index.len(), 0);
 
         // Remap reuses the XID with a new internal id; an old unmap for XID 0x30 must not clear it.
         index.insert(0x30, 8);

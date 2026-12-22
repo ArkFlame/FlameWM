@@ -102,7 +102,7 @@
         tab.select_one(PathBuf::from("/tmp/file4"));
         assert_eq!(tab.selected_paths.len(),1);
         tab.visit(PathBuf::from("/tmp/other"));
-        assert!(tab.selected_paths.is_empty());
+        assert_eq!(tab.selected_paths.len(), 0);
     }
     #[test] fn history_and_tabs_do_not_lose_locations() {
         let mut model=Explorer::new(PathBuf::from("/tmp"));model.tab_mut().visit(PathBuf::from("/"));
@@ -277,7 +277,7 @@
         model.tab_mut().select_one(PathBuf::from("/tmp/gone"));
         let generation=model.generation;
         assert!(model.apply_listing(generation,Path::new("/tmp"),Ok(vec![]),view::ColumnSort::default()));
-        assert!(model.tab().selected_paths.is_empty());
+        assert_eq!(model.tab().selected_paths.len(), 0);
         assert!(model.tab().selected.is_none());
     }
     #[test] fn refresh_merges_by_path_and_keeps_the_revision_when_nothing_changed() {

@@ -1002,7 +1002,7 @@ mod tests {
         assert!(!history.remove(1));
         assert_eq!(history.len(), 1);
         history.clear();
-        assert!(history.is_empty());
+        assert_eq!(history.len(), 0);
         assert_eq!(history.groups().len(), 0);
     }
 
@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn decode_rejects_unknown_header() {
         let restored = NotificationHistory::decode("other-format\nentry\t1\tn\ta\tb\tc\n", 5);
-        assert!(restored.is_empty());
+        assert_eq!(restored.len(), 0);
     }
 
     #[test]
@@ -1310,7 +1310,7 @@ mod tests {
         std::fs::write(&path, b"legacy header\n").expect("legacy file");
         let mut loaded = NotificationHistory::load_file(&path, 10);
         assert!(loaded.needs_compaction);
-        assert!(loaded.is_empty());
+        assert_eq!(loaded.len(), 0);
         loaded.record(view("app", "first", NotificationUrgency::Normal), 1);
         loaded.save_file(&path).expect("rewrite legacy file");
         let text = std::fs::read_to_string(&path).expect("read legacy repair");
@@ -1321,7 +1321,7 @@ mod tests {
         std::fs::write(&path, b"legacy\xff\n").expect("non-utf8 file");
         let mut loaded = NotificationHistory::load_file(&path, 10);
         assert!(loaded.needs_compaction);
-        assert!(loaded.is_empty());
+        assert_eq!(loaded.len(), 0);
         loaded.record(view("app", "second", NotificationUrgency::Normal), 2);
         loaded.save_file(&path).expect("rewrite non-utf8 file");
         let text = std::fs::read_to_string(&path).expect("read utf8 repair");

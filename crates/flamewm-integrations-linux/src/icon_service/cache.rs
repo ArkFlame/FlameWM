@@ -367,6 +367,6 @@ mod tests {
         assert!(cache.evict_least_recent());
         assert!(!cache.evict_least_recent(), "no stale LRU slot left");
         assert_eq!(cache.bytes, 0);
-        assert!(cache.entries.is_empty());
+        assert_eq!(cache.entries.len(), 0);
     }
 }

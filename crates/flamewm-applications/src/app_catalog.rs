@@ -1353,7 +1353,11 @@ mod discovery_cache_tests {
             .expect("open desktop file");
         file.set_modified(original_mtime).expect("pin old mtime");
         let pinned = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
-        assert_eq!(reads(), 1, "an edit inside the revalidation window must not re-stat");
+        assert_eq!(
+            reads(),
+            1,
+            "an edit inside the revalidation window must not re-stat"
+        );
         assert_eq!(names(&pinned), ["First"]);
         file.set_modified(SystemTime::now() + Duration::from_secs(5))
             .expect("new mtime");

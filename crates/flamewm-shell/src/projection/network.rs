@@ -1346,7 +1346,7 @@ mod network_template_tests {
             Some("/ap/404"),
         )
         .expect("details projection must succeed");
-        assert!(recorder.texts.is_empty());
+        assert_eq!(recorder.texts.len(), 0);
     }
 
     // FAILURE PATH: a failed popup action is shown as text, and a later success clears it.

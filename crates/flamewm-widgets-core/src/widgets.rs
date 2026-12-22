@@ -458,7 +458,7 @@ mod tests {
         widget.step_value("showTitle", 1);
         assert_eq!(widget.stored_values().len(), 1);
         widget.step_value("showTitle", 1);
-        assert!(widget.stored_values().is_empty());
+        assert_eq!(widget.stored_values().len(), 0);
     }
 
     #[test]
@@ -723,7 +723,7 @@ mod surface_inheritance_tests {
         assert!(widget.set_value("surface", 1));
         assert_eq!(widget.stored_values().get("surface"), Some(&1));
         assert!(widget.set_value("surface", 0));
-        assert!(widget.stored_values().is_empty());
+        assert_eq!(widget.stored_values().len(), 0);
     }
 
     #[test]

@@ -1620,7 +1620,7 @@ mod tests {
         let reply = reply_with(strs("not objects"), 4);
         assert!(state.absorb(&reply).is_err());
         assert_eq!(state.pending, None);
-        assert!(state.devices.is_empty());
+        assert_eq!(state.devices.len(), 0);
     }
 
     #[test]
@@ -1680,7 +1680,7 @@ mod tests {
         let mut state = BluetoothState::new(ADAPTER.to_owned());
         state.pending = Some((2, Instant::now()));
         assert!(!state.absorb(&reply_with(fixture(), 1)).expect("stale"));
-        assert!(state.devices.is_empty());
+        assert_eq!(state.devices.len(), 0);
         assert!(state.absorb(&reply_with(fixture(), 2)).expect("fresh"));
         assert_eq!(state.pending, None);
         assert_eq!(state.snapshot().devices.len(), 2);
@@ -1697,7 +1697,7 @@ mod tests {
         let err = call.error(&name, c"Service unknown");
         assert!(state.absorb(&err).expect("absorb"));
         assert_eq!(state.pending, None);
-        assert!(state.devices.is_empty());
+        assert_eq!(state.devices.len(), 0);
     }
 
     #[test]
@@ -1722,7 +1722,7 @@ mod tests {
         );
         // A late reply for the expired list serial no longer matches and changes nothing.
         assert!(!state.absorb(&reply_with(fixture(), 5)).expect("late"));
-        assert!(state.devices.is_empty());
+        assert_eq!(state.devices.len(), 0);
     }
 
     /// Facade whose link has no pump, with the given backoff, so `on_ready`/`lose_bus` stay pure.

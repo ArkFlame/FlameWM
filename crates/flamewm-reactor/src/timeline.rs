@@ -336,7 +336,7 @@ mod tests {
             tl.start(1, Kind::Open, t0, 200, Easing::EaseOutCubic),
             Start::Immediate
         );
-        assert!(tl.is_empty());
+        assert_eq!(tl.len(), 0);
         assert_eq!(tl.next_deadline(t0), None);
     }
 
@@ -346,7 +346,7 @@ mod tests {
         let mut tl = Timeline::new();
         tl.start(1, Kind::Open, t0, 200, Easing::EaseOutCubic);
         tl.set_enabled(false);
-        assert!(tl.is_empty());
+        assert_eq!(tl.len(), 0);
     }
 
     #[test]
@@ -388,7 +388,7 @@ mod tests {
         assert!(!tl.cancel(1));
         assert_eq!(tl.finish(2), Some(1.0));
         assert_eq!(tl.finish(2), None);
-        assert!(tl.is_empty());
+        assert_eq!(tl.len(), 0);
     }
 
     #[test]
@@ -460,7 +460,7 @@ mod tests {
         let edge = t0 + Duration::from_millis(100);
         assert_eq!(tl.next_deadline(edge), None);
         tl.prune(edge);
-        assert!(tl.is_empty());
+        assert_eq!(tl.len(), 0);
     }
 
     #[test]
@@ -510,7 +510,7 @@ mod tests {
             tl.start_towards(1, Kind::Open, t0, 180, Easing::EaseOutCubic, (0.0, 1.0)),
             Start::Immediate
         );
-        assert!(tl.is_empty());
+        assert_eq!(tl.len(), 0);
     }
 }
 

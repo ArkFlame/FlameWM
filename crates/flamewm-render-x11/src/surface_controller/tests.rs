@@ -893,7 +893,7 @@ mod slide_motion_tests {
             ),
             Start::Immediate
         );
-        assert!(slides.is_empty());
+        assert_eq!(slides.len(), 0);
         assert_eq!(motion_frame_wait(slides.next_deadline(now).is_some()), None);
     }
 

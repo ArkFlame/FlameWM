@@ -996,7 +996,7 @@ mod tests {
         );
         assert!(!frames.queued);
         assert!(frames.dirty);
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
         assert_eq!(next_generation(5), 6);
     }
 
@@ -1027,7 +1027,7 @@ mod tests {
             VblankDisposition::Presented
         );
         assert!(!frames.queued);
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
     }
 
     /// Depth 2: a vblank whose generation is not the oldest entry's is stale and changes nothing.
@@ -1058,7 +1058,7 @@ mod tests {
         flips.push(1, Instant::now());
         frames.park(&mut flips);
         frames.wake(&mut flips);
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
         assert!(!frames.queued);
         assert_eq!(
             apply_vblank(&mut frames, &mut flips, 1, VblankSubmission::Completed),
@@ -1083,7 +1083,7 @@ mod tests {
             VblankDisposition::Presented
         );
         assert!(!frames.queued);
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
     }
 
     /// Depth 2 disagreement: with nothing in flight, a deferred fence clears the flag as before.
@@ -1106,7 +1106,7 @@ mod tests {
         frames.queue();
         flips.push(7, Instant::now());
         frames.park(&mut flips);
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
         assert!(!frames.queued);
         assert_eq!(
             apply_vblank(&mut frames, &mut flips, 7, VblankSubmission::Completed),
@@ -1127,7 +1127,7 @@ mod tests {
         frames.wake(&mut flips);
         assert!(!frames.queued);
         assert!(frames.dirty);
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
     }
 
     /// Fence/empty/refused paths keep the in-flight flip: `wake_keep_flips` clears the flag and leaves the
@@ -1147,7 +1147,7 @@ mod tests {
             apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
             VblankDisposition::Presented
         );
-        assert!(flips.is_empty());
+        assert_eq!(flips.len(), 0);
         assert!(!frames.queued);
     }
 

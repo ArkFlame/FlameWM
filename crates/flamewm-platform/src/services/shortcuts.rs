@@ -495,7 +495,7 @@ mod capture_lease_tests {
         let second = service
             .begin_capture(&mut port, ACTION_WINDOW_MAXIMIZE, revision(&service))
             .expect("second lease supersedes the first");
-        assert!(port.live.is_empty());
+        assert_eq!(port.live.len(), 0);
         assert_eq!(
             service.end_capture(&mut port, first).unwrap_err().code,
             ErrorCode::Conflict
@@ -561,7 +561,7 @@ mod capture_lease_tests {
             .expect_err("wrong lease");
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(service.capture_active());
-        assert!(port.live.is_empty());
+        assert_eq!(port.live.len(), 0);
     }
 
     #[test]
@@ -589,7 +589,7 @@ mod capture_lease_tests {
             .expect_err("mutation during capture");
         assert_eq!(error.code, ErrorCode::Busy);
         assert_eq!(service.snapshot(), before);
-        assert!(port.live.is_empty());
+        assert_eq!(port.live.len(), 0);
     }
 
     #[test]

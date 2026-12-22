@@ -427,9 +427,9 @@ mod tests {
         field.backspace();
         assert_eq!(field.len(), 1);
         field.backspace();
-        assert!(field.is_empty());
+        assert_eq!(field.len(), 0);
         field.backspace();
-        assert!(field.is_empty());
+        assert_eq!(field.len(), 0);
     }
 
     #[test]
@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(submission.cookie, "a");
         assert_eq!(submission.uid, Some(1001));
         assert_eq!(submission.password_bytes(), b"hunter2");
-        assert!(model.password.is_empty());
+        assert_eq!(model.password.len(), 0);
         assert!(model.busy);
         assert!(model.submit().is_none(), "no second answer while busy");
         assert_eq!(model.input("x"), 0, "no typing while busy");
@@ -459,7 +459,7 @@ mod tests {
         let _ = model.submit();
         model.reject("Authentication failed.");
         assert!(!model.busy);
-        assert!(model.password.is_empty());
+        assert_eq!(model.password.len(), 0);
         assert_eq!(model.error.as_deref(), Some("Authentication failed."));
         model.input("right");
         assert!(model.submit().is_some());

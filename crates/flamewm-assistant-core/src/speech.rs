@@ -508,7 +508,7 @@ mod tests {
             tts.speak("x"),
             Err(AssistantError::NotConfigured(_))
         ));
-        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 0);
     }
 
     #[test]

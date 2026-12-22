@@ -558,7 +558,7 @@ mod tests {
             AppearanceMode::System,
             AppearanceProbe::default(),
         );
-        assert!(plan.owned_files.is_empty());
+        assert_eq!(plan.owned_files.len(), 0);
         assert!(!plan.environment.contains_key("XDG_CONFIG_DIRS"));
         assert!(matches!(
             plan.toolkits[&Toolkit::Qt],
@@ -707,7 +707,7 @@ mod tests {
             data_root: home.join("empty-share"),
         };
         let plan = qt_plan(&paths, AppearanceMode::Dark);
-        assert!(plan.owned_files.is_empty());
+        assert_eq!(plan.owned_files.len(), 0);
         assert!(!plan.environment.contains_key("XDG_CONFIG_DIRS"));
         assert!(matches!(
             plan.toolkits[&Toolkit::Qt],
@@ -730,7 +730,7 @@ mod tests {
             AppearanceMode::Dark,
             AppearanceProbe::default(),
         );
-        assert!(plan.owned_files.is_empty());
+        assert_eq!(plan.owned_files.len(), 0);
         assert!(!plan.environment.contains_key("XDG_CONFIG_DIRS"));
         assert!(matches!(
             plan.toolkits[&Toolkit::Qt],
@@ -899,7 +899,7 @@ mod tests {
         let paths = paths_for(&home);
         let fusion = BTreeMap::from([("QT_QPA_PLATFORMTHEME".to_owned(), "fusion".to_owned())]);
         let plan = plan_appearance(&paths, &fusion, AppearanceMode::Dark, QT_PLUGIN_PRESENT);
-        assert!(plan.owned_files.is_empty());
+        assert_eq!(plan.owned_files.len(), 0);
         assert!(!plan.environment.contains_key("XDG_CONFIG_DIRS"));
         let _ = std::fs::remove_dir_all(&home);
     }

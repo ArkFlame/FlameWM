@@ -401,7 +401,7 @@ mod worker_tests {
         };
         finished.send(result(&stale)).ok().unwrap();
         worker.apply_ready(&mut notifications, &mut updates);
-        assert!(updates.is_empty());
+        assert_eq!(updates.len(), 0);
         assert!(worker.has_work());
 
         finished.send(result(&current)).ok().unwrap();

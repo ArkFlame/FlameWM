@@ -343,7 +343,7 @@ mod tests {
                 output(1, &[2]),
             ]
         );
-        assert!(backlog.is_empty());
+        assert_eq!(backlog.len(), 0);
     }
 
     #[test]

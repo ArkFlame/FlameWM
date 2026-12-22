@@ -1125,7 +1125,7 @@ mod tests {
     fn absent_session_bus_arms_no_reactor_timer() {
         let provider = offline_provider_for_test();
         assert!(!provider.is_connected());
-        assert!(provider.players.is_empty());
+        assert_eq!(provider.players.len(), 0);
         assert_eq!(provider.next_retry_in(Instant::now()), None);
     }
 
