@@ -12,7 +12,9 @@ use dbus::arg::{ArgType, Array, Iter};
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
+use flamewm_dbus_reactor::{
+    BusKind, BusPump, BusWatch, MatchCallOutcome, MatchSubscription, MessageDisposition,
+};
 
 use crate::name_policy::{request_name_owned, session_name_request_policy};
 use crate::notification_history::{
@@ -188,7 +190,8 @@ fn retries_name(state: ProviderState, name_freed: bool) -> bool {
 pub struct NotificationProvider {
     pump: BusPump,
     state: ProviderState,
-    owner_match_added: bool,
+    /// Owner-change rules. Dropping a handle sends `RemoveMatch`, so they live with the provider.
+    owner_matches: Vec<MatchSubscription>,
     notifications: BTreeMap<u32, Notification>,
     updates: VecDeque<NotificationUiUpdate>,
     next_id: u32,
@@ -236,7 +239,7 @@ impl NotificationProvider {
         Ok(Self {
             pump: BusPump::connect_address(address)?,
             state: ProviderState::Stopped,
-            owner_match_added: false,
+            owner_matches: Vec::new(),
             notifications: BTreeMap::new(),
             updates: VecDeque::new(),
             next_id: 1,
@@ -272,7 +275,7 @@ impl NotificationProvider {
         Ok(Self {
             pump: BusPump::connect(BusKind::Session)?,
             state: ProviderState::Stopped,
-            owner_match_added: false,
+            owner_matches: Vec::new(),
             notifications: BTreeMap::new(),
             updates: VecDeque::new(),
             next_id: 1,
@@ -372,9 +375,9 @@ impl NotificationProvider {
         if self.state == ProviderState::Owned {
             return Ok(true);
         }
-        if !self.owner_match_added {
-            self.add_owner_match()?;
-            self.owner_match_added = true;
+        if self.owner_matches.is_empty() {
+            // Queued before the name request, so no owner change after it is missed.
+            self.owner_matches = self.add_owner_matches()?;
         }
         let flags = session_name_request_policy().flags();
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
@@ -401,27 +404,42 @@ impl NotificationProvider {
         }
     }
 
-    fn add_owner_match(&self) -> FlameResult<()> {
+    /// Queues the owner-change rules; the daemon's replies are read later by `check_owner_matches`,
+    /// so a stalled bus never blocks the reactor on `AddMatch`.
+    fn add_owner_matches(&self) -> FlameResult<Vec<MatchSubscription>> {
         // The own-name rule drives ownership transitions. The `arg2=''` rule reports every name
         // that leaves the bus, so toasts from a vanished client are dropped instead of holding a
         // bounded slot forever.
-        self.add_match(
-            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'",
-        )?;
-        self.add_match(
-            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",
-        )
+        Ok(vec![
+            self.pump.add_match(
+                "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'",
+            )?,
+            self.pump.add_match(
+                "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",
+            )?,
+        ])
     }
 
-    fn add_match(&self, rule: &str) -> FlameResult<()> {
-        let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
-            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append1(rule);
-        let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
-        if reply.msg_type() == MessageType::Error {
-            return Err(FlameError::unavailable("cannot watch D-Bus owner changes"));
+    /// Reads the owner-change acknowledgments without blocking. A rule the daemon rejects or never
+    /// answers is logged and dropped: the name keeps its current owner, but this provider stops
+    /// watching for owner changes until `start` runs again.
+    fn check_owner_matches(&mut self, now: Instant) {
+        if self.owner_matches.is_empty() {
+            return;
         }
-        Ok(())
+        self.pump.poll_match_calls(now);
+        let mut failure = None;
+        for subscription in &self.owner_matches {
+            match subscription.poll(now) {
+                MatchCallOutcome::Pending | MatchCallOutcome::Ready => {}
+                MatchCallOutcome::Failed(error) => failure = Some(error),
+                MatchCallOutcome::Expired => failure = Some("match call timed out".to_owned()),
+            }
+        }
+        if let Some(error) = failure {
+            eprintln!("flamewm-notifications: owner-change watch failed: {error}");
+            self.owner_matches.clear();
+        }
     }
 
     pub fn stop(&mut self) -> FlameResult<()> {
@@ -467,6 +485,7 @@ impl NotificationProvider {
     /// Handles one bounded reactor turn and sends generated closure signals after dispatch.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         self.expire(Instant::now())?;
+        self.check_owner_matches(Instant::now());
         let mut signals = Vec::new();
         let mut name_freed = false;
         let was_owned = self.state == ProviderState::Owned;
