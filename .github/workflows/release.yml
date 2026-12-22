@@ -10,6 +10,7 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -36,6 +37,7 @@ jobs:
   release:
     needs: [version, dist]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -55,6 +57,7 @@ jobs:
   aur:
     needs: release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     container: archlinux:base-devel
     env:
       AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

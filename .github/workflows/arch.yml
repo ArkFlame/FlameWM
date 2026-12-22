@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR supersedes the 120-minute packaging run still in flight; pushes to main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   makepkg:
     runs-on: ubuntu-latest
