@@ -9,13 +9,21 @@ use flamewm_api::system::{NetworkKind, NetworkSnapshot, ServiceAvailability, Sys
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusWatch, DormantWatch};
 
+use crate::absent_service::capped_doubling;
 use crate::network_manager::NetworkManagerProvider;
 
-/// Bounded reconnect interval for a slot whose initial bus connect failed. One
-/// attempt per interval rides the existing `on_ready`/`reconcile` cadence (and
-/// the reactor wake `next_retry_in` exposes, mirroring the MPRIS provider);
-/// it never spawns a thread or timer of its own.
-const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Reconnect schedule for a slot whose system bus or `NetworkManager` is absent: 5 s after the first
+/// failure, doubling per failure, capped at 60 s, so a host without `NetworkManager` wakes the
+/// reactor about once a minute instead of every 5 s. One attempt per delay rides the existing
+/// `on_ready`/`reconcile` cadence and the reactor wake `next_retry_in` exposes; it never spawns a
+/// thread or timer of its own.
+const RETRY_FLOOR: Duration = Duration::from_secs(5);
+const RETRY_CAP: Duration = Duration::from_secs(60);
+
+/// Delay before the next attempt after `failures` consecutive failed connects.
+fn retry_delay(failures: u8) -> Duration {
+    capped_doubling(failures, RETRY_FLOOR, RETRY_CAP)
+}
 
 /// `NetworkManager` provider slot. `Unavailable` keeps the reason and a never-ready fd so the
 /// reactor registration shape is unchanged without any timer or polling.
@@ -32,6 +40,9 @@ pub struct Unavailable {
     wanted: bool,
     /// Earliest next reconnect attempt while `wanted`; `None` until `start()` arms it.
     retry_at: Option<Instant>,
+    /// Consecutive failed connects since the last success; sets the next delay. A successful
+    /// connect replaces this variant, so the count resets with it.
+    failures: u8,
 }
 
 impl NetworkManagerSlot {
@@ -55,6 +66,8 @@ impl NetworkManagerSlot {
                     connect,
                     wanted: false,
                     retry_at: None,
+                    // The failed constructor connect is the first failure.
+                    failures: 1,
                 }))
             }
         }
@@ -68,7 +81,7 @@ impl NetworkManagerSlot {
                 // system bus that appears later in the same session is picked up
                 // without a stop/start cycle.
                 unavailable.wanted = true;
-                unavailable.retry_at = Some(Instant::now() + RETRY_DELAY);
+                unavailable.retry_at = Some(Instant::now() + retry_delay(unavailable.failures));
                 Ok(())
             }
         }
@@ -102,7 +115,8 @@ impl NetworkManagerSlot {
                     Ok(provider) => Some(provider),
                     Err(error) => {
                         unavailable.reason = error.to_string();
-                        unavailable.retry_at = Some(now + RETRY_DELAY);
+                        unavailable.failures = unavailable.failures.saturating_add(1);
+                        unavailable.retry_at = Some(now + retry_delay(unavailable.failures));
                         None
                     }
                 }
@@ -205,16 +219,19 @@ impl NetworkManagerSlot {
         let Ok(dormant) = DormantWatch::new() else {
             return Err(error);
         };
+        // A live failure starts a new failure series, so the first reconnect waits the floor.
+        let delay = retry_delay(1);
         eprintln!(
             "flamewm: NetworkManager bus failed, reconnecting in {} s: {error}",
-            RETRY_DELAY.as_secs()
+            delay.as_secs()
         );
         *self = Self::Unavailable(Unavailable {
             reason: error.to_string(),
             dormant,
             connect: Box::new(NetworkManagerProvider::connect),
             wanted: true,
-            retry_at: Some(Instant::now() + RETRY_DELAY),
+            retry_at: Some(Instant::now() + delay),
+            failures: 1,
         });
         Ok(fallback)
     }
@@ -237,7 +254,9 @@ impl NetworkManagerSlot {
 #[cfg(test)]
 mod tests {
     use flamewm_api::ports::FdEvents;
+    use std::cell::Cell;
     use std::process::Command;
+    use std::rc::Rc;
 
     use flamewm_api::ErrorCode;
 
@@ -249,6 +268,32 @@ mod tests {
         Err(FlameError::unavailable(
             "D-Bus connection failed: Failed to connect to socket /nonexistent/flamewm-test-bus",
         ))
+    }
+
+    // OBSERVABLE: an absent bus is retried on a doubling schedule capped at 60 s, not every 5 s.
+    // MUTATION: a fixed interval gives 5 s waits forever; a missing failure count stays at 5 s.
+    #[test]
+    fn absent_bus_retries_back_off_to_a_sixty_second_cap() {
+        let attempts = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&attempts);
+        let mut slot = NetworkManagerSlot::connect_with(move || {
+            counter.set(counter.get() + 1);
+            failing_connector()
+        })
+        .expect("unreachable system bus must not fail the constructor");
+        assert_eq!(attempts.get(), 1, "the constructor makes the first attempt");
+
+        let mut now = Instant::now();
+        slot.start().expect("start arms the first retry");
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let wait = slot.next_retry_in(now).expect("armed while wanted");
+            waits.push(wait.as_secs());
+            now += wait;
+            assert!(!slot.retry_if_due(now), "the bus is still absent");
+        }
+        assert_eq!(attempts.get(), 8);
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60, 60]);
     }
 
     #[test]

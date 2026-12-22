@@ -61,9 +61,32 @@ impl Default for AbsentRetry {
     }
 }
 
+/// Delay after `failures` consecutive failures for a retry that never gives up: `floor` after the
+/// first failure, doubling with each further one, and never above `cap`. Pure; the caller owns the
+/// wait. `failures == 0` is treated as the first failure.
+#[must_use]
+pub fn capped_doubling(failures: u8, floor: Duration, cap: Duration) -> Duration {
+    let multiplier = 1_u32
+        .checked_shl(u32::from(failures.saturating_sub(1)))
+        .unwrap_or(u32::MAX);
+    floor.saturating_mul(multiplier).min(cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_doubling_grows_from_floor_then_stays_at_cap() {
+        let floor = Duration::from_secs(5);
+        let cap = Duration::from_secs(60);
+        let delays: Vec<u64> = (0..=8)
+            .map(|n| capped_doubling(n, floor, cap).as_secs())
+            .collect();
+        assert_eq!(delays, vec![5, 5, 10, 20, 40, 60, 60, 60, 60]);
+        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(capped_doubling(u8::MAX, floor, cap), cap);
+    }
 
     #[test]
     fn backoff_doubles_until_cap_then_stops() {

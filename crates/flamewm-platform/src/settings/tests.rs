@@ -1426,6 +1426,60 @@ fn weather_units_reject_values_other_than_celsius_or_fahrenheit() {
     assert!(load("revision=2\nweatherUnits=celsius\n").is_ok());
 }
 
+// OBSERVABLE: the default refresh period is 15 minutes and is not written.
+// MUTATION: a different default, or writing the default, fails here.
+#[test]
+fn weather_refresh_minutes_defaults_to_fifteen_and_is_not_written() {
+    let defaults = ProductSettings::default();
+    assert_eq!(defaults.weather_refresh_minutes, 15);
+    assert!(!ConfigStore::serialize(&defaults).contains("weatherRefreshMinutes"));
+}
+
+// OBSERVABLE: a file value is a typed stable row: it round-trips and reaches the API snapshot the shell reads.
+// MUTATION: dropping the stable row sends the key to unknown_keys and the snapshot keeps the default.
+#[test]
+fn weather_refresh_minutes_reaches_the_api_snapshot() {
+    let parsed = load("revision=2\nweatherRefreshMinutes=30\n").expect("valid refresh period");
+    assert_eq!(parsed.weather_refresh_minutes, 30);
+    assert!(
+        parsed.unknown_keys.is_empty(),
+        "weatherRefreshMinutes must not fall into unknown_keys"
+    );
+    let text = assert_round_trip(&parsed);
+    assert!(text.contains("weatherRefreshMinutes=30\n"), "{text}");
+    let snapshot = crate::services::settings::to_api_snapshot(&parsed);
+    assert_eq!(
+        snapshot.values.get("weatherRefreshMinutes"),
+        Some(&flamewm_api::settings::SettingValue::Integer(30))
+    );
+}
+
+// OBSERVABLE: strict load rejects 0 and 61; the clamped path (live write-back) pins them to 1 and 60.
+// MUTATION: a missing validate lets 0 or 61 load; a missing clamp leaves 0 or 240 in place.
+#[test]
+fn weather_refresh_minutes_is_bounded_to_one_through_sixty() {
+    for text in [
+        "revision=2\nweatherRefreshMinutes=0\n",
+        "revision=2\nweatherRefreshMinutes=61\n",
+    ] {
+        assert!(load(text).is_err(), "{text} must be rejected by strict load");
+    }
+    assert!(load("revision=2\nweatherRefreshMinutes=1\n").is_ok());
+    assert!(load("revision=2\nweatherRefreshMinutes=60\n").is_ok());
+
+    let store = ConfigStore::default();
+    let (low, low_clamped) = store
+        .parse_snapshot_clamped("revision=2\nweatherRefreshMinutes=0\n")
+        .expect("clamped parse");
+    assert_eq!(low.weather_refresh_minutes, 1);
+    assert!(low_clamped);
+    let (high, high_clamped) = store
+        .parse_snapshot_clamped("revision=2\nweatherRefreshMinutes=240\n")
+        .expect("clamped parse");
+    assert_eq!(high.weather_refresh_minutes, 60);
+    assert!(high_clamped);
+}
+
 #[test]
 fn taskbar_widget_defaults_match_contract_and_write_nothing() {
     let defaults = ProductSettings::default();

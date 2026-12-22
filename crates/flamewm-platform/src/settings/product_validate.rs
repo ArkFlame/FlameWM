@@ -238,6 +238,10 @@ impl ProductSettings {
             idle_display_off_minutes,
             self.idle_display_off_minutes.min(240)
         );
+        clamp!(
+            weather_refresh_minutes,
+            self.weather_refresh_minutes.clamp(1, 60)
+        );
         for scale in self.per_output_scale.values_mut() {
             let snapped = (*scale).clamp(100, 200);
             let clamped = snapped - (snapped - 100) % 5;
@@ -434,6 +438,9 @@ impl ProductSettings {
         }
         if !matches!(self.weather_units.as_str(), "celsius" | "fahrenheit") {
             return invalid("weatherUnits must be celsius or fahrenheit");
+        }
+        if !(1..=60).contains(&self.weather_refresh_minutes) {
+            return invalid("weatherRefreshMinutes must be 1..60");
         }
         if !self.auto_time_zone.is_empty() && !is_valid_time_zone_name(&self.auto_time_zone) {
             return invalid("autoTimeZone must be an IANA time zone name");

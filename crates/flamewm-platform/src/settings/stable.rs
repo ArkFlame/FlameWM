@@ -160,6 +160,7 @@ stable_settings! {
     (false, weather, "weatherTint", weather_tint),
     (false, weather, "weatherLocation", weather_location),
     (false, weather, "weatherUnits", weather_units),
+    (false, weather, "weatherRefreshMinutes", weather_refresh_minutes),
     (false, usage, "usage.claude", usage_claude),
     (false, usage, "usage.commandCode", usage_command_code),
     (false, usage, "usage.codex", usage_codex),

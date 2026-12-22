@@ -21,6 +21,7 @@ use flamewm_api::system::{
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
+use crate::absent_service::capped_doubling;
 use crate::audio_protocol::{
     AudioRequest, MAX_LINE_BYTES, RequestKey, SnapshotDecoder, encode_request,
 };
@@ -41,8 +42,7 @@ const PENDING_VALUES_CAP: usize = 64;
 /// Delay before the next spawn after `failures` consecutive failures. Pure: 1 failure waits 1 s,
 /// 2 wait 2 s, 3 wait 4 s, 4 wait 8 s, 5 wait 16 s, and 6 or more wait the 30 s cap.
 fn backoff_delay(failures: u8) -> std::time::Duration {
-    let shift = u32::from(failures.saturating_sub(1).min(5));
-    RETRY_FLOOR.saturating_mul(1_u32 << shift).min(RETRY_CAP)
+    capped_doubling(failures, RETRY_FLOOR, RETRY_CAP)
 }
 
 /// Arm the bounded retry window after a failed spawn or a crashed helper, so an absent backend
