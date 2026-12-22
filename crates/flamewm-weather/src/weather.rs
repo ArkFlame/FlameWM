@@ -430,6 +430,8 @@ fn encode_snapshot(s: &WeatherSnapshot) -> String {
     let temperature_c = s.temperature_c.to_string();
     let fetched_at = s.fetched_at.to_string();
     let location = encode_location(&s.location);
+    // Sixth field: the daylight flag. Payloads without it decode as daylight.
+    let is_day = if s.is_day { "1" } else { "0" };
     join_fields(
         [
             temperature_c.as_str(),
@@ -437,18 +439,24 @@ fn encode_snapshot(s: &WeatherSnapshot) -> String {
             fetched_at.as_str(),
             days.as_str(),
             location.as_str(),
+            is_day,
         ],
         SNAPSHOT_SEP,
     )
 }
 
 fn decode_snapshot(text: &str) -> Option<WeatherSnapshot> {
-    let mut parts = text.splitn(5, SNAPSHOT_SEP);
+    let mut parts = text.splitn(6, SNAPSHOT_SEP);
     let temperature_c = parts.next()?.parse().ok()?;
     let condition = condition_from_tag(parts.next()?)?;
     let fetched_at = parts.next()?.parse().ok()?;
     let days_text = parts.next()?;
     let location = decode_location(parts.next()?)?;
+    let is_day = match parts.next() {
+        None | Some("1") => true,
+        Some("0") => false,
+        Some(_) => return None,
+    };
     let days = if days_text.is_empty() {
         Vec::new()
     } else {
@@ -462,7 +470,7 @@ fn decode_snapshot(text: &str) -> Option<WeatherSnapshot> {
         temperature_c,
         condition,
         days,
-        is_day: true,
+        is_day,
         fetched_at,
     })
 }

@@ -60,6 +60,14 @@ fn every_state_round_trips_through_the_wire() {
 }
 
 #[test]
+fn night_snapshot_keeps_its_daylight_flag() {
+    let mut night = snapshot();
+    night.is_day = false;
+    let original = feed(WeatherState::Ready(night));
+    assert_eq!(WeatherFeed::decode(&original.encode()), Some(original));
+}
+
+#[test]
 fn settings_without_location_round_trip() {
     let original = WeatherFeed {
         settings: WeatherSettings::default(),
