@@ -206,6 +206,20 @@ fn truncated_exif_never_panics_and_yields_only_upright_or_the_tag() {
     }
 }
 
+#[test]
+fn corrupted_exif_bytes_never_panic_or_leave_the_orientation_range() {
+    // Every byte set to edge values: marker lengths, TIFF offsets, entry counts, tags and values.
+    let jpeg = wide_jpeg_with_orientation(6);
+    for at in 0..jpeg.len() {
+        for value in [0x00u8, 0x01, 0x02, 0x7F, 0x80, 0xFE, 0xFF] {
+            let mut corrupted = jpeg.clone();
+            corrupted[at] = value;
+            let orientation = jpeg_exif_orientation(&corrupted);
+            assert!((1..=8).contains(&orientation), "byte {at}={value:#x}: {orientation}");
+        }
+    }
+}
+
 /// Opaque RGBA image whose red channel holds `values` in row-major order.
 fn red_image(width: u32, height: u32, values: &[u8]) -> RgbaImage {
     RgbaImage {
