@@ -112,12 +112,18 @@ use_release() {
     curl -fsSIL "$REPO/releases/download/$REF/$DEB" >/dev/null 2>&1
 }
 
+# apt_install PACKAGES...: refresh the package index first, since a fresh container or VM can have empty or stale lists.
+apt_install() {
+    pkg apt-get update
+    pkg apt-get install -y "$@"
+}
+
 install_build_deps() {
     say "installing build dependencies with $PM"
     # shellcheck disable=SC2086
     case $PM in
         pacman) pkg pacman -S --needed --noconfirm $ARCH_DEPS ;;
-        apt) pkg apt-get install -y $APT_DEPS ;;
+        apt) apt_install $APT_DEPS ;;
         dnf) pkg dnf install -y $DNF_DEPS ;;
     esac
 }
@@ -143,7 +149,7 @@ install_deb_deps() {
     deps=$(dpkg-deb -f "$1" Depends | sed 's/([^)]*)//g; s/,/ /g')
     # shellcheck disable=SC2086
     # fontconfig (font picker, fc-list) and hicolor-icon-theme (icon fallback) are Recommends in the .deb but the doctor FAILs without them
-    pkg apt-get install -y $deps fontconfig hicolor-icon-theme
+    apt_install $deps fontconfig hicolor-icon-theme
 }
 
 build_checkout() {

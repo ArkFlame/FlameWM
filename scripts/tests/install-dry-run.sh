@@ -51,6 +51,7 @@ done
 
 out=$(plan debian --ref main) || fail "debian dry-run exited non-zero"
 expect "distribution debian -> apt" "$out"
+expect "apt-get update" "$out"
 expect "apt-get install -y" "$out"
 expect "artifact: source (main)" "$out"
 # The test prefix is not a system prefix, so the closing line must not promise a display manager entry.
