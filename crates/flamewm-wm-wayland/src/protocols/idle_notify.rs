@@ -121,13 +121,26 @@ fn pending_idle_delay(state: &State) -> Option<Duration> {
     } else {
         state.idle_lock_after
     };
-    [
-        next_idle_delay(state.idle_last_input.elapsed(), off_after, lock_after),
-        check,
-    ]
-    .into_iter()
-    .flatten()
-    .min()
+    retry_floor(
+        [
+            next_idle_delay(state.idle_last_input.elapsed(), off_after, lock_after),
+            check,
+        ]
+        .into_iter()
+        .flatten()
+        .min(),
+    )
+}
+
+/// Shortest delay the idle timer is armed with. A display-off commit that fails puts the output
+/// back to on, and the re-arm then finds its deadline already past. Without a floor that timer
+/// fires at zero delay, so the commit is retried as fast as the loop can run (100% CPU and a
+/// `failed` event per pass). A one-second retry bounds the cost instead.
+const IDLE_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
+/// Raises a due (zero) delay to [`IDLE_RETRY_FLOOR`]. A pending delay and `None` pass unchanged.
+fn retry_floor(delay: Option<Duration>) -> Option<Duration> {
+    delay.map(|delay| delay.max(IDLE_RETRY_FLOOR))
 }
 
 /// Locks the session once per idle episode, as X11 does. The episode is done only when the session
@@ -217,11 +230,27 @@ pub fn on_inhibit_changed(state: &mut State, was: bool, now: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::client_gone;
+    use std::time::Duration;
+
+    use super::{IDLE_RETRY_FLOOR, client_gone, retry_floor};
 
     #[test]
     fn client_gone_without_an_installed_wake_is_a_no_op() {
         // Clients can disconnect before `init` runs in a unit test thread; the wake must not panic.
         client_gone();
+    }
+
+    #[test]
+    fn a_due_idle_delay_is_raised_to_the_retry_floor() {
+        assert_eq!(retry_floor(Some(Duration::ZERO)), Some(IDLE_RETRY_FLOOR));
+        assert_eq!(
+            retry_floor(Some(Duration::from_millis(300))),
+            Some(IDLE_RETRY_FLOOR)
+        );
+        assert_eq!(
+            retry_floor(Some(Duration::from_secs(90))),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(retry_floor(None), None);
     }
 }
