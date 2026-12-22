@@ -228,7 +228,11 @@ fn inherited_kde_identity_does_not_select_a_brave_backend() {
         required: true,
     }];
     add_app_compatibility_environment(&mut processes, &existing);
-    assert!(!processes[0].environment.contains_key("FLAMEWM_BRAVE_PASSWORD_STORE"));
+    assert!(
+        !processes[0]
+            .environment
+            .contains_key("FLAMEWM_BRAVE_PASSWORD_STORE")
+    );
     assert!(!processes[0].environment.contains_key("KDE_SESSION_VERSION"));
 }
 

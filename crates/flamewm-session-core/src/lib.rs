@@ -440,7 +440,10 @@ pub const CHROMIUM_DESKTOP_IDS: &[&str] = &[
 /// Only Brave profiles are covered by `FLAMEWM_BRAVE_PASSWORD_STORE`.
 #[must_use]
 pub fn is_brave_desktop_id(id: &str) -> bool {
-    matches!(id, "brave-browser.desktop" | "brave-browser-stable.desktop" | "com.brave.Browser.desktop")
+    matches!(
+        id,
+        "brave-browser.desktop" | "brave-browser-stable.desktop" | "com.brave.Browser.desktop"
+    )
 }
 
 /// Resolve Brave's backend only from an explicit selection. Session identity
@@ -465,7 +468,11 @@ mod browser_provenance_tests {
 
     #[test]
     fn brave_setting_applies_only_to_brave_desktop_ids() {
-        for id in ["brave-browser.desktop", "brave-browser-stable.desktop", "com.brave.Browser.desktop"] {
+        for id in [
+            "brave-browser.desktop",
+            "brave-browser-stable.desktop",
+            "com.brave.Browser.desktop",
+        ] {
             assert!(is_brave_desktop_id(id));
         }
         assert!(!is_brave_desktop_id("chromium.desktop"));

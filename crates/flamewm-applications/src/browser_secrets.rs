@@ -252,7 +252,10 @@ mod tests {
         ] {
             let argv = vec!["chromium".to_owned(), flag.to_owned()];
             let command = browser_launch_command("chromium", &argv, Some(&id)).unwrap();
-            assert_eq!(command.get_args().next(), Some(std::ffi::OsStr::new(expected)));
+            assert_eq!(
+                command.get_args().next(),
+                Some(std::ffi::OsStr::new(expected))
+            );
         }
         let argv = vec!["chromium".to_owned(), "--password-store=basic".to_owned()];
         let command = browser_launch_command("chromium", &argv, Some(&id)).unwrap();
