@@ -200,9 +200,25 @@ pub fn can_keep_in_dock(app_id: &str) -> bool {
     flamewm_platform::settings::is_valid_dock_app_id(app_id)
 }
 
+/// Whether the right-click menu offers Keep in dock: the id must be one the settings store
+/// accepts, and the stored list (hidden pins included) must have room under the visible pin cap,
+/// the same limit `pin_app` enforces when the pin is written.
+#[must_use]
+pub fn keep_offered(app_id: &str, stored_len: usize) -> bool {
+    stored_len < MAX_VISIBLE_PINS && can_keep_in_dock(app_id)
+}
+
 #[cfg(test)]
 mod keep_in_dock_tests {
-    use super::can_keep_in_dock;
+    use super::{can_keep_in_dock, keep_offered};
+    use flamewm_shell_core::dock::MAX_VISIBLE_PINS;
+
+    #[test]
+    fn keep_is_not_offered_once_the_visible_pin_cap_is_full() {
+        assert!(keep_offered("firefox", MAX_VISIBLE_PINS - 1));
+        assert!(!keep_offered("firefox", MAX_VISIBLE_PINS));
+        assert!(!keep_offered("Minecraft Launcher", 0));
+    }
 
     #[test]
     fn keep_offers_only_ids_the_settings_store_accepts() {

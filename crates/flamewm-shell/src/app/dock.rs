@@ -1785,7 +1785,7 @@ impl ShellLoop {
             return;
         };
         let mut items = flamewm_shell_core::dock::menu_items(entry.pinned, entry.running);
-        if !dock::can_keep_in_dock(&entry.app_id) {
+        if !dock::keep_offered(&entry.app_id, self.stored_dock_pins().len()) {
             items.retain(|item| *item != flamewm_shell_core::dock::DockMenuAction::KeepInDock);
         }
         let scale = rect.2 as f32 / frame.width.max(1.0);
