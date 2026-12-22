@@ -510,6 +510,7 @@ fn snap_finalizes_left_half() {
         &s0,
         FrameEvent::Snap {
             target: SnapTarget::Left,
+            work_area: WA,
         },
     );
     assert_eq!(s1.placement.mode, PlacementMode::Snapped(SnapTarget::Left));
@@ -521,12 +522,30 @@ fn snap_finalizes_left_half() {
 }
 
 #[test]
+fn snap_uses_the_zone_output_not_the_frame_output() {
+    // Frame sits on output A (x 0..1920); the release zone is output B (x 1920..3840).
+    let output_b = RootRect::new(1920, 0, 1920, 1080);
+    let s0 = floating_state();
+    let (s1, e1) = reduce(
+        &s0,
+        FrameEvent::Snap {
+            target: SnapTarget::Left,
+            work_area: output_b,
+        },
+    );
+    assert_eq!(s1.placement.mode, PlacementMode::Snapped(SnapTarget::Left));
+    assert_eq!(s1.placement.current, RootRect::new(1920, 0, 960, 1080));
+    assert!(has_frame(&e1, 1920, 0));
+}
+
+#[test]
 fn window_margin_insets_snapped_and_maximized_frames() {
     let s0 = floating_state().with_window_margin(2);
     let (snapped, _) = reduce(
         &s0,
         FrameEvent::Snap {
             target: SnapTarget::Left,
+            work_area: WA,
         },
     );
     assert_eq!(snapped.placement.current, RootRect::new(2, 2, 957, 1076));

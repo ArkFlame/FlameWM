@@ -249,8 +249,12 @@ pub enum FrameEvent {
         root_origin: RootPoint,
         size: Option<(u32, u32)>,
     },
+    /// `work_area` is the work area of the output the target was picked on. The frame may still
+    /// sit on another output (a drag released in a zone of a different monitor), so it cannot be
+    /// derived from the frame rect.
     Snap {
         target: SnapTarget,
+        work_area: RootRect,
     },
     /// Edge-tile resize: moves a snapped frame to the un-margined `tile`, keeping its snap mode.
     SnapTile {

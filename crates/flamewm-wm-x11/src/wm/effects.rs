@@ -703,7 +703,7 @@ impl<C: Connection> Wm<'_, C> {
             Some(placement),
             Some(next.placement.mode),
             match event {
-                FrameEvent::Snap { ref target } => Some(target as &dyn std::fmt::Debug),
+                FrameEvent::Snap { ref target, .. } => Some(target as &dyn std::fmt::Debug),
                 _ => None,
             },
             None,

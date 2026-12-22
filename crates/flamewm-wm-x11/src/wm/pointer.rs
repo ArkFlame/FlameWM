@@ -268,7 +268,7 @@ impl<C: Connection> Wm<'_, C> {
                 .clients
                 .get(&client_id)
                 .map_or(self.work_area(), |s| s.outer);
-            let target = self.snap_target_at(event.root_x, event.root_y, fallback);
+            let (target, zone_work) = self.snap_zone_at(event.root_x, event.root_y, fallback);
             let action = release_action_for_move(release_move, mode_before, target);
             if action != ReleaseAction::None {
                 self.reduce_and_execute(client_id, FrameEvent::Cancel)?;
@@ -278,7 +278,11 @@ impl<C: Connection> Wm<'_, C> {
                     ReleaseAction::None => {}
                     ReleaseAction::Maximize => self.toggle_maximize(client_id)?,
                     ReleaseAction::Snap(target) => {
-                        self.reduce_and_execute(client_id, FrameEvent::Snap { target })?;
+                        let work_area = to_root_rect(zone_work);
+                        self.reduce_and_execute(
+                            client_id,
+                            FrameEvent::Snap { target, work_area },
+                        )?;
                         self.mark_windows();
                         self.publish_window_state(client_id)?;
                     }
@@ -382,13 +386,7 @@ impl<C: Connection> Wm<'_, C> {
                     .clients
                     .get(&client_id)
                     .map_or_else(|| self.work_area(), |s| s.outer);
-                let (output, work) = self.snap_zones_at(event.root_x, event.root_y, fallback);
-                let target = crate::live_settings::snap_target_in_output(
-                    flamewm_api::Point::new(i32::from(event.root_x), i32::from(event.root_y)),
-                    to_core_rect(output),
-                    to_core_rect(work),
-                );
-                (target, work)
+                self.snap_zone_at(event.root_x, event.root_y, fallback)
             });
             // Same pointer and snap target as the last applied move: nothing new to
             // apply. Edge dwell is time-based, so it still runs; release never gets here.

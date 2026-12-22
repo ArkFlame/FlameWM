@@ -432,15 +432,22 @@ impl<C: Connection> Wm<'_, C> {
             )
     }
 
-    /// Snap target for a root point. Far edges use the physical output so bottom/right
-    /// docks do not hide the corners from the pointer.
-    pub(super) fn snap_target_at(&self, root_x: i16, root_y: i16, fallback: Rect) -> SnapTarget {
+    /// Snap target for a root point, with the work area of the output the target was picked on.
+    /// Far edges use the physical output so bottom/right docks do not hide the corners from the
+    /// pointer.
+    pub(super) fn snap_zone_at(
+        &self,
+        root_x: i16,
+        root_y: i16,
+        fallback: Rect,
+    ) -> (SnapTarget, Rect) {
         let (output, work) = self.snap_zones_at(root_x, root_y, fallback);
-        crate::live_settings::snap_target_in_output(
+        let target = crate::live_settings::snap_target_in_output(
             flamewm_api::Point::new(i32::from(root_x), i32::from(root_y)),
             to_core_rect(output),
             to_core_rect(work),
-        )
+        );
+        (target, work)
     }
 }
 

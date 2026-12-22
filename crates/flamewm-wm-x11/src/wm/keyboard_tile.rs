@@ -189,7 +189,12 @@ impl<C: Connection> Wm<'_, C> {
                 let Some(target) = snap_for(tile) else {
                     return Ok(());
                 };
-                self.reduce_and_execute(client, FrameEvent::Snap { target })?;
+                // Keyboard tiles snap on the frame's own output.
+                let Some(outer) = self.clients.get(&client).map(|state| state.outer) else {
+                    return Ok(());
+                };
+                let work_area = to_root_rect(self.work_area_for_rect(outer));
+                self.reduce_and_execute(client, FrameEvent::Snap { target, work_area })?;
                 self.mark_windows();
                 self.publish_window_state(client)
             }

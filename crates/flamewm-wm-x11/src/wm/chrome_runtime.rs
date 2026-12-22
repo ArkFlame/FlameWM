@@ -592,6 +592,20 @@ mod tests {
     }
 
     #[test]
+    fn same_presence_icon_replacement_is_painted_after_invalidate() {
+        let mut runtime = ChromeRuntime::new();
+        runtime.scene_for(&identity(), state(), Some(&catalog_icon()));
+        let replacement = IconImage {
+            width: 2,
+            height: 2,
+            argb: vec![0xffaa_bbcc; 4],
+        };
+        runtime.invalidate();
+        let scene = runtime.scene_for(&identity(), state(), Some(&replacement));
+        assert_eq!(scene.icon.as_ref(), Some(&replacement));
+    }
+
+    #[test]
     fn missing_icon_clears_slot_only_when_caller_passes_none() {
         let mut runtime = ChromeRuntime::new();
         runtime.scene_for(&identity(), state(), Some(&catalog_icon()));

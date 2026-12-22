@@ -229,8 +229,10 @@ pub fn reduce_owned(
             ]);
             (state, effects)
         }
-        FrameEvent::Snap { target } => {
-            let rect = state.layout_rect(snap_rect(state.work_area, target));
+        FrameEvent::Snap { target, work_area } => {
+            // The zone's output owns the snapped frame from here on.
+            state.work_area = work_area;
+            let rect = state.layout_rect(snap_rect(work_area, target));
             state.session = InteractionSession::Idle;
             if state.placement.mode == PlacementMode::Floating {
                 state.placement.resume = Some(PlacementSnapshot {

@@ -63,6 +63,11 @@ impl<C: Connection> Wm<'_, C> {
                     .icon
                     .is_none()
                     .then(|| "catalog-raster-invalid".to_owned());
+                // The cached scene keys the icon by presence only: a replacement of the same
+                // presence would keep painting the previous raster unless it is rebuilt here.
+                if let Some(runtime) = self.chrome_runtimes.get_mut(&client_id) {
+                    runtime.invalidate();
+                }
                 self.mark_windows();
                 let _ = self.paint_chrome(client_id);
             }
