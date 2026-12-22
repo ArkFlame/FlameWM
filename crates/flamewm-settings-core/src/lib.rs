@@ -738,6 +738,227 @@ impl<T: ControlTransport> SettingsClient<T> {
     }
 }
 
+/// One ordered unit of Settings control work. The Settings UI queues these on a control worker
+/// that owns its own connection, so the UI thread never waits on the bus. Each variant maps to one
+/// [`SettingsClient`] method, and [`run_settings_job`] runs the same code on the worker and on the
+/// synchronous fallback. Jobs carry their inputs, so a worker needs no UI state to run them.
+pub enum SettingsJob {
+    SetSetting {
+        key: String,
+        value: SettingValue,
+    },
+    ApplySettings(Vec<SettingsChange>),
+    ResetSection(String),
+    SetTaskbarHeight(u16),
+    SetShellScale {
+        output: OutputId,
+        percent: u16,
+    },
+    SetPanelEdge {
+        output: OutputId,
+        edge: PanelEdge,
+    },
+    /// `expected_generation` is the topology the caller planned from; a changed topology is refused.
+    BeginDisplayMode {
+        output: OutputId,
+        mode: ModeId,
+        expected_generation: u64,
+        now_ms: u64,
+    },
+    SetDisplayArrangement {
+        placements: Vec<OutputPlacement>,
+        expected_generation: u64,
+        now_ms: u64,
+    },
+    SetPrimaryDisplay {
+        output: OutputId,
+        now_ms: u64,
+    },
+    SetDisplayRotation {
+        output: OutputId,
+        rotation: Rotation,
+        now_ms: u64,
+    },
+    KeepDisplayMode {
+        now_ms: u64,
+    },
+    RevertDisplayMode,
+    BeginHotkeyCapture(String),
+    /// Captures `binding` into the open capture and commits it; `Escape` clears the row.
+    CommitHotkeyCapture(String),
+    CancelHotkeyCapture,
+    ResetHotkey(String),
+    RefreshSettings,
+    RefreshDisplays,
+    RefreshShortcuts,
+    RefreshPanels,
+}
+
+/// Runs one job against `client`. A write first refreshes the section it reads its revision from,
+/// so a change made elsewhere is never written over. The job's own refresh and write share the
+/// client's cache, so a later job in the same queue sees this one's result.
+pub fn run_settings_job<T: ControlTransport>(
+    client: &mut SettingsClient<T>,
+    job: SettingsJob,
+) -> Result<(), ControlError> {
+    match job {
+        SettingsJob::SetSetting { key, value } => {
+            client.refresh_settings()?;
+            client.apply_setting(key, value)
+        }
+        SettingsJob::ApplySettings(changes) => {
+            client.refresh_settings()?;
+            client.apply_settings(changes)
+        }
+        SettingsJob::ResetSection(section) => {
+            client.refresh_settings()?;
+            client.reset_section(section)
+        }
+        SettingsJob::SetTaskbarHeight(height) => {
+            client.refresh_settings()?;
+            client.set_taskbar_height(height)
+        }
+        SettingsJob::SetShellScale { output, percent } => {
+            client.refresh_displays()?;
+            select_job_output(client, &output)?;
+            client.set_shell_scale(percent)
+        }
+        SettingsJob::SetPanelEdge { output, edge } => {
+            client.refresh_panels()?;
+            client.set_panel_edge(output, edge)
+        }
+        SettingsJob::BeginDisplayMode {
+            output,
+            mode,
+            expected_generation,
+            now_ms,
+        } => {
+            client.refresh_displays()?;
+            check_generation(client, expected_generation)?;
+            select_job_output(client, &output)?;
+            client.begin_display_mode(mode, now_ms).map(|_| ())
+        }
+        SettingsJob::SetDisplayArrangement {
+            placements,
+            expected_generation,
+            now_ms,
+        } => {
+            client.refresh_displays()?;
+            check_generation(client, expected_generation)?;
+            client.set_display_arrangement(placements, now_ms).map(|_| ())
+        }
+        SettingsJob::SetPrimaryDisplay { output, now_ms } => {
+            client.refresh_displays()?;
+            client.set_primary_display(output, now_ms).map(|_| ())
+        }
+        SettingsJob::SetDisplayRotation {
+            output,
+            rotation,
+            now_ms,
+        } => {
+            client.refresh_displays()?;
+            client.set_display_rotation(output, rotation, now_ms).map(|_| ())
+        }
+        SettingsJob::KeepDisplayMode { now_ms } => client.keep_display_mode(now_ms),
+        SettingsJob::RevertDisplayMode => client.revert_display_mode(),
+        SettingsJob::BeginHotkeyCapture(action) => {
+            client.refresh_shortcuts()?;
+            client.begin_hotkey_capture(action)
+        }
+        SettingsJob::CommitHotkeyCapture(binding) => {
+            // No open capture means the begin failed; its error is already reported.
+            if !client.capture_hotkey(&binding) {
+                return Ok(());
+            }
+            client.refresh_shortcuts()?;
+            client.commit_hotkey_capture()
+        }
+        SettingsJob::CancelHotkeyCapture => client.cancel_hotkey_capture(),
+        SettingsJob::ResetHotkey(action) => {
+            client.refresh_shortcuts()?;
+            client.reset_hotkey(action)
+        }
+        SettingsJob::RefreshSettings => client.refresh_settings(),
+        SettingsJob::RefreshDisplays => client.refresh_displays(),
+        SettingsJob::RefreshShortcuts => client.refresh_shortcuts(),
+        SettingsJob::RefreshPanels => client.refresh_panels(),
+    }
+}
+
+fn select_job_output<T: ControlTransport>(
+    client: &mut SettingsClient<T>,
+    output: &OutputId,
+) -> Result<(), ControlError> {
+    if client.select_output(output) {
+        Ok(())
+    } else {
+        Err(missing_snapshot("selected output"))
+    }
+}
+
+fn check_generation<T: ControlTransport>(
+    client: &SettingsClient<T>,
+    expected: u64,
+) -> Result<(), ControlError> {
+    if client.displays().map_or(0, |snapshot| snapshot.generation) == expected {
+        return Ok(());
+    }
+    Err(ControlError {
+        name: "com.arkflame.FlameWM1.Error.StaleRevision",
+        code: flamewm_api::ErrorCode::StaleRevision,
+        message: "display topology changed; the change was not applied, retry it".to_owned(),
+    })
+}
+
+/// What a worker's [`SettingsClient`] holds beyond the UI-only page and selected output. The worker
+/// sends it back after each job, and the UI-side client adopts it in the order the jobs ran.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsState {
+    settings: Option<SettingsSnapshot>,
+    displays: Option<DisplaySnapshot>,
+    shortcuts: Option<ShortcutSnapshot>,
+    panels: Option<PanelsSnapshot>,
+    pending_display_transaction: Option<TransactionId>,
+    hotkey_capture_lease: Option<u64>,
+    hotkey_capture: Option<HotkeyCapture>,
+}
+
+impl<T: ControlTransport> SettingsClient<T> {
+    #[must_use]
+    pub fn state(&self) -> SettingsState {
+        SettingsState {
+            settings: self.settings.clone(),
+            displays: self.displays.clone(),
+            shortcuts: self.shortcuts.clone(),
+            panels: self.panels.clone(),
+            pending_display_transaction: self.ui.pending_display_transaction,
+            hotkey_capture_lease: self.ui.hotkey_capture_lease,
+            hotkey_capture: self.ui.hotkey_capture.clone(),
+        }
+    }
+
+    /// Adopts a worker's state. Settings keeps the revision rule of [`Self::adopt_settings`]. The
+    /// transaction and capture fields follow the worker, whose jobs are their only writers.
+    pub fn adopt_state(&mut self, state: SettingsState) {
+        if let Some(settings) = state.settings {
+            self.adopt_settings(settings);
+        }
+        if let Some(displays) = state.displays {
+            self.reconcile_selected_output(&displays);
+            self.displays = Some(displays);
+        }
+        if state.shortcuts.is_some() {
+            self.shortcuts = state.shortcuts;
+        }
+        if state.panels.is_some() {
+            self.panels = state.panels;
+        }
+        self.ui.pending_display_transaction = state.pending_display_transaction;
+        self.ui.hotkey_capture_lease = state.hotkey_capture_lease;
+        self.ui.hotkey_capture = state.hotkey_capture;
+    }
+}
+
 fn expect_unit(response: ControlResponse) -> Result<(), ControlError> {
     if response == ControlResponse::Unit {
         Ok(())

@@ -1,7 +1,9 @@
 //! Split from `lib.rs` (`app_impl_2`); see crate docs.
 
 use super::*;
+use crate::settings_jobs::JobFollow;
 use flamewm_api::settings::SettingsChange;
+use flamewm_settings_core::SettingsJob;
 
 /// Projects one visible theme row, writing only the nodes whose cached key changed. A row
 /// whose name and preview keys match `row` issues no write.
@@ -231,8 +233,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         managed: String,
     ) -> Result<(), String> {
         let previous = self.text_setting(key).unwrap_or_default();
-        self.apply_text(key, managed.clone())?;
-        self.release_managed_copy(key, &previous, &managed)
+        let follow = JobFollow::ReleaseManaged {
+            key: key.to_owned(),
+            previous,
+            managed: managed.clone(),
+        };
+        self.apply_text_then(key, managed, follow)
     }
 
     /// Deletes the managed copy `previous` after `key` moved from it to `current`. Imports are
@@ -261,27 +267,39 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn apply_text(&mut self, key: &str, value: String) -> Result<(), String> {
-        self.flush_drag_writes()?;
+        self.apply_text_then(key, value, JobFollow::None)
+    }
+
+    /// Queues a text write; `follow` runs once the write's reply is adopted.
+    pub(crate) fn apply_text_then(
+        &mut self,
+        key: &str,
+        value: String,
+        follow: JobFollow,
+    ) -> Result<(), String> {
         // Accent has no switch: choosing one turns its progressive-disclosure switch on in the same
         // transaction, so the chosen colour applies (switch off resolves accent to the default).
+        let mut changes = vec![SettingsChange {
+            key: key.to_owned(),
+            value: Some(SettingValue::Text(value)),
+        }];
         if key == "accent" && !self.bool_setting("accentCustom") {
-            return self
-                .client
-                .apply_settings(vec![
-                    SettingsChange {
-                        key: key.to_owned(),
-                        value: Some(SettingValue::Text(value)),
-                    },
-                    SettingsChange {
-                        key: "accentCustom".to_owned(),
-                        value: Some(SettingValue::Boolean(true)),
-                    },
-                ])
-                .map_err(control_error);
+            changes.push(SettingsChange {
+                key: "accentCustom".to_owned(),
+                value: Some(SettingValue::Boolean(true)),
+            });
         }
-        self.client
-            .apply_setting(key, SettingValue::Text(value))
-            .map_err(control_error)
+        self.submit_settings_changes(changes, follow)
+    }
+
+    /// Queues one transaction of setting writes, after this thread's pending drag writes land.
+    pub(crate) fn submit_settings_changes(
+        &mut self,
+        changes: Vec<SettingsChange>,
+        follow: JobFollow,
+    ) -> Result<(), String> {
+        self.flush_drag_writes()?;
+        self.submit_job(SettingsJob::ApplySettings(changes), follow)
     }
 
     /// True when a progressive-disclosure group's switch is on (`settings_groups::is_group_custom`).
@@ -447,9 +465,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .as_ref()
             .ok_or_else(|| "select an active monitor before arranging".to_owned())?
             .clone();
-        // Validate against a *fresh* WM snapshot instead of a stale Settings
-        // projection. The external RandR adapter never saves optimistic state.
-        self.client.refresh_displays().map_err(control_error)?;
+        // Plan from the WM snapshot the Displays signal keeps current. The worker refreshes the
+        // topology before it applies, and refuses the plan if the generation has moved.
         let snapshot = self
             .client
             .displays()
@@ -457,13 +474,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let Some(layout) = display_layout::plan(snapshot, &output, side)? else {
             return Ok(());
         };
+        let expected_generation = snapshot.generation;
         // The WM applies the placements in a keep/revert transaction (15 s deadline).
         // The order is persisted only when the user keeps it.
-        self.client
-            .set_display_arrangement(display_layout::placements(&layout), monotonic_now_ms())
-            .map_err(control_error)?;
+        self.submit_job(
+            SettingsJob::SetDisplayArrangement {
+                placements: display_layout::placements(&layout),
+                expected_generation,
+                now_ms: monotonic_now_ms(),
+            },
+            JobFollow::Arrangement(layout),
+        )?;
         self.pending_rotation = None;
-        self.pending_arrangement = Some(layout);
         Ok(())
     }
 
@@ -478,10 +500,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.pending_arrangement = None;
         self.pending_rotation = None;
         self.display_canvas = None;
-        self.client
-            .set_primary_display(output, monotonic_now_ms())
-            .map(|_| ())
-            .map_err(control_error)
+        self.submit_job(
+            SettingsJob::SetPrimaryDisplay {
+                output,
+                now_ms: monotonic_now_ms(),
+            },
+            JobFollow::None,
+        )
     }
 
     pub(crate) fn set_display_rotation(
@@ -495,11 +520,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .clone();
         self.pending_arrangement = None;
         self.display_canvas = None;
-        self.client
-            .set_display_rotation(output.clone(), rotation, monotonic_now_ms())
-            .map_err(control_error)?;
-        self.pending_rotation = Some((output, rotation));
-        Ok(())
+        self.submit_job(
+            SettingsJob::SetDisplayRotation {
+                output: output.clone(),
+                rotation,
+                now_ms: monotonic_now_ms(),
+            },
+            JobFollow::Rotation(output, rotation),
+        )
     }
 
     pub(crate) fn begin_display_mode(&mut self, mode: ModeId) -> Result<(), String> {
@@ -507,10 +535,26 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.pending_arrangement = None;
         self.pending_rotation = None;
         self.display_canvas = None;
-        self.client
-            .begin_display_mode(mode, now_ms)
-            .map(|_| ())
-            .map_err(control_error)
+        let output = self
+            .client
+            .ui()
+            .selected_output
+            .clone()
+            .ok_or_else(|| "select an active monitor first".to_owned())?;
+        let expected_generation = self
+            .client
+            .displays()
+            .ok_or_else(|| "display state unavailable".to_owned())?
+            .generation;
+        self.submit_job(
+            SettingsJob::BeginDisplayMode {
+                output,
+                mode,
+                expected_generation,
+                now_ms,
+            },
+            JobFollow::None,
+        )
     }
 
     pub(crate) fn handle_hotkey(
@@ -521,21 +565,36 @@ impl<T: ControlTransport> SettingsApplication<T> {
         match operation {
             HotkeyOperation::Capture => {
                 self.hotkey_armed = false;
-                self.client
-                    .begin_hotkey_capture(action)
-                    .map_err(control_error)?;
-                self.hotkey_armed = true;
-                Ok(())
+                self.submit_job(
+                    SettingsJob::BeginHotkeyCapture(action.to_owned()),
+                    JobFollow::ArmHotkey,
+                )
             }
             HotkeyOperation::Clear => {
-                self.client
-                    .begin_hotkey_capture(action)
-                    .map_err(control_error)?;
-                self.client.capture_hotkey("Escape");
-                self.client.commit_hotkey_capture().map_err(control_error)
+                self.submit_job(
+                    SettingsJob::BeginHotkeyCapture(action.to_owned()),
+                    JobFollow::None,
+                )?;
+                self.submit_job(
+                    SettingsJob::CommitHotkeyCapture("Escape".to_owned()),
+                    JobFollow::None,
+                )
             }
-            HotkeyOperation::Reset => self.client.reset_hotkey(action).map_err(control_error),
+            HotkeyOperation::Reset => self.submit_job(
+                SettingsJob::ResetHotkey(action.to_owned()),
+                JobFollow::None,
+            ),
         }
+    }
+
+    /// Queues the commit of the open capture as `binding`. Key handling is disarmed while it is in
+    /// flight, and a refused commit re-arms it so the capture can be retried.
+    fn submit_hotkey_commit(&mut self, binding: &str) -> Result<(), String> {
+        self.hotkey_armed = false;
+        self.submit_job(
+            SettingsJob::CommitHotkeyCapture(binding.to_owned()),
+            JobFollow::CommitHotkey,
+        )
     }
 
     /// Commits the armed hotkey capture on a non-modifier key release.
@@ -554,16 +613,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         match binding {
             "Backspace" => {
-                self.client.cancel_hotkey_capture().map_err(control_error)?;
                 self.hotkey_armed = false;
-                self.client.reset_hotkey(action).map_err(control_error)
+                self.submit_job(SettingsJob::CancelHotkeyCapture, JobFollow::None)?;
+                self.submit_job(SettingsJob::ResetHotkey(action), JobFollow::None)
             }
-            "Escape" => {
-                self.client.capture_hotkey("Escape");
-                self.client.commit_hotkey_capture().map_err(control_error)?;
-                self.hotkey_armed = false;
-                Ok(())
-            }
+            "Escape" => self.submit_hotkey_commit("Escape"),
             _ => {
                 if let Some(owner) = self.duplicate_owner(&action, binding) {
                     return Err(format!(
@@ -571,10 +625,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         shortcut_label(&owner)
                     ));
                 }
-                self.client.capture_hotkey(binding);
-                self.client.commit_hotkey_capture().map_err(control_error)?;
-                self.hotkey_armed = false;
-                Ok(())
+                self.submit_hotkey_commit(binding)
             }
         }
     }
@@ -709,15 +760,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         }
         let value = stepped_setting(self.setting_value(key), next)?;
-        self.client.apply_setting(key, value).map_err(control_error)
+        self.submit_job(
+            SettingsJob::SetSetting {
+                key: key.to_owned(),
+                value,
+            },
+            JobFollow::None,
+        )
     }
 
     pub(crate) fn set_taskbar_size(&mut self, direction: i8) -> Result<(), String> {
         let height = self.integer_setting("taskbarHeight")?;
         let sizes = [34_i64, 44, 52, 64, 72];
-        self.client
-            .set_taskbar_height(cycle_value(&sizes, height, direction) as u16)
-            .map_err(control_error)
+        let height = cycle_value(&sizes, height, direction) as u16;
+        self.submit_job(SettingsJob::SetTaskbarHeight(height), JobFollow::None)
     }
 
     /// Steps `fontFamily` through every installed family (`step` 1 = next, -1 = previous), wrapping.
@@ -927,9 +983,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     pub(crate) fn cycle_panel_edge(&mut self) -> Result<(), String> {
         let (output, edge) = self.selected_panel()?;
-        self.client
-            .set_panel_edge(output, next_edge(edge))
-            .map_err(control_error)
+        self.submit_job(
+            SettingsJob::SetPanelEdge {
+                output,
+                edge: next_edge(edge),
+            },
+            JobFollow::None,
+        )
     }
 
     pub(crate) fn selected_panel(&self) -> Result<(OutputId, PanelEdge), String> {
@@ -958,12 +1018,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn setting_value(&self, key: &str) -> Option<&SettingValue> {
-        self.client
-            .settings()
-            .and_then(|snapshot| snapshot.values.get(key))
+        self.queued_setting(key).or_else(|| {
+            self.client
+                .settings()
+                .and_then(|snapshot| snapshot.values.get(key))
+        })
     }
 
     pub(crate) fn percent_setting(&self, key: &str) -> Result<u8, String> {
+        if let Some(SettingValue::Percent(value)) = self.queued_setting(key) {
+            return Ok(*value);
+        }
         self.client
             .settings()
             .and_then(|snapshot| flamewm_api::settings::percent_value(snapshot, key))
@@ -980,6 +1045,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn integer_setting(&self, key: &str) -> Result<i64, String> {
+        if let Some(SettingValue::Integer(value)) = self.queued_setting(key) {
+            return Ok(*value);
+        }
         self.client
             .settings()
             .and_then(|snapshot| {
@@ -1007,6 +1075,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Boolean setting value; an absent or non-boolean key reads as OFF.
     pub(crate) fn bool_setting(&self, key: &str) -> bool {
+        if let Some(SettingValue::Boolean(value)) = self.queued_setting(key) {
+            return *value;
+        }
         self.client
             .settings()
             .and_then(|snapshot| flamewm_api::settings::boolean_value(snapshot, key))

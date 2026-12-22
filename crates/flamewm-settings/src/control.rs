@@ -10,7 +10,8 @@ use flamewm_control_dbus::{ControlClient, ControlSignalClient};
 use flamewm_control_wire::ControlSignal;
 use flamewm_dbus_reactor::BusKind;
 use flamewm_settings_core::{
-    ControlTransport, DragWriteOutcome, DragWriteQueue, SettingsClient, apply_drag_batch,
+    ControlTransport, DragWriteOutcome, DragWriteQueue, SettingsClient, SettingsJob,
+    SettingsState, apply_drag_batch, run_settings_job,
 };
 
 use crate::file_chooser::publish_background_completion;
@@ -198,6 +199,88 @@ fn run_drag_writer(commands: &Receiver<(String, SettingValue)>, replies: &Sender
             }
             Err(TryRecvError::Disconnected) => return,
         }
+    }
+}
+
+/// Reply the settings worker publishes after each job, in the order the jobs ran.
+pub(crate) struct SettingsReply {
+    pub(crate) seq: u64,
+    pub(crate) result: Result<(), ControlError>,
+    pub(crate) state: SettingsState,
+}
+
+/// What the settings worker publishes: a finished job, or why it stopped.
+pub(crate) enum SettingsWorkerEvent {
+    Done(SettingsReply),
+    /// The worker could not connect and has stopped. The next action starts a new one.
+    Lost(String),
+}
+
+/// Owns one control connection for the Settings UI's writes and reactive reads. Jobs run one at a
+/// time in queue order, so a write never overtakes an earlier one. The UI thread queues jobs and
+/// adopts the replies in `poll_background`; it never waits on the bus.
+pub(crate) struct SettingsWorker {
+    jobs: Sender<(u64, SettingsJob)>,
+    replies: Receiver<SettingsWorkerEvent>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl SettingsWorker {
+    pub(crate) fn start() -> Result<Self, String> {
+        let (jobs, job_rx) = mpsc::channel::<(u64, SettingsJob)>();
+        let (reply_tx, replies) = mpsc::channel::<SettingsWorkerEvent>();
+        let thread = thread::Builder::new()
+            .name("flamewm-settings-control".to_owned())
+            .spawn(move || run_settings_worker(&job_rx, &reply_tx))
+            .map_err(|error| format!("could not start settings control worker: {error}"))?;
+        Ok(Self {
+            jobs,
+            replies,
+            thread,
+        })
+    }
+
+    /// Queues one job. `false` means the worker thread has exited.
+    #[must_use]
+    pub(crate) fn send(&self, seq: u64, job: SettingsJob) -> bool {
+        self.jobs.send((seq, job)).is_ok()
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<SettingsWorkerEvent, TryRecvError> {
+        self.replies.try_recv()
+    }
+
+    /// Ends the worker after its queued jobs run, and waits for it. Used on exit, where a job
+    /// queued last (the hotkey lease release) must finish before the process ends.
+    pub(crate) fn shutdown(self) {
+        let Self {
+            jobs,
+            replies,
+            thread,
+        } = self;
+        drop(jobs);
+        drop(replies);
+        let _ = thread.join();
+    }
+}
+
+fn run_settings_worker(jobs: &Receiver<(u64, SettingsJob)>, replies: &Sender<SettingsWorkerEvent>) {
+    let connection = match SettingsControl::connect_session() {
+        Ok(connection) => connection,
+        Err(error) => {
+            publish_background_completion(replies, SettingsWorkerEvent::Lost(error.to_string()));
+            return;
+        }
+    };
+    let mut client = SettingsClient::new(connection);
+    while let Ok((seq, job)) = jobs.recv() {
+        let result = run_settings_job(&mut client, job);
+        let reply = SettingsReply {
+            seq,
+            result,
+            state: client.state(),
+        };
+        publish_background_completion(replies, SettingsWorkerEvent::Done(reply));
     }
 }
 

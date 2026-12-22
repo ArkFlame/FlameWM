@@ -23,6 +23,7 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
     let mut application = SettingsApplication::new(crate::fixture_transport::connect()?);
     application.client_mut().set_page(options.page);
     application.start_drag_writer();
+    application.start_settings_worker();
     application.appearance_tab = options.appearance_tab;
     let mut document = view::document_with_backdrop(application.client().settings())?;
     if let Err(message) = application.refresh(&mut document) {
@@ -192,8 +193,9 @@ fn defer_scope(deferred: &mut Vec<SettingsScope>, scope: SettingsScope) {
 }
 
 impl<T: ControlTransport> SettingsApplication<T> {
-    /// Performs the authoritative reads deferred while hidden. Each section is read once however
-    /// many signals arrived. The document settles once, and only when the window is visible.
+    /// Queues the authoritative reads deferred while hidden. Each section is read once however
+    /// many signals arrived. The replies are adopted, and the document settles, in
+    /// `poll_background`, which keeps a hidden window from projecting.
     pub(crate) fn flush_deferred_scopes(
         &mut self,
         deferred: &mut Vec<SettingsScope>,
@@ -203,29 +205,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         }
         let mut errors = Vec::new();
-        let mut refreshed = false;
         for scope in std::mem::take(&mut *deferred) {
             let result = match scope {
-                SettingsScope::Settings => {
-                    if let Err(message) = self.request_settings_refresh(document) {
-                        errors.push(message);
-                    }
-                    continue;
-                }
-                SettingsScope::Displays => self.client_mut().refresh_displays(),
-                SettingsScope::Shortcuts => self.client_mut().refresh_shortcuts(),
-                SettingsScope::Panels => self.client_mut().refresh_panels(),
+                SettingsScope::Settings => self.request_settings_refresh(document),
+                other => self.request_section(other),
             };
-            match result {
-                Ok(()) => refreshed = true,
-                Err(error) => errors.push(crate::control_error(error)),
+            if let Err(message) = result {
+                errors.push(message);
             }
-        }
-        if refreshed
-            && !self.is_obscured()
-            && let Err(message) = self.settle(document)
-        {
-            errors.push(message);
         }
         if errors.is_empty() {
             Ok(())
@@ -246,43 +233,25 @@ fn known_revisions<T: ControlTransport>(application: &SettingsApplication<T>) ->
 }
 
 impl<T: ControlTransport> SettingsApplication<T> {
-    /// Refreshes one authoritative section named by a bus signal, then projects the document.
-    /// It shares the private `settle` path with user actions, so the other sections stay untouched.
+    /// Queues the authoritative read of the section a bus signal named. Every section read runs on
+    /// the control worker; its reply is adopted, and the document projected once, in
+    /// `poll_background`. A hidden window projects on uncover.
     pub(crate) fn reproject(
         &mut self,
         scope: SettingsScope,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        // The panels snapshot is a full clone; only the Panels scope compares it. Cloning it on
-        // every other wake would allocate a whole snapshot just to discard the comparison.
-        let panels_before = if scope == SettingsScope::Panels {
-            self.client().panels().cloned()
-        } else {
-            None
-        };
-        let refreshed = match scope {
-            // Settings reads run on a worker; the result is adopted in `poll_background`.
-            SettingsScope::Settings => return self.request_settings_refresh(document),
-            SettingsScope::Displays => self.client_mut().refresh_displays(),
-            SettingsScope::Shortcuts => self.client_mut().refresh_shortcuts(),
-            SettingsScope::Panels => self.client_mut().refresh_panels(),
-        };
-        refreshed.map_err(crate::control_error)?;
-        if !panels_refresh_changed(scope, panels_before.as_ref(), self.client().panels()) {
-            return Ok(());
+        match scope {
+            SettingsScope::Settings => self.request_settings_refresh(document),
+            other => self.request_section(other),
         }
-        if self.is_obscured() {
-            // State is current now; the document is projected once when the window is uncovered.
-            return Ok(());
-        }
-        self.settle(document)
     }
 }
 
 /// A Panels wake whose refreshed snapshot equals the one already projected needs no document
 /// settle. Window churn bumps the panels revision without changing what the Taskbar page shows,
 /// and each settle rebuilds the whole document on the reactor thread.
-fn panels_refresh_changed<T: PartialEq>(
+pub(crate) fn panels_refresh_changed<T: PartialEq>(
     scope: SettingsScope,
     before: Option<&T>,
     after: Option<&T>,

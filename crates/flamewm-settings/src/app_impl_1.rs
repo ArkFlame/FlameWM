@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::default_apps_page::EffectiveHandler;
+use crate::settings_jobs::JobFollow;
+use flamewm_api::settings::SettingsChange;
+use flamewm_settings_core::SettingsJob;
 
 /// Fixed inline slots of the Default Applications markup: MIME rows per group and handler
 /// choices projected for the selected MIME. Bounded so the template needs no dynamic nodes.
@@ -98,6 +101,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
             settings_refresh_stale: false,
             settled_settings: None,
             settings_refresher: None,
+            settings_worker: None,
+            settings_worker_enabled: false,
+            pending_jobs: std::collections::VecDeque::new(),
+            queued_settings: Vec::new(),
+            job_seq: 0,
             open_picker_rows: std::cell::Cell::new(None),
             theme_rows: std::cell::RefCell::new(theme_picker::ThemeRowCache::new()),
             token_revision: std::cell::Cell::new(None),
@@ -350,7 +358,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             if percent == current_scale {
                                 Ok(())
                             } else {
-                                self.client.set_shell_scale(percent).map_err(control_error)
+                                self.submit_job(
+                                    SettingsJob::SetShellScale {
+                                        output: id.clone(),
+                                        percent,
+                                    },
+                                    JobFollow::None,
+                                )
                             }
                         }
                         Ok(_) => Err("display topology changed during scale adjustment".to_owned()),
@@ -509,9 +523,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         value: SettingValue,
     ) -> Result<bool, String> {
         let Some(writer) = self.drag_writer.as_ref() else {
-            self.client
-                .apply_setting(key, value)
-                .map_err(control_error)?;
+            self.submit_job(
+                SettingsJob::SetSetting {
+                    key: key.to_owned(),
+                    value,
+                },
+                JobFollow::None,
+            )?;
             return Ok(false);
         };
         queue_latest(&mut self.drag_pending, key, value.clone());
@@ -642,17 +660,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             DragWriteReply::Outcome(DragWriteOutcome::Failed { key, value, error }) => {
                 self.settle_drag_pending(&key, &value);
-                // The refused value may have left the cache behind the server: resync it. The
-                // write error is the one the user needs; a failed resync keeps the last known
-                // value and is reported with it instead of being dropped.
-                match self.client.refresh_settings() {
+                // The refused value may have left the cache behind the server: resync it on the
+                // control worker, never on this thread. The write error is the one the user
+                // needs; a resync that cannot be queued is reported with it.
+                match self.submit_job(SettingsJob::RefreshSettings, JobFollow::None) {
                     Ok(()) => errors.push(error),
-                    Err(resync) => {
-                        errors.push(format!(
-                            "{error} (resync failed: {})",
-                            control_error(resync)
-                        ));
-                    }
+                    Err(resync) => errors.push(format!("{error} (resync failed: {resync})")),
                 }
             }
         }
@@ -934,7 +947,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     "Left" | "Down" | "Right" | "Up" | "Home" | "End"
                 )
             {
-                let (_, _, current) = self.scale_selection()?;
+                let (output, _, current) = self.scale_selection()?;
                 let Some(target) = stepped_slider_key_target(
                     &event.key,
                     i64::from(current),
@@ -946,7 +959,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 };
                 let write = match u16::try_from(target) {
                     Ok(target) if target != current => {
-                        self.client.set_shell_scale(target).map_err(control_error)
+                        self.submit_job(
+                            SettingsJob::SetShellScale {
+                                output,
+                                percent: target,
+                            },
+                            JobFollow::None,
+                        )
                     }
                     Ok(_) => Ok(()),
                     Err(_) => Err("display scale out of range".to_owned()),
@@ -969,9 +988,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 match u8::try_from(target) {
                     Ok(target) => {
                         self.flush_drag_writes()?;
-                        self.client
-                            .apply_setting(slider.key, SettingValue::Percent(target))
-                            .map_err(control_error)
+                        self.submit_job(
+                            SettingsJob::SetSetting {
+                                key: slider.key.to_owned(),
+                                value: SettingValue::Percent(target),
+                            },
+                            JobFollow::None,
+                        )
                     }
                     Err(_) => Err("settings slider value out of range".to_owned()),
                 }
@@ -995,9 +1018,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 Ok(())
             } else {
                 self.flush_drag_writes()?;
-                self.client
-                    .apply_setting("animationSpeed", SettingValue::Integer(target))
-                    .map_err(control_error)
+                self.submit_job(
+                    SettingsJob::SetSetting {
+                        key: "animationSpeed".to_owned(),
+                        value: SettingValue::Integer(target),
+                    },
+                    JobFollow::None,
+                )
             };
             return self.settle_slider_release(write, document);
         }
@@ -1049,12 +1076,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Drag acknowledgements land here, woken by the same completion source as other jobs.
         let (drag_changed, drag_errors) = self.poll_drag_writes();
         completion_errors.extend(drag_errors);
+        // Control-worker replies adopt the state their jobs left, in queue order.
+        let (job_changed, job_errors) = self.poll_settings_jobs();
+        completion_errors.extend(job_errors);
         if !self.obscured {
-            if jobs_changed || fonts_changed || drag_changed {
+            if jobs_changed || fonts_changed || drag_changed || job_changed {
                 match self.sync(document) {
                     Ok(()) => {
-                        if drag_changed {
-                            // A drag acknowledgement adopts a snapshot outside `settle`.
+                        if drag_changed || job_changed {
+                            // A drag acknowledgement or job reply adopts a snapshot outside `settle`.
                             self.note_settled();
                         }
                     }
@@ -1088,17 +1118,25 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             // The first write lands before the mode write, so a failed
                             // mode write is still a partial apply that must resync the UI.
                             ChooserTarget::Wallpaper => {
+                                // One transaction: the image and its mode land together, and the
+                                // old copy is released once the reply shows what names it.
                                 let previous = self.text_setting("wallpaper").unwrap_or_default();
-                                self.client
-                                    .set_wallpaper(managed.clone())
-                                    .map_err(control_error)
-                                    .and_then(|()| {
-                                        wallpaper_changed = true;
-                                        self.apply_text("wallpaperMode", "custom".to_owned())
-                                    })
-                                    .and_then(|()| {
-                                        self.release_managed_copy("wallpaper", &previous, &managed)
-                                    })
+                                let changes = vec![
+                                    SettingsChange {
+                                        key: "wallpaper".to_owned(),
+                                        value: Some(SettingValue::Text(managed.clone())),
+                                    },
+                                    SettingsChange {
+                                        key: "wallpaperMode".to_owned(),
+                                        value: Some(SettingValue::Text("custom".to_owned())),
+                                    },
+                                ];
+                                let follow = JobFollow::ReleaseManaged {
+                                    key: "wallpaper".to_owned(),
+                                    previous,
+                                    managed: managed.clone(),
+                                };
+                                self.submit_settings_changes(changes, follow)
                             }
                             ChooserTarget::LockBackground => self
                                 .replace_managed_copy("lockBackgroundImage", managed)
@@ -1189,7 +1227,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         match key {
             "Left" | "Right" | "Up" | "Down" | "Tab" if self.output_count() >= 2 => {
                 if self.display_canvas.is_none() {
-                    self.client.refresh_displays().map_err(control_error)?;
+                    // Built from the mirror the Displays signal keeps current. A commit carries the
+                    // canvas generation and the worker refuses it if the topology has moved since.
                     let snapshot = self
                         .client
                         .displays()
@@ -1236,7 +1275,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             // the same call as the Revert button.
             "Escape" if self.client.ui().pending_display_transaction.is_some() => {
                 self.pending_arrangement = None;
-                self.client.revert_display_mode().map_err(control_error)?;
+                self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1255,7 +1294,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// A canvas built from a fresh WM snapshot, for starting an edit.
     fn fresh_canvas(&mut self) -> Result<display_canvas::CanvasLayout, String> {
-        self.client.refresh_displays().map_err(control_error)?;
+        // The mirror is kept current by the Displays signal; the commit's generation check guards
+        // against a topology change since this canvas was built.
         let snapshot = self
             .client
             .displays()
@@ -1356,22 +1396,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .display_canvas
             .clone()
             .ok_or_else(|| "no display layout to keep".to_owned())?;
-        self.client.refresh_displays().map_err(control_error)?;
-        if self.client.displays().map_or(0, |s| s.generation) != canvas.generation() {
-            self.display_canvas = None;
-            return Err("display topology changed; the canvas was reset".into());
-        }
-        if let Err(error) = self
-            .client
-            .set_display_arrangement(canvas.placements(), monotonic_now_ms())
-        {
-            // Rejected: drop the dragged preview so the canvas re-projects the stored layout.
-            self.display_canvas = None;
-            return Err(control_error(error));
-        }
+        // The worker refreshes the topology and refuses a canvas built from another one. A refused
+        // or queued commit drops the dragged preview; the stored layout re-projects.
         self.display_canvas = None;
-        self.pending_arrangement = Some(canvas.arrangement());
-        Ok(())
+        self.submit_job(
+            SettingsJob::SetDisplayArrangement {
+                placements: canvas.placements(),
+                expected_generation: canvas.generation(),
+                now_ms: monotonic_now_ms(),
+            },
+            JobFollow::Arrangement(canvas.arrangement()),
+        )
     }
 
     pub(crate) fn settle(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
@@ -1682,7 +1717,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             action,
             SettingsAction::Hotkey(_, HotkeyOperation::Capture) | SettingsAction::NativeKeyEvent
         ) {
-            self.client.cancel_hotkey_capture().map_err(control_error)?;
+            if self.hotkey_capture_open() {
+                self.submit_job(SettingsJob::CancelHotkeyCapture, JobFollow::None)?;
+            }
             self.hotkey_armed = false;
         }
         if let Some(picker) = self.color_picker.as_mut()
@@ -1950,9 +1987,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.start_session_preview_async(SessionAction::ScreensaverPreview)?;
             }
             SettingsAction::IntegerSelect { key, value } => {
-                self.client
-                    .apply_setting(key, SettingValue::Integer(value))
-                    .map_err(control_error)?;
+                self.submit_job(
+                    SettingsJob::SetSetting {
+                        key: key.to_owned(),
+                        value: SettingValue::Integer(value),
+                    },
+                    JobFollow::None,
+                )?;
             }
             SettingsAction::Toggle(key) => {
                 let enabled = self
@@ -1974,9 +2015,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         );
                     }
                 }
-                self.client
-                    .apply_setting(key, SettingValue::Boolean(enabled))
-                    .map_err(control_error)?;
+                self.submit_job(
+                    SettingsJob::SetSetting {
+                        key: key.to_owned(),
+                        value: SettingValue::Boolean(enabled),
+                    },
+                    JobFollow::None,
+                )?;
                 if enabled && SPEECH_TOGGLES.contains(&key) {
                     start_voice_setup()?;
                 }
@@ -2020,7 +2065,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         value: Some(value),
                     })
                     .collect();
-                self.client.apply_settings(changes).map_err(control_error)?;
+                self.submit_job(SettingsJob::ApplySettings(changes), JobFollow::None)?;
             }
             SettingsAction::IntegerStep {
                 key,
@@ -2037,7 +2082,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.font_search_focused = false;
             }
             SettingsAction::ResetGlass => {
-                self.client.reset_section("glass").map_err(control_error)?;
+                self.submit_job(
+                    SettingsJob::ResetSection("glass".to_owned()),
+                    JobFollow::None,
+                )?;
             }
             SettingsAction::TextCycle { key, values } => {
                 let current = self.text_setting(key)?;
@@ -2047,9 +2095,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::TaskbarEdgeCycle => self.cycle_panel_edge()?,
             SettingsAction::TaskbarEdge(edge) => {
                 let (output, _) = self.selected_panel()?;
-                self.client
-                    .set_panel_edge(output, edge)
-                    .map_err(control_error)?;
+                self.submit_job(SettingsJob::SetPanelEdge { output, edge }, JobFollow::None)?;
             }
             // Size is the global `taskbarHeight` service setting, shared by all outputs.
             SettingsAction::TaskbarSizeCycle => self.set_taskbar_size(1)?,
@@ -2127,46 +2173,32 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             SettingsAction::DisplayBegin(mode) => self.begin_display_mode(mode)?,
             SettingsAction::DisplayScale(percent) => {
-                self.client
-                    .set_shell_scale(percent)
-                    .map_err(control_error)?;
+                let output = self
+                    .client
+                    .ui()
+                    .selected_output
+                    .clone()
+                    .ok_or_else(|| "select an active monitor first".to_owned())?;
+                self.submit_job(SettingsJob::SetShellScale { output, percent }, JobFollow::None)?;
             }
             SettingsAction::DisplayPrimary => self.set_primary_display()?,
             SettingsAction::DisplayRotation(rotation) => self.set_display_rotation(rotation)?,
             SettingsAction::DisplayKeep => {
-                let transaction = self.client.ui().pending_display_transaction;
-                self.client
-                    .keep_display_mode(monotonic_now_ms())
-                    .map_err(control_error)?;
-                let rotation = self.pending_rotation.take();
-                let arrangement = self.pending_arrangement.take();
-                // A mode, primary or rotation keep has no dragged arrangement; the reported
-                // positions still describe the layout the WM just committed.
-                if transaction.is_some() {
-                    // `keep_display_mode` already refreshed the snapshot, which carries the
-                    // active modes and the primary output. A save failure is only a warning,
-                    // never a failure of the kept transaction.
-                    let saved = match self.client.displays() {
-                        Some(snapshot) => {
-                            let plan = arrangement
-                                .unwrap_or_else(|| display_layout::current_arrangement(snapshot));
-                            let rotation = rotation
-                                .as_ref()
-                                .map(|(output, rotation)| (output, *rotation));
-                            display_layout::persist_kept(&plan, snapshot, rotation)
-                        }
-                        None => Err("display state unavailable".to_owned()),
-                    };
-                    if let Err(error) = saved {
-                        self.error = Some(format!("monitor layout kept, not saved: {error}"));
-                    }
-                }
+                // The keep's reply refreshes the snapshot the layout is saved from, and takes the
+                // pending arrangement and rotation only once the keep has landed.
+                let persist = self.client.ui().pending_display_transaction.is_some();
+                self.submit_job(
+                    SettingsJob::KeepDisplayMode {
+                        now_ms: monotonic_now_ms(),
+                    },
+                    JobFollow::KeepDisplay { persist },
+                )?;
             }
             SettingsAction::DisplayRevert => {
                 self.pending_arrangement = None;
                 self.pending_rotation = None;
                 self.display_canvas = None;
-                self.client.revert_display_mode().map_err(control_error)?;
+                self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)?;
             }
             SettingsAction::OpenUri(uri) => self.start_open_uri(uri)?,
         }

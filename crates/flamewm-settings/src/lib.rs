@@ -57,6 +57,7 @@ mod pager;
 mod probe_worker;
 mod render_backend_row;
 mod search_field;
+mod settings_jobs;
 mod sliders;
 mod startup_extras;
 mod startup_page;
@@ -188,6 +189,16 @@ pub struct SettingsApplication<T: ControlTransport> {
     settled_settings: Option<flamewm_api::settings::SettingsSnapshot>,
     /// Long-lived settings read worker with one control connection; `None` until the first read.
     settings_refresher: Option<control::SettingsRefresher>,
+    /// Control worker for writes and reactive reads. `None` in fixture runs and before a live window
+    /// starts it; `settings_worker_enabled` lets a worker that stopped be started again.
+    settings_worker: Option<control::SettingsWorker>,
+    settings_worker_enabled: bool,
+    /// Jobs queued on the worker whose replies have not landed, oldest first.
+    pending_jobs: std::collections::VecDeque<settings_jobs::PendingJob>,
+    /// Setting values that queued writes will set, keyed by the job that carries them, so reads
+    /// made before the reply (a step, a cycle) build on the value being written.
+    queued_settings: Vec<(u64, String, flamewm_api::settings::SettingValue)>,
+    job_seq: u64,
     /// Picker whose rows the last projection left visible. A closed picker hides its rows once
     /// instead of rewriting all slots on every settle.
     open_picker_rows: std::cell::Cell<Option<theme_picker::PickerKind>>,

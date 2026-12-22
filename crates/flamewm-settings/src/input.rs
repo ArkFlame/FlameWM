@@ -1,11 +1,23 @@
 //! Split from `lib.rs` (`input`); see crate docs.
 
 use super::*;
+use crate::settings_jobs::JobFollow;
+use flamewm_settings_core::SettingsJob;
 
 impl<T: ControlTransport> Drop for SettingsApplication<T> {
     fn drop(&mut self) {
         // Best effort; loss of the owning D-Bus connection also restores backend grabs.
-        let _ = self.client.cancel_hotkey_capture();
+        match self.settings_worker.take() {
+            Some(worker) => {
+                // The worker holds the capture lease. Its cancel runs after any job still
+                // queued, and the wait ends only once it has, so the grabs come back before exit.
+                let _ = worker.send(0, SettingsJob::CancelHotkeyCapture);
+                worker.shutdown();
+            }
+            None => {
+                let _ = self.client.cancel_hotkey_capture();
+            }
+        }
     }
 }
 
@@ -62,10 +74,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &mut self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        if !self.hotkey_armed {
+        if !self.hotkey_capture_open() {
             return Ok(());
         }
-        self.client.cancel_hotkey_capture().map_err(control_error)?;
+        self.submit_job(SettingsJob::CancelHotkeyCapture, JobFollow::None)?;
         self.hotkey_armed = false;
         self.settle(document)
     }
