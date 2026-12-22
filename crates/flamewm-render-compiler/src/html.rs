@@ -52,10 +52,10 @@ pub fn parse_html(input: &str) -> Result<ParsedHtml, String> {
                 .map(|offset| cursor + offset)
                 .unwrap_or(bytes.len());
             let raw = &input[cursor..next];
-            // Collapse source whitespace before decoding, so characters that come from entities
-            // such as `&nbsp;` are kept instead of being collapsed away.
-            let collapsed = collapse_whitespace(raw);
-            let text = decode_entities(&collapsed);
+            // Decode first, then collapse: `&#10;` and `&#32;` act as the whitespace they name, as in
+            // a browser. `&nbsp;` decodes to U+00A0, which is not ASCII whitespace, so it survives.
+            let decoded = decode_entities(raw);
+            let text = collapse_whitespace(&decoded);
             if !text.is_empty() {
                 let parent = *stack
                     .last()
@@ -374,31 +374,37 @@ fn decode_entities(input: &str) -> Cow<'_, str> {
     while let Some(relative) = input[cursor..].find('&') {
         let start = cursor + relative;
         output.push_str(&input[cursor..start]);
-        let Some(end_rel) = input[start..].find(';') else {
-            output.push_str(&input[start..]);
-            return Cow::Owned(output);
-        };
-        let end = start + end_rel;
-        let entity = &input[start + 1..end];
-        let decoded = if let Some(hex) = entity
-            .strip_prefix("#x")
-            .or_else(|| entity.strip_prefix("#X"))
-        {
-            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-        } else if let Some(decimal) = entity.strip_prefix('#') {
-            decimal.parse::<u32>().ok().and_then(char::from_u32)
-        } else {
-            named_entity(entity)
-        };
-        if let Some(ch) = decoded {
-            output.push(ch);
-        } else {
-            output.push_str(&input[start..=end]);
+        // A reference name is ASCII letters, digits and `#`. The name ends at the first other
+        // character, so a stray `&` stays literal and the scan resumes right after it: `AT&T &amp;`
+        // keeps the `&T` and still decodes the `&amp;`.
+        let name_start = start + 1;
+        let name_end = name_start
+            + input[name_start..]
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '#'))
+                .unwrap_or(input.len() - name_start);
+        match decode_reference(&input[name_start..name_end]) {
+            Some(ch) if input[name_end..].starts_with(';') => {
+                output.push(ch);
+                cursor = name_end + 1;
+            }
+            _ => {
+                output.push('&');
+                cursor = name_start;
+            }
         }
-        cursor = end + 1;
     }
     output.push_str(&input[cursor..]);
     Cow::Owned(output)
+}
+
+fn decode_reference(name: &str) -> Option<char> {
+    if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+    } else if let Some(decimal) = name.strip_prefix('#') {
+        decimal.parse::<u32>().ok().and_then(char::from_u32)
+    } else {
+        named_entity(name)
+    }
 }
 
 /// The named references the shipped pages and typical UI markup use. Unlisted names stay literal,
@@ -471,6 +477,21 @@ mod tests {
     fn collapses_tabs_and_newlines_in_text() {
         let parsed = parse_html("<p>one\ttwo\nthree</p>").unwrap();
         assert_eq!(text_nodes(&parsed), ["one two three"]);
+    }
+
+    #[test]
+    fn numeric_whitespace_entities_collapse_like_source_whitespace() {
+        // `&#10;` must not become a hard line break in layout; a whitespace-only run vanishes.
+        let parsed = parse_html("<p>a&#10;b&#9;&#32;c</p>").unwrap();
+        assert_eq!(text_nodes(&parsed), ["a b c"]);
+        let parsed = parse_html("<p>&#10;&#32;</p>").unwrap();
+        assert!(text_nodes(&parsed).is_empty());
+    }
+
+    #[test]
+    fn stray_ampersand_does_not_swallow_a_following_reference() {
+        let parsed = parse_html("<p>AT&T &amp; co &#x26;&#38;</p>").unwrap();
+        assert_eq!(text_nodes(&parsed), ["AT&T & co &&"]);
     }
 
     #[test]
