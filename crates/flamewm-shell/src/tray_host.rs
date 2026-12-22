@@ -148,6 +148,18 @@ pub struct TrayMenuOpen {
 /// item's own `ContextMenu` call. An item that never answers must not swallow the click.
 pub const MENU_LAYOUT_DEADLINE: Duration = Duration::from_secs(2);
 
+/// Whether a press of `button` opens the item's dbusmenu instead of calling the item. A secondary
+/// press always does. An `ItemIsMenu` item is menu-only: its primary press opens the menu too, and
+/// the item's `Activate` is never sent.
+#[must_use]
+pub fn opens_item_menu(button: PointerButton, item_is_menu: bool) -> bool {
+    match button {
+        PointerButton::Secondary => true,
+        PointerButton::Primary => item_is_menu,
+        _ => false,
+    }
+}
+
 /// Pure deadline policy: `true` once a pending layout has waited at least `MENU_LAYOUT_DEADLINE`.
 #[must_use]
 pub fn layout_wait_expired(elapsed: Duration) -> bool {
@@ -588,6 +600,14 @@ impl TrayHost {
         }
         let key = key.clone();
         let menu_path = props.menu_path.clone();
+        let opens_menu = opens_item_menu(button, props.item_is_menu);
+        // A menu-opening press that cannot show the layout falls back to the item's own
+        // ContextMenu, never to Activate (an ItemIsMenu item has no meaningful Activate).
+        let method = if opens_menu {
+            ItemAction::ContextMenu
+        } else {
+            method
+        };
         let Ok(origin) = runtime.surface_device_rect(event.surface) else {
             return true;
         };
@@ -595,7 +615,7 @@ impl TrayHost {
         let y = (origin.y as i32).saturating_add(event.action.y as i32);
         // An item with a dbusmenu object shows its entries in the panel popup; its own
         // ContextMenu call is the fallback when the layout is unavailable.
-        if let (PointerButton::Secondary, Some(path)) = (button, menu_path) {
+        if let (true, Some(path)) = (opens_menu, menu_path) {
             if self
                 .menu_request
                 .as_ref()
@@ -870,6 +890,17 @@ pub(crate) fn sni_shown() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_only_items_open_their_menu_on_primary_press() {
+        // An ItemIsMenu item: primary opens the menu instead of Activate.
+        assert!(opens_item_menu(PointerButton::Primary, true));
+        // An ordinary item: primary still activates.
+        assert!(!opens_item_menu(PointerButton::Primary, false));
+        // Secondary always opens the menu; middle never does.
+        assert!(opens_item_menu(PointerButton::Secondary, false));
+        assert!(!opens_item_menu(PointerButton::Middle, true));
+    }
+
     use super::*;
 
     #[test]

@@ -122,6 +122,16 @@ impl Registry {
         gone
     }
 
+    /// Removes one item and its registrant record. `true` when the item was registered.
+    pub fn remove_item(&mut self, key: &ItemKey) -> bool {
+        self.registrants.remove(key);
+        let removed = self.items.remove(key).is_some();
+        if removed {
+            self.revision += 1;
+        }
+        removed
+    }
+
     /// Items whose `PropertiesChanged`-style signals arrive from `sender` on `path`.
     #[must_use]
     pub fn keys_for_sender(&self, sender: &str, path: &str) -> Vec<ItemKey> {
@@ -247,6 +257,24 @@ mod tests {
         assert_eq!(registry.remove_for_name(":1.5"), vec![key(":1.5")]);
         assert_eq!(registry.registered_strings(), [":1.6/StatusNotifierItem"]);
         assert_eq!(registry.remove_for_name(":9.9"), []);
+    }
+
+    #[test]
+    fn remove_item_frees_the_slot_of_an_ownerless_registration() {
+        let mut registry = Registry::default();
+        let orphan = key("org.example.Gone");
+        registry
+            .register_item_from(orphan.clone(), ":1.30")
+            .unwrap();
+        assert!(registry.remove_item(&orphan));
+        assert!(!registry.remove_item(&orphan), "second removal is a no-op");
+        assert!(registry.get(&orphan).is_none());
+        // The sender's budget is released along with the item.
+        for index in 0..MAX_ITEMS_PER_SENDER {
+            registry
+                .register_item_from(key(&format!("org.example.Again{index}")), ":1.30")
+                .unwrap();
+        }
     }
 
     #[test]

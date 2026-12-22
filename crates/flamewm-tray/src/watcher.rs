@@ -2,6 +2,7 @@
 //! `flamewm-dbus-reactor` pump. Owns no thread and no timer: all work happens in `on_ready`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 
 use flamewm_api::FlameResult;
 use flamewm_dbus_reactor::{
@@ -38,6 +39,11 @@ const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 const MAX_LAYOUT_WIRE_DEPTH: usize = 32;
 /// Total dbusmenu nodes accepted from one `GetLayout` reply, across all depths.
 const MAX_LAYOUT_NODES: usize = 4096;
+/// Longest `IconThemePath` accepted, in bytes.
+const MAX_THEME_PATH_BYTES: usize = 4096;
+/// Directory levels and entries examined when looking for an `IconName` under `IconThemePath`.
+const MAX_THEME_SCAN_DEPTH: usize = 4;
+const MAX_THEME_SCAN_ENTRIES: usize = 2048;
 
 /// `org.kde.StatusNotifierItem` methods the tray forwards on user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +109,7 @@ impl Refresh {
             return projected(name);
         }
         match name {
-            "IconName" | "IconPixmap" => self.0 & Self::ICON.0 != 0,
+            "IconName" | "IconPixmap" | "IconThemePath" => self.0 & Self::ICON.0 != 0,
             "ToolTip" => self.0 & Self::TOOLTIP.0 != 0,
             "Title" => self.0 & Self::TITLE.0 != 0,
             _ => false,
@@ -134,6 +140,8 @@ impl Refresh {
 enum Pending {
     Props(ItemKey, Refresh),
     Owner(ItemKey),
+    /// `AboutToShow` sent for a layout request; its answer sends the `GetLayout` for this menu path.
+    AboutToShow(ItemKey, String),
     Layout(ItemKey),
 }
 
@@ -228,16 +236,18 @@ impl TrayWatcher {
         self.state.registry.revision()
     }
 
-    /// Starts a dbusmenu `GetLayout` for the item's menu object. The reply arrives through
-    /// `on_ready`; collect it with `take_layout`. A new request drops any earlier reply.
+    /// Starts a dbusmenu layout read for the item's menu object: `AboutToShow(0)` first, so the
+    /// application refreshes its entries, then `GetLayout` once that call has been answered (or
+    /// has failed, since `AboutToShow` is optional). The reply arrives through `on_ready`; collect
+    /// it with `take_layout`. A new request drops any earlier reply.
     pub fn request_layout(&mut self, key: &ItemKey, menu_path: &str) -> FlameResult<()> {
-        let call = Message::new_method_call(key.service(), menu_path, MENU_INTERFACE, "GetLayout")
+        let call = Message::new_method_call(key.service(), menu_path, MENU_INTERFACE, "AboutToShow")
             .map_err(|error| {
                 flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
             })?
-            .append3(0i32, -1i32, Vec::<String>::new());
+            .append1(0i32);
         let serial = self.pump.send(call)?;
-        self.state.begin_layout(key, serial);
+        self.state.begin_layout(key, menu_path, serial);
         Ok(())
     }
 
@@ -286,11 +296,11 @@ impl WatcherState {
         match message.msg_type() {
             MessageType::MethodCall => self.method_call(pump, message),
             MessageType::MethodReturn => {
-                self.method_return(message);
+                self.method_return(pump, message);
                 MessageDisposition::Handled
             }
             MessageType::Error => {
-                self.method_error(message);
+                self.method_error(pump, message);
                 MessageDisposition::Handled
             }
             MessageType::Signal => self.signal(pump, message),
@@ -380,7 +390,7 @@ impl WatcherState {
         MessageDisposition::Reply(message.method_return())
     }
 
-    fn method_return(&mut self, message: &Message) {
+    fn method_return(&mut self, pump: &BusPump, message: &Message) {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
@@ -389,6 +399,10 @@ impl WatcherState {
                 // Lazy walk: entries outside `refresh` are stepped over undecoded, so a title or
                 // tooltip refresh never materialises the item's IconPixmap bytes.
                 if let Some(mut props) = props_from_reply(message, refresh) {
+                    let theme_root = match props.remove("IconThemePath") {
+                        Some(PropValue::Str(root)) => root,
+                        _ => String::new(),
+                    };
                     // Feed decoded ARGB into the one bounded cache before the snapshot
                     // reduces it to keys, so item clones cannot grow icon RAM. Each key is
                     // computed once and the buffer is moved into the cache, not hashed and
@@ -402,6 +416,12 @@ impl WatcherState {
                     };
                     let mut fresh = crate::item::ItemProps::from_owned_props(props);
                     fresh.icon_pixmaps = icon_pixmaps;
+                    // An icon found under the item's own theme directory is handed to the shell as
+                    // an absolute path, which the icon resolver loads directly; otherwise the name
+                    // stays a theme name and the standard theme answers it.
+                    if let Some(path) = themed_icon_file(&theme_root, &fresh.icon_name) {
+                        fresh.icon_name = path;
+                    }
                     // Non-icon refreshes never decode IconPixmap, so the cached keys survive.
                     let item = match self.registry.get(&key) {
                         Some(state) => refresh.merge(&state.props, fresh),
@@ -434,22 +454,66 @@ impl WatcherState {
                     layout_from_wire(message).map_or(LayoutReply::Failed, LayoutReply::Menu);
                 self.layouts.insert(key, reply);
             }
+            // The `needUpdate` answer needs no handling: the layout is read either way.
+            Some(Pending::AboutToShow(key, menu_path)) => self.fetch_layout(pump, key, &menu_path),
             None => {}
         }
     }
 
-    fn method_error(&mut self, message: &Message) {
+    fn method_error(&mut self, pump: &BusPump, message: &Message) {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
-        // Every failed call frees its slot. Props and Owner keep the item's last good state; only a
-        // failed layout must be answered, so its menu is marked Failed instead of left pending.
+        // Every failed call frees its slot. Props keep the item's last good state. A failed layout
+        // is answered as Failed instead of left pending. A failed AboutToShow is optional in
+        // dbusmenu, so the layout is still read. A failed owner lookup means a well-known name
+        // with no owner: such an item can never be removed by a bus event, so it is dropped.
         match self.pending.remove(&serial) {
             Some(Pending::Layout(key)) => {
                 self.layouts.insert(key, LayoutReply::Failed);
             }
-            Some(Pending::Props(..) | Pending::Owner(_)) | None => {}
+            Some(Pending::AboutToShow(key, menu_path)) => self.fetch_layout(pump, key, &menu_path),
+            Some(Pending::Owner(key)) => self.forget_item(pump, &key),
+            Some(Pending::Props(..)) | None => {}
         }
+    }
+
+    /// Sends the `GetLayout` that follows an `AboutToShow`. Only the current request reaches here:
+    /// a superseding or cancelled request has already removed its `AboutToShow` entry.
+    fn fetch_layout(&mut self, pump: &BusPump, key: ItemKey, menu_path: &str) {
+        match send_get_layout(pump, &key, menu_path) {
+            Some(serial) => {
+                self.pending.insert(serial, Pending::Layout(key));
+            }
+            None => {
+                self.layouts.insert(key, LayoutReply::Failed);
+            }
+        }
+    }
+
+    /// Removes an item the bus cannot keep, and reports it unregistered like any other removal.
+    fn forget_item(&mut self, pump: &BusPump, key: &ItemKey) {
+        if self.registry.remove_item(key) {
+            emit(
+                pump,
+                "StatusNotifierItemUnregistered",
+                Some(&key.registry_string()),
+            );
+        }
+        self.drop_stale_state();
+    }
+
+    /// Drops per-item bookkeeping for items no longer registered, then the icons nothing still
+    /// references.
+    fn drop_stale_state(&mut self) {
+        let registry = &self.registry;
+        self.pending
+            .retain(|_, pending| registry.get(pending.key()).is_some());
+        self.layouts.retain(|key, _| registry.get(key).is_some());
+        self.iconless_reported
+            .retain(|key| registry.get(key).is_some());
+        self.owner_retry.retain(|key| registry.get(key).is_some());
+        self.prune_icons();
     }
 
     fn signal(&mut self, pump: &BusPump, message: &Message) -> MessageDisposition {
@@ -498,14 +562,7 @@ impl WatcherState {
         if self.registry.remove_host(name) {
             emit(pump, "StatusNotifierHostUnregistered", None);
         }
-        let registry = &self.registry;
-        self.pending
-            .retain(|_, pending| registry.get(pending.key()).is_some());
-        self.layouts.retain(|key, _| registry.get(key).is_some());
-        self.iconless_reported
-            .retain(|key| registry.get(key).is_some());
-        self.owner_retry.retain(|key| registry.get(key).is_some());
-        self.prune_icons();
+        self.drop_stale_state();
     }
 
     /// Drops cached icons no registered item's snapshot references. Content keys are shared by
@@ -618,30 +675,41 @@ impl WatcherState {
 }
 
 impl WatcherState {
-    /// Records the one outstanding `GetLayout`. Any other item's pending layout request and
-    /// retained reply are superseded, so at most one `MenuNode` tree is held at a time.
-    fn begin_layout(&mut self, key: &ItemKey, serial: u32) {
+    /// Records the one outstanding layout request, which starts with its `AboutToShow` at `serial`.
+    /// Any other item's pending request and retained reply are superseded, so at most one
+    /// `MenuNode` tree is held at a time.
+    fn begin_layout(&mut self, key: &ItemKey, menu_path: &str, serial: u32) {
         self.layouts.clear();
-        self.pending
-            .retain(|_, pending| !matches!(pending, Pending::Layout(_)));
-        self.pending.insert(serial, Pending::Layout(key.clone()));
+        self.pending.retain(|_, pending| {
+            !matches!(pending, Pending::Layout(_) | Pending::AboutToShow(..))
+        });
+        self.pending.insert(
+            serial,
+            Pending::AboutToShow(key.clone(), menu_path.to_owned()),
+        );
     }
 
     fn cancel_layout(&mut self, key: &ItemKey) {
         // Removing the pending entry discards the late reply: `method_return` finds no
-        // entry for its serial and `method_error` matches no `Layout`. Serials are
+        // entry for its serial and `method_error` matches no layout request. Serials are
         // assigned monotonically per connection and this state never outlives its pump,
         // so the cancelled serial cannot be reused by a later request before wrapping.
         self.layouts.remove(key);
-        self.pending
-            .retain(|_, pending| !matches!(pending, Pending::Layout(existing) if existing == key));
+        self.pending.retain(|_, pending| {
+            !matches!(
+                pending,
+                Pending::Layout(existing) | Pending::AboutToShow(existing, _) if existing == key
+            )
+        });
     }
 }
 
 impl Pending {
     fn key(&self) -> &ItemKey {
         match self {
-            Self::Props(key, _) | Self::Owner(key) | Self::Layout(key) => key,
+            Self::Props(key, _) | Self::Owner(key) | Self::Layout(key) | Self::AboutToShow(key, _) => {
+                key
+            }
         }
     }
 
@@ -653,6 +721,56 @@ impl Pending {
             | (Self::Layout(a), Self::Layout(b)) => a == b,
             _ => false,
         }
+    }
+}
+
+/// Sends the dbusmenu `GetLayout` for `menu_path`; `None` when the call could not be sent.
+fn send_get_layout(pump: &BusPump, key: &ItemKey, menu_path: &str) -> Option<u32> {
+    let call = Message::new_method_call(key.service(), menu_path, MENU_INTERFACE, "GetLayout")
+        .ok()?
+        .append3(0i32, -1i32, Vec::<String>::new());
+    pump.send(call).ok()
+}
+
+/// Wire form of the `ToolTip` title, `v (sa(iiay)ss)`: element 2 is kept, and the icon name and
+/// the `a(iiay)` icons are stepped over without being decoded.
+fn tooltip_title_from_wire(entry: &mut Iter<'_>) -> Option<String> {
+    let mut fields = entry
+        .recurse(ArgType::Variant)?
+        .recurse(ArgType::Struct)?;
+    fields.next();
+    fields.next();
+    let title = fields.get::<&str>()?;
+    Some(truncate_on_boundary(title, MAX_ITEM_TEXT_BYTES).to_owned())
+}
+
+/// Wire form of [`menu_props`]: walks the `a{sv}` and keeps the `s`/`b`/`i` values the menu reducer
+/// reads. Every other value, including the `ay` icon data, is stepped over undecoded.
+fn menu_props_from_wire(fields: &mut Iter<'_>) -> Option<BTreeMap<String, MenuValue>> {
+    let mut dict = fields.recurse(ArgType::Array)?;
+    let mut props = BTreeMap::new();
+    while matches!(dict.arg_type(), ArgType::DictEntry) {
+        let mut entry = dict.recurse(ArgType::DictEntry)?;
+        let name = entry.get::<&str>();
+        entry.next();
+        if let (Some(name), Some(value)) = (name, menu_value_from_wire(&mut entry)) {
+            props.insert(name.to_owned(), value);
+        }
+        dict.next();
+    }
+    Some(props)
+}
+
+/// One `a{sv}` value of a menu node, or `None` for a type the menu reducer does not read.
+fn menu_value_from_wire(entry: &mut Iter<'_>) -> Option<MenuValue> {
+    let mut variant = entry.recurse(ArgType::Variant)?;
+    match variant.arg_type() {
+        ArgType::String => variant
+            .get::<&str>()
+            .map(|text| MenuValue::Str(text.to_owned())),
+        ArgType::Boolean => variant.get::<bool>().map(MenuValue::Bool),
+        ArgType::Int32 => variant.get::<i32>().map(MenuValue::Int),
+        _ => None,
     }
 }
 
@@ -687,7 +805,7 @@ fn menu_node_from_wire(it: &mut Iter<'_>, depth: usize, budget: &mut usize) -> O
         it.recurse(ArgType::Struct)?
     };
     let id = fields.read::<i32>().ok()?;
-    let props = fields.get::<MessageItem>()?;
+    let props = menu_props_from_wire(&mut fields)?;
     fields.next();
     let mut children = Vec::new();
     let mut array = match fields.arg_type() {
@@ -703,7 +821,7 @@ fn menu_node_from_wire(it: &mut Iter<'_>, depth: usize, budget: &mut usize) -> O
     }
     Some(MenuNode {
         id,
-        props: menu_props(&props),
+        props,
         children,
     })
 }
@@ -750,7 +868,9 @@ fn menu_node(item: &MessageItem, depth: usize, budget: &mut usize) -> Option<Men
     })
 }
 
-/// Keeps the `a{sv}` properties the menu reducer reads; other value types are dropped.
+/// Keeps the `a{sv}` properties the menu reducer reads; other value types are dropped. The live
+/// path walks the wire instead ([`menu_props_from_wire`]); this is its reference.
+#[cfg(test)]
 fn menu_props(item: &MessageItem) -> BTreeMap<String, MenuValue> {
     let MessageItem::Dict(entries) = unwrap_variant(item) else {
         return BTreeMap::new();
@@ -821,6 +941,11 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
                 // A wrong-shaped value clears the icon, as the decoded path did.
                 let pixmaps = pixmaps_from_wire(&mut entry).unwrap_or_default();
                 props.insert(name.to_owned(), PropValue::Pixmaps(pixmaps));
+            } else if name == "ToolTip" {
+                // Walked on the wire for the same reason: its icon array is never decoded. A
+                // malformed tooltip is an empty title, as `prop_value` reduces it.
+                let title = tooltip_title_from_wire(&mut entry).unwrap_or_default();
+                props.insert(name.to_owned(), PropValue::Tooltip(title));
             } else if let Some(value) = entry.get::<MessageItem>() {
                 props.insert(name.to_owned(), prop_value(name, &value));
             }
@@ -838,7 +963,14 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
 fn projected(name: &str) -> bool {
     matches!(
         name,
-        "Id" | "Title" | "Status" | "IconName" | "Menu" | "ItemIsMenu" | "ToolTip" | "IconPixmap"
+        "Id" | "Title"
+            | "Status"
+            | "IconName"
+            | "IconThemePath"
+            | "Menu"
+            | "ItemIsMenu"
+            | "ToolTip"
+            | "IconPixmap"
     )
 }
 
@@ -952,6 +1084,62 @@ fn pixmaps_from_wire(entry: &mut Iter<'_>) -> Option<Vec<IconPixmap>> {
         array.next();
     }
     Some(out)
+}
+
+/// The file an item's `IconName` names inside its `IconThemePath` directory, as the item's
+/// private icon directory is meant to be read: `<name>.svg` or `<name>.png` at the top, then the
+/// first such file in a bounded walk of the subdirectories. `None` leaves the name to the theme.
+fn themed_icon_file(root: &str, name: &str) -> Option<String> {
+    if name.is_empty() || !usable_theme_root(root) {
+        return None;
+    }
+    let mut budget = MAX_THEME_SCAN_ENTRIES;
+    find_named_icon(Path::new(root), name, MAX_THEME_SCAN_DEPTH, &mut budget)?
+        .to_str()
+        .map(str::to_owned)
+}
+
+/// An absolute, plain directory path: no `..`, no `.`, no NUL, and bounded in length. An item
+/// controls this value, so anything else would let it point the loader outside its own directory.
+fn usable_theme_root(root: &str) -> bool {
+    let path = Path::new(root);
+    root.len() <= MAX_THEME_PATH_BYTES
+        && !root.contains('\0')
+        && path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+/// Searches `dir` for `name.svg` or `name.png`. A directory's own matching files win over its
+/// subdirectories, which are then searched depth-first. Symlinked directories are not followed, and
+/// `budget` caps the entries examined across the whole walk.
+fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> Option<PathBuf> {
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if depth > 0 {
+                subdirs.push(path);
+            }
+        } else if path.file_stem().is_some_and(|stem| stem == name)
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "svg" || extension == "png")
+        {
+            return Some(path);
+        }
+    }
+    subdirs
+        .into_iter()
+        .find_map(|subdir| find_named_icon(&subdir, name, depth - 1, budget))
 }
 
 fn watcher_property(registry: &Registry, name: &str) -> Option<MessageItem> {
@@ -1142,17 +1330,17 @@ mod layout_slot_tests {
         let first = item(":1.1");
         let second = item(":1.2");
 
-        state.begin_layout(&first, 10);
+        state.begin_layout(&first, "/MenuBar", 10);
         // The first item answers, and nobody takes the reply before the next right-click.
         state.pending.remove(&10);
         state.layouts.insert(first.clone(), LayoutReply::Failed);
 
-        state.begin_layout(&second, 11);
+        state.begin_layout(&second, "/MenuBar", 11);
         assert!(state.layouts.is_empty());
         assert_eq!(state.pending.len(), 1);
         assert_eq!(
             state.pending.get(&11),
-            Some(&Pending::Layout(second.clone()))
+            Some(&Pending::AboutToShow(second.clone(), "/MenuBar".to_owned()))
         );
     }
 
@@ -1162,14 +1350,31 @@ mod layout_slot_tests {
         let silent = item(":1.3");
         let other = item(":1.4");
 
-        state.begin_layout(&silent, 20);
+        state.begin_layout(&silent, "/MenuBar", 20);
         state.cancel_layout(&silent);
         assert!(state.pending.is_empty());
         assert!(state.layouts.is_empty());
 
-        state.begin_layout(&other, 21);
+        state.begin_layout(&other, "/MenuBar", 21);
         state.cancel_layout(&silent);
-        assert_eq!(state.pending.get(&21), Some(&Pending::Layout(other)));
+        assert_eq!(
+            state.pending.get(&21),
+            Some(&Pending::AboutToShow(other, "/MenuBar".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_layout_is_read_only_after_its_about_to_show_answer() {
+        let mut state = WatcherState::default();
+        let item = item(":1.5");
+        state.begin_layout(&item, "/MenuBar", 30);
+        // Until AboutToShow is answered, no GetLayout is outstanding for this item.
+        assert!(
+            !state
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::Layout(_)))
+        );
     }
 }
 
@@ -1334,5 +1539,19 @@ mod tests {
         ]);
         let node = layout_reply(&[MessageItem::UInt32(1), at_budget]).expect("fits budget");
         assert_eq!(node.children.len(), MAX_LAYOUT_NODES - 1);
+    }
+
+    #[test]
+    fn icon_theme_root_must_be_an_absolute_plain_directory() {
+        assert!(usable_theme_root("/usr/share/app/icons"));
+        for hostile in ["", "icons", "/usr/../etc", "/a/b/../c", "/a\0b"] {
+            assert!(!usable_theme_root(hostile), "{hostile:?}");
+        }
+        // A root that exists nowhere yields no file, so the name stays a theme name.
+        assert_eq!(
+            themed_icon_file("/nonexistent/flamewm-theme-root", "app-status"),
+            None
+        );
+        assert_eq!(themed_icon_file("/usr/share", ""), None);
     }
 }
