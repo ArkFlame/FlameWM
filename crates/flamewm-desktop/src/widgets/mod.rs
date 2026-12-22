@@ -198,7 +198,8 @@ struct SampleKey(u64);
 /// Slot-overlay capacity in cells: the largest grid `GridMetrics::for_work_area` returns. `build.rs`
 /// emits the same 32 by 18 nodes.
 const WIDGET_OVERLAY_COLS: usize = widget_grid::MAX_GRID_COLS as usize;
-const WIDGET_OVERLAY_CELLS: usize = WIDGET_OVERLAY_COLS * widget_grid::MAX_GRID_ROWS as usize;
+const WIDGET_OVERLAY_ROWS: usize = widget_grid::MAX_GRID_ROWS as usize;
+const WIDGET_OVERLAY_CELLS: usize = WIDGET_OVERLAY_COLS * WIDGET_OVERLAY_ROWS;
 
 /// Node id of one widget card (`widget-{slot+1}`), formatted once per process. Every sample
 /// tick and full sync reads it, so rebuilding the string per widget was pure churn.

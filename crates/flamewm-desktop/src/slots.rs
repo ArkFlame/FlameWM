@@ -108,6 +108,7 @@ fn project_overflow_note(
     }
     Ok(())
 }
+
 /// Every projection input of one desktop tile; equal values yield identical document writes.
 #[derive(Clone, PartialEq)]
 pub(super) struct SlotInputs {
