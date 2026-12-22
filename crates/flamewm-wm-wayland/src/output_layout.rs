@@ -85,10 +85,12 @@ pub(crate) fn output_scale_percent(scales: &BTreeMap<String, u16>, index: usize)
 
 /// Scale slot of the primary output. It is always `wayland-0`, whichever outputs are live when the
 /// primary is (re)built, so a re-plugged primary never reads a secondary's key.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // only the drm backend builds outputs per slot
 pub(crate) const PRIMARY_SCALE_SLOT: usize = 0;
 
 /// Scale slot for a secondary output: the lowest slot above the primary that no live output holds.
-/// A secondary re-added alone takes its old `wayland-1` slot back and keeps its saved scale.
+/// With only the primary live, a re-added secondary takes its old `wayland-1` slot back.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // only the drm backend builds outputs per slot
 pub(crate) fn secondary_scale_slot(live_slots: &[usize]) -> usize {
     // Of the `len + 1` candidates at most `len` are taken, so one is always free.
     (PRIMARY_SCALE_SLOT + 1..=live_slots.len() + 1)
