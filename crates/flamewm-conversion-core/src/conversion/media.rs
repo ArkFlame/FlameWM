@@ -187,57 +187,79 @@ fn join_reader_bounded(reader: thread::JoinHandle<Vec<u8>>, timeout: Duration) -
 const FFMPEG_PROBE_MAX_BYTES: u64 = 64 * 1024;
 const FFMPEG_READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Encoder names ffmpeg reports, probed once. `None` when ffmpeg cannot be queried.
-pub(super) static FFMPEG_ENCODERS: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
-    std::sync::OnceLock::new();
+/// Encoder names ffmpeg reports. A successful probe is reused while `PATH` is unchanged; a failed
+/// or timed-out probe is retried after `MISSING_PROGRAM_TTL`, so a transient hang does not hide
+/// every audio and video offer until restart.
+static FFMPEG_ENCODERS: std::sync::Mutex<Option<CachedProbe<std::sync::Arc<EncoderSet>>>> =
+    std::sync::Mutex::new(None);
 
-pub(super) fn ffmpeg_encoders() -> Option<&'static std::collections::HashSet<String>> {
-    FFMPEG_ENCODERS
-        .get_or_init(|| {
-            let executable = available_program("ffmpeg")?;
-            let mut command = Command::new(executable);
-            command
-                .args(["-hide_banner", "-encoders"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .process_group(0);
-            let mut child = command.spawn().ok()?;
-            let stdout = child.stdout.take();
-            let reader = thread::spawn(move || stdout.map_or_else(Vec::new, read_probe_output));
-            let started = Instant::now();
-            let mut wait = CONVERTER_POLL_FIRST;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status),
-                    Ok(None) if started.elapsed() >= FFMPEG_PROBE_TIMEOUT => {
-                        terminate_converter(&mut child);
-                        let _ = child.wait();
-                        break None;
-                    }
-                    Ok(None) => {
-                        thread::sleep(wait);
-                        wait = (wait * 2).min(CONVERTER_POLL_MAX);
-                    }
-                    Err(_) => {
-                        terminate_converter(&mut child);
-                        let _ = child.wait();
-                        break None;
-                    }
-                }
-            };
-            let output =
-                join_reader_bounded(reader, FFMPEG_READER_JOIN_TIMEOUT).unwrap_or_default();
-            let _ = status?;
-            let text = String::from_utf8_lossy(&output);
-            Some(
-                text.lines()
-                    .filter_map(|line| line.split_whitespace().nth(1))
-                    .map(str::to_owned)
-                    .collect(),
-            )
-        })
+type EncoderSet = std::collections::HashSet<String>;
+
+/// `None` when ffmpeg cannot be queried right now.
+pub(super) fn ffmpeg_encoders() -> Option<std::sync::Arc<EncoderSet>> {
+    let path_env = std::env::var_os("PATH");
+    // Held across the bounded probe so concurrent callers share one round, as `find_tool` does.
+    let mut cache = FFMPEG_ENCODERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = cache
         .as_ref()
+        .filter(|cached| probe_reusable(cached, path_env.as_deref(), Instant::now()))
+    {
+        return cached.found.clone();
+    }
+    let found = probe_ffmpeg_encoders().map(std::sync::Arc::new);
+    *cache = Some(CachedProbe {
+        path_env,
+        found: found.clone(),
+        probed_at: Instant::now(),
+    });
+    found
+}
+
+/// One bounded `ffmpeg -encoders` run. `None` when ffmpeg is missing, cannot spawn, or times out.
+fn probe_ffmpeg_encoders() -> Option<EncoderSet> {
+    let executable = available_program("ffmpeg")?;
+    let mut command = Command::new(executable);
+    command
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || stdout.map_or_else(Vec::new, read_probe_output));
+    let started = Instant::now();
+    let mut wait = CONVERTER_POLL_FIRST;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= FFMPEG_PROBE_TIMEOUT => {
+                terminate_converter(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => {
+                thread::sleep(wait);
+                wait = (wait * 2).min(CONVERTER_POLL_MAX);
+            }
+            Err(_) => {
+                terminate_converter(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = join_reader_bounded(reader, FFMPEG_READER_JOIN_TIMEOUT).unwrap_or_default();
+    let _ = status?;
+    let text = String::from_utf8_lossy(&output);
+    Some(
+        text.lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// True when every encoder named by `arguments` (plus the output muxer

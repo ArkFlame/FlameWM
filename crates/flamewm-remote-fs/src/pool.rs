@@ -30,6 +30,18 @@ pub trait Connector: Send + Sync {
 struct Slot {
     verified: Instant,
     used: Instant,
+    /// Transfers streaming over this master. A busy slot is never evicted for idleness.
+    busy: usize,
+}
+
+/// Keeps a slot busy while a transfer streams over its master. Dropping it releases the slot and
+/// restarts the idle clock from the release, so a long transfer is never cut by idle eviction.
+#[must_use]
+pub struct Lease<'a, C: Connector> {
+    pool: &'a Pool<C>,
+    key: ConnKey,
+    /// False when no slot existed to count against; the drop then leaves the slots alone.
+    counted: bool,
 }
 
 pub struct Pool<C: Connector> {
@@ -128,9 +140,28 @@ impl<C: Connector> Pool<C> {
             Slot {
                 verified: now,
                 used: now,
+                busy: 0,
             },
         );
         Ok(())
+    }
+
+    /// Marks the slot for `key` busy until the returned guard drops. Call right after
+    /// [`Self::ensure_cancelled`], before the transfer starts.
+    #[must_use]
+    pub fn hold(&self, key: &ConnKey) -> Lease<'_, C> {
+        let mut counted = false;
+        if let Ok(mut slots) = self.slots.lock() {
+            if let Some(slot) = slots.get_mut(key) {
+                slot.busy += 1;
+                counted = true;
+            }
+        }
+        Lease {
+            pool: self,
+            key: key.clone(),
+            counted,
+        }
     }
 
     /// Forget a connection after a transport failure so the next `ensure` re-establishes it.
@@ -160,7 +191,7 @@ impl<C: Connector> Pool<C> {
         }
         let mut stale: Vec<ConnKey> = Vec::new();
         slots.retain(|key, slot| {
-            if now.duration_since(slot.used) > self.idle {
+            if slot.busy == 0 && now.duration_since(slot.used) > self.idle {
                 stale.push(key.clone());
                 false
             } else {
@@ -168,6 +199,20 @@ impl<C: Connector> Pool<C> {
             }
         });
         stale
+    }
+}
+
+impl<C: Connector> Drop for Lease<'_, C> {
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        if let Ok(mut slots) = self.pool.slots.lock() {
+            if let Some(slot) = slots.get_mut(&self.key) {
+                slot.busy = slot.busy.saturating_sub(1);
+                slot.used = Instant::now();
+            }
+        }
     }
 }
 
@@ -283,5 +328,30 @@ mod tests {
             "only 'a' is idle >300s"
         );
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn busy_master_survives_idle_eviction_until_released() {
+        let fake = std::sync::Arc::new(Fake::default());
+        let pool = Pool::new(
+            fake.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        );
+        let t0 = Instant::now();
+        let cancel = Cancel::default();
+        pool.ensure_at_cancelled(&key("a"), &cancel, t0).unwrap();
+        let lease = pool.hold(&key("a"));
+        // 'a' is idle by the clock after 400 s, but a transfer is still streaming over it.
+        pool.ensure_at_cancelled(&key("b"), &cancel, t0 + Duration::from_secs(400))
+            .unwrap();
+        assert_eq!(fake.closes.load(Ordering::SeqCst), 0, "busy 'a' must not close");
+        assert_eq!(pool.len(), 2);
+        drop(lease);
+        // Released: the idle clock restarts at the release, so 'a' is evicted on the next sweep.
+        pool.ensure_at_cancelled(&key("c"), &cancel, Instant::now() + Duration::from_secs(400))
+            .unwrap();
+        assert_eq!(fake.closes.load(Ordering::SeqCst), 1, "'a' idle again");
+        assert_eq!(pool.len(), 2, "'b' and 'c' remain");
     }
 }

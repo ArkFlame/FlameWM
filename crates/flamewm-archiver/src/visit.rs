@@ -209,13 +209,13 @@ pub(crate) fn zip_entry<R: Read>(
 ) -> Result<Entry> {
     let kind = if file.is_dir() {
         Kind::Dir
-    } else if file
-        .unix_mode()
-        .is_some_and(|mode| mode & 0o170_000 == 0o120_000)
-    {
-        Kind::Symlink
     } else {
-        Kind::File
+        match file.unix_mode().map(|mode| mode & 0o170_000) {
+            Some(0o120_000) => Kind::Symlink,
+            // FIFO, character device, block device, socket: same as the tar path's `Other`.
+            Some(0o010_000 | 0o020_000 | 0o060_000 | 0o140_000) => Kind::Other,
+            _ => Kind::File,
+        }
     };
     Ok(Entry {
         path: PathBuf::from(file.name()?.as_ref()),

@@ -1,7 +1,7 @@
 //! Desktop image conversion policy. Decoder/encoder delegates to the optional
 //! system `ImageMagick` installation; no shell, no unbounded in-memory decoding.
 //! File creation is atomic in the source directory and NEVER overwrites files.
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -28,6 +28,10 @@ const LISTING_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// First and largest wait between two `try_wait` checks of a converter child.
 const CONVERTER_POLL_FIRST: Duration = Duration::from_millis(5);
 const CONVERTER_POLL_MAX: Duration = Duration::from_millis(200);
+/// How long a missing-program result (or a failed encoder probe) stays cached before the next call
+/// probes again. Same window as `sevenz::TOOL_MISSING_TTL`: caching the miss for the process life
+/// left a converter installed later unusable until restart.
+const MISSING_PROGRAM_TTL: Duration = Duration::from_secs(5);
 
 /// A bounded provider slot prevents repeated menu clicks from starting an
 /// unlimited number of `ImageMagick` decoders. Every return path releases it.
@@ -57,11 +61,27 @@ fn available_converter() -> Option<PathBuf> {
     available_program("magick").or_else(|| available_program("convert"))
 }
 
-/// Programs resolved once per process. Menu construction asks for every
-/// provider on each open (`ffmpeg` several times through `offered_tools`), and
-/// each miss used to re-read `PATH` and `stat` every directory on the UI side.
-/// Caching keeps one filesystem sweep for the life of the process.
-type ProgramCache = std::sync::Mutex<std::collections::HashMap<String, Option<PathBuf>>>;
+/// One cached probe: the `PATH` it ran under, its answer (`None` = missing or failed) and when it
+/// was taken. Shared by program lookups and the ffmpeg encoder probe.
+struct CachedProbe<T> {
+    path_env: Option<OsString>,
+    found: Option<T>,
+    probed_at: Instant,
+}
+
+/// True when `cached` may answer at `now` for the current `path_env`: a found result while `PATH`
+/// is unchanged, or a miss for at most [`MISSING_PROGRAM_TTL`]. A `PATH` change always re-probes.
+fn probe_reusable<T>(cached: &CachedProbe<T>, path_env: Option<&OsStr>, now: Instant) -> bool {
+    cached.path_env.as_deref() == path_env
+        && (cached.found.is_some()
+            || now.saturating_duration_since(cached.probed_at) < MISSING_PROGRAM_TTL)
+}
+
+/// Programs resolved per process. Menu construction asks for every provider on each open
+/// (`ffmpeg` several times through `offered_tools`), and each miss used to re-read `PATH` and
+/// `stat` every directory on the UI side. Found programs stay cached while `PATH` is unchanged;
+/// misses expire after [`MISSING_PROGRAM_TTL`], so a converter installed later is picked up.
+type ProgramCache = std::sync::Mutex<std::collections::HashMap<String, CachedProbe<PathBuf>>>;
 
 fn program_cache() -> &'static ProgramCache {
     static CACHE: std::sync::OnceLock<ProgramCache> = std::sync::OnceLock::new();
@@ -69,18 +89,22 @@ fn program_cache() -> &'static ProgramCache {
 }
 
 fn available_program(program: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
     {
         let cache = program_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = cache.get(program) {
-            return cached.clone();
+        if let Some(cached) = cache
+            .get(program)
+            .filter(|cached| probe_reusable(cached, path_env.as_deref(), Instant::now()))
+        {
+            return cached.found.clone();
         }
     }
     // Resolve outside the lock: the PATH sweep stats every directory on the UI thread,
     // so holding the cache mutex across it would block every other provider query.
-    let found = std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
+    let found = path_env.as_deref().and_then(|paths| {
+        std::env::split_paths(paths)
             .map(|directory| directory.join(program))
             .find(|candidate| {
                 candidate.metadata().is_ok_and(|metadata| {
@@ -91,7 +115,14 @@ fn available_program(program: &str) -> Option<PathBuf> {
     program_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(program.to_owned(), found.clone());
+        .insert(
+            program.to_owned(),
+            CachedProbe {
+                path_env,
+                found: found.clone(),
+                probed_at: Instant::now(),
+            },
+        );
     found
 }
 

@@ -798,6 +798,9 @@ fn download_job(
     tx: &Sender<TransferEvent>,
 ) -> Result<u64, Error> {
     let key = ensure_cancelled(sh, url, cancel)?;
+    // Held for the whole download, including the size probe, so idle eviction cannot close the
+    // master under the `cat` stream.
+    let _lease = sh.pool.hold(&key);
     let path = url.remote_path();
     // A symlink's `ls` size is its target-path byte length, but `cat` streams the target's
     // contents, so that size would corrupt progress (>100% or stuck below it). Report an
@@ -926,6 +929,8 @@ fn upload_job(
     tx: &Sender<TransferEvent>,
 ) -> Result<u64, Error> {
     let key = ensure_cancelled(sh, url, cancel)?;
+    // Held for the whole upload so idle eviction cannot close the master under the stream.
+    let _lease = sh.pool.hold(&key);
     let dst = url.remote_path();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

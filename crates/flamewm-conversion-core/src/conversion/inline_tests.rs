@@ -324,4 +324,46 @@ mod media_format_contracts {
         assert!(!media_source(Path::new("photo.gif")));
         assert!(!media_source(Path::new("notes.txt")));
     }
+
+    #[test]
+    fn missing_program_expires_but_found_program_stays_while_path_is_unchanged() {
+        let t0 = Instant::now();
+        let later = t0 + MISSING_PROGRAM_TTL + Duration::from_millis(1);
+        let path = Some(OsString::from("/usr/bin"));
+        let missing: CachedProbe<PathBuf> = CachedProbe {
+            path_env: path.clone(),
+            found: None,
+            probed_at: t0,
+        };
+        assert!(probe_reusable(&missing, path.as_deref(), t0));
+        assert!(
+            !probe_reusable(&missing, path.as_deref(), later),
+            "a missing program must be probed again after the TTL"
+        );
+        let found = CachedProbe {
+            path_env: path.clone(),
+            found: Some(PathBuf::from("/usr/bin/ffmpeg")),
+            probed_at: t0,
+        };
+        assert!(probe_reusable(&found, path.as_deref(), later));
+    }
+
+    #[test]
+    fn path_change_reprobes_both_found_and_missing_programs() {
+        let t0 = Instant::now();
+        let old = Some(OsString::from("/usr/bin"));
+        let new = Some(OsString::from("/opt/converters/bin"));
+        let found = CachedProbe {
+            path_env: old.clone(),
+            found: Some(PathBuf::from("/usr/bin/ffmpeg")),
+            probed_at: t0,
+        };
+        assert!(!probe_reusable(&found, new.as_deref(), t0));
+        let missing: CachedProbe<PathBuf> = CachedProbe {
+            path_env: old,
+            found: None,
+            probed_at: t0,
+        };
+        assert!(!probe_reusable(&missing, new.as_deref(), t0));
+    }
 }

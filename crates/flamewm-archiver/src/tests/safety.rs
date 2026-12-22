@@ -1,10 +1,11 @@
 //! Path traversal, zip-slip, symlink escape and cancel behaviour.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use super::{Scratch, make_tar, make_zip};
-use crate::{ArchiveError, CancelToken, Progress, extract, sanitize};
+use crate::{ArchiveError, CancelToken, Kind, Progress, extract, list, remove, sanitize};
 
 #[test]
 fn sanitize_rejects_parent_and_absolute_names() {
@@ -112,6 +113,58 @@ fn symlink_entry_is_skipped_and_never_created() {
             "{name}: write escaped through symlink"
         );
     }
+}
+
+#[test]
+fn zip_fifo_and_device_entries_are_special_not_regular_files() {
+    let dir = Scratch::new("zip-special");
+    let archive = dir.path().join("special.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    let plain = zip::write::SimpleFileOptions::default();
+    zip.start_file("ok.txt", plain).unwrap();
+    zip.write_all(b"fine").unwrap();
+    // Unix `S_IFMT` bits (FIFO, character device, block device, socket) in the high 16 bits.
+    let specials = [
+        ("fifo", 0o010_644_u32),
+        ("chr", 0o020_644),
+        ("blk", 0o060_644),
+        ("sock", 0o140_644),
+    ];
+    for (name, mode) in specials {
+        let options = plain.system(zip::System::Unix).external_attributes(mode << 16);
+        zip.start_file(name, options).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let listed = list(&archive).unwrap();
+    for (name, _) in specials {
+        let entry = listed
+            .iter()
+            .find(|entry| entry.path == PathBuf::from(name))
+            .unwrap_or_else(|| panic!("{name} listed"));
+        assert_eq!(entry.kind, Kind::Other, "{name}");
+    }
+
+    let out = dir.path().join("out");
+    let summary = extract(&archive, &out, &[], &CancelToken::new(), &mut |_| {}).expect("extract");
+    assert_eq!(summary.skipped, 4);
+    assert!(out.join("ok.txt").exists());
+    for (name, _) in specials {
+        assert!(
+            fs::symlink_metadata(out.join(name)).is_err(),
+            "{name}: special entry must not be created as a file"
+        );
+    }
+
+    // A rewrite that would keep a special member refuses before writing, as for symlinks.
+    let err = remove(
+        &archive,
+        &[PathBuf::from("ok.txt")],
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, ArchiveError::Unsupported(_)), "{err}");
 }
 
 #[test]
