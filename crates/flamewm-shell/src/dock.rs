@@ -8,7 +8,7 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::dock::{
-    merge_dock, DockEntry, DockLayout, DockMenuAction, Edge, MAX_PINNED, MAX_VISIBLE_PINS,
+    merge_dock, DockEntry, DockLayout, DockMenuAction, Edge, MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID,
     TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
@@ -152,7 +152,7 @@ pub fn dock_settings(snapshot: Option<&SettingsSnapshot>) -> DockSettings {
     let mut pinned: Vec<String> = Vec::new();
     for id in text("dock.pinned").unwrap_or("").split(',').map(str::trim) {
         if !id.is_empty()
-            && pinned.len() < MAX_PINNED
+            && pinned.len() < MAX_VISIBLE_PINS
             && flamewm_platform::settings::is_valid_dock_app_id(id)
             && !pinned.iter().any(|known| known == id)
         {
@@ -178,13 +178,9 @@ pub fn dock_settings(snapshot: Option<&SettingsSnapshot>) -> DockSettings {
 /// Unique app ids of the windows listed in the task surfaces, in window order.
 #[must_use]
 pub fn running_apps(windows: &[WindowSnapshot]) -> Vec<String> {
-    let mut apps: Vec<String> = Vec::with_capacity(windows.len().min(MAX_SLOTS));
+    let mut apps: Vec<String> = Vec::with_capacity(windows.len());
+    // Every app is listed, not just the slots that fit: the `+N` overflow cell counts the rest.
     for window in windows.iter().filter(|window| !window.skip_taskbar) {
-        // Only the first `MAX_SLOTS` entries can ever be projected, so stop scanning (and
-        // cloning app ids) once the visible slots are full.
-        if apps.len() >= MAX_SLOTS {
-            break;
-        }
         let id = window.app_id.as_str();
         // A taskbar lists at most a couple of dozen apps, so a linear scan over the result
         // beats allocating and hashing a `HashSet` on every layout pass.
@@ -220,7 +216,8 @@ mod keep_in_dock_tests {
 
 /// Dock layout for the current settings and windows, cut to `capacity` slots (see
 /// [`slot_capacity`]). Pinned entries are kept first, then running apps, and Trash always keeps
-/// the last slot, so a full dock drops running apps before it drops Trash.
+/// the last slot. When entries do not fit, the slot before Trash becomes the [`OVERFLOW_SLOT_ID`]
+/// `+N` cell, which counts every entry that is not shown.
 #[must_use]
 pub fn layout_for(
     settings: &DockSettings,
@@ -237,7 +234,21 @@ pub fn layout_for(
     };
     let mut layout = merge_dock(&settings.pinned, &running, settings.show_running);
     let trash = settings.show_trash && capacity > 0;
-    layout.entries.truncate(capacity - usize::from(trash));
+    let room = capacity - usize::from(trash);
+    let total = layout.entries.len();
+    if total > room {
+        // The cell takes one slot, so it only fits when at least one slot is left for it.
+        let keep = room.saturating_sub(1);
+        layout.entries.truncate(keep);
+        layout.overflow = total - keep;
+        if room > 0 {
+            layout.entries.push(DockEntry {
+                app_id: OVERFLOW_SLOT_ID.to_owned(),
+                pinned: false,
+                running: false,
+            });
+        }
+    }
     layout.separator_after = layout
         .separator_after
         .filter(|after| after + 1 < layout.entries.len());
@@ -745,6 +756,26 @@ pub fn icon_node_id(index: usize) -> Option<&'static str> {
     dock_node_ids().icon.get(index).map(String::as_str)
 }
 
+/// Shows the `+N` overflow cell (`dock-overflow`) over the slot at `index`, the layout's
+/// [`OVERFLOW_SLOT_ID`] entry, and hides that slot's app button. `None` hides the cell. Call after
+/// [`project_dock`], which shows every slot.
+pub fn project_overflow(
+    document: &mut impl UiDocumentAccess,
+    frame: &DockFrame,
+    index: Option<usize>,
+    hidden: usize,
+) -> Result<(), String> {
+    let Some((index, slot)) = index.and_then(|i| frame.slots.get(i).map(|slot| (i, *slot))) else {
+        return document.visible("dock-overflow", false);
+    };
+    document.visible(dock_node_ids().slot[index].as_str(), false)?;
+    let (x, y, w, h) = rect_to_css(slot);
+    document.position("dock-overflow", x, y)?;
+    document.size("dock-overflow", w, h)?;
+    document.text_ref("dock-overflow-label", &format!("+{hidden}"))?;
+    document.visible("dock-overflow", true)
+}
+
 /// Writes one frame into `dock.html`. Hover labels are separate popups (`sync_dock_label`).
 pub fn project_dock(
     document: &mut impl UiDocumentAccess,
@@ -1063,23 +1094,36 @@ mod tests {
         assert_eq!(layout.entries.len(), MAX_SLOTS);
         assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
         assert_eq!(layout.trash_separator_after, Some(MAX_SLOTS - 2));
-        // A stored list longer than the slots (hand-edited config) still ends in Trash.
-        let stored: Vec<String> = (0..MAX_PINNED).map(|i| format!("app{i}")).collect();
+    }
+
+    #[test]
+    fn overflowing_entries_end_in_a_count_cell_before_trash() {
+        // 30 pins in a 24-slot dock with Trash: 22 pins, the `+N` cell, Trash. The cell counts the
+        // 8 entries it replaces. (The loader caps stored pins at `MAX_VISIBLE_PINS`; this checks
+        // the layout alone.)
+        let stored: Vec<String> = (0..30).map(|i| format!("app{i}")).collect();
         let layout = layout_for(&dock_settings_with_pins(stored, true), &[], MAX_SLOTS);
         assert_eq!(layout.entries.len(), MAX_SLOTS);
-        assert_eq!(
-            layout.entries[MAX_SLOTS - 2].app_id,
-            format!("app{}", MAX_SLOTS - 2)
-        );
+        assert_eq!(layout.entries[MAX_SLOTS - 2].app_id, OVERFLOW_SLOT_ID);
+        assert_eq!(layout.entries[MAX_SLOTS - 3].app_id, format!("app{}", MAX_SLOTS - 3));
         assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
+        assert_eq!(layout.overflow, 30 - (MAX_SLOTS - 2));
+        assert_eq!(layout.trash_separator_after, Some(MAX_SLOTS - 2));
+        // Exactly the slots available, with Trash: no cell.
+        let fits: Vec<String> = (0..MAX_SLOTS - 1).map(|i| format!("app{i}")).collect();
+        let layout = layout_for(&dock_settings_with_pins(fits, true), &[], MAX_SLOTS);
+        assert_eq!(layout.overflow, 0);
+        assert!(layout.entries.iter().all(|e| e.app_id != OVERFLOW_SLOT_ID));
     }
 
     #[test]
     fn layout_respects_a_smaller_capacity_and_drops_no_trash() {
         let pins = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let layout = layout_for(&dock_settings_with_pins(pins.clone(), true), &[], 2);
+        // One slot is left beside Trash, and it becomes the `+3` cell for the three pins.
         let ids: Vec<&str> = layout.entries.iter().map(|e| e.app_id.as_str()).collect();
-        assert_eq!(ids, ["a", TRASH_SLOT_ID]);
+        assert_eq!(ids, [OVERFLOW_SLOT_ID, TRASH_SLOT_ID]);
+        assert_eq!(layout.overflow, 3);
         assert_eq!(layout.trash_separator_after, Some(0));
         // Zero capacity fits nothing, so Trash is not forced in either.
         let none = layout_for(&dock_settings_with_pins(pins, true), &[], 0);

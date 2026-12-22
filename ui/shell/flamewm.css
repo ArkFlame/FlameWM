@@ -348,6 +348,8 @@ input { cursor:text; }
 .dock-slot { position:absolute; left:0px; top:0px; width:0px; height:0px; padding:0px; border:0px; background:transparent; border-radius:var(--radius-lg); cursor:default; }
 .dock-slot:hover { background:var(--hover-fill); }
 .dock-icon { position:absolute; left:0px; top:0px; width:0px; height:0px; }
+.dock-overflow { position:absolute; left:0px; top:0px; width:0px; height:0px; display:flex; align-items:center; justify-content:center; pointer-events:none; }
+.dock-overflow-label { color:var(--text); font-size:12px; font-weight:600; }
 .dock-dot { position:absolute; left:0px; top:0px; width:0px; height:0px; border-radius:2px; background:var(--accent); }
 .dock-separator { position:absolute; left:0px; top:0px; width:0px; height:0px; background:var(--rim); }
 /* Status strip (taskbar disabled): positions and sizes are written by the shell, reusing the

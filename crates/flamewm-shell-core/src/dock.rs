@@ -30,12 +30,9 @@ impl Edge {
     }
 }
 
-/// Maximum pinned entries kept; bounds the persisted `dock.pinned` list. Pins past what the dock
-/// can show stay stored and reappear when the output or entry count allows.
-pub const MAX_PINNED: usize = 32;
-
-/// Pins the UI accepts. The dock has 24 slots (`flamewm_shell::dock::MAX_SLOTS`) and keeps one for
-/// Trash, so this is the most pins that can all be visible at once.
+/// Pins the dock keeps, both when accepted and when loaded from `dock.pinned`. The dock has 24
+/// slots (`flamewm_shell::dock::MAX_SLOTS`) and keeps one for Trash, so this is the most pins that
+/// can all be visible at once.
 pub const MAX_VISIBLE_PINS: usize = 23;
 
 /// Adds `app_id` at the end unless already pinned (dedupe). Returns `false`
@@ -88,6 +85,9 @@ pub struct DockLayout {
     /// Separator before the Trash slot, after the last app. Set by the shell
     /// layout; independent of the group boundary so both can be drawn.
     pub trash_separator_after: Option<usize>,
+    /// Entries cut to fit the slot capacity. When non-zero, `entries` ends with an
+    /// [`OVERFLOW_SLOT_ID`] cell that shows this count as `+N`.
+    pub overflow: usize,
 }
 
 /// Builds the dock layout. Running apps that are also pinned are shown once,
@@ -125,6 +125,7 @@ pub fn merge_dock(pinned: &[String], running: &[String], show_running: bool) -> 
         entries,
         separator_after,
         trash_separator_after: None,
+        overflow: 0,
     }
 }
 
@@ -259,6 +260,10 @@ pub fn rect_overlaps(window: (i32, i32, i32, i32), dock: (i32, i32, u32, u32)) -
 
 /// Reserved slot id of the Trash slot. Never a desktop app id, so it is never pinned or launched as one.
 pub const TRASH_SLOT_ID: &str = "flamewm:trash";
+
+/// Reserved slot id of the `+N` overflow cell that stands in for entries past the slot capacity.
+/// Like [`TRASH_SLOT_ID`], never a desktop app id.
+pub const OVERFLOW_SLOT_ID: &str = "flamewm:overflow";
 
 /// True when the freedesktop Trash `files/` folder under `data_home` holds at least one entry.
 /// Read only when the dock is revealed or rebuilt, never on a timer.

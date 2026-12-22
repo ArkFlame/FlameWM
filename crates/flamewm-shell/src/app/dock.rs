@@ -9,7 +9,8 @@ use flamewm_shell::dock::{self, DockSettings};
 use flamewm_shell::icon_loader::IconTarget;
 use flamewm_shell_core::autohide::{AutoHide, PointerSurface};
 use flamewm_shell_core::dock::{
-    drag_off_removes, hover_scaled_rect, move_pinned, slot_at, Edge, HOVER_SCALE, TRASH_SLOT_ID,
+    drag_off_removes, hover_scaled_rect, move_pinned, slot_at, Edge, HOVER_SCALE,
+    OVERFLOW_SLOT_ID, TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
 use flamewm_ui_x11::{ActionPhase, DockEdge, SurfaceEvent};
@@ -359,6 +360,15 @@ pub(crate) fn dock_slot_label(app_name: Option<&str>, desktop_id: &str, is_trash
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => "Application".to_owned(),
+    }
+}
+
+/// Hover and accessible text for the `+N` overflow cell: the number of entries it stands in for.
+fn overflow_label(hidden: usize) -> String {
+    if hidden == 1 {
+        "1 more app".to_owned()
+    } else {
+        format!("{hidden} more apps")
     }
 }
 
@@ -786,6 +796,9 @@ impl ShellLoop {
                 if entry.app_id == TRASH_SLOT_ID {
                     return "Trash".to_owned();
                 }
+                if entry.app_id == OVERFLOW_SLOT_ID {
+                    return overflow_label(layout.overflow);
+                }
                 (*resolved).map_or_else(|| entry.app_id.clone(), |(name, _)| name.to_owned())
             })
             .collect();
@@ -818,14 +831,22 @@ impl ShellLoop {
                 .iter()
                 .zip(&resolved)
                 .map(|(entry, resolved)| {
+                    if entry.app_id == OVERFLOW_SLOT_ID {
+                        return overflow_label(layout.overflow);
+                    }
                     let app_name = (*resolved).map(|(name, _)| name);
                     dock_slot_label(app_name, &entry.app_id, entry.app_id == TRASH_SLOT_ID)
                 })
                 .collect();
+            let overflow_index = layout
+                .entries
+                .iter()
+                .position(|entry| entry.app_id == OVERFLOW_SLOT_ID);
             async_projection::bump_dock_view_epoch();
             let icon_loader = &mut self.icon_loader;
             let outcome = runtime.with_document(surface, |document| {
                 dock::project_dock(document, &frame, settings.squared_corners)?;
+                dock::project_overflow(document, &frame, overflow_index, layout.overflow)?;
                 set_slot_labels(&app_labels, |id, label| {
                     document.attribute(id, "aria-label", label)
                 })?;
@@ -1505,6 +1526,10 @@ impl ShellLoop {
         let Some(entry) = self.dock_entries.get(slot.wrapping_sub(1)) else {
             return Ok(());
         };
+        if entry.app_id == OVERFLOW_SLOT_ID {
+            // The `+N` cell lists nothing to open.
+            return Ok(());
+        }
         if entry.app_id == TRASH_SLOT_ID {
             if let Err(error) = flamewm_applications::open_directory(&dock::trash_files_dir()) {
                 eprintln!("flamewm-shell: trash open failed: {error}");
@@ -1732,8 +1757,8 @@ impl ShellLoop {
         let Some(entry) = self.dock_entries.get(index) else {
             return;
         };
-        if entry.app_id == TRASH_SLOT_ID {
-            // The Trash slot has no pin or run state to act on.
+        if entry.app_id == TRASH_SLOT_ID || entry.app_id == OVERFLOW_SLOT_ID {
+            // Trash and the `+N` cell have no pin or run state to act on.
             return;
         }
         let Some(slot) = frame.slots.get(index).copied() else {
