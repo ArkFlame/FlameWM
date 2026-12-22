@@ -516,9 +516,12 @@ fn combining_marks_attach_to_the_base_cell() {
     let mut screen = Screen::new(10, 2, 100);
     feed(&mut screen, "e\u{301}x".as_bytes());
     assert_eq!(screen.line(0)[0].ch, 'e');
-    assert_eq!(screen.combining_marks(&screen.line(0)[0]), ['\u{301}'].as_slice());
+    assert_eq!(
+        screen.combining_marks(&screen.line(0)[0]),
+        ['\u{301}'].as_slice()
+    );
     assert_eq!(screen.line(0)[1].ch, 'x');
-    assert!(screen.combining_marks(&screen.line(0)[1]).is_empty());
+    assert_eq!(screen.combining_marks(&screen.line(0)[1]).len(), 0);
     assert_eq!(screen.cursor(), (0, 2));
 }
 
@@ -528,12 +531,18 @@ fn spacing_marks_join_their_consonant_and_wide_bases_take_marks_on_the_lead() {
     // DEVANAGARI KA then VOWEL SIGN I: the matra occupies no cell of its own.
     feed(&mut screen, "\u{915}\u{93f}".as_bytes());
     assert_eq!(screen.cursor(), (0, 1));
-    assert_eq!(screen.combining_marks(&screen.line(0)[0]), ['\u{93f}'].as_slice());
+    assert_eq!(
+        screen.combining_marks(&screen.line(0)[0]),
+        ['\u{93f}'].as_slice()
+    );
     // A mark after a wide glyph lands on its lead cell, not on the spacer.
     feed(&mut screen, "漢\u{301}".as_bytes());
     assert_eq!(screen.line(0)[1].ch, '漢');
-    assert_eq!(screen.combining_marks(&screen.line(0)[1]), ['\u{301}'].as_slice());
-    assert!(screen.combining_marks(&screen.line(0)[2]).is_empty());
+    assert_eq!(
+        screen.combining_marks(&screen.line(0)[1]),
+        ['\u{301}'].as_slice()
+    );
+    assert_eq!(screen.combining_marks(&screen.line(0)[2]).len(), 0);
 }
 
 #[test]
@@ -541,7 +550,7 @@ fn format_controls_are_dropped_and_do_not_attach() {
     let mut screen = Screen::new(10, 2, 100);
     feed(&mut screen, "a\u{200b}b".as_bytes());
     assert_eq!(text(&screen, 0), "ab");
-    assert!(screen.combining_marks(&screen.line(0)[0]).is_empty());
+    assert_eq!(screen.combining_marks(&screen.line(0)[0]).len(), 0);
 }
 
 #[test]
@@ -573,8 +582,14 @@ fn ed3_keeps_visible_marks_and_remaps_them() {
     assert_eq!(screen.scrollback_len(), 1);
     feed(&mut screen, b"\x1b[3J");
     assert_eq!(screen.scrollback_len(), 0);
-    assert_eq!(screen.combining_marks(&screen.line(0)[0]), ['\u{302}'].as_slice());
-    assert_eq!(screen.combining_marks(&screen.line(1)[0]), ['\u{303}'].as_slice());
+    assert_eq!(
+        screen.combining_marks(&screen.line(0)[0]),
+        ['\u{302}'].as_slice()
+    );
+    assert_eq!(
+        screen.combining_marks(&screen.line(1)[0]),
+        ['\u{303}'].as_slice()
+    );
 }
 
 #[test]
@@ -595,5 +610,8 @@ fn mark_table_reclaims_entries_of_dropped_lines() {
     let mut last = String::from("e");
     last.extend(sequence(70_000));
     feed(&mut screen, last.as_bytes());
-    assert_eq!(screen.combining_marks(&screen.line(0)[0]), sequence(70_000).as_slice());
+    assert_eq!(
+        screen.combining_marks(&screen.line(0)[0]),
+        sequence(70_000).as_slice()
+    );
 }

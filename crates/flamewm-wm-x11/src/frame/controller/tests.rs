@@ -553,8 +553,14 @@ fn snapped_zone_output_is_the_maximize_target_and_unmaximize_returns_to_the_snap
     assert_eq!(maximized.placement.mode, PlacementMode::Maximized);
     assert_eq!(maximized.placement.current, output_b);
     let (restored, _) = reduce(&maximized, FrameEvent::ToggleMax);
-    assert_eq!(restored.placement.mode, PlacementMode::Snapped(SnapTarget::Left));
-    assert_eq!(restored.placement.current, RootRect::new(1920, 0, 960, 1080));
+    assert_eq!(
+        restored.placement.mode,
+        PlacementMode::Snapped(SnapTarget::Left)
+    );
+    assert_eq!(
+        restored.placement.current,
+        RootRect::new(1920, 0, 960, 1080)
+    );
 }
 
 #[test]

@@ -1044,7 +1044,10 @@ mod tests {
         let stored: Vec<String> = (0..MAX_PINNED).map(|i| format!("app{i}")).collect();
         let layout = layout_for(&dock_settings_with_pins(stored, true), &[], MAX_SLOTS);
         assert_eq!(layout.entries.len(), MAX_SLOTS);
-        assert_eq!(layout.entries[MAX_SLOTS - 2].app_id, format!("app{}", MAX_SLOTS - 2));
+        assert_eq!(
+            layout.entries[MAX_SLOTS - 2].app_id,
+            format!("app{}", MAX_SLOTS - 2)
+        );
         assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
     }
 
@@ -1056,9 +1059,8 @@ mod tests {
         assert_eq!(ids, ["a", TRASH_SLOT_ID]);
         assert_eq!(layout.trash_separator_after, Some(0));
         // Zero capacity fits nothing, so Trash is not forced in either.
-        assert!(layout_for(&dock_settings_with_pins(pins, true), &[], 0)
-            .entries
-            .is_empty());
+        let none = layout_for(&dock_settings_with_pins(pins, true), &[], 0);
+        assert_eq!(none.entries.len(), 0);
     }
 
     #[test]
@@ -1080,8 +1082,14 @@ mod tests {
             slot_capacity((0, 0, 1920, 1080), Edge::Bottom, 2.0, 96.0, 0.0),
             9
         );
-        assert_eq!(slot_capacity((0, 0, 100, 100), Edge::Bottom, 1.0, 96.0, 0.0), 0);
-        assert_eq!(slot_capacity((0, 0, 100_000, 100), Edge::Bottom, 1.0, 24.0, 0.0), MAX_SLOTS);
+        assert_eq!(
+            slot_capacity((0, 0, 100, 100), Edge::Bottom, 1.0, 96.0, 0.0),
+            0
+        );
+        assert_eq!(
+            slot_capacity((0, 0, 100_000, 100), Edge::Bottom, 1.0, 24.0, 0.0),
+            MAX_SLOTS
+        );
     }
 
     #[test]
@@ -1092,7 +1100,11 @@ mod tests {
         let count = slot_capacity(output, Edge::Bottom, 1.0, 96.0, 0.0);
         let frame = dock_frame(&vec![true; count], None, None, 96.0, Edge::Bottom);
         let (x, _, w, _) = place(&frame, output, 1.0, 0);
-        assert!(x >= 0 && x + w as i32 <= 1920, "bar {x}..{} leaves the output", x + w as i32);
+        assert!(
+            x >= 0 && x + w as i32 <= 1920,
+            "bar {x}..{} leaves the output",
+            x + w as i32
+        );
     }
 
     #[test]

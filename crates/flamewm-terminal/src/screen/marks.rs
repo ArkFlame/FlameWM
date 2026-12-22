@@ -72,9 +72,8 @@ impl MarkTable {
                 cell.mark = 0;
                 continue;
             };
-            cell.mark = *slot.get_or_insert_with(|| {
-                self.intern(old.entries[old_index].clone()).unwrap_or(0)
-            });
+            cell.mark = *slot
+                .get_or_insert_with(|| self.intern(old.entries[old_index].clone()).unwrap_or(0));
         }
         self.saturated = self.entries.len() * 4 > MAX_INDEX * 3;
     }

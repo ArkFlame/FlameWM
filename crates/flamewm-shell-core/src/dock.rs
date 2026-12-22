@@ -41,9 +41,7 @@ pub const MAX_VISIBLE_PINS: usize = 23;
 /// Adds `app_id` at the end unless already pinned (dedupe). Returns `false`
 /// when nothing changed (duplicate, empty id, or the visible pin limit is reached).
 pub fn pin_app(pinned: &mut Vec<String>, app_id: &str) -> bool {
-    if app_id.is_empty()
-        || pinned.iter().any(|id| id == app_id)
-        || pinned.len() >= MAX_VISIBLE_PINS
+    if app_id.is_empty() || pinned.iter().any(|id| id == app_id) || pinned.len() >= MAX_VISIBLE_PINS
     {
         return false;
     }

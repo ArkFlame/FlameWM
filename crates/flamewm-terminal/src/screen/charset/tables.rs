@@ -1,4 +1,4 @@
-//! Width tables for `charset`, copied from the wcwidth 0.8.2 (Unicode 17.0.0) data in starling_widths_gen.h (a read-only
+//! Width tables for `charset`, copied from the wcwidth 0.8.2 (Unicode 17.0.0) data in `starling_widths_gen.h` (a read-only
 //! reference under .vendor; nothing links to it). Each entry is an inclusive, ascending code point range; keep them sorted.
 
 /// Width 0: combining marks (Mn, Me, Mc), Hangul jamo, and the format controls `charset::is_format` filters out.
