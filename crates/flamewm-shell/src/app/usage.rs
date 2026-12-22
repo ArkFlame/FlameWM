@@ -261,6 +261,7 @@ pub(super) fn usage_probe_forced(
 /// gate: the probe's own result cannot be, since only a probe writes it and a fresh shell starts
 /// hidden. `dropped_stale` keeps the one respawn after a discarded result; `due` or `forced` picks the moment.
 #[must_use]
+#[allow(clippy::fn_params_excessive_bools)] // four separate gates read at one call site
 pub(super) fn usage_probe_should_start(
     item_enabled: bool,
     dropped_stale: bool,
@@ -436,7 +437,15 @@ impl ShellLoop {
         // applies visibility off.
         let item_enabled =
             crate::entry::settings_projection::usage_item_enabled(self.settings_cache.as_ref());
-        let period = usage_probe_period(self.game_mode.active());
+        // A hidden widget (no login found) re-probes at the cache backstop: the probe cache already
+        // serves that result for this long, so a shorter period only spawns workers that return it.
+        let shown =
+            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+        let period = if shown {
+            usage_probe_period(self.game_mode.active())
+        } else {
+            USAGE_PROBE_BACKSTOP
+        };
         let due = self
             .usage_probed_at
             .is_none_or(|at| now.duration_since(at) >= period);
