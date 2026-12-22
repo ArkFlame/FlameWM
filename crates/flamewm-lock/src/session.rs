@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_api::settings::SettingValue;
 use flamewm_api::{Rect, display::DisplaySnapshot};
@@ -12,26 +12,53 @@ use flamewm_dbus_reactor::BusKind;
 
 use crate::settings::LockSettings;
 
-const SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest the lock waits for one optional service (settings, displays) before it shows with
 /// defaults. The keyboard grab is already held, so this delays decoration, never input.
 pub const SERVICE_BUDGET: Duration = Duration::from_millis(500);
 
-/// Runs `query` on its own thread and returns its answer within `budget`, or `None`. A D-Bus
-/// connect can block far longer than the call timeout when no service owns the name, so the
-/// bound lives here rather than in the bus client.
+/// Runs `query` on its own thread and returns its answer within `budget`, or `None`. The worker
+/// receives the caller's deadline so its own D-Bus calls cannot outlast the caller's wait; a
+/// query still blocked when the deadline passes (usually in `connect`) is abandoned, because
+/// libdbus cannot interrupt a blocked connect.
 pub(crate) fn within<T: Send + 'static>(
     budget: Duration,
-    query: impl FnOnce() -> Option<T> + Send + 'static,
+    query: impl FnOnce(Instant) -> Option<T> + Send + 'static,
 ) -> Option<T> {
+    let deadline = Instant::now() + budget;
     let (sender, receiver) = mpsc::channel();
-    thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("flamewm-lock-query".to_string())
         .spawn(move || {
-            let _ = sender.send(query());
+            let _ = sender.send(query(deadline));
         })
         .ok()?;
-    receiver.recv_timeout(budget).ok().flatten()
+    match receiver.recv_timeout(remaining(deadline).unwrap_or(Duration::ZERO)) {
+        // The worker has answered (or panicked), so reaping it now cannot block.
+        Ok(answer) => {
+            let _ = worker.join();
+            answer
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = worker.join();
+            None
+        }
+        // Budget spent. If the worker just finished at the boundary, reap it; otherwise it is
+        // still blocked (usually in `connect`) and detaching is the only option that keeps the
+        // caller's wait bounded.
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+            None
+        }
+    }
+}
+
+/// Time left before `deadline`, or `None` when the budget is spent. Workers derive their own
+/// D-Bus timeouts from it so an inner wait can never exceed the outer one.
+fn remaining(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (left > Duration::ZERO).then_some(left)
 }
 
 /// Loads lock settings from the control plane, waiting at most [`SERVICE_BUDGET`]. Any failure
@@ -54,7 +81,9 @@ pub(crate) fn lock_settings_from_snapshot(
     LockSettings::from_lookup(|key| values.get(key).map(String::as_str))
 }
 
-fn fetch_snapshot() -> Option<flamewm_api::settings::SettingsSnapshot> {
+fn fetch_snapshot(deadline: Instant) -> Option<flamewm_api::settings::SettingsSnapshot> {
+    // Skip the connect when the caller has already stopped waiting.
+    remaining(deadline)?;
     let client = match ControlClient::connect(BusKind::Session) {
         Ok(client) => client,
         Err(error) => {
@@ -62,7 +91,9 @@ fn fetch_snapshot() -> Option<flamewm_api::settings::SettingsSnapshot> {
             return None;
         }
     };
-    let response = match client.call_with_timeout(&ControlRequest::GetSettings, SETTINGS_TIMEOUT) {
+    // `connect` may have consumed most of the budget; never wait longer than what is left.
+    let timeout = remaining(deadline)?;
+    let response = match client.call_with_timeout(&ControlRequest::GetSettings, timeout) {
         Ok(response) => response,
         Err(error) => {
             eprintln!("flamewm-lock: settings request failed, using defaults: {error:?}");
@@ -107,8 +138,10 @@ pub(crate) fn lock_output_rects_from_snapshot(snapshot: &DisplaySnapshot, root: 
     output_rects_from_snapshot(Some(snapshot), root)
 }
 
-/// One `GetDisplays` request on a fresh session connection. Bounded by the caller's budget.
-pub(crate) fn fetch_displays() -> Option<DisplaySnapshot> {
+/// One `GetDisplays` request on a fresh session connection. Bounded by the caller's deadline.
+pub(crate) fn fetch_displays(deadline: Instant) -> Option<DisplaySnapshot> {
+    // Skip the connect when the caller has already stopped waiting.
+    remaining(deadline)?;
     let client = match ControlClient::connect(BusKind::Session) {
         Ok(client) => client,
         Err(error) => {
@@ -116,7 +149,9 @@ pub(crate) fn fetch_displays() -> Option<DisplaySnapshot> {
             return None;
         }
     };
-    let response = match client.call_with_timeout(&ControlRequest::GetDisplays, SETTINGS_TIMEOUT) {
+    // `connect` may have consumed most of the budget; never wait longer than what is left.
+    let timeout = remaining(deadline)?;
+    let response = match client.call_with_timeout(&ControlRequest::GetDisplays, timeout) {
         Ok(response) => response,
         Err(error) => {
             eprintln!("flamewm-lock: display request failed, using full root: {error:?}");
@@ -183,7 +218,10 @@ pub fn username() -> Option<String> {
 
 #[cfg(test)]
 mod username_tests {
-    use super::{name_for_uid, real_uid};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{name_for_uid, real_uid, remaining, within};
     use flamewm_api::{
         Rect,
         display::{DisplaySnapshot, OutputSnapshot},
@@ -248,5 +286,37 @@ mod username_tests {
             super::output_rects_from_snapshot(None, Rect::new(0, 0, 1920, 1080)),
             vec![Rect::new(0, 0, 1920, 1080)]
         );
+    }
+
+    #[test]
+    fn within_returns_a_fast_answer() {
+        assert_eq!(within(Duration::from_secs(5), |_| Some(7)), Some(7));
+    }
+
+    #[test]
+    fn within_gives_the_worker_the_caller_deadline() {
+        let budget = Duration::from_secs(5);
+        let left = within(budget, remaining).expect("deadline is still ahead");
+        assert!(left <= budget);
+        assert!(left > Duration::ZERO);
+    }
+
+    #[test]
+    fn within_stops_waiting_when_the_budget_elapses() {
+        let budget = Duration::from_millis(50);
+        let started = Instant::now();
+        let answer = within(budget, |_| {
+            thread::sleep(Duration::from_millis(400));
+            Some(1)
+        });
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn remaining_is_none_once_the_deadline_passes() {
+        let now = Instant::now();
+        assert_eq!(remaining(now), None);
+        assert!(remaining(now + Duration::from_millis(10)).is_some());
     }
 }
