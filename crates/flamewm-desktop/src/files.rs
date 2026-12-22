@@ -311,21 +311,29 @@ mod tests {
 
     #[test]
     fn desktop_shortcut_copy_keeps_the_trust_of_its_source() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = std::env::temp_dir().join(format!("flamewm-files-trust-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let desktop = dir.join("Desktop");
         fs::create_dir_all(&desktop).unwrap();
-        for (name, mode) in [("trusted.desktop", 0o755), ("download.desktop", 0o644)] {
+        // Root-owned files are trusted by ownership, so the untrusted case cannot hold for root.
+        let root_owned = fs::metadata(&dir).unwrap().uid() == 0;
+        // (source name, permission bits, whether the copy must be trusted)
+        let cases = [
+            ("trusted.desktop", 0o755, true),
+            ("download.desktop", 0o644, false),
+        ];
+        for (name, mode, trusted) in cases {
             let source = dir.join(name);
             fs::write(&source, "[Desktop Entry]\n").unwrap();
             fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+            // Pick the name before the copy exists; afterwards the call returns the next free name.
+            let copy = shortcut_destination(&desktop, name);
             create_shortcut_entry(&source, &desktop).unwrap();
-            let copy = shortcut_destination(&dir, name);
-            let copy = desktop.join(copy.file_name().unwrap());
+            assert!(copy.is_file(), "{name}: copy at {}", copy.display());
             assert_eq!(
                 flamewm_applications::desktop_file_is_trusted(&copy),
-                flamewm_applications::desktop_file_is_trusted(&source),
+                trusted || root_owned,
                 "{name}"
             );
         }
