@@ -14,8 +14,9 @@ impl PopupState {
         if self.open == Some(surface) {
             return Ok(());
         }
-        if let Some(previous) = self.open.take() {
+        if let Some(previous) = self.open {
             runtime.hide(previous)?;
+            self.open = None;
         }
         runtime.show(surface)?;
         self.open = Some(surface);
@@ -23,10 +24,12 @@ impl PopupState {
     }
 
     pub fn close(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
-        let Some(surface) = self.open.take() else {
+        let Some(surface) = self.open else {
             return Ok(());
         };
-        runtime.hide(surface)
+        runtime.hide(surface)?;
+        self.open = None;
+        Ok(())
     }
 
     #[must_use]
