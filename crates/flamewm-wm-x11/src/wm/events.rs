@@ -916,15 +916,26 @@ impl<C: Connection> Wm<'_, C> {
             // Client-side or transactional desktop rewrites (e.g. a workspace plan
             // applied off-WM) must update the WM's per-client workspace.
             let value = self.read_first_cardinal(window, atom);
-            // Not filtered by the old count: the root count may still be pending. The
-            // count adoption (shrink) moves clients beyond the new count.
-            if let Some(target) = external_desktop_target(value)
-                && let Some(state) = self.clients.get_mut(&window)
-                && state.workspace != target
-            {
-                state.workspace = target;
-                self.mark_windows();
-                self.sync_client_visibility(window)?;
+            // The cached count may lag a root change whose notify is still queued, so a
+            // value at or past it is judged against the live root count. The count
+            // adoption (shrink) moves clients beyond a smaller count.
+            if let Some(requested) = external_desktop_target(value) {
+                let live = if requested < self.workspace_count {
+                    self.workspace_count
+                } else {
+                    self.live_workspace_count()
+                };
+                let target = clamp_external_desktop(requested, live);
+                if target != requested {
+                    self.set_client_workspace(window, target)?;
+                }
+                if let Some(state) = self.clients.get_mut(&window)
+                    && state.workspace != target
+                {
+                    state.workspace = target;
+                    self.mark_windows();
+                    self.sync_client_visibility(window)?;
+                }
             }
             return Ok(());
         }
@@ -1255,6 +1266,15 @@ impl<C: Connection> Wm<'_, C> {
             .and_then(|values| values.first().copied())
     }
 
+    /// Desktop count the root holds now, which may already lead `workspace_count` while
+    /// its PropertyNotify is queued. Falls back to the cached count when unreadable.
+    fn live_workspace_count(&self) -> usize {
+        self.read_first_cardinal(self.screen().root, self.atoms.net_number_of_desktops)
+            .map_or(self.workspace_count, |count| {
+                (count as usize).clamp(1, flamewm_api::workspace::MAX_WORKSPACES)
+            })
+    }
+
     /// Lock-flag read with the thumbnail source's CARDINAL type check: a format-32
     /// property of another type must not invalidate cached pre-lock pixels.
     fn read_typed_root_cardinal(&self, window: Window, atom: Atom) -> Option<u32> {
@@ -1560,6 +1580,12 @@ fn external_desktop_target(value: Option<u32>) -> Option<usize> {
         .filter(|target| *target < flamewm_api::workspace::MAX_WORKSPACES)
 }
 
+/// Desktop a client's `_NET_WM_DESKTOP` write lands on. An index at or past the count
+/// matches no desktop, so it clamps to the last one.
+fn clamp_external_desktop(target: usize, count: usize) -> usize {
+    target.min(count.saturating_sub(1))
+}
+
 /// Outcome of one coalesced root desktop-metadata reconcile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceMetadataReconcile {
@@ -1608,6 +1634,21 @@ mod desktop_adoption_tests {
             external_desktop_target(Some(flamewm_api::workspace::MAX_WORKSPACES as u32)),
             None
         );
+    }
+
+    // Issue #45: a client write past the desktop count must not stay hidden on every desktop.
+    #[test]
+    fn client_desktop_past_count_clamps_to_last_desktop() {
+        assert_eq!(clamp_external_desktop(9, 4), 3);
+        assert_eq!(clamp_external_desktop(4, 4), 3);
+        assert_eq!(clamp_external_desktop(0, 0), 0);
+    }
+
+    // A count the root already holds (pending notify) keeps an in-range target.
+    #[test]
+    fn client_desktop_within_live_count_is_kept() {
+        assert_eq!(clamp_external_desktop(3, 4), 3);
+        assert_eq!(clamp_external_desktop(9, 10), 9);
     }
 }
 
