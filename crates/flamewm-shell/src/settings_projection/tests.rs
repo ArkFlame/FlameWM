@@ -1461,9 +1461,30 @@ fn start_slide_clamps_speed_to_supported_range() {
 fn icon_theme_name_prefers_snapshot_then_product_default() {
     let set = snapshot_with("iconTheme", "ThemeX");
     assert_eq!(icon_theme_name(Some(&set)), "ThemeX");
-    let default = flamewm_platform::settings::icon_theme::DEFAULT_ICON_THEME;
-    assert_eq!(icon_theme_name(None), default);
-    assert_eq!(icon_theme_name(Some(&SettingsSnapshot::new(1))), default);
+    // Unset iconTheme and appearance resolve like the desktop: the dark Breeze variant.
+    assert_eq!(icon_theme_name(None), "breeze-dark");
+    assert_eq!(
+        icon_theme_name(Some(&SettingsSnapshot::new(1))),
+        "breeze-dark"
+    );
+}
+
+#[test]
+fn icon_theme_name_follows_appearance_for_breeze_family() {
+    let mut light = snapshot_with("iconTheme", "breeze");
+    light.values.insert(
+        "appearance".to_owned(),
+        SettingValue::Text("light".to_owned()),
+    );
+    assert_eq!(icon_theme_name(Some(&light)), "breeze");
+    let mut dark = snapshot_with("iconTheme", "Breeze");
+    dark.values.insert(
+        "appearance".to_owned(),
+        SettingValue::Text("dark".to_owned()),
+    );
+    assert_eq!(icon_theme_name(Some(&dark)), "breeze-dark");
+    let third_party = snapshot_with("iconTheme", "Papirus");
+    assert_eq!(icon_theme_name(Some(&third_party)), "Papirus");
 }
 
 #[test]

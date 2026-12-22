@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use flamewm_api::display::{DisplaySnapshot, OutputSnapshot};
-use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use flamewm_api::settings::SettingsSnapshot;
 use flamewm_applications::launch_feedback::{Counters, Fragments, Sequences};
 use flamewm_shell::async_projection::{note_icon_result, shared_icon_raster, IconRaster};
 use flamewm_shell::game_mode::{GameMode, GameModeEdge};
@@ -237,21 +237,12 @@ impl LaunchFeedback {
         let should_poll = self
             .last_poll
             .is_none_or(|last| now.saturating_duration_since(last) >= interval);
-        let icon_theme = settings
-            .and_then(|s| s.values.get("iconTheme"))
-            .and_then(|v| {
-                if let SettingValue::Text(v) = v {
-                    Some(v.as_str())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or("breeze");
+        let icon_theme = crate::settings_projection::icon_theme_name(settings);
         if self.icon_theme != icon_theme {
-            icon_theme.clone_into(&mut self.icon_theme);
             if let Some(loader) = &mut self.loader {
-                loader.set_theme(icon_theme);
+                loader.set_theme(&icon_theme);
             }
+            self.icon_theme = icon_theme;
             self.requested = None;
             self.painted = None;
         }

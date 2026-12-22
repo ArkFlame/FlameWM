@@ -2,14 +2,17 @@
 
 use super::*;
 
-/// Flame-owned icon theme (`iconTheme`); unset resolves to the product default.
+/// Flame-owned icon theme (`iconTheme`) resolved against `appearance` exactly as the desktop does,
+/// so the Breeze family picks its dark or light variant. Unset resolves to the product default.
 #[must_use]
 pub fn icon_theme_name(snapshot: Option<&SettingsSnapshot>) -> String {
-    let default = flamewm_platform::settings::ProductSettings::default().icon_theme;
-    snapshot.map_or_else(
-        || default.clone(),
-        |snapshot| text_setting(snapshot, "iconTheme", &default),
-    )
+    let configured = snapshot
+        .and_then(|snapshot| flamewm_api::settings::text_value(snapshot, "iconTheme"))
+        .unwrap_or_default();
+    let appearance = snapshot
+        .and_then(|snapshot| flamewm_api::settings::text_value(snapshot, "appearance"))
+        .unwrap_or_default();
+    flamewm_integrations_linux::icons::resolve_icon_theme(configured, appearance)
 }
 
 /// Start Favorites from the settings snapshot; absent or non-text values mean no favorites.
