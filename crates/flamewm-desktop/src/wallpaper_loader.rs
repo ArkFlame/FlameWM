@@ -79,19 +79,18 @@ struct WallpaperRequest {
     /// makes an otherwise identical path/fit request a new one.
     canvas: (u32, u32),
     path: PathBuf,
-    modified: Option<std::time::SystemTime>,
     fit: WallpaperFit,
     monitors: Vec<Rect>,
     share: bool,
 }
 
 impl WallpaperRequest {
-    /// True when both requests would decode and compose exactly the same pixels. The generation is
-    /// deliberately excluded so a repeat of the current layout can reuse its decoded raster.
+    /// True when both requests name the same path, fit, canvas and output layout. The generation is
+    /// deliberately excluded. The file's own identity (mtime, length, inode) is not part of this: the
+    /// worker's decode cache checks it, so a changed file is never served from an old raster.
     fn same_inputs(&self, other: &Self) -> bool {
         self.canvas == other.canvas
             && self.path == other.path
-            && self.modified == other.modified
             && self.fit == other.fit
             && self.share == other.share
             && (self.share || self.monitors == other.monitors)
@@ -135,6 +134,9 @@ pub enum PollOutcome {
     Applied { generation: u64 },
     Failed { generation: u64 },
     Stale { generation: u64 },
+    /// A repeat of the presented layout whose file is unchanged: the worker returned the frame already
+    /// on screen. The presentation and its generation stay as they are, and nothing is repainted.
+    Unchanged { generation: u64 },
 }
 
 /// One bounded off-turn wallpaper worker. The shared pending slot is a latest-request mailbox;
@@ -200,9 +202,11 @@ impl WallpaperLoader {
         })
     }
 
-    /// Requests either a separately fitted copy on each output or one shared root canvas. A repeat
-    /// of the request already pending or already presented is answered with its existing
-    /// generation: the decoded raster is reused, no worker turn runs, and no repaint is staged.
+    /// Requests either a separately fitted copy on each output or one shared root canvas. The UI turn
+    /// never touches the filesystem: it only queues the request. A repeat of a request already pending
+    /// is answered with that generation. A repeat of the presented layout goes to the worker, which
+    /// revalidates the file through the decode cache and returns the same raster, so the poll reports
+    /// [`PollOutcome::Unchanged`] and stages no repaint.
     pub fn request_layout(
         &mut self,
         path: impl Into<PathBuf>,
@@ -210,15 +214,10 @@ impl WallpaperLoader {
         monitors: &[Rect],
         share: bool,
     ) -> Result<u64, LoaderClosed> {
-        let path = path.into();
-        let modified = std::fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
         let request = WallpaperRequest {
             generation: self.next_generation.saturating_add(1),
             canvas: self.canvas,
-            path,
-            modified,
+            path: path.into(),
             fit,
             monitors: monitors.to_vec(),
             share,
@@ -231,13 +230,6 @@ impl WallpaperLoader {
             && requested.same_inputs(&request)
         {
             return Ok(requested.generation);
-        }
-        if self.requested.is_none()
-            && let Some(applied) = self.applied.as_ref()
-            && applied.generation == self.state.generation
-            && applied.same_inputs(&request)
-        {
-            return Ok(applied.generation);
         }
         // A different source makes the memoized frames of the old one dead weight: drop them now
         // so the old full-resolution data is not held beside the next decode.
@@ -336,6 +328,20 @@ impl WallpaperLoader {
         self.requested = None;
         let WallpaperCompletion { request, result } = completion;
         match result {
+            Ok(image)
+                if self.state.diagnostic.is_none()
+                    && matches!(
+                        &self.state.presentation,
+                        WallpaperPresentation::Image(current)
+                            if current.source == image.source
+                                && Arc::ptr_eq(&current.pixels, &image.pixels)
+                    ) =>
+            {
+                // The decode cache returned the frame already on screen: the file and the inputs are
+                // unchanged. Keep the presented generation and stage no repaint.
+                self.applied = Some(request);
+                PollOutcome::Unchanged { generation }
+            }
             Ok(image) => {
                 self.state = WallpaperState {
                     generation,
@@ -888,7 +894,9 @@ mod tests {
 
     #[test]
     fn identical_layout_request_reuses_the_decoded_raster() {
-        // CONTRACT: re-requesting the layout already presented must not decode or repaint again.
+        // CONTRACT: re-requesting the layout already presented must not decode or repaint again. The
+        // worker revalidates the file through the decode cache, which returns the same frame; the poll
+        // reports Unchanged and keeps the presented generation.
         // FAILURE MUTATION: bump the generation unconditionally; this test turns red.
         let path = temp_path("ppm");
         ppm(&path, [10, 20, 30]);
@@ -908,8 +916,19 @@ mod tests {
         let repeated = loader
             .request_layout(&path, WallpaperFit::Fill, &[], true)
             .expect("repeated request");
-        assert_eq!(repeated, first, "a repeat keeps the applied generation");
-        assert_eq!(loader.poll(), PollOutcome::Idle, "no worker turn is staged");
+        assert!(repeated > first, "a repeat is revalidated by the worker");
+        assert_eq!(
+            wait_for(&mut loader, repeated),
+            PollOutcome::Unchanged {
+                generation: repeated
+            },
+            "an unchanged file yields no new presentation",
+        );
+        assert_eq!(
+            loader.state().generation,
+            first,
+            "the presented generation is kept"
+        );
         assert!(
             matches!(
                 &loader.state().presentation,
@@ -941,6 +960,23 @@ mod tests {
     }
 
     #[test]
+    fn request_layout_never_touches_the_filesystem_on_the_caller() {
+        // CONTRACT: a stalled network or FUSE path must not block the UI turn, so `request_layout` only
+        // queues the request and every filesystem probe runs on the worker.
+        // FAILURE MUTATION: restore `std::fs::metadata` in `request_layout`; this test turns red.
+        let source = production_source();
+        let start = source
+            .find("pub fn request_layout(")
+            .expect("request_layout in production source");
+        let tail = &source[start..];
+        let body = &tail[..tail
+            .find("/// Shows a flat solid fill")
+            .expect("request_layout ends before request_solid")];
+        assert!(!body.contains("metadata"), "request_layout must not stat the path");
+        assert!(!body.contains("std::fs"), "request_layout must not touch std::fs");
+    }
+
+    #[test]
     fn canvas_change_invalidates_the_decoded_identity() {
         // CONTRACT: the root canvas is part of a wallpaper request's pixel identity. A resized
         // root must recompose, never reuse the previous canvas raster for the same path.
@@ -948,7 +984,6 @@ mod tests {
             generation: 1,
             canvas: (1920, 1080),
             path: PathBuf::from("wallpaper.png"),
-            modified: None,
             fit: WallpaperFit::Fill,
             monitors: Vec::new(),
             share: true,
@@ -1008,7 +1043,9 @@ mod tests {
             let outcome = loader.poll();
             if matches!(
                 outcome,
-                PollOutcome::Applied { generation: value } | PollOutcome::Failed { generation: value }
+                PollOutcome::Applied { generation: value }
+                    | PollOutcome::Failed { generation: value }
+                    | PollOutcome::Unchanged { generation: value }
                     if value == generation
             ) {
                 return outcome;
@@ -1129,7 +1166,6 @@ mod tests {
             generation: 2,
             canvas: (1, 1),
             path: PathBuf::from("new.ppm"),
-            modified: None,
             fit: WallpaperFit::Fill,
             monitors: Vec::new(),
             share: true,

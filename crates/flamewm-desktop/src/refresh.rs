@@ -283,7 +283,8 @@ pub(crate) fn refresh_settings_projection(
                 }
             }
             wallpaper_loader::PollOutcome::Applied { .. }
-            | wallpaper_loader::PollOutcome::Stale { .. } => {}
+            | wallpaper_loader::PollOutcome::Stale { .. }
+            | wallpaper_loader::PollOutcome::Unchanged { .. } => {}
         }
     }
     publish_wallpaper_mean(state);

@@ -245,9 +245,64 @@ pub(crate) fn entry_row_id(action: EntryMenuAction) -> &'static str {
     }
 }
 
+/// `~/.config/user-dirs.dirs` is a few lines; a file over this size is ignored rather than read whole.
+const USER_DIRS_MAX_BYTES: u64 = 64 * 1024;
+
+/// Reads the XDG user-dirs file for startup, or `None` when it is missing, not a regular file, over
+/// the cap, or not UTF-8. The open is `O_NONBLOCK` and the type check runs on the opened handle, so a
+/// FIFO planted at the path returns at once instead of blocking the first frame. The read is bounded
+/// too, so a file that grows after the open is still capped.
+pub(crate) fn read_user_dirs(path: &Path) -> Option<String> {
+    let file = flamewm_api::safe_config::open_regular_file(path).ok()?;
+    let mut text = String::new();
+    file.take(USER_DIRS_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= USER_DIRS_MAX_BYTES).then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_user_dirs_refuses_a_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("flamewm-user-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("user-dirs.dirs");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sent, received) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(read_user_dirs(&path));
+        });
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read_user_dirs returned without blocking");
+        assert_eq!(outcome, None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_user_dirs_reads_a_regular_file_and_caps_its_size() {
+        let dir = std::env::temp_dir().join(format!("flamewm-user-dirs-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("user-dirs.dirs");
+        fs::write(&file, "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n").unwrap();
+        assert_eq!(
+            read_user_dirs(&file).as_deref(),
+            Some("XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n")
+        );
+        fs::write(&file, vec![b'#'; USER_DIRS_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(read_user_dirs(&file), None, "an oversized file is ignored");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn copy_new_refuses_a_fifo_source_without_blocking() {

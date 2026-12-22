@@ -200,12 +200,7 @@ pub fn main() -> Result<(), String> {
             flamewm_api::user_dirs::foreign_message(path, *owner)
         );
     }
-    let user_dirs = home.join(".config/user-dirs.dirs");
-    // user-dirs.dirs is a few lines; a file over 64 KiB is ignored rather than read whole.
-    let user_dirs = fs::metadata(&user_dirs)
-        .ok()
-        .filter(|meta| meta.len() <= 64 * 1024)
-        .and_then(|_| fs::read_to_string(&user_dirs).ok());
+    let user_dirs = files::read_user_dirs(&home.join(".config/user-dirs.dirs"));
     let directory = DesktopDirResolver::resolve(&home, user_dirs.as_deref());
     fs::create_dir_all(&directory)
         .map_err(|error| format!("create desktop directory {}: {error}", directory.display()))?;
@@ -1350,7 +1345,9 @@ fn register_icon_and_wallpaper_wakes(
             }
             if !matches!(
                 outcome,
-                wallpaper_loader::PollOutcome::Idle | wallpaper_loader::PollOutcome::Stale { .. }
+                wallpaper_loader::PollOutcome::Idle
+                    | wallpaper_loader::PollOutcome::Stale { .. }
+                    | wallpaper_loader::PollOutcome::Unchanged { .. }
             ) {
                 state.settings_visual_dirty = true;
             }
