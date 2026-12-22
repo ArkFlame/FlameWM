@@ -1,7 +1,8 @@
 //! The archive window: browse one archive, extract all or the selection, or create an archive from
 //! paths. Each operation runs on one worker thread that reports through the library's `Reporter`
 //! sink. The window only places the numbers it receives. Closing the window cancels the running
-//! job; the library removes its `.partial` output on cancel, so nothing is left behind.
+//! job. A cancelled create removes its `.partial` output; a cancelled extraction keeps the files it
+//! had already finished, and the status line says so.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -313,6 +314,11 @@ pub enum Start {
     Create { out: PathBuf, inputs: Vec<PathBuf> },
 }
 
+/// Status text for a cancelled create: the library removed its `.partial` output.
+const CANCELLED_CREATE: &str = "Cancelled, partial output removed";
+/// Status text for a cancelled extraction: the library keeps the entries it finished.
+const CANCELLED_EXTRACT: &str = "Cancelled, finished files were kept";
+
 /// A unit of work: runs against the cancel token and reports progress through the sink.
 type Work = Box<
     dyn FnOnce(&CancelToken, &mut dyn FnMut(Progress)) -> flamewm_archiver::Result<Summary> + Send,
@@ -358,6 +364,8 @@ enum Reply {
     Progress(Progress),
     Done {
         what: String,
+        /// Status text when the user cancelled this job.
+        cancelled: &'static str,
         result: flamewm_archiver::Result<Summary>,
         stopped: bool,
     },
@@ -563,12 +571,18 @@ impl App {
         let what = format!("Created {}", out.display());
         self.start_job(
             what,
+            CANCELLED_CREATE,
             Box::new(move |cancel, sink| flamewm_archiver::create(&out, &inputs, cancel, sink)),
         )
     }
 
     /// Starts `work` on a worker thread. Refused while another job runs.
-    fn start_job(&mut self, what: String, work: Work) -> Result<(), String> {
+    fn start_job(
+        &mut self,
+        what: String,
+        cancelled: &'static str,
+        work: Work,
+    ) -> Result<(), String> {
         if self.job.is_some() {
             self.set_status("Busy: cancel the running job first", false);
             return Ok(());
@@ -625,6 +639,7 @@ impl App {
                 if tx
                     .send(Reply::Done {
                         what,
+                        cancelled,
                         result,
                         stopped,
                     })
@@ -660,6 +675,7 @@ impl App {
         self.last_selection.clone_from(&selection);
         self.start_job(
             what,
+            CANCELLED_EXTRACT,
             Box::new(move |cancel, sink| match password {
                 Some(password) => flamewm_archiver::extract_with_password(
                     &archive,
@@ -1013,6 +1029,7 @@ impl App {
             Reply::Progress(progress) => self.progress = Some(progress),
             Reply::Done {
                 what,
+                cancelled,
                 result,
                 stopped,
             } => {
@@ -1034,7 +1051,7 @@ impl App {
                         "{what}: {} files, {} folders, {} skipped",
                         summary.files, summary.dirs, summary.skipped
                     ),
-                    Err(_) if stopped => String::from("Cancelled, partial output removed"),
+                    Err(_) if stopped => String::from(cancelled),
                     Err(error) => format!("Failed: {error}"),
                 };
                 self.set_status(text, failed);
@@ -1560,6 +1577,22 @@ mod tests {
             if done {
                 return;
             }
+        }
+    }
+
+    /// Each cancelled job names what it kept. Only a create removes its output, so an extraction
+    /// must not claim that its finished files were removed.
+    #[test]
+    fn cancelled_jobs_report_what_they_kept() {
+        let (mut app, _rx) = idle_app();
+        for cancelled in [CANCELLED_CREATE, CANCELLED_EXTRACT] {
+            app.reply(Reply::Done {
+                what: String::from("job"),
+                cancelled,
+                result: Err(ArchiveError::Cancelled),
+                stopped: true,
+            });
+            assert_eq!(app.status, cancelled);
         }
     }
 

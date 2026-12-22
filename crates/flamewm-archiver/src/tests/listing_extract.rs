@@ -248,3 +248,27 @@ fn cancel_removes_only_a_destination_it_created() {
     assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"mine");
     assert!(!existing.join("a.bin").exists(), "partial file removed");
 }
+
+#[test]
+fn cancelled_extract_keeps_the_entries_it_finished() {
+    let dir = Scratch::new("cancel-kept");
+    let archive = dir.path().join("kept.zip");
+    let small = b"done".to_vec();
+    let big = vec![3u8; 4 * 1024 * 1024];
+    make_zip(&archive, &[("a.txt", Some(&small)), ("b.bin", Some(&big))]);
+
+    let dest = dir.path().join("out");
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    // The first entry's completion snapshot reports `entries_done == 1` before the next entry
+    // starts, so cancelling there stops the job between two entries, after `a.txt` is in place.
+    let mut sink = |p: Progress| {
+        if p.entries_done == 1 {
+            trigger.cancel();
+        }
+    };
+    let err = extract(&archive, &dest, &[], &cancel, &mut sink).unwrap_err();
+    assert!(matches!(err, ArchiveError::Cancelled), "got {err}");
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"done");
+    assert!(!dest.join("b.bin").exists(), "the unfinished entry is absent");
+}
