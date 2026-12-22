@@ -109,6 +109,15 @@ pub(super) fn project_accent_tokens(
             ..accent_color(snapshot)
         },
     );
+    // Keyboard focus ring: the live accent hue, opaque at any accentOpacity (an indicator, like the
+    // preview outline). Without this the built-in red default stays on every focus-visible border.
+    document.color_variable(
+        "--focus-ring",
+        UiColor {
+            a: 0xff,
+            ..rgb(flamewm_ui_core::accent::accent(snapshot).0, 255)
+        },
+    )?;
     Ok(())
 }
 

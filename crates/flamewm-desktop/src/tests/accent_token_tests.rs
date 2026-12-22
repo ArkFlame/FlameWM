@@ -63,6 +63,28 @@ fn preview_outline_uses_the_shared_opaque_accent_and_two_pixel_css_style() {
 }
 
 #[test]
+fn focus_ring_follows_live_accent_and_stays_opaque() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    snapshot
+        .values
+        .insert("accent".into(), SettingValue::Text("#123456".into()));
+    snapshot
+        .values
+        .insert("accentOpacity".into(), SettingValue::Percent(10));
+    let mut document = flamewm_ui_x11::test_support::RecordingUiDoc::default();
+    project_accent_tokens(&mut document, &snapshot).expect("project accent tokens");
+    assert_eq!(
+        document.variables["--focus-ring"],
+        UiColor {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+            a: 0xff,
+        }
+    );
+}
+
+#[test]
 fn embedded_desktop_document_has_all_required_convert_nodes() {
     let document = decode_document(include_bytes!(concat!(
         env!("OUT_DIR"),

@@ -1142,6 +1142,20 @@ fn preview_outline_stays_opaque_when_accent_opacity_changes() {
     assert!(css.contains(".snap-preview { position:absolute; left:0px; top:0px; width:0px; height:0px; background:var(--snap-fill); border:2px solid var(--preview-outline); }"));
 }
 
+#[test]
+fn focus_ring_follows_live_accent_and_stays_opaque() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    snapshot
+        .values
+        .insert("accent".into(), SettingValue::Text("#123456".into()));
+    snapshot
+        .values
+        .insert("accentOpacity".into(), SettingValue::Percent(5));
+    let mut doc = RecordingDoc::default();
+    project_accent_tokens(&mut doc, &snapshot).expect("project accent tokens");
+    assert_eq!(doc.variables["--focus-ring"], rgb(0x0012_3456, 255));
+}
+
 fn css_rules(css: &str) -> Vec<(&str, &str)> {
     css.split('}')
         .filter_map(|chunk| chunk.split_once('{'))

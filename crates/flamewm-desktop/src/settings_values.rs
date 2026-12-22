@@ -186,6 +186,14 @@ pub(crate) fn project_accent_tokens(
         document.color_variable(name, color)?;
     }
     document.color_variable("--preview-outline", accent_color(snapshot))?;
+    // Opaque live accent, independent of accentOpacity, like the preview outline.
+    document.color_variable(
+        "--focus-ring",
+        UiColor {
+            a: 0xff,
+            ..accent_color(snapshot)
+        },
+    )?;
     // Text and overlay tokens follow the appearance; desktop.css and menu.css :root keep Dark values.
     flamewm_ui_document::appearance_tokens::project_appearance_tokens(document, snapshot)
 }
