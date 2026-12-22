@@ -9,11 +9,24 @@
 use super::*;
 use flamewm_render_core::{PixelBackend, PixelOp, RoundedRect};
 use std::io::{self, Read, Write};
+use std::os::raw::{c_int, c_short, c_ulong};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 const ENV_HELPER: &str = "FLAMEWM_GPU_HELPER";
 const HELPER_NAME: &str = "flamewm-gpu-helper";
+
+/// Deadline for one per-frame request and reply.
+const EXCHANGE_DEADLINE: Duration = Duration::from_millis(1000);
+/// Deadline for the first reply of a freshly spawned child, which carries the device name. Driver
+/// and device init on a cold start can outlast a frame budget, so it gets its own, longer limit.
+/// Not measured on hardware yet; `helper startup` in the stderr log reports the time each start took.
+const STARTUP_DEADLINE: Duration = Duration::from_millis(3000);
+/// The error text of a helper exchange that missed its deadline. `device.rs` matches it to retry
+/// a hardware start that was only slow.
+pub(super) const REPLY_TIMEOUT: &str = "helper reply timed out";
 
 /// Which GL device the helper child opens. `Software` asks Mesa for an llvmpipe context and is the
 /// second stage of the fallback chain when hardware GL cannot start.
@@ -72,12 +85,18 @@ impl RemoteGpu {
             request: Vec::new(),
             reply: Vec::new(),
         };
+        let started = Instant::now();
         pipe_exchange_with_deadline(
             &mut remote.child,
             None,
             &mut remote.stdout,
             &mut remote.reply,
+            STARTUP_DEADLINE,
         )?;
+        eprintln!(
+            "flamewm-render-x11: helper {mode:?} startup handshake took {} ms",
+            started.elapsed().as_millis()
+        );
         remote.device = String::from_utf8_lossy(reply_payload(&remote.reply)?).into_owned();
         Ok(remote)
     }
@@ -89,43 +108,135 @@ impl RemoteGpu {
             Some((&mut self.stdin, self.request.as_slice())),
             &mut self.stdout,
             &mut self.reply,
+            EXCHANGE_DEADLINE,
         )
     }
 }
 
-/// Runs one helper pipe exchange under a deadline. The request write and the reply read share one
-/// scoped thread, so a child that stops reading stdin (a full pipe would block `write_all`) or
-/// stops replying is killed and the paint thread is released instead of stalling. The caller turns
-/// the timeout error into `FallbackReason::DeviceLost` and paints the frame on the CPU raster.
+/// Runs one helper exchange with no helper thread: both pipe ends are driven by `poll` against one
+/// deadline. A child that stops reading stdin or stops replying is killed on timeout, and the
+/// caller turns the error into `FallbackReason::DeviceLost` and paints the frame on the CPU raster.
 fn pipe_exchange_with_deadline(
     child: &mut Child,
     send: Option<(&mut ChildStdin, &[u8])>,
     stdout: &mut ChildStdout,
     reply: &mut Vec<u8>,
+    deadline: Duration,
 ) -> Result<(), String> {
-    const EXCHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1000);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let outcome = match send {
-                Some((stdin, request)) => {
-                    write_message(stdin, request).and_then(|()| read_message(stdout, reply))
-                }
-                None => read_message(stdout, reply),
-            };
-            let _ = tx.send(outcome);
-        });
-        match rx.recv_timeout(EXCHANGE_DEADLINE) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                Err("helper reply timed out".to_owned())
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("helper reply reader disconnected".to_owned())
+    let until = Instant::now() + deadline;
+    let outcome = exchange_until(send, stdout, reply, until);
+    if matches!(&outcome, Err(error) if error == REPLY_TIMEOUT) {
+        let _ = child.kill();
+    }
+    outcome
+}
+
+fn exchange_until(
+    send: Option<(&mut ChildStdin, &[u8])>,
+    stdout: &mut ChildStdout,
+    reply: &mut Vec<u8>,
+    until: Instant,
+) -> Result<(), String> {
+    if let Some((stdin, request)) = send {
+        write_frame_until(stdin, request, until)?;
+    }
+    let mut len = [0_u8; 4];
+    read_until(stdout, &mut len, until)?;
+    reply.clear();
+    reply.resize(u32::from_le_bytes(len) as usize, 0);
+    read_until(stdout, reply, until)
+}
+
+/// `struct pollfd` from `<poll.h>`.
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+const POLLIN: c_short = 0x001;
+const POLLOUT: c_short = 0x004;
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+}
+
+/// Waits until `fd` is ready for `events`, or until `until` passes (`REPLY_TIMEOUT`). A signal
+/// returns early and the caller retries its transfer.
+fn wait_ready(fd: RawFd, events: c_short, until: Instant) -> Result<(), String> {
+    let timeout = i32::try_from(until.saturating_duration_since(Instant::now()).as_millis())
+        .unwrap_or(i32::MAX);
+    let mut fds = PollFd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // SAFETY: `fds` is one valid `pollfd` that lives for the whole call.
+    match unsafe { poll(&raw mut fds, 1, timeout) } {
+        1.. => Ok(()),
+        0 => Err(REPLY_TIMEOUT.to_owned()),
+        _ => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(())
+            } else {
+                Err(format!("helper wait failed: {error}"))
             }
         }
-    })
+    }
+}
+
+/// Fills `buf` from `input` before `until`. Each read follows a readiness report, so it returns
+/// with the bytes that are there instead of waiting for the whole buffer.
+fn read_until(
+    input: &mut (impl Read + AsRawFd),
+    buf: &mut [u8],
+    until: Instant,
+) -> Result<(), String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        wait_ready(input.as_raw_fd(), POLLIN, until)?;
+        match input.read(&mut buf[filled..]) {
+            Ok(0) => return Err("helper read failed: unexpected end of file".to_owned()),
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("helper read failed: {error}")),
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `out` before `until`. Chunks are at most `PIPE_BUF`, so once poll reports the
+/// pipe writable each write fits without blocking.
+fn write_until(
+    out: &mut (impl Write + AsRawFd),
+    mut bytes: &[u8],
+    until: Instant,
+) -> Result<(), String> {
+    const PIPE_BUF: usize = 4096;
+    while !bytes.is_empty() {
+        wait_ready(out.as_raw_fd(), POLLOUT, until)?;
+        let chunk = &bytes[..bytes.len().min(PIPE_BUF)];
+        match out.write(chunk) {
+            Ok(0) => return Err("helper write failed: wrote zero bytes".to_owned()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("helper write failed: {error}")),
+        }
+    }
+    Ok(())
+}
+
+/// Writes one length-prefixed message to the child before `until`, as `write_message` does.
+fn write_frame_until(
+    out: &mut (impl Write + AsRawFd),
+    body: &[u8],
+    until: Instant,
+) -> Result<(), String> {
+    let len = u32::try_from(body.len()).map_err(|_| "helper message is too large".to_owned())?;
+    write_until(out, &len.to_le_bytes(), until)?;
+    write_until(out, body, until)
 }
 
 impl Drop for RemoteGpu {
@@ -673,5 +784,29 @@ mod tests {
         read_message(&mut wire.as_slice(), &mut body).unwrap();
         assert_eq!(body, b"hello");
         assert_eq!(body.capacity(), capacity);
+    }
+
+    #[test]
+    fn silent_peer_hits_the_deadline_without_a_helper_thread() {
+        // The writer stays open, so the reader sees silence, not end of file.
+        let (mut reader, _writer) = io::pipe().unwrap();
+        let mut len = [0_u8; 4];
+        let until = Instant::now() + Duration::from_millis(30);
+        assert_eq!(
+            read_until(&mut reader, &mut len, until),
+            Err(REPLY_TIMEOUT.to_owned())
+        );
+    }
+
+    #[test]
+    fn frames_written_under_a_deadline_read_back_through_a_pipe() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        write_frame_until(&mut writer, b"frame", until).unwrap();
+        let mut len = [0_u8; 4];
+        read_until(&mut reader, &mut len, until).unwrap();
+        let mut body = vec![0_u8; u32::from_le_bytes(len) as usize];
+        read_until(&mut reader, &mut body, until).unwrap();
+        assert_eq!(body, b"frame");
     }
 }

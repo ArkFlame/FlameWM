@@ -185,6 +185,68 @@ fn helper_exiting_nonzero_at_start_fails_hardware_then_keeps_software_device() {
 }
 
 #[test]
+fn slow_hardware_start_is_retried_once_before_software() {
+    let _guard = STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_slot();
+    let attempted = RefCell::new(Vec::new());
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+        let mut attempts = attempted.borrow_mut();
+        attempts.push(mode);
+        match (mode, attempts.len()) {
+            // The first hardware start misses the startup deadline; the retry comes up.
+            (helper::GpuMode::Hardware, 1) => Err(helper::REPLY_TIMEOUT.to_owned()),
+            (helper::GpuMode::Hardware, _) => Ok(Box::new(FakeHelper {
+                device: "fake hardware GPU",
+                op_error: None,
+            })),
+            (helper::GpuMode::Software, _) => Err("software start must not run".to_owned()),
+        }
+    };
+
+    let slot = open_gpu_with(&spawn);
+    assert_eq!(
+        *attempted.borrow(),
+        vec![helper::GpuMode::Hardware, helper::GpuMode::Hardware]
+    );
+    assert!(
+        matches!(slot, GpuSlot::Ready(_)),
+        "a hardware start that succeeds on the retry must be kept"
+    );
+}
+
+#[test]
+fn hardware_start_that_times_out_twice_then_falls_to_software() {
+    let _guard = STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_slot();
+    let attempted = RefCell::new(Vec::new());
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+        attempted.borrow_mut().push(mode);
+        match mode {
+            helper::GpuMode::Hardware => Err(helper::REPLY_TIMEOUT.to_owned()),
+            helper::GpuMode::Software => Ok(Box::new(FakeHelper {
+                device: "llvmpipe (LLVM 17.0.6, 256 bits)",
+                op_error: None,
+            })),
+        }
+    };
+
+    let slot = open_gpu_with(&spawn);
+    assert_eq!(
+        *attempted.borrow(),
+        vec![
+            helper::GpuMode::Hardware,
+            helper::GpuMode::Hardware,
+            helper::GpuMode::Software
+        ]
+    );
+    assert!(matches!(slot, GpuSlot::Ready(_)));
+}
+
+#[test]
 fn helper_timeout_or_death_mid_session_falls_back_to_cpu() {
     let _guard = STATUS_LOCK
         .lock()

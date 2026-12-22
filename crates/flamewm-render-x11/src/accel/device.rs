@@ -94,7 +94,16 @@ pub(crate) fn open_gpu() -> GpuSlot {
 pub(crate) fn open_gpu_with(
     spawn: &dyn Fn(helper::GpuMode) -> Result<Box<dyn GpuPixels>, String>,
 ) -> GpuSlot {
-    match spawn(helper::GpuMode::Hardware) {
+    let hardware = match spawn(helper::GpuMode::Hardware) {
+        // A cold driver start can outlast the startup deadline. One more hardware start is tried
+        // before the software tier; any other failure (missing binary, GL init error) is final.
+        Err(error) if error == helper::REPLY_TIMEOUT => {
+            eprintln!("flamewm-render-x11: hardware GL helper was slow to start, retrying once");
+            spawn(helper::GpuMode::Hardware)
+        }
+        result => result,
+    };
+    match hardware {
         Ok(gpu) if !is_software_renderer(gpu.device()) => {
             eprintln!("flamewm-render-x11: GPU acceleration on {}", gpu.device());
             record_ready(gpu.kind(), gpu.device());
