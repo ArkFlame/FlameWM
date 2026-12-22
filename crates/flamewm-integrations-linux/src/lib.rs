@@ -302,6 +302,13 @@ impl LinuxIntegrationRuntime {
         merge_power(self.power_sysfs.snapshot(), self.power.snapshot())
     }
 
+    /// Lid switch state from the `UPower` daemon object. `None` means no read has landed: callers
+    /// treat it as "not known to be closed" rather than guessing.
+    #[must_use]
+    pub const fn lid_closed(&self) -> Option<bool> {
+        self.power.lid_closed()
+    }
+
     /// Battery revision: sum of the two monotonic source revisions, so it moves whenever either
     /// source publishes a change. Equal values mean `power_snapshot()` would return the same content.
     #[must_use]

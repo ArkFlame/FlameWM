@@ -76,6 +76,9 @@ struct PublishedIntegrationRevisions {
         u64,
         Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>,
     )>,
+    /// Lid state the output work areas were last computed at: the outer `Option` is "never
+    /// computed", the inner one is "lid unknown". A closed lid withholds the built-in panel.
+    lid_closed: Option<Option<bool>>,
 }
 
 /// Wake source for a settings owner (for example the `XSettings` manager). `fd`
@@ -789,14 +792,30 @@ fn run_session(
             // Output work areas come from panels state plus the live Dock reserve (`set_output_work_areas`
             // applies it). Recompute them when either moved since the last hand-off to the window manager
             // (first turn always runs). A Dock setting change does not move the panels revision.
+            // A closed lid withholds the built-in panel from every placement path; the standard
+            // rehome pass then moves windows that were parked on it.
+            let lid_closed = integrations_for_hook
+                .borrow()
+                .as_ref()
+                .and_then(LinuxIntegrationRuntime::lid_closed);
             let panels_key = (host.panels_revision(), crate::live_settings::dock_reserve());
             let mut published_panels = published_revisions_for_hook.get();
-            let areas = if published_panels.panels == Some(panels_key) {
+            let lid_moved = published_panels.lid_closed != Some(lid_closed);
+            let areas = if !lid_moved && published_panels.panels == Some(panels_key) {
                 None
             } else {
                 published_panels.panels = Some(panels_key);
+                published_panels.lid_closed = Some(lid_closed);
                 published_revisions_for_hook.set(published_panels);
-                Some(host.output_work_areas())
+                Some(
+                    flamewm_window_core::monitor::without_closed_lid_panel(
+                        host.output_work_areas(),
+                        lid_closed == Some(true),
+                        |output| {
+                            flamewm_window_core::monitor::is_internal_connector(output.0.as_str())
+                        },
+                    ),
+                )
             };
             let mut wait =
                 crate::wm::next_wait_timeout(now_ms, host.display_transaction_deadline_ms());
