@@ -986,3 +986,59 @@ fn vanished_client_toasts_are_closed_and_reported() {
         vec![MessageItem::UInt32(gone), MessageItem::UInt32(4)]
     );
 }
+
+/// A `CloseNotification` call for `id` attributed to `sender`.
+fn sender_close(id: u32, sender: &str) -> Message {
+    let mut call = Message::new_method_call(
+        NOTIFICATIONS_SERVICE,
+        NOTIFICATIONS_PATH,
+        NOTIFICATIONS_INTERFACE,
+        "CloseNotification",
+    )
+    .expect("close call");
+    call.set_serial(1);
+    call.set_sender(Some(
+        dbus::strings::BusName::new(sender).expect("valid sender name"),
+    ));
+    call.append_items(&[MessageItem::UInt32(id)]);
+    call
+}
+
+#[test]
+fn another_connection_closes_a_notification_by_id() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let kept = notify_id(inbox.call(&sender_notify(":1.30", "first"))).unwrap();
+    let other = notify_id(inbox.call(&sender_notify(":1.31", "second"))).unwrap();
+
+    let mut signals = Vec::new();
+    let disposition = handle_message(
+        &sender_close(other, ":1.30"),
+        &mut ProviderState::Owned,
+        &mut inbox.notifications,
+        &mut inbox.updates,
+        &mut inbox.next_id,
+        &mut inbox.history,
+        &mut inbox.images,
+        &mut signals,
+        &mut false,
+        Instant::now(),
+    );
+
+    assert!(matches!(disposition, MessageDisposition::Reply(_)));
+    assert_eq!(
+        inbox.notifications.keys().copied().collect::<Vec<_>>(),
+        vec![kept]
+    );
+    assert_eq!(
+        inbox.updates.back(),
+        Some(&NotificationUiUpdate::Close {
+            id: other,
+            reason: NotificationCloseReason::Closed,
+        })
+    );
+    assert_eq!(signals.len(), 1);
+    assert_eq!(
+        signals[0].get_items(),
+        vec![MessageItem::UInt32(other), MessageItem::UInt32(3)]
+    );
+}

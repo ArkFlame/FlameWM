@@ -945,12 +945,9 @@ fn close_notification(
             "invalid CloseNotification arguments",
         );
     }
-    let sender = message.sender();
-    if notifications
-        .get(&id)
-        .is_some_and(|active| active.sender.as_deref() == sender.as_deref())
-    {
-        notifications.remove(&id);
+    // The spec closes by id alone: it never scopes the call to the notification's
+    // creator, so a client that reconnected still owns its earlier ids.
+    if notifications.remove(&id).is_some() {
         push_update(
             updates,
             notifications,
