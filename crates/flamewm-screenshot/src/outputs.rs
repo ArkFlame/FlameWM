@@ -206,7 +206,8 @@ mod tests {
     }
 
     /// A 1.5x output reports 2560x1440 pixels over a 1707x960 logical size: the window maps by the
-    /// logical size, not by the rounded-up integer scale.
+    /// logical size, not by the rounded-up integer scale (which would double it to 2000).
+    /// 1000 * 2560 / 1707 = 1499.7 and 1100 * 2560 / 1707 = 1649.7, rounded outward to 1499..1650.
     #[test]
     fn window_on_a_fractionally_scaled_output_maps_by_its_logical_size() {
         let grid = Grid {
@@ -215,7 +216,7 @@ mod tests {
         };
         assert_eq!(
             root_to_px(grid, rect(1000, 0, 100, 50)),
-            rect(1500, 0, 150, 75)
+            rect(1499, 0, 151, 75)
         );
     }
 
