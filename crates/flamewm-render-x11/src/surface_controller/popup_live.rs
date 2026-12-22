@@ -14,6 +14,12 @@ struct Refresh {
     due: Option<Instant>,
 }
 
+// A popup's own ConfigureNotify can report a raise or lower. Its scene must
+// invalidate the cached stack even when the window geometry is unchanged.
+fn skip_owned_root_change(kind: std::os::raw::c_int) -> bool {
+    is_foreign_root_child_change(kind, false) && kind != ROOT_CHILD_CONFIGURE_NOTIFY
+}
+
 impl Refresh {
     fn new(now: Instant) -> Self {
         Self {
@@ -94,11 +100,12 @@ impl SurfaceController {
             return false;
         }
         let root = self.root_window();
-        // Our own map/configure events cannot change the windows behind the popup.
-        let own_root_change = unsafe { event.xany.window == root }
-            && is_foreign_root_child_change(unsafe { event.type_ }, false)
+        // Ignore our own map/unmap events, but route configure events to the
+        // scenes so a popup raised above a frame recomposes its backdrop.
+        let skip_own_root_change = unsafe { event.xany.window == root }
+            && skip_owned_root_change(unsafe { event.type_ })
             && self.windows.contains_key(&unsafe { event.xmap.window });
-        if own_root_change {
+        if skip_own_root_change {
             return false;
         }
         let mut consumed = false;
@@ -208,6 +215,14 @@ impl SurfaceController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_configures_reach_the_scene_for_restacking() {
+        assert!(!skip_owned_root_change(ROOT_CHILD_CONFIGURE_NOTIFY));
+        assert!(skip_owned_root_change(ROOT_CHILD_MAP_NOTIFY));
+        assert!(skip_owned_root_change(ROOT_CHILD_UNMAP_NOTIFY));
+        assert!(skip_owned_root_change(ROOT_CHILD_DESTROY_NOTIFY));
+    }
 
     #[test]
     fn idle_has_no_deadline_and_bursts_coalesce_without_starvation() {
