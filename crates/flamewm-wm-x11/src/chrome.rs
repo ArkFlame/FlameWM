@@ -409,8 +409,9 @@ pub fn icon_slot_for(titlebar_height: u16) -> u16 {
         .min(u32::from(u16::MAX)) as u16
 }
 
-/// Title baseline (Xft device pixels) for the configured titlebar height: the logical 11 px
-/// descent scaled with the titlebar, never above 11 px. The single formula for the live scene.
+/// Title baseline (Xft device pixels) for the configured titlebar height: the titlebar minus the
+/// logical 11 px descent scaled with the titlebar, floored at 11 px. The single formula for the
+/// live scene.
 #[must_use]
 pub fn title_baseline(titlebar_height: u16) -> f32 {
     let logical_h = u32::from(WINDOW_CHROME.metrics.titlebar);
