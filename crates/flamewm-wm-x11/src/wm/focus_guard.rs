@@ -26,9 +26,22 @@ impl FocusGuard {
 }
 
 /// A newly mapped window may take focus unless the user just interacted, something else is
-/// active, or the window is a transient of the active window.
-pub(super) fn map_may_take_focus(recent_input: bool, has_active: bool, transient: bool) -> bool {
-    !recent_input || !has_active || transient
+/// active, or the window is a transient of the active window (`owner_is_active`).
+pub(super) fn map_may_take_focus(
+    recent_input: bool,
+    has_active: bool,
+    owner_is_active: bool,
+) -> bool {
+    !recent_input || !has_active || owner_is_active
+}
+
+/// True when the window's `WM_TRANSIENT_FOR` owner is the currently active window. A transient
+/// of some other window is not an owner-is-active match.
+pub(super) fn is_transient_of_active<T: Copy + PartialEq>(
+    transient_for: Option<T>,
+    active: Option<T>,
+) -> bool {
+    matches!((transient_for, active), (Some(owner), Some(active)) if owner == active)
 }
 
 /// An explicit `_NET_ACTIVE_WINDOW` request is honoured after recent user input only from a pager.
@@ -58,7 +71,7 @@ pub(super) fn startup_id_time(startup_id: &str) -> Option<u32> {
 pub(super) fn map_focus_allowed(
     recent_input: bool,
     has_active: bool,
-    transient: bool,
+    owner_is_active: bool,
     user_time: Option<u32>,
     startup_time: Option<u32>,
 ) -> bool {
@@ -68,7 +81,7 @@ pub(super) fn map_focus_allowed(
     if startup_time.is_some() {
         return true;
     }
-    map_may_take_focus(recent_input, has_active, transient)
+    map_may_take_focus(recent_input, has_active, owner_is_active)
 }
 
 #[cfg(test)]
@@ -91,6 +104,22 @@ mod tests {
         assert!(map_may_take_focus(false, true, false));
         assert!(map_may_take_focus(true, false, false));
         assert!(map_may_take_focus(true, true, true));
+    }
+
+    #[test]
+    fn transient_grant_needs_its_owner_to_be_the_active_window() {
+        assert!(is_transient_of_active(Some(7_u32), Some(7)));
+        assert!(!is_transient_of_active(Some(7_u32), Some(8)));
+        assert!(!is_transient_of_active(Some(7_u32), None));
+        assert!(!is_transient_of_active(None::<u32>, Some(7)));
+        // A transient of a non-active window does not take focus after recent input.
+        assert!(!map_focus_allowed(
+            true,
+            true,
+            is_transient_of_active(Some(7_u32), Some(8)),
+            None,
+            None
+        ));
     }
 
     #[test]

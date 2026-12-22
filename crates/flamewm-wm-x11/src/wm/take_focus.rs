@@ -20,14 +20,26 @@ pub(super) fn focus_delivery(input: Option<bool>, has_take_focus: bool) -> Focus
     }
 }
 
-/// `WM_HINTS` flags bit 0 is `InputHint`; the input value is the second 32-bit field.
-pub(super) fn parse_input_hint(values: &[u32]) -> Option<bool> {
+/// The `WM_HINTS` fields the WM reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WmHints {
+    /// The input value; `None` when the InputHint flag is absent (ICCCM: absent means false).
+    pub input: Option<bool>,
+    /// ICCCM 4.1.2.4 `XUrgencyHint`: the client asks for the user's attention.
+    pub urgent: bool,
+}
+
+/// `WM_HINTS` flags: bit 0 is `InputHint` (the input value is the second 32-bit field) and
+/// bit 8 is `XUrgencyHint`.
+pub(super) fn parse_wm_hints(values: &[u32]) -> WmHints {
     const INPUT_HINT: u32 = 1;
-    let flags = *values.first()?;
-    if flags & INPUT_HINT == 0 {
-        return None;
+    const URGENCY_HINT: u32 = 1 << 8;
+    // An empty or unreadable property has no flags, so neither field is set.
+    let flags = values.first().copied().unwrap_or(0);
+    WmHints {
+        input: (flags & INPUT_HINT != 0).then(|| values.get(1).copied().unwrap_or(0) != 0),
+        urgent: flags & URGENCY_HINT != 0,
     }
-    Some(values.get(1).copied().unwrap_or(0) != 0)
 }
 
 impl<C: Connection> Wm<'_, C> {
@@ -39,16 +51,15 @@ impl<C: Connection> Wm<'_, C> {
         {
             return cached;
         }
-        let fetched = self.fetch_input_hint(client)?;
+        let fetched = self.fetch_wm_hints(client)?.input;
         if let Some(state) = self.clients.get(&client) {
             state.input_hint.set(Some(fetched));
         }
         fetched
     }
 
-    /// One synchronous `GetProperty(WM_HINTS)`. Outer `None` is a failed request or reply.
-    #[allow(clippy::option_option)] // outer None is a failed request, inner None is "absent"
-    fn fetch_input_hint(&self, client: Window) -> Option<Option<bool>> {
+    /// One synchronous `GetProperty(WM_HINTS)`. `None` is a failed request or reply.
+    pub(super) fn fetch_wm_hints(&self, client: Window) -> Option<WmHints> {
         let reply = self
             .conn
             .get_property(false, client, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
@@ -56,7 +67,7 @@ impl<C: Connection> Wm<'_, C> {
             .reply()
             .ok()?;
         let values: Vec<u32> = reply.value32().map_or_else(Vec::new, Iterator::collect);
-        Some(parse_input_hint(&values))
+        Some(parse_wm_hints(&values))
     }
 }
 
@@ -101,10 +112,20 @@ mod tests {
 
     #[test]
     fn wm_hints_input_flag_is_read_only_when_declared() {
-        assert_eq!(parse_input_hint(&[1, 1]), Some(true));
-        assert_eq!(parse_input_hint(&[1, 0]), Some(false));
-        assert_eq!(parse_input_hint(&[0, 1]), None);
-        assert_eq!(parse_input_hint(&[1]), Some(false));
-        assert_eq!(parse_input_hint(&[]), None);
+        assert_eq!(parse_wm_hints(&[1, 1]).input, Some(true));
+        assert_eq!(parse_wm_hints(&[1, 0]).input, Some(false));
+        assert_eq!(parse_wm_hints(&[0, 1]).input, None);
+        assert_eq!(parse_wm_hints(&[1]).input, Some(false));
+        assert_eq!(parse_wm_hints(&[]).input, None);
+    }
+
+    #[test]
+    fn wm_hints_urgency_bit_is_read_independently_of_input() {
+        assert!(parse_wm_hints(&[256]).urgent);
+        assert_eq!(parse_wm_hints(&[256]).input, None);
+        assert!(parse_wm_hints(&[257, 0]).urgent);
+        assert_eq!(parse_wm_hints(&[257, 0]).input, Some(false));
+        assert!(!parse_wm_hints(&[1, 1]).urgent);
+        assert!(!parse_wm_hints(&[]).urgent);
     }
 }

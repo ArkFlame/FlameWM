@@ -652,15 +652,25 @@ impl<C: Connection> Wm<'_, C> {
             // rides the event-batch boundary flush (`drain_pumped_events`):
             // several remaps in one batch share one root QueryTree and the
             // property is never stale beyond the batch.
-            let already_mapped_visible = self.clients.get(&event.window).is_some_and(|state| {
-                state.frame_map.is_mapped() && state.visible_on(self.current_workspace)
-            });
+            // The frame follows desktop visibility: a client on another desktop (or minimized)
+            // keeps its frame unmapped, so a remap never shows it on the current desktop.
+            let visible_here = self
+                .clients
+                .get(&event.window)
+                .is_some_and(|state| state.visible_on(self.current_workspace));
+            let already_mapped_visible = visible_here
+                && self
+                    .clients
+                    .get(&event.window)
+                    .is_some_and(|state| state.frame_map.is_mapped());
             self.conn.map_window(event.window)?;
-            if let Some(client) = self.clients.get(&event.window) {
-                self.conn.map_window(client.frame)?;
-            }
-            if let Some(state) = self.clients.get_mut(&event.window) {
-                set_frame_mapped(state, true, FrameMapReason::MapRequested);
+            if visible_here
+                && let Some(frame) = self.clients.get(&event.window).map(|client| client.frame)
+            {
+                self.conn.map_window(frame)?;
+                if let Some(state) = self.clients.get_mut(&event.window) {
+                    set_frame_mapped(state, true, FrameMapReason::MapRequested);
+                }
             }
             if !already_mapped_visible {
                 self.request_client_list_publish();
@@ -830,13 +840,18 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_workspace_metadata()?;
             return Ok(());
         }
-        if atom == AtomEnum::WM_HINTS.into()
-            && let Some(state) = self.clients.get(&window)
-        {
-            // The input flag can flip at runtime; the focus path re-reads it on next use.
-            // Already invalidated (`None`): clearing again changes nothing.
-            if state.input_hint.get().is_some() {
-                state.input_hint.set(None);
+        if atom == AtomEnum::WM_HINTS.into() && self.clients.contains_key(&window) {
+            // The input flag and the urgency bit can both flip at runtime. Re-read them now, so the
+            // cached input flag is never stale and an urgency request shows at once.
+            let hints = self.fetch_wm_hints(window);
+            if let Some(state) = self.clients.get(&window) {
+                state.input_hint.set(hints.map(|fetched| fetched.input));
+            }
+            // ICCCM urgency asks for attention on a window the user is not using. The WM only
+            // sets its demands-attention state and never rewrites the client's WM_HINTS. Focus
+            // clears that state.
+            if hints.is_some_and(|fetched| fetched.urgent) && self.active != Some(window) {
+                self.update_demands_attention(window, |_| true)?;
             }
         }
         if atom == self.atoms.wm_protocols {

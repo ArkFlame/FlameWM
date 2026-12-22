@@ -857,7 +857,13 @@ impl<C: Connection> Wm<'_, C> {
         self.clear_frame_shape(frame, outer, floating)?;
         self.bind_child_cursors(window);
 
-        // Map client + input children + frame (renderer flush above).
+        // Map client + input children + frame (renderer flush above). A window whose desktop is
+        // not the current one keeps its frame unmapped (`apply_workspace_visibility` shows it
+        // later). It never maps onto this desktop, and it never switches desktops to reach it.
+        let visible_here = self
+            .clients
+            .get(&window)
+            .is_some_and(|state| state.visible_on(self.current_workspace));
         self.conn.map_window(window)?;
         for xid in resources.children() {
             if input_child_mapped(
@@ -871,20 +877,24 @@ impl<C: Connection> Wm<'_, C> {
                 self.conn.map_window(xid)?;
             }
         }
-        self.conn.map_window(frame)?;
-        if let Some(state) = self.clients.get_mut(&window) {
-            set_frame_mapped(state, true, FrameMapReason::MapRequested);
+        if visible_here {
+            self.conn.map_window(frame)?;
+            if let Some(state) = self.clients.get_mut(&window) {
+                set_frame_mapped(state, true, FrameMapReason::MapRequested);
+            }
         }
         self.mark_windows();
         self.request_client_list_publish();
         let recent_input = self.focus_guard.recent_input(std::time::Instant::now());
-        if focus_guard::map_focus_allowed(
-            recent_input,
-            self.active.is_some(),
-            transient_for.is_some(),
-            user_time,
-            startup_time,
-        ) {
+        if visible_here
+            && focus_guard::map_focus_allowed(
+                recent_input,
+                self.active.is_some(),
+                focus_guard::is_transient_of_active(transient_for, self.active),
+                user_time,
+                startup_time,
+            )
+        {
             self.focus(window)?;
         } else {
             self.update_demands_attention(window, |_| true)?;

@@ -199,6 +199,21 @@ impl<C: Connection> Wm<'_, C> {
                 state.frame,
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
             )?;
+            // Transients stay above their owner. Group order (direct transients first) leaves each
+            // one on top of the chain it belongs to. Docks are lifted back above them below.
+            for transient in self.transient_group_of(client) {
+                let frame = self
+                    .clients
+                    .get(&transient)
+                    .filter(|member| member.visible_on(self.current_workspace))
+                    .map(|member| member.frame);
+                if let Some(frame) = frame {
+                    self.conn.configure_window(
+                        frame,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    )?;
+                }
+            }
             self.raise_docks_above_normal(client, state.frame)?;
             workspace_counters().query_tree.increment();
             Some(self.conn.query_tree(self.screen().root)?.reply()?)
@@ -400,6 +415,15 @@ impl<C: Connection> Wm<'_, C> {
         if !crate::live_settings::taskbar_activities() {
             return Ok(());
         }
+        // Transients minimize with their owner. They go first, so focus falls back to a window
+        // outside the group rather than to another member of it.
+        for transient in self.transient_group_of(client).into_iter().rev() {
+            self.minimize_one(transient)?;
+        }
+        self.minimize_one(client)
+    }
+
+    fn minimize_one(&mut self, client: Window) -> Result<(), ReplyError> {
         let Some(state) = self.clients.get(&client) else {
             return Ok(());
         };
@@ -476,14 +500,23 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn restore_minimized(&mut self, client: Window) -> Result<(), ReplyError> {
-        self.restore_minimized_with(client, true)
+        self.restore_group(client, true)
     }
 
     /// ICCCM 4.1.4 `WM_CHANGE_STATE(Normal)`: deiconify without switching the user's
     /// desktop. A hidden target is restored on its own desktop and keeps the current
     /// focus; a visible one still takes focus because that cannot switch desktops.
     pub(super) fn restore_minimized_in_place(&mut self, client: Window) -> Result<(), ReplyError> {
-        self.restore_minimized_with(client, false)
+        self.restore_group(client, false)
+    }
+
+    /// Restores `client` with its transients. Only the owner may switch the desktop: its
+    /// transients restore in place. The owner restores last, so it keeps the focus.
+    fn restore_group(&mut self, client: Window, allow_switch: bool) -> Result<(), ReplyError> {
+        for transient in self.transient_group_of(client).into_iter().rev() {
+            self.restore_minimized_with(transient, false)?;
+        }
+        self.restore_minimized_with(client, allow_switch)
     }
 
     fn restore_minimized_with(

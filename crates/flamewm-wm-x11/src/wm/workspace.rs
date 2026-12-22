@@ -317,6 +317,14 @@ impl<C: Connection> Wm<'_, C> {
         if target >= self.workspace_count {
             return Ok(());
         }
+        // Transients move with their owner. The owner moves last.
+        for transient in self.transient_group_of(client).into_iter().rev() {
+            self.move_one_to_workspace(transient, target)?;
+        }
+        self.move_one_to_workspace(client, target)
+    }
+
+    fn move_one_to_workspace(&mut self, client: Window, target: usize) -> Result<(), ReplyError> {
         if target != self.current_workspace {
             // The window leaves the screen: end a live move or resize on it first.
             self.abort_interaction(client)?;

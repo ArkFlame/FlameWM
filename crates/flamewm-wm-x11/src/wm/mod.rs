@@ -689,6 +689,7 @@ mod switcher_thumb_x11;
 mod switcher_thumbs;
 mod take_focus;
 mod trace;
+mod transient_group;
 mod transient_placement;
 mod transition;
 mod window_ops;
