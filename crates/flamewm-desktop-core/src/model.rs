@@ -351,8 +351,7 @@ fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
         let targets_desktop = !is_desktop
             && fs::canonicalize(&path).is_ok_and(|target| is_desktop_entry_path(&target));
         let names_or_targets_desktop = is_desktop || targets_desktop;
-        if names_or_targets_desktop && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
-        {
+        if names_or_targets_desktop && path.is_file() {
             return Ok(DesktopItemKind::DesktopLauncher);
         }
         return Ok(DesktopItemKind::Symlink);

@@ -745,7 +745,7 @@ pub fn control_backplates_for(
 }
 
 /// Glyph edge of one titlebar control: the metrics scaled to this titlebar height, clamped to the
-/// cell. The hover disk and the resting circle plate are both this size.
+/// cell. The glyph and its hover disk are both this size.
 #[must_use]
 pub fn control_glyph_edge(titlebar_height: u16, cell_w: i32) -> u32 {
     let base_h = u32::from(WINDOW_CHROME.metrics.titlebar);
