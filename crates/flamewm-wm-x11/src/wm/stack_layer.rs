@@ -35,6 +35,40 @@ pub(super) fn layers_misplaced(stack: &[(Window, Option<StackLayer>)]) -> bool {
         .any(|pair| layer_rank(pair[0].1) > layer_rank(pair[1].1))
 }
 
+/// One restack step: place `frame` directly under `sibling`, or raise `frame` to the top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LayerMove {
+    Under { frame: Window, sibling: Window },
+    Top { frame: Window },
+}
+
+/// Restack plan for a misplaced bottom-to-top `(frame, layer)` list. The anchor is the lowest
+/// non-Below frame. Below frames above it go directly under it first, in bottom-to-top order,
+/// while the anchor still holds its place. Above frames are raised to the top afterwards, in
+/// bottom-to-top order. Below frames already under the anchor get no move.
+#[must_use]
+pub(super) fn layer_moves(stack: &[(Window, Option<StackLayer>)]) -> Vec<LayerMove> {
+    let Some(anchor_index) = stack
+        .iter()
+        .position(|(_, layer)| *layer != Some(StackLayer::Below))
+    else {
+        return Vec::new();
+    };
+    let anchor = stack[anchor_index].0;
+    let unders = stack[anchor_index + 1..]
+        .iter()
+        .filter(|(_, layer)| *layer == Some(StackLayer::Below))
+        .map(|(frame, _)| LayerMove::Under {
+            frame: *frame,
+            sibling: anchor,
+        });
+    let tops = stack
+        .iter()
+        .filter(|(_, layer)| *layer == Some(StackLayer::Above))
+        .map(|(frame, _)| LayerMove::Top { frame: *frame });
+    unders.chain(tops).collect()
+}
+
 impl<C: Connection> Wm<'_, C> {
     /// Sets or clears `client`'s layer and restores the stacking order.
     pub(super) fn set_stack_layer(
@@ -101,37 +135,25 @@ impl<C: Connection> Wm<'_, C> {
             self.lift_switcher_cards()?;
             return Ok(false);
         }
-        let anchor = ordered
-            .iter()
-            .find(|(_, layer)| *layer != Some(StackLayer::Below))
-            .map(|(frame, _)| *frame);
-        let mut restacked = false;
-        for (frame, layer) in &ordered {
-            match (layer, anchor) {
-                (Some(StackLayer::Below), Some(anchor)) => {
-                    // Forward order: each lands directly under the anchor, so earlier (lower)
-                    // Below frames end up beneath later ones.
-                    self.conn.configure_window(
-                        *frame,
-                        &ConfigureWindowAux::new()
-                            .sibling(anchor)
-                            .stack_mode(StackMode::BELOW),
-                    )?;
-                    restacked = true;
-                }
-                (Some(StackLayer::Above), _) => {
-                    self.conn.configure_window(
-                        *frame,
-                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                    )?;
-                    restacked = true;
-                }
-                _ => {}
-            }
+        let moves = layer_moves(&ordered);
+        for mv in &moves {
+            let (frame, aux) = match *mv {
+                LayerMove::Under { frame, sibling } => (
+                    frame,
+                    ConfigureWindowAux::new()
+                        .sibling(sibling)
+                        .stack_mode(StackMode::BELOW),
+                ),
+                LayerMove::Top { frame } => (
+                    frame,
+                    ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                ),
+            };
+            self.conn.configure_window(frame, &aux)?;
         }
         self.raise_reveal_strips()?;
         self.lift_switcher_cards()?;
-        Ok(restacked)
+        Ok(!moves.is_empty())
     }
 }
 
@@ -280,6 +302,78 @@ mod stack_layer_tests {
     fn empty_and_single_stacks_are_never_misplaced() {
         assert!(!layers_misplaced(&[]));
         assert!(!layers_misplaced(&[(1, Some(StackLayer::Above))]));
+    }
+
+    /// Applies `moves` to a bottom-to-top list of frames and returns the resulting order.
+    fn apply_moves(mut order: Vec<Window>, moves: &[LayerMove]) -> Vec<Window> {
+        for mv in moves {
+            match *mv {
+                LayerMove::Under { frame, sibling } => {
+                    order.retain(|w| *w != frame);
+                    let at = order
+                        .iter()
+                        .position(|w| *w == sibling)
+                        .expect("sibling is in the stack");
+                    order.insert(at, frame);
+                }
+                LayerMove::Top { frame } => {
+                    order.retain(|w| *w != frame);
+                    order.push(frame);
+                }
+            }
+        }
+        order
+    }
+
+    #[test]
+    fn below_frame_above_a_bottom_above_frame_ends_under_the_normal_frame() {
+        // Bottom to top: Above(1), Normal(2), Below(3). The Below frame must not stay above 2.
+        let stack = [
+            (1, Some(StackLayer::Above)),
+            (2, None),
+            (3, Some(StackLayer::Below)),
+        ];
+        let moves = layer_moves(&stack);
+        assert_eq!(
+            moves,
+            vec![
+                LayerMove::Under {
+                    frame: 3,
+                    sibling: 1
+                },
+                LayerMove::Top { frame: 1 },
+            ]
+        );
+        assert_eq!(apply_moves(vec![1, 2, 3], &moves), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn several_below_frames_above_the_anchor_keep_their_order() {
+        let stack = [
+            (1, Some(StackLayer::Above)),
+            (2, Some(StackLayer::Below)),
+            (3, Some(StackLayer::Below)),
+            (4, None),
+        ];
+        let moves = layer_moves(&stack);
+        assert_eq!(apply_moves(vec![1, 2, 3, 4], &moves), vec![2, 3, 4, 1]);
+    }
+
+    #[test]
+    fn below_frames_already_under_the_anchor_get_no_move() {
+        let stack = [
+            (2, Some(StackLayer::Below)),
+            (1, None),
+            (3, Some(StackLayer::Below)),
+        ];
+        assert_eq!(
+            layer_moves(&stack),
+            vec![LayerMove::Under {
+                frame: 3,
+                sibling: 1
+            }]
+        );
+        assert!(layer_moves(&[(1, Some(StackLayer::Below)), (2, None)]).is_empty());
     }
 
     #[test]
