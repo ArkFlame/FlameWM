@@ -131,7 +131,7 @@ impl ExplorerApp {
                                 hit.path,
                                 hit.name,
                                 hit.directory,
-                                false,
+                                hit.symlink,
                                 hit.size,
                                 hit.modified,
                             ));

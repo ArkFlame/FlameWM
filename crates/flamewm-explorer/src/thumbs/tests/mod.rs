@@ -131,6 +131,130 @@ fn jpeg_scan_skips_app_segments_to_reach_sof() {
     );
 }
 
+/// 4097x1 baseline JPEG from the image core fixtures; the EXIF tests inject a segment after its SOI.
+const WIDE_JPEG: &[u8] =
+    include_bytes!("../../../../flamewm-image-core/tests/fixtures/wide-4097x1.jpg");
+
+/// APP1 segment with an EXIF block whose IFD0 holds only the Orientation tag.
+fn exif_app1(orientation: u16, big_endian: bool) -> Vec<u8> {
+    let u16_bytes = |v: u16| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let u32_bytes = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    payload.extend_from_slice(&u16_bytes(42));
+    payload.extend_from_slice(&u32_bytes(8));
+    payload.extend_from_slice(&u16_bytes(1));
+    payload.extend_from_slice(&u16_bytes(0x0112));
+    payload.extend_from_slice(&u16_bytes(3));
+    payload.extend_from_slice(&u32_bytes(1));
+    payload.extend_from_slice(&u16_bytes(orientation));
+    payload.extend_from_slice(&[0, 0]);
+    payload.extend_from_slice(&u32_bytes(0));
+    let mut segment = vec![0xFF, 0xE1];
+    segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    segment.extend_from_slice(&payload);
+    segment
+}
+
+/// `WIDE_JPEG` with an EXIF Orientation segment right after its SOI marker.
+fn wide_jpeg_with_orientation(orientation: u16) -> Vec<u8> {
+    let mut jpeg = vec![0xFF, 0xD8];
+    jpeg.extend_from_slice(&exif_app1(orientation, false));
+    jpeg.extend_from_slice(&WIDE_JPEG[2..]);
+    jpeg
+}
+
+#[test]
+fn exif_orientation_is_read_in_both_byte_orders() {
+    for orientation in 1..=8u16 {
+        for big_endian in [false, true] {
+            let mut jpeg = vec![0xFF, 0xD8];
+            jpeg.extend_from_slice(&exif_app1(orientation, big_endian));
+            jpeg.extend_from_slice(&[0xFF, 0xD9]);
+            assert_eq!(
+                jpeg_exif_orientation(&jpeg),
+                orientation as u8,
+                "{orientation} big_endian={big_endian}"
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_or_out_of_range_exif_orientation_means_upright() {
+    assert_eq!(jpeg_exif_orientation(WIDE_JPEG), 1);
+    for value in [0u16, 9] {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&exif_app1(value, false));
+        assert_eq!(jpeg_exif_orientation(&jpeg), 1, "value {value}");
+    }
+    // The IFD0 offset (TIFF bytes 4..8, at segment byte 14) points past the block.
+    let mut segment = exif_app1(6, false);
+    segment[14..18].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+    let mut jpeg = vec![0xFF, 0xD8];
+    jpeg.extend_from_slice(&segment);
+    assert_eq!(jpeg_exif_orientation(&jpeg), 1);
+}
+
+#[test]
+fn truncated_exif_never_panics_and_yields_only_upright_or_the_tag() {
+    let jpeg = wide_jpeg_with_orientation(6);
+    assert_eq!(jpeg_exif_orientation(&jpeg), 6);
+    for len in 0..jpeg.len() {
+        let orientation = jpeg_exif_orientation(&jpeg[..len]);
+        assert!(orientation == 1 || orientation == 6, "len {len}: {orientation}");
+    }
+}
+
+/// Opaque RGBA image whose red channel holds `values` in row-major order.
+fn red_image(width: u32, height: u32, values: &[u8]) -> RgbaImage {
+    RgbaImage {
+        width,
+        height,
+        pixels: values.iter().flat_map(|v| [*v, 0, 0, 255]).collect(),
+    }
+}
+
+#[test]
+fn orientation_maps_pixels_to_their_upright_positions() {
+    // A 2x1 image [1 2]: rotate 90 CW (6) stands it up with 1 on top; 90 CCW (8) puts 2 on top.
+    let row = || red_image(2, 1, &[1, 2]);
+    assert_eq!(apply_orientation(row(), 6), red_image(1, 2, &[1, 2]));
+    assert_eq!(apply_orientation(row(), 8), red_image(1, 2, &[2, 1]));
+    assert_eq!(apply_orientation(row(), 7), red_image(1, 2, &[2, 1]));
+    assert_eq!(apply_orientation(row(), 2), red_image(2, 1, &[2, 1]));
+    assert_eq!(apply_orientation(row(), 3), red_image(2, 1, &[2, 1]));
+    assert_eq!(apply_orientation(row(), 4), red_image(2, 1, &[1, 2]));
+    // A 2x2 square: 180 degrees reverses it, transpose (5) swaps the off-diagonal pixels.
+    let square = || red_image(2, 2, &[1, 2, 3, 4]);
+    assert_eq!(apply_orientation(square(), 3), red_image(2, 2, &[4, 3, 2, 1]));
+    assert_eq!(apply_orientation(square(), 5), red_image(2, 2, &[1, 3, 2, 4]));
+    // Upright (1) and values outside 1-8 leave the image as it was.
+    assert_eq!(apply_orientation(row(), 1), row());
+    assert_eq!(apply_orientation(row(), 9), row());
+}
+
+#[test]
+fn rotated_jpeg_is_decoded_upright_for_the_preview() {
+    let dir = temp_dir("exif");
+    let upright = dir.join("upright.jpg");
+    let rotated = dir.join("rotated.jpg");
+    fs::write(&upright, WIDE_JPEG).unwrap();
+    fs::write(&rotated, wide_jpeg_with_orientation(6)).unwrap();
+    let decode = |path: &Path| match render_image_while(path, THUMB_SIZE, &mut || true) {
+        ImageRender::Ready(image) => image,
+        _ => panic!("{} decodes", path.display()),
+    };
+    let landscape = decode(&upright);
+    let portrait = decode(&rotated);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(landscape.width > landscape.height);
+    assert_eq!(
+        (portrait.width, portrait.height),
+        (landscape.height, landscape.width)
+    );
+}
+
 #[test]
 fn gif_and_webp_headers_report_canvas_size() {
     let mut gif = b"GIF89a".to_vec();

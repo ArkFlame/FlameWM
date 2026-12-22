@@ -122,7 +122,7 @@ pub fn thumb_format(path: &Path) -> Option<ThumbFormat> {
 }
 
 fn read_uint(bytes: &[u8], at: usize, len: usize, big_endian: bool) -> Option<u32> {
-    let raw = bytes.get(at..at + len)?;
+    let raw = bytes.get(at..at.checked_add(len)?)?;
     let value = if big_endian {
         raw.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b))
     } else {
@@ -155,6 +155,124 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// EXIF Orientation (tag 0x0112) of a JPEG, read from the bytes already in hand. Only the marker
+/// segments before the entropy-coded data are walked, and every read is bounds-checked. Anything
+/// missing or malformed means upright (1).
+fn jpeg_exif_orientation(bytes: &[u8]) -> u8 {
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            break;
+        }
+        let marker = bytes[i + 1];
+        match marker {
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0x01 | 0xD0..=0xD9 => {
+                i += 2;
+                continue;
+            }
+            // Start of scan: the entropy-coded image data follows, so no later segment is a header.
+            0xDA => break,
+            _ => {}
+        }
+        let Some(len) = read_uint(bytes, i + 2, 2, true) else {
+            break;
+        };
+        let len = len as usize;
+        if len < 2 {
+            break;
+        }
+        let Some(segment) = bytes.get(i + 4..i + 2 + len) else {
+            break;
+        };
+        if marker == 0xE1
+            && let Some(tiff) = segment.strip_prefix(b"Exif\0\0")
+        {
+            return tiff_orientation(tiff).unwrap_or(1);
+        }
+        i += 2 + len;
+    }
+    1
+}
+
+/// Orientation value (1-8) of IFD0 in a TIFF block; `None` when the tag is absent or out of range.
+fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
+    let big_endian = match tiff.get(0..2)? {
+        b"MM" => true,
+        b"II" => false,
+        _ => return None,
+    };
+    if read_uint(tiff, 2, 2, big_endian)? != 42 {
+        return None;
+    }
+    let ifd = read_uint(tiff, 4, 4, big_endian)? as usize;
+    let count = read_uint(tiff, ifd, 2, big_endian)?;
+    for n in 0..count as usize {
+        let entry = ifd.checked_add(2)?.checked_add(n * 12)?;
+        if read_uint(tiff, entry, 2, big_endian)? != 0x0112 {
+            continue;
+        }
+        // SHORT (type 3) with at least one value; the value sits in the first two bytes of the field.
+        let field = |offset: usize| entry.checked_add(offset);
+        if read_uint(tiff, field(2)?, 2, big_endian)? != 3
+            || read_uint(tiff, field(4)?, 4, big_endian)? < 1
+        {
+            return None;
+        }
+        let value = u8::try_from(read_uint(tiff, field(8)?, 2, big_endian)?).ok()?;
+        return (1..=8).contains(&value).then_some(value);
+    }
+    None
+}
+
+/// EXIF orientation for the decoded image in `bytes`. Only JPEG carries it in this pipeline.
+fn exif_orientation(bytes: &[u8], format: ImageSourceFormat) -> u8 {
+    match format {
+        ImageSourceFormat::Jpeg => jpeg_exif_orientation(bytes),
+        _ => 1,
+    }
+}
+
+/// Turns `image` upright for EXIF `orientation` (TIFF/EXIF spec, values 2-8; 1 and anything else
+/// return it unchanged). Values 5-8 swap width and height. Runs after the fit, which is square, so
+/// the rotated image fits the same box.
+fn apply_orientation(image: RgbaImage, orientation: u8) -> RgbaImage {
+    if !(2..=8).contains(&orientation) {
+        return image;
+    }
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.pixels.len() != w * h * 4 {
+        return image;
+    }
+    let (ow, oh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut pixels = vec![0u8; ow * oh * 4];
+    for oy in 0..oh {
+        for ox in 0..ow {
+            // The source pixel (ix, iy) that lands at output (ox, oy).
+            let (ix, iy) = match orientation {
+                2 => (w - 1 - ox, oy),
+                3 => (w - 1 - ox, h - 1 - oy),
+                4 => (ox, h - 1 - oy),
+                5 => (oy, ox),
+                6 => (oy, h - 1 - ox),
+                7 => (w - 1 - oy, h - 1 - ox),
+                _ => (w - 1 - oy, ox),
+            };
+            let src = (iy * w + ix) * 4;
+            let dst = (oy * ow + ox) * 4;
+            pixels[dst..dst + 4].copy_from_slice(&image.pixels[src..src + 4]);
+        }
+    }
+    RgbaImage {
+        width: ow as u32,
+        height: oh as u32,
+        pixels,
+    }
 }
 
 fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -339,7 +457,8 @@ fn decode_image_at(
             if !wanted() {
                 return ImageRender::Cancelled;
             }
-            image
+            // Upright for the EXIF tag: camera portraits are stored as landscape pixels plus a tag.
+            apply_orientation(image, exif_orientation(bytes, format))
         }
         // Vectors render straight at the fitted size: no full-size raster is ever allocated.
         ThumbFormat::Svg | ThumbFormat::SvgIcon | ThumbFormat::Ico => {

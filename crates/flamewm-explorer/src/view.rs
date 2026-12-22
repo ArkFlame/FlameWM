@@ -240,7 +240,10 @@ where
     // ASCII keystrokes cover the common path without allocating a lowercase prefix; the
     // case-insensitive byte comparison also avoids folding each candidate name.
     let ascii_prefix = prefix.is_ascii();
-    let unicode_prefix = (!ascii_prefix).then(|| prefix.to_lowercase());
+    // Fold per character, like `starts_with_lowercase` folds the names: `str::to_lowercase` maps a
+    // word-final Σ to ς, so "ΟΣ" became "ος" and never matched the name "ΟΣΟΣ" folded to "οσοσ".
+    let unicode_prefix =
+        (!ascii_prefix).then(|| prefix.chars().flat_map(char::to_lowercase).collect::<String>());
     let from = from.min(len);
     // A match before `from` is only used when the wrapped scan finds nothing at or after it.
     let mut wrap = None;
@@ -595,6 +598,21 @@ mod tests {
         assert_eq!(matched("a", 1), Some(0));
         assert_eq!(matched("z", 0), None);
         assert_eq!(matched("", 0), None);
+    }
+
+    #[test]
+    fn typeahead_matches_a_greek_final_sigma_prefix() {
+        // "ΟΣ" at the end of a word lowercases to "ος" under `str::to_lowercase`; the name folds per
+        // character to "οσοσ", so the prefix must fold the same way to match.
+        let names = ["ΟΣΟΣ.txt", "Άλφα.txt"];
+        let matched = |prefix: &str| {
+            typeahead_match_iter(names.iter().copied(), names.len(), prefix, 0)
+        };
+        assert_eq!(matched("ΟΣ"), Some(0));
+        assert_eq!(matched("οσ"), Some(0));
+        assert_eq!(matched("ΟΣΟΣ.T"), Some(0));
+        assert_eq!(matched("άλ"), Some(1));
+        assert_eq!(matched("ΟΣΑ"), None);
     }
 
     #[test]

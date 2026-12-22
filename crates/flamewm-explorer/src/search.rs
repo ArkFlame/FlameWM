@@ -26,6 +26,8 @@ pub struct SearchHit {
     pub name: String,
     pub parent: PathBuf,
     pub directory: bool,
+    /// The entry itself is a link (its `directory` still follows the target for a link to a folder).
+    pub symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
 }
@@ -304,6 +306,7 @@ fn walk(
                                     path: path.clone(),
                                     name: name.into_owned(),
                                     directory: hit_directory,
+                                    symlink: file_type.is_symlink(),
                                     size: meta.len(),
                                     modified: meta.modified().ok(),
                                 });
@@ -620,6 +623,24 @@ mod tests {
         assert_eq!(with_hidden.hits.len(), 1);
         assert_eq!(search_tree(&root, "secret", false, &cancel).hits.len(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hits_keep_the_symlink_flag_of_their_entry() {
+        let root = tree("symlink");
+        std::os::unix::fs::symlink(root.join("a/notes.md"), root.join("report-link.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/deep"), root.join("report-dirlink")).unwrap();
+        fs::write(root.join("report-plain.txt"), b"x").unwrap();
+        let outcome = search_tree(&root, "report", false, &ScanGate::new(false));
+        let _ = fs::remove_dir_all(&root);
+        let hit = |name: &str| outcome.hits.iter().find(|h| h.name == name).expect(name);
+        assert!(hit("report-link.txt").symlink);
+        assert!(!hit("report-link.txt").directory);
+        // A link to a folder is shown as a folder, and it is still a link.
+        assert!(hit("report-dirlink").symlink);
+        assert!(hit("report-dirlink").directory);
+        assert!(!hit("report-plain.txt").symlink);
     }
 
     #[test]
