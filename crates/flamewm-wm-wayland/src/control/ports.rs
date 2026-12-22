@@ -188,10 +188,15 @@ impl DisplayPort for WaylandDesktop {
         ))
     }
 
-    // This port reports only the primary output, which always owns slot 0. Secondaries are not in
-    // the mirror yet; when they are, each needs its slot from the mirror, not its snapshot position.
-    fn scale_keys(&self, _output: &OutputId) -> Vec<String> {
-        flamewm_api::ports::wayland_scale_keys(crate::output_layout::PRIMARY_SCALE_SLOT)
+    // This port reports only the primary output (id `OUTPUT_NAME`), which owns slot 0. Any other
+    // output has no slot here yet; sharing slot 0 would overwrite the primary's saved scale, so it
+    // gets no key. When secondaries join the mirror, each needs its slot from the mirror.
+    fn scale_keys(&self, output: &OutputId) -> Vec<String> {
+        if output.as_str() == OUTPUT_NAME {
+            flamewm_api::ports::wayland_scale_keys(crate::output_layout::PRIMARY_SCALE_SLOT)
+        } else {
+            Vec::new()
+        }
     }
 }
 

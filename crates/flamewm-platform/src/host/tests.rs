@@ -91,9 +91,11 @@ impl WorkspacePort for FakeEngine {
 impl DisplayPort for FakeEngine {
     fn scale_keys(&self, output: &OutputId) -> Vec<String> {
         match &self.wayland_slots {
-            Some(slots) => flamewm_api::ports::wayland_scale_keys(
-                *slots.get(output.as_str()).expect("slot for output"),
-            ),
+            // Like the Wayland port: an output with no slot gets no key.
+            Some(slots) => match slots.get(output.as_str()) {
+                Some(slot) => flamewm_api::ports::wayland_scale_keys(*slot),
+                None => Vec::new(),
+            },
             None => vec![output.as_str().to_owned()],
         }
     }
@@ -366,7 +368,7 @@ fn set_shell_scale_persists_scale_across_restart() {
 
 #[test]
 fn wayland_scale_persists_only_the_output_key_through_host_path() {
-    // Index 1 output: the Wayland backend writes only its own `wayland-1` key, never `wayland-0`.
+    // Slot 1 output: the Wayland backend writes only its own `wayland-1` key, never `wayland-0`.
     let path = fixture_path("wayland-scale-both-keys");
     std::fs::write(&path, "").expect("write settings fixture");
     let mut display = fake_display(100);
@@ -414,6 +416,37 @@ fn wayland_scale_keys_the_primary_by_slot_not_snapshot_position() {
     let persisted = persisted.expect("settings file is written");
     assert!(persisted.contains("scale.wayland-0=150\n"), "{persisted}");
     assert!(!persisted.contains("scale.wayland-1="), "{persisted}");
+}
+
+#[test]
+fn wayland_output_without_a_slot_writes_no_key_and_rolls_back() {
+    // Only the primary has a slot. A secondary without one must not write `wayland-0`, and its
+    // runtime scale must roll back with the failed persist.
+    let path = fixture_path("wayland-scale-no-slot");
+    std::fs::write(&path, "").expect("write settings fixture");
+    let mut display = fake_display(100);
+    let mut secondary = display.outputs[0].clone();
+    secondary.id = OutputId::new("DP-B");
+    secondary.connector = "DP-B".to_owned();
+    secondary.primary = false;
+    display.outputs.push(secondary);
+    let mut host = host_wayland(&path, display, &[("default", 0)]);
+    host.start().expect("host starts");
+    let generation = display_generation(&mut host);
+    let result = host.set_shell_scale(&OutputId::new("DP-B"), 150, generation);
+    let persisted = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(result.is_err());
+    let persisted = persisted.expect("settings file is readable");
+    assert!(!persisted.contains("scale.wayland-0="), "{persisted}");
+    let secondary_scale = host.cached_display_snapshot().and_then(|snapshot| {
+        snapshot
+            .outputs
+            .iter()
+            .find(|output| output.id == OutputId::new("DP-B"))
+            .map(|output| output.shell_scale_percent)
+    });
+    assert_eq!(secondary_scale, Some(100));
 }
 
 #[test]

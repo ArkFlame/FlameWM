@@ -119,6 +119,9 @@ impl<E: EnginePorts> PlatformHost<E> {
     /// failed write restores earlier keys, so the caller can roll back the runtime scale.
     fn persist_output_scale(&mut self, output: &OutputId, percent: u16) -> FlameResult<()> {
         let keys = self.engine.scale_keys(output);
+        if keys.is_empty() {
+            return Err(FlameError::unsupported("display output has no persisted scale key"));
+        }
         // Keep only the prior values of the affected keys, not a copy of the whole scale table.
         let mut prior = {
             let scales = &self.settings.current().per_output_scale;
@@ -181,8 +184,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn keys(index: usize) -> Vec<String> {
-        flamewm_api::ports::wayland_scale_keys(index)
+    fn keys(slot: usize) -> Vec<String> {
+        flamewm_api::ports::wayland_scale_keys(slot)
     }
 
     #[test]
@@ -191,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn other_outputs_persist_only_their_index_key() {
+    fn other_outputs_persist_only_their_slot_key() {
         assert_eq!(keys(2), vec!["wayland-2".to_owned()]);
     }
 
