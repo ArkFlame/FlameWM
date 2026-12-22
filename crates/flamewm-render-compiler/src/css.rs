@@ -238,8 +238,9 @@ fn expand_pseudo_at(selector: &str, depth: usize) -> Result<Vec<(String, String)
                 ));
             }
             // `:where` adds no specificity, but a `*` keeps a leading combinator or an empty
-            // compound valid for the specificity re-parse.
-            let spec_middle = match (is_where, prefix.is_empty() || prefix.ends_with(' ')) {
+            // compound valid for the specificity re-parse. A `>` with no trailing space
+            // (`.a>:where(.b)`) also ends the prefix with a combinator, so it needs the same `*`.
+            let spec_middle = match (is_where, prefix.is_empty() || prefix.ends_with([' ', '>'])) {
                 (false, _) => argument_spec.as_str(),
                 (true, true) => "*",
                 (true, false) => "",

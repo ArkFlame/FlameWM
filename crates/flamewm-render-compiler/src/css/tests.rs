@@ -15,6 +15,26 @@ fn descendant_and_child_selectors_match() {
     assert!(rules[0].selector.matches(&html, button));
 }
 
+#[test]
+fn child_then_descendant_backtracks_to_a_farther_ancestor() {
+    let html = parse_html(
+        "<body><div class='a'><div class='b'><div class='b'><button id='x'>X</button></div></div></div></body>",
+    )
+    .unwrap();
+    let rules = parse_stylesheet(".a > .b button { width: 1px; }").unwrap();
+    let button = html
+        .nodes
+        .iter()
+        .position(|node| node.attrs.get("id").map(String::as_str) == Some("x"))
+        .unwrap();
+    assert!(rules[0].selector.matches(&html, button));
+}
+
+#[test]
+fn where_directly_after_a_child_combinator_loads() {
+    assert_eq!(selector_count(".a>:where(.b) { width: 1px; }"), 1);
+}
+
 fn selector_count(css: &str) -> usize {
     parse_stylesheet(css).unwrap().len()
 }

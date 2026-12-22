@@ -62,42 +62,42 @@ impl Selector {
         if html.nodes[node_index].kind != HtmlNodeKind::Element || self.parts.is_empty() {
             return false;
         }
-        let mut current = node_index;
         let last = self.parts.len() - 1;
-        if !matches_compound(html, current, &self.parts[last].compound) {
-            return false;
-        }
-        for part_index in (1..=last).rev() {
-            let relation = self.parts[part_index].relation_to_left;
-            let wanted = &self.parts[part_index - 1].compound;
-            match relation {
-                Combinator::Child => {
-                    let Some(parent) = html.nodes[current].parent else {
-                        return false;
-                    };
-                    if !matches_compound(html, parent, wanted) {
-                        return false;
-                    }
-                    current = parent;
+        matches_compound(html, node_index, &self.parts[last].compound)
+            && matches_left(html, node_index, &self.parts, last)
+    }
+}
+
+/// Whether `current` matches `parts[part_index]` and the parts to its left match their ancestors.
+/// A descendant combinator tries every matching ancestor (nearest first): the nearest one alone can
+/// leave a `>` to its left unmatched while a farther ancestor would satisfy the whole selector.
+fn matches_left(
+    html: &ParsedHtml,
+    current: usize,
+    parts: &[SelectorPart],
+    part_index: usize,
+) -> bool {
+    if part_index == 0 {
+        return true;
+    }
+    let wanted = &parts[part_index - 1].compound;
+    match parts[part_index].relation_to_left {
+        Combinator::Child => html.nodes[current].parent.is_some_and(|parent| {
+            matches_compound(html, parent, wanted)
+                && matches_left(html, parent, parts, part_index - 1)
+        }),
+        Combinator::Descendant => {
+            let mut ancestor = html.nodes[current].parent;
+            while let Some(index) = ancestor {
+                if matches_compound(html, index, wanted)
+                    && matches_left(html, index, parts, part_index - 1)
+                {
+                    return true;
                 }
-                Combinator::Descendant => {
-                    let mut ancestor = html.nodes[current].parent;
-                    let mut found = None;
-                    while let Some(index) = ancestor {
-                        if matches_compound(html, index, wanted) {
-                            found = Some(index);
-                            break;
-                        }
-                        ancestor = html.nodes[index].parent;
-                    }
-                    let Some(index) = found else {
-                        return false;
-                    };
-                    current = index;
-                }
+                ancestor = html.nodes[index].parent;
             }
+            false
         }
-        true
     }
 }
 
