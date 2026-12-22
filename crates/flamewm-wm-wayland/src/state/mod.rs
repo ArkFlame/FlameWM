@@ -909,7 +909,10 @@ impl State {
         crate::handlers::init_security_context(&display);
         crate::handlers::init_pointer_protocols(&display);
         crate::presentation_scale::init(&display);
-        let foreign_toplevels = ForeignToplevelListState::new::<State>(&display);
+        let foreign_toplevels =
+            ForeignToplevelListState::new_with_filter::<State>(&display, |client| {
+                crate::compat::global_visible(client, "ext_foreign_toplevel_list_v1")
+            });
         let xwayland_shell = XWaylandShellState::new::<State>(&display);
 
         let output = Output::new(
