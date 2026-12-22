@@ -593,8 +593,20 @@ pub(crate) fn open_item_inner(
         LauncherOpen::RegularFile if kind == DesktopItemKind::Directory => {
             flamewm_applications::open_directory(path).map_err(|error| format!("{error:?}"))
         }
-        LauncherOpen::RegularFile => flamewm_applications::open_target(path.as_os_str())
-            .map_err(|error| format!("{error:?}")),
+        LauncherOpen::RegularFile => {
+            // The listing can predate a retarget: a link that now names a desktop entry must
+            // take the launcher path, never the plain-file opener.
+            let retargeted = std::fs::canonicalize(path)
+                .is_ok_and(|target| flamewm_desktop_core::model::is_desktop_entry_path(&target));
+            if retargeted {
+                return Err(format!(
+                    "desktop entry must be opened from its launcher: {}",
+                    path.display()
+                ));
+            }
+            flamewm_applications::open_target(path.as_os_str())
+                .map_err(|error| format!("{error:?}"))
+        }
     }
 }
 

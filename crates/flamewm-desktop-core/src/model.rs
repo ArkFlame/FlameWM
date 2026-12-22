@@ -342,11 +342,17 @@ fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
         .file_type()
         .map_err(|error| io_error("query desktop entry type", error))?;
     let path = entry.path();
-    let is_desktop = path.extension().and_then(|extension| extension.to_str()) == Some("desktop");
+    let is_desktop = is_desktop_entry_path(&path);
     if file_type.is_symlink() {
         // Desktop launchers are commonly links to system-installed entries. Follow the
         // link only to check its target type; retain the link path for file operations.
-        if is_desktop && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        // A link to a `.desktop` file is a launcher whatever its own name, so it never
+        // reaches the plain-file opener, which would run the entry's `Exec` line unchecked.
+        let targets_desktop = !is_desktop
+            && fs::canonicalize(&path).is_ok_and(|target| is_desktop_entry_path(&target));
+        let names_or_targets_desktop = is_desktop || targets_desktop;
+        if names_or_targets_desktop && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
             return Ok(DesktopItemKind::DesktopLauncher);
         }
         return Ok(DesktopItemKind::Symlink);
@@ -358,6 +364,12 @@ fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
         return Ok(DesktopItemKind::DesktopLauncher);
     }
     Ok(DesktopItemKind::File)
+}
+
+/// Whether `path` names a desktop entry by its extension.
+#[must_use]
+pub fn is_desktop_entry_path(path: &Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()) == Some("desktop")
 }
 
 #[cfg(test)]
@@ -375,6 +387,12 @@ mod tests {
         fs::create_dir(root.join("folder")).unwrap();
         symlink("app", root.join("app.desktop")).unwrap();
         symlink("app", root.join("ordinary-link")).unwrap();
+        fs::write(
+            root.join("entry.desktop"),
+            "[Desktop Entry]\nType=Application\n",
+        )
+        .unwrap();
+        symlink("entry.desktop", root.join("renamed-link")).unwrap();
         symlink("folder", root.join("folder.desktop")).unwrap();
         symlink("missing", root.join("broken.desktop")).unwrap();
         let kinds: BTreeMap<_, _> = fs::read_dir(&root)
@@ -384,10 +402,13 @@ mod tests {
                 (entry.file_name(), classify(&entry).unwrap())
             })
             .collect();
-        assert_eq!(
-            kinds.get(std::ffi::OsStr::new("app.desktop")),
-            Some(&DesktopItemKind::DesktopLauncher)
-        );
+        for name in ["app.desktop", "renamed-link"] {
+            assert_eq!(
+                kinds.get(std::ffi::OsStr::new(name)),
+                Some(&DesktopItemKind::DesktopLauncher),
+                "{name}"
+            );
+        }
         for name in ["ordinary-link", "folder.desktop", "broken.desktop"] {
             assert_eq!(
                 kinds.get(std::ffi::OsStr::new(name)),
