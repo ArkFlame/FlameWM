@@ -39,22 +39,6 @@ pub fn desktop_entry_display_name(contents: &str) -> Option<String> {
     select_localized(&labels, "Name", &locales)
 }
 
-/// Localized `Comment` for the Properties dialog. Same locale rules as the display name.
-#[must_use]
-pub fn desktop_file_comment(path: &Path) -> Option<String> {
-    desktop_file_localized_value(path, "Comment")
-}
-
-/// Reads `[Desktop Entry]` and returns the value for `key`, preferring the
-/// `key[locale]` variant chosen from the process environment. Never executes anything.
-fn desktop_file_localized_value(path: &Path, key: &str) -> Option<String> {
-    let source = flamewm_api::safe_config::read_text(path).ok()?;
-    let labels = desktop_entry_labels(&source, key);
-    let env = |name: &str| std::env::var(name).ok();
-    let locales = locale_preference_from_env(&env);
-    select_localized(&labels, key, &locales)
-}
-
 /// Collects `key` and `key[locale]` values from the `[Desktop Entry]` group. Empty values are ignored.
 pub(crate) fn desktop_entry_labels(
     source: &str,

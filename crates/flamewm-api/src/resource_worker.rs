@@ -188,17 +188,6 @@ impl Coordinator {
         }
     }
 
-    /// Updates preferences and releases resources when control is disabled or quota is withdrawn.
-    pub fn on_settings(&mut self, prefs: Prefs) -> Vec<Action> {
-        let release = !prefs.enabled || (self.prefs.quota_opt_in && !prefs.quota_opt_in);
-        self.prefs = prefs;
-        if release {
-            self.release_all()
-        } else {
-            Vec::new()
-        }
-    }
-
     /// Stops future work and requests restoration of all resources.
     pub fn on_shutdown(&mut self) -> Vec<Action> {
         self.stopped = true;

@@ -1079,7 +1079,6 @@ dependencies = [
  "flamewm-clipboard",
  "flamewm-dbus-reactor",
  "flamewm-frame-source",
- "flamewm-pipewire",
  "flamewm-session-core",
  "png",
  "rustix 1.1.6",

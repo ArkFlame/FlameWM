@@ -9,7 +9,6 @@ struct State<T, U> {
     latest: Option<T>,
     urgent: VecDeque<U>,
     release_all: bool,
-    dropped: u64,
     closed: bool,
 }
 
@@ -51,7 +50,6 @@ impl<T, U> Mailbox<T, U> {
                     latest: None,
                     urgent: VecDeque::new(),
                     release_all: false,
-                    dropped: 0,
                     closed: false,
                 }),
                 wake: Condvar::new(),
@@ -73,9 +71,6 @@ impl<T, U> Mailbox<T, U> {
         if let Ok(mut state) = self.inner.state.lock() {
             if !state.closed {
                 let previous = state.latest.replace(value);
-                if previous.is_some() {
-                    state.dropped = state.dropped.saturating_add(1);
-                }
                 drop(state);
                 self.inner.wake.notify_one();
                 drop(previous);
@@ -104,12 +99,6 @@ impl<T, U> Mailbox<T, U> {
         } else {
             self.inner.wake.notify_all();
         }
-    }
-
-    /// Returns the number of unread ordinary messages replaced so far.
-    #[must_use]
-    pub fn drop_count(&self) -> u64 {
-        self.inner.state.lock().map_or(0, |state| state.dropped)
     }
 
     /// Waits for and drains available messages or a timeout.

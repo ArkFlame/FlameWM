@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flamewm_api::shell::single_quote;
 use flamewm_explorer::dndext::{ExtractError, ExtractReport, spawn_ark_extract};
 use flamewm_explorer::jobs::CancellationToken;
 use flamewm_ui_x11::{DropPayload, UiDragEvent};
@@ -25,13 +26,6 @@ pub const MAX_DROP_TEXT_BYTES: usize = 32 * 1024;
 /// A finished ARK extraction: the folder it wrote into, and what happened.
 pub type ArkDropDone = (PathBuf, Result<ExtractReport, ExtractError>);
 
-/// Single-quotes `path` for a POSIX shell. A single quote inside becomes `'\''`, so no byte of the
-/// path (spaces, `$`, backticks, `;`, quotes, Unicode) is ever interpreted.
-#[must_use]
-pub fn shell_quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', "'\\''"))
-}
-
 /// The text a drop pastes: each usable path shell-quoted, separated by single spaces, with no trailing
 /// newline. Paths are skipped when they are not UTF-8, empty, longer than [`MAX_DROP_PATH_BYTES`], or
 /// contain a control character (a newline would run the line). Stops at [`MAX_DROP_PATHS`] paths and
@@ -46,7 +40,7 @@ pub fn drop_text(paths: &[PathBuf]) -> Option<String> {
         {
             continue;
         }
-        let word = shell_quote(text);
+        let word = single_quote(text);
         // The separating space counts toward the cap as well.
         let cost = word.len() + usize::from(!words.is_empty());
         if total + cost > MAX_DROP_TEXT_BYTES {
@@ -181,26 +175,26 @@ mod tests {
 
     #[test]
     fn plain_and_spaced_paths_are_single_quoted() {
-        assert_eq!(shell_quote("/tmp/a.txt"), "'/tmp/a.txt'");
-        assert_eq!(shell_quote("/tmp/my file.txt"), "'/tmp/my file.txt'");
+        assert_eq!(single_quote("/tmp/a.txt"), "'/tmp/a.txt'");
+        assert_eq!(single_quote("/tmp/my file.txt"), "'/tmp/my file.txt'");
     }
 
     #[test]
     fn single_quotes_use_the_close_escape_reopen_form() {
-        assert_eq!(shell_quote("/tmp/it's"), "'/tmp/it'\\''s'");
-        assert_eq!(shell_quote("'"), "''\\'''");
+        assert_eq!(single_quote("/tmp/it's"), "'/tmp/it'\\''s'");
+        assert_eq!(single_quote("'"), "''\\'''");
     }
 
     #[test]
     fn shell_metacharacters_stay_inside_quotes() {
-        let quoted = shell_quote("/tmp/$HOME `id` ; rm -rf * & \"x\"");
+        let quoted = single_quote("/tmp/$HOME `id` ; rm -rf * & \"x\"");
         assert_eq!(quoted, "'/tmp/$HOME `id` ; rm -rf * & \"x\"'");
     }
 
     #[test]
     fn unicode_paths_are_kept_as_is() {
         assert_eq!(
-            shell_quote("/tmp/résumé 日本.txt"),
+            single_quote("/tmp/résumé 日本.txt"),
             "'/tmp/résumé 日本.txt'"
         );
         assert_eq!(
