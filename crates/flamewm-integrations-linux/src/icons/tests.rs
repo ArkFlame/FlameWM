@@ -569,6 +569,26 @@ fn cache_invalidates_on_theme_generation() {
 }
 
 #[test]
+fn icon_file_replaced_in_place_is_decoded_again_after_a_theme_change() {
+    let dir = test_dir("raster-replaced");
+    write_theme(&dir, "hicolor", HICOLOR_16_INDEX);
+    let icon = dir.join("icons/hicolor/16x16/apps/j2-replaced.ppm");
+    write_ppm(&icon, [10, 200, 10]);
+    let mut resolver = IconResolver::new(dir.clone(), vec!["hicolor".to_owned()], vec![dir], 1);
+    let size = IconSize::new(16, 16);
+    let first = resolver
+        .prepare_application("j2-replaced", size)
+        .expect("first");
+    // A package update rewrites the file under the same name, then the index is rebuilt.
+    write_ppm(&icon, [200, 10, 10]);
+    resolver.notify_theme_changed(2);
+    let second = resolver
+        .prepare_application("j2-replaced", size)
+        .expect("second");
+    assert_ne!(first.pixels, second.pixels);
+}
+
+#[test]
 fn oversized_raster_does_not_evict_or_escape_byte_budget() {
     let mut cache = RasterCache {
         budget_bytes: 160,

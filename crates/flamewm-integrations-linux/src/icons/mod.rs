@@ -492,6 +492,14 @@ impl Default for RasterCache {
 }
 
 impl RasterCache {
+    /// Drops every decoded raster. The key is the path, so a theme index swap that replaces an
+    /// icon file in place would otherwise keep serving the old pixels until LRU eviction.
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
     fn raster_bytes(result: &Result<Rgba8Raster, RasterError>) -> usize {
         match result {
             Ok(raster) => raster.pixels.len() + 64,

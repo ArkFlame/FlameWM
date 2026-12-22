@@ -154,6 +154,9 @@ impl IconResolver {
     pub fn notify_theme_changed(&mut self, theme_generation: u64) {
         self.theme_generation = theme_generation;
         self.theme_caches.note_generation_bump();
+        // Rasters are keyed by path, not by generation: an icon file replaced at the same path
+        // must be decoded again under the new index.
+        self.raster.clear();
     }
 
     /// Adopted snapshot of the canonical [`IconLookupIndex::generation`];
