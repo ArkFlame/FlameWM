@@ -320,9 +320,27 @@ const MAX_SHORTCUT_ATTEMPTS: u32 = 1_024;
 /// opened with `create_new`, which refuses an existing file or symlink (dangling
 /// symlinks included); only `AlreadyExists` moves to the next candidate name.
 /// Permission bits follow `fs::copy`, and a failed copy removes only the file
-/// this call created. Callers run this off the UI thread.
+/// this call created. A non-regular source (FIFO, device) is refused before any name is reserved.
+/// Callers run this off the UI thread.
 pub fn copy_shortcut_entry(desktop: &Path, file_name: &str, source: &Path) -> FlameResult<PathBuf> {
     use std::io::ErrorKind;
+    // Opened before a name is reserved: a plain open of a FIFO with no writer blocks forever, and
+    // the placeholder would stay on the Desktop. `open_regular_file` refuses special files instead.
+    let mut input = flamewm_api::safe_config::open_regular_file(source).map_err(|error| {
+        FlameError::new(
+            ErrorCode::IoFailure,
+            format!("open shortcut source {}: {error}", source.display()),
+        )
+    })?;
+    let permissions = input
+        .metadata()
+        .map_err(|error| {
+            FlameError::new(
+                ErrorCode::IoFailure,
+                format!("stat shortcut source {}: {error}", source.display()),
+            )
+        })?
+        .permissions();
     let (stem, extension) = shortcut_stem(file_name);
     for attempt in 0..MAX_SHORTCUT_ATTEMPTS {
         let suffix = if attempt == 0 {
@@ -345,11 +363,8 @@ pub fn copy_shortcut_entry(desktop: &Path, file_name: &str, source: &Path) -> Fl
                 ));
             }
         };
-        let copied = fs::File::open(source).and_then(|mut input| {
-            std::io::copy(&mut input, &mut destination)?;
-            let permissions = input.metadata()?.permissions();
-            fs::set_permissions(&candidate, permissions)
-        });
+        let copied = std::io::copy(&mut input, &mut destination)
+            .and_then(|_| fs::set_permissions(&candidate, permissions.clone()));
         drop(destination);
         match copied {
             Ok(()) => return Ok(candidate),
@@ -468,6 +483,35 @@ mod tests {
         assert_eq!(destination, root.join("app link (3).desktop"));
         assert_eq!(fs::read(&existing).unwrap(), b"keep");
         assert!(link.is_symlink(), "the pre-existing symlink must survive");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_shortcut_entry_refuses_fifo_source_without_placeholder() {
+        let root = unique_test_root("flamewm-shortcut-fifo");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.desktop");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let (sent, received) = std::sync::mpsc::channel();
+        let (src, dir) = (source.clone(), root.clone());
+        // A regression would block here, so the call runs on a thread with a timeout.
+        std::thread::spawn(move || {
+            let outcome = copy_shortcut_entry(&dir, "source.desktop", &src);
+            let _ = sent.send(outcome.map_err(|error| error.code));
+        });
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("copy_shortcut_entry returned without blocking on the FIFO");
+
+        assert_eq!(outcome, Err(ErrorCode::IoFailure));
+        assert!(
+            fs::symlink_metadata(root.join("source link.desktop")).is_err(),
+            "no placeholder may stay on the desktop"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
