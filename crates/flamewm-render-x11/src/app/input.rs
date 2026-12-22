@@ -68,14 +68,13 @@ fn wheel_scroll_target(
         let Some(node) = nodes.get(index as usize) else {
             return false;
         };
-        let takes_tick =
-            !node.action.is_empty() || is_scroll_container(document, index, interaction);
-        takes_tick
-            && node.style.pointer_events == PointerEvents::Auto
+        // Cheap tests first: style and visibility lookups only run for nodes under the pointer.
+        node.style.pointer_events == PointerEvents::Auto
             && layout
                 .boxes
                 .get(index as usize)
                 .is_some_and(|b| b.rect.contains(x, y))
+            && (!node.action.is_empty() || is_scroll_container(document, index, interaction))
             && document.is_effectively_visible(index)
     })?;
     // The node count bounds the walk, so a malformed parent cycle cannot loop forever.
