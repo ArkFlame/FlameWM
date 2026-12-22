@@ -75,6 +75,16 @@ fn sgr_sets_attributes_and_colours_in_all_forms() {
 }
 
 #[test]
+fn an_out_of_range_palette_index_clamps_to_the_last_entry() {
+    let mut screen = Screen::new(10, 1, 0);
+    // 260 must not wrap to entry 4 (`as u8`); both forms clamp to 255.
+    feed(&mut screen, b"\x1b[38;5;260mA\x1b[0m\x1b[48:5:300mB");
+    let row = screen.line(0);
+    assert_eq!(row[0].fg, Color::Indexed(255));
+    assert_eq!(row[1].bg, Color::Indexed(255));
+}
+
+#[test]
 fn underline_colour_operands_are_consumed_not_applied_as_sgr() {
     let mut screen = Screen::new(10, 2, 10);
     // Semicolon-form operands (2, 0, 255, 0) must not set dim or reset the pen; colon form is one group.
