@@ -351,6 +351,13 @@ pub fn desktop_file_is_trusted(path: &Path) -> bool {
     desktop_file_is_trusted_in(path, crate::app_catalog::cached_application_dirs())
 }
 
+pub fn mark_desktop_file_trusted(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(permissions.mode() | 0o100);
+    fs::set_permissions(path, permissions)
+}
+
 fn desktop_file_is_trusted_in(path: &Path, application_dirs: &[PathBuf]) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(target) = fs::canonicalize(path) else {
@@ -406,6 +413,8 @@ mod trust_tests {
         if std::os::unix::fs::MetadataExt::uid(&fs::metadata(&download).unwrap()) != 0 {
             assert!(!desktop_file_is_trusted_in(&download, &dirs));
         }
+        mark_desktop_file_trusted(&download).unwrap();
+        assert!(desktop_file_is_trusted_in(&download, &dirs));
         assert!(!desktop_file_is_trusted_in(
             &desktop.join("missing.desktop"),
             &dirs
