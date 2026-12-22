@@ -112,7 +112,12 @@ impl ShellLoop {
             let redrawn = match projected {
                 Ok(changed) => !changed || runtime.redraw(panel).is_ok(),
                 Err(error) => {
-                    eprintln!("flamewm-shell: tray projection failed: {error:?}");
+                    // Rate-limited like the tray host's item-call errors: a persistent failure
+                    // re-runs this on every turn, so one line per window, not one per turn.
+                    crate::log_limit::emit(
+                        "tray projection failed",
+                        format_args!("flamewm-shell: tray projection failed: {error:?}"),
+                    );
                     false
                 }
             };

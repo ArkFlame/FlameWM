@@ -257,6 +257,19 @@ pub(super) fn usage_probe_forced(
     previous != next || (previous_item_on == Some(false) && item_on)
 }
 
+/// Whether a credentials probe starts this tick. The taskbar usage setting (`item_enabled`) is the
+/// gate: the probe's own result cannot be, since only a probe writes it and a fresh shell starts
+/// hidden. `dropped_stale` keeps the one respawn after a discarded result; `due` or `forced` picks the moment.
+#[must_use]
+pub(super) fn usage_probe_should_start(
+    item_enabled: bool,
+    dropped_stale: bool,
+    due: bool,
+    forced: bool,
+) -> bool {
+    (item_enabled || dropped_stale) && (due || forced)
+}
+
 /// True when the open card is due a reprojection: never projected, or one reproject interval since
 /// the last stamp. This is the same instant `timers.rs` arms as the deadline
 /// (`stamp + USAGE_REPROJECT_INTERVAL`), so a due card never has a deadline in the past.
@@ -273,14 +286,15 @@ impl ShellLoop {
         // provider Vec on every pointer-motion wake is wasted work.
         let settings_key = (self.settings_revision, self.settings_cache.is_some());
         let settings_changed = self.usage_settings_key != Some(settings_key);
-        let item_on_now =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+        // The setting, not the probe-derived visibility: a hidden widget must still turn on its probe.
+        let item_enabled =
+            crate::entry::settings_projection::usage_item_enabled(self.settings_cache.as_ref());
         let previous_item_on = {
             let mut slot = LAST_USAGE_ITEM_ON
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let previous = *slot;
-            *slot = Some(item_on_now);
+            *slot = Some(item_enabled);
             previous
         };
         let probe_forced = if settings_changed {
@@ -291,7 +305,7 @@ impl ShellLoop {
                 &self.usage.enabled,
                 &providers,
                 previous_item_on,
-                item_on_now,
+                item_enabled,
             );
             self.usage.configure(providers, interval);
             self.usage_settings_key = Some(settings_key);
@@ -305,8 +319,10 @@ impl ShellLoop {
         let wake = &self.result_wake;
         // Credentials are read only by a fetch, and a fetch starts only while the popup is open and
         // the taskbar usage item is on. A hidden item keeps the network and credential reads off.
+        let item_visible =
+            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
         self.usage
-            .set_needed(self.surfaces.is_usage_open() && item_on_now);
+            .set_needed(self.surfaces.is_usage_open() && item_visible);
         let changed = self.usage.tick(now, |providers| {
             flamewm_shell::usage_host::spawn_usage_fetch(providers, wake.waker())
         });
@@ -414,23 +430,17 @@ impl ShellLoop {
             }
             return;
         }
-        // Hidden item: nothing to show, so no credential read. Visibility is re-probed when the item
-        // is turned on (forced), so the cached result never serves a stale on-screen state. A
-        // dropped stale result (or a forced probe lost to a disconnect) is the exception:
-        // `item_on` is the last applied probe result, so
-        // gating the respawn on it would strand the widget off forever after a forced change
-        // (its stamp was cleared, yet no later tick is forced or armed). Respawn once with the
-        // new settings; an empty provider list simply applies visibility off.
-        let item_on =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
-        if !item_on && !dropped_stale {
-            return;
-        }
+        // Setting off: no credential read. Setting on starts a probe even while the widget is hidden,
+        // because the probe is what makes it visible. A dropped stale result (or a forced probe lost
+        // to a disconnect) also respawns once with the new settings; an empty provider list simply
+        // applies visibility off.
+        let item_enabled =
+            crate::entry::settings_projection::usage_item_enabled(self.settings_cache.as_ref());
         let period = usage_probe_period(self.game_mode.active());
         let due = self
             .usage_probed_at
             .is_none_or(|at| now.duration_since(at) >= period);
-        if !(due || forced) {
+        if !usage_probe_should_start(item_enabled, dropped_stale, due, forced) {
             return;
         }
         self.usage_probed_at = Some(now);
@@ -522,6 +532,32 @@ mod tests {
     #[test]
     fn visible_usage_widget_without_a_probe_yet_arms_nothing() {
         assert_eq!(usage_probe_deadline(None, true, USAGE_PROBE_INTERVAL), None);
+    }
+
+    #[test]
+    fn cold_start_with_the_setting_on_spawns_the_first_probe() {
+        // Fresh shell: no probe has run, so the widget is hidden. The setting alone must start one.
+        let snapshot = {
+            let mut snapshot = flamewm_api::settings::SettingsSnapshot::new(1);
+            snapshot.values.insert(
+                "taskbarShowUsage".to_owned(),
+                flamewm_api::settings::SettingValue::Boolean(true),
+            );
+            snapshot
+        };
+        let item_enabled = crate::entry::settings_projection::usage_item_enabled(Some(&snapshot));
+        assert!(item_enabled);
+        assert!(usage_probe_should_start(item_enabled, false, true, false));
+        assert!(usage_probe_should_start(item_enabled, false, false, true));
+    }
+
+    #[test]
+    fn probe_gate_stays_closed_when_the_setting_is_off_or_nothing_is_due() {
+        assert!(!usage_probe_should_start(false, false, true, true));
+        assert!(!usage_probe_should_start(true, false, false, false));
+        assert!(!usage_probe_should_start(false, false, false, false));
+        // One respawn after a discarded result still runs while the setting is off.
+        assert!(usage_probe_should_start(false, true, true, false));
     }
 
     fn key(providers: &[UsageProvider], mtime: Option<SystemTime>) -> ProbeKey {
