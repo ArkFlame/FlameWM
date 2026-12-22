@@ -424,6 +424,17 @@ pub(crate) fn physical_point(x: i32, y: i32, scale: f64) -> Point<i32, Physical>
         .into()
 }
 
+/// Project a layout-space point into an output before rounding to device pixels.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn output_local_point(
+    x: i32,
+    y: i32,
+    output: Rect,
+    scale: f64,
+) -> Point<i32, Physical> {
+    physical_point(x.saturating_sub(output.x), y.saturating_sub(output.y), scale)
+}
+
 /// A logical corner radius in physical pixels at `scale`; identity at 1.0.
 fn physical_radius(radius: u8, scale: f64) -> u8 {
     (f64::from(radius) * scale).round().min(f64::from(u8::MAX)) as u8
@@ -897,11 +908,17 @@ fn root_skips_wrapper(
     })
 }
 
-/// A managed window's client elements, appended to `out` in the walk's order: the rounded or translucent
-/// wrapper a managed window gets, and the corner radii its backdrop needs. The full walk and the game fast
-/// path both call this, so a rebuilt run is element-for-element what a full build emits.
-/// `nothing_above` is true only when no element is stacked above this run on the output; the caller
-/// knows that from the front-to-back list. The fast path passes `false`, which keeps the wrapper.
+/// The coordinate system and occlusion state of the output being built.
+#[derive(Clone, Copy)]
+struct ClientRunProjection {
+    scale: f64,
+    visible: Rectangle<i32, Physical>,
+    nothing_above: bool,
+}
+
+/// Append a managed window's client elements and return the corner radii for its backdrop.
+/// The full walk and the game fast path share this implementation. The fast path passes
+/// `nothing_above: false`, which keeps the translucent wrapper.
 fn managed_client_run_into(
     state: &State,
     id: crate::model::WindowId,
@@ -909,9 +926,9 @@ fn managed_client_run_into(
     decorations: &mut Decorations,
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     out: &mut Vec<Elem>,
-    nothing_above: bool,
+    projection: ClientRunProjection,
 ) -> Option<[u8; 4]> {
-    let scale = state.output_scale();
+    let ClientRunProjection { scale, visible, nothing_above } = projection;
     let managed = state.model.get(id)?;
     let radii = if managed.client_side {
         // The client draws its own rounded frame, but its backdrop must still leave
@@ -937,7 +954,6 @@ fn managed_client_run_into(
     let root = Id::from_wayland_resource(surface);
     // Front to back: anything seen before the root in this run is stacked above it.
     let fullscreen = managed.mode == Mode::Fullscreen;
-    let visible = client_backdrop_rect(state.output_rect(), scale);
     let unclipped = program.is_none();
     let mut seen_other = false;
     out.extend(
@@ -992,7 +1008,13 @@ pub(crate) fn rebuild_window_client_run(
     let mut decorations = state.decorations.borrow_mut();
     // The fast path does not know the run's absolute position in the cached list, so it keeps the
     // wrapper (`false`). Pixels are identical either way; only the scanout eligibility differs.
-    managed_client_run_into(state, id, renderer, &mut decorations, &surface, out, false).is_some()
+    let scale = state.output_scale();
+    let projection = ClientRunProjection {
+        scale,
+        visible: client_backdrop_rect(state.output_rect(), scale),
+        nothing_above: false,
+    };
+    managed_client_run_into(state, id, renderer, &mut decorations, &surface, out, projection).is_some()
 }
 
 /// Builds the frame's scene like `build_elements_into` and also reports each managed window's client run
@@ -1112,6 +1134,95 @@ pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut
     // LayerSurface/WlSurface per owner on every painted frame, only to be iterated once. The same
     // append body runs, so element order, identities and damage behaviour are unchanged.
     scene_elements_walk_into(state, renderer, &mut decorations, false, out);
+}
+
+/// Build a DRM output's scene in layout coordinates at that output's scale.
+/// Layer-shell origins are output-local and must be lifted into layout space
+/// before the native renderer translates the scene back to this output.
+#[cfg(feature = "drm")]
+pub(crate) fn build_elements_on_output(
+    state: &State,
+    renderer: &mut GlowRenderer,
+    output: &smithay::output::Output,
+    out: &mut Vec<Elem>,
+) {
+    let scale = output.current_scale().fractional_scale();
+    let rect = state.output_rect_of_handle(output);
+    let mut decorations = state.decorations.borrow_mut();
+    decorations.retain(|window| state.model.get(window).is_some());
+    if !state.snap_preview.fast() {
+        out.extend(state.snap_preview.elements(renderer, scale));
+    }
+    scene_elements_with(
+        state,
+        renderer,
+        &mut decorations,
+        false,
+        out,
+        Some((output, rect, scale)),
+        |append| {
+            crate::scene::walk_front_to_back_on::<()>(state, output, |item| {
+                let item = match item {
+                    crate::scene::SceneItem::Layer { surface, origin } => {
+                        crate::scene::SceneItem::Layer {
+                            surface,
+                            origin: layer_origin_on_layout(origin, rect),
+                        }
+                    }
+                    other => other,
+                };
+                append(item);
+                None
+            });
+        },
+    );
+}
+
+/// Layer-shell geometry is relative to its output, unlike window geometry.
+#[cfg(feature = "drm")]
+fn layer_origin_on_layout(origin: Point<i32, Logical>, output: Rect) -> Point<i32, Logical> {
+    (
+        origin.x.saturating_add(output.x),
+        origin.y.saturating_add(output.y),
+    )
+        .into()
+}
+
+#[cfg(all(test, feature = "drm"))]
+mod output_layer_origin_tests {
+    use super::{Rect, layer_origin_on_layout};
+    #[cfg(feature = "multi-gpu")]
+    use super::{output_local_point, physical_point};
+
+    #[cfg(feature = "multi-gpu")]
+    #[test]
+    fn local_projection_rounds_after_subtracting_the_output_origin() {
+        let output = Rect::new(1001, -1001, 800, 600);
+        let local = output_local_point(1002, -1000, output, 1.25);
+        assert_eq!((local.x, local.y), (1, 1));
+        let global = physical_point(1002, -1000, 1.25);
+        let origin = physical_point(output.x, output.y, 1.25);
+        assert_ne!((global.x - origin.x, global.y - origin.y), (local.x, local.y));
+        let edge = output_local_point(output.x, output.y, output, 1.25);
+        assert_eq!((edge.x, edge.y), (0, 0));
+    }
+
+    #[test]
+    fn layer_origins_are_lifted_from_each_output() {
+        let layer = (10, 24).into();
+        assert_eq!(
+            layer_origin_on_layout(layer, Rect::new(0, 0, 1360, 768)),
+            (10, 24).into()
+        );
+        assert_eq!(
+            layer_origin_on_layout(layer, Rect::new(1360, 0, 1600, 900)),
+            (1370, 24).into()
+        );
+        assert_eq!(
+            layer_origin_on_layout(layer, Rect::new(-1280, 100, 1280, 720)),
+            (-1270, 124).into()
+        );
+    }
 }
 
 /// Appends the snap-preview ring to the cursor slice, directly after the cursor elements. The ring
@@ -1274,7 +1385,7 @@ fn scene_elements_into(
     capture: bool,
     out: &mut Vec<Elem>,
 ) {
-    scene_elements_with(state, renderer, decorations, capture, out, |append| {
+    scene_elements_with(state, renderer, decorations, capture, out, None, |append| {
         for item in items {
             append(item);
         }
@@ -1293,7 +1404,7 @@ fn scene_elements_walk_into(
     capture: bool,
     out: &mut Vec<Elem>,
 ) {
-    scene_elements_with(state, renderer, decorations, capture, out, |append| {
+    scene_elements_with(state, renderer, decorations, capture, out, None, |append| {
         crate::scene::walk_front_to_back::<()>(state, |item| {
             append(item);
             None
@@ -1309,16 +1420,23 @@ fn scene_elements_with(
     decorations: &mut Decorations,
     capture: bool,
     out: &mut Vec<Elem>,
+    target: Option<(&smithay::output::Output, Rect, f64)>,
     walk: impl FnOnce(&mut dyn FnMut(crate::scene::SceneItem)),
 ) {
     use crate::scene::SceneItem;
 
-    let scale = state.output_scale();
+    let scale = target.map_or_else(|| state.output_scale(), |(_, _, scale)| scale);
+    // Captured backdrop textures currently belong to the primary output. Never sample them
+    // in a secondary scene: the primary's pixels and scale do not describe this output.
+    let sampled_backdrops = target.is_none();
     let mut hovered_button = None;
     // Physical area this output shows. A managed window whose whole frame misses it (another
     // output of the layout, or dragged past the edge) cannot contribute a pixel, so its element
     // list is skipped rather than built and clipped away by the renderer.
-    let visible = client_backdrop_rect(state.output_rect(), scale);
+    let visible = client_backdrop_rect(
+        target.map_or_else(|| state.output_rect(), |(_, rect, _)| rect),
+        scale,
+    );
     // Opaque areas already drawn in front of the current item. The traversal is front to back, so
     // a window whose frame fits inside one of these is fully hidden and needs no element work.
     // The bounded buffer is reused across frames: clearing keeps its capacity, and the list is
@@ -1463,7 +1581,7 @@ fn scene_elements_with(
                             );
                             match unmanaged_backdrop_tile(
                                 entry.below,
-                                capture,
+                                capture || !sampled_backdrops,
                                 glass_flat(),
                                 entry.strut.is_some(),
                                 radius,
@@ -1547,6 +1665,7 @@ fn scene_elements_with(
                         }
                         dl.mark(stage_timers::Stage::Outline);
                         let window_backdrop = !capture
+                            && sampled_backdrops
                             && window_needs_backdrop(
                                 true,
                                 false,
@@ -1569,7 +1688,7 @@ fn scene_elements_with(
                             &mut *decorations,
                             &surface,
                             out,
-                            nothing_above,
+                            ClientRunProjection { scale, visible, nothing_above },
                         ) else {
                             return;
                         };
@@ -1645,7 +1764,7 @@ fn scene_elements_with(
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).
                             // Never while capturing: the backdrop would sample the previous capture into itself.
-                            if let Some(backdrop) = (!capture)
+                            if let Some(backdrop) = (!capture && sampled_backdrops)
                                 .then(|| {
                                     decorations.titlebar_backdrop(renderer, id, titlebar, scale)
                                 })
@@ -1673,10 +1792,16 @@ fn scene_elements_with(
                 // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
                 // the X11 gamma ramp: Smithay exposes no DRM gamma, and an overlay is the only honest
                 // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
-                let size = state.physical_output_size();
+                let size = target
+                    .and_then(|(output, _, _)| output.current_mode().map(|mode| mode.size))
+                    .unwrap_or_else(|| state.physical_output_size());
                 out.push(Elem::Solid(stable_solid(
-                    SolidKey::BlueLight(state.output.name(), size.w, size.h),
-                    Rectangle::new((0, 0).into(), (size.w, size.h).into()),
+                    SolidKey::BlueLight(
+                        target.map_or_else(|| state.output.name(), |(output, _, _)| output.name()),
+                        size.w,
+                        size.h,
+                    ),
+                    Rectangle::new(visible.loc, (size.w, size.h).into()),
                     flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
                 )));
             }
