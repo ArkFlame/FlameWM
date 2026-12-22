@@ -480,24 +480,45 @@ impl FontCache {
         face
     }
 
-    /// Opens the installed face fontconfig names for `c` (once per file) and reports its index when it really maps `c`.
+    /// Opens the installed faces fontconfig names for `c`, in its order, and reports the first that maps `c` and
+    /// draws ink. A colour-only face (bitmap emoji) maps `c` with no outline, so a later face may draw it instead.
+    /// When no candidate draws ink, the first face that maps `c` is kept, so zero-width characters stay as before.
     fn load_fallback(&mut self, c: char, language: Option<&str>) -> Option<usize> {
-        let file = fallback_font_file(c, language)?;
-        let index = match self.face_files.get(&file) {
-            Some(index) => *index,
-            None => {
-                let font = load_font_file(&file)?;
-                if self.faces.len() >= FALLBACK_FACE_CAP {
-                    self.fallbacks.clear();
-                    self.face_files.clear();
-                    self.faces.clear();
-                }
-                self.faces.push(font);
-                self.face_files.insert(file, self.faces.len() - 1);
-                self.faces.len() - 1
+        let mut first_mapped = None;
+        for file in fallback_font_files(c, language) {
+            let Some(index) = self.open_face(&file) else {
+                continue;
+            };
+            let font = &self.faces[index];
+            if font.lookup_glyph_index(c) == 0 {
+                continue;
             }
-        };
-        (self.faces[index].lookup_glyph_index(c) != 0).then_some(index)
+            if draws_ink(font, c) {
+                return Some(index);
+            }
+            if first_mapped.is_none() {
+                first_mapped = Some(file);
+            }
+        }
+        // Reopened by path: opening later candidates may have reset the face table, which invalidates indices.
+        let file = first_mapped?;
+        self.open_face(&file)
+    }
+
+    /// Index of the face stored for `file`, opening and keeping it on first use. `None` when it cannot be read.
+    fn open_face(&mut self, file: &std::path::Path) -> Option<usize> {
+        if let Some(index) = self.face_files.get(file) {
+            return Some(*index);
+        }
+        let font = load_font_file(file)?;
+        if self.faces.len() >= FALLBACK_FACE_CAP {
+            self.fallbacks.clear();
+            self.face_files.clear();
+            self.faces.clear();
+        }
+        self.faces.push(font);
+        self.face_files.insert(file.to_path_buf(), self.faces.len() - 1);
+        Some(self.faces.len() - 1)
     }
 
     /// The font that draws the face chosen by [`FontCache::face_index`].
@@ -560,11 +581,13 @@ pub fn set_preferred_family(family: &str) {
 /// Bound on one `fc-match` run; past it the child is killed and the lookup fails.
 const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Output of `fc-match -f <format> <pattern>` with a 3 s bound; `None` when fontconfig is missing, fails or times out.
-fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
+/// Output of `fc-match <flags> -f <format> <pattern>` with a 3 s bound; `None` when fontconfig is missing, fails or
+/// times out.
+fn fc_match_output(flags: &[&str], format: &str, pattern: &str) -> Option<String> {
     use std::process::{Command, Stdio};
     let mut command = Command::new("fc-match");
     command
+        .args(flags)
         .args(["-f", format])
         .arg(pattern)
         .stdin(Stdio::null())
@@ -625,36 +648,66 @@ fn kill_pid(pid: u32) {
 /// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
 /// answers with a different (substituted) family.
 pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
-    let answer = fc_match_output("%{family}\n%{file}\n", &fc_pattern_family(family))?;
+    let answer = fc_match_output(&[], "%{family}\n%{file}\n", &fc_pattern_family(family))?;
     parse_fc_match(&answer, family)
 }
 
-/// File of an installed monospace face that has `c`, asked from fontconfig as a charset pattern. The answer is the
-/// closest face fontconfig can find; the caller still checks that the face really maps `c`.
-fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::PathBuf> {
+/// Installed monospace faces whose charset lists `c`, in fontconfig's preference order, at most
+/// [`FALLBACK_CANDIDATE_CAP`]. The charset filter runs before any file is read: `fc-match -s` also lists faces
+/// without `c`, and loading those would cost a whole font file each. The caller still checks the glyph itself.
+fn fallback_font_files(c: char, language: Option<&str>) -> Vec<std::path::PathBuf> {
     type FallbackQuery = (char, Option<String>);
     thread_local! {
-        static FALLBACK_FONT_FILE_CACHE: RefCell<LookupCache<FallbackQuery, Option<std::path::PathBuf>>> =
+        static FALLBACK_FONT_FILE_CACHE: RefCell<LookupCache<FallbackQuery, Vec<std::path::PathBuf>>> =
             RefCell::new(LookupCache::new(FALLBACK_FONT_FILE_CACHE_CAP));
     }
     let key = (c, language.map(str::to_owned));
     if let Some(cached) = FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
         return cached;
     }
-    let file = fallback_font_file_uncached(c, language);
-    FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().insert(key, file.clone()));
-    file
+    let files = fallback_font_files_uncached(c, language);
+    FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().insert(key, files.clone()));
+    files
 }
 
-fn fallback_font_file_uncached(c: char, language: Option<&str>) -> Option<std::path::PathBuf> {
+fn fallback_font_files_uncached(c: char, language: Option<&str>) -> Vec<std::path::PathBuf> {
     use std::fmt::Write as _;
     let mut pattern = format!("monospace:charset={:x}", c as u32);
     if let Some(language) = language {
         let _ = write!(pattern, ":lang={language}");
     }
-    let answer = fc_match_output("%{file}\n", &pattern)?;
-    let file = answer.lines().next()?.trim();
-    (!file.is_empty()).then(|| std::path::PathBuf::from(file))
+    // One `file<TAB>charset` line per face, sorted by fontconfig's preference.
+    let Some(answer) = fc_match_output(&["-s"], "%{file}\t%{charset}\n", &pattern) else {
+        return Vec::new();
+    };
+    answer
+        .lines()
+        .filter_map(|line| line.rsplit_once('\t'))
+        .filter(|&(file, charset)| !file.is_empty() && charset_includes(charset, c as u32))
+        .take(FALLBACK_CANDIDATE_CAP)
+        .map(|(file, _)| std::path::PathBuf::from(file))
+        .collect()
+}
+
+/// Whether a fontconfig `%{charset}` value (space-separated hex code points or `lo-hi` ranges) lists `code`.
+fn charset_includes(charset: &str, code: u32) -> bool {
+    charset.split_ascii_whitespace().any(|item| {
+        let (low, high) = item.split_once('-').unwrap_or((item, item));
+        match (u32::from_str_radix(low, 16), u32::from_str_radix(high, 16)) {
+            (Ok(low), Ok(high)) => (low..=high).contains(&code),
+            _ => false,
+        }
+    })
+}
+
+/// Pixel size at which a face is probed for ink. Ink is size-independent: a glyph with no outline (a colour
+/// bitmap) has no bounds at any size.
+const INK_PROBE_PX: f32 = 16.0;
+
+/// Whether `font` draws any ink for `c`. fontdue sizes a glyph from its outline, so a bitmap-only glyph has no width.
+fn draws_ink(font: &Font, c: char) -> bool {
+    let metrics = font.metrics(c, INK_PROBE_PX);
+    metrics.width > 0 && metrics.height > 0
 }
 
 /// A font family chosen for one element (the Settings Fonts preview). [`FamilyId::resolve`] asks
@@ -670,6 +723,10 @@ const FAMILY_RESOLVE_CACHE_CAP: usize = 64;
 /// Bound on cached fallback-file answers (per character and language). Its own constant so tuning
 /// the family cache cannot silently change this one.
 const FALLBACK_FONT_FILE_CACHE_CAP: usize = 64;
+
+/// Most faces read while looking for one that draws a character. Each read is a whole font file, so the bound
+/// keeps a miss from loading every installed font that maps the character.
+const FALLBACK_CANDIDATE_CAP: usize = 8;
 
 thread_local! {
     static FAMILY_RESOLVE_CACHE: RefCell<LookupCache<String, Option<Arc<str>>>> =
@@ -1630,6 +1687,30 @@ mod tests {
             find_font().is_some(),
             "find_font must yield a font even when system candidates fail"
         );
+    }
+
+    #[test]
+    fn fontconfig_charset_lists_points_and_ranges() {
+        let charset = "20-7e a0-ff 1f680";
+        assert!(charset_includes(charset, 0x41));
+        assert!(charset_includes(charset, 0x20));
+        assert!(charset_includes(charset, 0xff));
+        assert!(charset_includes(charset, 0x1f680));
+        assert!(!charset_includes(charset, 0x7f));
+        assert!(!charset_includes(charset, 0x1f681));
+        assert!(!charset_includes("", 0x41));
+    }
+
+    #[test]
+    fn ink_probe_separates_outlined_glyphs_from_blank_ones() {
+        // Bitmap-only faces (colour emoji) have no outline and so fail this probe the same way a space does.
+        let font = Font::from_bytes(
+            &include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")[..],
+            FontSettings::default(),
+        )
+        .expect("bundled DejaVuSansMono fallback must parse");
+        assert!(draws_ink(&font, 'A'));
+        assert!(!draws_ink(&font, ' '));
     }
 
     #[test]
