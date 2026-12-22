@@ -118,7 +118,11 @@ pub fn reduce_owned(
         },
         FrameEvent::Release { pointer, time_ms } => match state.session {
             InteractionSession::Move(m) => {
-                if !m.anchor.is_activated() && !move_reached_activation(m.start_pointer, pointer) {
+                // A touchpad tap drifts: a release that stays inside the double-click distance
+                // is still a click, and a release that completes a double click wins over the
+                // 4 px move activation. Only a release beyond that distance becomes a drag.
+                let dragged = !within_title_click_slop(m.start_pointer, pointer);
+                if !dragged || title_double_click_completes(&state, pointer, time_ms) {
                     return title_click_release(state, pointer, time_ms);
                 }
                 let contents = state.contents_while_dragging;
@@ -295,7 +299,28 @@ pub fn reduce_owned_into(
     next
 }
 
-/// Title release that never activated a move. Second such release from the
+/// Whether `pointer` stays inside the title double-click distance from a previous click.
+pub(super) fn within_title_click_slop(previous: RootPoint, pointer: RootPoint) -> bool {
+    let dx = i64::from(pointer.x) - i64::from(previous.x);
+    let dy = i64::from(pointer.y) - i64::from(previous.y);
+    dx * dx + dy * dy <= TITLE_DOUBLE_CLICK_SLOP_PX * TITLE_DOUBLE_CLICK_SLOP_PX
+}
+
+/// Whether `pointer` completes a title double click with the pending first click.
+fn title_double_click_completes(
+    state: &ControllerState,
+    pointer: RootPoint,
+    time_ms: u32,
+) -> bool {
+    state.last_title_click.is_some_and(|prev| {
+        let elapsed = time_ms.wrapping_sub(prev.time_ms);
+        prev.client == state.client
+            && elapsed <= TITLE_DOUBLE_CLICK_TIMEOUT_MS
+            && within_title_click_slop(prev.pointer, pointer)
+    })
+}
+
+/// Title release inside the double-click slop. Second such release from the
 /// same client within the window (same slop) toggles maximize; otherwise it
 /// is recorded as the pending first click.
 pub(super) fn title_click_release(
@@ -304,14 +329,7 @@ pub(super) fn title_click_release(
     time_ms: u32,
 ) -> (ControllerState, Vec<FrameEffect>) {
     state.session = InteractionSession::Idle;
-    let completes = state.last_title_click.is_some_and(|prev| {
-        let elapsed = time_ms.wrapping_sub(prev.time_ms);
-        let dx = i64::from(pointer.x) - i64::from(prev.pointer.x);
-        let dy = i64::from(pointer.y) - i64::from(prev.pointer.y);
-        prev.client == state.client
-            && elapsed <= TITLE_DOUBLE_CLICK_TIMEOUT_MS
-            && dx * dx + dy * dy <= TITLE_DOUBLE_CLICK_SLOP_PX * TITLE_DOUBLE_CLICK_SLOP_PX
-    });
+    let completes = title_double_click_completes(&state, pointer, time_ms);
     if !completes {
         state.last_title_click = Some(TitleClick {
             client: state.client,

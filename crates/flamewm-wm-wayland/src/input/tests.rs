@@ -439,6 +439,8 @@ fn double_click_needs_the_same_window_spot_and_time() {
         pointer: (100.0, 50.0),
     };
     assert!(completes_double_click(Some(first), 4, 1_200, 101.0, 51.0));
+    // A touchpad tap drifts past the 4 px drag threshold and still pairs.
+    assert!(completes_double_click(Some(first), 4, 1_200, 106.0, 53.0));
     assert!(
         !completes_double_click(Some(first), 4, 1_600, 100.0, 50.0),
         "beyond the 500ms window"
@@ -455,6 +457,22 @@ fn double_click_needs_the_same_window_spot_and_time() {
         !completes_double_click(None, 4, 1_200, 100.0, 50.0),
         "there must be a first click"
     );
+}
+
+/// The click/drag split uses the same larger slop, so a drifted second tap is a click while a
+/// real titlebar drag still moves the window.
+#[test]
+fn title_click_slop_is_larger_than_the_drag_threshold() {
+    assert!(within_double_click_slop((100.0, 50.0), (106.0, 53.0)));
+    assert!(
+        within_double_click_slop((100.0, 50.0), (108.0, 50.0)),
+        "8 px stays a click"
+    );
+    assert!(
+        !within_double_click_slop((100.0, 50.0), (109.0, 50.0)),
+        "9 px is a drag"
+    );
+    assert!(!within_double_click_slop((100.0, 50.0), (106.0, 57.0)));
 }
 /// Mouse-driven focus is opt-in: only an explicit `focusFollowsMouse=true` turns it on, and an
 /// unreadable file leaves it off rather than guessing.

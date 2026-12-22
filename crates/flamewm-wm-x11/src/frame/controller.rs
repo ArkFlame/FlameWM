@@ -126,7 +126,14 @@ pub struct TitleClick {
 }
 
 const TITLE_DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
-const TITLE_DOUBLE_CLICK_SLOP_PX: i64 = 4;
+/// Distance between the two title clicks that still counts as a double click.
+///
+/// Deliberately larger than the 4 px move-activation threshold: a touchpad tap drifts a few
+/// pixels, and a second click that crosses the drag threshold must still pair with the first one.
+/// KWin's decoration double-click check uses only the platform double-click interval
+/// (`QGuiApplication::styleHints()->mouseDoubleClickInterval()`), so a distance slop above the
+/// drag threshold keeps physical drags working while accepting a moved tap.
+const TITLE_DOUBLE_CLICK_SLOP_PX: i64 = 8;
 
 impl ControllerState {
     #[must_use]

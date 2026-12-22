@@ -3,10 +3,11 @@
 use super::pointer::{consume_swallowed_button_release, forget_stale_swallowed_button};
 use super::*;
 
-/// A title-bar release that activated no move, awaiting a possible second click.
+/// A title-bar release that stayed inside the double-click slop, awaiting a possible second click.
 ///
-/// Mirrors the X11 engine: only a release that never became a drag counts, and a second one from
-/// the same window within [`DOUBLE_CLICK_TIMEOUT_MS`] at the same spot toggles maximize.
+/// Mirrors the X11 engine: a release that did not move past the double-click distance counts, and
+/// a second one from the same window within [`DOUBLE_CLICK_TIMEOUT_MS`] at the same spot toggles
+/// maximize.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TitleClick {
     pub id: WindowId,
@@ -16,12 +17,27 @@ pub struct TitleClick {
 
 /// Double-click window and movement slop, matching the X11 engine so both sessions feel alike.
 pub(super) const DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
-pub(super) const DOUBLE_CLICK_SLOP_PX: f64 = 4.0;
+/// Distance between the two title clicks that still counts as a double click.
+///
+/// Deliberately larger than the 4 px move-activation threshold: a touchpad tap drifts a few
+/// pixels, and the second click must still pair with the first one instead of starting a drag.
+/// KWin's decoration double click uses only the platform interval, so a small distance slop
+/// above the drag threshold keeps real titlebar drags working.
+pub(super) const DOUBLE_CLICK_SLOP_PX: f64 = 8.0;
+
+/// Whether a release stays inside the double-click movement slop from its press point (or the
+/// previous click), so it counts as a click rather than a drag.
+pub(super) fn within_double_click_slop(previous: (f64, f64), pointer: (f64, f64)) -> bool {
+    let dx = pointer.0 - previous.0;
+    let dy = pointer.1 - previous.1;
+    dx * dx + dy * dy <= DOUBLE_CLICK_SLOP_PX * DOUBLE_CLICK_SLOP_PX
+}
 
 /// Classifies a title-bar release: `true` when it completes a double click.
 ///
-/// A press that turned into a drag never records a click, so "press, drag, press" is not a double
-/// click even at the same pixel. Elapsed time and distance are compared the way X11 compares them.
+/// A press that turned into a drag beyond the double-click slop never records a click, so
+/// "press, drag, press" is not a double click even at the same pixel. Elapsed time and distance
+/// are compared the way X11 compares them.
 pub(super) fn completes_double_click(
     previous: Option<TitleClick>,
     id: WindowId,
@@ -30,11 +46,9 @@ pub(super) fn completes_double_click(
     y: f64,
 ) -> bool {
     previous.is_some_and(|prev| {
-        let dx = x - prev.pointer.0;
-        let dy = y - prev.pointer.1;
         prev.id == id
             && time_ms.wrapping_sub(prev.time_ms) <= DOUBLE_CLICK_TIMEOUT_MS
-            && dx * dx + dy * dy <= DOUBLE_CLICK_SLOP_PX * DOUBLE_CLICK_SLOP_PX
+            && within_double_click_slop(prev.pointer, (x, y))
     })
 }
 
@@ -131,12 +145,20 @@ impl State {
             }) = self.grab
             {
                 let time_ms = time;
-                let (px, py) = pointer;
                 let location = self.pointer;
-                let (dx, dy) = grab_delta(pointer, (location.x, location.y));
+                let release = (location.x, location.y);
+                let (dx, dy) = grab_delta(pointer, release);
                 let moved = move_activated(dx, dy);
                 let ring_hidden = self.snap_preview.hide();
-                if moved {
+                // A touchpad tap drifts: a release inside the double-click slop is a click, and
+                // a release that completes a double click wins over the 4 px drag activation.
+                // Only a release beyond the slop moves the window.
+                let dragged = !within_double_click_slop(pointer, release);
+                let completes = titlebar
+                    && completes_double_click(
+                        self.last_title_click, id, time_ms, release.0, release.1,
+                    );
+                if dragged && !completes {
                     let candidate = clamp_move_candidate(
                         move_candidate(
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
@@ -161,16 +183,14 @@ impl State {
                     self.refresh_window_outputs();
                     // A real drag never counts as either half of a double click.
                     self.last_title_click = None;
-                } else if titlebar
-                    && completes_double_click(self.last_title_click, id, time_ms, px, py)
-                {
+                } else if completes {
                     self.last_title_click = None;
                     self.toggle_maximize(id);
                 } else if titlebar {
                     self.last_title_click = Some(TitleClick {
                         id,
                         time_ms,
-                        pointer: (px, py),
+                        pointer: release,
                     });
                 } else {
                     self.last_title_click = None;
