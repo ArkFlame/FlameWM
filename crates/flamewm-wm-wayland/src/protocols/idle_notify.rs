@@ -138,9 +138,16 @@ fn pending_idle_delay(state: &State) -> Option<Duration> {
 /// `failed` event per pass). A one-second retry bounds the cost instead.
 const IDLE_RETRY_FLOOR: Duration = Duration::from_secs(1);
 
-/// Raises a due (zero) delay to [`IDLE_RETRY_FLOOR`]. A pending delay and `None` pass unchanged.
+/// Raises a due (zero) delay to [`IDLE_RETRY_FLOOR`]. A pending delay and `None` pass unchanged, so a
+/// short but real deadline still fires on time.
 fn retry_floor(delay: Option<Duration>) -> Option<Duration> {
-    delay.map(|delay| delay.max(IDLE_RETRY_FLOOR))
+    delay.map(|delay| {
+        if delay.is_zero() {
+            IDLE_RETRY_FLOOR
+        } else {
+            delay
+        }
+    })
 }
 
 /// Locks the session once per idle episode, as X11 does. The episode is done only when the session
@@ -245,7 +252,8 @@ mod tests {
         assert_eq!(retry_floor(Some(Duration::ZERO)), Some(IDLE_RETRY_FLOOR));
         assert_eq!(
             retry_floor(Some(Duration::from_millis(300))),
-            Some(IDLE_RETRY_FLOOR)
+            Some(Duration::from_millis(300)),
+            "a short real deadline must fire on time, not be stretched to the floor"
         );
         assert_eq!(
             retry_floor(Some(Duration::from_secs(90))),
