@@ -1025,8 +1025,7 @@ impl State {
         unaccel: Point<f64, Logical>,
         time_usec: u64,
     ) -> bool {
-        // Wrapping milliseconds, as every other Wayland stamp: a saturated time would freeze the shake window.
-        let time = wrapping_msec(Duration::from_micros(time_usec));
+        let time = device_msec(time_usec);
         // Shake-to-locate reads the unaccelerated horizontal delta, as the X11 raw feed does.
         self.shake_motion(unaccel.x.round() as i32, time);
         // A hidden cursor image that arrived since the last turn owns the capture before this report

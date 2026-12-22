@@ -574,12 +574,8 @@ fn synthetic_timestamps_keep_counting_past_the_u32_wrap() {
 
 #[test]
 fn device_report_times_keep_counting_past_the_u32_wrap() {
-    use std::time::Duration;
     // libinput reports microseconds: 1 ms past the wrap, with a sub-millisecond remainder.
     let past_wrap_usec = (u64::from(u32::MAX) + 5) * 1_000 + 999;
-    assert_eq!(wrapping_msec(Duration::from_micros(past_wrap_usec)), 4);
-    assert_ne!(
-        wrapping_msec(Duration::from_micros(past_wrap_usec)),
-        u32::MAX
-    );
+    assert_eq!(device_msec(past_wrap_usec), 4);
+    assert_ne!(device_msec(past_wrap_usec), u32::MAX);
 }

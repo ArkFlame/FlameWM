@@ -93,6 +93,12 @@ fn wrapping_msec(time: std::time::Duration) -> u32 {
     time.as_millis() as u32
 }
 
+/// A libinput device report time (microseconds) as wrapping milliseconds. A saturated stamp would
+/// freeze the shake window and the relative batch age.
+fn device_msec(time_usec: u64) -> u32 {
+    wrapping_msec(std::time::Duration::from_micros(time_usec))
+}
+
 pub(crate) mod activity;
 pub(crate) mod aids;
 mod buttons;
