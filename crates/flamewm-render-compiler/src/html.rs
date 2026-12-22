@@ -52,9 +52,10 @@ pub fn parse_html(input: &str) -> Result<ParsedHtml, String> {
                 .map(|offset| cursor + offset)
                 .unwrap_or(bytes.len());
             let raw = &input[cursor..next];
-            // `decoded` stays alive for the borrow `text` may take from it.
-            let decoded = decode_entities(raw);
-            let text = collapse_whitespace(&decoded);
+            // Collapse source whitespace before decoding, so characters that come from entities
+            // such as `&nbsp;` are kept instead of being collapsed away.
+            let collapsed = collapse_whitespace(raw);
+            let text = decode_entities(&collapsed);
             if !text.is_empty() {
                 let parent = *stack
                     .last()
@@ -330,7 +331,7 @@ fn collapse_whitespace(input: &str) -> Cow<'_, str> {
     let mut result = String::with_capacity(input.len());
     let mut pending_space = false;
     for ch in input.chars() {
-        if ch.is_whitespace() {
+        if ch.is_ascii_whitespace() {
             pending_space = !result.is_empty();
         } else {
             if pending_space {
@@ -345,12 +346,14 @@ fn collapse_whitespace(input: &str) -> Cow<'_, str> {
 }
 
 /// Whether collapsing would change `input`: leading or trailing whitespace, a whitespace run, or any
-/// whitespace character that is not a single space.
+/// whitespace character that is not a single space. Whitespace is HTML's ASCII set, so a literal
+/// no-break space (U+00A0) in the source is content, not collapsible whitespace.
 fn needs_collapsing(input: &str) -> bool {
     let mut previous_space = true;
     for ch in input.chars() {
-        if ch.is_whitespace() {
-            if previous_space {
+        if ch.is_ascii_whitespace() {
+            // A lone tab or newline is not a space, so it must be rewritten too.
+            if previous_space || ch != ' ' {
                 return true;
             }
             previous_space = true;
@@ -377,21 +380,15 @@ fn decode_entities(input: &str) -> Cow<'_, str> {
         };
         let end = start + end_rel;
         let entity = &input[start + 1..end];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                u32::from_str_radix(&entity[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-            }
-            _ if entity.starts_with('#') => {
-                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-            }
-            _ => None,
+        let decoded = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(decimal) = entity.strip_prefix('#') {
+            decimal.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            named_entity(entity)
         };
         if let Some(ch) = decoded {
             output.push(ch);
@@ -404,9 +401,77 @@ fn decode_entities(input: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
+/// The named references the shipped pages and typical UI markup use. Unlisted names stay literal,
+/// as they would for an unknown reference in a browser's HTML parser.
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "ensp" => '\u{2002}',
+        "emsp" => '\u{2003}',
+        "thinsp" => '\u{2009}',
+        "zwnj" => '\u{200c}',
+        "zwj" => '\u{200d}',
+        "copy" => '\u{a9}',
+        "reg" => '\u{ae}',
+        "trade" => '\u{2122}',
+        "deg" => '\u{b0}',
+        "times" => '\u{d7}',
+        "middot" => '\u{b7}',
+        "bull" => '\u{2022}',
+        "ndash" => '\u{2013}',
+        "mdash" => '\u{2014}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201c}',
+        "rdquo" => '\u{201d}',
+        "laquo" => '\u{ab}',
+        "raquo" => '\u{bb}',
+        "hellip" => '\u{2026}',
+        "larr" => '\u{2190}',
+        "uarr" => '\u{2191}',
+        "rarr" => '\u{2192}',
+        "darr" => '\u{2193}',
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_nodes(parsed: &ParsedHtml) -> Vec<&str> {
+        parsed
+            .nodes
+            .iter()
+            .filter(|node| node.kind == HtmlNodeKind::Text)
+            .map(|node| node.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn decodes_named_entities_and_keeps_no_break_spaces() {
+        // Regression: `&nbsp;` indentation in ui/index.html was shown literally, and decoding
+        // before collapsing folded the leading no-break spaces away.
+        let parsed = parse_html("<div>&nbsp;&nbsp;a &mdash; &copy;&bogus;</div>").unwrap();
+        assert_eq!(text_nodes(&parsed), ["\u{a0}\u{a0}a \u{2014} \u{a9}&bogus;"]);
+    }
+
+    #[test]
+    fn whitespace_only_no_break_space_is_content() {
+        let parsed = parse_html("<span>a</span> <span>&nbsp;</span>").unwrap();
+        assert_eq!(text_nodes(&parsed), ["a", "\u{a0}"]);
+    }
+
+    #[test]
+    fn collapses_tabs_and_newlines_in_text() {
+        let parsed = parse_html("<p>one\ttwo\nthree</p>").unwrap();
+        assert_eq!(text_nodes(&parsed), ["one two three"]);
+    }
 
     #[test]
     fn parses_nested_markup_and_stylesheet() {
