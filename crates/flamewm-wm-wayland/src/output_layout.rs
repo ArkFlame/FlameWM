@@ -593,7 +593,10 @@ mod tests {
         assert_eq!(output_scale_percent(&scales, PRIMARY_SCALE_SLOT), 150);
         // Secondary re-added alone takes slot 1 back, so its own key still applies.
         assert_eq!(secondary_scale_slot(&[PRIMARY_SCALE_SLOT]), 1);
-        assert_eq!(output_scale_percent(&scales, secondary_scale_slot(&[0])), 100);
+        assert_eq!(
+            output_scale_percent(&scales, secondary_scale_slot(&[0])),
+            100
+        );
         // Slot 1 held: the next secondary takes the lowest free slot, filling gaps first.
         assert_eq!(secondary_scale_slot(&[0, 1]), 2);
         assert_eq!(secondary_scale_slot(&[0, 2]), 1);
