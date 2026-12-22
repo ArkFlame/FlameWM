@@ -18,7 +18,8 @@ struct FakeEngine {
     reverted: Vec<TransactionId>,
     windows: Vec<WindowSnapshot>,
     workspace_count: Option<usize>,
-    wayland_keys: bool,
+    /// Scale slot per output when the fake acts as the Wayland backend; `None` keys by output name.
+    wayland_slots: Option<BTreeMap<String, usize>>,
 }
 
 impl WindowPort for FakeEngine {
@@ -88,11 +89,12 @@ impl WorkspacePort for FakeEngine {
 }
 
 impl DisplayPort for FakeEngine {
-    fn scale_keys(&self, output: &OutputId, index: usize) -> Vec<String> {
-        if self.wayland_keys {
-            flamewm_api::ports::wayland_scale_keys(index)
-        } else {
-            vec![output.as_str().to_owned()]
+    fn scale_keys(&self, output: &OutputId) -> Vec<String> {
+        match &self.wayland_slots {
+            Some(slots) => flamewm_api::ports::wayland_scale_keys(
+                *slots.get(output.as_str()).expect("slot for output"),
+            ),
+            None => vec![output.as_str().to_owned()],
         }
     }
     fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
@@ -373,7 +375,7 @@ fn wayland_scale_persists_only_the_output_key_through_host_path() {
     second.connector = "DP-B".to_owned();
     second.primary = false;
     display.outputs.push(second);
-    let mut host = host_wayland(&path, display);
+    let mut host = host_wayland(&path, display, &[("default", 0), ("DP-B", 1)]);
     host.start().expect("host starts");
     let generation = display_generation(&mut host);
     let changed = host
@@ -386,6 +388,32 @@ fn wayland_scale_persists_only_the_output_key_through_host_path() {
     assert!(persisted.contains("scale.wayland-1=150\n"), "{persisted}");
     assert!(!persisted.contains("scale.wayland-0="), "{persisted}");
     assert!(!persisted.contains("scale.DP-B="), "{persisted}");
+}
+
+#[test]
+fn wayland_scale_keys_the_primary_by_slot_not_snapshot_position() {
+    // A re-plugged primary can sit after a secondary in the snapshot. Its scale must still persist
+    // under its slot `wayland-0`, never under the secondary's `wayland-1`.
+    let path = fixture_path("wayland-scale-primary-slot");
+    std::fs::write(&path, "").expect("write settings fixture");
+    let mut display = fake_display(100);
+    let mut secondary = display.outputs[0].clone();
+    secondary.id = OutputId::new("DP-B");
+    secondary.connector = "DP-B".to_owned();
+    secondary.primary = false;
+    display.outputs.insert(0, secondary);
+    let mut host = host_wayland(&path, display, &[("default", 0), ("DP-B", 1)]);
+    host.start().expect("host starts");
+    let generation = display_generation(&mut host);
+    let changed = host
+        .set_shell_scale(&OutputId::new("default"), 150, generation)
+        .expect("shell scale applies");
+    let persisted = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(changed);
+    let persisted = persisted.expect("settings file is written");
+    assert!(persisted.contains("scale.wayland-0=150\n"), "{persisted}");
+    assert!(!persisted.contains("scale.wayland-1="), "{persisted}");
 }
 
 #[test]
@@ -441,15 +469,25 @@ fn host_with_display(path: &std::path::Path, display: DisplaySnapshot) -> Platfo
             reverted: Vec::new(),
             windows: Vec::new(),
             workspace_count: None,
-            wayland_keys: false,
+            wayland_slots: None,
         },
         path.to_path_buf(),
     )
 }
 
-fn host_wayland(path: &std::path::Path, display: DisplaySnapshot) -> PlatformHost<FakeEngine> {
+/// A host whose backend keys scales by the given `(output, slot)` pairs, as the Wayland backend does.
+fn host_wayland(
+    path: &std::path::Path,
+    display: DisplaySnapshot,
+    slots: &[(&str, usize)],
+) -> PlatformHost<FakeEngine> {
     let mut host = host_with_display(path, display);
-    host.engine.wayland_keys = true;
+    host.engine.wayland_slots = Some(
+        slots
+            .iter()
+            .map(|(output, slot)| ((*output).to_owned(), *slot))
+            .collect(),
+    );
     host
 }
 

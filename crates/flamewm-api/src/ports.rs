@@ -193,18 +193,21 @@ pub trait DisplayPort {
             "display topology change is not supported by this backend",
         ))
     }
-    /// Settings keys a shell scale change persists under for this backend, given the output's
-    /// index in the snapshot. A backend whose WM reads a fixed key overrides this.
-    fn scale_keys(&self, output: &OutputId, _index: usize) -> Vec<String> {
+    /// Settings keys a shell scale change persists under for this output. The backend owns the
+    /// mapping: a Wayland backend answers with the output's scale slot, never its snapshot
+    /// position, because positions change when outputs are re-plugged. Backends whose WM reads a
+    /// key per output name keep this default.
+    fn scale_keys(&self, output: &OutputId) -> Vec<String> {
         vec![output.as_str().to_owned()]
     }
 }
 
-/// Scale key for a Wayland output: `wayland-{index}`, the output's position in the display snapshot.
-/// `wayland-0` is the first output's key, so a config saved before per-output keys keeps its scale.
+/// Scale key for a Wayland output slot: `wayland-{slot}`. Slot 0 is the primary output, which
+/// keeps its key whichever outputs are connected. `wayland-0` is also the key that configs saved
+/// before per-output keys carry, so their scale survives.
 #[must_use]
-pub fn wayland_scale_keys(index: usize) -> Vec<String> {
-    vec![format!("wayland-{index}")]
+pub fn wayland_scale_keys(slot: usize) -> Vec<String> {
+    vec![format!("wayland-{slot}")]
 }
 
 pub trait ShortcutPort {

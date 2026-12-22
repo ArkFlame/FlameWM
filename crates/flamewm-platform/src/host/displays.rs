@@ -92,17 +92,7 @@ impl<E: EnginePorts> PlatformHost<E> {
             .set_shell_scale(output, percent, expected_generation)?;
         if changed {
             // Persist before the panel resync so a failed write leaves no runtime-only scale behind.
-            let index = self
-                .displays
-                .cached()
-                .and_then(|snapshot| {
-                    snapshot
-                        .outputs
-                        .iter()
-                        .position(|candidate| candidate.id == *output)
-                })
-                .unwrap_or(0);
-            if let Err(error) = self.persist_output_scale(output, index, percent) {
+            if let Err(error) = self.persist_output_scale(output, percent) {
                 if let Some(previous) = previous {
                     let generation = self.cached_generation();
                     if let Err(restore_error) =
@@ -127,13 +117,8 @@ impl<E: EnginePorts> PlatformHost<E> {
 
     /// Writes the scale under the keys the display backend reads (`DisplayPort::scale_keys`). A
     /// failed write restores earlier keys, so the caller can roll back the runtime scale.
-    fn persist_output_scale(
-        &mut self,
-        output: &OutputId,
-        index: usize,
-        percent: u16,
-    ) -> FlameResult<()> {
-        let keys = self.engine.scale_keys(output, index);
+    fn persist_output_scale(&mut self, output: &OutputId, percent: u16) -> FlameResult<()> {
+        let keys = self.engine.scale_keys(output);
         // Keep only the prior values of the affected keys, not a copy of the whole scale table.
         let mut prior = {
             let scales = &self.settings.current().per_output_scale;
