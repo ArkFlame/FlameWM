@@ -356,6 +356,31 @@ fn expand_exec_guards_dash_leading_paths_but_not_uris() {
 }
 
 #[test]
+fn expand_exec_embedded_list_codes_do_not_fail_the_entry() {
+    let none = ApplicationLaunchOptions::default();
+    let one = ApplicationLaunchOptions {
+        extra_args: Vec::new(),
+        uris: vec!["file:///tmp/a".into()],
+    };
+    assert_eq!(
+        expand_exec("sh -c \"xdg-open %U\"", &app_with_icon(""), &none).unwrap(),
+        vec!["sh", "-c", "xdg-open "]
+    );
+    assert_eq!(
+        expand_exec("sh -c \"xdg-open %U\"", &app_with_icon(""), &one).unwrap(),
+        vec!["sh", "-c", "xdg-open file:///tmp/a"]
+    );
+    assert_eq!(
+        expand_exec("app --input=%F", &app_with_icon(""), &none).unwrap(),
+        vec!["app", "--input="]
+    );
+    assert_eq!(
+        expand_exec("app --input=%F", &app_with_icon(""), &one).unwrap(),
+        vec!["app", "--input=/tmp/a"]
+    );
+}
+
+#[test]
 fn expand_exec_keeps_quoted_empty_argument_and_drops_empty_field_codes() {
     let options = ApplicationLaunchOptions::default();
     assert_eq!(

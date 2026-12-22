@@ -109,29 +109,27 @@ pub(super) fn expand_exec_tokens(
                         argv.push(app.icon_name.clone());
                     }
                 }
-                Some(code @ ('f' | 'u')) => {
-                    if let Some(uri) = options.uris.first() {
-                        let value = field_value(code, uri);
-                        // Only a whole-token `%f`/`%u` can start an option; `--x=%f` cannot.
-                        if output.is_empty() && token.as_str() == format!("%{code}") {
-                            output.push_str(&guard_uri_arg(&value));
-                        } else {
-                            output.push_str(&value);
-                        }
-                    }
-                }
-                Some(code @ ('F' | 'U')) => {
-                    if token.as_str() != format!("%{code}") {
-                        return Err(FlameError::invalid(
-                            "list Exec field code must be standalone",
-                        ));
-                    }
+                // A standalone list code takes every URI as its own argument.
+                Some(code @ ('F' | 'U')) if token.as_str() == format!("%{code}") => {
                     argv.extend(
                         options
                             .uris
                             .iter()
                             .map(|uri| guard_uri_arg(&field_value(code, uri)).into_owned()),
                     );
+                }
+                // A list code embedded in a larger token substitutes one value, like `%f`/`%u`,
+                // and expands to nothing when no URI was passed.
+                Some(code @ ('f' | 'u' | 'F' | 'U')) => {
+                    if let Some(uri) = options.uris.first() {
+                        let value = field_value(code, uri);
+                        // Only a whole-token field code can start an option; `--x=%f` cannot.
+                        if output.is_empty() && token.as_str() == format!("%{code}") {
+                            output.push_str(&guard_uri_arg(&value));
+                        } else {
+                            output.push_str(&value);
+                        }
+                    }
                 }
                 // Deprecated by the XDG Desktop Entry spec: must be ignored (removed).
                 Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
