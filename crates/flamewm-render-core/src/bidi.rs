@@ -4,9 +4,10 @@
 //! The glyph path draws one code point after another, left to right. [`visual_order`] returns the
 //! same characters in the order they must be drawn: each run of right-to-left characters is
 //! reversed, and the whole line is reversed when its first letter is right-to-left. Left-to-right
-//! runs, digits included, keep their order inside a right-to-left line. Neutral characters (spaces,
-//! punctuation, combining marks) take the direction of the strong text on both sides, or the
-//! paragraph direction at the edges (UAX #9 N1 and N2).
+//! runs keep their order inside a right-to-left line. Digits keep their order too, and next to
+//! right-to-left letters they count as right-to-left for the neutrals around them (UAX #9 W7, N1).
+//! Neutral characters (spaces, punctuation, combining marks) take the direction of the strong text
+//! on both sides, or the paragraph direction at the edges (UAX #9 N2).
 //!
 //! Not handled here: explicit embedding, override and isolate controls, bracket mirroring, and
 //! Arabic joining into contextual letter forms. Those stay open in issue #377.
@@ -26,19 +27,30 @@ fn in_rtl_block(code: u32) -> bool {
     )
 }
 
-/// Strong direction of `character`: `Some(true)` for right-to-left, `Some(false)` for
-/// left-to-right, `None` for a neutral.
-fn strong_direction(character: char) -> Option<bool> {
+/// Bidi class of one character, reduced to the cases this module resolves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// Right-to-left letter.
+    Rtl,
+    /// Left-to-right letter, or a number that W7 turned left-to-right.
+    Ltr,
+    /// Digit that stays a number: it reads left to right, but counts as right-to-left for neutrals.
+    Number,
+    /// Space, punctuation and marks, resolved from their neighbours.
+    Neutral,
+}
+
+/// Class of `character` before any resolution. Digits, Arabic-Indic ones included, are numbers;
+/// marks and punctuation of right-to-left scripts are neutral.
+fn class_of(character: char) -> Class {
     if character.is_numeric() {
-        // Digits, Arabic-Indic ones included, read left to right even inside right-to-left text.
-        Some(false)
+        Class::Number
+    } else if !character.is_alphabetic() {
+        Class::Neutral
     } else if in_rtl_block(u32::from(character)) {
-        // Letters are right-to-left; marks and punctuation of those scripts are neutral.
-        character.is_alphabetic().then_some(true)
-    } else if character.is_alphabetic() {
-        Some(false)
+        Class::Rtl
     } else {
-        None
+        Class::Ltr
     }
 }
 
@@ -46,61 +58,74 @@ fn strong_direction(character: char) -> Option<bool> {
 /// change, which is every line without right-to-left letters.
 #[must_use]
 pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(|character| in_rtl_block(u32::from(character))) {
+    if text.is_ascii() || !text.chars().any(|character| in_rtl_block(u32::from(character))) {
         return Cow::Borrowed(text);
     }
     let characters: Vec<char> = text.chars().collect();
-    let strong: Vec<Option<bool>> = characters
-        .iter()
-        .map(|&character| strong_direction(character))
-        .collect();
-    if !strong.contains(&Some(true)) {
+    let mut classes: Vec<Class> = characters.iter().map(|&character| class_of(character)).collect();
+    if !classes.contains(&Class::Rtl) {
         return Cow::Borrowed(text);
     }
 
     // Paragraph direction: the first letter decides, as in UAX #9 P2. Digits do not count.
-    let paragraph_rtl = characters
+    let paragraph_rtl = classes
         .iter()
-        .filter(|character| !character.is_numeric())
-        .find_map(|&character| strong_direction(character))
+        .find_map(|class| match class {
+            Class::Rtl => Some(true),
+            Class::Ltr => Some(false),
+            Class::Number | Class::Neutral => None,
+        })
         .unwrap_or(false);
 
-    // A neutral run takes the direction shared by the strong text on both sides, else the
-    // paragraph's direction.
-    let mut resolved: Vec<bool> = strong
-        .iter()
-        .map(|direction| direction.unwrap_or(false))
-        .collect();
-    let mut previous: Option<bool> = None;
+    // W7: a number after left-to-right text, or at the start of a left-to-right paragraph, reads
+    // as left-to-right. Other numbers stay numbers.
+    let mut last_letter = paragraph_rtl;
+    for class in &mut classes {
+        match *class {
+            Class::Rtl => last_letter = true,
+            Class::Ltr => last_letter = false,
+            Class::Number if !last_letter => *class = Class::Ltr,
+            Class::Number | Class::Neutral => {}
+        }
+    }
+
+    // N1 and N2: a run of neutrals takes the direction shared by the strong text on both sides,
+    // numbers counting as right-to-left, else the paragraph direction.
+    let direction_of = |class: Class| match class {
+        Class::Rtl | Class::Number => Some(true),
+        Class::Ltr => Some(false),
+        Class::Neutral => None,
+    };
     let mut index = 0;
-    while index < strong.len() {
-        if let Some(direction) = strong[index] {
-            previous = Some(direction);
+    while index < classes.len() {
+        if classes[index] != Class::Neutral {
             index += 1;
             continue;
         }
         let start = index;
-        while index < strong.len() && strong[index].is_none() {
+        while index < classes.len() && classes[index] == Class::Neutral {
             index += 1;
         }
-        let next = strong.get(index).copied().flatten();
-        let direction = match (previous, next) {
+        let left = start.checked_sub(1).and_then(|previous| direction_of(classes[previous]));
+        let right = classes.get(index).copied().and_then(direction_of);
+        let rtl = match (left, right) {
             (Some(before), Some(after)) if before == after => before,
             _ => paragraph_rtl,
         };
-        resolved[start..index].fill(direction);
+        classes[start..index].fill(if rtl { Class::Rtl } else { Class::Ltr });
     }
 
-    // Embedding levels: right-to-left text is odd. Left-to-right text in a right-to-left paragraph
-    // sits two levels deeper, so it is reversed twice and keeps its order.
+    // Embedding levels (UAX #9 I1 and I2): right-to-left text is odd. Left-to-right text in a
+    // right-to-left paragraph and numbers sit two levels deeper, so they are reversed twice and
+    // keep their order.
     let mut units: Vec<(char, u8)> = characters
         .into_iter()
-        .zip(resolved)
-        .map(|(character, rtl)| {
-            let level = match (rtl, paragraph_rtl) {
-                (true, _) => 1,
-                (false, false) => 0,
-                (false, true) => 2,
+        .zip(classes)
+        .map(|(character, class)| {
+            let level = match (class, paragraph_rtl) {
+                (Class::Rtl, _) => 1,
+                (Class::Number, _) | (Class::Ltr, true) => 2,
+                (Class::Ltr | Class::Neutral, _) => 0,
             };
             (character, level)
         })
@@ -154,6 +179,17 @@ mod tests {
         // The number is first in logical order, so it is drawn at the far right of the line.
         assert_eq!(visual_order("1 עברית"), "תירבע 1");
         assert_eq!(visual_order("אב 12"), "12 בא");
+    }
+
+    #[test]
+    fn numbers_after_right_to_left_text_are_drawn_before_it_in_left_to_right_text() {
+        // The number follows the Hebrew word, so in a left-to-right line it is drawn to its left.
+        assert_eq!(visual_order("abc אב 12"), "abc 12 בא");
+    }
+
+    #[test]
+    fn numbers_after_left_to_right_text_keep_their_place() {
+        assert_eq!(visual_order("abc 12 אב"), "abc 12 בא");
     }
 
     #[test]
