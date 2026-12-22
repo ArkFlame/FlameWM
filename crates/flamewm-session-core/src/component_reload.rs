@@ -266,4 +266,24 @@ mod tests {
         }
         let _ = child.wait();
     }
+
+    #[test]
+    fn readiness_child_entry() {
+        if std::env::var_os("FLAMEWM_TEST_COMPONENT_CHILD").is_some() {
+            report_ready().unwrap();
+        }
+    }
+
+    #[test]
+    fn readiness_accepts_the_launched_child() {
+        let ready = Readiness::new().unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "component_reload::tests::readiness_child_entry"])
+            .env("FLAMEWM_TEST_COMPONENT_CHILD", "1");
+        ready.configure(&mut command);
+        let mut child = command.spawn().unwrap();
+        ready.wait(&child, Duration::from_secs(5)).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 }
