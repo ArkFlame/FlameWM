@@ -12,6 +12,7 @@ use flamewm_api::settings::AppearanceMode;
 
 pub mod appearance;
 mod browser_switch;
+pub mod component_reload;
 pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;

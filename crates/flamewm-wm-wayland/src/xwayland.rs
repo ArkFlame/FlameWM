@@ -1574,8 +1574,22 @@ impl State {
         self.xwm = Some(wm);
         self.display_number = Some(display);
         eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
-        for program in &self.autostart {
-            self.spawn(program, &[]);
+        // A restarted XWayland server must not leave the old component owner
+        // or its socket attached to the previous display.
+        self.component_owner.take();
+        match crate::state::component_reload::ComponentOwner::start(display, &self.autostart) {
+            Ok((owner, other)) => {
+                self.component_owner = Some(owner);
+                for program in other {
+                    self.spawn(&program, &[]);
+                }
+            }
+            Err(error) => {
+                eprintln!("flamewm-wayland: live component control unavailable: {error}");
+                for program in &self.autostart {
+                    self.spawn(program, &[]);
+                }
+            }
         }
     }
 
