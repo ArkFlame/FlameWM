@@ -711,6 +711,37 @@ fn muted_app_is_recorded_without_toast_even_when_critical() {
 }
 
 #[test]
+fn dnd_loop_of_one_sender_does_not_evict_other_history() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    inbox.notify("mail", "hello", 1);
+    inbox.history.set_dnd(true);
+    for _ in 0..300 {
+        inbox.notify("chat", "again", 1);
+    }
+    assert_eq!(inbox.history.len(), 2, "one chat entry beside the mail entry");
+    assert!(
+        inbox
+            .history
+            .entries()
+            .any(|entry| entry.view.app_name == "mail"),
+        "the other application's entry survives the loop"
+    );
+    assert_eq!(inbox.notifications.len(), 1, "only the pre-DND toast is live");
+}
+
+#[test]
+fn muted_loop_repeats_fold_into_one_history_entry() {
+    let mut history = NotificationHistory::new(10);
+    history.set_app_muted("spam", true);
+    let mut inbox = Inbox::new(history);
+    for _ in 0..50 {
+        inbox.notify("spam", "same", 1);
+    }
+    assert_eq!(inbox.history.len(), 1);
+    assert_eq!(inbox.notifications.len(), 0);
+}
+
+#[test]
 fn normal_notification_toasts_and_is_recorded_once() {
     let mut inbox = Inbox::new(NotificationHistory::new(10));
     inbox.notify("mail", "hello", 1);

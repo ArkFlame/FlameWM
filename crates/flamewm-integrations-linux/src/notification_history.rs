@@ -73,6 +73,10 @@ pub struct NotificationHistory {
     needs_compaction: bool,
 }
 
+/// How long after the newest entry an identical notification still counts as a repeat to fold.
+/// A later identical notification is a new event and is recorded.
+pub const REPEAT_WINDOW_MS: u64 = 60_000;
+
 /// Persisted-text budget for retained entries. Oldest entries are evicted to stay under it.
 /// Counting the persisted (capped, escaped) bytes keeps eviction replay on decode faithful.
 pub const MAX_HISTORY_TEXT_BYTES: usize = 256 * 1024;
@@ -137,6 +141,24 @@ impl NotificationHistory {
         } else {
             PopupDecision::Show
         }
+    }
+
+    /// Whether `view` repeats the newest entry within [`REPEAT_WINDOW_MS`]: same application,
+    /// text, urgency, progress and actions. A repeat is not recorded again, so a looping sender
+    /// cannot evict other applications' entries. Icons are not kept in history, so not compared.
+    #[must_use]
+    pub fn is_repeat_of_newest(&self, view: &NotificationView, received_at_ms: u64) -> bool {
+        self.entries.back().is_some_and(|newest| {
+            let stored = &newest.view;
+            received_at_ms.saturating_sub(newest.received_at_ms) < REPEAT_WINDOW_MS
+                && stored.urgency == view.urgency
+                && stored.progress == view.progress
+                && stored.default_action == view.default_action
+                && stored.actions == view.actions
+                && same_stored_text(&stored.app_name, &view.app_name)
+                && same_stored_text(&stored.summary, &view.summary)
+                && same_stored_text(&stored.body, &view.body)
+        })
     }
 
     fn push(&mut self, view: NotificationView, received_at_ms: u64) {
@@ -748,6 +770,15 @@ fn truncate_persisted(value: &mut String) {
     }
 }
 
+/// Compares a stored field with an incoming one, applying the same cap as [`truncate_persisted`].
+fn same_stored_text(stored: &str, incoming: &str) -> bool {
+    let end = incoming
+        .char_indices()
+        .nth(MAX_PERSISTED_TEXT_CHARS)
+        .map_or(incoming.len(), |(end, _)| end);
+    stored == &incoming[..end]
+}
+
 /// Appends `value` escaped and capped into `out`, without an intermediate `String`.
 fn push_escaped(out: &mut String, value: &str, cap: usize) {
     for ch in value.chars().take(cap) {
@@ -839,6 +870,24 @@ mod tests {
             .map(|entry| entry.view.summary.as_str())
             .collect();
         assert_eq!(summaries, ["m4", "m3", "m2"]);
+    }
+
+    #[test]
+    fn repeat_of_newest_is_folded_only_inside_the_window() {
+        let mut history = NotificationHistory::new(10);
+        history.record(view("chat", "again", NotificationUrgency::Normal), 1_000);
+        let same = view("chat", "again", NotificationUrgency::Normal);
+        assert!(history.is_repeat_of_newest(&same, 1_000 + REPEAT_WINDOW_MS - 1));
+        assert!(!history.is_repeat_of_newest(&same, 1_000 + REPEAT_WINDOW_MS));
+        let other_text = view("chat", "other", NotificationUrgency::Normal);
+        assert!(!history.is_repeat_of_newest(&other_text, 1_001));
+        let other_urgency = view("chat", "again", NotificationUrgency::Critical);
+        assert!(!history.is_repeat_of_newest(&other_urgency, 1_001));
+        history.record(view("mail", "x", NotificationUrgency::Normal), 1_002);
+        assert!(
+            !history.is_repeat_of_newest(&same, 1_003),
+            "only the newest entry folds"
+        );
     }
 
     #[test]

@@ -902,9 +902,15 @@ fn notify(
     };
     view.id = id;
     // Transient notifications never enter history; a replacement is not a new history entry, and
-    // neither is an exact repeat folded into a live toast (a loop must not evict real history).
-    if !replacing && coalesce_id.is_none() && !parsed.transient {
-        history.record(view.clone(), epoch_millis());
+    // neither is an exact repeat folded into a live toast or repeating the newest entry, with or
+    // without a popup (a loop must not evict real history).
+    let received_at_ms = epoch_millis();
+    if !replacing
+        && coalesce_id.is_none()
+        && !parsed.transient
+        && !history.is_repeat_of_newest(&view, received_at_ms)
+    {
+        history.record(view.clone(), received_at_ms);
     }
     if decision == PopupDecision::Show {
         let path = parsed
