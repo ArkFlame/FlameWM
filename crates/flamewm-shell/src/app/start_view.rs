@@ -43,18 +43,10 @@ impl SessionRow {
         }
     }
 
-    /// The row named by a session-row action id (`start-session-lock`, and so on), in
-    /// the order the rail projection emits them.
+    /// Resolve the `data-action` emitted by the Start flyout. DOM node IDs such as
+    /// `start-session-lock` identify painted nodes and are not dispatch actions.
     pub(crate) fn for_action(action: &str) -> Option<Self> {
-        Some(match action {
-            "start-session-lock" => Self::Lock,
-            "start-session-logout" => Self::Logout,
-            "start-session-suspend" => Self::Suspend,
-            "start-session-hibernate" => Self::Hibernate,
-            "start-session-reboot" => Self::Reboot,
-            "start-session-shutdown" => Self::Shutdown,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|row| row.action_id() == action)
     }
 
     /// Stable position in the session-row order, for consumers that key on an index.
@@ -69,15 +61,15 @@ impl SessionRow {
         }
     }
 
-    /// The action id this row goes out under (release, and the generic dispatch).
+    /// The same `data-action` used by pointer release and the control dispatcher.
     pub(crate) fn action_id(self) -> &'static str {
         match self {
-            Self::Lock => "start-session-lock",
-            Self::Logout => "start-session-logout",
-            Self::Suspend => "start-session-suspend",
-            Self::Hibernate => "start-session-hibernate",
-            Self::Reboot => "start-session-reboot",
-            Self::Shutdown => "start-session-shutdown",
+            Self::Lock => "session.lock",
+            Self::Logout => "session.logout",
+            Self::Suspend => "session.suspend",
+            Self::Hibernate => "session.hibernate",
+            Self::Reboot => "session.reboot",
+            Self::Shutdown => "session.shutdown",
         }
     }
 }
@@ -1608,6 +1600,42 @@ mod favorite_tests {
 #[cfg(test)]
 mod tests {
     use super::super::tests::production_source;
+
+    #[test]
+    fn session_rows_dispatch_the_same_action_as_their_pointer_buttons() {
+        use super::SessionRow;
+        use crate::{ShellControl, ShellRuntime, ShellSnapshot};
+        use flamewm_api::session::SessionAction;
+
+        let template = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/shell/start-flyout.html"
+        ));
+        for (row, node, action) in [
+            (SessionRow::Lock, "lock", SessionAction::Lock),
+            (SessionRow::Logout, "logout", SessionAction::Logout),
+            (SessionRow::Suspend, "suspend", SessionAction::Suspend),
+            (SessionRow::Hibernate, "hibernate", SessionAction::Hibernate),
+            (SessionRow::Reboot, "reboot", SessionAction::Reboot),
+            (SessionRow::Shutdown, "shutdown", SessionAction::Shutdown),
+        ] {
+            let button = template
+                .split_once(&format!("id=\"start-session-{node}\""))
+                .and_then(|(_, rest)| rest.split_once('>'))
+                .map(|(button, _)| button)
+                .expect("session button exists");
+            let pointer_action = format!("data-action=\"{}\"", row.action_id());
+            assert!(button.contains(&pointer_action), "{node} button action");
+            assert_eq!(SessionRow::for_action(row.action_id()), Some(row));
+            let mut runtime = ShellRuntime::new(ShellSnapshot::default());
+            runtime.dispatch(row.action_id());
+            assert_eq!(
+                runtime.drain_controls().collect::<Vec<_>>(),
+                vec![ShellControl::SessionAction(action)],
+                "{node} keyboard action"
+            );
+        }
+    }
 
     #[test]
     fn category_selection_keeps_the_rail_view() {
