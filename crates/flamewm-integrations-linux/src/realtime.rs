@@ -269,14 +269,24 @@ fn park_pending_reap(child: std::process::Child) {
     let mut pending = PENDING_REAP
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    park_into(&mut pending, child, |mut oldest| {
+        // A waiter thread reaps the evicted child so it never lingers as a zombie. `Builder::spawn`
+        // reports thread exhaustion as `Err`; `thread::spawn` would panic here, under the lock.
+        let _ = std::thread::Builder::new()
+            .name("flamewm-reap-overflow".into())
+            .spawn(move || {
+                let _ = oldest.wait();
+            });
+    });
+}
+
+/// Keeps `pending` within `PENDING_REAP_LIMIT`, handing each evicted item to `hand_off`. If
+/// `hand_off` cannot start a waiter, it drops the item unreaped instead of panicking the caller.
+fn park_into<T>(pending: &mut Vec<T>, item: T, mut hand_off: impl FnMut(T)) {
     while pending.len() >= PENDING_REAP_LIMIT {
-        // Over the cap: a thread waits on the oldest so it never lingers as a zombie.
-        let mut oldest = pending.remove(0);
-        std::thread::spawn(move || {
-            let _ = oldest.wait();
-        });
+        hand_off(pending.remove(0));
     }
-    pending.push(child);
+    pending.push(item);
 }
 
 /// Spawns a user-facing program whose `Child` the caller discards, reaping it when it exits.
@@ -461,5 +471,29 @@ mod tests {
     fn nice_field_parses_past_a_tricky_command_name() {
         let stat = "123 (my (odd) name) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 7 -10 1 0 0";
         assert_eq!(nice_from_stat(stat), Some(-10));
+    }
+
+    /// Past the cap, the oldest parked child is handed off first and the queue stays bounded.
+    #[test]
+    fn park_into_hands_off_the_oldest_past_the_cap() {
+        let mut pending = Vec::new();
+        let mut handed = Vec::new();
+        for item in 0..PENDING_REAP_LIMIT + 3 {
+            park_into(&mut pending, item, |oldest| handed.push(oldest));
+        }
+        assert_eq!(pending.len(), PENDING_REAP_LIMIT);
+        assert_eq!(pending.first(), Some(&3));
+        assert_eq!(handed, [0, 1, 2]);
+    }
+
+    /// A hand-off that drops its item (no waiter could start) keeps the queue bounded, no panic.
+    #[test]
+    fn park_into_drops_items_when_no_waiter_can_start() {
+        let mut pending = Vec::new();
+        for item in 0..PENDING_REAP_LIMIT * 2 {
+            park_into(&mut pending, item, drop);
+        }
+        assert_eq!(pending.len(), PENDING_REAP_LIMIT);
+        assert_eq!(pending.last(), Some(&(PENDING_REAP_LIMIT * 2 - 1)));
     }
 }
