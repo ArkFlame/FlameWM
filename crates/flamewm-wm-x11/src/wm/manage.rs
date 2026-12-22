@@ -446,6 +446,8 @@ impl<C: Connection> Wm<'_, C> {
         let (wm_instance, wm_class) = self.wm_identity(window);
         let (icon, icon_fallback) = self.read_native_frame_icon(window);
         let transient_for = self.read_transient_for(window)?;
+        // Read before any frame resource exists: a failed read must not leave one registered.
+        let sticky = self.initial_state_sticky(window)?;
         // Focus-on-map hints: `_NET_WM_USER_TIME` veto and the startup-notification launch time.
         // Both reads are sent before either reply is awaited. Each keeps the semantics of its
         // helper (`read_first_cardinal`, `read_startup_id`): a failed request reads as absent, and
@@ -797,7 +799,6 @@ impl<C: Connection> Wm<'_, C> {
 
         // Insert FrameResources + ManagedClient.
         let _ = self.registry.register(resources);
-        let sticky = self.initial_state_sticky(window)?;
         let title_width = flamewm_render_x11::external_text_measure(&title, 12.0)
             .0
             .round() as i32;

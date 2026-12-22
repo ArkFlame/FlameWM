@@ -14,17 +14,6 @@ fn net_wm_desktop_value(sticky: bool, workspace: usize) -> u32 {
     }
 }
 
-#[cfg(test)]
-mod sticky_tests {
-    use super::*;
-
-    #[test]
-    fn sticky_client_publishes_all_desktops() {
-        assert_eq!(net_wm_desktop_value(true, 2), NET_WM_DESKTOP_ALL);
-        assert_eq!(net_wm_desktop_value(false, 2), 2);
-    }
-}
-
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn switch_workspace(&mut self, target: usize) -> Result<(), ReplyError> {
         if target >= self.workspace_count || target == self.current_workspace {
@@ -424,11 +413,27 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         state.sticky = sticky;
+        if !sticky {
+            // Like xfwm4's clientUnstick, a window that stops being sticky stays on the desktop
+            // the user is looking at; its old desktop would hide it at once.
+            state.workspace = self.current_workspace;
+        }
         let workspace = state.workspace;
         self.set_client_workspace(client, workspace)?;
         self.sync_client_visibility(client)?;
         self.publish_window_state(client)?;
         self.mark_windows();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sticky_tests {
+    use super::*;
+
+    #[test]
+    fn sticky_client_publishes_all_desktops() {
+        assert_eq!(net_wm_desktop_value(true, 2), NET_WM_DESKTOP_ALL);
+        assert_eq!(net_wm_desktop_value(false, 2), 2);
     }
 }
