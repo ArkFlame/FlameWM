@@ -1048,10 +1048,10 @@ mod tests {
         let line = &layout.lines[0];
         assert_eq!(&*line.text, text.as_str());
         assert!(
-            (line.width - fake(&line.text, 13.0, 400)).abs() < 0.5,
+            (line.width - fake(&line.text, None, 13.0, 400)).abs() < 0.5,
             "line width {} vs whole-line measure {}",
             line.width,
-            fake(&line.text, 13.0, 400)
+            fake(&line.text, None, 13.0, 400)
         );
     }
 
