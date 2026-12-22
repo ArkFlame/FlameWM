@@ -277,6 +277,23 @@ fn lane(start: i32, len: i32, margin: i32, gutter: i32, count: i32, index: i32) 
     start + margin + (index * total + count / 2) / count
 }
 
+/// Index of the lane whose start edge (see [`lane`]) is nearest to `point`. The nominal pitch
+/// only seeds the estimate: lane edges are rounded, so a pitch-based rounding drifts off the drawn
+/// cells on wide grids and can pick the neighbouring lane.
+fn nearest_lane(point: i32, start: i32, len: i32, margin: i32, gutter: i32, count: i32) -> i32 {
+    let total = i64::from((len - 2 * margin + gutter).max(1));
+    let count = count.max(1);
+    let offset = i64::from(point - start - margin);
+    let estimate = (offset * i64::from(count) / total) as i32;
+    (estimate - 1..=estimate + 1)
+        .map(|index| index.clamp(0, count - 1))
+        .min_by_key(|&index| {
+            let edge = lane(start, len, margin, gutter, count, index);
+            ((edge - point).abs(), index)
+        })
+        .unwrap_or(0)
+}
+
 /// Round-trip of a value between two axis ranges, clamped to the new range.
 fn rescale_axis(value: i32, old_range: i32, new_range: i32) -> i32 {
     let new_range = new_range.max(0);
@@ -386,17 +403,30 @@ impl GridMetrics {
             .unwrap_or(Span::SINGLE)
     }
 
-    /// Cell whose top-left is nearest to `point` (not checked for collisions).
+    /// Cell whose top-left is nearest to `point` (not checked for collisions). Uses the same lane
+    /// edges as [`GridMetrics::rect_of`], so the snapped cell is the one drawn nearest the point.
     #[must_use]
     pub fn snap(self, point: Point, span: Span) -> Placement {
-        let col = ((point.x - (self.work.x + self.margin)) + self.pitch_x / 2)
-            .div_euclid(self.pitch_x.max(1))
-            .min(self.cols - span.w)
-            .max(0);
-        let row = ((point.y - (self.work.y + self.margin)) + self.pitch_y / 2)
-            .div_euclid(self.pitch_y.max(1))
-            .min(self.rows - span.h)
-            .max(0);
+        let col = nearest_lane(
+            point.x,
+            self.work.x,
+            self.work.width,
+            self.margin,
+            self.gutter,
+            self.cols,
+        )
+        .min(self.cols - span.w)
+        .max(0);
+        let row = nearest_lane(
+            point.y,
+            self.work.y,
+            self.work.height,
+            self.margin,
+            self.gutter,
+            self.rows,
+        )
+        .min(self.rows - span.h)
+        .max(0);
         Placement::left(col, row, span)
     }
 
@@ -645,6 +675,27 @@ mod tests {
         assert_eq!((metrics.gutter, metrics.margin), (12, 24));
         assert_eq!((metrics.cols, metrics.rows), (11, 6));
         assert_fills(metrics);
+    }
+
+    #[test]
+    fn snap_picks_the_drawn_cell_nearest_the_point() {
+        // 17 lanes of 111.5 px: the pitch-only estimate put x = 1740 in column 16, whose drawn
+        // left edge (1800) is farther away than column 15's (1689).
+        let metrics = GridMetrics::for_work_area(work(1920, 1044), 100);
+        assert_eq!(metrics.snap(Point::new(1740, 16), Span::SINGLE).col, 15);
+        for x in 0..1920 {
+            let nearest = (0..metrics.cols)
+                .min_by_key(|&col| {
+                    let left = metrics.rect_of(Placement::left(col, 0, Span::SINGLE)).x;
+                    ((left - x).abs(), col)
+                })
+                .expect("a column");
+            assert_eq!(
+                metrics.snap(Point::new(x, 16), Span::SINGLE).col,
+                nearest,
+                "x = {x}"
+            );
+        }
     }
 
     #[test]
