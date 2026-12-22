@@ -41,6 +41,10 @@ impl Drop for SurfaceController {
             // damage objects are freed on this display before it closes.
             unsafe { scene.release(self.display) };
         }
+        for popup in self.popup_live.values_mut() {
+            // SAFETY: the display has been checked above and is still owned here.
+            unsafe { popup.scene.release(self.display) };
+        }
         let mut deferred_native = std::mem::take(&mut self.deferred_native_libraries);
         for instance in self.surfaces.values_mut() {
             // SAFETY: the display owner has verified a live connection, and

@@ -25,6 +25,9 @@ impl SurfaceController {
                 XNextEvent(self.display, event.as_mut_ptr());
             }
             let mut event = unsafe { event.assume_init() };
+            if self.note_popup_live_event(&event) {
+                continue;
+            }
             let root = unsafe { XRootWindow(self.display, self.screen) };
             if unsafe { event.type_ } == GENERIC_EVENT
                 && Some(unsafe { generic_cookie(&event) }.extension)
@@ -107,6 +110,7 @@ impl SurfaceController {
                 self.destroy_surface(id)?;
             }
         }
+        self.refresh_due_popups(Instant::now())?;
         Ok(handled)
     }
 

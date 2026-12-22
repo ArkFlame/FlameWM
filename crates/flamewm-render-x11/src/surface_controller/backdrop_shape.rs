@@ -104,6 +104,9 @@ impl SurfaceController {
         percents: Option<(u8, u8)>,
     ) -> Result<(), String> {
         self.instance_mut(id)?.popup_backdrop = percents;
+        if percents.is_none_or(|(opacity, _)| opacity >= 100) {
+            self.release_popup_live(id);
+        }
         Ok(())
     }
 
@@ -221,13 +224,13 @@ impl SurfaceController {
         opacity: u8,
         blur: u8,
     ) -> Option<Vec<u32>> {
-        let mut live = self.live_backdrop(id, rect, blur).ok().flatten();
+        let mut live = self.popup_live_backdrop(id, rect, blur).ok().flatten();
         if matches!(live, Some(LiveSurfaceFrame::Unchanged)) {
             // `Unchanged` means "the surface keeps its snapshot", and this popup has none yet. Taking
             // the desktop layer here would paint the wallpaper over the windows beneath it, so
             // compose again from scratch and use the window-inclusive pixels.
-            self.forget_live_composition();
-            live = self.live_backdrop(id, rect, blur).ok().flatten();
+            self.forget_popup_composition(id);
+            live = self.popup_live_backdrop(id, rect, blur).ok().flatten();
         }
         if matches!(live, Some(LiveSurfaceFrame::Unchanged)) {
             return None;
@@ -255,11 +258,13 @@ impl SurfaceController {
     /// fallback.
     pub(super) fn install_popup_backdrop(&mut self, id: SurfaceId) -> Result<(), String> {
         let Some((opacity, blur)) = self.instance_mut(id)?.popup_backdrop else {
+            self.release_popup_live(id);
             return Ok(());
         };
         let rect = self.surface_device_rect(id)?;
         let (width, height) = (rect.width as u32, rect.height as u32);
         if self.instance_mut(id)?.app.compositor_backdrop && opacity < 100 {
+            self.release_popup_live(id);
             // The compositor owns the scene behind the popup and composites its translucent pixels
             // over the real windows. A snapshot baked here can only hold the wallpaper (the server
             // root has no windows), which is what showed through the rounded corners. Publish the
@@ -336,6 +341,7 @@ impl SurfaceController {
                     }
                     instance.app.clear_surface_backdrop();
                     self.forget_live_composition();
+                    self.forget_popup_composition(id);
                 }
             }
         }

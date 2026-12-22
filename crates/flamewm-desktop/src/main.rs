@@ -672,6 +672,11 @@ pub fn main() -> Result<(), String> {
                     eprintln!("desktop: widget suspend failed (continuing): {error}");
                 }
                 // Menu-popup actions arrive from their own connection; run them like window events.
+                if let Some(popup) = state.menu_popup.as_mut()
+                    && let Err(error) = popup.pump_if_live_due()
+                {
+                    eprintln!("desktop: live menu refresh failed (continuing): {error}");
+                }
                 let popup_actions = state
                     .menu_popup
                     .as_mut()
@@ -1313,6 +1318,10 @@ fn register_menu_popup_wake(
     reactor: &mut Reactor,
     state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
 ) {
+    let live_wake = reactor.owned_wake_deadline();
+    if let Some(popup) = state_cell.borrow_mut().menu_popup.as_mut() {
+        popup.attach_live_wake(live_wake);
+    }
     let Some(fd) = state_cell
         .borrow()
         .menu_popup
