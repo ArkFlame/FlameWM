@@ -42,7 +42,7 @@ class Pass33MergeContract(unittest.TestCase):
         self.assertNotIn("password_store_migrate", compatible)
 
     def test_agent04_topology_and_spatial_ui_preserved(self):
-        runtime = read("crates/flamewm-wm-x11/src/runtime.rs")
+        runtime = read_dir("crates/flamewm-wm-x11/src/runtime")
         service = read("crates/flamewm-platform/src/services/panels.rs")
         layout = read("crates/flamewm-settings/src/display_layout.rs")
         self.assertIn("host.cached_display_snapshot()", runtime)
