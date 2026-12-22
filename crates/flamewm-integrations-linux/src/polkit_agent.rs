@@ -1154,7 +1154,11 @@ mod tests {
     fn prompt_expires_exactly_at_its_deadline_without_bus_traffic() {
         let mut sessions = AgentSessions::default();
         let mut prompt = MockPrompt::default();
-        assert_eq!(sessions.next_deadline(), None, "nothing pending, nothing to wake for");
+        assert_eq!(
+            sessions.next_deadline(),
+            None,
+            "nothing pending, nothing to wake for"
+        );
         sessions
             .begin(
                 &mut prompt,
@@ -1162,7 +1166,9 @@ mod tests {
                 replies("k"),
             )
             .expect("begin");
-        let deadline = sessions.next_deadline().expect("pending prompt has a deadline");
+        let deadline = sessions
+            .next_deadline()
+            .expect("pending prompt has a deadline");
         let just_before = deadline - Duration::from_nanos(1);
         assert_eq!(sessions.expire(&mut prompt, just_before, PROMPT_TIMEOUT), 0);
         assert_eq!(sessions.expire(&mut prompt, deadline, PROMPT_TIMEOUT), 1);
