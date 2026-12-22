@@ -252,7 +252,7 @@ impl X11App {
             return;
         };
         let backdrop_radius = backdrop_corner_radius_px(document, self.width, self.height);
-        let spans = self.base_shape_spans(&cached.commands, 1.0, backdrop_radius);
+        let spans = self.base_shape_spans(&cached.commands, document.ui_scale(), backdrop_radius);
         // The clipped mask replaces the base mask, so the next base refresh must re-apply it.
         self.shape_applied.set(None);
         if let Err(error) = unsafe { bridge.apply_clipped_mask(self.window, spans.as_ref(), clip) }

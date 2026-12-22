@@ -1014,6 +1014,27 @@ mod tests {
     }
 
     #[test]
+    fn popup_coverage_and_slide_follow_device_scale_without_backdrop() {
+        let commands = [PaintCommand::FillRect {
+            rect: Rect::new(0.0, 0.0, 8.0, 4.0),
+            color: Color::WHITE,
+            radius: 0.0,
+        }];
+        for (scale, width, height) in [(1.25, 10, 5), (1.5, 12, 6), (2.0, 16, 8)] {
+            let spans = popup_mask_spans(&commands, width, height, scale, None);
+            assert_eq!(spans.len(), height as usize);
+            assert!(
+                spans
+                    .iter()
+                    .all(|&(_, start, end)| start == 0 && end == width)
+            );
+            let slide = clip_spans(&spans, (0, 0, width, 2));
+            assert_eq!(slide.len(), 2);
+            assert!(slide.iter().all(|&(_, start, end)| start == 0 && end == width));
+        }
+    }
+
+    #[test]
     fn slide_mask_radius_zero_stays_rectangular() {
         let clip = (0, 0, 40, 10);
         let slide = clip_spans(&popup_mask_spans(&[], 40, 20, 1.0, Some(0)), clip);

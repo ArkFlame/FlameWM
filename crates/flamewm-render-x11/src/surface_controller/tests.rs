@@ -1056,11 +1056,19 @@ mod slide_exit_shape_regression {
     fn clipped_and_full_shapes_share_mask_owner() {
         let render = include_str!("../app/render/shape.rs");
         assert!(render.contains(
-            "let spans = self.base_shape_spans(&cached.commands, 1.0, backdrop_radius);"
+            "let spans = self.base_shape_spans(&cached.commands, document.ui_scale(), backdrop_radius);"
         ));
         assert!(
             render.contains("let spans = self.base_shape_spans(commands, scale, backdrop_radius);")
         );
+        let window = include_str!("../app/events/window.rs");
+        let refresh = window
+            .split_once("pub(crate) unsafe fn refresh_shape_mask(")
+            .unwrap()
+            .1;
+        let refresh = refresh.split_once("/// Makes the backbuffer").unwrap().0;
+        assert!(refresh.contains("document.ui_scale()"));
+        assert!(!refresh.contains("&cached.commands, 1.0"));
     }
 
     #[test]

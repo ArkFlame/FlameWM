@@ -198,7 +198,11 @@ impl X11App {
         let backdrop_radius =
             super::render::backdrop_corner_radius_px(document, self.width, self.height);
         unsafe {
-            self.refresh_shape_mask_from_coverage_scaled(&cached.commands, 1.0, backdrop_radius)
+            self.refresh_shape_mask_from_coverage_scaled(
+                &cached.commands,
+                document.ui_scale(),
+                backdrop_radius,
+            )
         };
     }
 
