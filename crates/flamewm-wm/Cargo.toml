@@ -9,7 +9,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-flamewm-applications = { path = "../flamewm-applications" }
 flamewm-wm-x11 = { path = "../flamewm-wm-x11" }
 flamewm-api = { path = "../flamewm-api" }
 flamewm-platform = { path = "../flamewm-platform" }

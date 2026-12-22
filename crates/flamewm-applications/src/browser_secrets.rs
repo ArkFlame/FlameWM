@@ -187,11 +187,8 @@ pub(super) fn browser_launch_command(
     // browser. Its desktop ID still identifies the launch as Chromium.
     let chromium_entry =
         app_id.is_some_and(|id| flamewm_session_core::CHROMIUM_DESKTOP_IDS.contains(&id.as_str()));
-    let explicit_desktop = args.iter().any(|arg| {
-        arg.starts_with("XDG_CURRENT_DESKTOP=")
-            || arg.starts_with("XDG_SESSION_DESKTOP=")
-            || arg.starts_with("KDE_SESSION_VERSION=")
-    });
+    let explicit_desktop =
+        flamewm_session_core::explicit_desktop_identity(args.iter().map(String::as_str));
     use flamewm_session_core::BrowserPasswordStore as Store;
     if explicit_desktop && explicit_password_store(args) == Store::Unspecified {
         return Ok(Command::new(program));
@@ -246,5 +243,34 @@ mod tests {
             check_kwallet_with("unknown", |_| panic!("unknown backend probed")).unwrap_err();
         assert!(error.to_string().contains("FLAMEWM_BRAVE_PASSWORD_STORE"));
         assert!(check_kwallet_with("auto", |_| panic!("automatic backend probed")).is_err());
+    }
+
+    #[test]
+    fn launch_routing_guards_ambiguous_and_ignores_trailing_environment_words() {
+        let brave = |extra: &[&str]| -> Vec<String> {
+            std::iter::once("brave-browser")
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect()
+        };
+        // An ambiguous switch reaches the guard as `unknown`; the guard refuses without probing.
+        let command =
+            browser_launch_command("brave-browser", &brave(&["--password-store=kwallet"]), None)
+                .unwrap();
+        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        assert!(command.get_args().any(|arg| arg == "unknown"));
+        // A URI or argument that looks like a desktop identity is not environment.
+        let command = browser_launch_command(
+            "brave-browser",
+            &brave(&["XDG_CURRENT_DESKTOP=KDE"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        // An explicit non-KWallet choice keeps its direct launch.
+        let command =
+            browser_launch_command("brave-browser", &brave(&["--password-store=none"]), None)
+                .unwrap();
+        assert_eq!(command.get_program(), "brave-browser");
     }
 }

@@ -28,6 +28,10 @@ only if that is the profile's existing backend, or use the browser's original
 `--password-store` flag in its desktop entry. Generic, malformed, or repeated
 password-store flags leave the generation ambiguous. The guard refuses the
 launch until the entry specifies a single `kwallet5` or `kwallet6` flag.
+Upgrade note: entries using the generic `--password-store=kwallet` or the
+separate `--password-store kwallet5` form used to launch and are now refused.
+Rewrite them as `--password-store=kwallet5` or `--password-store=kwallet6`.
+Explicit `basic`, `gnome`, `gnome-libsecret`, and `none` still launch directly.
 A wallet can become unavailable after the check,
 and the browser may be denied access during startup. The browser controls its
 own fallback behavior.

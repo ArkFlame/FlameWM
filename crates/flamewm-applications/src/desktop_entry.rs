@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_session_core::unescape_string_value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -753,34 +754,6 @@ pub(super) fn parse_parsed_desktop_entry(
         entry,
         try_exec_probe: Mutex::new(None),
     }))
-}
-
-/// Decodes the Desktop Entry string escapes (`\s \n \t \r \\`). Unknown escapes keep the backslash.
-fn unescape_string_value(raw: &str) -> String {
-    if !raw.contains('\\') {
-        return raw.to_owned();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('s') => out.push(' '),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 fn build_desktop_entry(

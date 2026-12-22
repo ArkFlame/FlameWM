@@ -174,37 +174,43 @@ fn main() {
     }
     // The Wayland wrapper uses the same compatibility and PAM code as X11.
     // These modes never start a session or initialize the session log.
-    if let Some(mode) = argv.first().and_then(|arg| arg.to_str()) {
-        if matches!(mode, "--prepare-wayland-compat" | "--finish-kwallet-login") {
-            let environment: BTreeMap<String, String> = env::vars_os()
-                .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-                .collect();
-            if mode == "--finish-kwallet-login" {
-                session_app_compat::finalize_pam_kwallet_login(&environment);
-                return;
-            }
-            let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
-                std::process::exit(EXIT_CONFIG);
-            };
-            let mut plan = [ProcessPlan {
-                role: SessionRole::Shell,
-                program: PathBuf::new(),
-                arguments: Vec::new(),
-                environment,
-                required: false,
-            }];
-            if let Err(error) = session_app_compat::configure(&home, &mut plan) {
-                eprintln!("flamewm-session: Wayland compatibility unavailable: {error}");
-                std::process::exit(EXIT_CONFIG);
-            }
-            for key in ["XDG_CONFIG_DIRS", "XDG_DATA_DIRS"] {
-                let Some(value) = plan[0].environment.get(key).filter(|value| !value.contains(['\n', '\r'])) else {
-                    std::process::exit(EXIT_CONFIG);
-                };
-                println!("{value}");
-            }
+    if let Some(mode @ ("--prepare-wayland-compat" | "--finish-kwallet-login")) =
+        argv.first().and_then(|arg| arg.to_str())
+    {
+        let environment: BTreeMap<String, String> = env::vars_os()
+            .filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            })
+            .collect();
+        if mode == "--finish-kwallet-login" {
+            session_app_compat::finalize_pam_kwallet_login(&environment);
             return;
         }
+        let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+            std::process::exit(EXIT_CONFIG);
+        };
+        let mut plan = [ProcessPlan {
+            role: SessionRole::Shell,
+            program: PathBuf::new(),
+            arguments: Vec::new(),
+            environment,
+            required: false,
+        }];
+        if let Err(error) = session_app_compat::configure(&home, &mut plan) {
+            eprintln!("flamewm-session: Wayland compatibility unavailable: {error}");
+            std::process::exit(EXIT_CONFIG);
+        }
+        for key in ["XDG_CONFIG_DIRS", "XDG_DATA_DIRS"] {
+            let Some(value) = plan[0]
+                .environment
+                .get(key)
+                .filter(|value| !value.contains(['\n', '\r']))
+            else {
+                std::process::exit(EXIT_CONFIG);
+            };
+            println!("{value}");
+        }
+        return;
     }
     let fallback = fallback_log_path(getuid().as_raw());
     let home = env::var_os("HOME").map(PathBuf::from);

@@ -1303,7 +1303,6 @@ name = "flamewm-wm"
 version = "0.2.58"
 dependencies = [
  "flamewm-api",
- "flamewm-applications",
  "flamewm-control-core",
  "flamewm-control-dbus",
  "flamewm-dbus-reactor",

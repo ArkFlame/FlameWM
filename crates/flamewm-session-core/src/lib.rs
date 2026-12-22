@@ -15,12 +15,14 @@ mod browser_switch;
 pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;
-pub use browser_switch::{BrowserPasswordStore, browser_password_store};
+mod exec_line;
 pub use appearance::{
     AppearancePlan, AppearanceProbe, Toolkit, ToolkitStatus, gtk3_theme_name,
     kde_platform_theme_installed, materialize_owned_files, owned_appearance_root, plan_appearance,
     resolve_startup_appearance,
 };
+pub use browser_switch::{BrowserPasswordStore, browser_password_store, explicit_desktop_identity};
+pub use exec_line::{tokenize_exec, unescape_string_value};
 
 /// Default cursor: the bundled Breeze theme (LGPL-3.0, `assets/cursors`).
 /// Also the final fallback, and the id used for explicit saved selections from earlier builds.
