@@ -67,7 +67,7 @@ pkgbase = flamewm-git
 	optdepends = curl: weather data fetch in the desktop shell
 	optdepends = polkit-gnome: authentication agent for privileged actions
 	optdepends = polkit-kde-agent: authentication agent for privileged actions
-	optdepends = xdg-desktop-portal-kde: preferred OpenURI and FileChooser portal backend
+	optdepends = xdg-desktop-portal-kde: preferred AppChooser and FileChooser portal backend
 	optdepends = libxkbcommon-x11: nested --backend=nested compositor inside an X11 session
 	optdepends = ttf-ibm-plex: default interface font (falls back to Noto Sans or DejaVu Sans)
 	optdepends = kwallet6: existing KDE wallet and Secret Service for browsers, git, NetworkManager
