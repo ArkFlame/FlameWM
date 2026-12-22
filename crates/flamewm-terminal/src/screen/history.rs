@@ -42,8 +42,9 @@ fn packed_cost(text_len: usize, runs: usize) -> usize {
 /// this many of each kind.
 const FREE_LIMIT: usize = 64;
 
-/// A pooled buffer is reused only when its capacity covers the request without more than double it, so a reused
-/// line charges close to its exact cost and a tiny request never keeps a huge buffer alive.
+/// A pooled buffer is reused only when its capacity covers the request without more than double it, so a tiny
+/// request never keeps a huge buffer alive. A reused buffer is then trimmed to the request, so the bytes it holds
+/// are the bytes the ledger charges.
 fn fits(capacity: usize, need: usize) -> bool {
     capacity >= need && capacity <= need.saturating_mul(2).max(16)
 }
@@ -88,6 +89,7 @@ impl FreeList {
         match self.texts.pop() {
             Some(mut text) if fits(text.capacity(), need) => {
                 text.clear();
+                text.shrink_to(need);
                 text
             }
             _ => String::with_capacity(need),
@@ -99,6 +101,7 @@ impl FreeList {
         match self.runs.pop() {
             Some(mut runs) if fits(runs.capacity(), need) => {
                 runs.clear();
+                runs.shrink_to(need);
                 runs
             }
             _ => Vec::with_capacity(need),
@@ -110,6 +113,7 @@ impl FreeList {
         match self.cells.pop() {
             Some(mut cells) if fits(cells.capacity(), need) => {
                 cells.clear();
+                cells.shrink_to(need);
                 cells
             }
             _ => Vec::with_capacity(need),
@@ -370,6 +374,31 @@ mod tests {
         }
         assert_eq!(*reused.cells(), second);
         assert!(free.texts.is_empty(), "the pooled buffer was taken");
+    }
+
+    #[test]
+    fn a_reused_buffer_is_trimmed_to_the_line_it_holds() {
+        // A pooled buffer may be up to double the request. Reusing it must not keep the spare capacity alive, or
+        // the ledger (which charges the length) undercounts the RAM the scrollback really holds.
+        let mut free = FreeList::default();
+        let long: Line = "abcdefghij"
+            .chars()
+            .map(|c| cell(c, Color::Default, 0))
+            .collect();
+        let short: Line = "abcdef"
+            .chars()
+            .map(|c| cell(c, Color::Default, 0))
+            .collect();
+        let evicted = History::pack_in(&long, &mut free);
+        free.reclaim(evicted);
+        let reused = History::pack_in(&short, &mut free);
+        match &reused {
+            History::Uniform { text, .. } => {
+                assert_eq!(text.capacity(), text.len(), "no spare capacity is kept");
+            }
+            other => panic!("expected uniform, got {other:?}"),
+        }
+        assert_eq!(*reused.cells(), short);
     }
 
     #[test]
