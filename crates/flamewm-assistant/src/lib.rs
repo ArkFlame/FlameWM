@@ -255,8 +255,8 @@ impl Assistant {
         thread::spawn(move || turn_job(&bus, &selected, &key, &turns, &cancel));
     }
 
-    /// The newest stored messages as chat turns, oldest first. The server keeps no session, so every
-    /// request carries this window. It comes from the store, not the viewport: a scrolled-up
+    /// The newest stored messages as chat turns, oldest first. The server keeps no session, so
+    /// every request carries this window. It comes from the store, not the viewport: a scrolled-up
     /// window would drop the message just sent and cut the window short. If the store cannot be
     /// read, the request still carries the message just sent.
     fn recent_turns(&mut self, just_sent: &str) -> Vec<Turn> {
