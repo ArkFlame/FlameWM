@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 pub const WINDOW: Duration = Duration::from_secs(60);
 
-/// One slow-path recheck per this many emits from a thread bounds how long an expired
-/// cooldown can stay hidden by the fast path.
+/// One slow-path recheck per this many fast-path repeats of a key on a thread bounds how long
+/// an expired cooldown can stay hidden by the fast path. Counted per key, so a key is rechecked
+/// even when the thread alternates between keys.
 const REFRESH_EMITS: u64 = 64;
 
 struct Slot {
@@ -37,12 +38,13 @@ static PRINT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 struct Cached {
     epoch: u64,
+    /// Fast-path repeats of this key since its last slow path on this thread.
+    fast_hits: Cell<u64>,
     suppressed: Arc<AtomicU64>,
 }
 
 thread_local! {
     static QUIET: RefCell<HashMap<&'static str, Cached>> = RefCell::new(HashMap::new());
-    static LOCAL_EMITS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Returns the key's shared suppressed counter (cached by the caller) and `Some(n)` when this
@@ -79,13 +81,19 @@ fn admit(key: &'static str, now: Instant) -> (Arc<AtomicU64>, Option<u64>) {
 }
 
 /// Fast-path wrapper. `now` is called only on a slow path, so a suppressed repeat does no
-/// lock and no clock work. `force_slow` is used by the periodic cooldown recheck.
-fn admit_cached(key: &'static str, force_slow: bool, now: impl FnOnce() -> Instant) -> Option<u64> {
+/// lock and no clock work. Every `REFRESH_EMITS`-th repeat of a key takes the slow path.
+fn admit_cached(key: &'static str, now: impl FnOnce() -> Instant) -> Option<u64> {
     let epoch = PRINT_EPOCH.load(Ordering::Relaxed);
     let hit = QUIET.with(|quiet| match quiet.borrow().get(key) {
-        Some(cached) if cached.epoch == epoch && !force_slow => {
-            cached.suppressed.fetch_add(1, Ordering::Relaxed);
-            true
+        Some(cached) if cached.epoch == epoch => {
+            let hits = cached.fast_hits.get().wrapping_add(1);
+            cached.fast_hits.set(hits);
+            if hits.is_multiple_of(REFRESH_EMITS) {
+                false
+            } else {
+                cached.suppressed.fetch_add(1, Ordering::Relaxed);
+                true
+            }
         }
         _ => false,
     });
@@ -95,19 +103,21 @@ fn admit_cached(key: &'static str, force_slow: bool, now: impl FnOnce() -> Insta
     let (suppressed, result) = admit(key, now());
     let epoch = PRINT_EPOCH.load(Ordering::Relaxed);
     QUIET.with(|quiet| {
-        quiet.borrow_mut().insert(key, Cached { epoch, suppressed });
+        quiet.borrow_mut().insert(
+            key,
+            Cached {
+                epoch,
+                fast_hits: Cell::new(0),
+                suppressed,
+            },
+        );
     });
     result
 }
 
 /// Prints `message` to stderr subject to the per-`key` window.
 pub fn emit(key: &'static str, message: std::fmt::Arguments<'_>) {
-    let tick = LOCAL_EMITS.with(|emits| {
-        let tick = emits.get();
-        emits.set(tick.wrapping_add(1));
-        tick
-    });
-    let line = match admit_cached(key, tick.is_multiple_of(REFRESH_EMITS), Instant::now) {
+    let line = match admit_cached(key, Instant::now) {
         Some(0) => message.to_string(),
         Some(suppressed) => format!("{message} (+{suppressed} repeats suppressed)"),
         None => return,
@@ -183,25 +193,58 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         let clock = TestClock::new(Instant::now());
         let key = "log-limit-test-fast-path";
-        assert_eq!(admit_cached(key, false, || clock.now()), Some(0));
+        assert_eq!(admit_cached(key, || clock.now()), Some(0));
         assert_eq!(clock.reads(), 1);
-        for _ in 0..8 {
-            assert_eq!(admit_cached(key, false, || clock.now()), None);
+        for _ in 1..REFRESH_EMITS {
+            assert_eq!(admit_cached(key, || clock.now()), None);
         }
         assert_eq!(
             clock.reads(),
             1,
             "a fast-path repeat must not read the clock"
         );
-        assert_eq!(admit_cached(key, true, || clock.now()), None);
+        // The REFRESH_EMITS-th repeat is the periodic recheck, the only slow repeat.
+        assert_eq!(admit_cached(key, || clock.now()), None);
         assert_eq!(
             clock.reads(),
             2,
             "the periodic recheck is the only slow repeat"
         );
         clock.advance(WINDOW);
-        assert_eq!(admit_cached(key, true, || clock.now()), Some(9));
+        // The recheck restarts the count, so the expired cooldown is seen by the next recheck.
+        for _ in 1..REFRESH_EMITS {
+            assert_eq!(admit_cached(key, || clock.now()), None);
+        }
+        assert_eq!(
+            admit_cached(key, || clock.now()),
+            Some(2 * REFRESH_EMITS - 1)
+        );
         assert_eq!(clock.reads(), 3);
+    }
+
+    /// A key is rechecked on its own repeat count, so alternating with another key cannot
+    /// hide an expired cooldown.
+    #[test]
+    fn periodic_recheck_is_per_key_not_per_thread() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let clock = TestClock::new(Instant::now());
+        let (quiet, other) = ("log-limit-test-alt-quiet", "log-limit-test-alt-other");
+        assert_eq!(admit_cached(quiet, || clock.now()), Some(0));
+        assert_eq!(admit_cached(other, || clock.now()), Some(0));
+        clock.advance(WINDOW);
+        let mut printed = None;
+        for _ in 0..REFRESH_EMITS {
+            // Interleave a second key; the quiet key's own repeat count still reaches REFRESH_EMITS.
+            let _ = admit_cached(other, || clock.now());
+            if let Some(n) = admit_cached(quiet, || clock.now()) {
+                printed = Some(n);
+                break;
+            }
+        }
+        assert!(
+            printed.is_some(),
+            "the quiet key must observe its expired cooldown"
+        );
     }
 
     #[test]
@@ -216,7 +259,7 @@ mod tests {
                 let barrier = barrier.clone();
                 thread::spawn(move || {
                     barrier.wait();
-                    admit_cached(key, false, || clock.now())
+                    admit_cached(key, || clock.now())
                 })
             })
             .collect();
@@ -227,7 +270,7 @@ mod tests {
         assert_eq!(results.iter().filter(|result| result.is_some()).count(), 1);
         assert_eq!(results.iter().filter(|result| result.is_none()).count(), 3);
         clock.advance(WINDOW);
-        assert_eq!(admit_cached(key, true, || clock.now()), Some(3));
+        assert_eq!(admit(key, clock.now()).1, Some(3));
     }
 
     /// Repeats seen on short-lived threads (fast path, then thread exit) must all reach the
@@ -237,13 +280,13 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         let clock = TestClock::new(Instant::now());
         let key = "log-limit-test-sum-across-threads";
-        assert_eq!(admit_cached(key, false, || clock.now()), Some(0));
+        assert_eq!(admit_cached(key, || clock.now()), Some(0));
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let clock = clock.clone();
                 thread::spawn(move || {
                     for _ in 0..5 {
-                        assert_eq!(admit_cached(key, false, || clock.now()), None);
+                        assert_eq!(admit_cached(key, || clock.now()), None);
                     }
                 })
             })
@@ -252,6 +295,7 @@ mod tests {
             handle.join().unwrap();
         }
         clock.advance(WINDOW);
-        assert_eq!(admit_cached(key, true, || clock.now()), Some(10));
+        // The main thread's cache may still hold silence, so the printing call takes the slow path.
+        assert_eq!(admit(key, clock.now()).1, Some(10));
     }
 }

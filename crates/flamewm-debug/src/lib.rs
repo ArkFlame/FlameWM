@@ -13,7 +13,7 @@ pub mod log_limit;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -74,7 +74,8 @@ frame_ids!(
 struct State {
     /// Resolved log file for this process (None = unknown process name).
     file: Option<PathBuf>,
-    /// Open append handle for `file`, opened on first write and dropped when `file` changes.
+    /// Open append handle for `file`, opened on the first write and reopened by
+    /// `follow_live_file` when the name no longer refers to the file it holds.
     handle: Option<fs::File>,
     /// Last emission per event id.
     last_emit: HashMap<&'static str, Instant>,
@@ -95,12 +96,32 @@ impl State {
         }
     }
 
-    /// The open log handle, opened once rather than once per line.
-    fn writer(&mut self, path: &std::path::Path) -> Option<&mut fs::File> {
-        if self.handle.is_none() {
-            self.handle = open_log(path);
+    /// Keeps the cached handle on the live file named `path`. The handle is opened once per file,
+    /// not once per line. It is reopened only when the name no longer refers to the file it holds
+    /// (rotated away, removed, or replaced by a symlink, which `O_NOFOLLOW` then refuses), so
+    /// lines follow external rotation and never reach a file the name no longer points at. Runs
+    /// before the cap check, so `len` and `capped` describe the file that is actually written.
+    fn follow_live_file(&mut self, path: &std::path::Path) {
+        let current = match (&self.handle, fs::symlink_metadata(path)) {
+            (Some(handle), Ok(live)) => handle
+                .metadata()
+                .is_ok_and(|opened| opened.dev() == live.dev() && opened.ino() == live.ino()),
+            _ => false,
+        };
+        if current {
+            return;
         }
-        self.handle.as_mut()
+        // A handle that held a file is now stale: the live name starts a new, uncapped file.
+        if self.handle.take().is_some() {
+            self.capped = false;
+        }
+        self.handle = open_log(path);
+        self.len = self
+            .handle
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |meta| meta.len());
+        self.capped = false;
     }
 }
 
@@ -185,7 +206,7 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
 
 const CAP_MARKER: &str = "CAP reached 1MiB, dropping further lines";
 
-/// Opens the log for appending. O_NOFOLLOW: a symlink planted at the log name is refused
+/// Opens the log for appending. `O_NOFOLLOW`: a symlink planted at the log name is refused
 /// instead of written through. Called once per file, not once per line.
 fn open_log(path: &std::path::Path) -> Option<fs::File> {
     // Linux O_NOFOLLOW per arch, same table as flamewm_api::safe_config::O_NOFOLLOW.
@@ -220,10 +241,10 @@ fn open_log(path: &std::path::Path) -> Option<fs::File> {
         .ok()
 }
 
-/// Appends `text` plus a newline with one `write` call, so concurrent O_APPEND writers cannot
+/// Appends `text` plus a newline with one `write` call, so concurrent `O_APPEND` writers cannot
 /// interleave inside a line. A failed write is dropped, as before.
-fn append_line(state: &mut State, path: &std::path::Path, text: &str) {
-    let Some(file) = state.writer(path) else {
+fn append_line(state: &mut State, text: &str) {
+    let Some(file) = state.handle.as_mut() else {
         return;
     };
     let mut line = String::with_capacity(text.len() + 1);
@@ -233,12 +254,13 @@ fn append_line(state: &mut State, path: &std::path::Path, text: &str) {
 }
 
 fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
+    state.follow_live_file(path);
     if state.capped {
         return;
     }
     let current_len = state.len;
     if current_len >= MAX_FILE_BYTES {
-        append_line(state, path, CAP_MARKER);
+        append_line(state, CAP_MARKER);
         state.capped = true;
         return;
     }
@@ -255,12 +277,12 @@ fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
             .collect::<String>();
         text = &owned;
     }
-    append_line(state, path, text);
+    append_line(state, text);
     state.len = current_len + text.len() as u64 + 1;
     // A truncated line fills the file (a multi-byte char can leave a few bytes short), so the
     // cap is reached now rather than on the next line.
     if truncated || state.len >= MAX_FILE_BYTES {
-        append_line(state, path, CAP_MARKER);
+        append_line(state, CAP_MARKER);
         state.capped = true;
     }
 }
@@ -335,6 +357,33 @@ mod tests {
         // Text is at most MAX-2 bytes (+ newline), then the CAP marker line (41 bytes + newline).
         assert!(size <= super::MAX_FILE_BYTES + 41, "size {size}");
         assert!(state.capped);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The cached handle follows the live name: after external rotation the next line lands in a
+    /// new file under the live name, and a symlink swapped in at that name receives nothing.
+    #[test]
+    fn cached_handle_follows_rotation_and_refuses_a_swapped_symlink() {
+        let dir = std::env::temp_dir().join(format!("flamewm-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("wm.log");
+        let mut state = super::State::new();
+        super::write_line(&path, "first", &mut state);
+        fs::rename(&path, dir.join("wm.log.1")).expect("rotate");
+        super::write_line(&path, "second", &mut state);
+        assert_eq!(fs::read_to_string(&path).expect("live log"), "second\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("wm.log.1")).expect("rotated log"),
+            "first\n"
+        );
+
+        let target = dir.join("target.txt");
+        fs::write(&target, "").expect("write target");
+        fs::remove_file(&path).expect("remove live log");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        super::write_line(&path, "third", &mut state);
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "");
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
