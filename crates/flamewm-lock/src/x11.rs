@@ -40,10 +40,10 @@ const SHIFT_MASK: c_uint = 1 << 0;
 const CONTROL_MASK: c_uint = 1 << 2;
 const MOD1_MASK: c_uint = 1 << 3;
 const LOCK_MASK: c_uint = 1 << 1;
-/// NumLock. Mod2 is the conventional binding, the same one the WM shortcut code assumes.
+/// `NumLock`. Mod2 is the conventional binding, the same one the WM shortcut code assumes.
 const MOD2_MASK: c_uint = 1 << 4;
 const MOD4_MASK: c_uint = 1 << 6;
-/// ISO Level 3 (AltGr) on the layouts that bind it to Mod5, which is the common case.
+/// ISO Level 3 (`AltGr`) on the layouts that bind it to Mod5, which is the common case.
 const MOD5_MASK: c_uint = 1 << 7;
 const BUTTON_MASK: c_uint = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
 const DPMS_MODE_ON: u16 = 0;
@@ -656,7 +656,7 @@ fn has_case_pair(c: char) -> bool {
     single_other(c.to_uppercase(), c) || single_other(c.to_lowercase(), c)
 }
 
-/// The character a keypad keysym types with NumLock on (xkb level 2 of the keypad keys).
+/// The character a keypad keysym types with `NumLock` on (xkb level 2 of the keypad keys).
 /// Returns `None` for keysyms that are not printable keypad keys, such as `KP_Enter`.
 #[must_use]
 fn keypad_char(keysym: c_ulong) -> Option<Key> {
@@ -678,7 +678,7 @@ fn keypad_char(keysym: c_ulong) -> Option<Key> {
 }
 
 /// The keysym `keycode` yields in `group` at `level`: bit 0 is the shift level, bit 1 is ISO Level 3
-/// (AltGr). XKB holds every group, so this reads the layout the user is typing in rather than the
+/// (`AltGr`). XKB holds every group, so this reads the layout the user is typing in rather than the
 /// core map's first group alone. A key with fewer groups or levels falls back to group 1 and to the
 /// level without Level 3, as xkb does. Without XKB the core map answers for group 1.
 ///
@@ -707,7 +707,7 @@ unsafe fn keysym_at(
 }
 
 /// Maps a key press to a lock key. Only unmodified or Shift-modified printable
-/// keys produce characters, and ISO Level 3 (AltGr) selects the third level; Control, Alt and
+/// keys produce characters, and ISO Level 3 (`AltGr`) selects the third level; Control, Alt and
 /// Super combinations are dropped.
 ///
 /// # Safety
