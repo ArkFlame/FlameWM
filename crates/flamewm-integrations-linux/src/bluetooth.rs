@@ -9,7 +9,7 @@
 //! (see `docs/backlog/bluetooth.md`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -394,6 +394,9 @@ struct BluetoothState {
     discovering: BTreeMap<String, bool>,
     /// In-flight discovery calls: reply serial to (adapter path, wanted state, send time).
     discovery_pending: BTreeMap<u32, (String, bool, Instant)>,
+    /// Adapter paths where a `StartDiscovery` this facade sent has succeeded. `BlueZ` counts
+    /// discovery per client, so only these sessions are ours to stop.
+    owned_discovery: BTreeSet<String>,
     /// Bumped only when adapter or device state visible in a snapshot changes.
     revision: u64,
     /// Last built snapshot and its revision. Rebuilt lazily when `revision` moves.
@@ -495,6 +498,7 @@ impl BluetoothState {
             pending: None,
             discovering: BTreeMap::new(),
             discovery_pending: BTreeMap::new(),
+            owned_discovery: BTreeSet::new(),
             revision: 0,
             cache: RefCell::new(None),
             owner_changed: false,
@@ -513,6 +517,16 @@ impl BluetoothState {
                 .discovery_pending
                 .values()
                 .any(|(path, wanted, _)| path == adapter && *wanted == want)
+    }
+
+    /// True when a stop on `adapter` would end a session this facade owns or is starting. A stop
+    /// for another client's session only earns a `BlueZ` error, so it is not sent.
+    fn owns_discovery(&self, adapter: &str) -> bool {
+        self.owned_discovery.contains(adapter)
+            || self
+                .discovery_pending
+                .values()
+                .any(|(path, wanted, _)| path == adapter && *wanted)
     }
 
     /// Drops in-flight expectations sent at or before `now - PENDING_TIMEOUT`. A late reply for
@@ -597,12 +611,17 @@ impl BluetoothState {
                     if !*on {
                         let adapter = self.adapter_path.clone();
                         self.discovering.remove(&adapter);
+                        self.owned_discovery.remove(&adapter);
                         // A start/stop reply still in flight must not re-insert a stale flag.
                         self.discovery_pending
                             .retain(|_, (path, _, _)| *path != adapter);
                     }
                 } else if let ("Discovering", MessageItem::Bool(on)) = (key, value) {
                     self.discovering.insert(self.adapter_path.clone(), *on);
+                    if !*on {
+                        // BlueZ ended the session, ours or not: nothing is left to stop.
+                        self.owned_discovery.remove(self.adapter_path.as_str());
+                    }
                 }
             }
             if (
@@ -664,6 +683,7 @@ impl BluetoothState {
         self.available = false;
         self.powered = false;
         self.devices.clear();
+        self.owned_discovery.remove(path);
         self.discovery_pending
             .retain(|_, (adapter, _, _)| adapter.as_str() != path);
         if changed {
@@ -676,6 +696,7 @@ impl BluetoothState {
     fn mark_unavailable(&mut self) {
         self.pending = None;
         self.discovery_pending.clear();
+        self.owned_discovery.clear();
         let adapter_path = self.adapter_path.clone();
         self.forget_adapter(&adapter_path);
         self.discovering.clear();
@@ -722,6 +743,7 @@ impl BluetoothState {
                                         changed = true;
                                     }
                                     "Discovering" => {
+                                        self.owned_discovery.remove(path);
                                         changed |= self.discovering.remove(path).is_some();
                                     }
                                     _ => {}
@@ -785,7 +807,8 @@ impl BluetoothState {
                     self.pending = None;
                     self.discovery_pending.clear();
                     if new.is_empty() {
-                        // The daemon is gone: its objects are stale.
+                        // The daemon is gone: its objects and discovery sessions are stale.
+                        self.owned_discovery.clear();
                         let changed = self.available
                             || self.powered
                             || !self.discovering.is_empty()
@@ -857,10 +880,15 @@ impl BluetoothState {
         {
             // Only a success reply starts/stops a session; the `Discovering` property
             // signal remains the final authority. An error leaves state untouched.
-            if message.msg_type() == MessageType::MethodReturn
-                && self.discovering.insert(adapter, want) != Some(want)
-            {
-                self.bump();
+            if message.msg_type() == MessageType::MethodReturn {
+                if want {
+                    self.owned_discovery.insert(adapter.clone());
+                } else {
+                    self.owned_discovery.remove(&adapter);
+                }
+                if self.discovering.insert(adapter, want) != Some(want) {
+                    self.bump();
+                }
             }
             return Ok(true);
         }
@@ -1301,6 +1329,9 @@ impl BluetoothDeviceControl {
             if state.discovery_settled(&state.adapter_path, want) {
                 return Ok(false);
             }
+            if !want && !state.owns_discovery(&state.adapter_path) {
+                return Ok(false);
+            }
             state.adapter_path.clone()
         };
         let name = adapter
@@ -1723,6 +1754,34 @@ mod tests {
         // A late reply for the expired list serial no longer matches and changes nothing.
         assert!(!state.absorb(&reply_with(fixture(), 5)).expect("late"));
         assert_eq!(state.devices.len(), 0);
+    }
+
+    #[test]
+    fn stop_is_only_for_a_discovery_session_this_facade_started() {
+        let mut state = BluetoothState::new(ADAPTER.to_owned());
+        // Another client's session: BlueZ reports it, but no start of ours is in flight.
+        state.discovering.insert(ADAPTER.to_owned(), true);
+        assert!(!state.owns_discovery(ADAPTER));
+
+        // Our start is in flight, then its success reply makes the session ours.
+        let mut start = discovery_message(DEFAULT_ADAPTER, true).expect("start");
+        start.set_serial(9);
+        state
+            .discovery_pending
+            .insert(9, (ADAPTER.to_owned(), true, Instant::now()));
+        assert!(state.owns_discovery(ADAPTER));
+        let reply = Message::new_method_return(&start).expect("return");
+        assert!(state.absorb(&reply).expect("absorb"));
+        assert!(state.owns_discovery(ADAPTER));
+
+        // BlueZ ending the session clears ownership, so no later stop is sent for it.
+        let ended = changed_signal(
+            ADAPTER,
+            ADAPTER_INTERFACE,
+            props(vec![("Discovering", MessageItem::Bool(false))]),
+        );
+        assert!(state.apply_signal(&ended));
+        assert!(!state.owns_discovery(ADAPTER));
     }
 
     /// Facade whose link has no pump, with the given backoff, so `on_ready`/`lose_bus` stay pure.
