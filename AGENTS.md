@@ -46,3 +46,13 @@ Never run `python`, `python3`, `ctx_execute`, `/tmp/ctx-exec-*` scripts, or `sle
 ## Performance tests (user order, permanent)
 
 Perf tests are SMALL and SCOPED: one component, one second of simulated usage, never whole-system CPU. The output is a composition (what share of the sample each subsystem uses in normal use), not an absolute CPU number. Fix the largest share first, then re-rank. Details: `.agents/skills/scoped-perf-tests/SKILL.md`.
+
+## Issue loop methodology (scout, file, fix)
+
+Goal-driven issue work follows `docs/goals/GOAL-TEMPLATE.md` (reusable on other projects). In short:
+
+- Orchestrator picks the work, keeps the fleet full, and is the only one that builds or tests, in batches.
+- Scouts read real source and file one issue per confirmed finding (file:line, root cause, fixes, severity, model). Security findings are never filed publicly.
+- One issue and one file owner per coder, each in its own worktree; coders do not build.
+- A different agent reviews every diff as compiler and tester before it merges.
+- After the batch check passes: push, check CI, then close with cause, fix and what was actually run. UI fixes wait for a screenshot.
