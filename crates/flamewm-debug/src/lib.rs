@@ -74,6 +74,8 @@ frame_ids!(
 struct State {
     /// Resolved log file for this process (None = unknown process name).
     file: Option<PathBuf>,
+    /// Open append handle for `file`, opened on first write and dropped when `file` changes.
+    handle: Option<fs::File>,
     /// Last emission per event id.
     last_emit: HashMap<&'static str, Instant>,
     /// Whether the CAP marker was already written for this file.
@@ -86,10 +88,19 @@ impl State {
     fn new() -> State {
         State {
             file: None,
+            handle: None,
             last_emit: HashMap::new(),
             capped: false,
             len: 0,
         }
+    }
+
+    /// The open log handle, opened once rather than once per line.
+    fn writer(&mut self, path: &std::path::Path) -> Option<&mut fs::File> {
+        if self.handle.is_none() {
+            self.handle = open_log(path);
+        }
+        self.handle.as_mut()
     }
 }
 
@@ -159,6 +170,7 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
         .map_or(0, |meta| meta.len());
     if let Ok(mut guard) = state().lock() {
         guard.file.clone_from(&file);
+        guard.handle = None;
         guard.capped = false;
         guard.len = len;
     }
@@ -173,8 +185,9 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
 
 const CAP_MARKER: &str = "CAP reached 1MiB, dropping further lines";
 
-fn append_line(path: &std::path::Path, text: &str) {
-    // O_NOFOLLOW: a symlink planted at the log name is refused instead of written through.
+/// Opens the log for appending. O_NOFOLLOW: a symlink planted at the log name is refused
+/// instead of written through. Called once per file, not once per line.
+fn open_log(path: &std::path::Path) -> Option<fs::File> {
     // Linux O_NOFOLLOW per arch, same table as flamewm_api::safe_config::O_NOFOLLOW.
     const O_NOFOLLOW: i32 = if cfg!(not(target_os = "linux")) {
         0
@@ -198,15 +211,25 @@ fn append_line(path: &std::path::Path, text: &str) {
     } else {
         0
     };
-    if let Ok(mut f) = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(O_NOFOLLOW)
         .open(path)
-    {
-        let _ = writeln!(f, "{text}");
-    }
+        .ok()
+}
+
+/// Appends `text` plus a newline with one `write` call, so concurrent O_APPEND writers cannot
+/// interleave inside a line. A failed write is dropped, as before.
+fn append_line(state: &mut State, path: &std::path::Path, text: &str) {
+    let Some(file) = state.writer(path) else {
+        return;
+    };
+    let mut line = String::with_capacity(text.len() + 1);
+    line.push_str(text);
+    line.push('\n');
+    let _ = file.write_all(line.as_bytes());
 }
 
 fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
@@ -215,7 +238,7 @@ fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
     }
     let current_len = state.len;
     if current_len >= MAX_FILE_BYTES {
-        append_line(path, CAP_MARKER);
+        append_line(state, path, CAP_MARKER);
         state.capped = true;
         return;
     }
@@ -232,12 +255,12 @@ fn write_line(path: &std::path::Path, line: &str, state: &mut State) {
             .collect::<String>();
         text = &owned;
     }
-    append_line(path, text);
+    append_line(state, path, text);
     state.len = current_len + text.len() as u64 + 1;
     // A truncated line fills the file (a multi-byte char can leave a few bytes short), so the
     // cap is reached now rather than on the next line.
     if truncated || state.len >= MAX_FILE_BYTES {
-        append_line(path, CAP_MARKER);
+        append_line(state, path, CAP_MARKER);
         state.capped = true;
     }
 }
@@ -276,10 +299,10 @@ pub fn emit(id: DebugEventId, cooldown: Duration, message: impl FnOnce() -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{append_line, debug_dir_for, enabled_for, file_for_process};
+    use super::{debug_dir_for, enabled_for, file_for_process, open_log};
 
     #[test]
-    fn append_line_refuses_a_symlinked_log_name() {
+    fn open_log_refuses_a_symlinked_log_name() {
         let dir = std::env::temp_dir().join(format!("flamewm-nofollow-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let target = dir.join("target.txt");
@@ -287,7 +310,10 @@ mod tests {
         let link = dir.join("wm.log");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        append_line(&link, "must not reach the target");
+        assert!(
+            open_log(&link).is_none(),
+            "a symlinked log name must not open"
+        );
         assert_eq!(std::fs::read_to_string(&target).expect("read"), "");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }

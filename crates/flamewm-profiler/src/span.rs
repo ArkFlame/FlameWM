@@ -7,6 +7,9 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MAX_SPANS: usize = 128;
+/// Reserved bucket for labels that arrive after the registry is full. Never claimed by a real label.
+const OVERFLOW_SLOT: usize = MAX_SPANS - 1;
+const OVERFLOW_LABEL: &str = "profiler.overflow";
 const MAX_DEPTH: usize = 32;
 
 /// Fixed wall-time histogram buckets (inclusive upper bounds, ns).
@@ -105,12 +108,20 @@ pub(crate) fn slot_for(label: &'static str) -> usize {
 }
 
 fn resolve_slot(label: &'static str) -> usize {
-    for (i, slot) in SLOTS.iter().enumerate() {
+    resolve_in(&SLOTS, label)
+}
+
+/// Finds or claims the slot for `label`. Real labels only ever claim `0..OVERFLOW_SLOT`; once
+/// those are full, the label is counted in the reserved overflow bucket, which keeps its fixed
+/// label, so the timings never land under a real label's name.
+fn resolve_in(slots: &[SpanSlot], label: &'static str) -> usize {
+    let claimable = &slots[..OVERFLOW_SLOT];
+    for (i, slot) in claimable.iter().enumerate() {
         if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
             return i;
         }
     }
-    for (i, slot) in SLOTS.iter().enumerate() {
+    for (i, slot) in claimable.iter().enumerate() {
         let mut guard = slot.label.write().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(label);
@@ -120,9 +131,14 @@ fn resolve_slot(label: &'static str) -> usize {
             return i;
         }
     }
-    // Registry full: map deterministically to the last slot for counting
-    // continuity. Label of the last slot is never overwritten.
-    MAX_SPANS - 1
+    let mut guard = slots[OVERFLOW_SLOT]
+        .label
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(OVERFLOW_LABEL);
+    }
+    OVERFLOW_SLOT
 }
 
 fn hist_bucket(wall_inclusive_ns: u64) -> usize {
@@ -619,5 +635,30 @@ mod tests {
         assert_eq!(sorted.len(), N);
         const { assert!(N > 64) };
         reset_for_test();
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    /// A full registry maps later labels to the reserved bucket and never renames a real slot.
+    #[test]
+    fn full_registry_sends_new_labels_to_the_reserved_bucket() {
+        let slots: Vec<SpanSlot> = (0..MAX_SPANS).map(|_| SpanSlot::new()).collect();
+        for n in 0..OVERFLOW_SLOT {
+            let label: &'static str = Box::leak(format!("t_overflow_fill_{n}").into_boxed_str());
+            assert_eq!(resolve_in(&slots, label), n);
+        }
+        let label_of = |i: usize| *slots[i].label.read().unwrap();
+        assert_eq!(label_of(OVERFLOW_SLOT), None);
+        assert_eq!(resolve_in(&slots, "t_overflow_dropped"), OVERFLOW_SLOT);
+        assert_eq!(
+            resolve_in(&slots, "t_overflow_dropped_again"),
+            OVERFLOW_SLOT
+        );
+        assert_eq!(label_of(OVERFLOW_SLOT), Some(OVERFLOW_LABEL));
+        assert_eq!(label_of(OVERFLOW_SLOT - 1), Some("t_overflow_fill_126"));
+        assert_eq!(resolve_in(&slots, "t_overflow_fill_0"), 0);
     }
 }
