@@ -131,9 +131,7 @@ type SyncMeasureFn = &'static (dyn Fn(&str, Option<&str>, f32, u16) -> f32 + Syn
 static DEFAULT_MEASURE: std::sync::OnceLock<SyncMeasureFn> = std::sync::OnceLock::new();
 
 /// Installs the process-wide layout measure. The first install wins; `false` means one was already set.
-pub fn set_default_measure(
-    measure: &'static (dyn Fn(&str, Option<&str>, f32, u16) -> f32 + Sync),
-) -> bool {
+pub fn set_default_measure(measure: SyncMeasureFn) -> bool {
     DEFAULT_MEASURE.set(measure).is_ok()
 }
 

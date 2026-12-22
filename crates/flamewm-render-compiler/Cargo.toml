@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Build-time HTML/CSS compiler for FlameWM Render"
 
+[lints]
+workspace = true
+
 [dependencies]
 flamewm-api = { path = "../flamewm-api" }
 flamewm-image-core = { path = "../flamewm-image-core" }

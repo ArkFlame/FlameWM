@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "Dependency-free precompiled system-UI runtime core for FlameWM Render"
 
+[lints]
+workspace = true
+
 [lib]
 path = "src/lib.rs"
 
