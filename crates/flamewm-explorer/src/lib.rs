@@ -541,10 +541,10 @@ impl Tab {
     /// Replace a vanished current directory without retaining it in history.
     pub fn replace_current(&mut self, path: PathBuf) { self.history[self.cursor]=path; self.reset(); }
     pub fn visit(&mut self, path: PathBuf) {
-        self.history.truncate(self.cursor + 1);
-        // Re-entering the current folder is a reload, not a step: repeating it must not drain
-        // the bounded history of every real folder behind it.
+        // Re-entering the current folder is a reload, not a step: it must neither drain the bounded
+        // history of every real folder behind it nor drop the forward steps a Back left reachable.
         if self.history[self.cursor] == path { self.reset(); return; }
+        self.history.truncate(self.cursor + 1);
         self.history.push(path); self.cursor += 1;
         // Drop the oldest steps past the bound. The cursor follows the current path, so back and
         // forward still cover every retained step and the path shown to the user never changes.
@@ -1808,6 +1808,20 @@ mod history_bound_tests {
         tab.visit(PathBuf::from("/branch"));
         assert_eq!(tab.path(), Path::new("/branch"));
         assert!(!tab.can_forward());
+    }
+
+    #[test]
+    fn reloading_the_current_folder_keeps_forward_history() {
+        let mut tab = Tab::new(PathBuf::from("/start"));
+        tab.visit(PathBuf::from("/next"));
+        assert!(tab.back());
+        assert!(tab.can_forward());
+        // Address-bar Enter on the pre-filled current path, or a sidebar click on it, is a reload.
+        tab.visit(PathBuf::from("/start"));
+        assert_eq!(tab.path(), Path::new("/start"));
+        assert!(tab.can_forward());
+        assert!(tab.forward());
+        assert_eq!(tab.path(), Path::new("/next"));
     }
 
     #[test]
