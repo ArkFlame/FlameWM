@@ -611,7 +611,7 @@ pub fn main() -> Result<(), String> {
                     // leaves the window, wallpaper canvas and grid at the old size.
                     let (root_width, root_height) = root_geometry().unwrap_or_else(|error| {
                         eprintln!(
-                            "desktop: root geometry read failed after a display change: {error}; keeping {}x{}",
+                            "desktop: root size read failed: {error}; keeping {}x{}",
                             state.surface.width, state.surface.height
                         );
                         (state.surface.width as u32, state.surface.height as u32)

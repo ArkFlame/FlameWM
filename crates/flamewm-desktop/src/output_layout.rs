@@ -13,7 +13,7 @@ pub(super) fn desktop_surface_rect(root_width: u32, root_height: u32) -> Rect {
     Rect::new(0, 0, root_width.max(1) as i32, root_height.max(1) as i32)
 }
 
-/// The surface for a live root extent, or `None` when the extant surface already matches it.
+/// The surface for a live root extent, or `None` when the current surface already matches it.
 /// Pure gate for the RandR/root `ConfigureNotify` path: the caller resizes the window, retargets
 /// the wallpaper canvas and reprojects the grid only when this returns `Some`.
 pub(super) fn surface_after_root_resize(
