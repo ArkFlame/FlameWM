@@ -641,8 +641,7 @@ impl ShellLoop {
                 // path; its typed copy must not also land in the query.
                 " " if self.start_session_row().is_some() => {}
                 value if !value.is_empty() => {
-                    self.start_query
-                        .extend(value.chars().filter(|c| !c.is_control()));
+                    extend_start_query(&mut self.start_query, value);
                     self.start_selection.reset();
                     self.start_scroll = 0;
                     self.project_start(runtime)?;
@@ -1040,4 +1039,12 @@ impl ShellLoop {
 /// with an empty query it closes. Precedent: WAI-ARIA APG combobox (Escape clears the edit first).
 pub(super) fn escape_clears_start_query(start_open: bool, query: &str) -> bool {
     start_open && !query.is_empty()
+}
+
+/// Appends typed text to the Start query: control characters are dropped and the query
+/// stops at the shared bound (`LAUNCHER_QUERY_MAX_CHARS`, the same cap as the launcher),
+/// so a pasted megabyte cannot grow the query that every keystroke re-filters and projects.
+pub(super) fn extend_start_query(query: &mut String, typed: &str) {
+    let room = crate::launcher::LAUNCHER_QUERY_MAX_CHARS.saturating_sub(query.chars().count());
+    query.extend(typed.chars().filter(|c| !c.is_control()).take(room));
 }

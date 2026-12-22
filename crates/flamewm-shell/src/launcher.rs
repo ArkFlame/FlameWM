@@ -21,7 +21,7 @@ use crate::icon_loader::{IconLoader, IconTarget};
 /// Visible result rows. The list scrolls once the selection leaves this window.
 pub const LAUNCHER_ROWS: usize = 8;
 /// Longest Start/launcher query kept; the same bound as the Finder and Explorer search boxes.
-const LAUNCHER_QUERY_MAX_CHARS: usize = 256;
+pub const LAUNCHER_QUERY_MAX_CHARS: usize = 256;
 /// Logical row height. Must match `.launcher-row` and `.launcher-highlight` in `flamewm.css`.
 pub const LAUNCHER_ROW_HEIGHT: i32 = 40;
 // Launch history kept for the empty-query view; one limit shared with the on-disk store.
