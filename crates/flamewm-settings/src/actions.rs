@@ -359,6 +359,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 84] = [
     "taskbarShowMedia",
     "taskbarShowBluetooth",
     "taskbarShowNotifications",
+    "taskbarNotificationsOnlyWhenRelevant",
     "taskbarShowUsage",
     "taskbarBatteryOnlyWhenRelevant",
     "taskbarShowClock",

@@ -1060,6 +1060,9 @@ pub(super) fn execute() -> Result<(), String> {
                     if let Err(error) = host.tick(runtime, Some(&notification_wake)) {
                         eprintln!("flamewm-shell: notification UI update failed: {error}");
                     }
+                    tick_state
+                        .borrow_mut()
+                        .set_notifications_present(runtime, host.has_notifications());
                     let dnd = host.dnd_enabled();
                     if notification_dnd_projected != Some(dnd) {
                         let tooltip = if dnd {

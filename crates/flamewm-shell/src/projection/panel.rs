@@ -321,7 +321,7 @@ pub(crate) fn tray_any_visible(
         )
         // Weather is projected by its own provider; the setting is the only signal here.
         || items.weather
-        || items.notifications
+        || notification_tray_visible(items)
         || crate::tray_host::sni_shown()
 }
 
@@ -745,6 +745,8 @@ pub struct TaskbarItems {
     pub media: bool,
     /// Notification-centre indicator.
     pub notifications: bool,
+    pub notifications_only_when_relevant: bool,
+    pub notifications_present: bool,
     /// Brain button: `assistant.enabled` and `assistant.taskbarIcon` both on.
     pub assistant: bool,
     pub battery: bool,
@@ -774,6 +776,8 @@ impl Default for TaskbarItems {
             bluetooth: true,
             media: true,
             notifications: true,
+            notifications_only_when_relevant: true,
+            notifications_present: false,
             assistant: true,
             battery: true,
             battery_only_when_relevant: false,
@@ -1307,12 +1311,15 @@ pub(crate) fn tray_state(
         wifi_icon: status.network.icon,
         bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth)
             && items.bluetooth,
-        // The notification centre always exists, so only the per-indicator setting gates it.
-        notifications: items.notifications,
+        notifications: notification_tray_visible(items),
         battery: battery_tray_state(&system.power, items),
         clock: items.clock,
         desktop: items.desktop_button,
     }
+}
+
+fn notification_tray_visible(items: TaskbarItems) -> bool {
+    items.notifications && (!items.notifications_only_when_relevant || items.notifications_present)
 }
 
 /// Bundled glyph for one core network icon role, as (document source

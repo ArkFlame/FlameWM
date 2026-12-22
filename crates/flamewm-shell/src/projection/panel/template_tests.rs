@@ -5,6 +5,26 @@ use flamewm_api::workspace::WorkspaceSnapshot;
 
 use crate::taskbar::workspaces::cell_index;
 
+#[test]
+fn notification_indicator_follows_visibility_mode_and_history() {
+    let defaults = TaskbarItems::default();
+    assert!(!notification_tray_visible(defaults));
+    assert!(notification_tray_visible(TaskbarItems {
+        notifications_present: true,
+        ..defaults
+    }));
+    assert!(notification_tray_visible(TaskbarItems {
+        notifications_only_when_relevant: false,
+        ..defaults
+    }));
+    assert!(!notification_tray_visible(TaskbarItems {
+        notifications: false,
+        notifications_present: true,
+        notifications_only_when_relevant: false,
+        ..defaults
+    }));
+}
+
 const PANEL_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-panel.rwr"));
 
 fn decode_panel() -> flamewm_ui_x11::UiDocument {

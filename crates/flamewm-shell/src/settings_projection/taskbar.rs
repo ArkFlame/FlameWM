@@ -21,6 +21,14 @@ pub fn clock_display(snapshot: &SettingsSnapshot) -> ClockDisplay {
 static USAGE_WIDGET_VISIBLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the notification center contains entries.
+static NOTIFICATIONS_PRESENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_notifications_present(present: bool) -> bool {
+    NOTIFICATIONS_PRESENT.swap(present, std::sync::atomic::Ordering::Relaxed) != present
+}
+
 /// Stores a new probe result; returns `true` when it changed, so the caller reprojects the tray.
 pub fn set_usage_widget_visible(visible: bool) -> bool {
     USAGE_WIDGET_VISIBLE.swap(visible, std::sync::atomic::Ordering::Relaxed) != visible
@@ -41,7 +49,11 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let defaults = TaskbarItems::default();
     let usage = USAGE_WIDGET_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
     let Some(snapshot) = snapshot else {
-        return TaskbarItems { usage, ..defaults };
+        return TaskbarItems {
+            usage,
+            notifications_present: NOTIFICATIONS_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
+            ..defaults
+        };
     };
     let visible =
         |indicator: &str| crate::taskbar::status::indicator_visible(&snapshot.values, indicator);
@@ -53,6 +65,12 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
         bluetooth: visible("bluetooth"),
         media: visible("media"),
         notifications: visible("notifications"),
+        notifications_only_when_relevant: bool_setting(
+            snapshot,
+            "taskbarNotificationsOnlyWhenRelevant",
+            defaults.notifications_only_when_relevant,
+        ),
+        notifications_present: NOTIFICATIONS_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
         assistant: bool_setting(snapshot, "assistant.enabled", defaults.assistant)
             && visible("assistant"),
         battery: visible("battery"),

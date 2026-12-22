@@ -4,6 +4,19 @@
 use super::*;
 
 impl ShellLoop {
+    /// Reproject the tray on the transition between empty and nonempty history.
+    pub(crate) fn set_notifications_present(&mut self, runtime: &mut SurfaceRuntime, present: bool) {
+        if !crate::entry::settings_projection::set_notifications_present(present) {
+            return;
+        }
+        let snapshot = self.shell.snapshot_rc();
+        let changed = flamewm_shell::runtime::ChangedDomains {
+            system: true,
+            ..Default::default()
+        };
+        let _ = self.project_panels_partial(runtime, &snapshot, changed, "notification-indicator");
+    }
+
     /// Reactor tick for the tray. The D-Bus source only records changes; the panel writes and
     /// the popup open happen here.
     pub(crate) fn tick_tray(&mut self, runtime: &mut SurfaceRuntime) {

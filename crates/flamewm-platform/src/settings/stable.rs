@@ -144,6 +144,7 @@ stable_settings! {
     (false, taskbar, "taskbarShowMedia", taskbar_show_media),
     (false, taskbar, "taskbarShowBluetooth", taskbar_show_bluetooth),
     (false, taskbar, "taskbarShowNotifications", taskbar_show_notifications),
+    (false, taskbar, "taskbarNotificationsOnlyWhenRelevant", taskbar_notifications_only_when_relevant),
     (false, taskbar, "taskbarShowUsage", taskbar_show_usage),
     (false, taskbar, "taskbarShowClock", taskbar_show_clock),
     (false, taskbar, "taskbarShowWorkspaces", taskbar_show_workspaces),

@@ -163,6 +163,7 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
         // without first turning the "Custom items" switch on, and Settings must be
         // able to re-enable one indicator without resetting the others.
         members: &[
+            ("taskbarNotificationsOnlyWhenRelevant", B(true)),
             ("taskbarBatteryOnlyWhenRelevant", B(false)),
             ("taskbarShowClock", B(true)),
             ("taskbarShowWorkspaces", B(true)),

@@ -203,6 +203,10 @@ fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
 }
 
 impl NotificationHost {
+    pub(super) fn has_notifications(&self) -> bool {
+        !self.provider.history().is_empty()
+    }
+
     pub(super) const fn dnd_enabled(&self) -> bool {
         self.provider.history().dnd()
     }

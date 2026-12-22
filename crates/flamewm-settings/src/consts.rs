@@ -55,6 +55,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "taskbar-media-on",
     "taskbar-bluetooth-on",
     "taskbar-notifications-on",
+    "taskbar-notifications-relevant-on",
     "taskbar-usage-on",
     "taskbar-battery-relevant-on",
     "taskbar-clock-on",
@@ -230,6 +231,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "taskbarShowUsage",
         "taskbar-usage-on",
         "taskbar-usage-off",
+        true,
+    ),
+    (
+        "taskbarNotificationsOnlyWhenRelevant",
+        "taskbar-notifications-relevant-on",
+        "taskbar-notifications-relevant-off",
         true,
     ),
     (

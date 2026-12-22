@@ -153,6 +153,8 @@ pub struct ProductSettings {
     pub taskbar_show_bluetooth: bool,
     /// Notification-centre indicator.
     pub taskbar_show_notifications: bool,
+    /// Hide the notification indicator until the center contains notifications.
+    pub taskbar_notifications_only_when_relevant: bool,
     /// AI usage indicator; the widget also needs at least one provider login on disk.
     pub taskbar_show_usage: bool,
     /// Whole date/time cluster; `taskbar_show_date` and `taskbar_show_seconds` apply inside it.
@@ -442,6 +444,7 @@ impl Default for ProductSettings {
             taskbar_show_media: true,
             taskbar_show_bluetooth: true,
             taskbar_show_notifications: true,
+            taskbar_notifications_only_when_relevant: true,
             taskbar_show_usage: true,
             taskbar_show_clock: true,
             taskbar_show_workspaces: true,
