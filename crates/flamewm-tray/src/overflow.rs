@@ -93,7 +93,7 @@ mod tests {
                 chevron: false
             }
         );
-        assert!(plan.visible + usize::from(plan.chevron) <= 0);
+        assert_eq!(plan.visible + usize::from(plan.chevron), 0);
     }
 
     #[test]
