@@ -652,12 +652,12 @@ mod tests {
     }
 
     /// Encoded length and FNV-1a of one UI page compiled the way `compile_file` links it.
-    /// `without_images` drops `<img>` tags: the branding assets are not in the source tree, and images do not
+    /// `strip` drops the tags starting with that prefix: some icon assets are not in the source tree, and images do not
     /// take part in the class migration being checked (both sides of the check strip them the same way).
-    fn compiled_page_digest(page: &Path, without_images: bool) -> (usize, u64) {
+    fn compiled_page_digest(page: &Path, strip: Option<&str>) -> (usize, u64) {
         let mut source = fs::read_to_string(page).expect("read page");
-        if without_images {
-            while let Some(start) = source.find("<img") {
+        if let Some(prefix) = strip {
+            while let Some(start) = source.find(prefix) {
                 let end = start + source[start..].find('>').expect("img end") + 1;
                 source.replace_range(start..end, "");
             }
@@ -698,11 +698,13 @@ mod tests {
     /// the unsupported `outline`/`outline-offset` pair (V29 UI compiler-subset repair). The
     /// dock markup itself is unchanged.
     #[test]
+    // Re-pinned 284_447 -> 287_960 for the dock status strip (#34). Its symbolic icons are staged at
+    // build time, so they are stripped; the app-slot images stay in the digest.
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
-            compiled_page_digest(&page, false),
-            (284_447, 0x3a83_f394_9be2_f47f)
+            compiled_page_digest(&page, Some(r#"<img class="symbolic-icon""#)),
+            (287_960, 0x35bd_339e_032c_be60)
         );
     }
 
@@ -752,7 +754,7 @@ mod tests {
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
-            compiled_page_digest(&page, true),
+            compiled_page_digest(&page, Some("<img")),
             (1_049_398, 0x327d_0f9f_ad30_05ae)
         );
     }

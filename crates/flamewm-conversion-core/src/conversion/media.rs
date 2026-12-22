@@ -193,6 +193,9 @@ const FFMPEG_READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 static FFMPEG_ENCODERS: std::sync::Mutex<Option<CachedProbe<std::sync::Arc<EncoderSet>>>> =
     std::sync::Mutex::new(None);
 
+/// Extra time a timed-out probe stays cached.
+const FFMPEG_HUNG_HOLD_OFF: Duration = Duration::from_secs(60);
+
 type EncoderSet = std::collections::HashSet<String>;
 
 /// `None` when ffmpeg cannot be queried right now.
@@ -208,11 +211,18 @@ pub(super) fn ffmpeg_encoders() -> Option<std::sync::Arc<EncoderSet>> {
     {
         return cached.found.clone();
     }
+    let started = Instant::now();
     let found = probe_ffmpeg_encoders().map(std::sync::Arc::new);
+    // A hung ffmpeg would stall every menu build again after the short miss window.
+    let hold_off = if found.is_none() && started.elapsed() >= FFMPEG_PROBE_TIMEOUT {
+        FFMPEG_HUNG_HOLD_OFF
+    } else {
+        Duration::ZERO
+    };
     *cache = Some(CachedProbe {
         path_env,
         found: found.clone(),
-        probed_at: Instant::now(),
+        probed_at: Instant::now() + hold_off,
     });
     found
 }

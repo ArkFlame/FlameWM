@@ -209,7 +209,11 @@ impl<C: Connector> Drop for Lease<'_, C> {
         if !self.counted {
             return;
         }
-        let mut slots = self.pool.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self
+            .pool
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = slots.get_mut(&self.key) {
             slot.busy = slot.busy.saturating_sub(1);
             slot.used = Instant::now();
@@ -346,12 +350,20 @@ mod tests {
         // 'a' is idle by the clock after 400 s, but a transfer is still streaming over it.
         pool.ensure_at_cancelled(&key("b"), &cancel, t0 + Duration::from_secs(400))
             .unwrap();
-        assert_eq!(fake.closes.load(Ordering::SeqCst), 0, "busy 'a' must not close");
+        assert_eq!(
+            fake.closes.load(Ordering::SeqCst),
+            0,
+            "busy 'a' must not close"
+        );
         assert_eq!(pool.len(), 2);
         drop(lease);
         // Released: the idle clock restarts at the release, so 'a' is evicted on the next sweep.
-        pool.ensure_at_cancelled(&key("c"), &cancel, Instant::now() + Duration::from_secs(400))
-            .unwrap();
+        pool.ensure_at_cancelled(
+            &key("c"),
+            &cancel,
+            Instant::now() + Duration::from_secs(400),
+        )
+        .unwrap();
         assert_eq!(fake.closes.load(Ordering::SeqCst), 1, "'a' idle again");
         assert_eq!(pool.len(), 2, "'b' and 'c' remain");
     }

@@ -131,7 +131,9 @@ fn zip_fifo_and_device_entries_are_special_not_regular_files() {
         ("sock", 0o140_644),
     ];
     for (name, mode) in specials {
-        let options = plain.system(zip::System::Unix).external_attributes(mode << 16);
+        let options = plain
+            .system(zip::System::Unix)
+            .external_attributes(mode << 16);
         zip.start_file(name, options).unwrap();
     }
     zip.finish().unwrap();
@@ -140,7 +142,7 @@ fn zip_fifo_and_device_entries_are_special_not_regular_files() {
     for (name, _) in specials {
         let entry = listed
             .iter()
-            .find(|entry| entry.path == PathBuf::from(name))
+            .find(|entry| entry.path == std::path::Path::new(name))
             .unwrap_or_else(|| panic!("{name} listed"));
         assert_eq!(entry.kind, Kind::Other, "{name}");
     }
