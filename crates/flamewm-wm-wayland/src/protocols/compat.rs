@@ -152,13 +152,20 @@ impl CompatState {
     }
 }
 
-/// How a client arrived, read from its `ClientState`. A client without that data is treated as
-/// sandboxed: the fail-closed default for a filter that gates privileged globals.
+/// How a client arrived. Our own clients carry `ClientState`; XWayland, which the compositor spawns
+/// itself, carries `XWaylandClientData` and is unsandboxed. Any other client without either is
+/// treated as sandboxed: the fail-closed default for a filter that gates privileged globals.
 pub(crate) fn client_kind(client: &Client) -> ClientKind {
-    client.get_data::<ClientState>().map_or_else(
-        || ClientKind::Sandboxed(SandboxInfo::default()),
-        |data| data.kind.clone(),
-    )
+    if let Some(data) = client.get_data::<ClientState>() {
+        return data.kind.clone();
+    }
+    if client
+        .get_data::<smithay::xwayland::XWaylandClientData>()
+        .is_some()
+    {
+        return ClientKind::Unsandboxed;
+    }
+    ClientKind::Sandboxed(SandboxInfo::default())
 }
 
 pub(crate) fn global_visible(client: &Client, interface: &str) -> bool {
