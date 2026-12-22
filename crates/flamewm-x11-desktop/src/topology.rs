@@ -100,6 +100,25 @@ fn apply_change(conn: &RustConnection, root: Window, change: &TopologyChange) ->
                     "RandR output does not support this rotation",
                 ));
             }
+            // The CRTC keeps its origin, so the turned panel must still fit the X screen. Without screen
+            // resize the server refuses such a request with an opaque status; refuse it here instead.
+            let screen = conn
+                .get_geometry(root)
+                .map_err(FlameError::io)?
+                .reply()
+                .map_err(FlameError::io)?;
+            let (width, height) = rotated_extent(info.width, info.height, info.rotation, bit);
+            if !within_screen(
+                i32::from(info.x),
+                i32::from(info.y),
+                width,
+                height,
+                (screen.width, screen.height),
+            ) {
+                return Err(FlameError::invalid(
+                    "rotation exceeds the X screen; screen resize is not implemented",
+                ));
+            }
             let state = CrtcState {
                 crtc,
                 x: info.x,
@@ -184,6 +203,32 @@ pub fn rotation_bit(rotation: Rotation) -> randr::Rotation {
         Rotation::Inverted => randr::Rotation::ROTATE180,
         Rotation::Left => randr::Rotation::ROTATE270,
     }
+}
+
+/// Size a CRTC occupies once its rotation changes from `current` to `next`, given the size it is
+/// displayed at now. A quarter turn in either state swaps the axes.
+#[must_use]
+pub fn rotated_extent(
+    width: u16,
+    height: u16,
+    current: randr::Rotation,
+    next: randr::Rotation,
+) -> (u16, u16) {
+    let (native_width, native_height) = if is_quarter_turn(current) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    if is_quarter_turn(next) {
+        (native_height, native_width)
+    } else {
+        (native_width, native_height)
+    }
+}
+
+fn is_quarter_turn(rotation: randr::Rotation) -> bool {
+    let quarter = u16::from(randr::Rotation::ROTATE90) | u16::from(randr::Rotation::ROTATE270);
+    u16::from(rotation) & quarter != 0
 }
 
 /// True when a `width` x `height` rectangle at (`x`, `y`) lies inside a `screen` sized X screen.
@@ -292,6 +337,40 @@ mod tests {
         assert_eq!(rotation_bit(Rotation::Right), randr::Rotation::ROTATE90);
         assert_eq!(rotation_bit(Rotation::Inverted), randr::Rotation::ROTATE180);
         assert_eq!(rotation_bit(Rotation::Left), randr::Rotation::ROTATE270);
+    }
+
+    #[test]
+    fn rotation_swaps_the_extent_only_on_quarter_turns() {
+        let (width, height) = (1920, 1080);
+        assert_eq!(
+            rotated_extent(width, height, randr::Rotation::ROTATE0, randr::Rotation::ROTATE0),
+            (1920, 1080)
+        );
+        assert_eq!(
+            rotated_extent(width, height, randr::Rotation::ROTATE0, randr::Rotation::ROTATE180),
+            (1920, 1080)
+        );
+        assert_eq!(
+            rotated_extent(width, height, randr::Rotation::ROTATE0, randr::Rotation::ROTATE270),
+            (1080, 1920)
+        );
+        // A panel already shown in portrait returns to its native landscape size.
+        assert_eq!(
+            rotated_extent(1080, 1920, randr::Rotation::ROTATE90, randr::Rotation::ROTATE0),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn rotated_portrait_must_fit_a_landscape_screen() {
+        let turned = rotated_extent(
+            1920,
+            1080,
+            randr::Rotation::ROTATE0,
+            randr::Rotation::ROTATE90,
+        );
+        assert!(!within_screen(0, 0, turned.0, turned.1, (1920, 1080)));
+        assert!(within_screen(0, 0, turned.0, turned.1, (1080, 1920)));
     }
 
     #[test]
