@@ -2,7 +2,6 @@
 //! opener: the effective `inode/directory` default (user `mimeapps.list` first, then
 //! the XDG config/data search order) selects `FlameWM` Explorer or an installed,
 //! non-FlameWM desktop entry; any uncertainty selects `FlameWM` Explorer.
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -48,32 +47,26 @@ pub trait DirectorySpawner {
 /// the `applications/` subdirectory of the data home and data dirs.
 #[must_use]
 pub fn mimeapps_search_paths() -> Vec<PathBuf> {
-    let xdg = flamewm_api::paths::XdgDirs::from_env();
-    let config_home = xdg.config_dir().map(PathBuf::from);
-    let data_home = xdg.data_dir().map(PathBuf::from);
-    let config_dirs = split_env("XDG_CONFIG_DIRS", "/etc/xdg");
-    let data_dirs = split_env("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
-    config_home
+    mimeapps_search_paths_in(&flamewm_api::paths::XdgDirs::from_env())
+}
+
+fn mimeapps_search_paths_in(xdg: &flamewm_api::paths::XdgDirs) -> Vec<PathBuf> {
+    xdg.config_dir()
         .into_iter()
-        .chain(config_dirs)
+        .chain(xdg.config_dirs().iter().map(PathBuf::as_path))
         .map(|dir| dir.join("mimeapps.list"))
         .chain(
-            data_home
+            xdg.data_search_dirs()
                 .into_iter()
-                .chain(data_dirs)
                 .map(|dir| dir.join("applications/mimeapps.list")),
         )
         .collect()
 }
 
-fn split_env(name: &str, fallback: &str) -> Vec<PathBuf> {
-    let value: OsString = std::env::var_os(name).unwrap_or_else(|| fallback.into());
-    std::env::split_paths(&value).collect()
-}
-
-/// First `[Default Applications]` entry for `mime` in one `mimeapps.list` text.
+/// Ordered `[Default Applications]` ids for `mime` in one `mimeapps.list` text. Empty when the
+/// key is absent or names no id.
 #[must_use]
-pub fn default_in_mimeapps(content: &str, mime: &str) -> Option<String> {
+pub fn default_in_mimeapps(content: &str, mime: &str) -> Vec<String> {
     let mut in_defaults = false;
     for line in content.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -89,28 +82,37 @@ pub fn default_in_mimeapps(content: &str, mime: &str) -> Option<String> {
             return value
                 .split(';')
                 .map(str::trim)
-                .find(|id| !id.is_empty())
-                .map(str::to_owned);
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
         }
     }
-    None
+    Vec::new()
 }
 
-/// Pure decision: the first mimeapps file that names a directory default wins.
-/// Missing, unknown or uninstalled defaults fall back to `FlameWM` Explorer.
+/// Pure decision: the first mimeapps file that names a directory default decides, and its ids
+/// are tried in order. The first installed id wins; `FlameWM` Explorer listed before any other
+/// id wins too. Missing, unknown or uninstalled defaults fall back to `FlameWM` Explorer.
 #[must_use]
 pub fn decide_directory_handler(
     mimeapps_texts: &[Option<String>],
     installed: impl Fn(&str) -> bool,
 ) -> DirectoryHandler {
-    let chosen = mimeapps_texts
+    let ids = mimeapps_texts
         .iter()
         .flatten()
-        .find_map(|text| default_in_mimeapps(text, DIRECTORY_MIME));
-    match chosen {
-        Some(id) if id != FLAMEWM_EXPLORER_ID && installed(&id) => DirectoryHandler::Desktop(id),
-        _ => DirectoryHandler::FlameExplorer,
+        .map(|text| default_in_mimeapps(text, DIRECTORY_MIME))
+        .find(|ids| !ids.is_empty())
+        .unwrap_or_default();
+    for id in &ids {
+        if id.as_str() == FLAMEWM_EXPLORER_ID {
+            return DirectoryHandler::FlameExplorer;
+        }
+        if installed(id) {
+            return DirectoryHandler::Desktop(id.clone());
+        }
     }
+    DirectoryHandler::FlameExplorer
 }
 
 fn installed_desktop_entry(id: &str) -> bool {
@@ -489,15 +491,65 @@ mod tests {
     fn default_parser_reads_only_default_applications_section() {
         let text = "[Added Associations]\ninode/directory=a.desktop;\n[Default Applications]\ninode/directory=b.desktop;c.desktop;\n";
         assert_eq!(
-            default_in_mimeapps(text, "inode/directory").as_deref(),
-            Some("b.desktop")
+            default_in_mimeapps(text, "inode/directory"),
+            ["b.desktop", "c.desktop"]
         );
-        assert_eq!(
+        assert!(
             default_in_mimeapps(
                 "[Added Associations]\ninode/directory=a.desktop;\n",
                 "inode/directory"
-            ),
-            None
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn directory_default_uses_first_installed_id_in_list_order() {
+        let text = "[Default Applications]\ninode/directory=b.desktop;c.desktop;\n";
+        let handler = decide_directory_handler(&[Some(text.to_owned())], |id| id == "c.desktop");
+        assert_eq!(handler, DirectoryHandler::Desktop("c.desktop".into()));
+    }
+
+    #[test]
+    fn directory_default_with_no_installed_id_falls_back_to_explorer() {
+        let text = "[Default Applications]\ninode/directory=b.desktop;c.desktop;\n";
+        let handler = decide_directory_handler(&[Some(text.to_owned())], |_| false);
+        assert_eq!(handler, DirectoryHandler::FlameExplorer);
+    }
+
+    #[test]
+    fn explorer_listed_before_an_installed_app_wins() {
+        let text = "[Default Applications]\ninode/directory=flamewm-explorer.desktop;org.kde.dolphin.desktop;\n";
+        let handler = decide_directory_handler(&[Some(text.to_owned())], DOLPHIN_INSTALLED);
+        assert_eq!(handler, DirectoryHandler::FlameExplorer);
+    }
+
+    fn xdg_from(vars: &[(&str, &str)]) -> flamewm_api::paths::XdgDirs {
+        flamewm_api::paths::XdgDirs::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| std::ffi::OsString::from(*value))
+        })
+    }
+
+    #[test]
+    fn mimeapps_search_paths_follow_xdg_dir_rules() {
+        // An empty XDG_DATA_DIRS selects the packaged defaults, and relative entries are skipped
+        // instead of being searched against the working directory.
+        let xdg = xdg_from(&[
+            ("HOME", "/home/u"),
+            ("XDG_DATA_DIRS", ""),
+            ("XDG_CONFIG_DIRS", "relative:/opt/conf"),
+        ]);
+        assert_eq!(
+            mimeapps_search_paths_in(&xdg),
+            vec![
+                PathBuf::from("/home/u/.config/mimeapps.list"),
+                PathBuf::from("/opt/conf/mimeapps.list"),
+                PathBuf::from("/home/u/.local/share/applications/mimeapps.list"),
+                PathBuf::from("/usr/local/share/applications/mimeapps.list"),
+                PathBuf::from("/usr/share/applications/mimeapps.list"),
+            ]
         );
     }
 }

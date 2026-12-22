@@ -1,5 +1,9 @@
 //! Percent codec shared by `file://` URI and URI-list parsers.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
+
 /// Decodes `%XX` escapes byte by byte.
 ///
 /// Both hex cases are accepted and `+` stays literal. A `%` not followed by two hex digits,
@@ -43,11 +47,56 @@ pub fn percent_encode_path(bytes: &[u8]) -> String {
     encoded
 }
 
+/// The local path named by an empty-host `file://` URI, with every `%XX` escape decoded.
+///
+/// `None` for any other URI (including a non-empty host), a malformed escape, or a path with a
+/// NUL byte. The decoded bytes are kept exactly, so a non-UTF-8 path is returned unchanged.
+#[must_use]
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let encoded = uri.strip_prefix("file://")?;
+    if !encoded.starts_with('/') {
+        return None;
+    }
+    let bytes = percent_decode_bytes(encoded.as_bytes())?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_decodes_to_its_local_path() {
+        assert_eq!(
+            file_uri_to_path("file:///tmp/a%20b"),
+            Some(PathBuf::from("/tmp/a b"))
+        );
+        assert_eq!(
+            file_uri_to_path("file:///tmp/%e2%9c%93"),
+            Some(PathBuf::from("/tmp/\u{2713}"))
+        );
+        assert!(file_uri_to_path("file:///tmp/%ff").is_some_and(|path| path.to_str().is_none()));
+    }
+
+    #[test]
+    fn file_uri_rejects_non_local_and_malformed_forms() {
+        assert_eq!(file_uri_to_path("file://host/tmp/a"), None);
+        assert_eq!(file_uri_to_path("file://"), None);
+        assert_eq!(file_uri_to_path("https://example.org/a"), None);
+        assert_eq!(file_uri_to_path("/tmp/a b"), None);
+        assert_eq!(file_uri_to_path("file:///tmp/a%2"), None);
+        assert_eq!(file_uri_to_path("file:///tmp/a%00"), None);
     }
 }

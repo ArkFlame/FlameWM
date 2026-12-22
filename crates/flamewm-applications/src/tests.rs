@@ -466,10 +466,50 @@ fn from_file_expands_field_codes() {
             "myapp".to_owned(),
             "Field Codes".to_owned(),
             desktop,
-            "file:///tmp/input".to_owned(),
+            "/tmp/input".to_owned(),
         ]
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn expand_exec_file_codes_receive_local_paths_and_url_codes_keep_uris() {
+    let options = ApplicationLaunchOptions {
+        extra_args: Vec::new(),
+        uris: vec!["file:///tmp/a%20b".into(), "https://example.org/x y".into()],
+    };
+    assert_eq!(
+        expand_exec("prog %f", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "/tmp/a b"]
+    );
+    assert_eq!(
+        expand_exec("prog %F", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "/tmp/a b", "https://example.org/x y"]
+    );
+    assert_eq!(
+        expand_exec("prog --file=%f", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "--file=/tmp/a b"]
+    );
+    assert_eq!(
+        expand_exec("prog %u", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "file:///tmp/a%20b"]
+    );
+    assert_eq!(
+        expand_exec("prog %U", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "file:///tmp/a%20b", "https://example.org/x y"]
+    );
+}
+
+#[test]
+fn expand_exec_file_codes_keep_non_local_file_uris() {
+    let options = ApplicationLaunchOptions {
+        extra_args: Vec::new(),
+        uris: vec!["file://host/tmp/a".into()],
+    };
+    assert_eq!(
+        expand_exec("prog %f", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", "file://host/tmp/a"]
+    );
 }
 
 #[test]

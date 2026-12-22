@@ -819,14 +819,9 @@ impl LaunchTarget {
 /// The local path named by `uri`, only for an unambiguous empty-host `file://` URI whose decoded
 /// bytes re-encode to exactly `uri`. Anything else returns `None` and keeps the URI verbatim.
 fn decode_file_uri(uri: &str) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let path = uri.strip_prefix("file://")?.strip_prefix('/')?;
-    let encoded = format!("/{path}");
-    let bytes = flamewm_api::uri::percent_decode_bytes(encoded.as_bytes())?;
-    if bytes.contains(&0) || flamewm_api::uri::percent_encode_path(&bytes) != encoded {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_vec(bytes)))
+    let path = flamewm_api::uri::file_uri_to_path(uri)?;
+    let encoded = flamewm_api::uri::percent_encode_path(path.as_os_str().as_encoded_bytes());
+    (uri.strip_prefix("file://") == Some(encoded.as_str())).then_some(path)
 }
 
 /// Identity of one launch: the application plus the target it opens. `None` is an

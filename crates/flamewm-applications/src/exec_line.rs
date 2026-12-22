@@ -110,12 +110,13 @@ pub(super) fn expand_exec_tokens(
                     }
                 }
                 Some(code @ ('f' | 'u')) => {
-                    if let Some(value) = options.uris.first() {
+                    if let Some(uri) = options.uris.first() {
+                        let value = field_value(code, uri);
                         // Only a whole-token `%f`/`%u` can start an option; `--x=%f` cannot.
                         if output.is_empty() && token.as_str() == format!("%{code}") {
-                            output.push_str(&guard_uri_arg(value));
+                            output.push_str(&guard_uri_arg(&value));
                         } else {
-                            output.push_str(value);
+                            output.push_str(&value);
                         }
                     }
                 }
@@ -125,12 +126,9 @@ pub(super) fn expand_exec_tokens(
                             "list Exec field code must be standalone",
                         ));
                     }
-                    argv.extend(
-                        options
-                            .uris
-                            .iter()
-                            .map(|uri| guard_uri_arg(uri).into_owned()),
-                    );
+                    argv.extend(options.uris.iter().map(|uri| {
+                        guard_uri_arg(&field_value(code, uri)).into_owned()
+                    }));
                 }
                 // Deprecated by the XDG Desktop Entry spec: must be ignored (removed).
                 Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
@@ -148,6 +146,19 @@ pub(super) fn expand_exec_tokens(
     }
     argv.extend(options.extra_args.iter().cloned());
     Ok(argv)
+}
+
+/// The text a field code substitutes for one URI. `%f`/`%F` take a local path, so an empty-host
+/// `file://` URI becomes the path it names; `%u`/`%U` and every other URI are passed unchanged.
+/// A file URI whose path is not UTF-8 cannot be an argv string and also stays unchanged.
+fn field_value(code: char, uri: &str) -> std::borrow::Cow<'_, str> {
+    if matches!(code, 'f' | 'F')
+        && let Some(path) = flamewm_api::uri::file_uri_to_path(uri)
+        && let Ok(text) = path.into_os_string().into_string()
+    {
+        return std::borrow::Cow::Owned(text);
+    }
+    std::borrow::Cow::Borrowed(uri)
 }
 
 #[cfg(test)]
