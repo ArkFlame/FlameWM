@@ -16,8 +16,7 @@ fn successful_wm_exit_stops_session_without_restarting_it() {
 
 #[test]
 fn logout_cleanup_reaps_only_managed_children_without_restart() {
-    let (reader, _writer) = UnixStream::pair().unwrap();
-    let _ = WAKEUP.set(reader);
+    keep_wakeup_pipe_open();
     let make_plan = |role| ProcessPlan {
         role,
         program: if role == SessionRole::WindowManager {
@@ -46,6 +45,7 @@ fn logout_cleanup_reaps_only_managed_children_without_restart() {
             graceful_stop_ms: 5,
             ..SupervisorPolicy::default()
         }),
+        retired: false,
     };
     let desktop_plan = make_plan(SessionRole::Desktop);
     let desktop_child = Command::new(&desktop_plan.program)
@@ -60,6 +60,7 @@ fn logout_cleanup_reaps_only_managed_children_without_restart() {
             graceful_stop_ms: 5,
             ..SupervisorPolicy::default()
         }),
+        retired: false,
     };
     let mut children = vec![wm, desktop];
     let managed_pids = [wm_pid, desktop_pid];
@@ -410,7 +411,92 @@ fn running_test_child(program: &str, arguments: &[&str]) -> Running {
             .spawn()
             .expect("spawn test child"),
         supervisor: ProcessSupervisorPolicy::default(),
+        retired: false,
     }
+}
+
+/// Installs the process-wide wakeup pipe and keeps its writer open for the whole test binary.
+/// A reader whose writer was dropped reports EOF to whichever test supervises next.
+fn keep_wakeup_pipe_open() {
+    static WRITER: std::sync::OnceLock<UnixStream> = std::sync::OnceLock::new();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    let _ = WAKEUP.set(reader);
+    let _ = WRITER.set(writer);
+}
+
+fn test_plan(role: SessionRole, program: &str, arguments: &[&str]) -> ProcessPlan {
+    ProcessPlan {
+        role,
+        program: PathBuf::from(program),
+        arguments: arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect(),
+        environment: BTreeMap::new(),
+        required: false,
+    }
+}
+
+#[test]
+fn exited_desktop_replacement_drops_its_slot_and_the_session_keeps_running() {
+    keep_wakeup_pipe_open();
+    let parent = getppid().expect("test process has a parent");
+    let wm_plan = test_plan(SessionRole::WindowManager, "/bin/sh", &["-c", "sleep 0.5"]);
+    let desktop_plan = test_plan(SessionRole::Desktop, "/bin/false", &[]);
+    let wm = spawn(wm_plan.clone()).expect("spawn window manager");
+    let mut desktop = spawn_replacement(desktop_plan.clone()).expect("spawn replacement");
+    desktop.child.wait().expect("wait for replacement exit");
+    let desktop_pid = desktop.child.id();
+    let mut children = vec![wm, desktop];
+    let role_plans = [wm_plan, desktop_plan];
+    let result = supervise(&mut children, parent, &role_plans, &AtomicBool::new(false));
+    // The session ends with the window manager, so the replacement's exit must not end it early.
+    assert!(
+        children[0].child.try_wait().expect("try_wait").is_some(),
+        "session returned before the window manager exited"
+    );
+    assert!(result.is_ok(), "supervise failed: {result:?}");
+    assert!(children[1].retired, "the replacement's slot was not dropped");
+    assert_eq!(
+        children[1].child.id(),
+        desktop_pid,
+        "the replacement must not be respawned"
+    );
+    let cleanup = stop_all(&mut children);
+    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+}
+
+#[test]
+fn failed_respawn_fallback_keeps_its_spent_budget_and_never_restarts_the_original() {
+    keep_wakeup_pipe_open();
+    let parent = getppid().expect("test process has a parent");
+    let wm_plan = test_plan(SessionRole::WindowManager, "/bin/sh", &["-c", "sleep 0.5"]);
+    // The original desktop crashes once, then its plan cannot be respawned.
+    let mut desktop = spawn(test_plan(SessionRole::Desktop, "/bin/false", &[])).expect("spawn");
+    desktop.supervisor = ProcessSupervisorPolicy::new(SupervisorPolicy {
+        initial_backoff_ms: 1,
+        maximum_backoff_ms: 1,
+        graceful_stop_ms: 5,
+        ..SupervisorPolicy::default()
+    });
+    desktop.child.wait().expect("wait for desktop crash");
+    let role_plans = [
+        wm_plan.clone(),
+        test_plan(SessionRole::Desktop, "/nonexistent/flamewm-test-desktop", &[]),
+        test_plan(SessionRole::Shell, "/bin/sleep", &["30"]),
+    ];
+    let mut children = vec![spawn(wm_plan).expect("spawn window manager"), desktop];
+    let result = supervise(&mut children, parent, &role_plans, &AtomicBool::new(false));
+    let fallback_spent = children
+        .get(1)
+        .is_some_and(|child| child.supervisor.gave_up());
+    let cleanup = stop_all(&mut children);
+    assert!(result.is_ok(), "supervise failed: {result:?}");
+    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+    assert!(
+        fallback_spent,
+        "a fallback that replaced a failed respawn must keep its spent budget"
+    );
 }
 
 #[test]

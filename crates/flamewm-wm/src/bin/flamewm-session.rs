@@ -440,7 +440,7 @@ fn start_wm_or_fallback(
                 match recovery.decision {
                     SupervisorDecision::GiveUp => {
                         role_plans[0] = fallback_plan(&original, &log_path_text());
-                        running.push(spawn(role_plans[0].clone())?);
+                        running.push(spawn_replacement(role_plans[0].clone())?);
                         return Ok(());
                     }
                     SupervisorDecision::RestartAfter(delay) => {
@@ -485,7 +485,7 @@ fn start_wm_or_fallback(
                 match recovery.decision {
                     SupervisorDecision::GiveUp => {
                         role_plans[0] = fallback_plan(&original, &log_path_text());
-                        running.push(spawn(role_plans[0].clone())?);
+                        running.push(spawn_replacement(role_plans[0].clone())?);
                         return Ok(());
                     }
                     SupervisorDecision::RestartAfter(delay) => {

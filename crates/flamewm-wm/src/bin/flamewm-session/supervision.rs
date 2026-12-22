@@ -59,6 +59,9 @@ pub(super) struct Running {
     pub(super) plan: ProcessPlan,
     pub(super) child: Child,
     pub(super) supervisor: ProcessSupervisorPolicy,
+    /// Set when a desktop or shell replacement exited and its slot was dropped. The exit stays
+    /// cached in `child`, so the scan must skip it or the same status repeats on every pass.
+    pub(super) retired: bool,
 }
 
 /// Spawns a non-critical component (desktop or shell) without waiting out its startup grace. When
@@ -107,7 +110,15 @@ fn start_fallback(plan: &mut ProcessPlan) -> Result<Running, String> {
         "starting the fallback instead; the session continues",
     );
     *plan = fallback_plan(plan, &log_path_text());
-    spawn(plan.clone())
+    spawn_replacement(plan.clone())
+}
+
+/// Starts a fallback that takes over a slot. Its restart budget is spent, so its exit is final
+/// for the slot and the original plan is never respawned in its place.
+pub(super) fn spawn_replacement(plan: ProcessPlan) -> Result<Running, String> {
+    let mut child = spawn(plan)?;
+    child.supervisor.exhaust();
+    Ok(child)
 }
 
 pub(super) fn role_label(role: SessionRole) -> &'static str {
@@ -166,6 +177,7 @@ pub(super) fn spawn(plan: ProcessPlan) -> Result<Running, String> {
         plan,
         child,
         supervisor: ProcessSupervisorPolicy::default(),
+        retired: false,
     })
 }
 
@@ -208,6 +220,9 @@ pub(super) fn supervise(
     loop {
         check_parent(parent, stop_requested)?;
         let exits = scan_exits(children.len(), |index| {
+            if children[index].retired {
+                return Ok(None);
+            }
             children[index]
                 .child
                 .try_wait()
@@ -227,6 +242,25 @@ pub(super) fn supervise(
                 children[0].supervisor.request_stop();
                 return Ok(());
             }
+            if children[index].supervisor.gave_up() {
+                // A replacement never restarts the plan it replaced. The WM fallback is the last
+                // resort, so its exit ends the session. A desktop or shell fallback drops only its
+                // own slot: the WM and the other roles keep running.
+                if index == 0 {
+                    session_diagnostics::log(
+                        role_label(SessionRole::WindowManager),
+                        "fallback exited; ending the session",
+                    );
+                    children[0].supervisor.request_stop();
+                    return Ok(());
+                }
+                session_diagnostics::log(
+                    role_label(children[index].plan.role),
+                    "fallback exited; its slot is dropped and the session continues without it",
+                );
+                children[index].retired = true;
+                continue;
+            }
             match children[index].supervisor.child_exited(exit) {
                 SupervisorDecision::GiveUp => {
                     let role = children[index].plan.role;
@@ -245,7 +279,7 @@ pub(super) fn supervise(
                         role_label(role),
                         "restart budget exhausted; starting the fallback instead",
                     );
-                    children[index] = spawn(fallback_plan_with_cause(
+                    children[index] = spawn_replacement(fallback_plan_with_cause(
                         &role_plans[index],
                         &log_path_text(),
                         "kept crashing and exhausted the restart budget",
@@ -265,8 +299,11 @@ pub(super) fn supervise(
                     let plan = role_plans[index].clone();
                     let supervisor = children[index].supervisor.clone();
                     check_stop(stop_requested)?;
-                    let child = match spawn(plan.clone()) {
-                        Ok(child) => child,
+                    children[index] = match spawn(plan.clone()) {
+                        Ok(mut child) => {
+                            child.supervisor = supervisor;
+                            child
+                        }
                         Err(error) => {
                             let recovery = abort_recovery(
                                 plan.role,
@@ -280,11 +317,9 @@ pub(super) fn supervise(
                                 role_label(plan.role),
                                 "respawn failed; starting the fallback instead",
                             );
-                            spawn(fallback_plan(&plan, &log_path_text()))?
+                            spawn_replacement(fallback_plan(&plan, &log_path_text()))?
                         }
                     };
-                    children[index] = child;
-                    children[index].supervisor = supervisor;
                     if index == 0 {
                         if let Err(error) = wait_ready(&mut children[0], parent, stop_requested) {
                             // Teardown during WM restart is not a WM failure: no record, no
@@ -302,7 +337,10 @@ pub(super) fn supervise(
                             record_failure(&recovery.record);
                             let _ = stop_role(&mut children[0]);
                             check_stop(stop_requested)?;
-                            children[0] = spawn(fallback_plan(&role_plans[0], &log_path_text()))?;
+                            children[0] = spawn_replacement(fallback_plan(
+                                &role_plans[0],
+                                &log_path_text(),
+                            ))?;
                         }
                         // Dependents reuse the original launch plans, strictly after WM readiness.
                         for plan in role_plans.iter().skip(1) {

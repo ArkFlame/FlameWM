@@ -894,6 +894,13 @@ impl ProcessSupervisorPolicy {
         self.gave_up
     }
 
+    /// Spends the restart budget of a replacement, a fallback that takes over a slot. The
+    /// supervisor never restarts such a child, so its exit is final for the slot and never
+    /// respawns the plan it replaced.
+    pub fn exhaust(&mut self) {
+        self.gave_up = true;
+    }
+
     pub fn request_stop(&mut self) -> SupervisorDecision {
         self.stopping = true;
         SupervisorDecision::StopCleanly
