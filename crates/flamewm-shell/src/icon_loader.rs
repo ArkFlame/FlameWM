@@ -32,8 +32,8 @@ fn refresh_icon_index(resolver: &mut IconResolver, rebuilder: &ThemeRebuilder) -
     true
 }
 
-/// Resolves one shell icon raster: the requested name, then the generic
-/// application role, then the bundled theme-independent glyph. Brand rasters
+/// Resolves one shell icon raster: the requested name, then the themed generic
+/// application names, then the bundled theme-independent glyph. Brand rasters
 /// are never returned, and a miss is never cached as final by the caller.
 fn resolve_icon_raster(
     resolver: &mut IconResolver,
@@ -43,11 +43,13 @@ fn resolve_icon_raster(
     let accept = |raster: &Rgb8Raster| !is_brand_fallback(raster);
     candidate_names(name)
         .find_map(|candidate| resolver.prepare_name(candidate, size).ok().filter(accept))
+        // A missing launcher icon still shows a normal application icon from the
+        // current theme (theme inheritance and pixmaps included), not a blank row.
+        // The bundled glyph is only the last resort when the theme has none of them.
         .or_else(|| {
-            resolver
-                .prepare_name(GENERIC_APP_ICON, size)
-                .ok()
-                .filter(accept)
+            GENERIC_APP_ICONS.iter().find_map(|generic| {
+                resolver.prepare_name(*generic, size).ok().filter(accept)
+            })
         })
         .or_else(|| {
             resolver
@@ -124,6 +126,14 @@ fn lowercase_if_needed(s: &str) -> Cow<'_, str> {
 /// Generic application glyph used when an application name misses. Brand
 /// artwork is still rejected by `is_brand_fallback`.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
+/// Themed generic application names tried, in order, after the requested name
+/// misses and before the bundled glyph. Themes vary in which of these they
+/// ship; the lookup follows theme inheritance and pixmaps like any other name.
+const GENERIC_APP_ICONS: &[&str] = &[
+    GENERIC_APP_ICON,
+    "applications-other",
+    "application-default-icon",
+];
 /// Bound on visible requests waiting for worker queue capacity.
 const RETRY_CAP: usize = 64;
 /// Upper bound on coalesced in-flight keys per target. A slot holds a handful of name and size
@@ -798,6 +808,43 @@ mod tests {
         assert!(
             raster.source.ends_with("xterm.ppm"),
             "got {}",
+            raster.source
+        );
+    }
+
+    #[test]
+    fn missing_app_icon_falls_back_to_the_themed_generic_application_icon() {
+        let themes = std::env::temp_dir().join(format!(
+            "flamewm-generic-app-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&themes);
+        let icons = themes.join("icons/breeze/16x16/apps");
+        std::fs::create_dir_all(&icons).expect("theme dir");
+        std::fs::write(
+            themes.join("icons/breeze/index.theme"),
+            "[Icon Theme]\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n",
+        )
+        .expect("index.theme");
+        // Only the theme ships the generic role here (the packaged assets do not),
+        // so the miss must take the themed lookup - inheritance and pixmaps follow
+        // the same shared index - instead of dropping straight to the bundled glyph.
+        let mut bytes = b"P6\n1 1\n255\n".to_vec();
+        bytes.extend_from_slice(&[200, 10, 10]);
+        std::fs::write(icons.join("application-x-executable.ppm"), bytes).expect("generic icon");
+        let mut resolver = IconResolver::new(
+            workspace_root(),
+            vec!["Breeze".to_owned()],
+            vec![themes.clone()],
+            0,
+        );
+        let raster = resolve_icon_raster(&mut resolver, "ks-menu-missing", IconSize::new(16, 16))
+            .expect("a missing launcher icon must still resolve");
+        let _ = std::fs::remove_dir_all(&themes);
+        assert!(
+            raster.source.ends_with("application-x-executable.ppm"),
+            "themed generic application icon expected, got {}",
             raster.source
         );
     }

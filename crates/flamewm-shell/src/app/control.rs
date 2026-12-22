@@ -284,6 +284,12 @@ impl ShellLoop {
                             // Reopening the menu clears any stale launch error.
                             self.start_error = None;
                             self.active_start_launch = None;
+                            // A real open re-applies the configured initial view here,
+                            // before projection. `open_start_surface` deliberately does
+                            // not reset it: an explicit rail category selection keeps the
+                            // `Categories` view instead of being flipped back to the flat
+                            // All Programs list.
+                            self.reset_start_view();
                             // Reset before projection: open_start_surface only resets on a
                             // fresh session, and a Transfer arrives with start_open still set.
                             self.start_scroll = 0;
@@ -567,6 +573,10 @@ impl ShellLoop {
                         .map_err(UiBackendError::Renderer)?;
                     self.context_menu = None;
                     let start_reopened = if let Some(output) = start_output {
+                        // Restoring after a context menu is a real Start open, so it
+                        // re-applies the configured view; only a rail category selection
+                        // keeps the category view.
+                        self.reset_start_view();
                         match self.open_start_surface(runtime, &output, Instant::now()) {
                             Ok(opened) => opened,
                             Err(error) => {

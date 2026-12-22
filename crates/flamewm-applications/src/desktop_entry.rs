@@ -785,7 +785,18 @@ pub(super) fn desktop_environment_matches(
     // Only `XDG_CURRENT_DESKTOP` names registered desktops. `DESKTOP_SESSION` holds a session-file
     // stem (`plasmawayland`), which matches no `OnlyShowIn` value and could only hide entries.
     let current = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let Some(current) = current else {
+    desktop_environment_matches_current(current.as_deref(), values)
+}
+
+/// [`desktop_environment_matches`] against an explicit `XDG_CURRENT_DESKTOP` value, so the
+/// freedesktop `OnlyShowIn`/`NotShowIn` rules are testable without mutating the process
+/// environment. `None` (unset or empty) matches every entry: a desktop that does not identify
+/// itself must not hide launchers it cannot judge.
+fn desktop_environment_matches_current(
+    current: Option<&str>,
+    values: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let Some(current) = current.filter(|value| !value.is_empty()) else {
         return true;
     };
     let names: Vec<&str> = current
@@ -1259,5 +1270,46 @@ mod details_tests {
         fs::remove_file(&file).unwrap();
         assert_eq!(d.name, "Demo App");
         assert!(desktop_file_details(&file).is_err());
+    }
+}
+
+#[cfg(test)]
+mod environment_filter_tests {
+    use super::*;
+
+    fn visibility(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn only_show_in_lists_filter_by_the_current_desktop_name() {
+        let values = visibility(&[("OnlyShowIn", "KDE;GNOME;")]);
+        assert!(desktop_environment_matches_current(Some("KDE"), &values));
+        assert!(desktop_environment_matches_current(
+            Some("ubuntu:GNOME"),
+            &values
+        ));
+        assert!(!desktop_environment_matches_current(Some("XFCE"), &values));
+        // An unidentified desktop cannot judge `OnlyShowIn`, so it never hides a launcher.
+        assert!(desktop_environment_matches_current(None, &values));
+        assert!(desktop_environment_matches_current(Some(""), &values));
+    }
+
+    #[test]
+    fn not_show_in_lists_filter_by_the_current_desktop_name() {
+        let values = visibility(&[("NotShowIn", "KDE;")]);
+        assert!(!desktop_environment_matches_current(Some("KDE"), &values));
+        assert!(desktop_environment_matches_current(Some("GNOME"), &values));
+        assert!(desktop_environment_matches_current(None, &values));
+    }
+
+    #[test]
+    fn entries_without_desktop_lists_are_never_hidden() {
+        let values = visibility(&[("NoDisplay", "true"), ("TryExec", "missing")]);
+        assert!(desktop_environment_matches_current(None, &values));
+        assert!(desktop_environment_matches_current(Some("KDE"), &values));
     }
 }

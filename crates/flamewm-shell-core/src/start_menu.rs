@@ -89,23 +89,133 @@ impl StartCategory {
 }
 
 /// Single category table: raw desktop category value -> presentation bucket.
-/// Matches the shell projection mapping exactly, including the
-/// `settings | system -> System` row and the `Utilities` default.
+///
+/// The freedesktop main categories plus the "Additional Categories" a menu
+/// presentation must still file somewhere; unlisted values fall to `Utilities`.
+/// Matching the shell projection seam (`application_matches_category`) exactly,
+/// including the `settings | system -> System` row and the `Utilities` default.
 #[must_use]
 pub fn presentation_key(raw_category: &str) -> Option<StartBucket> {
-    match raw_category.to_ascii_lowercase().as_str() {
-        "accessories" | "utility" | "education" | "office" | "science" => {
-            Some(StartBucket::Utilities)
-        }
-        "development" => Some(StartBucket::Development),
-        "game" | "games" => Some(StartBucket::Games),
-        "graphics" => Some(StartBucket::Graphics),
-        "network" | "internet" => Some(StartBucket::Internet),
-        "audiovideo" | "audio" | "video" | "multimedia" => Some(StartBucket::Multimedia),
-        "settings" | "system" => Some(StartBucket::System),
-        _ => None,
-    }
+    let raw = raw_category.trim();
+    // Whole-token match first: multiword keys such as `AudioVideo` are one value.
+    key_for_token(raw).or_else(|| {
+        // Vendor tokens wrap a known word (`Multimedia-Tools`, `System-Tools`).
+        // File them by that word instead of dropping the launcher into the
+        // Utilities catch-all, without guessing about unrelated vendor names.
+        raw.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .find_map(key_for_token)
+    })
 }
+
+/// Case-insensitive lookup of one desktop category token in the presentation table.
+fn key_for_token(token: &str) -> Option<StartBucket> {
+    PRESENTATION_KEYS
+        .iter()
+        .find(|(key, _)| token.eq_ignore_ascii_case(key))
+        .map(|(_, bucket)| *bucket)
+}
+
+/// One row per recognized category token, main categories first, then the
+/// freedesktop Additional Categories Plasma menus also file. Ordered only for
+/// readability; a token appears once.
+const PRESENTATION_KEYS: &[(&str, StartBucket)] = &[
+    // Main categories.
+    ("accessories", StartBucket::Utilities),
+    ("utility", StartBucket::Utilities),
+    ("development", StartBucket::Development),
+    ("education", StartBucket::Utilities),
+    ("game", StartBucket::Games),
+    ("games", StartBucket::Games),
+    ("graphics", StartBucket::Graphics),
+    ("network", StartBucket::Internet),
+    ("internet", StartBucket::Internet),
+    ("audiovideo", StartBucket::Multimedia),
+    ("audio", StartBucket::Multimedia),
+    ("video", StartBucket::Multimedia),
+    ("multimedia", StartBucket::Multimedia),
+    ("office", StartBucket::Utilities),
+    ("science", StartBucket::Utilities),
+    ("settings", StartBucket::System),
+    ("system", StartBucket::System),
+    // Additional categories (freedesktop Desktop Menu Specification).
+    ("ide", StartBucket::Development),
+    ("debugger", StartBucket::Development),
+    ("revisioncontrol", StartBucket::Development),
+    ("translation", StartBucket::Development),
+    ("webdevelopment", StartBucket::Development),
+    ("building", StartBucket::Development),
+    ("parallelcomputing", StartBucket::Development),
+    ("2dgraphics", StartBucket::Graphics),
+    ("3dgraphics", StartBucket::Graphics),
+    ("vectorgraphics", StartBucket::Graphics),
+    ("rastergraphics", StartBucket::Graphics),
+    ("guidesigner", StartBucket::Graphics),
+    ("photography", StartBucket::Graphics),
+    ("publishing", StartBucket::Graphics),
+    ("scanning", StartBucket::Graphics),
+    ("ocr", StartBucket::Graphics),
+    ("imageprocessing", StartBucket::Graphics),
+    ("art", StartBucket::Graphics),
+    ("actiongame", StartBucket::Games),
+    ("adventuregame", StartBucket::Games),
+    ("arcadegame", StartBucket::Games),
+    ("boardgame", StartBucket::Games),
+    ("blocksgame", StartBucket::Games),
+    ("cardgame", StartBucket::Games),
+    ("kidsgame", StartBucket::Games),
+    ("logicgame", StartBucket::Games),
+    ("roleplaying", StartBucket::Games),
+    ("shooter", StartBucket::Games),
+    ("simulation", StartBucket::Games),
+    ("sportsgame", StartBucket::Games),
+    ("strategygame", StartBucket::Games),
+    ("emulator", StartBucket::Games),
+    ("amusement", StartBucket::Games),
+    ("webbrowser", StartBucket::Internet),
+    ("email", StartBucket::Internet),
+    ("instantmessaging", StartBucket::Internet),
+    ("chat", StartBucket::Internet),
+    ("ircclient", StartBucket::Internet),
+    ("feed", StartBucket::Internet),
+    ("filetransfer", StartBucket::Internet),
+    ("news", StartBucket::Internet),
+    ("p2p", StartBucket::Internet),
+    ("remoteaccess", StartBucket::Internet),
+    ("telephony", StartBucket::Internet),
+    ("telephonytools", StartBucket::Internet),
+    ("videoconference", StartBucket::Internet),
+    ("dialup", StartBucket::Internet),
+    ("hamradio", StartBucket::Internet),
+    ("player", StartBucket::Multimedia),
+    ("recorder", StartBucket::Multimedia),
+    ("midi", StartBucket::Multimedia),
+    ("mixer", StartBucket::Multimedia),
+    ("sequencer", StartBucket::Multimedia),
+    ("tuner", StartBucket::Multimedia),
+    ("tv", StartBucket::Multimedia),
+    ("audiovideoediting", StartBucket::Multimedia),
+    ("discburning", StartBucket::Multimedia),
+    ("texteditor", StartBucket::Utilities),
+    ("accessibility", StartBucket::Utilities),
+    ("calculator", StartBucket::Utilities),
+    ("clock", StartBucket::Utilities),
+    ("dictionary", StartBucket::Utilities),
+    ("archiving", StartBucket::Utilities),
+    ("filetools", StartBucket::Utilities),
+    ("filemanager", StartBucket::Utilities),
+    ("filesystem", StartBucket::Utilities),
+    ("printing", StartBucket::Utilities),
+    ("electronics", StartBucket::Utilities),
+    ("engineering", StartBucket::Utilities),
+    ("utilities", StartBucket::Utilities),
+    ("desktopsettings", StartBucket::System),
+    ("hardwaresettings", StartBucket::System),
+    ("packagemanager", StartBucket::System),
+    ("terminalemulator", StartBucket::System),
+    ("monitor", StartBucket::System),
+    ("security", StartBucket::System),
+];
 
 #[must_use]
 pub fn bucket_for_application(application: &DesktopApplication) -> StartBucket {
@@ -923,6 +1033,56 @@ mod tests {
         assert_eq!(bucket_for_application(&app), StartBucket::System);
         let fallback = application("Plain");
         assert_eq!(bucket_for_application(&fallback), StartBucket::Utilities);
+    }
+
+    #[test]
+    fn additional_categories_file_by_their_presentation_bucket() {
+        // Freedesktop Additional Categories, the ones Plasma menu files also place.
+        for (raw, bucket) in [
+            ("IDE", StartBucket::Development),
+            ("RevisionControl", StartBucket::Development),
+            ("WebDevelopment", StartBucket::Development),
+            ("2DGraphics", StartBucket::Graphics),
+            ("VectorGraphics", StartBucket::Graphics),
+            ("Photography", StartBucket::Graphics),
+            ("StrategyGame", StartBucket::Games),
+            ("Emulator", StartBucket::Games),
+            ("WebBrowser", StartBucket::Internet),
+            ("InstantMessaging", StartBucket::Internet),
+            ("FileTransfer", StartBucket::Internet),
+            ("AudioVideoEditing", StartBucket::Multimedia),
+            ("DiscBurning", StartBucket::Multimedia),
+            ("TextEditor", StartBucket::Utilities),
+            ("Accessibility", StartBucket::Utilities),
+            ("FileManager", StartBucket::Utilities),
+            ("TerminalEmulator", StartBucket::System),
+            ("PackageManager", StartBucket::System),
+            ("DesktopSettings", StartBucket::System),
+        ] {
+            assert_eq!(presentation_key(raw), Some(bucket), "{raw}");
+        }
+    }
+
+    #[test]
+    fn vendor_category_tokens_file_by_the_known_word_they_wrap() {
+        // The issue's unrecognized tokens: `Multimedia-Tools` / `System-Tools`
+        // still name a known family, so they must not all fall to Utilities.
+        assert_eq!(
+            presentation_key("Multimedia-Tools"),
+            Some(StartBucket::Multimedia)
+        );
+        assert_eq!(presentation_key("System-Tools"), Some(StartBucket::System));
+        assert_eq!(
+            presentation_key("X-KDE-Utilities-File"),
+            Some(StartBucket::Utilities)
+        );
+        // A vendor token with no known word keeps the documented Utilities default.
+        for raw in ["KDE-Services", "Dropbox-Tools", "Android-Tools", "SSH-Tools"] {
+            assert_eq!(presentation_key(raw), None, "{raw}");
+        }
+        let mut app = application("Service");
+        app.categories = vec!["Multimedia-Tools".to_owned()];
+        assert_eq!(bucket_for_application(&app), StartBucket::Multimedia);
     }
 
     fn named(id: &str, name: &str, categories: &[&str]) -> DesktopApplication {

@@ -42,6 +42,18 @@ const ORACLE: &[(&[&str], StartCategory)] = &[
     (&["Unknown", "Games"], StartCategory::Games),
     (&["Office", "Games"], StartCategory::Utilities),
     (&["Unknown", "Development"], StartCategory::Development),
+    (&["TextEditor"], StartCategory::Utilities),
+    (&["FileManager"], StartCategory::Utilities),
+    (&["WebBrowser"], StartCategory::Internet),
+    (&["AudioVideoEditing"], StartCategory::Multimedia),
+    (&["StrategyGame"], StartCategory::Games),
+    (&["RevisionControl"], StartCategory::Development),
+    (&["2DGraphics"], StartCategory::Graphics),
+    (&["PackageManager"], StartCategory::System),
+    (&["TerminalEmulator"], StartCategory::System),
+    (&["Multimedia-Tools"], StartCategory::Multimedia),
+    (&["System-Tools"], StartCategory::System),
+    (&["KDE-Services"], StartCategory::Utilities),
 ];
 
 #[test]

@@ -140,7 +140,11 @@ impl ShellLoop {
         output: &flamewm_api::OutputId,
         started: Instant,
     ) -> Result<bool, UiBackendError> {
-        self.reset_start_view();
+        // The caller owns the initial view: a real open re-applies the configured view
+        // (`reset_start_view`), while an explicit rail category selection keeps the
+        // `Categories` view it just chose. Resetting here would re-apply
+        // `startInAllPrograms` to every category selection and project the same flat
+        // All Programs list for all of them, including Power.
         // Record this output's device-pixel icon edge before projecting, so
         // re-projections that carry no output in scope reuse it (mirrors the
         // launcher's `set_icon_device_px` in `project_launcher`).
@@ -1604,6 +1608,31 @@ mod favorite_tests {
 #[cfg(test)]
 mod tests {
     use super::super::tests::production_source;
+
+    #[test]
+    fn category_selection_keeps_the_rail_view() {
+        let source = production_source();
+        let body = source
+            .split_once("fn open_start_surface(")
+            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .map(|(body, _)| body)
+            .expect("open_start_surface must exist");
+        assert!(
+            !body.contains("self.reset_start_view()"),
+            "open_start_surface must not re-apply the configured view over the category \
+             a rail hover or click just selected"
+        );
+        let toggle = source
+            .split_once("ShellControl::ToggleStart {")
+            .and_then(|(_, rest)| rest.split_once("ShellControl::ToggleLauncher"))
+            .map(|(body, _)| body)
+            .expect("ToggleStart branch must exist");
+        assert!(
+            toggle.contains("self.reset_start_view();"),
+            "a real Start open must still apply the configured initial view"
+        );
+    }
+
     #[test]
     fn monitor_scoped_start_toggle_transfers_only_when_the_target_output_changes() {
         let output_a = flamewm_api::OutputId::new("A");
