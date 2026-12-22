@@ -12,14 +12,14 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+use crate::{AssistantError, CancelToken};
+
 /// Longest a pipe reader may keep draining after its child has exited or been killed. Output the
 /// child wrote before exiting is already in the kernel pipe buffer and drains in microseconds, so a
 /// reader still running past this point means a descendant (a `sh -c` background job, a helper
 /// daemon) inherited the write end and EOF will never come. Callers stop waiting then instead of
 /// blocking forever, and the stuck reader thread ends on its own when that descendant exits.
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(3);
-
-use crate::{AssistantError, CancelToken};
 
 /// Runs an argv with bytes on stdin and returns stdout. Implementations must return
 /// `AssistantError::Cancelled` promptly once `cancel` is set, and must not run a shell.
@@ -91,22 +91,23 @@ impl ProcessRunner for SystemRunner {
                 "{program} left its output open after exiting"
             )));
         }
-        // Stderr only feeds the message, so a stuck stderr keeps whatever it has read so far.
-        drained(&stderr_done);
         let bytes = take_kept(&stdout);
-        let message = String::from_utf8_lossy(&take_kept(&stderr)).trim().to_owned();
         if status.success() {
-            Ok(bytes)
-        } else {
-            let detail = if message.is_empty() {
-                String::new()
-            } else {
-                format!(": {message}")
-            };
-            Err(AssistantError::Io(format!(
-                "{program} exited with {status}{detail}"
-            )))
+            // Stderr is only needed for the failure message, so a success never waits on it: a
+            // background job that inherited stderr would otherwise add the full grace to every call.
+            return Ok(bytes);
         }
+        // A stuck stderr keeps whatever it has read so far.
+        drained(&stderr_done);
+        let message = String::from_utf8_lossy(&take_kept(&stderr)).trim().to_owned();
+        let detail = if message.is_empty() {
+            String::new()
+        } else {
+            format!(": {message}")
+        };
+        Err(AssistantError::Io(format!(
+            "{program} exited with {status}{detail}"
+        )))
     }
 }
 
@@ -133,7 +134,7 @@ const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
 /// Starts a detached reader for one child pipe. The bytes it keeps land in the returned shared
 /// buffer as they arrive, so a caller that stops waiting still sees what was read. The receiver
-/// disconnects once the reader has reached EOF.
+/// disconnects once the reader has stopped (EOF or a read error).
 fn spawn_reader(
     pipe: Option<impl Read + Send + 'static>,
     cap: u64,
