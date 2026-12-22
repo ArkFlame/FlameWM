@@ -445,8 +445,13 @@ impl WatcherState {
             }
             Some(Pending::Owner(key)) => {
                 let items = message.get_items();
-                if let [MessageItem::Str(owner)] = items.as_slice() {
-                    self.registry.set_owner(&key, owner);
+                match items.as_slice() {
+                    [MessageItem::Str(owner)] => {
+                        self.registry.set_owner(&key, owner);
+                    }
+                    // A reply that is not one owner name leaves the item ownerless, which no bus
+                    // event can clear: drop it as a failed lookup does.
+                    _ => self.forget_item(pump, &key),
                 }
             }
             Some(Pending::Layout(key)) => {
@@ -732,6 +737,17 @@ fn send_get_layout(pump: &BusPump, key: &ItemKey, menu_path: &str) -> Option<u32
     pump.send(call).ok()
 }
 
+/// A `v s` value read from the wire. The text is truncated before it is copied, so a hostile
+/// oversized string costs at most [`MAX_ITEM_TEXT_BYTES`]. `None` for any other type.
+fn text_from_wire(entry: &mut Iter<'_>) -> Option<String> {
+    let mut variant = entry.recurse(ArgType::Variant)?;
+    if !matches!(variant.arg_type(), ArgType::String) {
+        return None;
+    }
+    let text = variant.get::<&str>()?;
+    Some(truncate_on_boundary(text, MAX_ITEM_TEXT_BYTES).to_owned())
+}
+
 /// Wire form of the `ToolTip` title, `v (sa(iiay)ss)`: element 2 is kept, and the icon name and
 /// the `a(iiay)` icons are stepped over without being decoded.
 fn tooltip_title_from_wire(entry: &mut Iter<'_>) -> Option<String> {
@@ -765,9 +781,9 @@ fn menu_props_from_wire(fields: &mut Iter<'_>) -> Option<BTreeMap<String, MenuVa
 fn menu_value_from_wire(entry: &mut Iter<'_>) -> Option<MenuValue> {
     let mut variant = entry.recurse(ArgType::Variant)?;
     match variant.arg_type() {
-        ArgType::String => variant
-            .get::<&str>()
-            .map(|text| MenuValue::Str(text.to_owned())),
+        ArgType::String => variant.get::<&str>().map(|text| {
+            MenuValue::Str(truncate_on_boundary(text, MAX_ITEM_TEXT_BYTES).to_owned())
+        }),
         ArgType::Boolean => variant.get::<bool>().map(MenuValue::Bool),
         ArgType::Int32 => variant.get::<i32>().map(MenuValue::Int),
         _ => None,
@@ -946,6 +962,9 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
                 // malformed tooltip is an empty title, as `prop_value` reduces it.
                 let title = tooltip_title_from_wire(&mut entry).unwrap_or_default();
                 props.insert(name.to_owned(), PropValue::Tooltip(title));
+            } else if let Some(text) = text_from_wire(&mut entry) {
+                // Same result as `prop_value` for a string, without copying the whole value first.
+                props.insert(name.to_owned(), PropValue::Str(text));
             } else if let Some(value) = entry.get::<MessageItem>() {
                 props.insert(name.to_owned(), prop_value(name, &value));
             }
@@ -1112,8 +1131,9 @@ fn usable_theme_root(root: &str) -> bool {
 }
 
 /// Searches `dir` for `name.svg` or `name.png`. A directory's own matching files win over its
-/// subdirectories, which are then searched depth-first. Symlinked directories are not followed, and
-/// `budget` caps the entries examined across the whole walk.
+/// subdirectories, which are then searched depth-first. `budget` caps the entries examined across
+/// the whole walk. Symlinks are skipped whatever they point at, so an item cannot reach a file or
+/// directory outside its own icon directory through one.
 fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> Option<PathBuf> {
     let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
@@ -1124,12 +1144,20 @@ fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> 
         let Ok(entry) = entry else {
             continue;
         };
+        // `file_type` does not follow links; an unreadable entry is skipped rather than assumed.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if kind.is_dir() {
             if depth > 0 {
                 subdirs.push(path);
             }
-        } else if path.file_stem().is_some_and(|stem| stem == name)
+        } else if kind.is_file()
+            && path.file_stem().is_some_and(|stem| stem == name)
             && path
                 .extension()
                 .is_some_and(|extension| extension == "svg" || extension == "png")

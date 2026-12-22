@@ -890,6 +890,8 @@ pub(crate) fn sni_shown() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn menu_only_items_open_their_menu_on_primary_press() {
         // An ItemIsMenu item: primary opens the menu instead of Activate.
@@ -900,8 +902,6 @@ mod tests {
         assert!(opens_item_menu(PointerButton::Secondary, false));
         assert!(!opens_item_menu(PointerButton::Middle, true));
     }
-
-    use super::*;
 
     #[test]
     fn everything_fits_without_chevron_or_paging() {

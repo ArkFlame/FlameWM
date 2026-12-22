@@ -132,14 +132,20 @@ impl Registry {
         removed
     }
 
-    /// Items whose `PropertiesChanged`-style signals arrive from `sender` on `path`.
+    /// Items whose `PropertiesChanged`-style signals arrive from `sender` on `path`. A well-known
+    /// item whose owner lookup is still pending has no owner to match yet, so it matches any sender
+    /// on its path: an extra `GetAll` for it is harmless, a dropped refresh leaves its icon stale.
     #[must_use]
     pub fn keys_for_sender(&self, sender: &str, path: &str) -> Vec<ItemKey> {
         self.items
             .iter()
             .filter(|(key, state)| {
                 key.path() == path
-                    && (key.service() == sender || state.owner.as_deref() == Some(sender))
+                    && (key.service() == sender
+                        || match state.owner.as_deref() {
+                            Some(owner) => owner == sender,
+                            None => !key.service().starts_with(':'),
+                        })
             })
             .map(|(key, _)| key.clone())
             .collect()
