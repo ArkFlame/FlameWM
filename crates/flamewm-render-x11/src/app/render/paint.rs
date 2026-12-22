@@ -344,7 +344,7 @@ impl X11App {
                 );
                 // Xft/XRender may not be available on minimal X servers; an offset
                 // glyph is the compatibility fallback, not the primary blur path.
-                if !self.paint_text_shadow(
+                let shadowed = self.paint_text_shadow(
                     x,
                     y,
                     *color,
@@ -353,7 +353,11 @@ impl X11App {
                     radius,
                     text,
                     shadow_family,
-                )? {
+                );
+                if family.is_some() {
+                    self.restore_document_family(document);
+                }
+                if !shadowed? {
                     // Preserve the legacy offset glyph if Xft A8 or XRender is unavailable.
                     let fallback = PaintCommand::Text {
                         x: x / scale,

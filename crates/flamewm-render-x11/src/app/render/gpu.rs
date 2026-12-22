@@ -303,6 +303,9 @@ impl X11App {
                     text,
                     shadow_family,
                 );
+                if family.is_some() {
+                    self.restore_document_family(document);
+                }
                 let source = match placed {
                     Ok(Some(image)) => {
                         let (dx, dy) = shadow_origin(x, y, size, radius);

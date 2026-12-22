@@ -314,6 +314,17 @@ impl X11App {
         result.map(|()| true)
     }
 
+    /// Puts the document family back on the shared Xft backend after a node-family shadow.
+    /// `text_shadow_image` selects the node family to build its mask, and the backend's layout
+    /// measures read that selection, so a leftover node family would measure the next relayout in
+    /// the wrong face. A no-op when the family is already the document family.
+    pub(super) fn restore_document_family(&mut self, document: &RuntimeDocument) {
+        if let Some(xft) = self.xft.as_mut() {
+            // SAFETY: same initialized display and font contract as the shadow paint that set it.
+            unsafe { xft.set_preferred_family(document.ui_font_family()) };
+        }
+    }
+
     /// Frees the server copies of images that left the cache.
     pub(crate) fn free_shadow_images(&mut self, images: Vec<std::rc::Rc<ShadowImage>>) {
         for image in images {
