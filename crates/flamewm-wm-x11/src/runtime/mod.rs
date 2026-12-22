@@ -764,6 +764,7 @@ fn run_session(
                 // A new crtc set must receive the filter again: the cached crtc ids are gone.
                 crate::blue_light::invalidate();
                 crate::zoom_transform::invalidate();
+                crate::output_scale::invalidate();
                 match host.display_snapshot() {
                     Ok(displays) => {
                         if let Err(error) = host.resync_panels_for_displays(&displays) {

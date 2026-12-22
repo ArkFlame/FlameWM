@@ -78,10 +78,6 @@ fn to_transform(m: [Fixed; 9]) -> Transform {
 /// The identity matrix: what the server holds after a reset and at level 1.0.
 const IDENTITY: [Fixed; 9] = [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE];
 
-fn is_identity(m: [Fixed; 9]) -> bool {
-    m == IDENTITY
-}
-
 /// What the server holds at rest: the identity, scaled by the output scale when one is applied.
 fn rest() -> [Fixed; 9] {
     crate::output_scale::with_output_scale(IDENTITY, crate::output_scale::inverse())
@@ -235,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_detection_matches_the_whole_output_matrix() {
+    fn whole_output_matrix_is_identity_and_a_zoomed_one_is_not() {
         let whole = zoom::viewport(
             zoom::FollowMode::Centred,
             OUTPUT,
@@ -243,10 +239,10 @@ mod tests {
             (0.0, 0.0),
             None,
         );
-        assert!(is_identity(magnify_matrix(whole, OUTPUT)));
+        assert_eq!(magnify_matrix(whole, OUTPUT), IDENTITY);
         let magnified =
             zoom::viewport(zoom::FollowMode::Centred, OUTPUT, 2.0, (400.0, 300.0), None);
-        assert!(!is_identity(magnify_matrix(magnified, OUTPUT)));
+        assert_ne!(magnify_matrix(magnified, OUTPUT), IDENTITY);
     }
 
     /// `RandR` maps output -> framebuffer: the output centre must sample the pointer's source pixel.

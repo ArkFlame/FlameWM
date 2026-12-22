@@ -83,7 +83,7 @@ pub fn plan_output_scale(
 /// supported 100..=200 range in 5% steps.
 #[must_use]
 pub fn plan_scale(percent: u16, physical_width: u16, physical_height: u16) -> Option<ScalePlan> {
-    if percent == 100 || !(100..=200).contains(&percent) || percent % 5 != 0 {
+    if percent == 100 || !(100..=200).contains(&percent) || !percent.is_multiple_of(5) {
         return None;
     }
     // Destination-to-source matrix: `1 / scale`, floored so the scan region never exceeds the
@@ -121,6 +121,12 @@ pub(crate) fn set_live(scales: BTreeMap<String, u16>) {
             DIRTY.with(|dirty| dirty.set(true));
         }
     });
+}
+
+/// Marks the root for an update after an output topology change: the scanning crtc or its physical
+/// mode may have changed, so the realised scale must be recomputed on the next loop turn.
+pub(crate) fn invalidate() {
+    DIRTY.with(|dirty| dirty.set(true));
 }
 
 /// The `scale.<output>` entries of a settings snapshot, keyed by connector name.
@@ -209,8 +215,8 @@ pub(crate) fn release(conn: &RustConnection, root: Window) -> Result<(), ReplyEr
     realise(conn, root, &BTreeMap::new())
 }
 
-/// Realises `scales` on `root`: the root grows, the rest transform is sent, then the root settles on
-/// its final size. The next loop turn re-sends any magnifier view against the settled root.
+/// Realises `scales` on `root`: the root grows, the rest transform is sent, then the root settles
+/// on its final size. The magnifier view is re-sent against the settled root in the same turn.
 fn realise(
     conn: &RustConnection,
     root: Window,
@@ -223,9 +229,12 @@ fn realise(
     };
     let previous = APPLIED.with(|slot| slot.borrow().clone());
     let current = root_size(conn, root)?;
+    // The physical root to return to: the one captured when the scale began, unless the scanned
+    // output itself changed (a hotplug), in which case the new output's mode is the physical root.
     let root_before = match (&previous, &single) {
-        (Some(applied), _) => applied.root_before,
-        (None, Some(output)) => output.physical,
+        (Some(applied), Some(output)) if applied.output == output.name => applied.root_before,
+        (Some(applied), None) => applied.root_before,
+        (_, Some(output)) => output.physical,
         (None, None) => current,
     };
     let next = single.as_ref().and_then(|output| {
