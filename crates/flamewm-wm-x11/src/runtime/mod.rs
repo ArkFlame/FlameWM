@@ -171,11 +171,10 @@ fn run_session(
         &resource_prefs,
     )));
     let resource_status = resource_emitter.borrow().status_publisher();
-    let mut control_retry = BusRetry::new();
-    let control: ControlSlot = Rc::new(RefCell::new(connect_control_session(
-        &mut control_retry,
-        resource_status.as_ref(),
-    )));
+    // The first `refresh_control` (the first turn) starts the open on a worker thread, so a hung bus
+    // never delays startup or the reactor.
+    let control_retry = BusRetry::new();
+    let control: ControlSlot = Rc::new(RefCell::new(None));
     let reactor =
         Rc::new(RefCell::new(Reactor::new().map_err(|error| {
             crate::startup_failure::startup_stage("reactor", error)
@@ -331,6 +330,7 @@ fn run_session(
         slot: Rc::clone(&control),
         registration: control_registration,
         retry: control_retry,
+        pending: None,
         status: resource_status,
     };
     // Profiler report timer on the reactor; interval from
@@ -846,6 +846,10 @@ fn run_session(
                 .as_ref()
                 .and_then(|runtime| runtime.next_retry_in(Instant::now()));
             if let Some(delay) = retry_in {
+                wait = Some(wait.map_or(delay, |current| current.min(delay)));
+            }
+            // A down session-bus link retries on its backoff; wake at that deadline with no polling.
+            if let Some(delay) = control_retry_wait(&control_link, Instant::now()) {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             // The battery re-reads sysfs every 15 s while the session runs; the deadline is the wake.

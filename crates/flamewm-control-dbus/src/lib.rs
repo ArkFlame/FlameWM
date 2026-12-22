@@ -26,15 +26,47 @@ use flamewm_control_wire::{
     WireCall, WireDict, WireReply, WireValue, decode_call, decode_reply, decode_signal_owned,
     encode_call, encode_reply, encode_signal,
 };
-use flamewm_dbus_reactor::{BusKind, BusPump, MatchSubscription, MessageDisposition};
+use flamewm_dbus_reactor::{
+    BusKind, BusPump, MatchSubscription, MessageDisposition, PendingConnect,
+};
 use flamewm_platform::host::PlatformHost;
 
 pub use flamewm_control_core::{IFACE_DISPLAYS, IFACE_SETTINGS};
 pub use flamewm_control_wire::ControlSignal;
 
 /// Bound on the startup `RequestName` round trip. Callers on a reactor thread pass a shorter bound
-/// to [`ControlServer::connect_session_within`].
+/// to [`PendingSession::start`].
 const STARTUP_NAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A session-bus control connection whose socket opens on a worker thread, so a hung bus cannot
+/// stall the reactor. The name claim still runs on the caller's thread, bounded by `name_timeout`.
+pub struct PendingSession {
+    connect: PendingConnect,
+    name_timeout: Duration,
+}
+
+impl PendingSession {
+    /// Starts the session-bus open on a worker thread. `notify` runs on that thread once the open
+    /// finishes, so the caller can wake its reactor and call [`Self::take`].
+    pub fn start(
+        name_timeout: Duration,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> FlameResult<Self> {
+        Ok(Self {
+            connect: PendingConnect::start(BusKind::Session, notify)?,
+            name_timeout,
+        })
+    }
+
+    /// The finished control server, or `None` while the worker still runs. The name claim is the only
+    /// blocking step, and it stays within `name_timeout`.
+    #[must_use]
+    pub fn take(&self) -> Option<FlameResult<ControlServer>> {
+        self.connect.take().map(|pump| {
+            pump.and_then(|pump| ControlServer::connect_within(pump, self.name_timeout))
+        })
+    }
+}
 
 pub struct ControlServer {
     pump: BusPump,
@@ -73,11 +105,6 @@ impl ControlServer {
 
     pub fn connect_session() -> FlameResult<Self> {
         Self::connect(BusPump::connect(BusKind::Session)?)
-    }
-
-    /// [`Self::connect_session`] with a caller-chosen bound on the name claim.
-    pub fn connect_session_within(name_timeout: Duration) -> FlameResult<Self> {
-        Self::connect_within(BusPump::connect(BusKind::Session)?, name_timeout)
     }
 
     /// Whether the bus still has this connection open. Turns false once the daemon closes it.

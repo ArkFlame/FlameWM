@@ -1,12 +1,13 @@
 use super::*;
 use flamewm_api::resource_status::StatusPublisher;
+use flamewm_control_dbus::PendingSession;
 
 /// Shared session-bus control link. `None` while the bus is unreachable or after it dropped.
 pub(super) type ControlSlot = Rc<RefCell<Option<Rc<ControlServer>>>>;
 
 pub(super) const BUS_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const BUS_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
-/// A connect attempt that holds the reactor this long points at a hung bus, not a refused one.
+/// A connect attempt that takes this long points at a hung bus, not a refused one.
 pub(super) const SLOW_CONNECT_ATTEMPT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Capped exponential backoff for reconnecting an optional session-bus link.
@@ -69,8 +70,17 @@ pub(super) struct ControlLink {
     pub(super) slot: ControlSlot,
     pub(super) registration: Option<ControlRegistration>,
     pub(super) retry: BusRetry,
+    /// The attempt in flight on a worker thread, while the link is down.
+    pub(super) pending: Option<PendingControl>,
     /// Resource status source attached to every (re)connected server; `None` when the scheduler is off.
     pub(super) status: Option<StatusPublisher>,
+}
+
+/// One reconnect attempt. Its socket opens off the reactor thread; `started` marks when it began, so
+/// the retry wait and the flap check measure the whole attempt.
+pub(super) struct PendingControl {
+    session: PendingSession,
+    started: Instant,
 }
 
 pub(super) struct ControlRegistration {
@@ -83,13 +93,42 @@ pub(super) struct ControlRegistration {
 /// slow one only delays the next backoff attempt instead of freezing the WM for the default 5 s.
 const CONTROL_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// One connect attempt. A failure is logged and scheduled, never fatal.
-pub(super) fn connect_control_session(
+/// Starts one reconnect attempt on a worker thread. The worker wakes the reactor when it finishes, so
+/// the result is adopted without polling. A failure to start is returned for the caller to schedule,
+/// never a reason to stop the WM.
+fn start_control_connect(reactor: &Rc<RefCell<Reactor>>) -> Result<PendingControl, String> {
+    let started = Instant::now();
+    let (reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
+    reader
+        .set_nonblocking(true)
+        .and_then(|()| writer.set_nonblocking(true))
+        .map_err(|error| error.to_string())?;
+    let session = PendingSession::start(CONTROL_NAME_TIMEOUT, move || {
+        // A full pipe already holds a pending wake, so WouldBlock is the outcome that is wanted.
+        let _ = (&writer).write(&[1]);
+    })
+    .map_err(|error| error.to_string())?;
+    // One wake per attempt: the source reads it and leaves the reactor.
+    let _wake = reactor
+        .borrow_mut()
+        .register_fd_with_source_action(reader, Interest::READ, |_, source, _| {
+            let mut wake_buffer = [0_u8; 1];
+            let _ = source.read(&mut wake_buffer);
+            FdAction::Remove
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(PendingControl { session, started })
+}
+
+/// Finishes one reconnect attempt on the reactor thread. `started` is when the attempt began; a slow
+/// attempt waits the full retry cap before the next one (see `failed_after`).
+fn finish_control_session(
     retry: &mut BusRetry,
+    started: Instant,
+    result: flamewm_api::FlameResult<ControlServer>,
     status: Option<&StatusPublisher>,
 ) -> Option<Rc<ControlServer>> {
-    let now = Instant::now();
-    match ControlServer::connect_session_within(CONTROL_NAME_TIMEOUT) {
+    match result {
         Ok(server) => {
             // The delay is not reset here: a link that drops again inside BUS_RETRY_MIN must keep
             // backing off. `BusRetry::lost` resets it once a link has stayed up. The stamp is the
@@ -111,13 +150,59 @@ pub(super) fn connect_control_session(
             Some(server)
         }
         Err(error) => {
-            retry.failed_after(now, now.elapsed());
+            retry.failed_after(started, started.elapsed());
             eprintln!(
                 "flamewm: control D-Bus unavailable, windows and keys stay active, retrying: {error}"
             );
             None
         }
     }
+}
+
+/// One non-blocking step of the reconnect: adopts a finished attempt, or starts the next one once its
+/// backoff is due. Returns the live server when an attempt just succeeded.
+fn advance_control_connect(
+    reactor: &Rc<RefCell<Reactor>>,
+    link: &mut ControlLink,
+) -> Option<Rc<ControlServer>> {
+    let now = Instant::now();
+    // A link lost within BUS_RETRY_MIN of connecting is flapping and backs off (see `lost`).
+    link.retry.lost(now);
+    if let Some(pending) = link.pending.take() {
+        return match pending.session.take() {
+            None => {
+                link.pending = Some(pending);
+                None
+            }
+            Some(result) => finish_control_session(
+                &mut link.retry,
+                pending.started,
+                result,
+                link.status.as_ref(),
+            ),
+        };
+    }
+    if !link.retry.due(now) {
+        return None;
+    }
+    match start_control_connect(reactor) {
+        Ok(pending) => link.pending = Some(pending),
+        Err(error) => {
+            link.retry.failed(now);
+            eprintln!("flamewm: control D-Bus connect did not start, retrying: {error}");
+        }
+    }
+    None
+}
+
+/// How long until the reactor must run `refresh_control` again without a bus event: the backoff
+/// deadline of a link that is down with no attempt in flight. `None` when the link is up, or an
+/// attempt is running (its wake arrives on its own).
+pub(super) fn control_retry_wait(link: &ControlLink, now: Instant) -> Option<std::time::Duration> {
+    if link.pending.is_some() || link.slot.borrow().is_some() || link.retry.due(now) {
+        return None;
+    }
+    Some(link.retry.next_at.saturating_duration_since(now))
 }
 
 /// Wakes the reactor when the runner stores a status change. One byte goes over a nonblocking
@@ -282,13 +367,7 @@ pub(super) fn refresh_control(
             // The callback may already have removed it when the bus closed; a stale token is ignored.
             let _ = reactor.borrow_mut().remove(registration.token);
         }
-        // A link lost within BUS_RETRY_MIN of connecting is flapping and backs off (see `lost`).
-        let now = Instant::now();
-        link.retry.lost(now);
-        if !link.retry.due(now) {
-            return Ok(());
-        }
-        server = connect_control_session(&mut link.retry, link.status.as_ref());
+        server = advance_control_connect(reactor, link);
         if server.is_some() {
             eprintln!("flamewm: control D-Bus connected");
         }

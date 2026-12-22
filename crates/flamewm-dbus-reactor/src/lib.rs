@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub use dbus::arg::messageitem::{MessageItem, MessageItemArray, MessageItemDict};
@@ -96,16 +97,19 @@ pub struct BusPump {
 
 impl BusPump {
     /// Connection establishment has no caller-side bound. libdbus waits for an unresponsive daemon with
-    /// its own default timeout (about 25 s), so a reconnect on the reactor thread can stall that long.
-    /// Steady-state I/O is nonblocking and externally driven.
+    /// its own default timeout (about 25 s), so this stalls the calling thread that long on a hung bus.
+    /// Reactor threads that must stay responsive use [`PendingConnect`] instead. Steady-state I/O is
+    /// nonblocking and externally driven.
     pub fn connect(kind: BusKind) -> FlameResult<Self> {
-        let mut channel = Channel::get_private(kind.native()).map_err(map_dbus_error)?;
-        channel.set_watch_enabled(true);
-        ensure_watchable(&mut channel)?;
-        Ok(Self {
+        open_channel(kind).map(Self::adopt)
+    }
+
+    /// Takes ownership of a connection opened by [`open_channel`] or handed over by [`PendingConnect`].
+    fn adopt(channel: Channel) -> Self {
+        Self {
             channel: Rc::new(channel),
             calls: Rc::new(MatchCalls::default()),
-        })
+        }
     }
 
     #[must_use]
@@ -120,10 +124,7 @@ impl BusPump {
         channel.register().map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
         ensure_watchable(&mut channel)?;
-        Ok(Self {
-            channel: Rc::new(channel),
-            calls: Rc::new(MatchCalls::default()),
-        })
+        Ok(Self::adopt(channel))
     }
 
     #[must_use]
@@ -349,6 +350,64 @@ impl BusPump {
     #[must_use]
     pub fn next_match_deadline(&self) -> Option<Instant> {
         self.calls.next_deadline()
+    }
+}
+
+/// Opens and verifies one private connection. Blocks for as long as libdbus takes to connect and
+/// authenticate, so a reactor thread must not call it directly when a hung bus would matter.
+fn open_channel(kind: BusKind) -> FlameResult<Channel> {
+    let mut channel = Channel::get_private(kind.native()).map_err(map_dbus_error)?;
+    channel.set_watch_enabled(true);
+    ensure_watchable(&mut channel)?;
+    Ok(channel)
+}
+
+/// A libdbus connection moved from the worker thread that opened it to the reactor thread. The
+/// sender keeps no reference after the send, so only the receiver uses it, and never concurrently.
+struct Handover(Channel);
+
+// SAFETY: a `Handover` is sent exactly once through a channel and never shared. The opening thread
+// keeps no reference after the send, so the receiving thread is the only user. libdbus is thread-safe
+// here: dbus-rs calls `dbus_threads_init_default` before the first connection opens.
+unsafe impl Send for Handover {}
+
+/// A [`BusPump::connect`] running on a worker thread, so a hung daemon cannot stall the caller. The
+/// worker queues its result and then runs `notify`; the caller adopts the connection with
+/// [`PendingConnect::take`] on its own thread.
+pub struct PendingConnect {
+    result: mpsc::Receiver<FlameResult<Handover>>,
+}
+
+impl PendingConnect {
+    /// Starts the open on a new thread. `notify` runs on that thread after the result is queued, so
+    /// the caller can wake its reactor.
+    pub fn start(kind: BusKind, notify: impl FnOnce() + Send + 'static) -> FlameResult<Self> {
+        let (sender, result) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("flamewm-dbus-connect".to_owned())
+            .spawn(move || {
+                let opened = open_channel(kind).map(Handover);
+                // The receiver is gone only when the caller dropped the attempt. The unsent value
+                // then drops on this thread, which closes the connection.
+                let _ = sender.send(opened);
+                notify();
+            })
+            .map_err(|error| {
+                FlameError::unavailable(format!("D-Bus connect thread failed: {error}"))
+            })?;
+        Ok(Self { result })
+    }
+
+    /// The finished connection, or `None` while the worker still runs. Never blocks.
+    #[must_use]
+    pub fn take(&self) -> Option<FlameResult<BusPump>> {
+        match self.result.try_recv() {
+            Ok(opened) => Some(opened.map(|Handover(channel)| BusPump::adopt(channel))),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(FlameError::unavailable(
+                "D-Bus connect thread ended without a result",
+            ))),
+        }
     }
 }
 

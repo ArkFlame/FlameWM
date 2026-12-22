@@ -85,3 +85,20 @@ fn reset_after_connect_is_immediately_due_at_minimum_delay() {
     assert_eq!(retry.delay, BUS_RETRY_MIN);
     assert!(retry.due(start));
 }
+
+#[test]
+fn control_link_wakes_at_its_backoff_only_while_down() {
+    let start = Instant::now();
+    let mut link = ControlLink {
+        slot: Rc::new(RefCell::new(None)),
+        registration: None,
+        retry: BusRetry::new(),
+        pending: None,
+        status: None,
+    };
+    // Down with the backoff running: the reactor must wake at the deadline, with no polling.
+    link.retry.failed(start);
+    assert_eq!(control_retry_wait(&link, start), Some(BUS_RETRY_MIN));
+    // Due: `refresh_control` starts the attempt on this turn, so no timer is armed.
+    assert_eq!(control_retry_wait(&link, start + BUS_RETRY_MIN), None);
+}
