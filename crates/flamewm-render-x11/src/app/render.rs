@@ -337,6 +337,8 @@ impl X11App {
         // model's bounding-box `MergedRegion`.
         let mut tile_exact = false;
         let mut draw_cost = 0u64;
+        // Set only by the rebuild block below; a cache-hit frame never proves node backdrop reuse.
+        let mut node_backdrop_reuse = false;
         if !cache_valid {
             self.ensure_xft();
             let Some(layout) = self.layout.as_mut() else {
@@ -498,7 +500,7 @@ impl X11App {
             // A hover-driven full paint may reuse the stored node blurs without a backbuffer capture
             // when the base is unchanged and the command diff proves the scene under each node
             // unchanged (`node_backdrops_proven`). Document-driven frames keep the capture.
-            let node_backdrop_reuse = interaction_only
+            node_backdrop_reuse = interaction_only
                 && plan_input.viewport_unchanged
                 && !plan_input.backdrops
                 && plan_input.surface_backdrop_unchanged
