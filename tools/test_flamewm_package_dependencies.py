@@ -5,10 +5,12 @@ the table. Run: python3 -I -m unittest discover -s tools -p 'test_flamewm_packag
 """
 import importlib.util
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+CARGO = ROOT / "Cargo.toml"
 CONTROL = ROOT / "packaging/debian/control.in"
 PKGBUILD = ROOT / "packaging/arch/PKGBUILD"
 SRCINFO = ROOT / "packaging/arch/.SRCINFO"
@@ -136,6 +138,16 @@ class ArchMappingTests(unittest.TestCase):
         optdepends = [line.split("=", 1)[1].strip() for line in text if line.startswith("\toptdepends = ")]
         self.assertEqual(depends, pkgbuild_array("depends"))
         self.assertEqual(optdepends, pkgbuild_array("optdepends"))
+
+    def test_pkgver_and_provides_match_workspace_version(self):
+        # pkgver is static (makepkg's pkgver() only runs after the source is fetched), so pin it
+        # to Cargo.toml here; provides is derived from it, and .SRCINFO mirrors both.
+        workspace = tomllib.loads(CARGO.read_text())["workspace"]["package"]["version"]
+        pkgver = re.search(r"^pkgver=(\S+)$", PKGBUILD.read_text(), re.M).group(1)
+        self.assertEqual(pkgver, workspace)
+        lines = SRCINFO.read_text().splitlines()
+        self.assertIn(f"\tpkgver = {workspace}", lines)
+        self.assertIn(f"\tprovides = flamewm={workspace}", lines)
 
     def test_optdepends_have_reasons(self):
         for entry in pkgbuild_array("optdepends"):

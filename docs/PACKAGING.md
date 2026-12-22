@@ -184,8 +184,8 @@ post-build `flamewm-wayland --capabilities` check for `drm_compiled=true`.
 `packaging/debian/control.in` adds the Wayland runtime set on top of the
 existing X11 dependencies: `libgbm1, libdrm2, libinput10, libudev1, libegl1,
 libgles2, xwayland`. The full classification (Depends, Recommends, Suggests, and
-the Arch mapping) is in [`DEPENDENCIES.md`](DEPENDENCIES.md). Seat access is implemented against systemd-logind over
-D-Bus, so no seat library (`libseat`) and no `seatd` is packaged or required.
+the Arch mapping) is in [`DEPENDENCIES.md`](DEPENDENCIES.md). Seat access uses systemd-logind over
+D-Bus first, with a seatd backend through libseat (`libseat1` on Debian, `seatd` on Arch) when login1 does not answer. The `drm` build links libseat, so the package declares it.
 
 The Wayland login is owner-reported working on a real laptop; CI has not re-verified it. See
 [`WAYLAND_PLAN.md`](WAYLAND_PLAN.md) for the implementation, the diagnostics and
