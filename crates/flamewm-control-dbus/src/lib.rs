@@ -38,8 +38,8 @@ const STARTUP_NAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct ControlServer {
     pump: BusPump,
-    /// Owner-change subscription. Dropping the server queues its `RemoveMatch`.
-    owner_changed: MatchSubscription,
+    /// Owner-change subscription, held only for its `Drop`, which queues `RemoveMatch`.
+    _owner_changed: MatchSubscription,
     dispatcher: Dispatcher,
     capture_owner: RefCell<CaptureOwner>,
     marquee_owner: RefCell<MarqueeOwner>,
@@ -61,7 +61,7 @@ impl ControlServer {
         let owner_changed = pump.add_match(OWNER_CHANGED_RULE)?;
         Ok(Self {
             pump,
-            owner_changed,
+            _owner_changed: owner_changed,
             dispatcher: Dispatcher::new(),
             capture_owner: RefCell::new(CaptureOwner::default()),
             marquee_owner: RefCell::new(MarqueeOwner::default()),
@@ -1253,11 +1253,14 @@ fn control_error(code: ErrorCode, message: impl Into<String>) -> ControlError {
 
 /// Map a blocking-call failure by its D-Bus error name, which `BusPump::call`
 /// preserves but `send_with_reply` discards (its Display is only the message).
-/// A timeout means no reply arrived before the deadline; libdbus drops the
-/// pending call, so the connection stays usable and the caller must not treat
-/// it as a dead transport (the mutation worker discards only on Unavailable).
+/// A timeout means no reply arrived before the deadline. The request may still
+/// be applied later, so it stays `Timeout` (outcome unknown) rather than
+/// `Unavailable` (not sent): callers must not retry it blindly. libdbus drops the
+/// pending call, so the connection is still usable; the mutation worker chooses
+/// to rebuild its link on `Timeout` anyway.
 fn control_error_from_dbus(error: dbus::Error) -> ControlError {
     const DBUS_TIMEOUT_NAME: &str = "org.freedesktop.DBus.Error.Timeout";
+    const DBUS_NO_REPLY_NAME: &str = "org.freedesktop.DBus.Error.NoReply";
     let name = error.name().map(str::to_owned);
     let message = error.to_string();
     // `dbus::Error`'s Display prefixes the error name (`name: Code: message`),
@@ -1273,9 +1276,9 @@ fn control_error_from_dbus(error: dbus::Error) -> ControlError {
         })
         .unwrap_or(&message);
     let code = match name.as_deref() {
-        // libdbus reports our own call timing out: the service did not answer. That is a transport
-        // fact, so it is Unavailable; the mutation worker and Settings rebuild or back off on it.
-        Some(DBUS_TIMEOUT_NAME) => ErrorCode::Unavailable,
+        // Local libdbus deadline (`Timeout`) or the bus's no-reply deadline (`NoReply`): the service
+        // did not answer in time and may still apply the request, so the outcome is unknown.
+        Some(DBUS_TIMEOUT_NAME | DBUS_NO_REPLY_NAME) => ErrorCode::Timeout,
         Some(name) => code_from_error_text(name, text)
             .or_else(|| error_code_for_name(name))
             .unwrap_or(ErrorCode::Unavailable),

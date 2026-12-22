@@ -11,6 +11,8 @@ pub(super) const BUS_RETRY_MAX: std::time::Duration = std::time::Duration::from_
 pub(super) struct BusRetry {
     pub(super) next_at: Instant,
     pub(super) delay: std::time::Duration,
+    /// When the live link was built. A link lost within `BUS_RETRY_MIN` of this is flapping.
+    pub(super) connected_at: Option<Instant>,
 }
 
 impl BusRetry {
@@ -18,6 +20,7 @@ impl BusRetry {
         Self {
             next_at: Instant::now(),
             delay: BUS_RETRY_MIN,
+            connected_at: None,
         }
     }
 
@@ -63,6 +66,7 @@ pub(super) fn connect_control_session(
     match ControlServer::connect_session_within(CONTROL_NAME_TIMEOUT) {
         Ok(server) => {
             retry.reset(now);
+            retry.connected_at = Some(now);
             let server = match status {
                 Some(publisher) => {
                     // A fresh bus connection has published nothing, so the current verdict is due.
@@ -249,7 +253,18 @@ pub(super) fn refresh_control(
             // The callback may already have removed it when the bus closed; a stale token is ignored.
             let _ = reactor.borrow_mut().remove(registration.token);
         }
-        if !link.retry.due(Instant::now()) {
+        // A link lost within BUS_RETRY_MIN of connecting is flapping: back off like a failed connect
+        // instead of rebuilding it on the very next turn, which would loop connect/drop per turn.
+        let now = Instant::now();
+        if link
+            .retry
+            .connected_at
+            .take()
+            .is_some_and(|at| now.saturating_duration_since(at) < BUS_RETRY_MIN)
+        {
+            link.retry.failed(now);
+        }
+        if !link.retry.due(now) {
             return Ok(());
         }
         server = connect_control_session(&mut link.retry, link.status.as_ref());

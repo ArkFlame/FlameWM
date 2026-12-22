@@ -164,12 +164,11 @@ impl MutationDispatcher {
                         message: "mutation worker bus unavailable".to_owned(),
                     }),
                 };
-                // Unavailable from a call means the transport is gone or the service stopped
-                // answering; rebuild when next due.
-                if outcome
-                    .as_ref()
-                    .is_err_and(|error| error.code == ErrorCode::Unavailable)
-                {
+                // Unavailable means the transport is gone; a Timeout means the service stopped
+                // answering. Both rebuild the link when next due, so queued work fails fast.
+                if outcome.as_ref().is_err_and(|error| {
+                    matches!(error.code, ErrorCode::Unavailable | ErrorCode::Timeout)
+                }) {
                     slot.discard(Instant::now());
                 }
                 let _ = queue.push_result(ControlMutationResult {
@@ -224,7 +223,8 @@ impl MutationDispatcher {
     ///
     /// Mutations that have not started are cancelled: `close` answers each one
     /// with an `Unavailable` result instead of running it, so the join waits
-    /// only for the call already in flight, bounded by `MUTATION_CALL_TIMEOUT`.
+    /// only for the work already in flight. That work is bounded per call by
+    /// `MUTATION_CALL_TIMEOUT`; a stale-revision retry makes up to three calls.
     /// Every accepted mutation still gets a result in the queue, drainable via
     /// `try_recv_result` after shutdown. A concurrent second caller waits for
     /// the claiming caller's join instead of returning while the worker is
