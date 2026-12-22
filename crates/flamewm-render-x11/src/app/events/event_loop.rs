@@ -333,7 +333,16 @@ impl X11App {
             // SAFETY: XNextEvent initializes the supplied XEvent storage before returning.
             unsafe { XNextEvent(self.display, event.as_mut_ptr()) };
             // SAFETY: XNextEvent wrote a complete XEvent into the MaybeUninit storage.
-            let event = unsafe { event.assume_init() };
+            let mut event = unsafe { event.assume_init() };
+            // The input method sees every event first. One it consumes (a dead key, a Compose
+            // prefix, an IME key, or XIM protocol traffic) is not dispatched.
+            if self.text_input.filter(&mut event) {
+                if self.single_event {
+                    self.end_batch_if_drained(document, on_action)?;
+                    return Ok(());
+                }
+                continue;
+            }
             // Root raw presses carry no window of ours; handle them before the window filter.
             // SAFETY: type_ is the common discriminator at the start of every XEvent variant.
             if unsafe { event.type_ } == GENERIC_EVENT {
@@ -845,9 +854,13 @@ impl X11App {
                     let key = unsafe { event.xkey };
                     // SAFETY: The discriminator identifies XKeyEvent in this match arm.
                     let (symbol, typed_symbol) = unsafe { key_symbols(&key) };
+                    // Text from the input method (dead keys, Compose, Unicode, IME commits). None
+                    // falls back to the keysym's own character.
+                    let input_text = self.text_input.lookup(&key);
                     emit_typed_key(
                         &key,
                         typed_symbol,
+                        input_text.as_deref(),
                         ActionPhase::Press,
                         document,
                         on_action,
@@ -899,7 +912,7 @@ impl X11App {
                         fire_static(on_action, document, &mut buffers, action, &mut event)?;
                         self.mark_input_repaint();
                     } else if inserts_text(key.state)
-                        && let Some(text) = keyboard_text(typed_symbol)
+                        && let Some(text) = keyboard_text(typed_symbol, input_text.as_deref())
                     {
                         let mut event = action_event(
                             document.ui_scale(),
@@ -929,6 +942,7 @@ impl X11App {
                     emit_typed_key(
                         &key,
                         typed_symbol,
+                        None,
                         ActionPhase::Release,
                         document,
                         on_action,

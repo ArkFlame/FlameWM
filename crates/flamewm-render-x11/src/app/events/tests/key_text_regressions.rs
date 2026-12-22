@@ -2,7 +2,35 @@ use super::*;
 
 fn payload(state: u32, symbol: u64) -> String {
     let mut out = String::new();
-    typed_key_payload(state, symbol, &mut out);
+    typed_key_payload(state, symbol, None, &mut out);
+    out
+}
+
+#[test]
+fn input_method_text_wins_over_keysym_for_legacy_and_composed_keys() {
+    // Greek alpha (0x7e1) has no keysym-to-character path, so only the input method can type it.
+    assert_eq!(printable_text(0x7e1, Some("α")), Some("α".to_string()));
+    assert_eq!(
+        payload_with_text(0, 0x7e1, Some("α")),
+        "\u{1f}Keysym(0x7e1)\u{1f}α"
+    );
+    // A composed character (dead acute then e) arrives as the method's text for the `e` press.
+    assert_eq!(printable_text(0x65, Some("é")), Some("é".to_string()));
+    // Without the method's text the keysym's own character is still typed.
+    assert_eq!(printable_text(0x65, None), Some("e".to_string()));
+    assert_eq!(printable_text(0xfe51, None), None);
+}
+
+#[test]
+fn control_text_from_the_input_method_is_not_typed_text() {
+    assert_eq!(printable_text(XK_RETURN, Some("\r")), None);
+    assert_eq!(payload_with_text(0, XK_RETURN, Some("\r")), "\u{1f}Return\u{1f}");
+    assert_eq!(keyboard_text(XK_RETURN, Some("\r")), Some("\n".to_string()));
+}
+
+fn payload_with_text(state: u32, symbol: u64, input_text: Option<&str>) -> String {
+    let mut out = String::new();
+    typed_key_payload(state, symbol, input_text, &mut out);
     out
 }
 

@@ -58,6 +58,7 @@ mod raw_press;
 mod render;
 mod scroll;
 mod surface_backdrop;
+mod text_input;
 mod window_backdrop;
 mod window_material;
 mod window_properties;
@@ -517,6 +518,8 @@ pub(crate) struct X11App {
     raw_presses: Vec<RawPress>,
     /// XDND state; `Some` only for windows created with `X11Config::file_drag`.
     pub(crate) xdnd: Option<xdnd::XdndState>,
+    /// Input method context of `window`: dead keys, Compose and IME text (see `text_input`).
+    pub(crate) text_input: text_input::TextInput,
 }
 impl X11App {
     /// # Safety
@@ -1050,6 +1053,8 @@ impl X11App {
             press_observed: false,
             raw_presses: Vec::new(),
             xdnd,
+            // SAFETY: `display` is the live connection and `window` was created on it above.
+            text_input: unsafe { text_input::TextInput::open(display, window) },
         };
         // The initial backdrop comes from the config, not a later request, so announce its
         // material to a compositor-drawn backdrop here (no-op when opaque).

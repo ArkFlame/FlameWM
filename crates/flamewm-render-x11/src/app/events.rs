@@ -52,13 +52,22 @@ mod xkb_lookup_runtime;
 #[path = "events/tests/configure_coalescing_regressions.rs"]
 mod configure_coalescing_regressions;
 
-fn keyboard_text(symbol: u64) -> Option<String> {
+fn keyboard_text(symbol: u64, input_text: Option<&str>) -> Option<String> {
     match symbol {
         XK_BACK_SPACE => Some("\u{8}".to_string()),
         XK_DELETE => Some("\u{7f}".to_string()),
         XK_RETURN => Some("\n".to_string()),
         XK_ESCAPE => Some("\u{1b}".to_string()),
-        _ => printable_key_char(symbol).map(|ch| ch.to_string()),
+        _ => printable_text(symbol, input_text),
+    }
+}
+
+/// Printable text of a key: the input method's text when it gave some, else the keysym's Unicode
+/// character. Control characters the method reports (Tab, Return, BackSpace) are not text.
+fn printable_text(symbol: u64, input_text: Option<&str>) -> Option<String> {
+    match input_text.filter(|text| !text.is_empty() && !text.chars().any(char::is_control)) {
+        Some(text) => Some(text.to_string()),
+        None => printable_key_char(symbol).map(String::from),
     }
 }
 
@@ -149,8 +158,8 @@ fn printable_key_char(symbol: u64) -> Option<char> {
         // The Euro sign has a legacy keysym of its own.
         0x20ac => Some('\u{20ac}'),
         // Direct Unicode keysyms (`0x0100_0000 | code point`), as keymaps for Latin Extended, Greek,
-        // Cyrillic and most other layouts report them. Dead keys, Compose and the legacy 0x6xx/0x7xx
-        // keysym tables still need an input method.
+        // Cyrillic and most other layouts report them. This is the fallback when the input method
+        // gives no text: dead keys, Compose and the legacy 0x6xx/0x7xx keysyms then type nothing.
         0x0100_0100..=0x0110_ffff => char::from_u32(symbol as u32 - 0x0100_0000),
         _ => None,
     }
@@ -318,7 +327,12 @@ fn inserts_text(state: u32) -> bool {
 
 /// Typed-key payload `modifiers US key US text`, e.g. `Ctrl\x1fa\x1f` for Ctrl+A (no text).
 /// Text is present only when `inserts_text` allows it; the key name is always set.
-fn typed_key_payload(state: u32, symbol: u64, payload: &mut String) {
+fn typed_key_payload(
+    state: u32,
+    symbol: u64,
+    input_text: Option<&str>,
+    payload: &mut String,
+) {
     payload.clear();
     for (index, modifier) in normalized_modifiers(state).enumerate() {
         if index > 0 {
@@ -329,17 +343,18 @@ fn typed_key_payload(state: u32, symbol: u64, payload: &mut String) {
     payload.push(KEY_PAYLOAD_SEPARATOR);
     payload.push_str(&canonical_key_name(symbol));
     payload.push(KEY_PAYLOAD_SEPARATOR);
-    if let Some(key) = inserts_text(state)
-        .then(|| printable_key_char(symbol))
+    if let Some(text) = inserts_text(state)
+        .then(|| printable_text(symbol, input_text))
         .flatten()
     {
-        payload.push(key);
+        payload.push_str(&text);
     }
 }
 
 fn emit_typed_key<F>(
     key: &XKeyEvent,
     symbol: u64,
+    input_text: Option<&str>,
     phase: ActionPhase,
     document: &mut RuntimeDocument,
     on_action: &mut F,
@@ -349,7 +364,7 @@ where
     F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
 {
     let mut payload = std::mem::take(&mut buffers.payload);
-    typed_key_payload(key.state, symbol, &mut payload);
+    typed_key_payload(key.state, symbol, input_text, &mut payload);
     let mut event = action_event(
         document.ui_scale(),
         phase,

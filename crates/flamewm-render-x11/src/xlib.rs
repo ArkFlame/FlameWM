@@ -29,6 +29,9 @@ pub type Font = c_ulong;
 pub type Time = c_ulong;
 pub type Bool = c_int;
 pub type Status = c_int;
+/// Opaque X input method and input context handles (`XIM`, `XIC`).
+pub type XIM = *mut c_void;
+pub type XIC = *mut c_void;
 
 #[repr(C)]
 pub struct XVisualInfo {
@@ -781,6 +784,26 @@ unsafe extern "C" {
         bytes_buffer: c_int,
         keysym_return: *mut c_ulong,
         status_in_out: *mut c_void,
+    ) -> c_int;
+    pub fn XSetLocaleModifiers(modifiers: *const c_char) -> *mut c_char;
+    pub fn XOpenIM(
+        display: *mut Display,
+        database: *mut c_void,
+        res_name: *mut c_char,
+        res_class: *mut c_char,
+    ) -> XIM;
+    /// Variadic list of `XNName, value` pairs ending with a NULL name.
+    pub fn XCreateIC(im: XIM, ...) -> XIC;
+    pub fn XSetICFocus(ic: XIC);
+    pub fn XUnsetICFocus(ic: XIC);
+    pub fn XFilterEvent(event: *mut XEvent, window: Window) -> Bool;
+    pub fn Xutf8LookupString(
+        ic: XIC,
+        key_event: *mut XKeyEvent,
+        buffer_return: *mut c_char,
+        bytes_buffer: c_int,
+        keysym_return: *mut c_ulong,
+        status_return: *mut Status,
     ) -> c_int;
     pub fn XRefreshKeyboardMapping(event_map: *mut XMappingEvent) -> c_int;
     #[cfg(test)]

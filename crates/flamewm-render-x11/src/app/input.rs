@@ -4,7 +4,7 @@
 
 use super::scroll::is_scroll_container;
 use super::*;
-use flamewm_render_core::ScrollDelta;
+use flamewm_render_core::{ScrollDelta, ScrollState};
 
 /// Local raw-X-button mapping. Mirrors `PointerButton::from_raw_x` without
 /// importing feature logic; wheel buttons never act as press/release.
@@ -29,15 +29,37 @@ pub(crate) fn wheel_node_target(enabled: bool, hit: Option<u32>) -> Option<u32> 
     if enabled { hit } else { None }
 }
 
+/// Whether one wheel step changes the clamped offset of `index` on an axis the
+/// step uses. A container already at that end of its range, or whose content
+/// fits its box, cannot take the step.
+fn wheel_can_move(
+    layout: &LayoutResult,
+    document: &RuntimeDocument,
+    index: u32,
+    delta: (f32, f32),
+) -> bool {
+    let current = document.scroll_offset(index);
+    let metrics = layout.metrics_for(index, current);
+    let next = ScrollState {
+        offset_x: current.offset_x + delta.0,
+        offset_y: current.offset_y + delta.1,
+    }
+    .clamped(metrics.max_x, metrics.max_y);
+    (delta.0 != 0.0 && next.offset_x != current.offset_x)
+        || (delta.1 != 0.0 && next.offset_y != current.offset_y)
+}
+
 /// Topmost node under the pointer whose overflow-y is user-scrollable
-/// (Auto/Scroll). Walks the cached z-order in reverse like hit testing, but
-/// does not require an action, so plain scroll containers are targets.
+/// (Auto/Scroll) and that can still move for `delta`. Walks the cached z-order
+/// in reverse like hit testing. A container that cannot move is skipped, so the
+/// tick chains to the next scroller up (usually the outer one).
 fn wheel_scroll_target(
     layout: &LayoutResult,
     document: &RuntimeDocument,
     interaction: InteractionState,
     x: f32,
     y: f32,
+    delta: (f32, f32),
 ) -> Option<u32> {
     layout.z_order.iter().rev().copied().find(|&index| {
         layout
@@ -46,12 +68,13 @@ fn wheel_scroll_target(
             .is_some_and(|b| b.rect.contains(x, y))
             && document.is_effectively_visible(index)
             && is_scroll_container(document, index, interaction)
+            && wheel_can_move(layout, document, index, delta)
     })
 }
 
-/// Applies one wheel step to the scrollable node under the pointer, clamped
-/// by that node's layout metrics. Returns the scrolled node index, or None
-/// when the pointer is not over a scrollable node.
+/// Applies one wheel step to the topmost scrollable node under the pointer that
+/// can still move, clamped by that node's layout metrics. Returns the scrolled
+/// node index, or None when no scrollable node under the pointer can move.
 pub(crate) fn apply_wheel_scroll(
     layout: &LayoutResult,
     document: &mut RuntimeDocument,
@@ -60,7 +83,7 @@ pub(crate) fn apply_wheel_scroll(
     y: f32,
     delta: (f32, f32),
 ) -> Option<u32> {
-    let index = wheel_scroll_target(layout, document, interaction, x, y)?;
+    let index = wheel_scroll_target(layout, document, interaction, x, y, delta)?;
     let metrics = layout.metrics_for(index, document.scroll_offset(index));
     // Clip-bounded damage: a wheel tick repaints the container viewport, not the whole document.
     document.apply_scroll_delta_in_viewport(
@@ -104,7 +127,8 @@ pub(crate) fn slider_value_from_pointer(
 mod tests {
     use super::*;
     use flamewm_render_core::{
-        CompiledDocument, CompiledNode, Length, NodeKind, Overflow, ScrollState, Style,
+        CompiledDocument, CompiledNode, FlexDirection, Length, NodeKind, Overflow, ScrollState,
+        Style,
     };
 
     #[test]
@@ -120,6 +144,39 @@ mod tests {
         assert_eq!(wheel_scroll_delta(pointer_button_from_raw(1)), None);
     }
 
+    fn wheel_node(
+        parent: Option<u32>,
+        first_child: Option<u32>,
+        next_sibling: Option<u32>,
+        style: Style,
+    ) -> CompiledNode {
+        CompiledNode {
+            kind: NodeKind::Element,
+            parent,
+            first_child,
+            next_sibling,
+            id: std::borrow::Cow::Borrowed(""),
+            action: std::borrow::Cow::Borrowed(""),
+            text: std::borrow::Cow::Borrowed(""),
+            image: None,
+            style: style.into(),
+            hover_style: None,
+            active_style: None,
+            focus_style: None,
+        }
+    }
+
+    fn wheel_document(nodes: Vec<CompiledNode>) -> RuntimeDocument {
+        RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes,
+        })
+        .expect("wheel fixture is a valid document")
+    }
+
     /// Root is the only node whose layout viewport is forced to the surface
     /// size, so it is the overflow case the layout engine can express.
     fn wheel_fixture() -> RuntimeDocument {
@@ -133,28 +190,101 @@ mod tests {
             height: Length::Px(500.0),
             ..Style::default()
         };
-        let node = |parent: Option<u32>, first_child: Option<u32>, style: Style| CompiledNode {
-            kind: NodeKind::Element,
-            parent,
-            first_child,
-            next_sibling: None,
-            id: std::borrow::Cow::Borrowed(""),
-            action: std::borrow::Cow::Borrowed(""),
-            text: std::borrow::Cow::Borrowed(""),
-            image: None,
-            style: style.into(),
-            hover_style: None,
-            active_style: None,
-            focus_style: None,
+        wheel_document(vec![
+            wheel_node(None, Some(1), None, root),
+            wheel_node(Some(0), None, None, content),
+        ])
+    }
+
+    /// Column root scroller (300x100 window) with an 80 px inner scroller above a
+    /// 400 px spacer, so the outer content is 480 px and the outer scroller always
+    /// has room. The inner scroller's own content is `inner_content` px tall.
+    fn nested_wheel_fixture(inner_content: f32) -> RuntimeDocument {
+        let root = Style {
+            width: Length::Px(300.0),
+            overflow_y: Overflow::Auto,
+            flex_direction: FlexDirection::Column,
+            ..Style::default()
         };
-        RuntimeDocument::new(CompiledDocument {
-            source_fingerprint: 0,
-            root: 0,
-            variables: Vec::new(),
-            assets: Vec::new(),
-            nodes: vec![node(None, Some(1), root), node(Some(0), None, content)],
-        })
-        .expect("wheel fixture is a valid document")
+        let inner = Style {
+            width: Length::Px(180.0),
+            height: Length::Px(80.0),
+            overflow_y: Overflow::Auto,
+            ..Style::default()
+        };
+        let inner_content_style = Style {
+            width: Length::Px(180.0),
+            height: Length::Px(inner_content),
+            ..Style::default()
+        };
+        let spacer = Style {
+            width: Length::Px(180.0),
+            height: Length::Px(400.0),
+            ..Style::default()
+        };
+        wheel_document(vec![
+            wheel_node(None, Some(1), None, root),
+            wheel_node(Some(0), Some(2), Some(3), inner),
+            wheel_node(Some(1), None, None, inner_content_style),
+            wheel_node(Some(0), None, None, spacer),
+        ])
+    }
+
+    /// One wheel tick at (10, 10), which is over the inner scroller and its outer one.
+    fn wheel_over_inner(layout: &LayoutResult, doc: &mut RuntimeDocument, dy: f32) -> Option<u32> {
+        apply_wheel_scroll(
+            layout,
+            doc,
+            InteractionState::default(),
+            10.0,
+            10.0,
+            (0.0, dy),
+        )
+    }
+
+    #[test]
+    fn wheel_chains_to_outer_scroller_once_inner_is_at_its_end() {
+        let mut doc = nested_wheel_fixture(200.0);
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let inner_max = layout.metrics_for(1, ScrollState::default()).max_y;
+        assert_eq!(inner_max, 120.0);
+        doc.set_scroll_offset(
+            1,
+            ScrollState {
+                offset_x: 0.0,
+                offset_y: inner_max,
+            },
+            (0.0, inner_max),
+        );
+
+        assert_eq!(wheel_over_inner(&layout, &mut doc, 24.0), Some(0));
+        assert_eq!(doc.scroll_offset(0).offset_y, 24.0);
+        assert_eq!(doc.scroll_offset(1).offset_y, inner_max);
+    }
+
+    #[test]
+    fn wheel_skips_inner_scroller_whose_content_fits_its_box() {
+        let mut doc = nested_wheel_fixture(60.0);
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        assert_eq!(layout.metrics_for(1, ScrollState::default()).max_y, 0.0);
+
+        assert_eq!(wheel_over_inner(&layout, &mut doc, 24.0), Some(0));
+        assert_eq!(doc.scroll_offset(0).offset_y, 24.0);
+        assert_eq!(doc.scroll_offset(1), ScrollState::default());
+    }
+
+    #[test]
+    fn wheel_still_scrolls_inner_scroller_that_has_room() {
+        let mut doc = nested_wheel_fixture(200.0);
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+
+        assert_eq!(wheel_over_inner(&layout, &mut doc, 24.0), Some(1));
+        assert_eq!(doc.scroll_offset(1).offset_y, 24.0);
+        assert_eq!(doc.scroll_offset(0), ScrollState::default());
+
+        // At the top of both scrollers an upward tick has nowhere to go.
+        let mut top = nested_wheel_fixture(200.0);
+        assert_eq!(wheel_over_inner(&layout, &mut top, -24.0), None);
     }
 
     #[test]
