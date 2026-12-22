@@ -191,6 +191,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rgba_icon_channels_remain_in_argb_order_at_full_and_partial_alpha() {
+        let rgba = [255, 0, 0, 255, 0, 0, 255, 128, 0, 255, 0, 0];
+        assert_eq!(
+            scale_and_premultiply(&rgba, 3, 1, 3, 1),
+            vec![0xffff_0000, 0x8000_0080, 0x0000_0000]
+        );
+    }
+
+    #[test]
     fn masked_single_pass_matches_zero_alpha_then_premultiply() {
         let (w, h) = (5u32, 4u32);
         let src: Vec<u8> = (0..(w * h * 4))
