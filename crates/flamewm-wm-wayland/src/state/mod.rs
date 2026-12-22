@@ -867,9 +867,9 @@ pub struct State {
     pub props: Option<Props>,
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
-    /// Children started by the compositor; reaped by `reap_children` when one exits (its pidfd wakes
-    /// the loop), so they never linger as zombies.
-    pub children: RefCell<Vec<Child>>,
+    /// Children started by the compositor, with the startup-feedback ID each was launched under;
+    /// reaped by `reap_children` when one exits (its pidfd wakes the loop), so they never linger.
+    pub children: RefCell<Vec<(Child, Option<String>)>>,
     /// `com.arkflame.FlameWM1` service; installed after the loop exists (see `control::install`).
     pub control: Option<std::rc::Rc<crate::control::Service>>,
     /// `wp_linux_drm_syncobj_v1` global, owned by the live scanout device. `None` in the nested
@@ -1124,7 +1124,19 @@ impl State {
     pub fn reap_children(&self) {
         self.children
             .borrow_mut()
-            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+            .retain_mut(|(child, startup_id)| match child.try_wait() {
+                Ok(None) => true,
+                // A launch that exits non-zero withdraws its feedback now, as X11 does.
+                Ok(Some(status)) => {
+                    if !status.success()
+                        && let Some(id) = startup_id.take()
+                    {
+                        flamewm_applications::cancel_startup_feedback(&id);
+                    }
+                    false
+                }
+                Err(_) => false,
+            });
     }
 
     /// Fails and clears every dmabuf waiting for the renderer. Called when the native session is
@@ -2232,7 +2244,7 @@ pub fn next_serial() -> Serial {
 /// clients can otherwise survive and keep old DISPLAY/socket resources alive across tests.
 impl Drop for State {
     fn drop(&mut self) {
-        for mut child in self.children.get_mut().drain(..) {
+        for (mut child, _) in self.children.get_mut().drain(..) {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
                 let _ = child.wait();

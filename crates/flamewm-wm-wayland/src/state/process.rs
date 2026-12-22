@@ -213,7 +213,9 @@ impl State {
                 // priority worker so the `/proc` I/O never delays the shortcut that spawned it.
                 queue_priority_reset(program, child.id());
                 self.watch_exit(&child);
-                self.children.borrow_mut().push(child);
+                self.children
+                    .borrow_mut()
+                    .push((child, startup_id.map(str::to_owned)));
             }
             Err(error) => {
                 eprintln!("flamewm-wayland: spawn {program} failed: {error}");
