@@ -88,6 +88,12 @@ pub(crate) fn tick_host(
                 let close_start = std::time::Instant::now();
                 guard.surfaces.close(runtime);
                 let close_elapsed = close_start.elapsed();
+                // The calendar opens on today's month, as the reference clock view rebuilds it
+                // on each open. The state outlives the popup, so a browsed month must not carry.
+                if request.kind == QuickControlKind::Calendar {
+                    guard.snapshot.calendar =
+                        crate::calendar::CalendarState::for_today(crate::projection::local_date());
+                }
                 if let Err(error) = open_request(
                     runtime,
                     &mut guard.surfaces,
