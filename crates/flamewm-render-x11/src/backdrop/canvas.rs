@@ -264,9 +264,10 @@ pub(super) const CANVAS_CACHE_FILES: usize = 6;
 /// The first FlameWM process to need it decodes, composes and blurs the wallpaper and stores the
 /// small canvas (about half a megabyte at 1080p) under `$XDG_CACHE_HOME/flamewm/backdrops`; every
 /// later surface, process and session loads that file instead of decoding the wallpaper again.
-/// The key covers the wallpaper file (path, size, modification time), the fit, the output layout,
-/// the root size and the blur, so a changed wallpaper or setting never reads a stale canvas. The
-/// decoded wallpaper is dropped as soon as the canvas exists.
+/// The key covers the wallpaper file (path, size, modification time, device, inode and change
+/// time), the fit, the output layout, the root size and the blur, so a changed wallpaper or setting
+/// never reads a stale canvas, even when the edit restored the file's mtime. The decoded wallpaper
+/// is dropped as soon as the canvas exists.
 pub fn desktop_canvas(
     wallpaper: &std::path::Path,
     fit: flamewm_image_core::wallpaper::WallpaperFit,
@@ -320,6 +321,7 @@ pub(super) fn canvas_cache_path(
         wallpaper,
         metadata.len(),
         modified.as_nanos(),
+        source_identity(&metadata),
         format!("{fit:?}"),
         outputs,
         root,
@@ -339,6 +341,21 @@ pub(super) fn canvas_cache_path(
         base.join("flamewm/backdrops")
             .join(format!("{:016x}.canvas", hasher.finish())),
     )
+}
+
+/// Device, inode and change time of the wallpaper file, keyed like `flamewm_image_core`'s decode
+/// cache. `ctime` moves on every write and cannot be set from user space, so a same-size rewrite
+/// whose mtime was restored (`cp -p`, `touch -r`) still changes the key.
+#[cfg(unix)]
+fn source_identity(metadata: &std::fs::Metadata) -> (u64, u64, i128) {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+    (metadata.dev(), metadata.ino(), ctime)
+}
+
+#[cfg(not(unix))]
+fn source_identity(_metadata: &std::fs::Metadata) -> (u64, u64, i128) {
+    (0, 0, 0)
 }
 
 pub(super) fn load_canvas(file: &std::path::Path, root: (u32, u32)) -> Option<BlurredCanvas> {
@@ -462,5 +479,47 @@ mod crop_into_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod source_key_tests {
+    use super::*;
+    use flamewm_image_core::wallpaper::WallpaperFit;
+
+    /// Rewriting the wallpaper with the same length and then restoring its mtime, as `cp -p` or
+    /// `touch -r` do, must change the canvas key: the decode cache already treats this as a change.
+    #[test]
+    fn same_size_rewrite_with_restored_mtime_changes_the_canvas_key() {
+        let dir = std::env::temp_dir().join(format!("fw-canvas-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let wallpaper = dir.join("wall.ppm");
+        std::fs::write(&wallpaper, b"P6 1 1 255 AAA").expect("first write");
+        let original = std::fs::metadata(&wallpaper)
+            .and_then(|meta| meta.modified())
+            .expect("original mtime");
+        let before = canvas_cache_path(&wallpaper, WallpaperFit::Fill, &[], (64, 48), 0);
+        // Change time has coarse granularity on some kernels; keep the rewrite distinguishable.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&wallpaper, b"P6 1 1 255 BBB").expect("same-size rewrite");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wallpaper)
+            .and_then(|file| file.set_modified(original))
+            .expect("restore mtime");
+        assert_eq!(
+            std::fs::metadata(&wallpaper)
+                .and_then(|meta| meta.modified())
+                .ok(),
+            Some(original),
+            "the rewrite must keep the original mtime",
+        );
+        let after = canvas_cache_path(&wallpaper, WallpaperFit::Fill, &[], (64, 48), 0);
+        assert!(before.is_some(), "cache dir available for the test");
+        assert_ne!(
+            before, after,
+            "restored mtime must not reuse the old canvas"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
