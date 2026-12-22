@@ -587,8 +587,8 @@ pub fn fail(pending: Vec<PendingCopy>) {
 }
 
 impl State {
-    /// Advertises `zwlr_screencopy_manager_v1` to every client. A locked session refuses
-    /// capture outright (see `capture_frame`).
+    /// Advertises `zwlr_screencopy_manager_v1` to every client outside a sandbox. A locked session
+    /// refuses capture outright (see `capture_frame`).
     pub fn init_screencopy(&mut self) {
         let _ = self
             .display
@@ -623,6 +623,10 @@ fn announce(frame: &ZwlrScreencopyFrameV1, size: (u32, u32), locked: bool) {
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for State {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        crate::compat::global_visible(&client, "zwlr_screencopy_manager_v1")
+    }
+
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,
