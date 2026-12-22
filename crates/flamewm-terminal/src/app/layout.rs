@@ -78,6 +78,16 @@ impl PaneNode {
         }
     }
 
+    /// The latest synchronized-output deadline of any pane in the subtree, `None` when no pane has its mode on. The
+    /// caller compares it with the clock: a pane whose window ended is simply not holding.
+    pub(super) fn sync_deadline(&self) -> Option<std::time::Instant> {
+        match self {
+            PaneNode::Leaf(pane) => pane.session.screen.sync_deadline(),
+            PaneNode::Split { a, b, .. } => a.sync_deadline().max(b.sync_deadline()),
+            PaneNode::Vacant => None,
+        }
+    }
+
     #[must_use]
     pub fn pane(&self, id: u64) -> Option<&Pane> {
         match self {

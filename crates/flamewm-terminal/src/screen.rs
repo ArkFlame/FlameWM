@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::parser::Perform;
 
@@ -33,6 +34,10 @@ const REP_BATCH_BUDGET: usize = 65536;
 /// row, so a large line limit on a wide pane would hold gigabytes per pane. The oldest lines are dropped once the
 /// budget is exceeded, even while the line limit still has room.
 const SCROLLBACK_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Longest a synchronized-output window (DEC private mode 2026) may hold the view. A program that never sends the
+/// reset cannot freeze the pane past this; the held frame is then shown as it stands.
+pub const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Saved {
@@ -109,6 +114,9 @@ pub struct Screen {
     generation: u64,
     /// Combining sequences the cells' `mark` indexes name. Reset by `ESC c`; otherwise reclaimed by `rebuild_marks`.
     marks: MarkTable,
+    /// When the open synchronized-output window (DEC private mode 2026) began; `None` while the mode is off. A window
+    /// that ran past `SYNC_OUTPUT_TIMEOUT` stays here until the reset, so it cannot hold the view a second time.
+    sync_since: Option<Instant>,
 }
 
 /// Most zero-width scalars one cell keeps. Further marks are dropped, which bounds what a Zalgo-style line can cost.
@@ -167,6 +175,7 @@ impl Screen {
             rep_budget: REP_BATCH_BUDGET,
             generation: 0,
             marks: MarkTable::default(),
+            sync_since: None,
         }
     }
 
@@ -179,6 +188,13 @@ impl Screen {
 
     fn bump(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// When the open synchronized-output window stops holding the view, or `None` while mode 2026 is off. A deadline
+    /// at or before `now` no longer holds; the caller decides, so the window is a pure function of its start.
+    #[must_use]
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.sync_since.and_then(|since| since.checked_add(SYNC_OUTPUT_TIMEOUT))
     }
 
     #[must_use]
@@ -785,6 +801,11 @@ impl Screen {
                 line.insert(col, Cell::blank(pen.bg));
             }
             line.truncate(cols);
+            // The shift cuts a pair in three places: the new gap at `col` can strand a lead before it, the old spacer
+            // now sits just past the gap with a blank before it, and the right margin may have dropped a spacer.
+            repair_wide_at(line, col);
+            repair_wide_at(line, col + width);
+            repair_wide_at(line, cols);
         }
         // Rewriting a cell with the same content changes nothing, so the row stays clean (an htop-style repaint writes
         // the same text every tick).
@@ -858,10 +879,21 @@ impl Screen {
             1004 => self.focus_events = on,
             1006 => self.mouse_sgr = on,
             2004 => self.bracketed_paste = on,
+            2026 => self.set_sync_output(on),
             47 | 1047 => self.switch_alt(on, false),
             1049 => self.switch_alt(on, true),
             _ => {}
         }
+    }
+
+    /// Opens or closes a synchronized-output window. An open window keeps its start: a repeated set does not extend it,
+    /// so a program that sets the mode every frame and never resets it gets one bounded hold, not a hold per frame.
+    fn set_sync_output(&mut self, on: bool) {
+        self.sync_since = if on {
+            self.sync_since.or_else(|| Some(Instant::now()))
+        } else {
+            None
+        };
     }
 
     fn set_modes(&mut self, private: bool, params: &[Vec<u16>], on: bool) {
@@ -1191,6 +1223,12 @@ impl Perform for Screen {
                 }
                 self.wrap_next = false;
             }
+            // TBC: `CSI g` clears the stop at the cursor, `CSI 3 g` clears every stop. Other parameters are ignored.
+            (None, [], b'g') => match p(0) {
+                0 => self.tabs[col] = false,
+                3 => self.tabs.fill(false),
+                _ => {}
+            },
             (None, [], b'J') => match p(0) {
                 0 => {
                     self.erase_cells(row, col, self.cols);

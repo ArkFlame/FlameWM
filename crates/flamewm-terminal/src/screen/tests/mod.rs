@@ -133,6 +133,89 @@ fn insert_and_delete_characters_shift_the_line() {
     assert_eq!(text(&screen, 0), "a cde");
 }
 
+/// Every wide lead is followed by a spacer, and every spacer is preceded by a wide lead.
+fn wide_pairs_intact(line: &Line) -> bool {
+    line.iter().enumerate().all(|(col, cell)| {
+        let lead = cell.attrs & attr::WIDE != 0;
+        let spacer = cell.attrs & attr::SPACER != 0;
+        (!lead || line.get(col + 1).is_some_and(|next| next.attrs & attr::SPACER != 0))
+            && (!spacer || (col > 0 && line[col - 1].attrs & attr::WIDE != 0))
+    })
+}
+
+#[test]
+fn insert_mode_does_not_strand_a_wide_lead_at_the_right_margin() {
+    let mut screen = Screen::new(10, 1, 0);
+    // Columns 0-7 hold ASCII; the wide glyph takes 8-9, so its lead sits one column before the margin.
+    feed(&mut screen, "abcdefgh界".as_bytes());
+    feed(&mut screen, b"\x1b[4h\x1b[1G");
+    feed(&mut screen, b"X");
+    assert!(wide_pairs_intact(screen.line(0)));
+    assert_eq!(screen.line(0)[9].attrs & attr::WIDE, 0);
+    assert_eq!(text(&screen, 0), "Xabcdefgh");
+}
+
+#[test]
+fn insert_mode_on_a_spacer_column_leaves_no_orphan_halves() {
+    let mut screen = Screen::new(10, 1, 0);
+    // The wide glyph is at columns 1-2; the insert lands on its spacer at column 2.
+    feed(&mut screen, "a界b".as_bytes());
+    feed(&mut screen, b"\x1b[4h\x1b[1;3H");
+    feed(&mut screen, b"X");
+    assert!(wide_pairs_intact(screen.line(0)));
+    assert_eq!(text(&screen, 0), "a X b");
+}
+
+#[test]
+fn tab_clear_removes_the_stop_at_the_cursor_or_every_stop() {
+    let mut screen = Screen::new(40, 1, 0);
+    // CSI g clears only the default stop at column 8, so the next tab from column 0 lands on 16.
+    feed(&mut screen, b"\t\x1b[g\x1b[1G\t");
+    assert_eq!(screen.cursor(), (0, 16));
+    // CSI 3 g clears every stop; a stop set afterwards with HTS (column 5) is the only one left.
+    feed(&mut screen, b"\x1b[3g\x1b[1;6H\x1bH\x1b[1G\t");
+    assert_eq!(screen.cursor(), (0, 5));
+    feed(&mut screen, b"\t");
+    assert_eq!(screen.cursor(), (0, 39), "no stop past column 5");
+}
+
+#[test]
+fn synchronized_output_holds_damage_until_the_reset() {
+    let mut screen = Screen::new(10, 2, 0);
+    let _ = screen.take_dirty();
+    feed(&mut screen, b"\x1b[?2026hframe");
+    assert!(screen.sync_since.is_some());
+    assert!(screen.sync_deadline().is_some());
+    // The window does not take the damage: it stays pending for the commit that follows the reset.
+    assert_eq!(screen.pending_dirty_rows(), 1);
+    feed(&mut screen, b"\x1b[?2026l");
+    assert!(screen.sync_since.is_none());
+    assert!(screen.sync_deadline().is_none());
+    assert_eq!(screen.take_dirty(), Dirty::Rows(vec![0]));
+}
+
+#[test]
+fn synchronized_output_window_is_bounded_and_stays_closed_after_a_timeout() {
+    let mut screen = Screen::new(10, 2, 0);
+    let before = Instant::now();
+    feed(&mut screen, b"\x1b[?2026h");
+    let deadline = screen.sync_deadline().expect("window open");
+    assert!(deadline >= before + SYNC_OUTPUT_TIMEOUT);
+    // A repeated set keeps the first window's start, so it cannot extend the hold.
+    feed(&mut screen, b"\x1b[?2026h");
+    assert_eq!(screen.sync_deadline(), Some(deadline));
+    // A window that already ran out stays closed until the reset: a later set does not hold the view again.
+    let past = Instant::now()
+        .checked_sub(SYNC_OUTPUT_TIMEOUT * 2)
+        .expect("clock is past two timeouts");
+    screen.sync_since = Some(past);
+    feed(&mut screen, b"\x1b[?2026h");
+    let stale = screen.sync_deadline().expect("mode still on");
+    assert!(stale <= Instant::now(), "timed-out window does not hold");
+    feed(&mut screen, b"\x1b[?2026l\x1b[?2026h");
+    assert!(screen.sync_deadline().expect("reopened") > Instant::now());
+}
+
 #[test]
 fn device_status_and_attributes_produce_replies() {
     let mut screen = Screen::new(10, 5, 0);

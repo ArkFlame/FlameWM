@@ -193,6 +193,9 @@ pub struct App {
     last_window_layout: Option<Instant>,
     /// Deadline of the one-shot timer that wakes the loop to lay out a held size. `None` when none was started.
     window_timer_at: Option<Instant>,
+    /// Deadline of the one-shot timer that wakes the loop when a synchronized-output window ends. `None` when none
+    /// was started.
+    sync_timer_at: Option<Instant>,
 }
 
 impl App {
@@ -260,6 +263,7 @@ impl App {
             pending_window: None,
             last_window_layout: None,
             window_timer_at: None,
+            sync_timer_at: None,
         };
         app.refresh_metrics();
         app.set_window(window.0, window.1);
@@ -384,19 +388,52 @@ impl App {
         if self.window_timer_at.is_some_and(|at| at > now) {
             return true;
         }
-        let Ok(mut wake) = self.wake.try_clone() else {
-            return false;
-        };
-        let spawned = std::thread::Builder::new()
-            .name("flamewm-terminal-resize".into())
-            .spawn(move || {
-                std::thread::sleep(wait);
-                let _ = wake.write_all(&[1]);
-            });
-        if spawned.is_err() {
+        if !self.spawn_wake_after("flamewm-terminal-resize", wait) {
             return false;
         }
         self.window_timer_at = Some(now + wait);
+        true
+    }
+
+    /// Starts a thread that writes the wake byte once `wait` has passed. Returns `false` when no thread could start.
+    fn spawn_wake_after(&self, name: &str, wait: Duration) -> bool {
+        let Ok(mut wake) = self.wake.try_clone() else {
+            return false;
+        };
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                let _ = wake.write_all(&[1]);
+            })
+            .is_ok()
+    }
+
+    /// Whether the active tab's view is inside a synchronized-output window (DEC private mode 2026) at `now`, so the
+    /// frame must wait for the program's reset. A held view keeps a one-shot wake at the window's deadline, so the
+    /// frame lands even when no further output arrives. Returns `false`, without holding, when no wake can be armed:
+    /// a hold that cannot end on its own is never taken.
+    pub fn presentation_held(&mut self, now: Instant) -> bool {
+        if !matches!(self.view, View::Terminal) {
+            return false;
+        }
+        let Some(deadline) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.root.sync_deadline())
+            .filter(|at| *at > now)
+        else {
+            return false;
+        };
+        // A timer that fires at or before the deadline wakes the loop in time; the wake re-checks and re-arms then.
+        if self.sync_timer_at.is_some_and(|at| at > now && at <= deadline) {
+            return true;
+        }
+        let wait = deadline.saturating_duration_since(now);
+        if !self.spawn_wake_after("flamewm-terminal-sync", wait) {
+            return false;
+        }
+        self.sync_timer_at = Some(deadline);
         true
     }
 

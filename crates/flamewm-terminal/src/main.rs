@@ -293,6 +293,11 @@ fn run() -> Result<(), String> {
             // before the frame is projected into the document.
             sync_tier!(app, document, event_tier);
             if changed && event_visible.get() {
+                if app.presentation_held(Instant::now()) {
+                    // Inside a synchronized-output window the frame waits; the window's end wakes the loop to commit.
+                    event_backlog.borrow_mut().defer();
+                    return Ok(());
+                }
                 // Any frame projected here, including the one an uncover asks for, shows every event applied so far.
                 // Recording it keeps a flood's frame pacing from painting again within the same frame.
                 event_backlog.borrow_mut().projected();

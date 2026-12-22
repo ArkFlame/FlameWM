@@ -55,6 +55,11 @@ impl OutputBacklog {
         self.last_commit = Some(Instant::now());
     }
 
+    /// A change the window shows was held back rather than projected: the next commit must cover it.
+    pub fn defer(&mut self) {
+        self.dirty = true;
+    }
+
     /// Moves every event waiting on the channel into its tab's queue.
     pub fn fill(&mut self, events: &Receiver<SessionEvent>) {
         while let Ok(event) = events.try_recv() {
@@ -165,6 +170,12 @@ pub fn drain_and_commit(
         let _ = app.wake.write(&[1]);
     }
     let now = Instant::now();
+    // Inside a synchronized-output window the frame waits for the program's reset or the window's deadline. Parsing
+    // went ahead; the screens keep their damage and the backlog stays dirty, so the first commit after the hold
+    // covers it.
+    if app.presentation_held(now) {
+        return Ok(());
+    }
     let since_last = backlog
         .last_commit
         .map(|at| now.saturating_duration_since(at));
@@ -462,5 +473,60 @@ mod tests {
         })
         .unwrap();
         assert_eq!(frames.get(), 1);
+    }
+
+    #[test]
+    fn a_synchronized_output_window_holds_the_frame_until_its_reset() {
+        let (mut app, tx, rx, _peer, id) = app_with_tab();
+        let frames = Cell::new(0);
+        let mut backlog = OutputBacklog::default();
+        tx.send(output(id, b"\x1b[?2026hpart")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, |_| {
+            frames.set(frames.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames.get(), 0, "the window is open, so no frame");
+        assert!(app.presentation_held(Instant::now()));
+        // The parser ran: the text is on the screen, only its presentation waits.
+        assert_eq!(screen_text(&app, id), "part");
+        tx.send(output(id, b"\x1b[?2026l")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, |_| {
+            frames.set(frames.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames.get(), 1, "the reset commits the held frame");
+        assert!(!app.presentation_held(Instant::now()));
+    }
+
+    #[test]
+    fn a_window_that_never_resets_releases_the_frame_at_its_deadline() {
+        let (mut app, tx, rx, _peer, id) = app_with_tab();
+        tx.send(output(id, b"\x1b[?2026hstuck")).unwrap();
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| Ok(())).unwrap();
+        let deadline = app
+            .pane(id)
+            .expect("pane")
+            .session
+            .screen
+            .sync_deadline()
+            .expect("window open");
+        assert!(app.presentation_held(deadline - Duration::from_millis(1)));
+        assert!(!app.presentation_held(deadline), "the deadline ends the hold");
+    }
+
+    #[test]
+    fn a_deferred_change_is_committed_by_the_next_dispatch() {
+        let (mut app, _tx, rx, _peer, _id) = app_with_tab();
+        let mut backlog = OutputBacklog::default();
+        backlog.defer();
+        let frames = Cell::new(0);
+        drain_and_commit(&mut app, &mut backlog, &rx, false, |_| {
+            frames.set(frames.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames.get(), 1, "a held change is not lost");
     }
 }
