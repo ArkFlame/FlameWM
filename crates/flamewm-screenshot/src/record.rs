@@ -171,6 +171,21 @@ fn recording_panic_error(message: &str) -> String {
     }
 }
 
+/// Longest single wait for a sink to become writable. `stop` is a plain `AtomicBool` with no
+/// wake channel, so this cap is what bounds how long a full pipe delays `stop`.
+const WRITABLE_WAIT_CAP: Duration = Duration::from_millis(50);
+
+/// A sink the recording writer can wait on. `wait_writable` returns once the sink may accept
+/// bytes, or after `timeout`, whichever comes first; the caller re-checks `stop`, the deadline and
+/// the stall bound on every return. The default has no descriptor to poll, so it parks for at most
+/// 5 ms, the wait every sink used before this hook existed.
+pub trait FrameSink: Write {
+    fn wait_writable(&mut self, timeout: Duration) -> io::Result<()> {
+        thread::park_timeout(timeout.min(Duration::from_millis(5)));
+        Ok(())
+    }
+}
+
 /// Frame bytes are handed to the sink in bounded chunks so `stop` and the recording
 /// `deadline` are re-checked between chunks instead of only between frames: a single
 /// `write_all` of a whole frame strands shutdown for as long as the sink stalls. On
@@ -178,17 +193,18 @@ fn recording_panic_error(message: &str) -> String {
 /// how much of this frame reached the sink before the abort was seen; the caller drops
 /// that frame uncounted either way, but only a nonzero `bytes` leaves the sink
 /// mid-frame (`Stats::truncated`). A full frame returns `Ok((true, len))`.
-/// A sink that accepts nothing for five seconds fails with `TimedOut`, matching
-/// `EncoderInput`'s stall bound for non-blocking sinks that surface `WouldBlock`.
-/// `Interrupted` takes the same bounded park: it makes no progress, so the stall
+/// A sink that accepts nothing for five seconds fails with `TimedOut`. On `WouldBlock` the
+/// caller waits in `FrameSink::wait_writable`, capped at `WRITABLE_WAIT_CAP` and at the time
+/// left before `deadline` and the stall bound, so an `EncoderInput` pipe that is full costs one
+/// wakeup per cap instead of a 5 ms spin, and wakes at once when it drains.
+/// `Interrupted` keeps a 5 ms park: it makes no progress, so the stall
 /// bound still limits a sink that returns EINTR forever. Progress resets the stall
 /// bound but never the recording deadline: a trickle sink making tiny writes forever
 /// still aborts at `deadline` (plus at most one in-flight chunk write, see below).
-/// A blocking sink can still park inside one chunk `write` indefinitely; bounding that
-/// case needs a pollable non-blocking sink from the caller, which the `dyn Write` API
-/// cannot express.
+/// A sink whose `write` blocks instead of surfacing `WouldBlock` can still park inside one
+/// chunk `write` indefinitely; `EncoderInput` avoids that by being non-blocking.
 fn write_frame(
-    sink: &mut dyn Write,
+    sink: &mut dyn FrameSink,
     mut bytes: &[u8],
     stop: &AtomicBool,
     deadline: Option<Instant>,
@@ -217,13 +233,22 @@ fn write_frame(
                     io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                 ) =>
             {
-                if last_progress.elapsed() >= STALL {
+                let stalled = last_progress.elapsed();
+                if stalled >= STALL {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "encoder write stalled",
                     ));
                 }
-                thread::park_timeout(Duration::from_millis(5));
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    let mut wait = (STALL - stalled).min(WRITABLE_WAIT_CAP);
+                    if let Some(deadline) = deadline {
+                        wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    sink.wait_writable(wait)?;
+                } else {
+                    thread::park_timeout(Duration::from_millis(5));
+                }
             }
             Err(e) => return Err(e),
         }
@@ -245,7 +270,7 @@ fn write_frame(
 /// and none is attached to the error string.
 pub fn run<S, F>(
     make_source: F,
-    sink: &mut dyn Write,
+    sink: &mut dyn FrameSink,
     fps: u32,
     duration: Duration,
     stop: &AtomicBool,
@@ -524,48 +549,28 @@ impl Write for EncoderInput {
         self.0.flush()
     }
 
-    /// Stall bound for direct callers, matching `write_frame`: five seconds without
-    /// progress (including repeated `Interrupted`, which parks a frame per retry) fails,
-    /// however long steady progress takes. The recording path never
-    /// reaches this override -- `write_frame` calls `write` only -- so no timeout
-    /// layers stack on either route to the pipe.
-    fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        const STALL: Duration = Duration::from_secs(5);
-        let mut last_progress = Instant::now();
-        while !bytes.is_empty() {
-            let remaining = STALL.saturating_sub(last_progress.elapsed());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "ffmpeg input stalled",
-                ));
-            }
-            match self.write(bytes) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => {
-                    bytes = &bytes[n..];
-                    last_progress = Instant::now();
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    // A signal interrupted the write; the retry can run at once, but
-                    // a signal storm must not spin, so back off a frame.
-                    thread::park_timeout(Duration::from_millis(16));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let timeout = Timespec {
-                        tv_sec: remaining.as_secs() as _,
-                        tv_nsec: remaining.subsec_nanos().into(),
-                    };
-                    let mut fds = [PollFd::new(&self.0, PollFlags::OUT)];
-                    match poll(&mut fds, Some(&timeout)) {
-                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+    /// Same bounds as the recording path, which shares `write_frame`: five seconds without
+    /// progress fails with `TimedOut`, however long steady progress takes. No stall loop lives
+    /// here, so the two routes to the pipe cannot drift.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let never_stopped = AtomicBool::new(false);
+        write_frame(self, bytes, &never_stopped, None).map(|_| ())
+    }
+}
+
+impl FrameSink for EncoderInput {
+    /// Waits in `poll(POLLOUT)` for at most `timeout`. Returns early on `EINTR` as well,
+    /// so the caller re-checks its stop, deadline and stall bounds.
+    fn wait_writable(&mut self, timeout: Duration) -> io::Result<()> {
+        let timeout = Timespec {
+            tv_sec: timeout.as_secs() as _,
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(&self.0, PollFlags::OUT)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(e) => Err(e.into()),
         }
-        Ok(())
     }
 }
 
@@ -868,6 +873,80 @@ mod tests {
         }
     }
 
+    impl FrameSink for Recorder {}
+    impl FrameSink for Vec<u8> {}
+
+    /// Pipe that reports `WouldBlock` for its first `blocked` writes. Each wait sleeps for its full
+    /// timeout, as a real `poll` on a full pipe would, and is recorded.
+    struct Pipe {
+        blocked: u32,
+        accepted: usize,
+        waits: Vec<Duration>,
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.blocked > 0 {
+                self.blocked -= 1;
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.accepted += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FrameSink for Pipe {
+        fn wait_writable(&mut self, timeout: Duration) -> std::io::Result<()> {
+            self.waits.push(timeout);
+            thread::sleep(timeout);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn full_pipe_waits_in_wait_writable_capped_per_wakeup() {
+        let mut pipe = Pipe {
+            blocked: 3,
+            accepted: 0,
+            waits: Vec::new(),
+        };
+        let stop = AtomicBool::new(false);
+        let result = write_frame(&mut pipe, &[7u8; 10], &stop, None).expect("write");
+        assert_eq!(result, (true, 10));
+        assert_eq!(pipe.accepted, 10);
+        assert_eq!(pipe.waits.len(), 3, "{:?}", pipe.waits);
+        assert!(
+            pipe.waits.iter().all(|wait| *wait <= WRITABLE_WAIT_CAP),
+            "{:?}",
+            pipe.waits
+        );
+    }
+
+    #[test]
+    fn writable_wait_never_outlasts_the_recording_deadline() {
+        let mut pipe = Pipe {
+            blocked: u32::MAX,
+            accepted: 0,
+            waits: Vec::new(),
+        };
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(20);
+        let result = write_frame(&mut pipe, &[7u8; 10], &stop, Some(deadline)).expect("write");
+        assert_eq!(result, (false, 0));
+        assert_eq!(pipe.accepted, 0);
+        assert!(!pipe.waits.is_empty());
+        assert!(
+            pipe.waits.iter().all(|wait| *wait <= Duration::from_millis(20)),
+            "{:?}",
+            pipe.waits
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
     #[test]
     fn frame_period_is_fixed_and_never_zero() {
         assert_eq!(frame_period(30), Duration::from_nanos(33_333_333));
@@ -1145,7 +1224,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let stats = run(
             || Ok(Pending(&stop)),
-            &mut Vec::new(),
+            &mut Vec::<u8>::new(),
             1,
             Duration::from_secs(30),
             &stop,
@@ -1219,6 +1298,7 @@ mod tests {
                 Ok(())
             }
         }
+        impl FrameSink for Full {}
         let stop = AtomicBool::new(false);
         let started = Instant::now();
         let error = run(
