@@ -87,13 +87,16 @@ impl Refresh {
     const TITLE: Self = Self(4);
     /// Every projected property: the conservative answer for signals not listed below.
     const EVERYTHING: Self = Self(8);
+    const STATUS: Self = Self(16);
 
-    /// Maps a `StatusNotifierItem` signal member to the props it can change.
+    /// Maps a `StatusNotifierItem` signal member to the props it can change. `NewStatus` carries
+    /// only the `Status` change, so it skips the icon and theme-directory work of a full refresh.
     fn for_member(member: &str) -> Self {
         match member {
             "NewIcon" | "NewAttentionIcon" | "NewOverlayIcon" => Self::ICON,
             "NewToolTip" => Self::TOOLTIP,
             "NewTitle" => Self::TITLE,
+            "NewStatus" => Self::STATUS,
             _ => Self::EVERYTHING,
         }
     }
@@ -116,6 +119,7 @@ impl Refresh {
             "IconName" | "IconPixmap" | "IconThemePath" => self.0 & Self::ICON.0 != 0,
             "ToolTip" => self.0 & Self::TOOLTIP.0 != 0,
             "Title" => self.0 & Self::TITLE.0 != 0,
+            "Status" => self.0 & Self::STATUS.0 != 0,
             _ => false,
         }
     }
@@ -135,6 +139,9 @@ impl Refresh {
         }
         if self.0 & Self::TITLE.0 != 0 {
             merged.title = fresh.title;
+        }
+        if self.0 & Self::STATUS.0 != 0 {
+            merged.status = fresh.status;
         }
         merged
     }
@@ -1295,7 +1302,7 @@ mod prop_refresh_tests {
         let title = Refresh::for_member("NewTitle");
         assert!(title.covers("Title"));
         assert!(!title.covers("ToolTip") && !title.covers("IconPixmap"));
-        for member in ["NewStatus", "NewMenu", "NewIconThemePath", "Unknown"] {
+        for member in ["NewMenu", "NewIconThemePath", "Unknown"] {
             let every = Refresh::for_member(member);
             assert!(every.is_everything(), "{member}");
             assert!(
@@ -1303,6 +1310,30 @@ mod prop_refresh_tests {
                 "{member}"
             );
         }
+        let status = Refresh::for_member("NewStatus");
+        assert!(!status.is_everything(), "NewStatus");
+        assert!(status.covers("Status"), "NewStatus");
+        assert!(
+            !status.covers("IconPixmap") && !status.covers("IconName") && !status.covers("Title"),
+            "NewStatus"
+        );
+    }
+
+    #[test]
+    fn status_refresh_merges_only_status() {
+        let cached = ItemProps {
+            title: "Keep".into(),
+            status: crate::item::Status::Active,
+            ..ItemProps::default()
+        };
+        let fresh = ItemProps {
+            title: "Ignored".into(),
+            status: crate::item::Status::NeedsAttention,
+            ..ItemProps::default()
+        };
+        let merged = Refresh::for_member("NewStatus").merge(&cached, fresh);
+        assert_eq!(merged.status, crate::item::Status::NeedsAttention);
+        assert_eq!(merged.title, "Keep");
     }
 
     #[test]
