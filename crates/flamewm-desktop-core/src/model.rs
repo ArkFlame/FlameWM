@@ -70,6 +70,11 @@ impl DesktopModel {
     }
 
     #[must_use]
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    #[must_use]
     pub fn positions(&self) -> &BTreeMap<PathBuf, StoredPosition> {
         &self.positions
     }

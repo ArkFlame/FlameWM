@@ -82,8 +82,27 @@ pub(super) fn project_slots(
             projection::clear_item(document, index)?;
         }
     }
+    project_overflow_note(document, state.model.item_count().saturating_sub(SLOT_COUNT))?;
     state.projected_cache = Some(cache);
     state.slots_primed = true;
+    Ok(())
+}
+
+/// Says how many entries have no slot, so a large desktop folder does not look like lost files.
+/// Only the first `SLOT_COUNT` entries are drawn, selectable and draggable.
+fn project_overflow_note(
+    document: &mut impl UiDocumentAccess,
+    hidden: usize,
+) -> Result<(), String> {
+    document.visible("desktop-overflow", hidden > 0)?;
+    if hidden > 0 {
+        let text = if hidden == 1 {
+            "1 more item not shown".to_owned()
+        } else {
+            format!("{hidden} more items not shown")
+        };
+        document.text_ref("desktop-overflow", &text)?;
+    }
     Ok(())
 }
 /// Every projection input of one desktop tile; equal values yield identical document writes.

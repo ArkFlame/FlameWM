@@ -272,7 +272,8 @@ fn aligned_line(id: &str, class: &str, content: &str) -> String {
     )
 }
 
-/// Grid-overlay capacity: 32 columns by 18 rows. Must match `WIDGET_OVERLAY_CELLS` in `widgets.rs`.
+/// Grid-overlay capacity: 32 columns by 18 rows. Must match `MAX_GRID_COLS` and `MAX_GRID_ROWS` in
+/// `flamewm-widgets-core`'s `widget_grid` (a build script cannot import them without a build-dependency).
 const WIDGET_OVERLAY_CELLS: usize = 32 * 18;
 
 fn widget_slots() -> String {

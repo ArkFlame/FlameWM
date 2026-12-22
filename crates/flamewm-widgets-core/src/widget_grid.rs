@@ -19,6 +19,11 @@ pub const TARGET_CELL: i32 = 104;
 pub const GUTTER: i32 = 8;
 /// Distance from the work-area edge to the outer cells, in logical pixels.
 pub const MARGIN: i32 = 16;
+/// Most columns the desktop can outline while a widget is dragged (`WIDGET_OVERLAY_COLS` in
+/// `flamewm-desktop`). A larger work area widens its cells instead of adding columns.
+pub const MAX_GRID_COLS: i32 = 32;
+/// Most rows the desktop can outline (`WIDGET_OVERLAY_ROWS` in `flamewm-desktop`).
+pub const MAX_GRID_ROWS: i32 = 18;
 
 /// Widget size in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,8 +296,8 @@ impl GridMetrics {
         let gutter = scale_px(GUTTER, scale);
         let margin = scale_px(MARGIN, scale);
         let pitch = scale_px(TARGET_CELL, scale) + gutter;
-        let cols = count_for(work.width, margin, gutter, pitch);
-        let rows = count_for(work.height, margin, gutter, pitch);
+        let cols = count_for(work.width, margin, gutter, pitch).min(MAX_GRID_COLS);
+        let rows = count_for(work.height, margin, gutter, pitch).min(MAX_GRID_ROWS);
         let total_x = (work.width - 2 * margin + gutter).max(0);
         let total_y = (work.height - 2 * margin + gutter).max(0);
         Self {
@@ -620,6 +625,18 @@ mod tests {
         let metrics = GridMetrics::for_work_area(work(2560, 1404), 100);
         assert_eq!((metrics.cols, metrics.rows), (23, 12));
         assert_fills(metrics);
+    }
+
+    #[test]
+    fn grid_is_capped_to_the_overlay_capacity() {
+        // 4K at 100% and full HD at 50% both count 34 columns and 19 rows before the cap.
+        for metrics in [
+            GridMetrics::for_work_area(work(3840, 2160), 100),
+            GridMetrics::for_work_area(work(1920, 1080), 50),
+        ] {
+            assert_eq!((metrics.cols, metrics.rows), (MAX_GRID_COLS, MAX_GRID_ROWS));
+            assert_fills(metrics);
+        }
     }
 
     #[test]
