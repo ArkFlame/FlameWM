@@ -94,7 +94,10 @@ fn answer(
         {
             let _ = seen.send(Seen::ActiveUuid(active.to_owned()));
             if refuse == Some(active) {
-                return fail(message, "org.freedesktop.NetworkManager.Connection.NotFound");
+                return fail(
+                    message,
+                    "org.freedesktop.NetworkManager.Connection.NotFound",
+                );
             }
             let uuid = if active == ACTIVE_VPN {
                 VPN_UUID

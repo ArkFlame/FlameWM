@@ -678,7 +678,9 @@ impl NetworkManagerProvider {
                     degraded |= generation == self.controller.generation();
                     self.settle_profile_refresh(generation, refresh_id, profile, None);
                 }
-                PendingRequest::VpnActiveUuid { uuid, remaining, .. } => {
+                PendingRequest::VpnActiveUuid {
+                    uuid, remaining, ..
+                } => {
                     eprintln!("flamewm: NetworkManager VPN request timed out");
                     // Same continuation as the error reply. A failure must not abort the sweep.
                     if let Err(error) = self.probe_vpn_active(uuid, remaining) {

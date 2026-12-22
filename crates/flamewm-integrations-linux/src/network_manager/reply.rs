@@ -902,7 +902,9 @@ impl NetworkManagerProvider {
                     eprintln!("flamewm: NetworkManager VPN request failed");
                     return Ok(());
                 }
-                PendingRequest::VpnActiveUuid { uuid, remaining, .. } => {
+                PendingRequest::VpnActiveUuid {
+                    uuid, remaining, ..
+                } => {
                     // A candidate that vanished must not end the deactivation: probe the rest.
                     eprintln!("flamewm: NetworkManager VPN request failed");
                     return self.probe_vpn_active(uuid, remaining);
