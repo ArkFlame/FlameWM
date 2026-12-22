@@ -273,8 +273,8 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::primary_selection::set_primary_focus;
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::{
-    LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure,
-    WlrLayerShellHandler, WlrLayerShellState,
+    Anchor, ExclusiveZone, LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface,
+    LayerSurfaceConfigure, WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
@@ -459,8 +459,11 @@ impl CompositorHandler for State {
             // `arrange` walks every layer surface's tree and popups, so a panel that commits
             // animation frames would pay the whole layout on each commit. The layout depends only
             // on the layer's protocol state (anchor, size, margins, exclusive zone) and on a buffer
-            // geometry change, never on damage alone, so a buffer-only commit skips it.
-            if resized || layer.layer_surface().has_pending_changes() {
+            // geometry change, never on damage alone, so a buffer-only commit skips it. An exclusive
+            // zone, anchor or margin change arrives with no buffer change and no pending configure,
+            // so it is caught by comparing the committed inputs instead.
+            let inputs_moved = layer_arrange_inputs_moved(surface, &layer);
+            if resized || inputs_moved || layer.layer_surface().has_pending_changes() {
                 // The reflow below reads the work area, which arranges once when dirty.
                 self.mark_layer_layout_dirty();
                 self.reflow_if_work_area_changed();
@@ -601,6 +604,57 @@ pub(crate) fn reimports_on_resize(
     after: Option<(i32, i32, i32)>,
 ) -> bool {
     matches!((before, after), (Some(b), Some(a)) if b != a)
+}
+
+/// The committed inputs `LayerMap::arrange` reads from one layer. The arrange runs only on a buffer
+/// resize or a pending configure, so a commit that changes only these would keep the old work area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayerArrangeInputs {
+    size: (i32, i32),
+    anchor: Anchor,
+    exclusive_zone: ExclusiveZone,
+    margin: (i32, i32, i32, i32),
+}
+
+impl LayerArrangeInputs {
+    fn of(layer: &DesktopLayer) -> Self {
+        let state = layer.cached_state();
+        let margin = state.margin;
+        Self {
+            size: (state.size.w, state.size.h),
+            anchor: state.anchor,
+            exclusive_zone: state.exclusive_zone,
+            margin: (margin.top, margin.right, margin.bottom, margin.left),
+        }
+    }
+
+    /// Records `self` as the inputs the last arrange saw; true when they differ from that record.
+    fn replace_last(self, last: &mut Option<Self>) -> bool {
+        let moved = *last != Some(self);
+        *last = Some(self);
+        moved
+    }
+}
+
+/// Whether a layer's committed arrange inputs moved since its previous commit. The record lives in
+/// the layer's own surface data, so every commit refreshes it.
+fn layer_arrange_inputs_moved(surface: &WlSurface, layer: &DesktopLayer) -> bool {
+    let now = LayerArrangeInputs::of(layer);
+    with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(|| std::sync::Mutex::new(None::<LayerArrangeInputs>));
+        let Some(slot) = states
+            .data_map
+            .get::<std::sync::Mutex<Option<LayerArrangeInputs>>>()
+        else {
+            return true;
+        };
+        let mut last = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        now.replace_last(&mut last)
+    })
 }
 
 /// A region fingerprint: `None` (whole surface) must stay distinct from an empty region,
@@ -2510,6 +2564,31 @@ mod fullscreen_output_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn layer_arrange_runs_only_when_a_committed_input_moves() {
+        use super::{Anchor, ExclusiveZone, LayerArrangeInputs};
+        let panel = LayerArrangeInputs {
+            size: (0, 32),
+            anchor: Anchor::TOP,
+            exclusive_zone: ExclusiveZone::Exclusive(32),
+            margin: (0, 0, 0, 0),
+        };
+        let mut last = None;
+        assert!(panel.replace_last(&mut last), "first commit arranges");
+        assert!(
+            !panel.replace_last(&mut last),
+            "an unchanged commit skips the arrange"
+        );
+        let released = LayerArrangeInputs {
+            exclusive_zone: ExclusiveZone::Neutral,
+            ..panel
+        };
+        assert!(
+            released.replace_last(&mut last),
+            "a released zone re-arranges"
+        );
+    }
+
     #[test]
     fn eager_import_only_when_an_existing_buffer_changes_geometry() {
         use super::reimports_on_resize;
