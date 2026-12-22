@@ -1600,10 +1600,7 @@ impl DockStatusCache {
 /// no item is visible, so the dock lays out without a strip. Unscaled CSS px: the dock lays out in
 /// its own px, not in the taskbar's bar-height factor.
 #[must_use]
-pub fn dock_status_width(
-    system: &flamewm_api::system::SystemSnapshot,
-    items: TaskbarItems,
-) -> f32 {
+pub fn dock_status_width(system: &flamewm_api::system::SystemSnapshot, items: TaskbarItems) -> f32 {
     let state = tray_state(system, items, None, 0);
     let mut width = 0.0;
     for shown in [
@@ -1645,9 +1642,21 @@ pub fn project_dock_status(
     apply_status_tray(document, &state)?;
     let extents = [
         if state.volume { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.network { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.bluetooth { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.battery.tray { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.network {
+            TRAY_BUTTON_WIDTH
+        } else {
+            0.0
+        },
+        if state.bluetooth {
+            TRAY_BUTTON_WIDTH
+        } else {
+            0.0
+        },
+        if state.battery.tray {
+            TRAY_BUTTON_WIDTH
+        } else {
+            0.0
+        },
         if state.clock { CLOCK_WIDTH } else { 0.0 },
     ];
     let rects = crate::dock::status_item_rects(

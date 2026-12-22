@@ -417,7 +417,7 @@ impl ShellLoop {
             && !changed.windows
             && !changed.workspaces
             && !changed.panels
-            && !(status_shown && changed.system)
+            && (!status_shown || !changed.system)
             && self.dock_settings_key
                 == Some((self.settings_revision, self.settings_cache.is_some()))
             && (!auto_hide || !self.dock_stage.autohide_dirty)
@@ -1351,11 +1351,7 @@ impl ShellLoop {
             && event.action.button == 1
             && matches!(
                 action,
-                "volume.open"
-                    | "network.open"
-                    | "bluetooth.open"
-                    | "battery.open"
-                    | "clock.open"
+                "volume.open" | "network.open" | "bluetooth.open" | "battery.open" | "clock.open"
             )
         {
             let snapshot = self.shell.snapshot();

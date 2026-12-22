@@ -258,9 +258,7 @@ impl LayoutStore {
                 _ => block_invalid = true,
             }
         }
-        if !block_invalid
-            && let Some(layout) = layout_from_records(records)
-        {
+        if !block_invalid && let Some(layout) = layout_from_records(records) {
             store.remember(layout);
         }
         store
@@ -662,7 +660,10 @@ pub fn plan_restore(
             .collect()
     });
     let saved_primary = best.is_some_and(|(_, _, layout)| layout.primary_connector().is_some());
-    let listed: BTreeSet<&str> = outputs.iter().map(|output| output.connector.as_str()).collect();
+    let listed: BTreeSet<&str> = outputs
+        .iter()
+        .map(|output| output.connector.as_str())
+        .collect();
     let enable: Vec<String> = connected
         .iter()
         .filter(|connector| {
@@ -800,7 +801,11 @@ pub fn arguments_for(plan: &RestorePlan, query: &DisplayQuery) -> Option<Vec<Str
         if query.is_active(connector) {
             continue;
         }
-        arguments.extend(["--output".to_owned(), connector.clone(), "--auto".to_owned()]);
+        arguments.extend([
+            "--output".to_owned(),
+            connector.clone(),
+            "--auto".to_owned(),
+        ]);
         if let Some(previous) = previous {
             arguments.extend(["--right-of".to_owned(), previous.to_owned()]);
         }

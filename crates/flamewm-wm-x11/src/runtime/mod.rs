@@ -78,6 +78,8 @@ struct PublishedIntegrationRevisions {
     )>,
     /// Lid state the output work areas were last computed at: the outer `Option` is "never
     /// computed", the inner one is "lid unknown". A closed lid withholds the built-in panel.
+    // Outer `None`: nothing published yet; inner `None`: lid state unknown.
+    #[allow(clippy::option_option)]
     lid_closed: Option<Option<bool>>,
 }
 

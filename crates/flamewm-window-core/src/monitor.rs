@@ -145,8 +145,8 @@ mod tests {
     #[test]
     fn no_outputs_stays_empty() {
         let kept: Vec<((), Rect, Rect, bool)> =
-            without_closed_lid_panel(Vec::new(), true, |_: &()| true);
-        assert!(kept.is_empty());
+            without_closed_lid_panel(Vec::new(), true, |(): &()| true);
+        assert_eq!(kept.len(), 0);
     }
 
     #[test]

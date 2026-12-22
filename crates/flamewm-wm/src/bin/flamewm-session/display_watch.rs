@@ -1,4 +1,4 @@
-//! RandR- and lid-driven display layout adaptation.
+//! `RandR`- and lid-driven display layout adaptation.
 //!
 //! The saved layout is keyed by the connected output set and the lid state, so the layout is
 //! re-planned only when one of those changes. A rotation, mode or position changed on the same
@@ -119,7 +119,7 @@ fn run() {
     }
 }
 
-/// Drains every queued X event without blocking. `Some(true)` when a RandR change was among them;
+/// Drains every queued X event without blocking. `Some(true)` when a `RandR` change was among them;
 /// `None` when the connection is gone.
 fn drain_randr(connection: &RustConnection) -> Option<bool> {
     let mut randr = false;
@@ -220,7 +220,7 @@ fn apply((query, lid): &(DisplayQuery, LidState)) {
             output.status
         ),
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: display layout adaptation unavailable: {error}")
+            eprintln!("{SESSION_LOG_PREFIX}: display layout adaptation unavailable: {error}");
         }
     }
 }

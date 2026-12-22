@@ -1267,7 +1267,7 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// Desktop count the root holds now, which may already lead `workspace_count` while
-    /// its PropertyNotify is queued. Falls back to the cached count when unreadable.
+    /// its `PropertyNotify` is queued. Falls back to the cached count when unreadable.
     fn live_workspace_count(&self) -> usize {
         self.read_first_cardinal(self.screen().root, self.atoms.net_number_of_desktops)
             .map_or(self.workspace_count, |count| {

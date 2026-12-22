@@ -102,7 +102,6 @@ pub(crate) use panel::pager_active_fill;
 pub(crate) use panel::project_panel;
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
-pub use panel::{dock_status_width, project_dock_status, DockStatusCache};
 pub use panel::{
     brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
     project_battery_menu, project_battery_tray, project_brightness_row, project_power_profile_row,
@@ -110,6 +109,7 @@ pub use panel::{
     task_icon_px, taskbar_css_height, taskbar_css_width, PanelView, TaskbarItems,
     BATTERY_PROGRESS_HEIGHT,
 };
+pub use panel::{dock_status_width, project_dock_status, DockStatusCache};
 pub(crate) use panel::{
     panel_usage_fits, project_element_backgrounds, project_pager, project_pager_visibility,
     project_task_line, project_task_overflow, project_task_progress, project_task_slots_extent,

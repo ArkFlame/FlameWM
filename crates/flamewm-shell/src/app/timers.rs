@@ -512,8 +512,7 @@ impl ShellLoop {
                     // repaints nothing.
                     // The dock carries the same clock while the taskbar (and its panels) is off;
                     // one shared cadence updates whichever surface shows it. No extra timer.
-                    let taskbar_on =
-                        self.settings_cache.as_ref().is_none_or(taskbar_enabled);
+                    let taskbar_on = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
                     let dock_clock = !taskbar_on
                         && flamewm_shell::dock::dock_enabled(self.settings_cache.as_ref())
                         && crate::entry::settings_projection::taskbar_items(

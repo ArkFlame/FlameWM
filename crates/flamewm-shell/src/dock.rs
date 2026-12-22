@@ -1017,7 +1017,7 @@ mod tests {
 
     #[test]
     fn highlight_follows_the_pill_top_edge_inside_the_rim() {
-        let horizontal = Rect {
+        let horizontal = super::Rect {
             x: 100.0,
             y: 700.0,
             w: 300.0,
@@ -1025,7 +1025,7 @@ mod tests {
         };
         // Top line, 1 px inside the rim, inset by the 30 px rounded ends.
         assert_eq!(highlight_css(horizontal), (130.0, 701.0, 240.0, 1.0));
-        let vertical = Rect {
+        let vertical = super::Rect {
             x: 8.0,
             y: 100.0,
             w: 60.0,

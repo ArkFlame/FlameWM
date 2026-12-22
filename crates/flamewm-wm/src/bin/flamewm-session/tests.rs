@@ -381,7 +381,10 @@ fn running_test_child(program: &str, arguments: &[&str]) -> Running {
         plan: ProcessPlan {
             role: SessionRole::Desktop,
             program: PathBuf::from(program),
-            arguments: arguments.iter().map(|argument| (*argument).to_owned()).collect(),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).to_owned())
+                .collect(),
             environment: BTreeMap::new(),
             required: false,
         },

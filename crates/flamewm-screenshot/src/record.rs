@@ -241,7 +241,7 @@ fn write_frame(
                     ));
                 }
                 if e.kind() == io::ErrorKind::WouldBlock {
-                    let mut wait = (STALL - stalled).min(WRITABLE_WAIT_CAP);
+                    let mut wait = STALL.saturating_sub(stalled).min(WRITABLE_WAIT_CAP);
                     if let Some(deadline) = deadline {
                         wait = wait.min(deadline.saturating_duration_since(Instant::now()));
                     }
@@ -953,7 +953,7 @@ mod tests {
         let result = write_frame(&mut pipe, &[7u8; 10], &stop, Some(deadline)).expect("write");
         assert_eq!(result, (false, 0));
         assert_eq!(pipe.accepted, 0);
-        assert!(!pipe.waits.is_empty());
+        assert_ne!(pipe.waits.len(), 0);
         assert!(
             pipe.waits
                 .iter()
