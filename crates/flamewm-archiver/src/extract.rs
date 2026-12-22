@@ -1,5 +1,6 @@
 //! Extraction with path-safety, selection and progress.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -113,10 +114,9 @@ where
 /// Sorted, deduplicated first normal component of every raw entry path. Unsanitised names are
 /// used, like the listing a destination policy used to read, so the choice is unchanged.
 pub fn top_level_names<'a>(entries: impl IntoIterator<Item = &'a Path>) -> Vec<OsString> {
-    let mut names: Vec<OsString> = entries.into_iter().filter_map(first_normal).collect();
-    names.sort();
-    names.dedup();
-    names
+    // Collected into a set, so the buffer holds distinct names rather than one per entry.
+    let names: BTreeSet<OsString> = entries.into_iter().filter_map(first_normal).collect();
+    names.into_iter().collect()
 }
 
 fn extract_planned(
@@ -215,7 +215,9 @@ where
 
     let mut entries_total = 0usize;
     let mut bytes_total = 0u64;
-    let mut top = Vec::new();
+    // Ordered and deduplicated while planning, so retained memory follows the number of distinct
+    // top-level names rather than the entry count.
+    let mut top = BTreeSet::<OsString>::new();
     for index in 0..zip.len() {
         if cancel.is_cancelled() {
             return Err(ArchiveError::Cancelled);
@@ -224,7 +226,7 @@ where
         let entry = zip_entry(&probe, probe.encrypted())?;
         drop(probe);
         if let Some(name) = first_normal(&entry.path) {
-            top.push(name);
+            top.insert(name);
         }
         if selected_rel(&entry, &roots, nothing_selected)?.is_some() {
             if entry.encrypted {
@@ -236,8 +238,7 @@ where
             }
         }
     }
-    top.sort();
-    top.dedup();
+    let top: Vec<OsString> = top.into_iter().collect();
     let dest = choose(&top);
 
     let created = !dest.exists();

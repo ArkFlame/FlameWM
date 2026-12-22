@@ -1,8 +1,9 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 
 use super::{Scratch, make_tar, make_tar_gz, make_zip};
-use crate::{ArchiveError, CancelToken, Kind, Progress, extract, list};
+use crate::{ArchiveError, CancelToken, Kind, Progress, extract, extract_once, list};
 
 #[test]
 fn lists_zip_entries_with_kinds_and_sizes() {
@@ -163,6 +164,44 @@ fn selection_that_sanitises_away_extracts_nothing() {
     assert_eq!(summary.files, 0);
     assert!(!out.join("only.txt").exists());
     assert!(!out.exists(), "nothing selected creates no destination");
+}
+
+/// Planning hands `choose` each top-level name once, sorted, however many entries sit under it.
+/// The 2000 nested entries must not add 2000 names to the list.
+#[test]
+fn planning_passes_each_top_level_name_once_in_order() {
+    let dir = Scratch::new("plan-top-names");
+    let archive = dir.path().join("many.zip");
+    let nested: Vec<String> = (0..2000).map(|i| format!("top/f{i}.txt")).collect();
+    let mut entries: Vec<(&str, Option<&[u8]>)> = nested
+        .iter()
+        .map(|name| (name.as_str(), Some(&b"x"[..])))
+        .collect();
+    entries.push(("zeta.txt", Some(&b"z"[..])));
+    entries.push(("alpha/", None));
+    entries.push(("alpha/a.txt", Some(&b"a"[..])));
+    make_zip(&archive, &entries);
+
+    let out = dir.path().join("out");
+    let mut seen = Vec::new();
+    extract_once(
+        &archive,
+        &[PathBuf::from("alpha/a.txt")],
+        |top| {
+            seen = top.to_vec();
+            out.clone()
+        },
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .expect("extract");
+    let expected: Vec<OsString> = ["alpha", "top", "zeta.txt"]
+        .iter()
+        .copied()
+        .map(OsString::from)
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(fs::read(out.join("alpha/a.txt")).unwrap(), b"a");
 }
 
 /// A cancelled extraction must not leave the half-written tree behind, but must never delete a
