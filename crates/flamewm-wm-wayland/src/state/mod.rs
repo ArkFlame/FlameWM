@@ -612,6 +612,8 @@ pub struct State {
     /// `TransientDismissRequested` signal.
     pub shell_dismiss_pending: bool,
     pub seat: Seat<State>,
+    /// The `keyboardLayout` the seat keymap was last compiled from; a settings edit recompiles it.
+    pub keyboard_layout: String,
     pub output: Output,
     /// Global of `output`; kept so the primary output can be replaced under its real backend name.
     pub output_global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
@@ -740,6 +742,12 @@ pub struct State {
     pub output_power: flamewm_wm_wayland::output_power::PowerRegistry,
     /// Idle display-off delay (`idleDisplayOffMinutes`); `None` leaves the feature off.
     pub idle_off_after: Option<std::time::Duration>,
+    /// Idle auto-lock delay (`lockTimeoutMinutes`); `None` leaves manual lock only.
+    pub idle_lock_after: Option<std::time::Duration>,
+    /// Set once auto-lock has taken hold for this idle episode; input clears it.
+    pub idle_lock_latched: bool,
+    /// When the next auto-lock check runs after a launch that has not locked the session yet.
+    pub idle_lock_retry_at: Option<std::time::Instant>,
     /// Last input event, read by the idle timer when it fires.
     pub idle_last_input: std::time::Instant,
     /// Pending idle timer; `None` when unarmed (feature off, or it already fired).
@@ -951,6 +959,8 @@ impl State {
             popup_grab: None,
             shell_dismiss_pending: false,
             seat,
+            keyboard_layout: crate::input::resolved_layout(&crate::input::saved_keyboard_layout())
+                .to_owned(),
             output,
             output_size: Size::from((1280, 800)),
             primary_name,
@@ -1012,6 +1022,12 @@ impl State {
                 crate::control::startup_settings()
                     .map_or(0, |settings| settings.effective().idle_display_off_minutes),
             ),
+            idle_lock_after: flamewm_wm_wayland::output_power::idle_lock_after(
+                crate::control::startup_settings()
+                    .map_or(0, |settings| settings.effective().lock_timeout_minutes),
+            ),
+            idle_lock_latched: false,
+            idle_lock_retry_at: None,
             idle_last_input: std::time::Instant::now(),
             idle_timer: None,
             last_title_click: None,

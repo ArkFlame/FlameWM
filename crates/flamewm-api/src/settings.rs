@@ -231,8 +231,26 @@ pub const IDLE_DISPLAY_OFF_MINUTES_MAX: u16 = 240;
 /// ill-typed or out-of-range value falls back to off or to the cap.
 #[must_use]
 pub fn idle_display_off_minutes(snapshot: &SettingsSnapshot) -> u16 {
-    let minutes = setting_integer(snapshot, "idleDisplayOffMinutes", 0)
-        .clamp(0, i64::from(IDLE_DISPLAY_OFF_MINUTES_MAX));
+    minutes_setting(
+        snapshot,
+        "idleDisplayOffMinutes",
+        IDLE_DISPLAY_OFF_MINUTES_MAX,
+    )
+}
+
+/// Upper bound of `lockTimeoutMinutes`, the same cap the platform validator applies on load.
+pub const LOCK_TIMEOUT_MINUTES_MAX: u16 = 240;
+
+/// `lockTimeoutMinutes`: minutes of idle time before the session locks. Zero (the default) is manual
+/// lock only. Read live like [`idle_display_off_minutes`], so an edit takes effect without a restart.
+#[must_use]
+pub fn lock_timeout_minutes(snapshot: &SettingsSnapshot) -> u16 {
+    minutes_setting(snapshot, "lockTimeoutMinutes", LOCK_TIMEOUT_MINUTES_MAX)
+}
+
+/// A whole-minute setting clamped to `0..=max`. Missing, ill-typed or negative values read as zero.
+fn minutes_setting(snapshot: &SettingsSnapshot, key: &str, max: u16) -> u16 {
+    let minutes = setting_integer(snapshot, key, 0).clamp(0, i64::from(max));
     u16::try_from(minutes).unwrap_or(0)
 }
 
@@ -290,6 +308,28 @@ mod typed_reader_tests {
             SettingValue::Text("10".into()),
         );
         assert_eq!(idle_display_off_minutes(&snapshot), 0, "ill-typed is off");
+    }
+
+    #[test]
+    fn lock_timeout_reads_the_live_snapshot_and_clamps() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert_eq!(lock_timeout_minutes(&snapshot), 0, "missing is manual lock");
+        snapshot
+            .values
+            .insert("lockTimeoutMinutes".into(), SettingValue::Integer(5));
+        assert_eq!(lock_timeout_minutes(&snapshot), 5);
+        snapshot
+            .values
+            .insert("lockTimeoutMinutes".into(), SettingValue::Integer(9_999));
+        assert_eq!(lock_timeout_minutes(&snapshot), LOCK_TIMEOUT_MINUTES_MAX);
+        snapshot
+            .values
+            .insert("lockTimeoutMinutes".into(), SettingValue::Integer(-5));
+        assert_eq!(
+            lock_timeout_minutes(&snapshot),
+            0,
+            "negative is manual lock"
+        );
     }
 }
 

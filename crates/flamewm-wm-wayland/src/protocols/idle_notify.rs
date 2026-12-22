@@ -11,16 +11,19 @@
 //! * inhibition, from the idle-inhibit publish path that already feeds the DPMS timer
 //!   (via [`set_inhibited`]).
 //!
+//! The DRM idle timer also drives `lockTimeoutMinutes` auto-lock (`lock_session_now`, once per idle
+//! episode). Auto-lock ignores idle inhibitors, so a client cannot hold the session unlocked.
+//!
 //! The `State` field and the registration lines are in `docs/fusion/hunks/idle-notify.md`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 
-use flamewm_wm_wayland::output_power::{IdleStep, idle_step, inhibit_released, release_delay};
+use flamewm_wm_wayland::output_power::{IdleStep, idle_step, lock_due, next_idle_delay};
 
 use crate::state::State;
 
@@ -58,54 +61,70 @@ pub fn set_inhibited(state: &mut State, inhibited: bool) {
     state.idle_notify.set_is_inhibited(inhibited);
 }
 
-pub(crate) const fn idle_timer_arm_allowed(inhibited: bool, wanted: bool) -> bool {
-    !inhibited && wanted
+/// How long a lock launch gets before the session is checked again. A locker that does not take the
+/// session (no client, a failed spawn, a crash) is launched again on each check, so it is retried.
+const LOCK_RETRY: Duration = Duration::from_secs(10);
+
+/// Delay to the next idle action. Display-off is pending only while no inhibitor is alive and some
+/// output is still on. Auto-lock is pending until it has taken hold, and ignores inhibitors on
+/// purpose: a client holding an idle inhibitor must not keep the session unlocked.
+fn pending_idle_delay(state: &State) -> Option<Duration> {
+    let off_after = state.idle_off_after.filter(|_| {
+        !state.output_power.idle_inhibited() && state.output_power.has_idle_candidates()
+    });
+    // A lock check owns its own deadline. The idle deadline is already past until the check runs,
+    // so counting it here would fire the timer again at once.
+    let check = state
+        .idle_lock_retry_at
+        .map(|at| at.saturating_duration_since(Instant::now()));
+    let lock_after = if state.idle_lock_latched || check.is_some() {
+        None
+    } else {
+        state.idle_lock_after
+    };
+    [
+        next_idle_delay(state.idle_last_input.elapsed(), off_after, lock_after),
+        check,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
-/// Idle-off timer callback. Shared shape with the DRM arm path (`drm/outputs.rs`), which should
-/// delegate here (see `docs/fusion/hunks/dpms-hooks.md`).
-///
-/// No polling while inhibited: the timer drops and the inhibitor release edge reschedules it.
-pub fn fire_idle_timer(state: &mut State) -> TimeoutAction {
-    let Some(after) = state.idle_off_after else {
-        state.idle_timer = None;
-        return TimeoutAction::Drop;
-    };
-    // Liveness, not the cached level: a dead inhibitor leaves the level stale until the next publish,
-    // and a stale `inhibited` would drop this timer with nothing left to re-arm it.
-    let inhibited = state.sync_idle_inhibition_liveness();
-    match idle_step(state.idle_last_input.elapsed(), after, inhibited) {
-        // Input arrived after this timer was armed: keep the same source for the rest of the period.
-        IdleStep::Wait(rest) => TimeoutAction::ToDuration(rest),
-        IdleStep::Recheck(_) => {
-            state.idle_timer = None;
-            TimeoutAction::Drop
-        }
-        IdleStep::Off => {
-            let off = state.output_power.idle_timeout();
-            if !off.is_empty() {
-                state.output_power.enqueue(off);
-                state.request_redraw();
-            }
-            state.idle_timer = None;
-            TimeoutAction::Drop
-        }
+/// Locks the session once per idle episode, as X11 does. The episode is done only when the session
+/// is locked; a launch that did not take hold is checked again after [`LOCK_RETRY`].
+fn lock_when_idle(state: &mut State) {
+    if state
+        .idle_lock_retry_at
+        .is_some_and(|at| Instant::now() < at)
+    {
+        return;
+    }
+    state.idle_lock_retry_at = None;
+    if !lock_due(
+        state.idle_last_input.elapsed(),
+        state.idle_lock_after,
+        state.idle_lock_latched,
+    ) {
+        return;
+    }
+    if state.session_locked {
+        state.idle_lock_latched = true;
+    } else {
+        state.lock_session_now();
+        state.idle_lock_retry_at = Some(Instant::now() + LOCK_RETRY);
     }
 }
 
-/// Replaces the idle-off timer with one due at the remaining idle time. Event-driven: called on the
-/// inhibitor release edge, so an elapsed deadline turns outputs off immediately.
-pub fn reschedule_idle_timer(state: &mut State) {
-    if let Some(token) = state.idle_timer.take() {
-        state.loop_handle.remove(token);
+/// Arms the idle timer for the nearest pending idle action when none is armed. Shared by the DRM
+/// input and commit paths, so every arm uses the same deadline.
+pub(crate) fn arm(state: &mut State) {
+    if state.idle_timer.is_some() {
+        return;
     }
-    let Some(after) = state.idle_off_after else {
+    let Some(delay) = pending_idle_delay(state) else {
         return;
     };
-    if !state.output_power.has_idle_candidates() {
-        return;
-    }
-    let delay: Duration = release_delay(state.idle_last_input.elapsed(), after);
     state.idle_timer = state
         .loop_handle
         .insert_source(Timer::from_duration(delay), |_, (), state: &mut State| {
@@ -114,26 +133,45 @@ pub fn reschedule_idle_timer(state: &mut State) {
         .ok();
 }
 
-/// Called after the inhibitor set is published.
-pub fn on_inhibit_changed(state: &mut State, was: bool, now: bool) {
-    if !was && now {
-        if let Some(token) = state.idle_timer.take() {
-            state.loop_handle.remove(token);
+/// Idle timer callback for display-off and auto-lock. Shared shape with the DRM arm path
+/// (`drm/outputs.rs`), which delegates to [`arm`].
+///
+/// Re-arms itself for whatever is still pending, so input that arrived after it was armed simply
+/// moves the deadline. While inhibited only auto-lock is pending, so display-off waits for the
+/// inhibitor release edge to re-arm it.
+pub fn fire_idle_timer(state: &mut State) -> TimeoutAction {
+    lock_when_idle(state);
+    if let Some(after) = state.idle_off_after {
+        // Liveness, not the cached level: a dead inhibitor leaves the level stale until the next publish,
+        // and a stale `inhibited` would drop this timer with nothing left to re-arm it.
+        let inhibited = state.sync_idle_inhibition_liveness();
+        if let IdleStep::Off = idle_step(state.idle_last_input.elapsed(), after, inhibited) {
+            let off = state.output_power.idle_timeout();
+            if !off.is_empty() {
+                state.output_power.enqueue(off);
+                state.request_redraw();
+            }
         }
-    } else if inhibit_released(was, now) {
-        reschedule_idle_timer(state);
     }
+    if let Some(delay) = pending_idle_delay(state) {
+        return TimeoutAction::ToDuration(delay);
+    }
+    state.idle_timer = None;
+    TimeoutAction::Drop
 }
 
-#[cfg(test)]
-mod tests {
-    use super::idle_timer_arm_allowed;
+/// Replaces the idle timer with one due at the nearest pending deadline. Event-driven: called on an
+/// inhibitor edge and on a settings change, so an elapsed deadline acts immediately.
+pub fn reschedule_idle_timer(state: &mut State) {
+    if let Some(token) = state.idle_timer.take() {
+        state.loop_handle.remove(token);
+    }
+    arm(state);
+}
 
-    #[test]
-    fn idle_timer_arm_requires_no_inhibitor_and_a_wanted_timer() {
-        assert!(idle_timer_arm_allowed(false, true));
-        assert!(!idle_timer_arm_allowed(true, true));
-        assert!(!idle_timer_arm_allowed(false, false));
-        assert!(!idle_timer_arm_allowed(true, false));
+/// Called after the inhibitor set is published. Both edges change which deadlines are pending.
+pub fn on_inhibit_changed(state: &mut State, was: bool, now: bool) {
+    if was != now {
+        reschedule_idle_timer(state);
     }
 }

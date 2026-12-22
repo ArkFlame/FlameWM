@@ -375,12 +375,16 @@ impl Service {
             state.fullscreen_scaling = fullscreen_scaling;
             state.request_redraw();
         }
-        // Idle display-off is re-read on every sync, so an edit takes effect without a restart.
+        // Idle display-off and auto-lock are re-read on every sync, so an edit takes effect without a restart.
         let idle_after = flamewm_wm_wayland::output_power::idle_off_after(
             flamewm_api::settings::idle_display_off_minutes(&snapshot),
         );
-        if state.idle_off_after != idle_after {
+        let lock_after = flamewm_wm_wayland::output_power::idle_lock_after(
+            flamewm_api::settings::lock_timeout_minutes(&snapshot),
+        );
+        if state.idle_off_after != idle_after || state.idle_lock_after != lock_after {
             state.idle_off_after = idle_after;
+            state.idle_lock_after = lock_after;
             // A running timer keeps its old deadline. Drop it so the new period is measured from the last input.
             if let Some(token) = state.idle_timer.take() {
                 state.loop_handle.remove(token);
@@ -388,6 +392,20 @@ impl Service {
             // The timer is only armed on the DRM backend; `arm_idle_timer` is drm-gated.
             #[cfg(feature = "drm")]
             state.arm_idle_timer();
+        }
+        // `keyboardLayout` is re-read on every sync: an edit recompiles the seat keymap at once, so
+        // typing follows the setting without a compositor restart (issue #143).
+        let layout = crate::input::resolved_layout(&flamewm_api::settings::setting_text(
+            &snapshot,
+            "keyboardLayout",
+            flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT,
+        ))
+        .to_owned();
+        if state.keyboard_layout != layout {
+            if let Err(error) = crate::input::apply_keyboard_layout(state, &layout) {
+                eprintln!("flamewm-wayland: keyboardLayout={layout} not applied: {error}");
+            }
+            state.keyboard_layout = layout;
         }
         let dock = flamewm_window_core::dock_reserve::dock_reserve_from_snapshot(&snapshot);
         if state.dock_reserve != dock {

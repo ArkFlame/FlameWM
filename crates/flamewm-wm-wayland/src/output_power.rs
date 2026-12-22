@@ -462,19 +462,33 @@ pub fn release_delay(idle_for: Duration, after: Duration) -> Duration {
     after.saturating_sub(idle_for)
 }
 
-/// True only on the edge where the last idle inhibitor goes away. That is the one moment an idle
-/// timer must be rescheduled; inhibitors appearing never wake or re-arm anything.
+/// Idle auto-lock delay for `lockTimeoutMinutes`. Zero means manual lock only.
 #[must_use]
-pub fn inhibit_released(was: bool, now: bool) -> bool {
-    was && !now
+pub fn idle_lock_after(minutes: u16) -> Option<Duration> {
+    idle_off_after(minutes)
 }
 
-/// Whether the idle timer must be inserted now: idle-off is enabled, no timer is armed, and some
-/// output is still on and controllable. Otherwise no timer exists, so an idle session with
-/// nothing left to turn off wakes the loop zero times.
+/// True when the idle auto-lock is due: enabled, not yet latched for this idle episode, and the idle
+/// time has reached the threshold. The latch is cleared by input, so one idle episode locks once.
 #[must_use]
-pub fn idle_timer_wanted(armed: bool, after: Option<Duration>, has_candidates: bool) -> bool {
-    !armed && after.is_some() && has_candidates
+pub fn lock_due(idle_for: Duration, after: Option<Duration>, latched: bool) -> bool {
+    !latched && after.is_some_and(|after| idle_for >= after)
+}
+
+/// Delay from the last input until the nearest pending idle action (display-off or auto-lock).
+/// `None` means nothing is pending, so no timer is armed and an idle session wakes the loop zero
+/// times. Each action passes `None` when it is off, inhibited or already done.
+#[must_use]
+pub fn next_idle_delay(
+    idle_for: Duration,
+    off_after: Option<Duration>,
+    lock_after: Option<Duration>,
+) -> Option<Duration> {
+    [off_after, lock_after]
+        .into_iter()
+        .flatten()
+        .map(|after| release_delay(idle_for, after))
+        .min()
 }
 
 #[cfg(test)]
@@ -802,15 +816,44 @@ mod tests {
     }
 
     #[test]
-    fn idle_timer_wanted_only_when_enabled_unarmed_and_has_work() {
-        let after = Some(Duration::from_secs(60));
-        assert!(idle_timer_wanted(false, after, true));
-        assert!(!idle_timer_wanted(true, after, true), "no re-insert");
-        assert!(!idle_timer_wanted(false, None, true), "feature off");
-        assert!(
-            !idle_timer_wanted(false, after, false),
-            "all outputs already off"
+    fn next_idle_delay_is_the_nearest_pending_action_or_none() {
+        let off = Some(Duration::from_secs(60));
+        let lock = Some(Duration::from_secs(600));
+        let idle = Duration::from_secs(10);
+        assert_eq!(next_idle_delay(idle, None, None), None, "nothing pending");
+        assert_eq!(
+            next_idle_delay(idle, off, lock),
+            Some(Duration::from_secs(50)),
+            "display-off comes first"
         );
+        assert_eq!(
+            next_idle_delay(idle, None, lock),
+            Some(Duration::from_secs(590)),
+            "auto-lock alone, display-off inhibited or off"
+        );
+        assert_eq!(
+            next_idle_delay(Duration::from_secs(700), off, lock),
+            Some(Duration::ZERO),
+            "an overdue action is due at once"
+        );
+    }
+
+    #[test]
+    fn lock_is_due_once_per_idle_episode_past_the_threshold() {
+        let after = Some(Duration::from_secs(300));
+        assert!(!lock_due(Duration::from_secs(299), after, false));
+        assert!(lock_due(Duration::from_secs(300), after, false));
+        assert!(!lock_due(Duration::from_secs(900), after, true), "latched");
+        assert!(
+            !lock_due(Duration::from_secs(900), None, false),
+            "manual only"
+        );
+    }
+
+    #[test]
+    fn idle_lock_after_is_off_for_zero_minutes() {
+        assert_eq!(idle_lock_after(0), None);
+        assert_eq!(idle_lock_after(5), Some(Duration::from_secs(300)));
     }
 
     #[test]
@@ -892,14 +935,6 @@ mod tests {
             Duration::ZERO,
             "long video playback: release turns off immediately"
         );
-    }
-
-    #[test]
-    fn inhibit_release_is_an_edge_not_a_level() {
-        assert!(inhibit_released(true, false));
-        assert!(!inhibit_released(false, true), "appearing is not a release");
-        assert!(!inhibit_released(true, true), "still inhibited");
-        assert!(!inhibit_released(false, false));
     }
 
     #[test]

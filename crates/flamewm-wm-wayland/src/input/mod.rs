@@ -99,7 +99,10 @@ mod tests;
 pub(crate) mod touch;
 mod virtual_input;
 pub use self::buttons::TitleClick;
-pub use self::keyboard::{default_xkb_config, saved_xkb_config};
+pub use self::keyboard::{
+    apply_keyboard_layout, default_xkb_config, resolved_layout, saved_keyboard_layout,
+    saved_xkb_config,
+};
 use self::move_feedback::*;
 pub use self::settings::{saved_drag_feedback, saved_focus_follows_mouse, saved_model_settings};
 use self::snap::*;

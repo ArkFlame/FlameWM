@@ -332,6 +332,21 @@ fn keyboard_layout_reaches_the_xkb_config() {
     );
 }
 
+/// A live `keyboardLayout` edit is compared on the resolved name, so an unknown value and an unset
+/// one resolve to the same keymap and do not recompile it.
+#[test]
+fn resolved_layout_is_the_list_entry_or_the_default() {
+    assert_eq!(crate::input::resolved_layout("fr"), "fr");
+    assert_eq!(
+        crate::input::resolved_layout(""),
+        flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT
+    );
+    assert_eq!(
+        crate::input::resolved_layout("bogus"),
+        crate::input::resolved_layout("")
+    );
+}
+
 /// This is the discriminating scene-pick regression: the actual topmost Dock must win over
 /// a Desktop covering the same pixels, or the shell taskbar never receives its button.
 #[test]

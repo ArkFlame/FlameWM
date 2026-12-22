@@ -1,8 +1,7 @@
 use super::*;
 use crate::dmabuf::ScanoutOutput;
-use flamewm_wm_wayland::output_power::{Capability, HwWrite, PowerProperty, idle_timer_wanted};
+use flamewm_wm_wayland::output_power::{Capability, HwWrite, PowerProperty};
 use smithay::backend::allocator::Modifier;
-use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
 use super::gamma::{
@@ -293,10 +292,13 @@ pub(super) const fn power_writes_allowed(paused: bool, session_active: bool) -> 
 }
 
 impl State {
-    /// Input arrived: wake idle-off outputs and restart the idle clock. Called for every input
-    /// event, so the timer is armed lazily and is not re-inserted per event.
+    /// Input arrived: wake idle-off outputs, restart the idle clock and re-arm auto-lock for the next
+    /// idle episode. Called for every input event, so the timer is armed lazily and is not re-inserted
+    /// per event.
     pub(crate) fn on_input_for_power(&mut self) {
         self.idle_last_input = std::time::Instant::now();
+        self.idle_lock_latched = false;
+        self.idle_lock_retry_at = None;
         let woke = self.output_power.input_activity();
         if !woke.is_empty() {
             self.output_power.enqueue(woke);
@@ -310,30 +312,10 @@ impl State {
         self.arm_idle_timer();
     }
 
-    /// Starts the idle-off clock when enabled and absent. Calls after commits preserve its deadline.
+    /// Starts the idle timer for the nearest pending display-off or auto-lock deadline. Calls after
+    /// commits preserve its deadline. See `idle_notify::arm`.
     pub(crate) fn arm_idle_timer(&mut self) {
-        // No timer while inhibited, disabled, already armed, or without powerable outputs.
-        if !crate::idle_notify::idle_timer_arm_allowed(
-            self.output_power.idle_inhibited(),
-            idle_timer_wanted(
-                self.idle_timer.is_some(),
-                self.idle_off_after,
-                self.output_power.has_idle_candidates(),
-            ),
-        ) {
-            return;
-        }
-        // `after` is set whenever a timer is wanted; `idle_timer_wanted` already requires it.
-        let Some(after) = self.idle_off_after else {
-            return;
-        };
-        let delay = after.saturating_sub(self.idle_last_input.elapsed());
-        self.idle_timer = self
-            .loop_handle
-            .insert_source(Timer::from_duration(delay), |_, (), state: &mut State| {
-                crate::idle_notify::fire_idle_timer(state)
-            })
-            .ok();
+        crate::idle_notify::arm(self);
     }
 }
 

@@ -15,23 +15,40 @@ use smithay::wayland::keyboard_shortcuts_inhibit::{
 /// field empty, which would make `xkbcommon` read `XKB_DEFAULT_LAYOUT` from the environment and
 /// ignore the setting. Everything else keeps smithay's defaults (system rules/model/variant).
 pub(super) fn xkb_config(layout: &str) -> XkbConfig<'static> {
-    // Resolve to the `'static` entry from the list rather than the caller's borrow, so the config
-    // can outlive the settings string it was parsed from.
-    let resolved = KEYBOARD_LAYOUTS
+    XkbConfig {
+        layout: resolved_layout(layout),
+        ..XkbConfig::default()
+    }
+}
+
+/// The `'static` entry of [`KEYBOARD_LAYOUTS`] that `layout` names, or the default for anything
+/// else. Resolving to the list entry lets a config outlive the settings string it was parsed from.
+#[must_use]
+pub fn resolved_layout(layout: &str) -> &'static str {
+    KEYBOARD_LAYOUTS
         .iter()
         .copied()
         .find(|candidate| *candidate == layout)
-        .unwrap_or(DEFAULT_KEYBOARD_LAYOUT);
-    XkbConfig {
-        layout: resolved,
-        ..XkbConfig::default()
-    }
+        .unwrap_or(DEFAULT_KEYBOARD_LAYOUT)
+}
+
+/// Pushes `layout` to the live seat keyboard, so a `keyboardLayout` edit types in the new layout
+/// with no restart. smithay recompiles the keymap and keeps the modifier state; a keymap xkbcommon
+/// refuses leaves the current one in place and is reported to the caller.
+pub fn apply_keyboard_layout(
+    state: &mut State,
+    layout: &str,
+) -> Result<(), smithay::input::keyboard::Error> {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return Ok(());
+    };
+    keyboard.set_xkb_config(state, xkb_config(layout))
 }
 
 /// The `keyboardLayout` saved in the `FlameWM` settings file, for the seat created at startup.
 /// A missing or unreadable file leaves the default layout, exactly as an unset settings file does
 /// elsewhere in the compositor.
-pub(super) fn saved_keyboard_layout() -> String {
+pub fn saved_keyboard_layout() -> String {
     crate::control::startup_settings().map_or_else(
         || DEFAULT_KEYBOARD_LAYOUT.to_owned(),
         |settings| settings.effective().keyboard_layout,
