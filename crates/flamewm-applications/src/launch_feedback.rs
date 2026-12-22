@@ -157,8 +157,16 @@ impl Sequences {
             return;
         }
         if message.kind == MessageKind::Change && !self.active.contains_key(&id) {
-            if self.pending_changes.len() < MAX_SEQUENCES {
-                self.pending_changes.insert(id, (now, message.values));
+            // Change messages are partial updates: fold each one into the pending set so an
+            // earlier field survives a later change. The merge window starts at the first change.
+            if self.pending_changes.contains_key(&id)
+                || self.pending_changes.len() < MAX_SEQUENCES
+            {
+                let (_, pending) = self
+                    .pending_changes
+                    .entry(id)
+                    .or_insert_with(|| (now, BTreeMap::new()));
+                pending.extend(message.values);
             }
             return;
         }
@@ -506,6 +514,17 @@ mod tests {
         );
         assert_eq!(model.visible().unwrap().icon, "preloaded");
         assert_eq!(model.counters.started, 1);
+    }
+    #[test]
+    fn repeated_change_before_new_keeps_earlier_fields() {
+        let now = Instant::now();
+        let mut model = Sequences::default();
+        model.accept(parse_message("change: ID=abc ICON=preloaded").unwrap(), now);
+        model.accept(parse_message("change: ID=abc WMCLASS=dolphin").unwrap(), now);
+        model.accept(parse_message("new: ID=abc NAME=Example SCREEN=0").unwrap(), now);
+        let sequence = model.visible().unwrap();
+        assert_eq!(sequence.icon, "preloaded");
+        assert_eq!(sequence.wm_class, "dolphin");
     }
     #[test]
     fn missing_icon_prefers_wmclass_over_executable_path() {
