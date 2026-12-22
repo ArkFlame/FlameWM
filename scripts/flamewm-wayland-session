@@ -83,7 +83,7 @@
 # even when teardown changes that code; the last chain step also ends the logind session, bounded.
 #
 # Test-only knobs (scripts/tests/wayland-session-matrix.sh; they do not change a real session):
-#   FLAMEWM_WAYLAND_BINARY               compositor path (default /usr/bin/flamewm-wayland)
+#   FLAMEWM_WAYLAND_BINARY               compositor path (default <prefix>/bin/flamewm-wayland, or /usr/bin when not installed under a prefix)
 #   FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS   socket/XWayland wait budget (default 5000)
 #   FLAMEWM_WAYLAND_SHUTDOWN_TIMEOUT_MS  TERM->KILL grace for compositor and bridge (default 10000)
 #   FLAMEWM_WAYLAND_READY_TIMEOUT_MS     budget for the compositor's `stage=presented status=ok
@@ -1085,11 +1085,20 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" != "FlameWM" ]]; then
     export XDG_CURRENT_DESKTOP=FlameWM
 fi
 export XDG_MENU_PREFIX=flamewm-
-SESSION="${FLAMEWM_WAYLAND_BINARY:-/usr/bin/flamewm-wayland}"
+# Installed at <prefix>/libexec/flamewm with the binaries at <prefix>/bin: derive BINDIR from
+# CHAIN_BINDIR so a --prefix install (e.g. /usr/local, ~/.local) does not look in /usr/bin.
+BINDIR="${FLAMEWM_BINDIR:-}"
+if [[ -z "$BINDIR" ]]; then
+    BINDIR=/usr/bin
+    # Only an installed copy (libexec/flamewm). A checkout run from scripts/ must not resolve ../../bin (e.g. ~/bin).
+    if [[ "$CHAIN_BINDIR" == */libexec/flamewm && -x "$CHAIN_BINDIR/../../bin/flamewm-wayland" ]]; then
+        BINDIR="$(readlink -f "$CHAIN_BINDIR/../../bin")"
+    fi
+fi
+SESSION="${FLAMEWM_WAYLAND_BINARY:-$BINDIR/flamewm-wayland}"
 # Shell and desktop are the same X11 clients the X11 session starts; flamewm-wayland runs them on
 # the XWayland DISPLAY once XWayland is ready. The X11 WM (flamewm-wm) is not started here: its
 # control and settings services are provided by flamewm-desktop-services below.
-BINDIR="${FLAMEWM_BINDIR:-/usr/bin}"
 BRIDGE="${FLAMEWM_SERVICES_BINARY:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-desktop-services}"
 export FLAMEWM_WAYLAND_SESSION=1
 export FLAMEWM_WAYLAND_AUTOSTART="${FLAMEWM_WAYLAND_AUTOSTART:-$BINDIR/flamewm-desktop:$BINDIR/flamewm-shell}"

@@ -27,6 +27,11 @@ NEED_SUDO=0
 PM=
 TMP=
 MANIFEST=
+SYSTEM_MANIFEST=
+DIRS_MANIFEST=
+ALT_MANIFEST=
+INSTALLING=0
+TAB=$(printf '\t')
 
 say() { printf 'flamewm-install: %s\n' "$*"; }
 die() { printf 'flamewm-install: error: %s\n' "$*" >&2; exit 1; }
@@ -38,7 +43,8 @@ usage: install.sh [--prefix DIR] [--ref TAG|BRANCH] [--dry-run] [--uninstall] [-
   --prefix DIR        install root (default /usr/local as root, otherwise ~/.local)
   --ref REF           release tag or branch (default: latest release tag, else main)
   --dry-run           print every action and change nothing
-  --uninstall         remove the files recorded in the install manifest under --prefix
+  --uninstall         remove what this installer recorded under --prefix: files, the /etc config it created,
+                      links, empty directories it created, and the caches it refreshed (never user data)
   --yes               do not prompt (implied when there is no terminal)
   --allow-unverified  install a release .deb even when SHA256SUMS is missing or has no entry for it
                       (default: refuse). A checksum that is present and mismatched always refuses.
@@ -167,18 +173,121 @@ stage_checkout() {
     done <"$TMP/src/packaging/install-manifest.txt"
 }
 
+# mkdir -p for an install destination while recording only the directories this run creates.
+make_dirs() {
+    _md_missing=
+    _md=$1
+    while [ ! -d "$_md" ]; do
+        _md_missing="$_md
+$_md_missing"
+        _md=$(dirname "$_md")
+    done
+    printf '%s' "$_md_missing" | while IFS= read -r _md; do
+        [ -n "$_md" ] || continue
+        printf '%s\n' "$_md" >>"$TMP/created-dirs"
+        priv mkdir -p "$_md"
+    done
+}
+
+# refresh_cache MODE DIR CACHE TOOL ARGS...: run TOOL ARGS when TOOL and DIR exist. MODE install: a file
+# the tool leaves directly in DIR is new, so it is appended to $TMP/installed and --uninstall removes it.
+# MODE remove: run only while CACHE still exists, so removing an install never creates a cache.
+# Cache tools are optional and their failures are ignored.
+refresh_cache() {
+    _rc_mode=$1
+    _rc_dir=$2
+    _rc_cache=$3
+    shift 3
+    command -v "$1" >/dev/null 2>&1 || return 0
+    [ -d "$_rc_dir" ] || return 0
+    if [ "$_rc_mode" = remove ] && [ ! -e "$_rc_cache" ]; then return 0; fi
+    if [ "$_rc_mode" = install ]; then
+        _rc_before=$(find "$_rc_dir" -maxdepth 1 -type f 2>/dev/null) || :
+    fi
+    "$@" >/dev/null 2>&1 || :
+    if [ "$_rc_mode" = install ]; then
+        find "$_rc_dir" -maxdepth 1 -type f 2>/dev/null | while IFS= read -r _rc_f; do
+            printf '%s\n' "$_rc_before" | grep -qxF "$_rc_f" || printf '%s\n' "$_rc_f"
+        done >>"$TMP/installed"
+    fi
+}
+
+# Refresh the caches the installed files invalidate ($1: install or remove).
+refresh_caches() {
+    if [ "$DRY_RUN" = 1 ]; then say "+ refresh the desktop, MIME and icon caches under $PREFIX"; return; fi
+    _apps=$PREFIX/share/applications
+    _mime=$PREFIX/share/mime
+    _assets=$PREFIX/share/flamewm/assets
+    refresh_cache "$1" "$_apps" "$_apps/mimeinfo.cache" update-desktop-database -q "$_apps"
+    refresh_cache "$1" "$_mime" "$_mime/mime.cache" update-mime-database "$_mime"
+    for _theme in "$PREFIX/share/icons/hicolor" "$PREFIX/share/icons/FlameWM-Breeze-Dark" "$PREFIX/share/icons/MacTahoe-dark-cursors"; do
+        [ -f "$_theme/index.theme" ] || continue
+        refresh_cache "$1" "$_theme" "$_theme/icon-theme.cache" gtk-update-icon-cache -q -t "$_theme"
+    done
+    # fc-cache writes its cache into the assets directory, which only this install owns: install only.
+    if [ "$1" = install ]; then
+        refresh_cache install "$_assets" "$_assets" fc-cache -q "$_assets"
+    fi
+}
+
+# Post-install activation mirrors packaging/debian/postinst: the shared default-apps link and the
+# x-session-manager alternative. Anything created here is recorded for --uninstall.
+activate() {
+    if [ "$DRY_RUN" = 1 ]; then
+        say "+ register x-session-manager and link $PREFIX/share/applications/mimeapps.list"
+        return
+    fi
+    _mime_target=$PREFIX/share/flamewm/flamewm-mimeapps.list
+    _mime_link=$PREFIX/share/applications/mimeapps.list
+    if [ -f "$_mime_target" ]; then
+        if [ -e "$_mime_link" ] || [ -L "$_mime_link" ]; then
+            # A file or link that is not ours belongs to the user or another package: never replace it.
+            [ "$(readlink "$_mime_link" 2>/dev/null)" = "$_mime_target" ] || say "keeping existing $_mime_link"
+        elif command -v update-alternatives >/dev/null 2>&1 \
+            && update-alternatives --install "$_mime_link" mimeapps.list "$_mime_target" 10 >/dev/null 2>&1; then
+            printf '%s\tmimeapps.list\t%s\n' "$_mime_link" "$_mime_target" >>"$TMP/alternatives"
+            say "registered $_mime_link (mimeapps.list)"
+        else
+            # update-alternatives is system-wide (and needs root); a prefix install links directly.
+            make_dirs "$(dirname "$_mime_link")"
+            priv ln -s "$_mime_target" "$_mime_link"
+            printf '%s\n' "$_mime_link" >>"$TMP/installed"
+            say "linked $_mime_link -> $_mime_target"
+        fi
+    fi
+    _session_wrapper=$PREFIX/libexec/flamewm/flamewm-session-wrapper
+    _session_link=$PREFIX/bin/x-session-manager
+    if [ -x "$_session_wrapper" ] && ! { [ -e "$_session_link" ] || [ -L "$_session_link" ]; } \
+        && command -v update-alternatives >/dev/null 2>&1 \
+        && update-alternatives --install "$_session_link" x-session-manager "$_session_wrapper" 10 >/dev/null 2>&1; then
+        printf '%s\tx-session-manager\t%s\n' "$_session_link" "$_session_wrapper" >>"$TMP/alternatives"
+        say "registered $_session_link (x-session-manager)"
+    fi
+}
+
 # Copy the staging tree under PREFIX and record every written path in the manifest.
 install_stage() {
     if [ "$DRY_RUN" = 1 ]; then
         say "+ install every file under $STAGE/usr to $PREFIX and record it in $MANIFEST"
+        activate
         return
     fi
     if [ "$PREFIX" != /usr ]; then
         # The session .desktop entries and the dbus portal service hard-code /usr paths; point them at PREFIX.
-        run find "$STAGE/usr/share" \( -name '*.desktop' -o -name '*.service' \) -exec sed -i "s|/usr/|$PREFIX/|g" {} +
+        _sed_prefix=$(printf '%s' "$PREFIX" | sed 's/[&|\\]/\\&/g')
+        run find "$STAGE/usr/share" \( -name '*.desktop' -o -name '*.service' \) -exec sed -i "s|/usr/|$_sed_prefix/|g" {} +
     fi
     find "$STAGE" \( -type f -o -type l \) >"$TMP/files"
     : >"$TMP/installed"
+    : >"$TMP/system"
+    : >"$TMP/created-dirs"
+    : >"$TMP/alternatives"
+    # Keep what an earlier run recorded: a reinstall stays removable by --uninstall.
+    if [ -f "$MANIFEST" ]; then cat "$MANIFEST" >>"$TMP/installed"; fi
+    if [ -f "$SYSTEM_MANIFEST" ]; then cat "$SYSTEM_MANIFEST" >>"$TMP/system"; fi
+    if [ -f "$DIRS_MANIFEST" ]; then cat "$DIRS_MANIFEST" >>"$TMP/created-dirs"; fi
+    if [ -f "$ALT_MANIFEST" ]; then cat "$ALT_MANIFEST" >>"$TMP/alternatives"; fi
+    INSTALLING=1
     while IFS= read -r f; do
         rel=${f#"$STAGE"/}
         case $rel in
@@ -186,7 +295,7 @@ install_stage() {
             etc/*)
                 # System config (e.g. the lock screen PAM stack) is installed whatever the prefix, but only as root.
                 if [ "$(id -u)" != 0 ]; then
-                    say "WARNING: $rel NOT installed (system config needs root). As root run: install -m 0644 $f /$rel"
+                    say "WARNING: /$rel NOT installed (system config needs root): run the installer again as root to install it"
                     continue
                 fi
                 dst=/$rel ;;
@@ -194,38 +303,155 @@ install_stage() {
         esac
         mode=0644
         [ -x "$f" ] && mode=0755
-        priv mkdir -p "$(dirname "$dst")"
+        dst_exists=0
+        if [ -e "$dst" ] || [ -L "$dst" ]; then dst_exists=1; fi
+        case $dst in
+            /etc/*)
+                # Config this install did not create and an earlier run did not record belongs to the user: keep it.
+                if [ "$dst_exists" = 1 ] && ! grep -qxF "$dst" "$SYSTEM_MANIFEST" 2>/dev/null; then
+                    say "WARNING: $dst already exists and was not installed by FlameWM: left unchanged"
+                    continue
+                fi ;;
+        esac
+        make_dirs "$(dirname "$dst")"
         priv install -m "$mode" "$f" "$dst"
         case $dst in
-            "$PREFIX"/*) printf '%s\n' "$dst" >>"$TMP/installed" ;;
-            *) say "installed $dst (system config; not in the manifest, remove it by hand)" ;;
+            "$PREFIX"/*)
+                # Record only paths this run created; entries from an earlier run are already in $TMP/installed.
+                # An overwritten file that no earlier run recorded is not ours, so --uninstall must leave it.
+                if [ "$dst_exists" = 0 ]; then
+                    printf '%s\n' "$dst" >>"$TMP/installed"
+                elif ! grep -qxF "$dst" "$MANIFEST" 2>/dev/null; then
+                    say "replaced existing $dst; it is not recorded, so --uninstall leaves it in place"
+                fi ;;
+            /etc/*)
+                printf '%s\n' "$dst" >>"$TMP/system"
+                say "installed $dst (system config; --uninstall removes it)" ;;
         esac
     done <"$TMP/files"
-    priv mkdir -p "$(dirname "$MANIFEST")"
+    activate
+    refresh_caches install
+    save_manifests
+    INSTALLING=0
+    say "recorded $(wc -l <"$TMP/installed") files, $(wc -l <"$TMP/system") system files and $(wc -l <"$TMP/created-dirs") directories in $MANIFEST"
+}
+
+# Write the manifests from the lists in $TMP. Sorted and de-duplicated; directory order (parents before children)
+# is kept for the deepest-first removal.
+save_manifests() {
+    sort -u "$TMP/installed" -o "$TMP/installed"
+    sort -u "$TMP/system" -o "$TMP/system"
+    sort -u "$TMP/alternatives" -o "$TMP/alternatives"
+    awk '!seen[$0]++' "$TMP/created-dirs" >"$TMP/created-dirs.u" && mv "$TMP/created-dirs.u" "$TMP/created-dirs"
+    make_dirs "$(dirname "$MANIFEST")"
     priv install -m 0644 "$TMP/installed" "$MANIFEST"
-    say "recorded $(wc -l <"$TMP/installed") files in $MANIFEST"
+    priv install -m 0644 "$TMP/system" "$SYSTEM_MANIFEST"
+    priv install -m 0644 "$TMP/created-dirs" "$DIRS_MANIFEST"
+    priv install -m 0644 "$TMP/alternatives" "$ALT_MANIFEST"
+}
+
+# EXIT trap (source installs and releases): an install that stopped part way still records what it wrote, so
+# --uninstall can undo it. Then the temporary directory goes.
+on_exit() {
+    _rc=$?
+    if [ "$INSTALLING" = 1 ]; then
+        say "install stopped part way: recording what it wrote so --uninstall can remove it"
+        save_manifests || :
+    fi
+    rm -rf "$TMP"
+    exit "$_rc"
+}
+
+# Stop unless every path listed in FILE is under ROOT and has no '..' component.
+check_manifest() {
+    [ -f "$1" ] || return 0
+    while IFS= read -r path; do
+        case $path in *..*) die "refusing to remove $path: manifest entry contains '..'" ;; esac
+        case $path in
+            "$2"/*) ;;
+            *) die "refusing to remove $path: manifest entry is not under $2" ;;
+        esac
+    done <"$1"
+}
+
+# Remove every path listed in FILE, then report any that are still there.
+remove_listed() {
+    [ -f "$1" ] || return 0
+    while IFS= read -r path; do
+        # The default-apps link is ours only while it still points at our list: a file the user put there stays.
+        if [ "$path" = "$PREFIX/share/applications/mimeapps.list" ] \
+            && ! { [ -L "$path" ] && [ "$(readlink "$path")" = "$PREFIX/share/flamewm/flamewm-mimeapps.list" ]; }; then
+            continue
+        fi
+        priv rm -f "$path" || :
+        if [ "$DRY_RUN" = 0 ] && { [ -e "$path" ] || [ -L "$path" ]; }; then
+            say "could not remove $path"
+        fi
+    done <"$1"
 }
 
 uninstall() {
     [ -f "$MANIFEST" ] || die "no install manifest at $MANIFEST; nothing to remove"
-    # Check every line before removing anything: only paths under PREFIX, and no '..' components.
-    while IFS= read -r path; do
-        case $path in *..*) die "refusing to remove $path: manifest entry contains '..'" ;; esac
-        case $path in
-            "$PREFIX"/*) ;;
-            *) die "refusing to remove $path: manifest entry is not under $PREFIX" ;;
-        esac
-    done <"$MANIFEST"
-    while IFS= read -r path; do
-        priv rm -f "$path"
-    done <"$MANIFEST"
-    priv rm -f "$MANIFEST"
-    say "removed the files listed in $MANIFEST"
+    # As root, a manifest that a non-root user could have written would name files for root to delete: refuse.
+    if [ "$(id -u)" = 0 ]; then
+        for _m in "$(dirname "$MANIFEST")" "$MANIFEST" "$SYSTEM_MANIFEST" "$DIRS_MANIFEST" "$ALT_MANIFEST"; do
+            [ -e "$_m" ] || continue
+            [ "$(stat -c %u "$_m")" = 0 ] || die "refusing to uninstall as root: $_m is not owned by root"
+        done
+    fi
+    # Check every manifest before removing anything.
+    check_manifest "$MANIFEST" "$PREFIX"
+    check_manifest "$SYSTEM_MANIFEST" /etc
+    if [ -f "$DIRS_MANIFEST" ]; then
+        while IFS= read -r path; do
+            case $path in *..*) die "refusing to remove $path: manifest entry contains '..'" ;; esac
+            case $path in
+                "$PREFIX"|"$PREFIX"/*|/etc|/etc/*) ;;
+                # An ancestor of PREFIX that this run created (rmdir below removes it only when empty).
+                *) case $PREFIX in
+                       "$path"/*) ;;
+                       *) die "refusing to remove $path: directory is not under $PREFIX or /etc" ;;
+                   esac ;;
+            esac
+        done <"$DIRS_MANIFEST"
+    fi
+    if [ -f "$ALT_MANIFEST" ]; then
+        while IFS=$TAB read -r _alt_link _alt_name _alt_path; do
+            case $_alt_link$_alt_path in *..*) die "refusing to touch $_alt_link: manifest entry contains '..'" ;; esac
+            case $_alt_link$_alt_path in
+                "$PREFIX"/*) ;;
+                *) die "refusing to touch $_alt_link: manifest entry is not under $PREFIX" ;;
+            esac
+        done <"$ALT_MANIFEST"
+    fi
+
+    # Alternatives first: update-alternatives removes the link it manages.
+    if [ -f "$ALT_MANIFEST" ] && command -v update-alternatives >/dev/null 2>&1; then
+        while IFS=$TAB read -r _alt_link _alt_name _alt_path; do
+            priv update-alternatives --remove "$_alt_name" "$_alt_path" 2>/dev/null || :
+        done <"$ALT_MANIFEST"
+    fi
+    remove_listed "$MANIFEST"
+    remove_listed "$SYSTEM_MANIFEST"
+    # Read the directory list before its manifest goes, then remove directories deepest first.
+    # rmdir only removes empty directories, so anything the user put there is kept.
+    _dirs=
+    if [ -f "$DIRS_MANIFEST" ]; then
+        _dirs=$(awk '{ d[NR] = $0 } END { for (i = NR; i >= 1; i--) print d[i] }' "$DIRS_MANIFEST")
+    fi
+    priv rm -f "$MANIFEST" "$SYSTEM_MANIFEST" "$ALT_MANIFEST" "$DIRS_MANIFEST" || :
+    printf '%s\n' "$_dirs" | while IFS= read -r _dir; do
+        [ -n "$_dir" ] || continue
+        priv rmdir "$_dir" 2>/dev/null || :
+    done
+    refresh_caches remove
+    say "removed the install recorded in $MANIFEST: files, system config, alternatives, empty directories and caches"
 }
 
+# confirm PROMPT: ask on /dev/tty unless --yes or --dry-run.
 confirm() {
-    [ "$YES" = 1 ] || [ "$DRY_RUN" = 1 ] && return 0
-    printf 'Install FlameWM %s to %s? [y/N] ' "$REF" "$PREFIX" >/dev/tty
+    if [ "$YES" = 1 ] || [ "$DRY_RUN" = 1 ]; then return 0; fi
+    printf '%s [y/N] ' "$1" >/dev/tty
     read -r answer </dev/tty || answer=
     case $answer in y|Y|yes|YES) ;; *) die "aborted" ;; esac
 }
@@ -255,6 +481,14 @@ main() {
     fi
     case $PREFIX in /*) ;; *) die "--prefix must be an absolute path" ;; esac
     MANIFEST=$PREFIX/share/flamewm/installed-files.txt
+    SYSTEM_MANIFEST=$PREFIX/share/flamewm/installed-system.txt
+    DIRS_MANIFEST=$PREFIX/share/flamewm/installed-dirs.txt
+    ALT_MANIFEST=$PREFIX/share/flamewm/installed-alternatives.txt
+    [ "$PREFIX" != / ] || die "--prefix / is not supported; choose a directory such as /usr/local"
+    # A .deb owns /usr: writing there would overwrite its files, so refuse and point at the package.
+    if [ "$PREFIX" = /usr ] && command -v dpkg >/dev/null 2>&1 && dpkg -s flamewm >/dev/null 2>&1; then
+        die "flamewm is installed from a package under /usr; use apt to manage it, or choose --prefix /usr/local"
+    fi
 
     # Without a terminal there is nobody to ask, so run as --yes.
     if ! (: </dev/tty) 2>/dev/null; then YES=1; fi
@@ -287,7 +521,7 @@ main() {
     fi
 
     if [ "$UNINSTALL" = 1 ]; then
-        confirm
+        confirm "Remove the FlameWM install recorded under $PREFIX?"
         uninstall
         exit 0
     fi
@@ -303,13 +537,13 @@ main() {
         TMP=${TMPDIR:-/tmp}/flamewm-install.dry-run
     else
         TMP=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-install.XXXXXX")
-        trap 'rm -rf "$TMP"' EXIT
+        trap on_exit EXIT
     fi
     STAGE=$TMP/stage
 
     if use_release; then
         say "artifact: release ($REF)"
-        confirm
+        confirm "Install FlameWM $REF to $PREFIX?"
         need curl "needed to download the release"
         fetch_release
         install_deb_deps "$TMP/$DEB"
@@ -321,7 +555,7 @@ main() {
         if [ "$(id -u)" = 0 ] && [ "$DRY_RUN" = 0 ]; then
             die "refusing to build as root: run install.sh as your user (sudo is used only for install steps), or use the release .deb"
         fi
-        confirm
+        confirm "Install FlameWM $REF to $PREFIX?"
         install_build_deps
         need git "install git"
         need cargo "install Rust with rustup (https://rustup.rs)"
