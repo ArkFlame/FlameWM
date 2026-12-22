@@ -45,7 +45,6 @@ pub(crate) enum CommitAction {
     /// Device gone: count the failure so the bounded retry escalates to a rebuild.
     DeviceLost,
     /// The CRTC still holds a flip: retry on the paced clock without spending the retry budget.
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
     WaitForVblank,
 }
 
@@ -79,7 +78,7 @@ pub(crate) fn decide(errno: Option<i32>, in_fence: bool, retried: bool) -> Commi
         Some(EPERM) if in_fence && !retried => CommitAction::RetryWithoutInFence,
         Some(EPERM) if in_fence => CommitAction::DisableInFence,
         Some(ENODEV | ENXIO | EIO | ESHUTDOWN) => CommitAction::DeviceLost,
-        Some(EBUSY) => CommitAction::DropFrame,
+        Some(EBUSY) => CommitAction::WaitForVblank,
         _ => CommitAction::DropFrame,
     }
 }
@@ -278,10 +277,15 @@ mod tests {
     }
 
     #[test]
-    fn ebusy_is_a_dropped_frame_and_never_a_device_loss() {
-        assert_eq!(decide(Some(EBUSY), false, false), CommitAction::DropFrame);
-        assert_eq!(decide(Some(EBUSY), true, true), CommitAction::DropFrame);
+    fn ebusy_waits_for_vblank_and_is_never_a_device_loss() {
+        assert_eq!(
+            decide(Some(EBUSY), false, false),
+            CommitAction::WaitForVblank
+        );
+        assert_eq!(decide(Some(EBUSY), true, true), CommitAction::WaitForVblank);
         assert_ne!(decide(Some(EBUSY), false, false), CommitAction::DeviceLost);
+        // A busy wait opens the run `last_refusal_was_busy` reads, so its retry spends no budget.
+        assert!(busy_run_after(0, CommitAction::WaitForVblank) > 0);
         // A busy wait never changes the device-wide in-fence policy.
         let start = FenceState::default();
         assert_eq!(start.after(CommitAction::WaitForVblank), start);
