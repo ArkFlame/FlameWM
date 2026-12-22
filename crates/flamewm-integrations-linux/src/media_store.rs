@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use flamewm_image_core::{ImageSourceFormat, decode_bytes};
 
-
 /// Largest source file accepted for import (64 MiB).
 pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const STORE_SUBDIR: &str = "flamewm/wallpapers";

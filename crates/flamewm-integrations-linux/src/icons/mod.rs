@@ -4,6 +4,7 @@
 //! resolver performs filesystem work only on cache misses; callers must bump
 //! `theme_generation` when host theme state changes.
 
+use crate::icon_theme::unique_paths;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;

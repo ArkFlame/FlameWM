@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(xdg.data_dir(), Some(Path::new("/home/u/.local/share")));
         assert_eq!(xdg.cache_dir(), Some(Path::new("/home/u/.cache")));
         assert_eq!(xdg.runtime_dir(), None);
-        assert!(xdg.data_dirs().is_empty());
+        assert_eq!(xdg.data_dirs().len(), 0);
     }
 
     #[test]
@@ -299,7 +299,10 @@ mod tests {
         assert_eq!(xdg.config_dirs(), [PathBuf::from("/etc/xdg")]);
         assert_eq!(
             xdg.data_dirs(),
-            [PathBuf::from("/usr/local/share"), PathBuf::from("/usr/share")]
+            [
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share")
+            ]
         );
     }
 

@@ -1023,7 +1023,12 @@ fn spawn_tracked_lock(
     now: Instant,
     socket: &str,
 ) {
-    spawn_tracked_into(&mut shared.relaunch_state.borrow_mut(), command, now, socket);
+    spawn_tracked_into(
+        &mut shared.relaunch_state.borrow_mut(),
+        command,
+        now,
+        socket,
+    );
     shared.lock_spawn_pending.set(Some(now));
 }
 

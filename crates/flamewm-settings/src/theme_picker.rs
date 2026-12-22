@@ -483,6 +483,7 @@ fn cursor_image(preview: CursorPreview) -> PreviewImage {
 }
 
 /// Search order for the catalog: the user data home first, then `XDG_DATA_DIRS`.
+#[must_use]
 pub fn theme_data_dirs(xdg: &flamewm_api::paths::XdgDirs) -> Vec<PathBuf> {
     let mut roots = xdg.data_search_dirs();
     // XDG_DATA_DIRS may be replaced by a sandbox/session; packaged themes in the
@@ -583,8 +584,8 @@ pub fn install_error_message(error: &ImportError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
     use std::cell::Cell;
+    use std::env;
 
     #[test]
     fn hidden_icon_rows_only_decode_the_selected_preview() {

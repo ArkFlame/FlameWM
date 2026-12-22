@@ -515,6 +515,7 @@ fn purge_filtered(path: &Path) -> io::Result<()> {
 }
 
 /// The store locations: `$XDG_DATA_HOME/flamewm/terminal-history` and the user's shell history files.
+#[must_use]
 pub fn default_locations() -> (Option<PathBuf>, Vec<PathBuf>) {
     let xdg = flamewm_api::paths::XdgDirs::from_env();
     let store = xdg

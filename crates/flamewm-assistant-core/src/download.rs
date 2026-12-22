@@ -622,6 +622,7 @@ fn validate_tar_listing(names: &str, kinds: &str) -> Result<(), AssistantError> 
 }
 
 /// `$XDG_DATA_HOME/flamewm/assistant/models`, falling back to `~/.local/share`.
+#[must_use]
 pub fn default_models_dir() -> Option<PathBuf> {
     let xdg = flamewm_api::paths::XdgDirs::from_env();
     Some(

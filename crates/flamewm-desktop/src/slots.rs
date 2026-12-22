@@ -82,7 +82,10 @@ pub(super) fn project_slots(
             projection::clear_item(document, index)?;
         }
     }
-    project_overflow_note(document, state.model.item_count().saturating_sub(SLOT_COUNT))?;
+    project_overflow_note(
+        document,
+        state.model.item_count().saturating_sub(SLOT_COUNT),
+    )?;
     state.projected_cache = Some(cache);
     state.slots_primed = true;
     Ok(())
