@@ -1908,15 +1908,12 @@ impl ShellLoop {
         };
         match action {
             flamewm_shell_core::dock::DockMenuAction::KeepInDock => {
+                // `stored_dock_pins` already holds the hidden pins, so the visible cap in `pin_app`
+                // is the whole rule; adding `dock_hidden_pins` on top counted them twice.
                 let mut ids = self.stored_dock_pins();
-                if !ids.contains(&entry.app_id)
-                    && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
-                    // Hidden pins are written back after the visible ones, so they count too.
-                    && ids.len() + self.dock_hidden_pins.len()
-                        < flamewm_platform::settings::DOCK_PINNED_MAX
-                    && dock::can_keep_in_dock(&entry.app_id)
+                if dock::can_keep_in_dock(&entry.app_id)
+                    && flamewm_shell_core::dock::pin_app(&mut ids, &entry.app_id)
                 {
-                    ids.push(entry.app_id.clone());
                     self.persist_dock_pins(ids);
                 }
             }
