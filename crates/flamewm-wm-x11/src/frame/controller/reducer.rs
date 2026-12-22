@@ -120,9 +120,8 @@ pub fn reduce_owned(
             InteractionSession::Move(m) => {
                 // A touchpad tap drifts: a release that stays inside the double-click distance
                 // is still a click, and a release that completes a double click wins over the
-                // move activation. An activated move or a release beyond that distance is a drag.
-                let dragged =
-                    m.anchor.is_activated() || !within_title_click_slop(m.start_pointer, pointer);
+                // 4 px move activation. Only a release beyond that distance becomes a drag.
+                let dragged = !within_title_click_slop(m.start_pointer, pointer);
                 if !dragged || title_double_click_completes(&state, pointer, time_ms) {
                     return title_click_release(state, pointer, time_ms);
                 }
@@ -308,7 +307,11 @@ pub(super) fn within_title_click_slop(previous: RootPoint, pointer: RootPoint) -
 }
 
 /// Whether `pointer` completes a title double click with the pending first click.
-fn title_double_click_completes(state: &ControllerState, pointer: RootPoint, time_ms: u32) -> bool {
+fn title_double_click_completes(
+    state: &ControllerState,
+    pointer: RootPoint,
+    time_ms: u32,
+) -> bool {
     state.last_title_click.is_some_and(|prev| {
         let elapsed = time_ms.wrapping_sub(prev.time_ms);
         prev.client == state.client

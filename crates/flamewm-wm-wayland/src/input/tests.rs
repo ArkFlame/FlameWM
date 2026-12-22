@@ -50,15 +50,15 @@ fn media_shortcut_actions_route_to_the_system_service() {
 
 #[test]
 fn move_activation_matches_x11_per_axis_inclusive_threshold() {
-    assert!(move_activated(9, 0));
-    assert!(move_activated(0, 9));
+    assert!(move_activated(4, 0));
+    assert!(move_activated(0, 4));
     assert!(
-        !move_activated(8, 8),
+        !move_activated(3, 3),
         "diagonal distance does not accumulate"
     );
-    assert!(!move_activated(8, 0), "below threshold remains a click");
+    assert!(!move_activated(3, 0), "below threshold remains a click");
     assert!(
-        move_activated(10, 0),
+        move_activated(5, 0),
         "motion beyond the threshold activates"
     );
     assert!(
@@ -233,7 +233,7 @@ fn activated_moves_from_any_mode_can_snap_but_clicks_cannot() {
 #[test]
 fn activated_fullscreen_move_snaps_using_saved_floating_geometry() {
     assert!(
-        move_activated(9, 0),
+        move_activated(4, 0),
         "inclusive threshold activates the Move"
     );
     let output = Rect::new(0, 0, 1280, 800);

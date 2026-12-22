@@ -159,8 +159,7 @@ pub(super) fn move_anchor(pointer: RootPoint, rect: RootRect, titlebar_h: i32) -
     MoveAnchor::new(num, den, vert)
 }
 
-/// Must exceed `TITLE_DOUBLE_CLICK_SLOP_PX` so a drifting tap never starts a move.
-pub(super) const MOVE_ACTIVATION_THRESHOLD_PX: i32 = 9;
+pub(super) const MOVE_ACTIVATION_THRESHOLD_PX: i32 = 4;
 
 pub(super) fn move_delta(start: RootPoint, current: RootPoint) -> (i32, i32) {
     (
