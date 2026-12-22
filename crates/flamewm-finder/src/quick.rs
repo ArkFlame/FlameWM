@@ -433,17 +433,36 @@ fn fuzzy(name: &str, query: &str) -> Option<i64> {
     if let Some(position) = name.find(query) {
         return Some(5_000 - len_i64(position));
     }
-    let mut haystack = name.char_indices();
-    let mut first = None;
-    let mut last = 0;
-    for needle in query.chars() {
-        let (index, _) = haystack.find(|(_, c)| *c == needle)?;
-        first.get_or_insert(index);
-        last = index;
+    subsequence_score(&name, query)
+}
+
+/// Best in-order subsequence score: fewest skipped characters inside the match, then the earliest
+/// start. Counts characters, not bytes, and tries every start, so a later start can win over the
+/// leftmost greedy match.
+fn subsequence_score(name: &str, query: &str) -> Option<i64> {
+    let wanted: Vec<char> = query.chars().collect();
+    // `latest[j]`: the latest start of a match of `wanted[..=j]` ending at or before the current char.
+    let mut latest: Vec<Option<usize>> = vec![None; wanted.len()];
+    let mut best: Option<i64> = None;
+    for (index, ch) in name.chars().enumerate() {
+        // Right to left, so one character never completes two positions of the same match.
+        for (j, &want) in wanted.iter().enumerate().rev() {
+            if want != ch {
+                continue;
+            }
+            if j == 0 {
+                latest[0] = Some(index);
+            } else if let Some(start) = latest[j - 1] {
+                latest[j] = Some(start);
+            }
+        }
+        if let Some(Some(first)) = latest.last() {
+            let gaps = len_i64(index - first + 1).saturating_sub(len_i64(wanted.len()));
+            let score = 1_000 - 10 * gaps - len_i64(*first);
+            best = Some(best.map_or(score, |b| b.max(score)));
+        }
     }
-    let first = first.unwrap_or(0);
-    let gaps = len_i64(last - first + 1).saturating_sub(len_i64(query.chars().count()));
-    Some(1_000 - 10 * gaps - len_i64(first))
+    best
 }
 
 fn len_i64(value: usize) -> i64 {
@@ -805,6 +824,15 @@ mod tests {
         );
         assert!(fuzzy("Firefox", "frfx").is_some());
         assert_eq!(fuzzy("Firefox", "xyz"), None);
+    }
+
+    #[test]
+    fn fuzzy_counts_characters_and_picks_the_tightest_window() {
+        // `é` is two bytes: the gap is one skipped character, the same as `axb`.
+        assert_eq!(fuzzy("aéb", "ab"), fuzzy("axb", "ab"));
+        assert_eq!(fuzzy("axb", "ab"), Some(990));
+        // The leftmost `a` gives a gap of 5; the match at `a3 b4 c7` skips only 2.
+        assert_eq!(fuzzy("a_xab_bc", "abc"), Some(977));
     }
 
     #[test]
