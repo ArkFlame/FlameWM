@@ -656,14 +656,7 @@ impl ShellSurfaces {
     /// layout exists (pre-map).
     #[must_use]
     pub fn root_pointer(&self, runtime: &SurfaceRuntime, x: f32, y: f32) -> flamewm_api::Point {
-        let origin = runtime.surface_device_rect(self.selected().panel).map_or(
-            (
-                self.selected().placement.panel.geometry.x,
-                self.selected().placement.panel.geometry.y,
-            ),
-            |rect| (rect.x as i32, rect.y as i32),
-        );
-        flamewm_api::Point::new(origin.0 + x as i32, origin.1 + y as i32)
+        root_pointer_for_panel(runtime, self.selected(), x, y)
     }
 
     pub fn root_pointer_for_output(
@@ -674,16 +667,37 @@ impl ShellSurfaces {
         y: f32,
     ) -> Option<flamewm_api::Point> {
         let panel = self.for_output(output)?;
-        let origin = runtime.surface_device_rect(panel.panel).map_or(
-            (
-                panel.placement.panel.geometry.x,
-                panel.placement.panel.geometry.y,
-            ),
-            |rect| (rect.x as i32, rect.y as i32),
-        );
-        Some(flamewm_api::Point::new(
-            origin.0 + x as i32,
-            origin.1 + y as i32,
-        ))
+        Some(root_pointer_for_panel(runtime, panel, x, y))
     }
+}
+
+fn root_pointer_for_panel(
+    runtime: &SurfaceRuntime,
+    panel: &PanelSurfaceRecord,
+    x: f32,
+    y: f32,
+) -> flamewm_api::Point {
+    // The native window can include the floating margin outside the painted bar.
+    let window = panel.placement.panel.window;
+    let origin = runtime
+        .surface_device_rect(panel.panel)
+        .map_or(flamewm_api::Point::new(window.x, window.y), |rect| {
+            flamewm_api::Point::new(rect.x as i32, rect.y as i32)
+        });
+    root_pointer_from_panel(origin, x, y, panel.placement.output.shell_scale_percent)
+}
+
+/// Pointer actions use logical UI coordinates, while output and native window
+/// origins use root-space device pixels. Undo the UI scale before adding them.
+pub(super) fn root_pointer_from_panel(
+    origin: flamewm_api::Point,
+    x: f32,
+    y: f32,
+    scale_percent: u16,
+) -> flamewm_api::Point {
+    let scale = panel_ui_scale(scale_percent);
+    flamewm_api::Point::new(
+        origin.x.saturating_add((x * scale).round() as i32),
+        origin.y.saturating_add((y * scale).round() as i32),
+    )
 }
