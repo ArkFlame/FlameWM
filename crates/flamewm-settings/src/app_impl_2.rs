@@ -223,8 +223,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
-    /// Points the text setting `key` at `managed` (empty clears it), then deletes the previous managed
-    /// copy once nothing else names it.
+    /// Points the text setting `key` at `managed` (empty clears it), then deletes the previous
+    /// managed copy once nothing else names it.
     pub(crate) fn replace_managed_copy(
         &mut self,
         key: &str,
@@ -247,11 +247,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if previous == current || previous.is_empty() {
             return Ok(());
         }
-        let referenced_elsewhere = self.client.settings().is_some_and(|snapshot| {
-            snapshot.values.iter().any(|(other, value)| {
-                other.as_str() != key
-                    && matches!(value, SettingValue::Text(text) if text == previous)
-            })
+        // No cached snapshot means nothing proves the copy unused, so keep it.
+        let Some(snapshot) = self.client.settings() else {
+            return Ok(());
+        };
+        let referenced_elsewhere = snapshot.values.iter().any(|(other, value)| {
+            other.as_str() != key && matches!(value, SettingValue::Text(text) if text == previous)
         });
         if referenced_elsewhere {
             return Ok(());
