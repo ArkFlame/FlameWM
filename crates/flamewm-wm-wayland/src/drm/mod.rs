@@ -5023,7 +5023,7 @@ mod tests {
             let local = super::output_scene_element(element, origin).geometry(Scale::from(scale));
             assert_eq!(
                 (local.loc.x, local.loc.y, local.size.w),
-                (expected_x, expected_y, width)
+                (expected_x, expected_y, size.x)
             );
         }
     }
