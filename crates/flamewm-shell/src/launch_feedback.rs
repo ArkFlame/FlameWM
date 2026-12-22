@@ -446,7 +446,9 @@ impl LaunchFeedback {
             runtime.show(surface)?;
             self.visible = true;
         }
-        if moved || icon_ready || !was_visible || runtime.live_backdrop_in_use() {
+        // The badge follows its own pointer deadline even when the dock has
+        // no live backdrop. Unchanged scene frames skip the upload.
+        {
             // Blend translucent icon edges over the window actually beneath the badge.
             // The desktop layer is the fallback when redirected frames are unavailable.
             let rect = (x, y, side, side);
