@@ -449,9 +449,9 @@ impl<C: Connection> Wm<'_, C> {
             .filter(|reply| reply.format == 8)
             .and_then(|reply| String::from_utf8(reply.value).ok())
             .and_then(|id| focus_guard::startup_id_time(&id));
-        // A transient normal window centres over its parent instead of the pointer/cascade policy.
+        // A transient normal or utility window centres over its parent instead of the pointer/cascade policy.
         let centre_over = transient_for
-            .filter(|_| !adopt && kind == WindowKind::Normal)
+            .filter(|_| !adopt && transient_placement::centres_over_parent(kind))
             .and_then(|owner| self.clients.get(&owner))
             .map(|parent| parent.placement.current);
         let hints = self.read_hints(window);

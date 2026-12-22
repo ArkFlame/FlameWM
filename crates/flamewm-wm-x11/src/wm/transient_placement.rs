@@ -1,6 +1,13 @@
 //! Centring of a transient window over its `WM_TRANSIENT_FOR` parent, clamped to the work area.
 
+use crate::classifier::WindowKind;
 use crate::frame::coords::RootRect;
+
+/// Kinds whose `WM_TRANSIENT_FOR` parent centres them. Dialogs classify as `Normal`; utility
+/// transients (tool palettes, option panels) centre too instead of opening at the work-area corner.
+pub(super) fn centres_over_parent(kind: WindowKind) -> bool {
+    matches!(kind, WindowKind::Normal | WindowKind::Utility)
+}
 
 /// Frame of `w` x `h` centred over `parent`, kept inside `work`. A frame larger than the work
 /// area anchors to its top-left edge so its controls stay reachable.
@@ -54,6 +61,25 @@ mod tests {
         assert_eq!(
             centre_over_parent(WORK, 220, 130, WORK),
             RootRect::new(690, 40 + (860 - 130) / 2, 220, 130)
+        );
+    }
+
+    #[test]
+    fn normal_and_utility_transients_centre_over_parent() {
+        assert!(centres_over_parent(WindowKind::Normal));
+        assert!(centres_over_parent(WindowKind::Utility));
+        assert!(!centres_over_parent(WindowKind::Popup));
+        assert!(!centres_over_parent(WindowKind::Dock));
+        assert!(!centres_over_parent(WindowKind::Desktop));
+    }
+
+    #[test]
+    fn utility_transient_centres_on_parent_not_work_area_corner() {
+        // A utility palette over a parent in the middle of the work area is centred, not at (0, 40).
+        let parent = RootRect::new(600, 300, 400, 300);
+        assert_eq!(
+            centre_over_parent(parent, 180, 120, WORK),
+            RootRect::new(710, 390, 180, 120)
         );
     }
 

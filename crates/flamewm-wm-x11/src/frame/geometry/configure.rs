@@ -135,13 +135,12 @@ pub fn plan_client_configure_explicit(
     GeometryPlan::of(req, frame)
 }
 
-/// Initial map: client rect -> frame rect, clamped inside the work area.
-#[must_use]
-pub fn plan_initial_map(
+/// Frame rect of an initial map before any work-area fit: size hints and gravity applied.
+fn initial_frame(
     req: &GeometryRequest,
     req_client_origin: RootPoint,
     req_client_size: (u32, u32),
-) -> GeometryPlan {
+) -> RootRect {
     let gravity = WinGravity::of(&req.hints);
     let size = snap_client_size(
         req_client_size.0.max(1),
@@ -150,7 +149,17 @@ pub fn plan_initial_map(
     );
     // Reference point at the requested origin under gravity.
     let origin = gravity_adjust_origin(req_client_origin, size, size, gravity);
-    let frame = client_rect_to_frame(origin, size, req.frame_extents);
+    client_rect_to_frame(origin, size, req.frame_extents)
+}
+
+/// Initial map: client rect -> frame rect, clamped inside the work area.
+#[must_use]
+pub fn plan_initial_map(
+    req: &GeometryRequest,
+    req_client_origin: RootPoint,
+    req_client_size: (u32, u32),
+) -> GeometryPlan {
+    let frame = initial_frame(req, req_client_origin, req_client_size);
     let wa = req.work_area;
     let x = clamp_span(frame.x, frame.w, wa.x, wa.w);
     let y = clamp_span(frame.y, frame.h, wa.y, wa.h);
@@ -188,10 +197,18 @@ pub fn can_place_near_pointer(
         && client_origin == RootPoint::new(0, 0)
 }
 
+/// Gap between the pointer and a window placed beside it.
+const POINTER_OFFSET: i32 = 24;
+
 /// Place a newly created, unpositioned frame near the pointer on its selected
 /// output. The caller supplies that output's work area (after panel struts).
-/// Reuse the canonical initial-map planner for size hints, gravity and clamping.
-/// Oversize windows anchor to the work area's top/left so controls stay reachable.
+/// Size hints and gravity come from the canonical initial-map planner.
+///
+/// A pointer on the output's work area places the frame just right of and below
+/// the pointer, per axis. When that does not fit, the frame ends at the pointer on
+/// that axis (the way menus open), and failing that it is centred on that axis.
+/// A pointer outside the work area (on a panel or dock) centres the frame on it.
+/// Oversize frames anchor to the work area's top/left so controls stay reachable.
 #[must_use]
 pub fn plan_initial_map_near_pointer(
     req: &GeometryRequest<'_>,
@@ -199,19 +216,49 @@ pub fn plan_initial_map_near_pointer(
     selected_work_area: RootRect,
     req_client_size: (u32, u32),
 ) -> GeometryPlan {
-    pub(super) const OFFSET: i32 = 24;
-    let target_frame_x = pointer.x.saturating_add(OFFSET);
-    let target_frame_y = pointer.y.saturating_add(OFFSET);
     let (ox, oy) = req.frame_extents.client_offset();
     let origin = RootPoint::new(
-        target_frame_x.saturating_add(ox),
-        target_frame_y.saturating_add(oy),
+        pointer.x.saturating_add(POINTER_OFFSET).saturating_add(ox),
+        pointer.y.saturating_add(POINTER_OFFSET).saturating_add(oy),
     );
     let localized = GeometryRequest {
         work_area: selected_work_area,
         ..*req
     };
-    plan_initial_map(&localized, origin, req_client_size)
+    let frame = initial_frame(&localized, origin, req_client_size);
+    let wa = selected_work_area;
+    let on_work_area = (wa.x..wa.x.saturating_add(wa.w)).contains(&pointer.x)
+        && (wa.y..wa.y.saturating_add(wa.h)).contains(&pointer.y);
+    let (x, y) = if on_work_area {
+        (
+            near_pointer_axis(frame.x, pointer.x, frame.w, wa.x, wa.w),
+            near_pointer_axis(frame.y, pointer.y, frame.h, wa.y, wa.h),
+        )
+    } else {
+        (centre_axis(frame.w, wa.x, wa.w), centre_axis(frame.h, wa.y, wa.h))
+    };
+    GeometryPlan::of(&localized, RootRect::new(x, y, frame.w, frame.h))
+}
+
+/// One axis of a window placed beside the pointer: `start` (after the pointer) when
+/// it fits in `[lo, lo + extent)`, else mirrored before the pointer, else centred.
+fn near_pointer_axis(start: i32, pointer: i32, len: i32, lo: i32, extent: i32) -> i32 {
+    let last = lo.saturating_add(extent.saturating_sub(len));
+    let fits = |at: i32| (lo..=last).contains(&at);
+    let before = pointer.saturating_sub(POINTER_OFFSET).saturating_sub(len);
+    if fits(start) {
+        start
+    } else if fits(before) {
+        before
+    } else {
+        centre_axis(len, lo, extent)
+    }
+}
+
+/// Start of a `len` span centred in `[lo, lo + extent)`. A span longer than the
+/// extent anchors to `lo`.
+fn centre_axis(len: i32, lo: i32, extent: i32) -> i32 {
+    lo.saturating_add(extent.saturating_sub(len).max(0) / 2)
 }
 
 /// Re-adopt after a WM restart: the client sits at its root position inside

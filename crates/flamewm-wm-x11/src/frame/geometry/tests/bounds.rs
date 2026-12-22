@@ -24,22 +24,23 @@ fn cursor_placement_respects_output_origin_and_panel_struts() {
             RootRect::new(56, 0, 2504, 1440),
             RootRect::new(1724, 124, 700, 531),
         ),
-        // Bottom/right edge: fit entirely within the same hovered output.
+        // Bottom/right edge: the frame ends at the pointer on each axis instead of pinning to the
+        // output corner (x 3150 - 24 - 700 = 2426, y 950 - 24 - 531 = 395).
         (
             RootPoint::new(3150, 950),
             RootRect::new(1920, 0, 1280, 984),
-            RootRect::new(2500, 453, 700, 531),
+            RootRect::new(2426, 395, 700, 531),
         ),
-        // Left panel and right panel work areas.
+        // Pointer on a left or right panel (outside the work area): centred on that output's work area.
         (
             RootPoint::new(20, 70),
             RootRect::new(64, 0, 1856, 1080),
-            RootRect::new(64, 94, 700, 531),
+            RootRect::new(642, 274, 700, 531),
         ),
         (
             RootPoint::new(1880, 40),
             RootRect::new(0, 0, 1860, 1080),
-            RootRect::new(1160, 64, 700, 531),
+            RootRect::new(580, 274, 700, 531),
         ),
     ];
     for (pointer, work_area, expected) in cases {
@@ -53,6 +54,38 @@ fn cursor_placement_respects_output_origin_and_panel_struts() {
             "pointer {pointer:?}, work area {work_area:?}",
         );
     }
+}
+
+#[test]
+fn wide_window_from_bottom_panel_centres_instead_of_pinning_right_bottom() {
+    // Issue #135: 1280x800 screen, 44 px bottom panel, so work area 1280x756. The pointer sits on the
+    // panel at y 780, which is outside the work area: the 820-wide window must centre, not land at x 460.
+    let request = GeometryRequest {
+        reason: GeometryReason::InitialMap,
+        ..req(ResizeEdges::none(), (0, 0), free())
+    };
+    let work = RootRect::new(0, 0, 1280, 756);
+    let frame =
+        plan_initial_map_near_pointer(&request, RootPoint::new(436, 780), work, (820, 600)).frame;
+    assert_eq!(frame.w, 820);
+    assert_eq!(frame.x, (1280 - frame.w) / 2);
+    assert_eq!(frame.y, (756 - frame.h) / 2);
+}
+
+#[test]
+fn wide_window_near_right_edge_ends_at_pointer() {
+    // Pointer inside the work area with no room to its right or below: the frame flips to end at
+    // the pointer on x (1270 - 24 - 820) and centres on y, because neither y placement fits.
+    let request = GeometryRequest {
+        reason: GeometryReason::InitialMap,
+        ..req(ResizeEdges::none(), (0, 0), free())
+    };
+    let work = RootRect::new(0, 0, 1280, 756);
+    let frame =
+        plan_initial_map_near_pointer(&request, RootPoint::new(1270, 300), work, (820, 600)).frame;
+    assert_eq!(frame.w, 820);
+    assert_eq!(frame.x, 1270 - 24 - frame.w);
+    assert_eq!(frame.y, (756 - frame.h) / 2);
 }
 
 #[test]
