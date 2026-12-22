@@ -1399,7 +1399,12 @@ impl ExplorerApp {
                 }
                 if !self.model.close_tab() {
                     // Ctrl+W on the last tab closes the window instead of leaving an empty tab.
-                    self.close_requested = true;
+                    // While a transfer runs, closing would cancel it, so Ctrl+W only reports that.
+                    if self.busy {
+                        self.model.status = "Ctrl+W waits: a file operation is running".into();
+                    } else {
+                        self.close_requested = true;
+                    }
                     return;
                 }
                 self.clear_search(); // search hits belong to the tab that ran it

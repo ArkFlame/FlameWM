@@ -154,3 +154,12 @@ fn ctrl_w_closes_a_tab_while_another_remains() {
     assert_eq!(app.model.tabs.len(), 1);
     assert!(!app.close_requested);
 }
+
+#[test]
+fn ctrl_w_on_the_last_tab_does_not_close_during_a_file_operation() {
+    let mut app = app_with_entries();
+    app.busy = true;
+    app.key_inner(&key_press("w", None, &["ctrl"]));
+    assert_eq!(app.model.tabs.len(), 1);
+    assert!(!app.close_requested, "a running transfer must not be cancelled by Ctrl+W");
+}
