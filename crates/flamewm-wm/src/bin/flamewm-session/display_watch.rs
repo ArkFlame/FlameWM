@@ -1,12 +1,14 @@
 //! RandR-driven display layout adaptation.
 //!
 //! The saved layout is keyed by the connected output set, so the layout is re-planned only when
-//! that set (or the lid state) changes: a hotplug, a lid transition or a monitor waking up.
-//! A rotation, mode or position changed on the same set is the user's arrangement and is never
-//! overwritten, and events caused by this watcher's own `xrandr` run compare equal to the set it
-//! just handled, so they cannot loop.
+//! that set or the lid reading changes. A rotation, mode or position changed on the same set is
+//! the user's arrangement and is never overwritten, and events caused by this watcher's own
+//! `xrandr` run compare equal to the set it just handled, so they cannot loop.
 //!
 //! The wait is a blocking `RandR` event read on the session's own X connection; nothing polls.
+//! The lid is read from ACPI only when a `RandR` event arrives. A lid change that raises no
+//! `RandR` event is therefore seen at the next one; the WM's own UPower lid signal is the
+//! event source for an immediate reaction and is not consumed here yet.
 
 use super::*;
 use flamewm_session_core::display_layout::{self, DisplayQuery, LidState};

@@ -263,7 +263,7 @@ pub fn saved_layout(
             .and_then(|mode| u32::try_from(mode.refresh_millihz).ok())
             .filter(|rate| (1..=MAX_REFRESH_MILLIHZ).contains(rate));
         let (mode_size, refresh_millihz) = match mode_size {
-            Some(size) => (Some(size), mode_size.and(refresh_millihz)),
+            Some(_) => (mode_size, refresh_millihz),
             None => saved.map_or((None, None), |saved| (saved.mode, saved.refresh_millihz)),
         };
         let primary = output.primary && !seen_primary;

@@ -99,6 +99,21 @@ pub struct SavedOutput {
 }
 
 impl SavedOutput {
+    /// The bounds `parse_record` enforces, checked on the writer side too.
+    fn in_bounds(&self) -> bool {
+        let mode_ok = self.mode.is_none_or(|mode| {
+            (1..=MAX_MODE_DIMENSION).contains(&mode.width)
+                && (1..=MAX_MODE_DIMENSION).contains(&mode.height)
+        });
+        let rate_ok = self
+            .refresh_millihz
+            .is_none_or(|rate| (1..=MAX_REFRESH_MILLIHZ).contains(&rate));
+        let position_ok = self.position.is_none_or(|(x, y)| {
+            (0..=MAX_POSITION).contains(&x) && (0..=MAX_POSITION).contains(&y)
+        });
+        connector_safe(&self.connector) && mode_ok && rate_ok && position_ok
+    }
+
     fn line(&self) -> String {
         let mut line = self.connector.clone();
         if let Some(mode) = self.mode {
@@ -184,10 +199,12 @@ impl SavedLayout {
             .map(|output| output.connector.as_str())
     }
 
-    /// True when every field is within the format bounds and connectors are unique.
+    /// True when every field is within the format bounds and connectors are unique. A value
+    /// outside the bounds would be written but then rejected by the parser, dropping the block.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        layout_from_records(self.outputs.clone()).is_some()
+        self.outputs.iter().all(SavedOutput::in_bounds)
+            && layout_from_records(self.outputs.clone()).is_some()
     }
 }
 
@@ -224,10 +241,10 @@ impl LayoutStore {
                 continue;
             }
             if line.is_empty() || line.starts_with('#') {
-                if !block_invalid && records.len() <= MAX_OUTPUTS {
-                    if let Some(layout) = layout_from_records(std::mem::take(&mut records)) {
-                        store.remember(layout);
-                    }
+                if !block_invalid
+                    && let Some(layout) = layout_from_records(std::mem::take(&mut records))
+                {
+                    store.remember(layout);
                 }
                 records.clear();
                 block_invalid = false;
@@ -241,10 +258,10 @@ impl LayoutStore {
                 _ => block_invalid = true,
             }
         }
-        if !block_invalid {
-            if let Some(layout) = layout_from_records(records) {
-                store.remember(layout);
-            }
+        if !block_invalid
+            && let Some(layout) = layout_from_records(records)
+        {
+            store.remember(layout);
         }
         store
     }
@@ -455,10 +472,10 @@ impl DisplayQuery {
                 let Some(mode) = QueriedMode::parse(line) else {
                     continue;
                 };
-                if let Some(output) = outputs.get_mut(index) {
-                    if output.modes.len() < MAX_MODES_PER_OUTPUT {
-                        output.modes.push(mode);
-                    }
+                if let Some(output) = outputs.get_mut(index)
+                    && output.modes.len() < MAX_MODES_PER_OUTPUT
+                {
+                    output.modes.push(mode);
                 }
                 continue;
             }
@@ -572,18 +589,21 @@ impl QueriedMode {
 fn parse_refresh_hz(token: &str) -> Option<u32> {
     let trimmed = token.trim_end_matches(['*', '+', '!', 'R', 'i']);
     let (whole, fraction) = trimmed.split_once('.')?;
-    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(fraction) || fraction.len() > 3 {
         return None;
     }
-    if fraction.is_empty() || fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let millihz = whole.parse::<u32>().ok()?.checked_mul(1000)?.checked_add(
-        fraction
-            .parse::<u32>()
-            .ok()?
-            .checked_mul(10u32.checked_pow(3 - fraction.len() as u32)?)?,
-    )?;
+    // Scale the fraction to thousandths: "5" is 500, "94" is 940, "981" is 981.
+    let scale = match fraction.len() {
+        1 => 100,
+        2 => 10,
+        _ => 1,
+    };
+    let millihz = whole
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(fraction.parse::<u32>().ok()? * scale)?;
     (1..=MAX_REFRESH_MILLIHZ)
         .contains(&millihz)
         .then_some(millihz)
@@ -657,31 +677,26 @@ pub fn plan_restore(
             primary: saved.primary,
         })
         .collect();
-    let mut disable = Vec::new();
-    if lid == LidState::Closed {
-        let external: Vec<PlannedOutput> = outputs
+    let mut disable: Vec<String> = Vec::new();
+    if lid == LidState::Closed
+        && outputs
             .iter()
-            .filter(|output| !internal.contains(output.connector.as_str()))
-            .cloned()
-            .collect();
-        if !external.is_empty() {
-            for output in &outputs {
-                if internal.contains(output.connector.as_str()) {
-                    disable.push(output.connector.clone());
-                }
-            }
-            outputs = external;
-        }
+            .any(|output| !internal.contains(output.connector.as_str()))
+    {
+        // Every connected panel goes dark, including one the saved set never listed.
+        disable = internal.iter().map(|connector| (*connector).to_owned()).collect();
+        outputs.retain(|output| !internal.contains(output.connector.as_str()));
     }
     if outputs.is_empty() {
         return None;
     }
     // The saved primary may be the panel switched off above; promote the first remaining
     // output so windows keep following a visible primary.
-    if layout.primary_connector().is_some() && !outputs.iter().any(|output| output.primary) {
-        if let Some(first) = outputs.first_mut() {
-            first.primary = true;
-        }
+    if layout.primary_connector().is_some()
+        && !outputs.iter().any(|output| output.primary)
+        && let Some(first) = outputs.first_mut()
+    {
+        first.primary = true;
     }
     // Drop the gap the excluded output left: positions are relative to the group origin.
     if outputs.iter().all(|output| output.position.is_some()) {
@@ -724,14 +739,7 @@ pub fn arguments_for(plan: &RestorePlan, query: &DisplayQuery) -> Option<Vec<Str
         return None;
     }
     let mut arguments: Vec<String> = Vec::new();
-    for connector in &plan.disable {
-        if query.output(connector).is_none() {
-            continue;
-        }
-        arguments.push("--output".to_owned());
-        arguments.push(connector.clone());
-        arguments.push("--off".to_owned());
-    }
+    let mut lit = false;
     let mut previous: Option<&str> = None;
     for output in &plan.outputs {
         let mode = output
@@ -742,6 +750,7 @@ pub fn arguments_for(plan: &RestorePlan, query: &DisplayQuery) -> Option<Vec<Str
             // Neither a listed mode nor a live CRTC: xrandr cannot address this output.
             continue;
         }
+        lit = true;
         let mut options: Vec<String> = Vec::new();
         if let Some(size) = mode {
             options.push("--mode".to_owned());
@@ -779,7 +788,20 @@ pub fn arguments_for(plan: &RestorePlan, query: &DisplayQuery) -> Option<Vec<Str
         }
         previous = Some(output.connector.as_str());
     }
-    (!arguments.is_empty()).then_some(arguments)
+    // xrandr applies one call atomically: switching a panel off is only safe while another
+    // planned output stays lit, otherwise the whole desktop goes dark.
+    if !lit {
+        return None;
+    }
+    let mut disables: Vec<String> = Vec::new();
+    for connector in &plan.disable {
+        if query.output(connector).is_none() {
+            continue;
+        }
+        disables.extend(["--output".to_owned(), connector.clone(), "--off".to_owned()]);
+    }
+    disables.extend(arguments);
+    (!disables.is_empty()).then_some(disables)
 }
 
 /// Everything the login path needs: pick the saved layout, adapt it, and build the argv.
@@ -1137,6 +1159,67 @@ mod tests {
         assert_eq!(parse_lid_state("state:      open\n"), Some(false));
         assert_eq!(parse_lid_state("state:      closed\n"), Some(true));
         assert_eq!(parse_lid_state("garbage"), None);
+    }
+
+    #[test]
+    fn closed_lid_never_switches_off_the_last_lit_output() {
+        // DP-2 is saved and connected, but its saved mode is not listed and it has no live CRTC,
+        // so nothing would stay lit once the panel goes off. The plan must not be applied.
+        let query = DisplayQuery::parse(
+            "eDP-1 connected primary 1920x1080+0+0 (normal left inverted) 344mm x 194mm\n\
+             \x201920x1080     60.00*+\n\
+             DP-2 connected (normal left inverted)\n\
+             \x202560x1440     60.00\n",
+        );
+        let store = LayoutStore::parse(
+            "layout=3\neDP-1 mode=1920x1080 pos=0x0 primary\nDP-2 mode=3840x2160 pos=1920x0\n",
+        );
+        assert_eq!(
+            restore_arguments(&store, &query, LidState::Closed),
+            None,
+            "an --off without a lit output would blank the desktop"
+        );
+    }
+
+    #[test]
+    fn closed_lid_switches_off_a_connected_panel_the_saved_set_never_listed() {
+        let query = DisplayQuery::parse(QUERY);
+        let store = LayoutStore::parse("layout=3\nHDMI-1 mode=1920x1080 pos=0x0\n");
+        assert_eq!(
+            restore_arguments(&store, &query, LidState::Closed),
+            Some(names(&[
+                "--output",
+                "eDP-1",
+                "--off",
+                "--output",
+                "HDMI-1",
+                "--mode",
+                "1920x1080",
+                "--pos",
+                "0x0",
+            ]))
+        );
+    }
+
+    #[test]
+    fn writer_rejects_values_the_parser_would_drop() {
+        let negative = SavedLayout {
+            outputs: vec![output("DP-1", (1920, 1080), (-1920, 0))],
+        };
+        assert!(!negative.is_valid());
+        let positive = SavedLayout {
+            outputs: vec![output("DP-1", (1920, 1080), (0, 0))],
+        };
+        assert!(positive.is_valid());
+    }
+
+    #[test]
+    fn refresh_fractions_scale_to_millihertz() {
+        assert_eq!(parse_refresh_hz("59.94*+"), Some(59_940));
+        assert_eq!(parse_refresh_hz("60.5"), Some(60_500));
+        assert_eq!(parse_refresh_hz("143.981"), Some(143_981));
+        assert_eq!(parse_refresh_hz("60"), None);
+        assert_eq!(parse_refresh_hz("60.0000"), None);
     }
 
     #[test]
