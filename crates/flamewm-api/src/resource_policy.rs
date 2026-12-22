@@ -315,9 +315,11 @@ fn classify(snapshot: &WindowResourceSnapshot) -> ResourcePlan {
     if snapshot.seat_active != Fact::Yes || snapshot.locked != Fact::No {
         return plan;
     }
+    // An app listed in gameModeExclusions (`excluded`) is never game mode, so it cannot drive the verdict.
     plan.fullscreen_active = snapshot
         .apps
         .iter()
+        .filter(|app| !app.excluded)
         .flat_map(|app| &app.windows)
         .any(|window| true_fullscreen(window, outputs));
     if !snapshot.enabled {
@@ -504,5 +506,58 @@ impl Policy {
             plan: desired,
             next_deadline_ms: deadline,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_bounds() -> Option<Rect> {
+        Some(Rect { x: 0, y: 0, width: 1920, height: 1080 })
+    }
+
+    fn fullscreen_window() -> Window {
+        Window {
+            mapped: Fact::Yes,
+            visible: Fact::Yes,
+            focused: Fact::Yes,
+            kind: WindowKind::Fullscreen,
+            bounds: full_bounds(),
+        }
+    }
+
+    fn app(excluded: bool) -> App {
+        App {
+            unit: None,
+            safety: MemberSafety::Eligible,
+            excluded,
+            fullscreen_opt_out: false,
+            windows: vec![fullscreen_window()],
+        }
+    }
+
+    fn snapshot(apps: Vec<App>) -> WindowResourceSnapshot {
+        WindowResourceSnapshot {
+            session: SessionId("session".into()),
+            generation: 1,
+            enabled: true,
+            seat_active: Fact::Yes,
+            locked: Fact::No,
+            outputs: Some(vec![Output {
+                id: OutputId("output".into()),
+                powered: Fact::Yes,
+                bounds: full_bounds(),
+            }]),
+            apps,
+        }
+    }
+
+    #[test]
+    fn excluded_app_fullscreen_is_not_the_wm_verdict() {
+        assert!(classify(&snapshot(vec![app(false)])).fullscreen_active);
+        assert!(!classify(&snapshot(vec![app(true)])).fullscreen_active);
+        // A non-excluded fullscreen app keeps the verdict set beside an excluded one.
+        assert!(classify(&snapshot(vec![app(true), app(false)])).fullscreen_active);
     }
 }
