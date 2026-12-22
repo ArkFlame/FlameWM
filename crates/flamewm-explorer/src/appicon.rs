@@ -6,7 +6,7 @@
 //!
 //! Resolution runs on the thumbnail worker (see `thumbs::render_thumbnail`); the UI thread only
 //! reads the resulting raster from the cache, and falls back to the embedded file icon.
-use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Larger files are not read as desktop entries.
@@ -194,14 +194,25 @@ pub fn resolve_icon(icon: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 /// lookup is testable without touching the real XDG roots.
 #[must_use]
 pub fn icon_file_in(desktop: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
-    let meta = fs::metadata(desktop).ok()?;
-    if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
-        return None;
-    }
-    let bytes = fs::read(desktop).ok()?;
+    let bytes = read_desktop_bytes(desktop)?;
     let text = String::from_utf8_lossy(&bytes);
     let launcher = parse_desktop_entry(&text)?;
     resolve_icon(launcher.icon.as_deref()?, dirs)
+}
+
+/// Reads a desktop entry of at most `MAX_DESKTOP_BYTES`. The open is non-blocking and the regular-file
+/// check runs on the opened handle (`safe_config::open_regular_file`), so a name swapped for a FIFO
+/// after a path check cannot park the thumbnail worker in `open`. The read is capped too, so a file
+/// that grew after the open is never read whole.
+fn read_desktop_bytes(desktop: &Path) -> Option<Vec<u8>> {
+    let file = flamewm_api::safe_config::open_regular_file(desktop).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DESKTOP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    u64::try_from(bytes.len())
+        .is_ok_and(|len| len <= MAX_DESKTOP_BYTES)
+        .then_some(bytes)
 }
 
 /// Icon file named by a `.desktop` entry, using the real icon roots.
@@ -214,6 +225,7 @@ pub fn icon_file(desktop: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::env;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -342,6 +354,20 @@ Icon=should-not-be-used
             icon_file_in(&root.join("missing.desktop"), std::slice::from_ref(&root)),
             None
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fifo_named_like_a_desktop_entry_is_refused_without_blocking() {
+        let root = temp_root("fifo");
+        let desktop = root.join("planted.desktop");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&desktop)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        // A blocking open would hang this test here, since no writer ever opens the FIFO.
+        assert_eq!(icon_file_in(&desktop, std::slice::from_ref(&root)), None);
         let _ = fs::remove_dir_all(&root);
     }
 }
