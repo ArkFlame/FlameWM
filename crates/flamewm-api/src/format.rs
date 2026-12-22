@@ -3,20 +3,20 @@
 /// Byte count as a short label with binary units (B, KiB, MiB, GiB, TiB).
 #[must_use]
 pub fn human_size(bytes: u64) -> String {
-    let mut n = bytes as f64;
-    let mut unit = "B";
-    for candidate in ["KiB", "MiB", "GiB", "TiB"] {
-        if n < 1024.0 {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut n = bytes as f64 / 1024.0;
+    let mut unit = "KiB";
+    for candidate in ["MiB", "GiB", "TiB"] {
+        // Promote once one-decimal rounding would print "1024.0" in the current unit.
+        if n < 1023.95 {
             break;
         }
         n /= 1024.0;
         unit = candidate;
     }
-    if unit == "B" {
-        format!("{bytes} B")
-    } else {
-        format!("{n:.1} {unit}")
-    }
+    format!("{n:.1} {unit}")
 }
 
 /// Full English month names, January through December.
@@ -132,6 +132,15 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KiB");
         assert_eq!(human_size(2048), "2.0 KiB");
+    }
+
+    #[test]
+    fn human_size_promotes_units_before_rounding_reaches_1024() {
+        assert_eq!(human_size(1023 * 1024), "1023.0 KiB");
+        // 1023.999 KiB would print as "1024.0 KiB"; it must read as one MiB.
+        assert_eq!(human_size(1_048_575), "1.0 MiB");
+        assert_eq!(human_size(1_048_535), "1.0 MiB");
+        assert_eq!(human_size(1024 * 1024 * 1024 - 1), "1.0 GiB");
     }
 
     #[test]
