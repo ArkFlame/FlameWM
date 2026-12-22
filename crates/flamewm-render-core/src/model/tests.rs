@@ -860,6 +860,30 @@ mod idempotent_mutation_tests {
     }
 
     #[test]
+    fn text_family_step_classifies_as_paint_not_structure() {
+        let mut doc = fixture();
+        let element = doc.node_by_id("label").expect("label");
+        doc.text_families.insert(
+            element,
+            crate::model::TextFamilySlot {
+                requested: "Fixture Sans".to_string(),
+                family: Some(crate::glyphs::FamilyId::unchecked("Fixture Sans")),
+            },
+        );
+        let _ = doc.take_damage();
+        let stamp = doc.font_layout_stamp();
+        let mark = doc.change_mark();
+        // A real family step through the setter: a resolved family cleared to none.
+        doc.set_text_family("label", None).expect("clear");
+        assert_eq!(
+            doc.change_since(mark),
+            LayoutChange::Paint,
+            "a family step must keep the retained layout (paint only, no re-measure)"
+        );
+        assert_eq!(doc.font_layout_stamp(), stamp);
+    }
+
+    #[test]
     fn padding_override_rejects_negative_non_finite_and_unknown_targets() {
         let mut doc = fixture();
         let revision = doc.revision();
