@@ -84,6 +84,7 @@ struct XDamageNotifyFields {
     send_event: crate::xlib::Bool,
     display: *mut Display,
     drawable: c_ulong,
+    damage: c_ulong,
 }
 
 type NameWindowPixmapFn = unsafe extern "C" fn(*mut Display, Window) -> Pixmap;
@@ -682,6 +683,14 @@ impl LiveScene {
 
     /// Whether `event` belongs to the live backdrop. See [`classify_event`].
     pub(crate) fn classify(&self, event: &XEvent) -> (bool, bool) {
+        // Multiple scenes can watch the same drawable on one display. Damage
+        // notifications identify the subscription as well as the drawable.
+        if unsafe { event.type_ } == self.extensions.damage_event_base {
+            let damage = unsafe { (*(event as *const XEvent).cast::<XDamageNotifyFields>()).damage };
+            if !self.damages.values().any(|owned| *owned == damage) {
+                return (false, false);
+            }
+        }
         classify_event(
             event,
             &ClassifyContext {

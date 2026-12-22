@@ -52,6 +52,7 @@ impl SurfaceController {
         if let Some(config) = slide.filter(|config| config.transition != PopupTransition::Slide)
             && self.begin_overlay_hide(id, config, shown, now)?
         {
+            self.release_popup_live(id);
             unsafe { XFlush(display) };
             return Ok(());
         }
@@ -107,6 +108,7 @@ impl SurfaceController {
     /// shrink, live composition forget). `hide` ends here on its immediate path; callers that
     /// must close without animating reach it through the facade.
     pub fn hide_now(&mut self, id: SurfaceId) -> Result<(), String> {
+        self.release_popup_live(id);
         let display = self.display;
         let key = id.get();
         self.release_grab(id)?;
@@ -295,7 +297,7 @@ impl SurfaceController {
             XSelectInput(
                 self.display,
                 XRootWindow(self.display, self.screen),
-                ROOT_SUBSTRUCTURE_NOTIFY_MASK | ROOT_STRUCTURE_NOTIFY_MASK,
+                ROOT_SUBSTRUCTURE_NOTIFY_MASK | ROOT_STRUCTURE_NOTIFY_MASK | (1 << 22),
             );
         }
     }

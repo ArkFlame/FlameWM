@@ -31,6 +31,7 @@ impl SurfaceController {
                 root_changed: false,
                 root_geometry_changed: None,
                 live_scene: None,
+                popup_live: HashMap::new(),
                 live_in_use: false,
                 press_selection: RawPressSelection::new(press_opcode),
                 press_observer_armed: false,
@@ -185,6 +186,7 @@ impl SurfaceController {
     }
 
     pub fn destroy_surface(&mut self, id: SurfaceId) -> Result<(), String> {
+        self.release_popup_live(id);
         if let Some(mut instance) = self.surfaces.remove(&id) {
             self.slides.cancel(id.get());
             self.windows.remove(&instance.app.window);
@@ -242,6 +244,7 @@ impl SurfaceController {
         // grabs unasked.
         instance.grab_pending = false;
         self.slides.cancel(id.get());
+        self.release_popup_live(id);
         Ok(())
     }
 }

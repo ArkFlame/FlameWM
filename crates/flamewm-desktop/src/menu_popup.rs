@@ -54,6 +54,7 @@ pub(crate) struct MenuPopup {
     /// Desktop-space origin of the popup window while it is shown; `None` while hidden.
     origin: Option<(i32, i32)>,
     actions: Vec<UiActionEvent>,
+    live_wake: Option<flamewm_reactor::WakeDeadline>,
 }
 
 impl MenuPopup {
@@ -82,12 +83,25 @@ impl MenuPopup {
             surface,
             origin: None,
             actions: Vec::new(),
+            live_wake: None,
         })
     }
 
     /// Socket of the popup's own X connection, registered with the desktop reactor.
     pub(crate) fn fd(&self) -> RawFd {
         self.runtime.connection_fd()
+    }
+
+    pub(crate) fn attach_live_wake(&mut self, wake: flamewm_reactor::WakeDeadline) {
+        wake.set(self.runtime.popup_live_deadline());
+        self.live_wake = Some(wake);
+    }
+
+    pub(crate) fn pump_if_live_due(&mut self) -> Result<(), String> {
+        if self.runtime.popup_live_deadline().is_some_and(|due| due <= std::time::Instant::now()) {
+            self.pump()?;
+        }
+        Ok(())
     }
 
     /// Drains popup X events into queued actions, then paints any damage.
@@ -101,6 +115,9 @@ impl MenuPopup {
             ));
         })
         .map_err(|error| format!("menu popup events: {error:?}"))?;
+        if let Some(wake) = &self.live_wake {
+            wake.set(self.runtime.popup_live_deadline());
+        }
         self.runtime
             .redraw_dirty()
             .map_err(|error| format!("menu popup paint: {error:?}"))

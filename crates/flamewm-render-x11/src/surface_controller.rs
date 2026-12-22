@@ -12,6 +12,7 @@ mod backdrop_shape;
 mod dock;
 mod geometry_trace;
 mod lifecycle;
+mod popup_live;
 mod present;
 mod pump;
 pub(crate) mod raw_press;
@@ -240,6 +241,8 @@ pub struct SurfaceController {
     /// Live desktop-plus-windows composition for translucent surfaces. `None`: not probed yet;
     /// `Some(None)`: unavailable (no picture transform), the desktop-only path is used.
     live_scene: Option<Option<crate::app::live_backdrop::LiveScene>>,
+    /// Each visible popup has an independent composition target and damage subscription.
+    popup_live: HashMap<SurfaceId, popup_live::PopupLive>,
     /// The last live backdrop request composed from the redirected frames (not the desktop-only path).
     live_in_use: bool,
 }
@@ -408,14 +411,19 @@ impl SurfaceController {
         let token = self.register_x_wakeup(reactor)?;
         let mut events = Vec::new();
         let result: Result<usize, String> = (|| {
+            let timeout = match (self.motion_frame_timeout(), self.popup_live_timeout(Instant::now())) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             reactor
-                .dispatch(self.motion_frame_timeout())
+                .dispatch(timeout)
                 .map_err(|error| error.to_string())?;
             let drained = self.pump_events_owned(|event, _document| {
                 events.push(event);
                 Ok(())
             })?;
             self.advance_motion(Instant::now())?;
+            self.refresh_due_popups(Instant::now())?;
             Ok(drained)
         })();
         reactor.remove(token).map_err(|error| error.to_string())?;
@@ -510,6 +518,7 @@ impl SurfaceController {
         instance.origin = (x, y);
         instance.slide_drawn = None;
         span_trace.retained((x, y, w as i32, h as i32));
+        self.invalidate_popup_geometry(id);
         Ok(())
     }
 
@@ -571,6 +580,8 @@ impl SurfaceController {
         // shared live-composition key must not survive. Deferred to after the loop
         // because `forget_live_composition` borrows the whole controller.
         let mut forget_live = false;
+        let mut closed_popups = Vec::new();
+        let mut opened_overlays = Vec::new();
         'slides: for (id, instance) in self.surfaces.iter_mut() {
             let key = id.get();
             let (Some(active), Some(progress)) =
@@ -625,6 +636,7 @@ impl SurfaceController {
                     // Finish only after the map landed.
                     self.slides.finish(key);
                     instance.shown = true;
+                    opened_overlays.push(*id);
                     if std::mem::take(&mut instance.grab_pending) {
                         // SAFETY: the window was just mapped; display/root are live.
                         unsafe {
@@ -706,6 +718,7 @@ impl SurfaceController {
                 // backbuffer cleanup below), not lose it with the entry.
                 self.slides.finish(key);
                 instance.shown = false;
+                closed_popups.push(*id);
                 instance.slide_drawn = None;
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
                 instance.app.clear_surface_backdrop();
@@ -731,6 +744,12 @@ impl SurfaceController {
         }
         if forget_live {
             self.forget_live_composition();
+        }
+        for id in closed_popups {
+            self.release_popup_live(id);
+        }
+        for id in opened_overlays {
+            self.invalidate_popup_geometry(id);
         }
         if let Some(error) = loop_error {
             // Mirrors the tail-flush clear below: any `slide_drawn` recorded

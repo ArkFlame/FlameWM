@@ -579,6 +579,11 @@ impl SurfaceRuntime {
         self.controller.connection_fd()
     }
 
+    /// Next pending live-popup refresh on this connection.
+    pub fn popup_live_deadline(&self) -> Option<std::time::Instant> {
+        self.controller.popup_live_deadline()
+    }
+
     /// Observe root presses while quick popups (hosted by the helper) are open.
     pub fn arm_raw_press_observer(&mut self) {
         self.controller.arm_raw_press_observer();
