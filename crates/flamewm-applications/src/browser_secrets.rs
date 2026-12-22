@@ -260,12 +260,9 @@ mod tests {
         assert_eq!(command.get_program(), "flamewm-browser-guard");
         assert!(command.get_args().any(|arg| arg == "unknown"));
         // A URI or argument that looks like a desktop identity is not environment.
-        let command = browser_launch_command(
-            "brave-browser",
-            &brave(&["XDG_CURRENT_DESKTOP=KDE"]),
-            None,
-        )
-        .unwrap();
+        let command =
+            browser_launch_command("brave-browser", &brave(&["XDG_CURRENT_DESKTOP=KDE"]), None)
+                .unwrap();
         assert_eq!(command.get_program(), "flamewm-browser-guard");
         // An explicit non-KWallet choice keeps its direct launch.
         let command =

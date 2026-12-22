@@ -178,9 +178,7 @@ fn main() {
         argv.first().and_then(|arg| arg.to_str())
     {
         let environment: BTreeMap<String, String> = env::vars_os()
-            .filter_map(|(name, value)| {
-                Some((name.into_string().ok()?, value.into_string().ok()?))
-            })
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .collect();
         if mode == "--finish-kwallet-login" {
             session_app_compat::finalize_pam_kwallet_login(&environment);

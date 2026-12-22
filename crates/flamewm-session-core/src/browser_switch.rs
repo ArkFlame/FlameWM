@@ -15,9 +15,7 @@ pub enum BrowserPasswordStore {
 /// Reject duplicates and unknown values, including the legacy `kwallet` backend, and a
 /// shell command word that may hide a switch inside one argument.
 #[must_use]
-pub fn browser_password_store<'a>(
-    args: impl IntoIterator<Item = &'a str>,
-) -> BrowserPasswordStore {
+pub fn browser_password_store<'a>(args: impl IntoIterator<Item = &'a str>) -> BrowserPasswordStore {
     use BrowserPasswordStore::{Ambiguous, KWallet5, KWallet6, Other, Unspecified};
     let mut found = Unspecified;
     let mut terminated = false;
@@ -66,7 +64,10 @@ pub fn explicit_desktop_identity<'a>(args: impl IntoIterator<Item = &'a str>) ->
 
 fn is_environment_assignment(arg: &str) -> bool {
     arg.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     })
 }
 
@@ -106,10 +107,23 @@ mod tests {
 
     #[test]
     fn desktop_identity_comes_only_from_leading_environment() {
-        assert!(explicit_desktop_identity(["env", "XDG_CURRENT_DESKTOP=KDE", "brave"]));
-        assert!(explicit_desktop_identity(["KDE_SESSION_VERSION=6", "brave"]));
-        assert!(!explicit_desktop_identity(["brave", "XDG_CURRENT_DESKTOP=KDE"]));
-        assert!(!explicit_desktop_identity(["brave", "--x=XDG_SESSION_DESKTOP=KDE"]));
+        assert!(explicit_desktop_identity([
+            "env",
+            "XDG_CURRENT_DESKTOP=KDE",
+            "brave"
+        ]));
+        assert!(explicit_desktop_identity([
+            "KDE_SESSION_VERSION=6",
+            "brave"
+        ]));
+        assert!(!explicit_desktop_identity([
+            "brave",
+            "XDG_CURRENT_DESKTOP=KDE"
+        ]));
+        assert!(!explicit_desktop_identity([
+            "brave",
+            "--x=XDG_SESSION_DESKTOP=KDE"
+        ]));
         assert!(!explicit_desktop_identity([
             "brave",
             "https://example.test/?KDE_SESSION_VERSION=6"
