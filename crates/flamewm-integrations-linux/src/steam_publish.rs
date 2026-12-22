@@ -148,18 +148,22 @@ impl Publisher {
     }
 
     pub(crate) fn publish(&self, snapshot: AudioSnapshot, pids: BTreeMap<u32, i32>) {
+        // Serialize publications before taking state. Callbacks can themselves read
+        // snapshots or wake a waiter which is reading one.
+        let mut callback = lock(&self.callback);
         let mut state = lock(&self.state);
         if state.closed {
             return;
         }
         state.update(snapshot.clone(), pids);
         let projected = state.project(snapshot);
-        lock(&self.callback)(projected);
         if state.next_job().is_some() {
             match self.wake.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {}
             }
         }
+        drop(state);
+        callback(projected);
     }
 
     pub(crate) fn project(&self, snapshot: AudioSnapshot) -> AudioSnapshot {
@@ -169,6 +173,7 @@ impl Publisher {
     /// A filesystem read may be stuck on a mounted library. Never join the worker
     /// on teardown. Closing the state prevents any later callback or publication.
     pub(crate) fn close(&self) {
+        let _callback = lock(&self.callback);
         lock(&self.state).closed = true;
         let _ = self.wake.try_send(());
     }
@@ -194,6 +199,7 @@ fn work(
             };
             // All process and Steam library IO occurs without Pulse or state locks.
             crate::steam_audio::enrich_legacy_stream(&mut stream, Some(key.pid.to_string()));
+            let mut callback = lock(&callback);
             let mut state = lock(&state);
             if state.closed {
                 return;
@@ -201,7 +207,7 @@ fn work(
             if !state.complete(key, stream, epoch) {
                 continue;
             }
-            if let Some(latest) = state.latest.as_ref() {
+            let projected = if let Some(latest) = state.latest.as_ref() {
                 let current = lock(&controller).snapshot();
                 if (
                     current.generation,
@@ -209,9 +215,16 @@ fn work(
                     current.revision,
                 ) == (latest.generation, latest.server_generation, latest.revision)
                 {
-                    let projected = state.project(latest.clone());
-                    lock(&callback)(projected);
+                    Some(state.project(latest.clone()))
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            drop(state);
+            if let Some(projected) = projected {
+                callback(projected);
             }
         }
     }
