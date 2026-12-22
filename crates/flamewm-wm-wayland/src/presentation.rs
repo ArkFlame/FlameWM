@@ -28,26 +28,8 @@
 #![allow(dead_code)] // callers migrate in docs/fusion/hunks/g06-presentation.md
 
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::utils::Transform;
-
-/// Presentation generation (G06): every cached `Presentation` is keyed by it. Bumped on any output,
-/// configure or commit change; a `Presentation` built under an older value must be rebuilt.
-static PRESENTATION_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// The current presentation generation.
-#[must_use]
-pub fn presentation_generation() -> u64 {
-    PRESENTATION_GENERATION.load(Ordering::Acquire)
-}
-
-/// Advance the generation after an output, configure or commit change. Returns the new value.
-pub fn bump_presentation_generation() -> u64 {
-    PRESENTATION_GENERATION
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1)
-}
 
 /// Raw buffer pixels as committed by the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
