@@ -14,7 +14,9 @@ use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, Rect, UnitId, WindowKind, WindowResourceSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
-use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope, window_unit};
+use flamewm_integrations_linux::process_identity::{
+    app_excluded, classify_scope, user_listed, window_unit,
+};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
@@ -124,34 +126,36 @@ impl ResourceEmitter {
         let outputs = output_views(state, &primary);
         // A client's group is excluded when any of its windows is, so one protected window
         // makes the whole app untouchable.
-        let mut groups: Vec<(Option<ClientId>, bool, Vec<WindowView>)> = Vec::new();
-        for (client, excluded, view) in window_views(
+        let mut groups: Vec<(Option<ClientId>, bool, bool, Vec<WindowView>)> = Vec::new();
+        for (client, excluded, game_mode_excluded, view) in window_views(
             state,
             outputs.as_deref(),
             &mut self.scopes,
             &self.exclusions,
         ) {
-            match groups.iter().position(|(key, _, _)| *key == client) {
+            match groups.iter().position(|(key, ..)| *key == client) {
                 Some(index) => {
                     let group = &mut groups[index];
                     group.1 |= excluded;
-                    group.2.push(view);
+                    group.2 |= game_mode_excluded;
+                    group.3.push(view);
                 }
-                None => groups.push((client, excluded, vec![view])),
+                None => groups.push((client, excluded, game_mode_excluded, vec![view])),
             }
         }
         if groups.is_empty() {
-            groups.push((None, true, Vec::new()));
+            groups.push((None, true, true, Vec::new()));
         }
         let scopes = &self.scopes;
         let apps: Vec<AppView<'_>> = groups
             .iter()
-            .map(|(client, excluded, windows)| {
+            .map(|(client, excluded, game_mode_excluded, windows)| {
                 let unit = client.as_ref().and_then(|id| scopes.get(id));
                 AppView {
                     unit: unit.map(unit_view),
                     safety: classify_scope(unit, *excluded),
                     excluded: *excluded,
+                    game_mode_excluded: *game_mode_excluded,
                     fullscreen_opt_out: true,
                     windows,
                 }
@@ -255,7 +259,7 @@ fn window_views(
     outputs: Option<&[OutputView<'_>]>,
     scopes: &mut ClientScopes,
     exclusions: &[String],
-) -> Vec<(Option<ClientId>, bool, WindowView)> {
+) -> Vec<(Option<ClientId>, bool, bool, WindowView)> {
     let single_output: Option<usize> = outputs.is_some_and(|list| list.len() == 1).then_some(0);
     let current = state.model.current_workspace();
     let focused = state.focused.as_ref();
@@ -268,7 +272,9 @@ fn window_views(
                 scopes.ensure(&client, &state.display);
                 client.id()
             });
-            let excluded = app_excluded(&toplevel_app_id(state, window.id), exclusions);
+            let app_id = toplevel_app_id(state, window.id);
+            let excluded = app_excluded(&app_id, exclusions);
+            let game_mode_excluded = user_listed(&app_id, exclusions);
             let view = WindowView {
                 mapped: Fact::Unknown,
                 workspace_visible: if window.workspace == current && !window.minimized {
@@ -282,7 +288,7 @@ fn window_views(
                 bounds: area(window.rect),
                 output: single_output,
             };
-            (client, excluded, view)
+            (client, excluded, game_mode_excluded, view)
         })
         .collect()
 }

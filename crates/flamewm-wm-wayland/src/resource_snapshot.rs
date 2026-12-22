@@ -71,6 +71,8 @@ pub struct AppView<'a> {
     pub safety: MemberSafety,
     /// Whether the unit is excluded from control.
     pub excluded: bool,
+    /// Whether the user listed the app in game-mode exclusions.
+    pub game_mode_excluded: bool,
     /// Whether fullscreen boost is disabled for this app.
     pub fullscreen_opt_out: bool,
     /// Complete window inventory for this app.
@@ -205,6 +207,7 @@ fn app_facts(app: &AppView<'_>, outputs: &[OutputView<'_>]) -> App {
         unit,
         safety,
         excluded: app.excluded,
+        game_mode_excluded: app.game_mode_excluded,
         fullscreen_opt_out: app.fullscreen_opt_out,
         windows: app
             .windows
@@ -269,6 +272,7 @@ fn same_app(a: &App, b: &App) -> bool {
     a.unit == b.unit
         && a.safety == b.safety
         && a.excluded == b.excluded
+        && a.game_mode_excluded == b.game_mode_excluded
         && a.fullscreen_opt_out == b.fullscreen_opt_out
         && a.windows.len() == b.windows.len()
         && a.windows.iter().zip(&b.windows).all(|(p, q)| {
