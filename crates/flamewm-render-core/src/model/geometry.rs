@@ -100,10 +100,6 @@ impl RuntimeDocument {
             self.touch_layout_node(index);
         }
     }
-
-    pub fn geometry_override(&self, index: u32) -> Option<GeometryOverride> {
-        self.geometry_overrides.get(&index).copied()
-    }
 }
 
 /// Offset change that brings `node` inside `view` along one axis: 0 when it is already visible.

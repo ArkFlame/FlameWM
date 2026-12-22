@@ -38,22 +38,4 @@ impl ScrollViewport {
     pub fn clamped_offset(&self, row_count: usize) -> u32 {
         self.model(row_count).clamped_offset()
     }
-
-    /// Map a viewport-local pointer coordinate to a visible row for hit testing.
-    #[must_use]
-    pub fn hit_row(
-        &self,
-        row_count: usize,
-        local_y: u32,
-        width: u32,
-        local_x: u32,
-    ) -> Option<usize> {
-        let model = self.model(row_count);
-        if !model.contains_viewport_point(local_x, local_y, width) || self.row_height == 0 {
-            return None;
-        }
-        let row = model.scroll_offset.saturating_add(local_y) / self.row_height;
-        let row = row as usize;
-        model.visible_rows().contains(&row).then_some(row)
-    }
 }

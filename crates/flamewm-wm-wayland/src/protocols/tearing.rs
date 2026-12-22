@@ -16,7 +16,7 @@
 
 use smithay::reexports::wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::PresentationHint;
 use smithay::reexports::wayland_server::{DisplayHandle, WEnum};
-use smithay::wayland::compositor::{Cacheable, SurfaceData};
+use smithay::wayland::compositor::Cacheable;
 
 /// The presentation hint a client set on its surface, after mapping unknown wire values to `Vsync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,13 +58,6 @@ impl Cacheable for TearingCachedState {
 /// `get_tearing_control` on a marked surface is the `tearing_control_exists` protocol error.
 #[derive(Debug, Default)]
 pub struct TearingLive;
-
-/// The hint a surface has committed. A surface that never set one is `Vsync`.
-#[must_use]
-pub fn committed_hint(states: &SurfaceData) -> TearingHint {
-    let mut guard = states.cached_state.get::<TearingCachedState>();
-    guard.current().hint
-}
 
 /// Which tearing policy the user configured for this session.
 ///

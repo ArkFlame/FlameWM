@@ -357,12 +357,6 @@ pub fn forget_staging(staging: &Path) {
     }
 }
 
-/// Staging entries still tracked, i.e. copies that have not finished yet.
-#[must_use]
-pub fn staging_count() -> usize {
-    lock_staging().len()
-}
-
 /// Removes every tracked staging entry. Returns how many existed, so the caller
 /// can report whether an interrupted transfer left anything behind.
 #[must_use] pub fn cleanup_staging() -> usize {

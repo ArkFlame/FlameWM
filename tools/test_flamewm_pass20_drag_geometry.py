@@ -25,7 +25,7 @@ class DragGeometryContract(unittest.TestCase):
 
     def test_dimension_mutation_also_invalidates_without_repeated_motion_cost(self):
         source = GEOMETRY.read_text()
-        part = source.split('pub fn set_size_px', 1)[1].split('pub fn geometry_override', 1)[0]
+        part = source.split('pub fn set_size_px', 1)[1].split('pub fn reveal_delta_axis', 1)[0]
         self.assertIn('entry.width == Some(width) && entry.height == Some(height)', part)
         self.assertRegex(part, r'self\.touch_geometry\(index\);\s*Ok\(\(\)\)')
 

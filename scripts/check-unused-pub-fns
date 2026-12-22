@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Token-count scout for unused `pub fn` items (#150). rustc's dead_code lint ignores `pub` items,
+# so an unreferenced `pub fn` compiles silently. A `pub fn` whose name occurs only once across
+# crates/, tools/ and tests/ (its own definition) has no caller. Two ripgrep passes and one awk
+# join; no build.
+# Usage: scripts/check-unused-pub-fns
+# Exit 0 when every production `pub fn` has a reference elsewhere; exit 1 and list the rest.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+cd "$ROOT"
+
+paths=()
+for dir in crates tools tests; do
+    [ -d "$dir" ] && paths+=("$dir")
+done
+
+# Token frequencies: "<count> <token>" for every identifier in the scanned tree.
+token_counts() {
+    rg -o --no-filename '[A-Za-z_][A-Za-z0-9_]*' "${paths[@]}" | sort | uniq -c
+}
+
+# "<file>:<line>:    pub fn <name>" for every production `pub fn` definition.
+pub_defs() {
+    rg -n -o --glob '*.rs' '^\s*pub fn [A-Za-z_][A-Za-z0-9_]*' "${paths[@]}" || true
+}
+
+found="$(awk '
+    NR == FNR { count[$2] = $1; next }
+    {
+        split($1, where, ":")
+        if (count[$NF] <= 1) print where[1] ":" where[2], $NF
+    }
+' <(token_counts) <(pub_defs))"
+
+if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+fi
+n="$(printf '%s' "$found" | awk 'NF { n++ } END { print n + 0 }')"
+echo "unused pub fn: $n"
+[ "$n" -eq 0 ]

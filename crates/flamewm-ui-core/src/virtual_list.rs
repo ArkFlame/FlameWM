@@ -70,29 +70,11 @@ impl VirtualListModel {
         }
     }
 
-    /// Resolve a stable row key against the current projection and reveal it.
-    #[must_use]
-    pub fn ensure_key_visible<K: Eq>(self, keys: &[K], key: &K) -> Self {
-        keys.iter().position(|candidate| candidate == key).map_or(
-            Self {
-                scroll_offset: self.clamped_offset(),
-                ..self
-            },
-            |row| self.ensure_row_visible(row),
-        )
-    }
-
     /// Visible row range as a range suitable for both paint and hit-test projection.
     #[must_use]
     pub fn visible_rows(self) -> Range<usize> {
         let (start, end) = self.visible_range();
         start..end
-    }
-
-    /// Whether a point in viewport-local coordinates is inside its clipped bounds.
-    #[must_use]
-    pub fn contains_viewport_point(self, x: u32, y: u32, width: u32) -> bool {
-        x < width && y < self.viewport_height
     }
 }
 

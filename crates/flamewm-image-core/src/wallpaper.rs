@@ -57,11 +57,6 @@ pub fn decode_file_composed(
     crate::decode_cache::decode_file_composed_cached(path, width, height, fit)
 }
 
-/// Decodes `path` without consulting the decode cache.
-pub fn decode_file_uncached(path: &Path) -> Result<RgbaImage, String> {
-    decode_file_checked(path, &|| false)
-}
-
 pub(crate) fn decode_file_checked(
     path: &Path,
     cancelled: &impl Fn() -> bool,
