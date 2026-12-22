@@ -578,7 +578,8 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// Alt+Tab session state and the focus history that orders it.
     switcher: switcher::Switcher,
     kbd_grab: Option<keyboard_grab::ActiveKeyboardGrab>,
-    kbd_pending: Option<flamewm_window_core::keyboard_move_resize::Mode>,
+    /// A move or resize refused on press, with the keycode whose release retries it.
+    kbd_pending: Option<(flamewm_window_core::keyboard_move_resize::Mode, u8)>,
     /// Keysym table for `keyboard_grab_key`; dropped on every `MappingNotify`.
     keymap: keyboard_grab::KeymapCache,
     mru: switcher::Mru,

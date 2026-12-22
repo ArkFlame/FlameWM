@@ -361,8 +361,8 @@ impl<C: Connection> Wm<'_, C> {
             flamewm_api::shortcuts::ACTION_TILE_RESIZE_DOWN => {
                 self.keyboard_tile_resize(Direction::Down)?;
             }
-            ACTION_KEYBOARD_MOVE => self.begin_keyboard_move()?,
-            ACTION_KEYBOARD_RESIZE => self.begin_keyboard_resize()?,
+            ACTION_KEYBOARD_MOVE => self.begin_keyboard_move(event.detail)?,
+            ACTION_KEYBOARD_RESIZE => self.begin_keyboard_resize(event.detail)?,
             ACTION_FOCUS_LEFT => self.focus_direction(GridDirection::Left)?,
             ACTION_FOCUS_RIGHT => self.focus_direction(GridDirection::Right)?,
             ACTION_FOCUS_UP => self.focus_direction(GridDirection::Up)?,
@@ -534,7 +534,7 @@ impl<C: Connection> Wm<'_, C> {
     /// Bare-Super release only completes a tap; Start toggles at batch commit.
     pub(super) fn handle_key_release(&mut self, event: KeyReleaseEvent) -> Result<(), ReplyError> {
         // A keyboard grab refused on key press retries once the activating passive grab releases.
-        self.retry_pending_keyboard_grab()?;
+        self.retry_pending_keyboard_grab(event.detail)?;
         self.retry_switcher_keyboard()?;
         self.super_tap.release_super(event.detail, event.time);
         // The switcher's own grab delivers the chord release here, not through the raw feed. The

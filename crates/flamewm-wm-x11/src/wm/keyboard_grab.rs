@@ -101,16 +101,16 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    pub(super) fn begin_keyboard_move(&mut self) -> Result<(), ReplyError> {
-        self.begin_keyboard_grab(Mode::Move)
+    pub(super) fn begin_keyboard_move(&mut self, keycode: u8) -> Result<(), ReplyError> {
+        self.begin_keyboard_grab(Mode::Move, keycode)
     }
 
-    pub(super) fn begin_keyboard_resize(&mut self) -> Result<(), ReplyError> {
-        self.begin_keyboard_grab(Mode::Resize)
+    pub(super) fn begin_keyboard_resize(&mut self, keycode: u8) -> Result<(), ReplyError> {
+        self.begin_keyboard_grab(Mode::Resize, keycode)
     }
 
     /// Grabs the keyboard for the active floating window; a refused grab leaves the window alone.
-    fn begin_keyboard_grab(&mut self, mode: Mode) -> Result<(), ReplyError> {
+    fn begin_keyboard_grab(&mut self, mode: Mode, keycode: u8) -> Result<(), ReplyError> {
         self.kbd_pending = None;
         let Some(client) = self.active else {
             return Ok(());
@@ -130,7 +130,7 @@ impl<C: Connection> Wm<'_, C> {
             .reply()?;
         if u8::from(reply.status) != u8::from(GrabStatus::SUCCESS) {
             // The Alt+F7/F8 passive grab still holds the keyboard until its key is released.
-            self.kbd_pending = Some(mode);
+            self.kbd_pending = Some((mode, keycode));
             return Ok(());
         }
         let grab = KeyboardGrab::begin(mode, outer, work, MIN_SIZE);
@@ -161,11 +161,15 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    pub(super) fn retry_pending_keyboard_grab(&mut self) -> Result<(), ReplyError> {
-        match self.kbd_pending {
-            Some(mode) => self.begin_keyboard_grab(mode),
-            None => Ok(()),
-        }
+    /// Retries a grab refused on press, only when its activating key is released. The retry is
+    /// final: a second refusal drops it, so a stale grab cannot start on a later, unrelated release.
+    pub(super) fn retry_pending_keyboard_grab(&mut self, released: u8) -> Result<(), ReplyError> {
+        let Some((mode, keycode)) = self.kbd_pending.filter(|&(_, key)| key == released) else {
+            return Ok(());
+        };
+        let result = self.begin_keyboard_grab(mode, keycode);
+        self.kbd_pending = None;
+        result
     }
 
     /// Routes a `KeyPress` while the grab is open. Arrows step, Return commits, Escape cancels.
