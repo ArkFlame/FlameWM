@@ -355,7 +355,8 @@ def doctor(env: dict[str, str]) -> dict:
     return {
         "desktop": env.get("XDG_CURRENT_DESKTOP", ""),
         "flamewm_session": is_flamewm(env),
-        "xdg_autostart_runner": bool(plan["autostart"]),
+        # X11: flamewm-session is the XDG autostart runner; dex runs only in the Wayland session.
+        "xdg_autostart_runner": bool(plan["autostart"]) or (is_flamewm(env) and env.get("FLAMEWM_WAYLAND_SESSION") != "1"),
         "polkit_agent_candidate": (plan["polkit"] or [None])[0],
         "notifications_dbus_activatable": notification_activatable(session_service_roots(env)),
         "notifications_dbus_owned": notification_owned(),

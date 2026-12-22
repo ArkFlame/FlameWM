@@ -218,12 +218,6 @@ fn entries(roots: &[PathBuf]) -> BTreeMap<OsString, PathBuf> {
     result
 }
 
-#[cfg(test)]
-fn merged_entry(user: Option<&str>, system: Option<&str>) -> Option<Entry> {
-    let selected = user.or(system)?;
-    parse_entry(selected)
-}
-
 /// Launches the XDG autostart entries with the Desktop role's session environment (`environment`),
 /// so they see the same XDG overlays, keyring variables and appearance values as the session's own children.
 pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
@@ -231,8 +225,12 @@ pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
         return;
     }
     let roots = autostart_roots(home, environment);
-    let desktops = env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_else(|_| "FlameWM".to_owned())
+    // OnlyShowIn/NotShowIn match the identity the children receive (FlameWM), as dex's
+    // `--environment FlameWM` did; the inherited XDG_CURRENT_DESKTOP of the launching display manager
+    // must not decide which entries run.
+    let desktops = environment
+        .get("XDG_CURRENT_DESKTOP")
+        .map_or("FlameWM", String::as_str)
         .split(':')
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -324,21 +322,29 @@ mod tests {
     }
 
     #[test]
-    fn user_entry_overrides_system_and_hidden_masks_it() {
-        let system = "[Desktop Entry]\nExec=system\n";
-        let user = "[Desktop Entry]\nExec=user\n";
-        assert_eq!(
-            merged_entry(Some(user), Some(system))
-                .unwrap()
-                .exec
-                .as_deref(),
-            Some("user")
-        );
-        let hidden = "[Desktop Entry]\nExec=user\nHidden=true\n";
-        assert!(!eligible(
-            &merged_entry(Some(hidden), Some(system)).unwrap(),
-            &["FlameWM".into()]
-        ));
+    fn user_entry_masks_system_entry_of_the_same_name() {
+        let base =
+            std::env::temp_dir().join(format!("flamewm-autostart-precedence-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (system, user) = (base.join("system"), base.join("user"));
+        fs::create_dir_all(&system).expect("create system fixture");
+        fs::create_dir_all(&user).expect("create user fixture");
+        fs::write(system.join("app.desktop"), "[Desktop Entry]\nExec=system\n")
+            .expect("write system entry");
+        fs::write(
+            user.join("app.desktop"),
+            "[Desktop Entry]\nExec=user\nHidden=true\n",
+        )
+        .expect("write user entry");
+        let found = entries(&[user.clone(), system.clone()]);
+        let path = found
+            .get(&OsString::from("app.desktop"))
+            .expect("entry is found");
+        assert_eq!(path, &user.join("app.desktop"));
+        let text = fs::read_to_string(path).expect("read entry");
+        let entry = parse_entry(&text).expect("entry parses");
+        assert!(!eligible(&entry, &["FlameWM".into()]));
+        fs::remove_dir_all(&base).expect("remove fixture");
     }
 
     #[test]

@@ -79,6 +79,10 @@ else
     FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"
 fi
 unset FLAMEWM_CHAIN_OWNER
+# A FlameWM Wayland session exports FLAMEWM_WAYLAND_SESSION=1 to all its children. An X11 session started
+# from one of their terminals must not inherit it: that would make the services bridge run dex (Wayland
+# autostart owner) on top of flamewm-session's own XDG autostart, launching every entry twice.
+unset FLAMEWM_WAYLAND_SESSION
 export FLAMEWM_SESSION_TOKEN
 
 # Deliberate-logout marker: the window manager writes this file when the user asks to log out, so
