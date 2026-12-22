@@ -1276,9 +1276,9 @@ pub(crate) struct LayoutKey {
     geometry_revision: u64,
     viewport_bits: (u32, u32),
     scale_bits: u32,
-    /// `RuntimeDocument::font_layout_stamp` over the live font inputs at capture time. The
-    /// family setters bump neither revision, so without this a font-only change would reuse
-    /// a layout measured under the old fonts.
+    /// `RuntimeDocument::font_layout_stamp` over the live metric inputs at capture time.
+    /// `set_ui_font_family` bumps neither revision, so without this a font-only change would
+    /// reuse a layout measured under the old fonts. Per-element families are paint-only.
     font_stamp: u64,
 }
 

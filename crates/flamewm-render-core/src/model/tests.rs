@@ -839,6 +839,27 @@ mod idempotent_mutation_tests {
     }
 
     #[test]
+    fn text_family_is_not_a_layout_font_stamp_input() {
+        let mut doc = fixture();
+        let element = doc.node_by_id("label").expect("label");
+        let stamp = doc.font_layout_stamp();
+        doc.text_families.insert(
+            element,
+            crate::model::TextFamilySlot {
+                requested: "Fixture Sans".to_string(),
+                family: Some(crate::glyphs::FamilyId::unchecked("Fixture Sans")),
+            },
+        );
+        // Force the stamp cache to recompute from the live fields, as any font setter would.
+        doc.bump_font_revision();
+        assert_eq!(
+            doc.font_layout_stamp(),
+            stamp,
+            "a per-element family is paint-only, so it must not change the layout stamp"
+        );
+    }
+
+    #[test]
     fn padding_override_rejects_negative_non_finite_and_unknown_targets() {
         let mut doc = fixture();
         let revision = doc.revision();

@@ -226,10 +226,9 @@ impl RuntimeDocument {
                 family: resolved,
             },
         );
-        // The insert always changes a stamp input (a fresh slot, even a `None`/`None` clear,
-        // the requested name, or the resolved family), including when `changed` is false and
-        // no paint bump happens: keep the cached font stamp from going stale.
-        self.bump_font_revision();
+        // Paint-only: layout measures with the interface font, so the family is not a stamp
+        // input and must not bump `font_revision` (that would classify as `Structure` and
+        // re-measure every text node for nothing).
         if changed {
             self.touch_paint();
         }

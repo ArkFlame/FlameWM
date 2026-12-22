@@ -377,11 +377,11 @@ pub struct ChangeMark {
 }
 
 /// Exact snapshot of every document-owned input that changes text metrics: the global font
-/// family, size offset, bold default and UI scale, plus each per-element text family slot
-/// (requested name and resolved family). The setters for the family inputs do not bump
-/// `layout_revision` (`set_ui_font_family` bumps nothing, `set_text_family` is paint-only),
-/// so the memo and the isolated-geometry patch path compare this snapshot directly and
-/// recompute on a mismatch instead of reusing stale glyph advances. Exact stored values
+/// family, size offset, bold default and UI scale. Per-element text families are not metric
+/// inputs: layout measures every run with the interface font and paint draws the chosen face
+/// (see `set_text_family`), so they stay out of the snapshot. `set_ui_font_family` bumps no
+/// `layout_revision`, so the memo and the isolated-geometry patch path compare this snapshot
+/// directly and recompute on a mismatch instead of reusing stale glyph advances. Exact stored values
 /// replace a hash fingerprint: a crafted name cannot collide into stale metrics. The single
 /// snapshot lives in `layout_font_state` and backs both validity checks, so it is built only
 /// when stored (a layout recompute or a refused patch), never cloned into the memo, and
@@ -394,7 +394,6 @@ struct FontLayoutState {
     size_offset_bits: u32,
     bold: bool,
     scale_bits: u32,
-    text_families: BTreeMap<u32, TextFamilySlot>,
 }
 
 /// Cloning is derived, so memo-adjacent interior state is copied per document, never shared:
@@ -450,8 +449,8 @@ pub struct RuntimeDocument {
     /// (see `patch_layout`), so `layout_revision` stays put.
     pub(super) geometry_revision: u64,
     /// Bumped by every setter that mutates a `font_layout_stamp` input (UI family, size
-    /// offset, bold, scale, per-element text families), including the ones that bump no other
-    /// revision (`set_ui_font_family`, paint-only `set_text_family`). Keys the cached stamp:
+    /// offset, bold, scale), including the ones that bump no other revision (`set_ui_font_family`).
+    /// Keys the cached stamp:
     /// a stamp computed at any other revision is recomputed from the live fields.
     pub(super) font_revision: u64,
     /// Isolated geometry nodes moved since the last layout sync (`LayoutEngine::compute` or a
@@ -481,7 +480,7 @@ pub struct RuntimeDocument {
     /// `Cell` and `layout_patch`/`layout_memo`/`layout_font_state` are `RefCell`s, so
     /// `RuntimeDocument` was already `!Sync`; a `Cell<Option<(u64, u64)>>` is `Send`, so
     /// `Send` is unchanged too. Every production write to a stamp input (`ui_font_family`,
-    /// `ui_font_size_offset`, `ui_font_bold`, `ui_scale`, `text_families`) goes through a
+    /// `ui_font_size_offset`, `ui_font_bold`, `ui_scale`) goes through a
     /// setter that calls `bump_font_revision`; `new`/`continue_counters_from` start from a
     /// reset cache. Do not add `Arc`/`Mutex` sharing of a document to rely on `Sync`.
     font_stamp_cache: std::cell::Cell<Option<(u64, u64)>>,
@@ -725,17 +724,12 @@ impl RuntimeDocument {
 
     /// Whether the current font inputs exactly equal a stored snapshot, without allocating:
     /// strings compare by length then bytes and each per-element slot by exact equality.
-    /// Paint-only inputs (colors, text shadow) are excluded, so they keep the memo.
+    /// Paint-only inputs (colors, text shadow, per-element text families) are excluded, so they keep the memo.
     fn font_layout_matches(&self, stored: &FontLayoutState) -> bool {
         stored.ui_font_family == self.ui_font_family
             && stored.size_offset_bits == self.ui_font_size_offset.to_bits()
             && stored.bold == self.ui_font_bold
             && stored.scale_bits == self.ui_scale.to_bits()
-            && stored.text_families.len() == self.text_families.len()
-            && stored
-                .text_families
-                .iter()
-                .all(|(index, slot)| self.text_families.get(index) == Some(slot))
     }
 
     /// Snapshots the current font inputs for storage. Callers take this only when a state is
@@ -746,23 +740,18 @@ impl RuntimeDocument {
             size_offset_bits: self.ui_font_size_offset.to_bits(),
             bold: self.ui_font_bold,
             scale_bits: self.ui_scale.to_bits(),
-            text_families: self
-                .text_families
-                .iter()
-                .map(|(index, slot)| (*index, slot.clone()))
-                .collect(),
         }
     }
 
     /// Cheap fingerprint of the current font inputs. The hash is cached against
     /// `font_revision` (bumped by every setter that mutates a stamp input, including the
-    /// untracked `set_ui_font_family` and the paint-only `set_text_family`), so repeat calls
-    /// with unchanged fonts return the stored stamp and any font setter forces one recompute
-    /// from the live fields. The hash algorithm and its inputs are unchanged, so stamp values
-    /// are identical to the uncached computation for the same inputs.
+    /// untracked `set_ui_font_family`), so repeat calls with unchanged fonts return the stored
+    /// stamp and any font setter forces one recompute from the live fields. The hash algorithm
+    /// and its inputs are unchanged, so stamp values are identical to the uncached computation
+    /// for the same inputs. Per-element text families are paint-only and are not stamp inputs.
     /// Callers that retain a layout across frames (the X11 render path and the UI surface
-    /// runtime) put this stamp in their validity key: `set_ui_font_family` bumps no revision
-    /// and `set_text_family` is paint-only, so without it a font-only change would reuse a
+    /// runtime) put this stamp in their validity key: `set_ui_font_family` bumps no revision,
+    /// so without it a font-only change would reuse a
     /// layout measured under the old fonts and never reach the exact snapshot checks in
     /// `cached_layout`/`patch_layout`. The stamp is computed from the live fields, never from
     /// the stored snapshot, so it also changes when no snapshot exists yet (the direct-compute
@@ -791,20 +780,6 @@ impl RuntimeDocument {
         mix(&mut hash, &self.ui_font_size_offset.to_bits().to_le_bytes());
         mix(&mut hash, &[u8::from(self.ui_font_bold)]);
         mix(&mut hash, &self.ui_scale.to_bits().to_le_bytes());
-        // `text_families` is a `BTreeMap`, so iteration is already in ascending
-        // index order -- the order the previous collect-and-sort produced.
-        mix(&mut hash, &(self.text_families.len() as u64).to_le_bytes());
-        for (index, slot) in &self.text_families {
-            mix(&mut hash, &index.to_le_bytes());
-            mix_str(&mut hash, &slot.requested);
-            match &slot.family {
-                Some(family) => {
-                    mix(&mut hash, &[1]);
-                    mix_str(&mut hash, family.name());
-                }
-                None => mix(&mut hash, &[0]),
-            }
-        }
         self.font_stamp_cache.set(Some((self.font_revision, hash)));
         hash
     }
@@ -891,8 +866,8 @@ impl RuntimeDocument {
     /// Patches `layout` in place for the isolated geometry moves recorded since the last sync.
     /// Returns false, leaving the layout untouched, when a full compute is required.
     pub fn patch_layout(&self, layout: &mut LayoutResult, interaction: InteractionState) -> bool {
-        // A font change is paint-only for `set_text_family` and untracked for
-        // `set_ui_font_family`, so neither clears the patch set; refuse to patch metrics
+        // A font change is untracked for `set_ui_font_family`, so it does not clear the patch
+        // set; refuse to patch metrics
         // measured under different fonts and force the caller's full compute instead.
         let matches = self
             .layout_font_state
@@ -924,9 +899,6 @@ impl RuntimeDocument {
     /// Damage stays `Full` because no node bounds are known here.
     /// Never use for text content or other metric state: this leaves `layout_revision`,
     /// `geometry_revision` and the patch set untouched, so the layout memo would go stale.
-    /// The one metric exception is font input already covered by the exact
-    /// `FontLayoutState` snapshot (`set_text_family`), whose mismatch forces a recompute
-    /// in `cached_layout`/`patch_layout` despite the unchanged revisions.
     pub(super) fn touch_paint(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.pending_damage = self.pending_damage.merge(SurfaceDamage::Full);
