@@ -380,9 +380,7 @@ impl Screencopy {
             let (grid, image) = parts.remove(0);
             return Ok(Some(Captured { grid, image }));
         }
-        let image = outputs::compose(canvas, &parts).ok_or_else(|| {
-            ScreencopyError::Failed("desktop capture exceeds the raw-frame size limit".into())
-        })?;
+        let image = outputs::compose(canvas, &parts).ok_or_else(oversized_frame)?;
         Ok(Some(Captured {
             grid: canvas,
             image,
@@ -479,6 +477,39 @@ impl Screencopy {
         result
     }
 
+    /// Captures the part of `canvas.rect` that each of `touched` shows, and joins the parts into
+    /// one frame of `canvas.px`. Pixels no output covers stay black. `Ok(None)` when `stop` ends
+    /// the capture.
+    pub fn capture_joined_until(
+        &mut self,
+        stop: &AtomicBool,
+        canvas: Grid,
+        touched: &[(usize, Grid)],
+    ) -> Result<Option<Image>, ScreencopyError> {
+        let mut parts = Vec::with_capacity(touched.len());
+        for &(index, output) in touched {
+            let Some((share, px)) = outputs::part_of(output, canvas.rect) else {
+                continue;
+            };
+            let Some(image) = self.capture_region_until(stop, index, px, output.px)? else {
+                return Ok(None);
+            };
+            let image = image.map_err(ScreencopyError::Failed)?;
+            parts.push((
+                Grid {
+                    rect: share,
+                    px: (image.width, image.height),
+                },
+                image,
+            ));
+        }
+        let joined = outputs::compose(canvas, &parts);
+        for (_, image) in parts {
+            self.recycle(image);
+        }
+        joined.map(Some).ok_or_else(oversized_frame)
+    }
+
     /// Hands back a frame's RGBA buffer once its pixels have been consumed, so the next region
     /// capture reuses its allocation instead of allocating a fresh frame.
     pub fn recycle(&mut self, image: Image) {
@@ -536,15 +567,25 @@ pub struct Captured {
     pub image: Image,
 }
 
-/// A recording probe: the session that approved a copy of `output`, and the grid that output covers.
+/// A recording probe: the session that approved a copy of every output the region touches, and the
+/// frame the recording writes.
 pub struct Probe {
     pub session: Screencopy,
-    pub output: usize,
+    /// The touched outputs in layout order: each index and its grid, with the frame size approved.
+    pub outputs: Vec<(usize, Grid)>,
+    /// The root-space region the probe was taken for.
+    pub region: Rect,
+    /// The frame the recording maps onto: the output's own grid for one output, else the region
+    /// joined at the densest touched output's density.
     pub grid: Grid,
 }
 
 fn no_output() -> ScreencopyError {
     ScreencopyError::Failed("no output holds the capture target".into())
+}
+
+fn oversized_frame() -> ScreencopyError {
+    ScreencopyError::Failed("desktop capture exceeds the raw-frame size limit".into())
 }
 
 /// Captures every output with a short-lived session and joins them into one desktop frame.
@@ -593,22 +634,41 @@ pub fn output_refresh_millihz() -> Option<i32> {
     session.refresh_millihz()
 }
 
-/// Connects, lets `select` pick the output from the layout, and waits for the compositor to approve
-/// a copy of it. `Ok(None)` is the unavailable case; `Err` is refused or broken and must not fall back.
-pub fn probe_output(
-    select: impl FnOnce(&[Output]) -> Option<usize>,
-) -> Result<Option<Probe>, ScreencopyError> {
+/// Connects and waits for the compositor to approve a copy of every output that `region` (root
+/// space) touches. `Ok(None)` is the unavailable case; `Err` is refused or broken and must not
+/// fall back.
+pub fn probe_region(region: Rect) -> Result<Option<Probe>, ScreencopyError> {
     let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
         return Ok(None);
     };
     let layout = session.layout();
-    let output = select(&layout).ok_or_else(no_output)?;
-    let rect = layout.get(output).ok_or_else(no_output)?.rect;
-    let size = session.probe(output)?;
+    let mut touched = Vec::new();
+    for (index, output) in layout.iter().enumerate() {
+        if output.is_empty() || output.rect.intersect(region).is_none() {
+            continue;
+        }
+        let size = session.probe(index)?;
+        touched.push((
+            index,
+            Grid {
+                rect: output.rect,
+                px: size,
+            },
+        ));
+    }
+    let grid = match touched.as_slice() {
+        [] => return Err(no_output()),
+        [(_, only)] => *only,
+        _ => Grid {
+            rect: region,
+            px: outputs::joined_px(region, &touched).ok_or_else(oversized_frame)?,
+        },
+    };
     Ok(Some(Probe {
         session,
-        output,
-        grid: Grid { rect, px: size },
+        outputs: touched,
+        region,
+        grid,
     }))
 }
 

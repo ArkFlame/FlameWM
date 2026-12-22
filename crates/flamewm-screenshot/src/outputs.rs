@@ -111,6 +111,44 @@ pub fn px_to_root(grid: Grid, px: Rect) -> Rect {
     }
 }
 
+/// Frame size for `region` joined from the `touched` outputs, each given as its grid. Each axis
+/// takes the densest output's pixels per root unit, so no output is downsampled. `None` on overflow.
+#[must_use]
+pub fn joined_px(region: Rect, touched: &[(usize, Grid)]) -> Option<(u32, u32)> {
+    // Densities as (pixels, logical units), compared by cross-multiplication.
+    let (mut densest_w, mut densest_h) = ((0_u64, 1_u64), (0_u64, 1_u64));
+    for (_, grid) in touched {
+        let (px_w, px_h) = (u64::from(grid.px.0), u64::from(grid.px.1));
+        let (log_w, log_h) = (u64::from(grid.rect.w), u64::from(grid.rect.h));
+        if px_w * densest_w.1 > densest_w.0 * log_w {
+            densest_w = (px_w, log_w);
+        }
+        if px_h * densest_h.1 > densest_h.0 * log_h {
+            densest_h = (px_h, log_h);
+        }
+    }
+    let scale = |len: u32, (px, logical): (u64, u64)| {
+        u32::try_from((u64::from(len) * px).div_ceil(logical)).ok()
+    };
+    Some((scale(region.w, densest_w)?, scale(region.h, densest_h)?))
+}
+
+/// The part of root-space `region` that `output` shows: the shared rectangle in root space, and
+/// the same rectangle in the output's own pixels, clamped to its frame. `None` when they do not
+/// overlap.
+#[must_use]
+pub fn part_of(output: Grid, region: Rect) -> Option<(Rect, Rect)> {
+    let share = output.rect.intersect(region)?;
+    let frame = Rect {
+        x: 0,
+        y: 0,
+        w: output.px.0,
+        h: output.px.1,
+    };
+    let px = root_to_px(output, share).intersect(frame)?;
+    Some((share, px))
+}
+
 /// Joins the captured `parts` into one frame covering `canvas`. Pixels that no part covers stay black.
 /// A part whose size matches its slot is copied row by row, and any other part is sampled
 /// nearest-neighbour. `None` when the canvas exceeds the raw-frame size limit.
@@ -276,6 +314,42 @@ mod tests {
         .unwrap();
         assert_eq!((frame.width, frame.height), (2, 1));
         assert_eq!(frame.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    /// A region across a 1x and a 1.5x output is joined at the 1.5x density on both axes.
+    #[test]
+    fn joined_region_takes_the_densest_output_density() {
+        let touched = [
+            (
+                0,
+                Grid {
+                    rect: rect(0, 0, 1920, 1080),
+                    px: (1920, 1080),
+                },
+            ),
+            (
+                1,
+                Grid {
+                    rect: rect(1920, 0, 1280, 720),
+                    px: (1920, 1080),
+                },
+            ),
+        ];
+        assert_eq!(joined_px(rect(0, 0, 3200, 1080), &touched), Some((4800, 1620)));
+    }
+
+    /// The shared part maps into the 1.5x output's own pixels; an output it misses yields nothing.
+    #[test]
+    fn part_of_maps_the_shared_rect_into_that_outputs_pixels() {
+        let second = Grid {
+            rect: rect(1920, 0, 1280, 720),
+            px: (1920, 1080),
+        };
+        assert_eq!(
+            part_of(second, rect(1000, 0, 2000, 500)),
+            Some((rect(1920, 0, 1080, 500), rect(0, 0, 1620, 750)))
+        );
+        assert_eq!(part_of(second, rect(0, 0, 1000, 500)), None);
     }
 
     /// A 1x1 frame in a 2x-scaled slot is sampled into both pixels of that slot.

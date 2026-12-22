@@ -692,13 +692,11 @@ fn run(args: &[String]) -> Result<(), String> {
         // One probe fixes the output geometry for the whole recording. Only an absent screencopy
         // protocol falls back to the X11 root; a refused or failed screencopy (for example a locked
         // session) aborts before any frame is written, because the root would expose hidden windows.
-        // Screencopy reads one output at a time, so the probe takes the output that holds the region
-        // in root space, and the region is then rewritten in that output's own pixels. The X11 root
-        // path already has root pixels.
+        // Screencopy reads one output at a time, so the probe takes every output the region
+        // touches. One output records its own pixels; several are joined on each frame at the
+        // densest scale. The X11 root path already has root pixels.
         let root = grid.map_or(rect, |grid| outputs::px_to_root(grid, rect));
-        let probe = match wayland::decide(wayland::probe_output(|layout| {
-            outputs::index_for_rect(layout, root)
-        })) {
+        let probe = match wayland::decide(wayland::probe_region(root)) {
             wayland::Decision::Captured(probe) => Some(probe),
             wayland::Decision::Fallback => None,
             wayland::Decision::Refuse(error) => {

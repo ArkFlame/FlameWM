@@ -8,6 +8,7 @@
 //! through the single permit instead of growing a queue of full frames.
 
 use crate::capture::{self, Image, Rect};
+use crate::outputs::Grid;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::io;
@@ -709,10 +710,41 @@ impl FrameSource for ScreencopyFrames {
     }
 }
 
+/// Repeated joined screencopy for a region that spans several outputs: each frame joins the part of
+/// every touched output, on the connection that approved the probe.
+pub struct JoinedFrames {
+    canvas: Grid,
+    touched: Vec<(usize, Grid)>,
+    session: crate::wayland::Screencopy,
+}
+
+impl FrameSource for JoinedFrames {
+    fn next_frame(&mut self) -> Result<Image, String> {
+        self.next_frame_until(&AtomicBool::new(false))?
+            .ok_or_else(|| "Wayland screencopy cancelled".into())
+    }
+
+    fn next_frame_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, String> {
+        // As in `ScreencopyFrames`: restamp at grab completion, not at the session's buffer time.
+        Ok(self
+            .session
+            .capture_joined_until(stop, self.canvas, &self.touched)?
+            .map(|mut image| {
+                image.captured_at = Instant::now();
+                image
+            }))
+    }
+
+    fn recycle(&mut self, image: Image) {
+        self.session.recycle(image);
+    }
+}
+
 /// Either backend, resolved on the capture worker.
 pub enum Source {
     X11(X11Frames),
     Screencopy(ScreencopyFrames),
+    Joined(JoinedFrames),
 }
 
 impl FrameSource for Source {
@@ -720,6 +752,7 @@ impl FrameSource for Source {
         match self {
             Self::X11(source) => source.next_frame(),
             Self::Screencopy(source) => source.next_frame(),
+            Self::Joined(source) => source.next_frame(),
         }
     }
 
@@ -727,6 +760,7 @@ impl FrameSource for Source {
         match self {
             Self::X11(source) => source.next_frame_until(stop),
             Self::Screencopy(source) => source.next_frame_until(stop),
+            Self::Joined(source) => source.next_frame_until(stop),
         }
     }
 
@@ -734,27 +768,44 @@ impl FrameSource for Source {
         match self {
             Self::X11(source) => source.recycle(image),
             Self::Screencopy(source) => source.recycle(image),
+            Self::Joined(source) => source.recycle(image),
         }
     }
 }
 
-/// Transfers the approved Wayland source or opens an X11 connection on the capture worker. `rect` is in
-/// pixels of the probed output.
+/// Transfers the approved Wayland source or opens an X11 connection on the capture worker. `rect`
+/// is in pixels of the probe's frame: one output's frame reads that output, a region across
+/// several outputs joins their parts into each frame.
 pub fn frames(
     rect: Rect,
     probe: Option<crate::wayland::Probe>,
 ) -> Result<impl FnOnce() -> Result<Source, String> + Send, String> {
     if let Some(probe) = &probe {
         check_screencopy_rect(probe.grid.px, rect)?;
+        // The joined canvas maps the whole region onto `rect`, so `rect` must start at the origin.
+        if probe.outputs.len() > 1 && (rect.x, rect.y) != (0, 0) {
+            return Err("joined recording frames must start at the frame origin".into());
+        }
     }
     Ok(move || match probe {
         None => x11_frames(rect)().map(Source::X11),
-        Some(probe) => Ok(Source::Screencopy(ScreencopyFrames {
-            rect,
-            size: probe.grid.px,
-            output: probe.output,
-            session: probe.session,
-        })),
+        Some(probe) => Ok(if probe.outputs.len() == 1 {
+            Source::Screencopy(ScreencopyFrames {
+                rect,
+                size: probe.grid.px,
+                output: probe.outputs[0].0,
+                session: probe.session,
+            })
+        } else {
+            Source::Joined(JoinedFrames {
+                canvas: Grid {
+                    rect: probe.region,
+                    px: (rect.w, rect.h),
+                },
+                touched: probe.outputs,
+                session: probe.session,
+            })
+        }),
     })
 }
 
