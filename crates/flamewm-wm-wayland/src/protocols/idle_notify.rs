@@ -132,7 +132,7 @@ fn pending_idle_delay(state: &State) -> Option<Duration> {
     )
 }
 
-/// Shortest delay the idle timer is armed with. A display-off commit that fails puts the output
+/// Delay a due idle timer is re-armed with. A display-off commit that fails puts the output
 /// back to on, and the re-arm then finds its deadline already past. Without a floor that timer
 /// fires at zero delay, so the commit is retried as fast as the loop can run (100% CPU and a
 /// `failed` event per pass). A one-second retry bounds the cost instead.
