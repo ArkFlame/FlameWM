@@ -108,9 +108,17 @@ impl Component {
             .is_none()
         {
             let pid = Pid::from_child(&*child);
-            kill_process(pid, Signal::TERM).map_err(|error| error.to_string())?;
+            if let Err(error) = kill_process(pid, Signal::TERM)
+                && error != rustix::io::Errno::SRCH
+            {
+                return Err(error.to_string());
+            }
             if !wait_fd(fd, STOP_TIMEOUT)? {
-                kill_process(pid, Signal::KILL).map_err(|error| error.to_string())?;
+                if let Err(error) = kill_process(pid, Signal::KILL)
+                    && error != rustix::io::Errno::SRCH
+                {
+                    return Err(error.to_string());
+                }
                 if !wait_fd(fd, STOP_TIMEOUT)? {
                     return Err(format!("{} did not exit", self.program));
                 }
@@ -134,8 +142,10 @@ impl Component {
 
 fn check(components: &mut [Component]) -> Result<(), String> {
     for component in components {
-        if !runnable(&component.program) || !component.running() {
-            return Err(format!("{} is missing or not ready", component.program));
+        // A previous reload may have left a component stopped. The owner still
+        // knows which child belongs to it, so allow a retry in that state.
+        if !runnable(&component.program) {
+            return Err(format!("{} is not executable", component.program));
         }
     }
     Ok(())
@@ -146,17 +156,33 @@ fn launch_all(components: &mut [Component], display: u32) -> Result<(), String> 
         .iter()
         .map(|_| Readiness::new())
         .collect::<Result<Vec<_>, _>>()?;
+    launch_with_endpoints(components, display, &endpoints)
+}
+
+fn launch_with_endpoints(
+    components: &mut [Component],
+    display: u32,
+    endpoints: &[Readiness],
+) -> Result<(), String> {
     let mut errors = Vec::new();
-    for (component, endpoint) in components.iter_mut().zip(&endpoints) {
+    for (component, endpoint) in components.iter_mut().zip(endpoints) {
         if let Err(error) = component.launch(display, endpoint) {
             errors.push(error);
         }
     }
-    for (component, endpoint) in components.iter_mut().zip(&endpoints) {
+    for (component, endpoint) in components.iter_mut().zip(endpoints) {
         if component.child.is_some()
             && let Err(error) = component.confirm(endpoint)
         {
             errors.push(format!("{}: {error}", component.program));
+        }
+    }
+    for component in components.iter_mut() {
+        if !component.running() {
+            errors.push(format!("{} is not ready", component.program));
+            if let Err(error) = component.stop() {
+                errors.push(error);
+            }
         }
     }
     if errors.is_empty() {
@@ -168,13 +194,21 @@ fn launch_all(components: &mut [Component], display: u32) -> Result<(), String> 
 
 fn reload(components: &mut [Component], display: u32) -> Result<(), String> {
     check(components)?;
-    // Check that readiness endpoints can be allocated before stopping the UI.
-    // launch_all creates the endpoints used for the actual launches.
-    let _probe = Readiness::new()?;
+    // Allocate the actual endpoints before stopping either UI component.
+    let endpoints = components
+        .iter()
+        .map(|_| Readiness::new())
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut errors = Vec::new();
     for component in components.iter_mut() {
-        component.stop()?;
+        if let Err(error) = component.stop() {
+            errors.push(error);
+        }
     }
-    launch_all(components, display)
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    launch_with_endpoints(components, display, &endpoints)
 }
 
 fn run(
@@ -299,6 +333,34 @@ impl Drop for ComponentOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stopped_component(program: &str) -> Component {
+        Component {
+            program: program.into(),
+            child: None,
+            pidfd: None,
+            ready: false,
+        }
+    }
+
+    #[test]
+    fn reload_preflight_allows_recovery_of_stopped_components() {
+        let mut components = [stopped_component("/bin/true")];
+        assert!(check(&mut components).is_ok());
+        assert!(!components[0].running());
+        components[0].program = "/nonexistent/flamewm-shell".into();
+        assert!(check(&mut components).is_err());
+    }
+
+    #[test]
+    fn failed_readiness_reaps_the_unready_child() {
+        let mut components = [stopped_component("/bin/false")];
+        assert!(launch_all(&mut components, 0).is_err());
+        assert!(components[0].child.is_none());
+        assert!(components[0].pidfd.is_none());
+        assert!(!components[0].ready);
+        assert!(check(&mut components).is_ok());
+    }
 
     #[test]
     fn only_the_two_named_components_are_selected() {
