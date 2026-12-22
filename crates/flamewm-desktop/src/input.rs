@@ -1,11 +1,16 @@
 use super::drop_confirm;
 use super::*;
+use flamewm_conversion_core::conversion::Tool;
 use flamewm_ui_x11::{DropPayload, UiDragAction, UiDragEvent};
 
 std::thread_local! {
     /// Slot count of the open wheel, keyed by mode and selected file. Hover hit
     /// tests reuse it; opening the wheel or switching mode primes it from labels.
     static WHEEL_SLOT_CACHE: std::cell::RefCell<Option<(WheelMode, Option<PathBuf>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+    /// Tools the open Tools wheel shows, captured with its labels. A click runs the tool under the
+    /// segment the user saw, even when an encoder probe resolves between open and click.
+    static WHEEL_TOOL_SNAPSHOT: std::cell::RefCell<Option<(PathBuf, Vec<Tool>)>> =
         const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static WHEEL_COUNT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -243,7 +248,17 @@ pub(crate) fn set_wheel_slot_labels(
     mode: WheelMode,
     path: Option<&Path>,
 ) -> Result<(), String> {
-    let labels = wheel_slot_labels(mode, path);
+    let labels = match (mode, path) {
+        (WheelMode::Tools, Some(path)) => {
+            let tools = offered_tools(path);
+            let labels: Vec<String> = tools.iter().map(|tool| tool.label().to_owned()).collect();
+            WHEEL_TOOL_SNAPSHOT.with(|snapshot| {
+                *snapshot.borrow_mut() = Some((path.to_path_buf(), tools));
+            });
+            labels
+        }
+        _ => wheel_slot_labels(mode, path),
+    };
     // The labels already probed the providers; hover must not probe them again.
     remember_wheel_slot_count(mode, path, labels.len());
     for (slot, id) in convert_wheel::SLOT_IDS.iter().enumerate() {
@@ -293,7 +308,16 @@ pub(crate) fn run_wheel_slot(
     match state.wheel_mode {
         WheelMode::Convert => Ok(()),
         WheelMode::Tools => {
-            let Some(tool) = offered_tools(&path).get(slot).copied() else {
+            // Labels and clicks must agree: use the list the labels were built from.
+            let snapshot = WHEEL_TOOL_SNAPSHOT.with(|snapshot| {
+                snapshot
+                    .borrow()
+                    .as_ref()
+                    .filter(|(snapshot_path, _)| *snapshot_path == path)
+                    .map(|(_, tools)| tools.clone())
+            });
+            let tools = snapshot.unwrap_or_else(|| offered_tools(&path));
+            let Some(tool) = tools.get(slot).copied() else {
                 return Ok(());
             };
             state.menu = None;

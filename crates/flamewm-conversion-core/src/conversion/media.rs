@@ -232,30 +232,50 @@ pub(super) fn ffmpeg_encoders() -> EncoderAnswer {
     }
     if !probe.in_flight {
         probe.in_flight = true;
-        thread::spawn(move || {
-            let started = Instant::now();
-            let found = probe_ffmpeg_encoders().map(std::sync::Arc::new);
-            // A hung ffmpeg would stall the worker again after the short miss window.
-            let hold_off = if found.is_none() && started.elapsed() >= FFMPEG_PROBE_TIMEOUT {
-                FFMPEG_HUNG_HOLD_OFF
-            } else {
-                Duration::ZERO
-            };
-            let mut probe = FFMPEG_ENCODERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            probe.cached = Some(CachedProbe {
-                path_env,
-                found,
-                probed_at: Instant::now() + hold_off,
+        let spawned = thread::Builder::new()
+            .name("flamewm-ffmpeg-probe".to_owned())
+            .spawn(move || {
+                let _in_flight = ProbeInFlight;
+                let started = Instant::now();
+                let found = probe_ffmpeg_encoders().map(std::sync::Arc::new);
+                // A hung ffmpeg would stall the worker again after the short miss window.
+                let hold_off = if found.is_none() && started.elapsed() >= FFMPEG_PROBE_TIMEOUT {
+                    FFMPEG_HUNG_HOLD_OFF
+                } else {
+                    Duration::ZERO
+                };
+                let mut probe = FFMPEG_ENCODERS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                probe.cached = Some(CachedProbe {
+                    path_env,
+                    found,
+                    probed_at: Instant::now() + hold_off,
+                });
             });
+        if spawned.is_err() {
+            // No worker exists to clear the flag, so the next call may try again.
             probe.in_flight = false;
-        });
+        }
     }
     EncoderAnswer::Pending
 }
 
-/// One bounded `ffmpeg -encoders` run. `None` when ffmpeg is missing, cannot spawn, or times out.
+/// Clears `in_flight` when the probe worker ends, including by panic, so one failed run cannot
+/// pin every later menu build to `Pending`.
+struct ProbeInFlight;
+
+impl Drop for ProbeInFlight {
+    fn drop(&mut self) {
+        let mut probe = FFMPEG_ENCODERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probe.in_flight = false;
+    }
+}
+
+/// One bounded `ffmpeg -encoders` run. `None` when ffmpeg is missing, cannot spawn, times out,
+/// or exits non-zero.
 fn probe_ffmpeg_encoders() -> Option<EncoderSet> {
     let executable = available_program("ffmpeg")?;
     let mut command = Command::new(executable);
@@ -290,7 +310,10 @@ fn probe_ffmpeg_encoders() -> Option<EncoderSet> {
         }
     };
     let output = join_reader_bounded(reader, FFMPEG_READER_JOIN_TIMEOUT).unwrap_or_default();
-    let _ = status?;
+    // A failed run prints no usable list; caching it would hide media offers until PATH changes.
+    if !status.is_some_and(|status| status.success()) {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output);
     Some(
         text.lines()
