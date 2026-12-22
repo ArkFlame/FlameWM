@@ -25,6 +25,7 @@ EOF
 }
 
 source_dir= package= mode= pull=0 install_only=0 reload_only=0
+login_note='the window manager and compositor keep their current build until the next login'
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
@@ -62,7 +63,9 @@ if [[ "$install_only" == 0 ]]; then
         || fail 'no compatible live session is available, use --install-only and start a new FlameWM session'
 fi
 if [[ "$reload_only" == 1 ]]; then
-    exec "$session" --reload-components
+    "$session" --reload-components || fail 'live reload failed, check the session and retry'
+    printf 'flamewm-update: desktop and shell refreshed, and %s\n' "$login_note"
+    exit 0
 fi
 
 as_root() { sudo -- "$@"; }
@@ -126,15 +129,15 @@ else
     as_root apt-get install --only-upgrade flamewm
     after="$(dpkg-query -W -f='${Version}' flamewm)"
     if [[ "$before" == "$after" ]]; then
-        printf 'flamewm-update: no package version change\n'
+        printf 'flamewm-update: no package version change; use --reload-only to refresh a running session\n'
         exit 0
     fi
 fi
 
 if [[ "$install_only" == 1 ]]; then
-    printf 'flamewm-update: installed, live reload was not requested\n'
+    printf 'flamewm-update: installed; desktop and shell keep the previous build until a reload, and %s\n' "$login_note"
 else
     "$session" --reload-components \
         || fail 'package installed, but live reload failed, check the session and retry --reload-only'
-    printf 'flamewm-update: desktop components refreshed\n'
+    printf 'flamewm-update: desktop and shell now run the installed build, and %s\n' "$login_note"
 fi

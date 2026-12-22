@@ -22,7 +22,6 @@ struct Component {
     program: String,
     child: Option<Child>,
     pidfd: Option<OwnedFd>,
-    ready: bool,
 }
 
 fn role(program: &str) -> Option<&'static str> {
@@ -84,15 +83,30 @@ impl Component {
         };
         self.child = Some(child);
         self.pidfd = Some(fd);
-        self.ready = false;
         Ok(())
     }
 
     fn confirm(&mut self, ready: &Readiness) -> Result<(), String> {
         let child = self.child.as_ref().ok_or("component is not running")?;
-        ready.wait(child, START_TIMEOUT)?;
-        self.ready = true;
-        Ok(())
+        match ready.wait(child, START_TIMEOUT) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // An exited child is reaped now; a live one waits for the next reload.
+                self.forget_if_exited();
+                Err(error)
+            }
+        }
+    }
+
+    fn forget_if_exited(&mut self) {
+        if self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            self.child = None;
+            self.pidfd = None;
+        }
     }
 
     fn stop(&mut self) -> Result<(), String> {
@@ -127,16 +141,7 @@ impl Component {
         child.wait().map_err(|error| error.to_string())?;
         self.child = None;
         self.pidfd = None;
-        self.ready = false;
         Ok(())
-    }
-
-    fn running(&mut self) -> bool {
-        self.ready
-            && self
-                .child
-                .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 }
 
@@ -164,25 +169,17 @@ fn launch_with_endpoints(
     display: u32,
     endpoints: &[Readiness],
 ) -> Result<(), String> {
+    // Dependency order, as the X11 supervisor: each component is confirmed ready before the next
+    // one starts. An unready component stays under watch (a later reload retries it), and a slot
+    // whose old child is still alive is never replaced.
     let mut errors = Vec::new();
     for (component, endpoint) in components.iter_mut().zip(endpoints) {
-        if let Err(error) = component.launch(display, endpoint) {
+        if component.child.is_some() {
+            errors.push(format!("{} is still running; not replaced", component.program));
+        } else if let Err(error) = component.launch(display, endpoint) {
             errors.push(error);
-        }
-    }
-    for (component, endpoint) in components.iter_mut().zip(endpoints) {
-        if component.child.is_some()
-            && let Err(error) = component.confirm(endpoint)
-        {
+        } else if let Err(error) = component.confirm(endpoint) {
             errors.push(format!("{}: {error}", component.program));
-        }
-    }
-    for component in components.iter_mut() {
-        if !component.running() {
-            errors.push(format!("{} is not ready", component.program));
-            if let Err(error) = component.stop() {
-                errors.push(error);
-            }
         }
     }
     if errors.is_empty() {
@@ -206,10 +203,15 @@ fn reload(components: &mut [Component], display: u32) -> Result<(), String> {
             errors.push(error);
         }
     }
-    if !errors.is_empty() {
-        return Err(errors.join("; "));
+    // Stopped slots are replaced even when another stop failed; the failed slot is skipped.
+    if let Err(error) = launch_with_endpoints(components, display, &endpoints) {
+        errors.push(error);
     }
-    launch_with_endpoints(components, display, &endpoints)
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn run(
@@ -247,7 +249,6 @@ fn run(
                     }
                     component.child = None;
                     component.pidfd = None;
-                    component.ready = false;
                 }
                 index += 1;
             }
@@ -303,7 +304,6 @@ impl ComponentOwner {
                 program,
                 child: None,
                 pidfd: None,
-                ready: false,
             })
             .collect();
         let (wake, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
@@ -340,7 +340,6 @@ mod tests {
             program: program.into(),
             child: None,
             pidfd: None,
-            ready: false,
         }
     }
 
@@ -348,7 +347,7 @@ mod tests {
     fn reload_preflight_allows_recovery_of_stopped_components() {
         let mut components = [stopped_component("/bin/true")];
         assert!(check(&mut components).is_ok());
-        assert!(!components[0].running());
+        assert!(components[0].child.is_none());
         components[0].program = "/nonexistent/flamewm-shell".into();
         assert!(check(&mut components).is_err());
     }
@@ -359,7 +358,6 @@ mod tests {
         assert!(launch_all(&mut components, 0).is_err());
         assert!(components[0].child.is_none());
         assert!(components[0].pidfd.is_none());
-        assert!(!components[0].ready);
         assert!(check(&mut components).is_ok());
     }
 

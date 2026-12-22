@@ -7,7 +7,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/pkg/DEBIAN" "$tmp/source/scripts" "$tmp/cache"
 cp "$root/scripts/flamewm-update" "$tmp/bin/flamewm-update"
 export PATH="$tmp/bin:$PATH" XDG_CACHE_HOME="$tmp/cache" TEST_LOG="$tmp/calls"
-export TEST_PACKAGE="$tmp/flamewm.deb"
+export TEST_PACKAGE="$tmp/flamewm.deb" TEST_VERSION="$tmp/version"
+printf '0.2.58~dev' > "$TEST_VERSION"
 arch="$(dpkg --print-architecture)"
 cat > "$tmp/pkg/DEBIAN/control" <<EOF
 Package: flamewm
@@ -30,13 +31,14 @@ EOF
 cat > "$tmp/bin/apt-get" <<'EOF'
 #!/usr/bin/env bash
 printf 'apt %s\n' "$*" >> "$TEST_LOG"
+[[ "$*" != *--only-upgrade* || -z "${TEST_UPGRADE_TO:-}" ]] || printf '%s' "$TEST_UPGRADE_TO" > "$TEST_VERSION"
 [[ "${TEST_INSTALL_FAIL:-0}" == 0 ]]
 EOF
 cat > "$tmp/bin/dpkg-query" <<'EOF'
 #!/usr/bin/env bash
 case "$2" in
     *Status*) printf 'install ok installed' ;;
-    *Version*) printf '0.2.58~dev' ;;
+    *Version*) cat "$TEST_VERSION" ;;
     *) exit 1 ;;
 esac
 EOF
@@ -79,4 +81,16 @@ contains 'apt update'
 contains 'apt install --only-upgrade flamewm'
 absent 'session --reload-components'
 if run --reload-only --source "$tmp/source"; then exit 1; fi
+mkdir -p "$tmp/cache/flamewm/update"
+exec 8>"$tmp/cache/flamewm/update/lock"
+flock 8
+if run --reload-only; then exit 1; fi
+grep -Fq 'another update is already running' "$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
+absent 'session '
+exec 8>&-
+export TEST_UPGRADE_TO='0.2.59~dev'
+run
+contains 'apt install --only-upgrade flamewm'
+contains 'session --reload-components'
+unset TEST_UPGRADE_TO
 printf 'PASS live update workflow\n'

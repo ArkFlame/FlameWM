@@ -240,6 +240,8 @@ fn reload_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<
     if !errors.is_empty() {
         return Err(errors.join("; "));
     }
+    // New-owner transition: the replacements reprobe, as the supervisor's own restarts do.
+    flamewm_session_core::invalidate_session_probes();
     for index in [1, 2] {
         match spawn_with_readiness(plans[index].clone(), Some(&ready[index - 1])) {
             Ok(child) => {
