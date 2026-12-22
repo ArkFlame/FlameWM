@@ -362,20 +362,11 @@ fn open_channel(kind: BusKind) -> FlameResult<Channel> {
     Ok(channel)
 }
 
-/// A libdbus connection moved from the worker thread that opened it to the reactor thread. The
-/// sender keeps no reference after the send, so only the receiver uses it, and never concurrently.
-struct Handover(Channel);
-
-// SAFETY: a `Handover` is sent exactly once through a channel and never shared. The opening thread
-// keeps no reference after the send, so the receiving thread is the only user. libdbus is thread-safe
-// here: dbus-rs calls `dbus_threads_init_default` before the first connection opens.
-unsafe impl Send for Handover {}
-
 /// A [`BusPump::connect`] running on a worker thread, so a hung daemon cannot stall the caller. The
 /// worker queues its result and then runs `notify`; the caller adopts the connection with
 /// [`PendingConnect::take`] on its own thread.
 pub struct PendingConnect {
-    result: mpsc::Receiver<FlameResult<Handover>>,
+    result: mpsc::Receiver<FlameResult<Channel>>,
 }
 
 impl PendingConnect {
@@ -386,7 +377,7 @@ impl PendingConnect {
         std::thread::Builder::new()
             .name("flamewm-dbus-connect".to_owned())
             .spawn(move || {
-                let opened = open_channel(kind).map(Handover);
+                let opened = open_channel(kind);
                 // The receiver is gone only when the caller dropped the attempt. The unsent value
                 // then drops on this thread, which closes the connection.
                 let _ = sender.send(opened);
@@ -402,7 +393,7 @@ impl PendingConnect {
     #[must_use]
     pub fn take(&self) -> Option<FlameResult<BusPump>> {
         match self.result.try_recv() {
-            Ok(opened) => Some(opened.map(|Handover(channel)| BusPump::adopt(channel))),
+            Ok(opened) => Some(opened.map(BusPump::adopt)),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(FlameError::unavailable(
                 "D-Bus connect thread ended without a result",
