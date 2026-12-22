@@ -2,7 +2,6 @@
 
 use super::*;
 use smithay::reexports::input::{AccelProfile, Device, DeviceCapability};
-use std::sync::OnceLock;
 
 /// Relative pointer motion accumulated between frames.
 ///
@@ -134,6 +133,7 @@ pub(super) fn handle_input(
     let is_motion = matches!(event, InputEvent::PointerMotion { .. });
     // Classified on the whole event, before the match moves it, through the shared activity rule.
     let counts_activity = crate::input::activity::counts_as_activity_event(&event);
+    sync_pointer_controls(state, drm);
     if must_flush_before(is_motion) {
         flush_pending_motion(state, drm);
     }
@@ -204,12 +204,19 @@ pub(super) fn handle_input(
             }
             // Every device is configured before the seat sees it, and a device whose pointer
             // acceleration cannot be configured still registers: the failure is a diagnostic.
-            apply_pointer_acceleration(&mut device, pointer_input_settings());
+            apply_pointer_acceleration(&mut device, state.pointer_controls);
+            if device.has_capability(DeviceCapability::Pointer) {
+                drm.borrow_mut().pointers.push(device.clone());
+            }
             state.process_input::<LibinputInputBackend>(InputEvent::DeviceAdded { device });
         }
         InputEvent::DeviceRemoved { device } => {
             let was_keyboard = device.has_capability(DeviceCapability::Keyboard);
-            drm.borrow_mut().keyboards.retain(|known| *known != device);
+            {
+                let mut d = drm.borrow_mut();
+                d.keyboards.retain(|known| *known != device);
+                d.pointers.retain(|known| *known != device);
+            }
             if was_keyboard {
                 // Smithay's pressed-key set is seat-wide, not per device, so the unplugged board's
                 // held keys stay latched while another keyboard is attached. Release them all now,
@@ -244,18 +251,19 @@ fn sync_leds(state: &State, drm: &Rc<RefCell<Drm>>) {
 /// percent of libinput's normalized range, and `pointerRawInput` as the profile choice.
 type PointerInput = (i8, bool);
 
-/// `pointerSpeed` and `pointerRawInput` from the settings file, resolved once per process.
-///
-/// Read lazily on the first `DeviceAdded` and reused for every later device, so hotplugged and
-/// resumed pointers get the same values without re-reading the file on each arrival.
-fn pointer_input_settings() -> PointerInput {
-    static SETTINGS: OnceLock<PointerInput> = OnceLock::new();
-    *SETTINGS.get_or_init(|| {
-        crate::control::startup_settings().map_or((0, false), |settings| {
-            let settings = settings.effective();
-            (settings.pointer_speed, settings.pointer_raw_input)
-        })
-    })
+/// Pushes the live `pointerSpeed` / `pointerRawInput` (set by the settings sync) to every attached
+/// libinput pointer when they changed. A pointer attached later gets them at `DeviceAdded`.
+fn sync_pointer_controls(state: &State, drm: &Rc<RefCell<Drm>>) {
+    let Ok(mut d) = drm.try_borrow_mut() else {
+        return;
+    };
+    if d.pointer_controls == state.pointer_controls {
+        return;
+    }
+    d.pointer_controls = state.pointer_controls;
+    for device in &mut d.pointers {
+        apply_pointer_acceleration(device, state.pointer_controls);
+    }
 }
 
 /// Reads the pointer controls from `path`, falling back to the documented defaults (speed 0,

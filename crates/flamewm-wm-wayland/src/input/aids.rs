@@ -2,7 +2,9 @@
 //! restores, and the `hotCorner.*` actions. One reader serves the startup settings file and the live
 //! bus snapshot, so both read the same keys with the same defaults.
 
-use flamewm_api::settings::{SettingsSnapshot, setting_bool};
+use flamewm_api::settings::{
+    POINTER_SPEED_MAX, POINTER_SPEED_MIN, SettingsSnapshot, setting_bool, setting_integer,
+};
 use flamewm_platform::settings::{HotCornerAction, ProductSettings};
 use flamewm_window_core::hot_corner::hot_corners_from_snapshot;
 
@@ -14,14 +16,22 @@ pub(crate) struct Aids {
     pub shake_to_locate: bool,
     /// `hotCorner.*` in top-left, top-right, bottom-left, bottom-right order.
     pub hot_corners: [HotCornerAction; 4],
+    /// `pointerSpeed` (percent) and `pointerRawInput`, applied to every libinput pointer.
+    pub pointer: (i8, bool),
 }
 
 impl Aids {
     pub(crate) fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
+        let speed = setting_integer(snapshot, "pointerSpeed", 0)
+            .clamp(i64::from(POINTER_SPEED_MIN), i64::from(POINTER_SPEED_MAX));
         Self {
             sticky_keys: setting_bool(snapshot, "stickyKeys", false),
             shake_to_locate: setting_bool(snapshot, "shakeToLocate", false),
             hot_corners: hot_corners_from_snapshot(snapshot),
+            pointer: (
+                i8::try_from(speed).unwrap_or(0),
+                setting_bool(snapshot, "pointerRawInput", false),
+            ),
         }
     }
 
@@ -35,6 +45,7 @@ impl Aids {
                 settings.hot_corner_bottom_left,
                 settings.hot_corner_bottom_right,
             ],
+            pointer: (settings.pointer_speed, settings.pointer_raw_input),
         }
     }
 
@@ -54,5 +65,6 @@ impl State {
         self.sticky.set_enabled(aids.sticky_keys);
         self.shake_configure(aids.shake_to_locate);
         self.hot_corners_configure(aids.hot_corners);
+        self.pointer_controls = aids.pointer;
     }
 }
