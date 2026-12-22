@@ -19,7 +19,8 @@ cargo check --workspace --all-targets
 # Default `cargo test` skips cfg-gated DRM/multi-gpu tests; --all-features compiles and runs them.
 cargo test --workspace --all-targets --all-features
 python3 -I tools/ensure_desktop_conversion_cargo.py --profile release --include-ui
-cargo build --release --workspace
+# Same release recipe as scripts/build-deb, so the binaries scripts/release-gate packages carry the drm feature.
+cargo build --release --workspace --features flamewm-wm-wayland/drm
 mkdir -p .target/flamewm
 cargo run --quiet --release -p flamewm-render-compiler --bin flamewm-render-compile -- \
   -o .target/flamewm/flamewm-shell.rwr ui/index.html

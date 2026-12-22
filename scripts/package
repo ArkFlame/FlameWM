@@ -8,10 +8,11 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.target}"
 if [[ "$TARGET_DIR" != /* ]]; then
     TARGET_DIR="$ROOT/$TARGET_DIR"
 fi
-if [[ ! -w "$TARGET_DIR" ]]; then
-    TARGET_DIR="$ROOT/.target"
-fi
 fail() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
+# Fail closed, as scripts/build-deb does: a missing or unwritable CARGO_TARGET_DIR must not
+# silently point at a stale $ROOT/.target build. Nothing is created or published before this.
+[[ -d "$TARGET_DIR" && -w "$TARGET_DIR" ]] \
+    || fail "CARGO_TARGET_DIR=$TARGET_DIR is not a writable directory (no fallback is used)"
 STAGE_ONLY=""
 LIBEXECDIR=/usr/libexec/flamewm
 PAM_SOURCE="$ROOT/packaging/pam.d/flamewm-lock"
@@ -90,6 +91,13 @@ fi
 for binary in flamewm-apps flamewm-assistant flamewm-audio-helper flamewm-session flamewm-screenshot flamewm-imageviewer flamewm-archiver flamewm-render-x11 flamewm-render-compile flamewm-render-inspect flamewm-lock flamewm-wayland; do
     [[ -x "$BUILD_DIR/$binary" ]] || fail "missing $PROFILE binary: $BUILD_DIR/$binary"
 done
+# Fail-closed capability gate, applied to every artifact path (.deb, tarball, --stage): a Wayland
+# login entry is only packaged when the binary it points at was compiled with the drm feature.
+# --capabilities is a metadata query (no DRM/logind access); any failure to answer is a refusal.
+wayland_bin="$BUILD_DIR/flamewm-wayland"
+wayland_capabilities="$("$wayland_bin" --capabilities 2>/dev/null || true)"
+grep -Fxq 'drm_compiled=true' <<<"$wayland_capabilities" \
+    || fail "$wayland_bin does not report drm_compiled=true from --capabilities; refusing to package a Wayland login entry (rebuild with --features flamewm-wm-wayland/drm)"
 
 for source in \
     "$ROOT/LICENSE" \
