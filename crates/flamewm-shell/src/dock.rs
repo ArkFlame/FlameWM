@@ -241,6 +241,11 @@ pub fn layout_for(
     if total > room {
         // The cell takes one slot, so it only fits when at least one slot is left for it.
         let keep = room.saturating_sub(1);
+        layout.hidden_pins = layout.entries[keep..]
+            .iter()
+            .filter(|entry| entry.pinned)
+            .map(|entry| entry.app_id.clone())
+            .collect();
         layout.entries.truncate(keep);
         if room > 0 {
             layout.overflow = total - keep;
@@ -1096,6 +1101,16 @@ mod tests {
         assert_eq!(layout.entries.len(), MAX_SLOTS);
         assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
         assert_eq!(layout.trash_separator_after, Some(MAX_SLOTS - 2));
+    }
+
+    #[test]
+    fn cut_pins_are_kept_as_hidden_pins() {
+        // Capacity 10 with Trash leaves 9 room: 8 pins, the `+N` cell, then Trash.
+        let pins: Vec<String> = (0..30).map(|i| format!("app{i}")).collect();
+        let layout = layout_for(&dock_settings_with_pins(pins.clone(), true), &[], 10);
+        assert_eq!(layout.entries.len(), 10);
+        assert_eq!(layout.hidden_pins, pins[8..]);
+        assert_eq!(layout.overflow, 22);
     }
 
     #[test]

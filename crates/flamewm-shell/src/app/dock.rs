@@ -479,6 +479,7 @@ impl ShellLoop {
     ) {
         if !dock::dock_enabled(self.settings_cache.as_ref()) {
             self.dock_entries.clear();
+            self.dock_hidden_pins.clear();
             self.dock_last = None;
             self.close_dock_menu(runtime);
             // A drag or bounce begun before disabling would otherwise survive into a re-enable:
@@ -894,6 +895,7 @@ impl ShellLoop {
                 // `dock_entries` is the single retained copy of the entries; the retained key
                 // compares against it, so a rebuild clones them once instead of twice.
                 self.dock_entries.clone_from(&layout.entries);
+                self.dock_hidden_pins.clone_from(&layout.hidden_pins);
                 self.dock_last = Some((frame.clone(), placed, names, squared));
                 // A rebuilt slot table may put a different app under the stationary pointer.
                 // Drop the old identity until the next real hover event hit-tests the new geometry.
@@ -1285,7 +1287,16 @@ impl ShellLoop {
     }
 
     /// Writes the pinned list to `dock.pinned` through the settings service.
-    fn persist_dock_pins(&mut self, ids: Vec<String>) {
+    fn persist_dock_pins(&mut self, mut ids: Vec<String>) {
+        // Stored pins past the slot capacity are not shown, but they stay after the visible ones
+        // so an edit to the visible pins never erases them.
+        let hidden: Vec<String> = self
+            .dock_hidden_pins
+            .iter()
+            .filter(|id| !ids.contains(*id))
+            .cloned()
+            .collect();
+        ids.extend(hidden);
         self.submit(ControlRequest::ApplySettings(
             flamewm_api::settings::SettingsTransaction {
                 expected_revision: self.settings_revision,

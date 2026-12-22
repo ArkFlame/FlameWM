@@ -88,6 +88,9 @@ pub struct DockLayout {
     /// Entries cut to fit the slot capacity. When non-zero, `entries` ends with an
     /// [`OVERFLOW_SLOT_ID`] cell that shows this count as `+N`.
     pub overflow: usize,
+    /// Stored pins cut by the slot capacity. They are not shown, but menu and drag edits must
+    /// write them back so a visible-only list never erases them.
+    pub hidden_pins: Vec<String>,
 }
 
 /// Builds the dock layout. Running apps that are also pinned are shown once,
@@ -126,6 +129,7 @@ pub fn merge_dock(pinned: &[String], running: &[String], show_running: bool) -> 
         separator_after,
         trash_separator_after: None,
         overflow: 0,
+        hidden_pins: Vec::new(),
     }
 }
 

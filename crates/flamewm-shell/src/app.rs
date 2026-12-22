@@ -192,6 +192,8 @@ pub(crate) struct ShellLoop {
     pub(crate) dock_surface: Option<flamewm_ui_x11::SurfaceHandle>,
     pub(crate) dock_stage: dock::DockStage,
     pub(crate) dock_entries: Vec<flamewm_shell_core::dock::DockEntry>,
+    /// Stored pins cut by the slot capacity; written back after the visible pins on every edit.
+    pub(crate) dock_hidden_pins: Vec<String>,
     pub(crate) dock_hover: Option<usize>,
     pub(crate) dock_last: Option<dock::DockSync>,
     /// Settings revision and whether a snapshot was present when the current dock layout was
@@ -386,6 +388,7 @@ impl ShellLoop {
             dock_surface: None,
             dock_stage: dock::DockStage::default(),
             dock_entries: Vec::new(),
+            dock_hidden_pins: Vec::new(),
             dock_hover: None,
             dock_last: None,
             dock_settings_key: None,
