@@ -32,7 +32,7 @@ use smithay::{
 
 use crate::state::{ClientState, State};
 use flamewm_wm_wayland::protocols::security_context::{
-    ClientKind, SandboxInfo, data_control_visible,
+    ClientKind, SandboxInfo, data_control_visible, may_see_global,
 };
 
 /// A token is honored only this long after the client was given it.
@@ -159,6 +159,10 @@ pub(crate) fn client_kind(client: &Client) -> ClientKind {
         || ClientKind::Sandboxed(SandboxInfo::default()),
         |data| data.kind.clone(),
     )
+}
+
+pub(crate) fn global_visible(client: &Client, interface: &str) -> bool {
+    may_see_global(&client_kind(client), interface)
 }
 
 impl PrimarySelectionHandler for State {
