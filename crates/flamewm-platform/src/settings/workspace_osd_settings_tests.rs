@@ -52,3 +52,21 @@ fn workspace_osd_rejects_invalid_values_and_is_a_typed_row() {
         flamewm_api::settings::SettingValue::Boolean(false)
     );
 }
+
+#[test]
+fn workspace_wrap_defaults_on_and_persists_only_the_override() {
+    let defaults = ProductSettings::default();
+    assert!(defaults.workspace_wrap);
+    assert!(!ConfigStore::serialize(&defaults).contains("workspaceWrap"));
+    let off = load("revision=2\nworkspaceWrap=false\n").expect("explicit off");
+    assert!(!off.workspace_wrap);
+    let text = ConfigStore::serialize(&off);
+    assert!(text.contains("workspaceWrap=false\n"));
+    assert_eq!(load(&text).expect("round trip"), off);
+    assert!(load("revision=2\nworkspaceWrap=maybe\n").is_err());
+    let stable = super::stable_setting("workspaceWrap").expect("typed workspace wrap row");
+    assert_eq!(
+        (stable.get)(&defaults),
+        flamewm_api::settings::SettingValue::Boolean(true)
+    );
+}

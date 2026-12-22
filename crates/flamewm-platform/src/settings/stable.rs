@@ -148,6 +148,7 @@ stable_settings! {
     (false, taskbar, "taskbarShowClock", taskbar_show_clock),
     (false, taskbar, "taskbarShowWorkspaces", taskbar_show_workspaces),
     (false, taskbar, "workspaceOsd", workspace_osd),
+    (false, taskbar, "workspaceWrap", workspace_wrap),
     (false, taskbar, "taskbarShowDesktopButton", taskbar_show_desktop_button),
     (false, taskbar, "showAllProgramsByDefault", show_all_programs_by_default),
     (false, taskbar, "start.showAllProgramsButton", start_show_all_programs_button),
