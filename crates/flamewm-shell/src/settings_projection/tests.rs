@@ -1,7 +1,6 @@
 use super::*;
 use flamewm_api::settings::DEFAULT_ACCENT_RGB;
 use flamewm_ui_x11::test_support::RecordingUiDoc;
-use std::sync::Mutex;
 
 /// `RecordingUiDoc` plus the accessibility `attribute` write the shell now projects;
 /// the shared test double predates that trait method and keeps the trait default error.
@@ -104,17 +103,14 @@ impl UiDocumentAccess for RecordingDoc {
     }
 }
 
-/// Serializes tests that write the process-wide task accent and then read it back.
-static TASK_ACCENT_TEST_LOCK: Mutex<()> = Mutex::new(());
-
+/// Serializes every test that projects the panel and reads back the process-wide panel colours.
 fn lock_task_accent() -> std::sync::MutexGuard<'static, ()> {
-    TASK_ACCENT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::projection::panel_globals_test_lock()
 }
 
 #[test]
 fn all_shell_surfaces_share_live_contour_settings() {
+    let _accent = lock_task_accent();
     let mut snapshot = SettingsSnapshot::new(1);
     snapshot.values.insert(
         "surfaceOutlineColor".to_owned(),
@@ -880,6 +876,7 @@ fn dock_pill_follows_the_taskbar_material_and_outline() {
 
 #[test]
 fn dock_custom_surface_paints_only_the_dock() {
+    let _accent = lock_task_accent();
     let mut snapshot = SettingsSnapshot::new(1);
     for (key, value) in [
         ("surfaceOutlineColor", SettingValue::Text("#445566".into())),
@@ -982,6 +979,7 @@ fn dock_backdrop_uses_dock_opacity_and_blur_only_while_custom() {
 /// gradient leaves visibility to the gradient pass (which shows it once the ramp is built).
 #[test]
 fn taskbar_gradient_logo_visibility_follows_fill_mode() {
+    let _accent = lock_task_accent();
     let mut doc = RecordingDoc::default();
     project(
         &mut doc,

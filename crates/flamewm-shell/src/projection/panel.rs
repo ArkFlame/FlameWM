@@ -214,6 +214,17 @@ pub(crate) fn taskbar_border() -> UiColor {
     unpack_argb(TASKBAR_BORDER_ARGB.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Serializes every test that writes the process-wide panel colours above (`TASKBAR_SURFACE_ARGB`,
+/// `TASKBAR_BORDER_ARGB`, `TASK_ACCENT_ARGB`). A settings `project(.., Panel)` writes them and
+/// reads the surface back in the same call, so an unlocked test running in between leaks its
+/// fill into the reader (observed: alpha 191 where 20 was expected).
+#[cfg(test)]
+pub(crate) fn panel_globals_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Same 8px rounding the taskbar elements use on hover (`ui/shell/flamewm.css`), so a
 /// separate-mode capsule and its hover highlight share one shape.
 const ELEMENT_RADIUS: f32 = 8.0;

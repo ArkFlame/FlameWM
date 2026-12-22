@@ -99,7 +99,7 @@ pub use network::{
 };
 pub(crate) use panel::pager_active_fill;
 #[cfg(test)]
-pub(crate) use panel::project_panel;
+pub(crate) use panel::{panel_globals_test_lock, project_panel};
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
