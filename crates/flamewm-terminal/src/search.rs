@@ -102,30 +102,52 @@ pub fn find_in(lines: &[Vec<char>], query: &str, match_case: bool) -> Vec<Match>
     matches
 }
 
-/// Searches every line of `screen`, scrollback included. The alt screen has no scrollback.
-#[must_use]
-pub fn find(screen: &Screen, query: &str, match_case: bool) -> Vec<Match> {
-    let needle: Vec<char> = query.chars().map(|c| fold(c, match_case)).collect();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    // One decoded cell line and one folded char buffer for the whole scrollback: a query recompute walks the lines
-    // without allocating a text table or a decoded line per entry.
+/// The folded form of `query`, one char per cell. Empty for an empty query, which matches nothing.
+fn needle_of(query: &str, match_case: bool) -> Vec<char> {
+    query.chars().map(|c| fold(c, match_case)).collect()
+}
+
+/// Scans absolute lines `from..` of `screen`, scrollback included, appending matches until the cap. Returns the first
+/// line it did not scan, which is `screen.total_lines()` unless the cap stopped it. One decoded line and one folded
+/// buffer serve the whole walk, so it allocates no line per entry.
+fn scan_screen(
+    screen: &Screen,
+    needle: &[char],
+    match_case: bool,
+    from: usize,
+    matches: &mut Vec<Match>,
+) -> usize {
     let mut line: Line = Vec::new();
     let mut folded: Vec<char> = Vec::new();
-    let mut matches = Vec::new();
-    for index in 0..screen.total_lines() {
-        if matches.len() >= MAX_MATCHES {
-            break;
+    let total = screen.total_lines();
+    let mut index = from;
+    while index < total && matches.len() < MAX_MATCHES {
+        if screen.line_abs_into(index, &mut line) {
+            folded.clear();
+            folded.extend(line.iter().map(|cell| fold_cell(cell, match_case)));
+            scan(&folded, needle, index, matches);
         }
-        if !screen.line_abs_into(index, &mut line) {
-            continue;
-        }
-        folded.clear();
-        folded.extend(line.iter().map(|cell| fold_cell(cell, match_case)));
-        scan(&folded, &needle, index, &mut matches);
+        index += 1;
     }
-    matches
+    index
+}
+
+/// What the last scan read and the screen state it read under.
+#[derive(Clone, Debug)]
+struct ScanCache {
+    generation: u64,
+    total: usize,
+    query: String,
+    match_case: bool,
+    /// First line the scan did not read: the whole screen unless the match cap stopped it.
+    scanned: usize,
+    /// Scrollback lines that were final when read: the scrollback length, bounded by `scanned`.
+    stable: usize,
+    /// Scrollback drops and rewinds, and alt-screen state, when read. A drop renumbers lines; a rewind or an alt switch
+    /// can name other lines without one.
+    drops: u64,
+    rewinds: u64,
+    alt: bool,
 }
 
 /// Find bar state of one pane. `current` indexes `matches` and is kept in range by `step`.
@@ -136,9 +158,7 @@ pub struct Search {
     pub current: usize,
     /// Exact-case matching when set; the find bar starts case-insensitive.
     pub match_case: bool,
-    /// Last scan key: (screen generation, total lines, query, `match_case`). A generation change covers
-    /// new output, scrollback eviction and resize, so an unchanged key means `matches` still hold.
-    cache: Option<(u64, usize, String, bool)>,
+    cache: Option<ScanCache>,
 }
 
 /// Equality covers the visible find state only; the scan cache is an implementation detail.
@@ -161,22 +181,68 @@ impl Search {
 
     /// Rescans `screen` only when its content, line count or the query changed since the last scan.
     pub fn refresh(&mut self, screen: &Screen) {
+        self.refresh_counting(screen);
+    }
+
+    /// `refresh`, returning how many lines the scan read (zero when the cache held). Output that only appends to the
+    /// scrollback reads the live rows and the new lines, not the whole scrollback.
+    fn refresh_counting(&mut self, screen: &Screen) -> usize {
         let generation = screen.generation();
         let total = screen.total_lines();
-        let hit = self
-            .cache
-            .as_ref()
-            .is_some_and(|(cached_gen, lines, query, case)| {
-                *cached_gen == generation
-                    && *lines == total
-                    && query == &self.query
-                    && *case == self.match_case
-            });
-        if !hit {
-            self.matches = find(screen, &self.query, self.match_case);
-            self.cache = Some((generation, total, self.query.clone(), self.match_case));
-        }
+        let hit = self.cache.as_ref().is_some_and(|cache| {
+            cache.generation == generation
+                && cache.total == total
+                && cache.query == self.query
+                && cache.match_case == self.match_case
+        });
+        let read = if hit { 0 } else { self.rescan(screen) };
         self.current = self.current.min(self.matches.len().saturating_sub(1));
+        read
+    }
+
+    /// Scans `screen` again, keeping the matches of scrollback lines that did not move. Lines evicted from the front
+    /// shift every survivor down by the drop count; a rewind or an alt-screen switch forgets everything.
+    fn rescan(&mut self, screen: &Screen) -> usize {
+        let history = screen.scrollback_len();
+        let drops = screen.scrollback_drops();
+        let rewinds = screen.scrollback_rewinds();
+        let alt = screen.alt_active();
+        let needle = needle_of(&self.query, self.match_case);
+        let mut from = 0;
+        match self.cache.as_ref() {
+            Some(cache)
+                if cache.query == self.query
+                    && cache.match_case == self.match_case
+                    && cache.rewinds == rewinds
+                    && cache.alt == alt
+                    && cache.drops <= drops =>
+            {
+                let shift = usize::try_from(drops - cache.drops).unwrap_or(usize::MAX);
+                let stable = cache.stable;
+                self.matches.retain_mut(|m| {
+                    if !(shift..stable).contains(&m.line) {
+                        return false;
+                    }
+                    m.line -= shift;
+                    true
+                });
+                from = stable.saturating_sub(shift).min(history);
+            }
+            _ => self.matches.clear(),
+        }
+        let scanned = scan_screen(screen, &needle, self.match_case, from, &mut self.matches);
+        self.cache = Some(ScanCache {
+            generation: screen.generation(),
+            total: screen.total_lines(),
+            query: self.query.clone(),
+            match_case: self.match_case,
+            scanned,
+            stable: history.min(scanned),
+            drops,
+            rewinds,
+            alt,
+        });
+        scanned - from
     }
 }
 
@@ -365,17 +431,77 @@ mod tests {
         assert_eq!(state.current_match(), None);
     }
 
+    /// Every match of `query` over the whole screen, from a fresh scan.
+    fn full_scan(screen: &Screen, query: &str) -> Vec<Match> {
+        let mut matches = Vec::new();
+        scan_screen(screen, &needle_of(query, false), false, 0, &mut matches);
+        matches
+    }
+
     #[test]
     fn finds_text_in_scrollback_and_live_grid() {
         // Two rows of width 8 with 10 lines of scrollback: the first line scrolls into history.
         let mut screen = Screen::new(8, 2, 10);
         Parser::new().advance(b"needle1\r\nmid\r\nneedle2", &mut screen);
-        let found = find(&screen, "NEEDLE", false);
+        let found = full_scan(&screen, "NEEDLE");
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].line, 0, "first hit is in scrollback");
         assert!(
             found[1].line >= screen.scrollback_len(),
             "second hit is on the live grid"
         );
+    }
+
+    #[test]
+    fn appended_output_rereads_only_the_live_rows_and_the_new_lines() {
+        let mut screen = Screen::new(10, 3, 1000);
+        let mut parser = Parser::new();
+        for i in 0..200 {
+            parser.advance(format!("line {i}\r\n").as_bytes(), &mut screen);
+        }
+        let mut search = Search {
+            query: "line".into(),
+            ..Search::default()
+        };
+        assert_eq!(
+            search.refresh_counting(&screen),
+            screen.total_lines(),
+            "the first scan reads everything"
+        );
+        assert_eq!(search.matches, full_scan(&screen, "line"));
+        assert_eq!(
+            search.refresh_counting(&screen),
+            0,
+            "a frame with no change reads nothing"
+        );
+        // Each new line scrolls one line into history: the scan reads that line and the live rows only.
+        for i in 200..230 {
+            parser.advance(format!("line {i}\r\n").as_bytes(), &mut screen);
+            assert_eq!(search.refresh_counting(&screen), screen.rows() + 1);
+            assert_eq!(search.matches, full_scan(&screen, "line"));
+        }
+    }
+
+    #[test]
+    fn eviction_shifts_surviving_matches_and_a_clear_rescans_everything() {
+        let mut screen = Screen::new(10, 3, 40);
+        let mut parser = Parser::new();
+        for i in 0..100 {
+            parser.advance(format!("line {i}\r\n").as_bytes(), &mut screen);
+        }
+        let mut search = Search {
+            query: "line".into(),
+            ..Search::default()
+        };
+        search.refresh(&screen);
+        // The scrollback is full, so each new line evicts one: the scan reads the live rows and the line it moves.
+        for i in 100..130 {
+            parser.advance(format!("line {i}\r\n").as_bytes(), &mut screen);
+            assert_eq!(search.refresh_counting(&screen), screen.rows() + 1);
+            assert_eq!(search.matches, full_scan(&screen, "line"));
+        }
+        screen.clear_scrollback();
+        assert_eq!(search.refresh_counting(&screen), screen.total_lines());
+        assert_eq!(search.matches, full_scan(&screen, "line"));
     }
 }

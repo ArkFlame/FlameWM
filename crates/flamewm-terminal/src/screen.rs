@@ -106,6 +106,9 @@ pub struct Screen {
     /// Lines dropped from the front of a capped scrollback. Every absolute line index renumbers down by this much
     /// without `total_lines` changing, so a renderer must not trust an unchanged window index after it moves.
     scrollback_drops: u64,
+    /// Bumped when the scrollback loses lines other than by a capped drop from its front: cleared, or pulled back into
+    /// the live grid by a taller window. An absolute index can then name a different line with no drop to show it.
+    scrollback_rewinds: u64,
     /// Last graphic character printed, the source for REP (`CSI b`).
     last_char: Option<char>,
     /// Cells REP (`CSI b`) may still print in the current parser batch; refilled by `begin_batch`.
@@ -175,6 +178,7 @@ impl Screen {
             dirty_all: true,
             scroll_shift: 0,
             scrollback_drops: 0,
+            scrollback_rewinds: 0,
             last_char: None,
             rep_budget: REP_BATCH_BUDGET,
             generation: 0,
@@ -321,6 +325,7 @@ impl Screen {
         self.scrollback_bytes = 0;
         // Erasing the saved lines renumbers every absolute line, as ED 3 and a capped drop do; the counter must say so.
         self.scrollback_drops = self.scrollback_drops.saturating_add(1);
+        self.scrollback_rewinds = self.scrollback_rewinds.saturating_add(1);
         // The erased lines can no longer name a mark, so the grids alone decide which entries survive.
         self.rebuild_marks();
         self.mark_all();
@@ -348,6 +353,12 @@ impl Screen {
     #[must_use]
     pub fn scrollback_drops(&self) -> u64 {
         self.scrollback_drops
+    }
+
+    /// How many times the scrollback lost lines other than by a capped drop: cleared, or pulled back into the grid.
+    #[must_use]
+    pub fn scrollback_rewinds(&self) -> u64 {
+        self.scrollback_rewinds
     }
 
     /// Appends one already-packed line to the bounded ring. The cap and the rebuild token are enforced in this one
@@ -542,6 +553,7 @@ impl Screen {
                     }
                 }
                 if !pulled.is_empty() {
+                    self.scrollback_rewinds = self.scrollback_rewinds.saturating_add(1);
                     // Pop from the back gave newest-first; restore chronological order for one front splice.
                     pulled.reverse();
                     let count = pulled.len();
@@ -1414,6 +1426,7 @@ impl Perform for Screen {
                 let rep_budget = self.rep_budget;
                 let generation = self.generation;
                 let drops = self.scrollback_drops;
+                let rewinds = self.scrollback_rewinds;
                 *self = Self::new(cols, rows, limit);
                 self.replies = replies;
                 self.rep_budget = rep_budget;
@@ -1423,6 +1436,7 @@ impl Perform for Screen {
                 // Clearing scrollback renumbers every absolute line, exactly like a capped drop (ED 3 counts
                 // one too), so the drop count keeps growing instead of jumping back to zero.
                 self.scrollback_drops = drops.saturating_add(1);
+                self.scrollback_rewinds = rewinds.saturating_add(1);
             }
             ([], b'=') => self.app_keypad = true,
             ([], b'>') => self.app_keypad = false,
