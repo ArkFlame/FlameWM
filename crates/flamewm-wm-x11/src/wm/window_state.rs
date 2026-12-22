@@ -31,6 +31,16 @@ pub(super) fn refreshed_frame_rect(outer: Rect, old: FrameExtents, new: FrameExt
     Rect::new(outer.x, y, outer.width, height as u32)
 }
 
+/// `refreshed_frame_rect` for a saved placement rect, so the rect that leaving fullscreen or
+/// maximize returns to keeps the client area it had under the new chrome.
+pub(super) fn refreshed_saved_rect(
+    saved: RootRect,
+    old: FrameExtents,
+    new: FrameExtents,
+) -> RootRect {
+    RootRect::from_legacy(refreshed_frame_rect(saved.to_legacy(), old, new))
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn extents(&self) -> FrameExtents {
         FrameExtents::new(i32::from(self.titlebar_height()), 1)
@@ -254,11 +264,29 @@ impl<C: Connection> Wm<'_, C> {
         let old_ext = chrome_extents(fullscreen, old, server);
         let new_ext = chrome_extents(fullscreen, new, server);
         let outer = refreshed_frame_rect(state.outer, old_ext, new_ext);
+        let windowed_old = chrome_extents(false, old, server);
+        let windowed_new = chrome_extents(false, new, server);
         let Some(state) = self.clients.get_mut(&client) else {
             return Ok(());
         };
         state.decoration = new;
         state.set_outer(outer);
+        // Saved windowed rects (what leaving fullscreen or maximize returns to) were framed under
+        // the old chrome. Move them as a windowed change would, so the client area they restore to
+        // is unchanged. `set_outer` already follows `floating_restore` while floating, and a
+        // Fullscreen resume holds the output rect, so neither is adjusted here.
+        if state.placement.mode != PlacementMode::Floating {
+            state.placement.floating_restore =
+                refreshed_saved_rect(state.placement.floating_restore, windowed_old, windowed_new);
+        }
+        if let Some(resume) = state
+            .placement
+            .resume
+            .as_mut()
+            .filter(|resume| resume.mode != PlacementMode::Fullscreen)
+        {
+            resume.rect = refreshed_saved_rect(resume.rect, windowed_old, windowed_new);
+        }
         if let Some(resources) = self.registry.lookup_by_client(client) {
             for xid in resources.children() {
                 if input_child_mapped(

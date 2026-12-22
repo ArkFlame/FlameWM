@@ -273,6 +273,29 @@ fn windowed_decoration_refresh_moves_top_edge_by_the_titlebar() {
     assert_eq!(client_to_server, Rect::new(100, 169, 800, 631));
 }
 
+/// Regression (#164): a saved windowed rect, the target of leaving fullscreen, moves as a windowed
+/// change would, so its restored client area (top edge + titlebar) is the same as before the change.
+#[test]
+fn saved_restore_rect_keeps_its_client_area_across_a_hint_change() {
+    use super::window_state::{chrome_extents, refreshed_saved_rect};
+    let server = FrameExtents::new(31, 1);
+    let saved = RootRect::new(100, 200, 800, 600);
+    let before = chrome_extents(false, Decoration::Server, server);
+    let after = chrome_extents(false, Decoration::ClientSide, server);
+    let restored = refreshed_saved_rect(saved, before, after);
+    assert_eq!(restored, RootRect::new(100, 231, 800, 569));
+    assert_eq!(
+        saved.y + before.titlebar_h,
+        restored.y + after.titlebar_h,
+        "the client top edge is unchanged"
+    );
+    assert_eq!(
+        refreshed_saved_rect(restored, after, before),
+        saved,
+        "a second change back restores the original rect"
+    );
+}
+
 /// The `ConfigureFrameRoot` arm commits the border/geometry, then publishes
 /// the effective extents through the single owner, `set_frame_extents`.
 #[test]
