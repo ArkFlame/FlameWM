@@ -505,6 +505,7 @@ impl ExplorerApp {
                 // The record sits in the Trash that holds the item (`<base>/files/<name>`): the home
                 // Trash or a per-mount one.
                 if let Some(path) = selected
+                    && path.parent().is_some_and(|files| self.is_trash_files(files))
                     && let Some(base) = path.parent().and_then(Path::parent).map(Path::to_path_buf)
                     && self
                         .tx

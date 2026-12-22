@@ -21,6 +21,8 @@ pub struct TrashEntry {
     pub original: PathBuf,
     /// Raw `DeletionDate=` value (local time, `YYYY-MM-DDThh:mm:ss`).
     pub deleted: String,
+    /// Mount top of a per-mount record: `original` lies under it, and restore must not leave it.
+    pub top: Option<PathBuf>,
 }
 
 impl TrashEntry {
@@ -80,6 +82,17 @@ pub fn parse_trashinfo(text: &str) -> Option<(PathBuf, String)> {
 /// The `info` and `files` directories of a trash base. A symlinked or non-directory one is refused:
 /// `read_dir` and the later removals would otherwise follow the link (the shared trash code refuses these too).
 fn trash_dirs(base: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    // A per-mount base and the shared `.Trash` above it must be real folders: a symlink there would move
+    // every later read, restore and removal to its target. The home base may legitimately be a link.
+    if mount_top(base).is_some() {
+        refuse_symlink(base)?;
+        if let Some(shared) = base
+            .parent()
+            .filter(|shared| shared.file_name().is_some_and(|name| name == ".Trash"))
+        {
+            refuse_symlink(shared)?;
+        }
+    }
     let info_dir = base.join("info");
     let files_dir = base.join("files");
     for dir in [&info_dir, &files_dir] {
@@ -111,8 +124,19 @@ fn mount_top(base: &Path) -> Option<&Path> {
     }
 }
 
-/// Reads one `.trashinfo` file into an entry, or `None` when it is not a restorable record. A relative
-/// `Path=` (per-mount trash, spec 1.0) is resolved against the mount top directory.
+fn refuse_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Trash path is a symbolic link",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Reads one `.trashinfo` file into an entry, or `None` when it is not a restorable record. A per-mount
+/// `Path=` (spec 1.0) is relative to the mount top, which is joined on; an absolute one would point off the
+/// volume and is refused. A home record must be absolute, as the spec requires.
 fn read_entry(files_dir: &Path, top: Option<&Path>, info: PathBuf) -> Option<TrashEntry> {
     if info.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
         return None;
@@ -136,15 +160,17 @@ fn read_entry(files_dir: &Path, top: Option<&Path>, info: PathBuf) -> Option<Tra
     }
     let text = fs::read_to_string(&info).ok()?;
     let (original, deleted) = parse_trashinfo(&text)?;
-    let original = match top {
-        Some(top) if original.is_relative() => top.join(original),
-        _ => original,
+    let original = match (top, original.is_absolute()) {
+        (Some(top), false) => top.join(original),
+        (Some(_), true) | (None, false) => return None,
+        (None, true) => original,
     };
     Some(TrashEntry {
         stored,
         info,
         original,
         deleted,
+        top: top.map(Path::to_path_buf),
     })
 }
 
@@ -194,12 +220,21 @@ pub fn entry_for_stored(base: &Path, stored: &Path) -> io::Result<Option<TrashEn
 }
 
 /// Trash base of the filesystem mounted at `top` for uid `uid`, when that base already holds a `files`
-/// folder (so a sidebar row is shown only for a trash that exists).
+/// folder (so a sidebar row is shown only for a trash that exists). A symlinked base is never shown.
 #[must_use]
 pub fn mount_trash_base(top: &Path, uid: u32) -> Option<PathBuf> {
     let base = flamewm_desktop_core::trash::top_directory_base(top, uid);
+    if fs::symlink_metadata(&base).ok()?.file_type().is_symlink() {
+        return None;
+    }
     let meta = fs::symlink_metadata(base.join("files")).ok()?;
     (meta.is_dir() && !meta.file_type().is_symlink()).then_some(base)
+}
+
+/// Refuses a trash base whose `info` or `files` folder, or (per-mount) the base itself, is unsafe to act on.
+/// A missing folder is not an error: it is an empty Trash.
+pub fn check_base(base: &Path) -> io::Result<()> {
+    trash_dirs(base).map(|_| ())
 }
 
 /// Real uid of this process, read from `/proc/self/status`.
@@ -247,6 +282,34 @@ pub fn unique_destination(original: &Path) -> PathBuf {
     named(&format!(" (restored {})", std::process::id()))
 }
 
+/// A per-mount restore stays on its volume: a symbolic link among the existing folders between `top` and
+/// the destination would steer the restore (and the `create_dir_all` that follows) to another place.
+fn refuse_symlinked_parents(top: &Path, original: &Path) -> io::Result<()> {
+    let Ok(relative) = original.strip_prefix(top) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Trash record leaves its mount",
+        ));
+    };
+    let mut current = top.to_path_buf();
+    for part in relative.parent().unwrap_or(Path::new("")).components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Trash record passes through a symbolic link",
+                ));
+            }
+            Ok(_) => {}
+            // The folders below a missing one are created as real folders.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Restores one entry to its original location (never overwriting) and removes its info file.
 /// Returns the final destination. Cross-device restores fail with an error and leave the trash intact.
 pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
@@ -266,6 +329,15 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
             io::ErrorKind::InvalidInput,
             "Trash record has an unsafe original path",
         ));
+    }
+    if let Some(top) = &entry.top {
+        if !entry.original.starts_with(top) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Trash record leaves its mount",
+            ));
+        }
+        refuse_symlinked_parents(top, &entry.original)?;
     }
     if let Some(parent) = entry.original.parent() {
         fs::create_dir_all(parent)?;
@@ -371,6 +443,7 @@ mod tests {
             info: PathBuf::from(format!("/t/info/{name}.trashinfo")),
             original: PathBuf::from(format!("/home/u/{name}")),
             deleted: deleted.to_owned(),
+            top: None,
         };
         // Listed oldest-first, as a directory might return them.
         let entries = vec![
@@ -418,6 +491,55 @@ mod tests {
     }
 
     #[test]
+    fn per_mount_record_cannot_leave_its_volume() {
+        let root = std::env::temp_dir().join(format!("flamewm-trash-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let top = root.join("usb");
+        let outside = root.join("outside");
+        let base = top.join(".Trash-1000");
+        fs::create_dir_all(base.join("files")).unwrap();
+        fs::create_dir_all(base.join("info")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(base.join("files/a.txt"), b"x").unwrap();
+        fs::write(base.join("files/b.txt"), b"y").unwrap();
+        // An absolute record is refused at listing time; a relative one through a symlinked folder is refused at restore.
+        fs::write(
+            base.join("info/a.txt.trashinfo"),
+            format!("[Trash Info]\nPath={}\n", outside.join("a.txt").display()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, top.join("Docs")).unwrap();
+        fs::write(
+            base.join("info/b.txt.trashinfo"),
+            "[Trash Info]\nPath=Docs/b.txt\n",
+        )
+        .unwrap();
+
+        let listed = list(&base).unwrap();
+        assert_eq!(listed.len(), 1, "absolute per-mount record is not listed");
+        assert_eq!(listed[0].original, top.join("Docs/b.txt"));
+        let err = restore(&listed[0]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(base.join("files/b.txt").exists());
+        assert!(!outside.join("b.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlinked_per_mount_base_is_refused() {
+        let root = std::env::temp_dir().join(format!("flamewm-trash-linkbase-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let top = root.join("usb");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&top).unwrap();
+        fs::create_dir_all(elsewhere.join("files")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, top.join(".Trash-1000")).unwrap();
+        assert_eq!(mount_trash_base(&top, 1000), None);
+        assert!(check_base(&top.join(".Trash-1000")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn mount_trash_base_needs_an_existing_files_folder() {
         let root = std::env::temp_dir().join(format!("flamewm-trash-base-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -438,6 +560,7 @@ mod tests {
             info: base.join("info").join("x.trashinfo"),
             original: base.join("origin").join("..").join("escape").join("x.txt"),
             deleted: String::new(),
+            top: None,
         };
         let err = restore(&entry).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -538,6 +661,7 @@ mod tests {
             info: PathBuf::from("/nonexistent/info/a.trashinfo"),
             original: PathBuf::from("relative/a"),
             deleted: String::new(),
+            top: None,
         };
         assert_eq!(
             restore(&entry).unwrap_err().kind(),

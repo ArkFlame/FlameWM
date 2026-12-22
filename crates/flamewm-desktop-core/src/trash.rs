@@ -117,9 +117,17 @@ impl Trash {
     }
 
     pub fn empty(location: &TrashLocation) -> FlameResult<usize> {
+        Self::empty_base(&location.base)
+    }
+
+    /// Removes every stored item and every `.trashinfo` of the trash base `base` (the folder holding
+    /// `files/` and `info/`), including orphans and unreadable records that a listing cannot show.
+    pub fn empty_base(base: &Path) -> FlameResult<usize> {
+        let files_dir = base.join("files");
+        let info_dir = base.join("info");
         // `read_dir` follows a symlinked `files`/`info`, and the loops below would then delete the
         // link target's contents. Refuse, as `ensure_private_dir` does for every other operation.
-        for dir in [location.files_dir(), location.info_dir()] {
+        for dir in [&files_dir, &info_dir] {
             match fs::symlink_metadata(&dir) {
                 Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                     return Err(FlameError::new(
@@ -136,7 +144,7 @@ impl Trash {
         // An unreadable `files/` must stop here: the info records below are the only way to list or
         // restore what it holds, so deleting them first would orphan every stored file. Only a
         // missing directory means an empty Trash.
-        let files = match fs::read_dir(location.files_dir()) {
+        let files = match fs::read_dir(&files_dir) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error("read Trash files", error)),
@@ -157,7 +165,7 @@ impl Trash {
                 removed = removed.saturating_add(1);
             }
         }
-        if let Ok(entries) = fs::read_dir(location.info_dir()) {
+        if let Ok(entries) = fs::read_dir(&info_dir) {
             for entry in entries {
                 let path = entry
                     .map_err(|error| io_error("read Trash info", error))?
@@ -205,10 +213,22 @@ fn filesystem_top(path: &Path, device: u64) -> FlameResult<PathBuf> {
 #[must_use]
 pub fn top_directory_base(top: &Path, uid: u32) -> PathBuf {
     let shared = top.join(".Trash");
-    if is_valid_shared_trash(&shared) {
-        shared.join(uid.to_string())
+    let own = shared.join(uid.to_string());
+    if is_valid_shared_trash(&shared) && owned_or_absent_dir(&own, uid) {
+        own
     } else {
         top.join(format!(".Trash-{uid}"))
+    }
+}
+
+/// True when `path` is a real folder owned by `uid`, or does not exist yet. A sticky shared `.Trash` lets
+/// any user create `<uid>` folders in it, so one owned by someone else is never used as our Trash.
+fn owned_or_absent_dir(path: &Path, uid: u32) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == uid
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
