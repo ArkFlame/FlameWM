@@ -2,6 +2,29 @@ use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use flamewm_api::workspace::MAX_WORKSPACES;
 
+/// EWMH `_NET_WM_DESKTOP` value that names every desktop: the window is sticky.
+pub(super) const NET_WM_DESKTOP_ALL: u32 = 0xFFFF_FFFF;
+
+/// The `_NET_WM_DESKTOP` value published for a client: all desktops when sticky, else its index.
+fn net_wm_desktop_value(sticky: bool, workspace: usize) -> u32 {
+    if sticky {
+        NET_WM_DESKTOP_ALL
+    } else {
+        workspace as u32
+    }
+}
+
+#[cfg(test)]
+mod sticky_tests {
+    use super::*;
+
+    #[test]
+    fn sticky_client_publishes_all_desktops() {
+        assert_eq!(net_wm_desktop_value(true, 2), NET_WM_DESKTOP_ALL);
+        assert_eq!(net_wm_desktop_value(false, 2), 2);
+    }
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn switch_workspace(&mut self, target: usize) -> Result<(), ReplyError> {
         if target >= self.workspace_count || target == self.current_workspace {
@@ -382,11 +405,30 @@ impl<C: Connection> Wm<'_, C> {
         client: Window,
         workspace: usize,
     ) -> Result<(), ReplyError> {
+        let sticky = self.clients.get(&client).is_some_and(|state| state.sticky);
         self.set_property32(
             client,
             self.atoms.net_wm_desktop,
             AtomEnum::CARDINAL,
-            &[workspace as u32],
+            &[net_wm_desktop_value(sticky, workspace)],
         )
+    }
+
+    /// Sets the sticky flag, the WM's copy of `_NET_WM_STATE_STICKY`: a sticky client stays visible
+    /// on every desktop and publishes `_NET_WM_DESKTOP` as all desktops. Only a real change writes.
+    pub(super) fn set_sticky(&mut self, client: Window, sticky: bool) -> Result<(), ReplyError> {
+        let Some(state) = self.clients.get_mut(&client) else {
+            return Ok(());
+        };
+        if state.sticky == sticky {
+            return Ok(());
+        }
+        state.sticky = sticky;
+        let workspace = state.workspace;
+        self.set_client_workspace(client, workspace)?;
+        self.sync_client_visibility(client)?;
+        self.publish_window_state(client)?;
+        self.mark_windows();
+        Ok(())
     }
 }

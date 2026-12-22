@@ -1362,7 +1362,14 @@ impl<C: Connection> Wm<'_, C> {
             }
         } else if event.type_ == self.atoms.net_wm_desktop {
             if self.clients.contains_key(&event.window) {
-                self.move_to_workspace(event.window, data[0] as usize)?;
+                // EWMH: 0xFFFF_FFFF asks for every desktop. A real index places the window on that
+                // desktop alone, so it leaves sticky; an index past the count changes nothing.
+                if data[0] == super::workspace::NET_WM_DESKTOP_ALL {
+                    self.set_sticky(event.window, true)?;
+                } else if (data[0] as usize) < self.workspace_count {
+                    self.set_sticky(event.window, false)?;
+                    self.move_to_workspace(event.window, data[0] as usize)?;
+                }
             }
         } else if event.type_ == self.atoms.net_active_window {
             let recent_input = self.focus_guard.recent_input(std::time::Instant::now());
@@ -1463,6 +1470,7 @@ impl<C: Connection> Wm<'_, C> {
             maximize_vert: self.atoms.net_wm_state_maximized_vert,
             fullscreen: self.atoms.net_wm_state_fullscreen,
             hidden: self.atoms.net_wm_state_hidden,
+            sticky: self.atoms.net_wm_state_sticky,
             above: self.atoms.net_wm_state_above,
             below: self.atoms.net_wm_state_below,
         };
@@ -1510,6 +1518,10 @@ impl<C: Connection> Wm<'_, C> {
                         self.restore_minimized(client)?;
                     }
                 }
+                StateStep::Sticky => {
+                    let currently = self.clients.get(&client).is_some_and(|state| state.sticky);
+                    self.set_sticky(client, net_wm_state_enable(action, currently))?;
+                }
                 StateStep::Layer { above } => {
                     let target = if above {
                         super::stack_layer::StackLayer::Above
@@ -1551,6 +1563,7 @@ struct StateAtoms {
     maximize_vert: Atom,
     fullscreen: Atom,
     hidden: Atom,
+    sticky: Atom,
     above: Atom,
     below: Atom,
 }
@@ -1562,6 +1575,7 @@ enum StateStep {
     Maximize,
     Fullscreen,
     Hidden,
+    Sticky,
     Layer { above: bool },
 }
 
@@ -1582,6 +1596,9 @@ fn plan_net_wm_state(atoms: [Atom; 2], known: &StateAtoms) -> Vec<StateStep> {
     }
     if has(known.hidden) {
         steps.push(StateStep::Hidden);
+    }
+    if has(known.sticky) {
+        steps.push(StateStep::Sticky);
     }
     if has(known.above) || has(known.below) {
         steps.push(StateStep::Layer {
@@ -1762,9 +1779,15 @@ mod net_wm_state_tests {
         maximize_vert: 103,
         fullscreen: 104,
         hidden: 105,
+        sticky: 108,
         above: 106,
         below: 107,
     };
+
+    #[test]
+    fn sticky_is_its_own_step() {
+        assert_eq!(plan_net_wm_state([108, 0], &KNOWN), vec![StateStep::Sticky]);
+    }
 
     #[test]
     fn fullscreen_plus_above_yields_both_steps() {

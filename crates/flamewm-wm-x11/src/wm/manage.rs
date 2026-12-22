@@ -345,6 +345,14 @@ impl<C: Connection> Wm<'_, C> {
             .contains(&self.atoms.net_wm_state_fullscreen))
     }
 
+    /// True when the client's `_NET_WM_STATE` property already asks for sticky (every desktop).
+    /// Read through the same once-per-client cache as `initial_state_fullscreen`.
+    pub(super) fn initial_state_sticky(&self, window: Window) -> Result<bool, ReplyError> {
+        Ok(self
+            .cached_net_wm_state(window)?
+            .contains(&self.atoms.net_wm_state_sticky))
+    }
+
     pub(super) fn read_strut(&self, window: Window) -> Result<[u32; 12], ReplyError> {
         // Both requests are sent before either reply is read: the legacy property is
         // only consulted when the partial one reserves nothing, but waiting for the
@@ -789,6 +797,7 @@ impl<C: Connection> Wm<'_, C> {
 
         // Insert FrameResources + ManagedClient.
         let _ = self.registry.register(resources);
+        let sticky = self.initial_state_sticky(window)?;
         let title_width = flamewm_render_x11::external_text_measure(&title, 12.0)
             .0
             .round() as i32;
@@ -810,7 +819,7 @@ impl<C: Connection> Wm<'_, C> {
             wm_class: wm_class.into(),
             transient_for,
             minimized: false,
-            sticky: false,
+            sticky,
             // ReparentWindow emits UnmapNotify only for a window that was mapped; an unmapped
             // MapRequest adoption must not leave a stale count to swallow the first real unmap.
             ignore_unmap: u8::from(was_mapped),

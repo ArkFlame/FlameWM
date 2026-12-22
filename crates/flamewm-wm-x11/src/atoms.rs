@@ -34,6 +34,7 @@ pub struct Atoms {
     pub net_wm_desktop: Atom,
     pub net_wm_state: Atom,
     pub net_wm_state_hidden: Atom,
+    pub net_wm_state_sticky: Atom,
     pub net_wm_state_maximized_vert: Atom,
     pub net_wm_state_maximized_horz: Atom,
     pub net_wm_state_fullscreen: Atom,
@@ -95,7 +96,7 @@ pub struct Atoms {
 impl Atoms {
     pub fn new<C: Connection>(conn: &C) -> Result<Self, AnyError> {
         // Send every InternAtom before reading any reply: one round trip for all names.
-        let names: [&str; 67] = [
+        let names: [&str; 68] = [
             "UTF8_STRING",
             "WM_PROTOCOLS",
             "WM_DELETE_WINDOW",
@@ -117,6 +118,7 @@ impl Atoms {
             "_NET_WM_DESKTOP",
             "_NET_WM_STATE",
             "_NET_WM_STATE_HIDDEN",
+            "_NET_WM_STATE_STICKY",
             "_NET_WM_STATE_MAXIMIZED_VERT",
             "_NET_WM_STATE_MAXIMIZED_HORZ",
             "_NET_WM_STATE_FULLSCREEN",
@@ -194,6 +196,7 @@ impl Atoms {
             net_wm_desktop,
             net_wm_state,
             net_wm_state_hidden,
+            net_wm_state_sticky,
             net_wm_state_maximized_vert,
             net_wm_state_maximized_horz,
             net_wm_state_fullscreen,
@@ -240,7 +243,7 @@ impl Atoms {
             net_request_frame_extents,
             net_wm_user_time,
             net_startup_id,
-        ]: [Atom; 67] = replies.try_into().map_err(|_| "atom count mismatch")?;
+        ]: [Atom; 68] = replies.try_into().map_err(|_| "atom count mismatch")?;
         Ok(Self {
             utf8_string,
             wm_protocols,
@@ -263,6 +266,7 @@ impl Atoms {
             net_wm_desktop,
             net_wm_state,
             net_wm_state_hidden,
+            net_wm_state_sticky,
             net_wm_state_maximized_vert,
             net_wm_state_maximized_horz,
             net_wm_state_fullscreen,
@@ -330,6 +334,7 @@ impl Atoms {
             self.net_wm_desktop,
             self.net_wm_state,
             self.net_wm_state_hidden,
+            self.net_wm_state_sticky,
             self.net_wm_state_maximized_vert,
             self.net_wm_state_maximized_horz,
             self.net_wm_state_fullscreen,

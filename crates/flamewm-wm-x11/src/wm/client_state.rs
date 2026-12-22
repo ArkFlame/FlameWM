@@ -47,6 +47,9 @@ impl<C: Connection> Wm<'_, C> {
         if state.is_fullscreen() {
             values.push(self.atoms.net_wm_state_fullscreen);
         }
+        if state.sticky {
+            values.push(self.atoms.net_wm_state_sticky);
+        }
         // The WM-owned stacking layer is part of the published state; a rewrite must not drop it.
         match self.stack_layers.get(&client) {
             Some(stack_layer::StackLayer::Above) => values.push(self.atoms.net_wm_state_above),
