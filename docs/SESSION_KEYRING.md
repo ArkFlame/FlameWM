@@ -25,8 +25,10 @@ launch and reports how to select the existing backend. A running KWallet cannot
 establish which key encrypted a particular profile. Set
 `FLAMEWM_BRAVE_PASSWORD_STORE=kwallet5` or `kwallet6` in the session environment
 only if that is the profile's existing backend, or use the browser's original
-`--password-store` flag in its desktop entry. A generic `kwallet` flag also
-requires a known generation. A wallet can become unavailable after the check,
+`--password-store` flag in its desktop entry. Generic, malformed, or repeated
+password-store flags leave the generation ambiguous. The guard refuses the
+launch until the entry specifies a single `kwallet5` or `kwallet6` flag.
+A wallet can become unavailable after the check,
 and the browser may be denied access during startup. The browser controls its
 own fallback behavior.
 
