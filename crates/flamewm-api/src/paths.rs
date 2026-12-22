@@ -368,10 +368,7 @@ mod tests {
         );
         assert_eq!(
             settings_from(&all[2..]),
-            (
-                PathBuf::from("/cfg/flamewm/settings.toml"),
-                "xdg-default"
-            )
+            (PathBuf::from("/cfg/flamewm/settings.toml"), "xdg-default")
         );
     }
 

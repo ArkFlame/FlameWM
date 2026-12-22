@@ -369,4 +369,3 @@ impl Service {
         self.power_sysfs.borrow().next_poll_in(Instant::now())
     }
 }
-
