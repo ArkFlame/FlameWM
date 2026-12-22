@@ -380,6 +380,30 @@ fn edge_resize_moves_the_shared_seam_and_refuses_a_collapsed_tile() {
     );
 }
 
+/// A work-area change refits snapped tiles, and the next edge resize must cut the refitted tiles,
+/// not the ones cached before the change.
+#[test]
+fn edge_resize_after_a_work_area_change_uses_the_new_tiles() {
+    use flamewm_window_core::keyboard_tile::Direction;
+    let floating = Rect::new(120, 130, 640, 420);
+    let bigger = Rect::new(0, 0, 1200, 800);
+    let mut model = WindowModel::new(2);
+    model.configure(false, 0);
+    model.add(1, floating, 0);
+    model.add(2, floating, 0);
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating);
+    model.snap_to(2, SnapTarget::RightHalf, WORK, floating);
+    model.refit_output(1, bigger);
+    model.refit_output(2, bigger);
+    assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 600, 800));
+    assert_eq!(
+        model.resize_snapped_edge(1, Direction::Right, 100, bigger),
+        Some(2)
+    );
+    assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 700, 800));
+    assert_eq!(model.get(2).unwrap().frame(), Rect::new(700, 0, 500, 800));
+}
+
 #[test]
 fn edge_resize_never_moves_a_tile_on_another_output() {
     use flamewm_window_core::keyboard_tile::Direction;

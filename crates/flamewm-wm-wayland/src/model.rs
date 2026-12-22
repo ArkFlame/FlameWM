@@ -1379,6 +1379,9 @@ impl WindowModel {
                 );
             }
             Mode::Snapped(target) => {
+                // `snap_frame` is the seam source for `resize_snapped_edge`: it must follow the
+                // new work area too, or the next edge resize rebuilds the old tile.
+                window.snap_frame = snapped_frame(target, work, window.restore);
                 window.rect = snapped_client(target, work, window.restore, titlebars, margin);
             }
             Mode::Normal => {}
