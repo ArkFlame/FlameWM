@@ -15,10 +15,14 @@ usage: flamewm-doctor [-h]
 
 Read-only. Prints OK / WARN / FAIL per check with the fix for each one.
 
+Paths follow the layout this doctor runs from: <prefix>/bin, <prefix>/libexec/flamewm
+and <prefix>/share for an install.sh --prefix tree, /usr/bin, /usr/libexec/flamewm and
+/usr/share for a package install.
+
 Environment overrides (for checking an unpacked tree):
-  FLAMEWM_BIN_DIR       default /usr/bin
-  FLAMEWM_LIBEXEC_DIR   default /usr/libexec/flamewm
-  FLAMEWM_SHARE_DIR     default /usr/share
+  FLAMEWM_BIN_DIR       default <prefix>/bin or /usr/bin
+  FLAMEWM_LIBEXEC_DIR   default <prefix>/libexec/flamewm or /usr/libexec/flamewm
+  FLAMEWM_SHARE_DIR     default <prefix>/share or /usr/share
   FLAMEWM_ETC_DIR       default /etc
 EOF
 }
@@ -29,9 +33,24 @@ case "${1:-}" in
     *) printf 'flamewm-doctor: unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
 esac
 
-BIN_DIR="${FLAMEWM_BIN_DIR:-/usr/bin}"
-LIBEXEC_DIR="${FLAMEWM_LIBEXEC_DIR:-/usr/libexec/flamewm}"
-SHARE_DIR="${FLAMEWM_SHARE_DIR:-/usr/share}"
+# install.sh puts this doctor at <prefix>/bin/flamewm-doctor beside <prefix>/libexec/flamewm and
+# <prefix>/share, so a prefix install is checked where it lives. A package install resolves to /usr.
+# A checkout (scripts/) matches neither layout and keeps the /usr defaults.
+self_path="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+self_bin="$(dirname "$self_path")"
+self_prefix="$(dirname "$self_bin")"
+if [ -d "$self_prefix/libexec/flamewm" ] || [ -d "$self_prefix/share/flamewm" ]; then
+    layout_bin="$self_bin"
+    layout_libexec="$self_prefix/libexec/flamewm"
+    layout_share="$self_prefix/share"
+else
+    layout_bin=/usr/bin
+    layout_libexec=/usr/libexec/flamewm
+    layout_share=/usr/share
+fi
+BIN_DIR="${FLAMEWM_BIN_DIR:-$layout_bin}"
+LIBEXEC_DIR="${FLAMEWM_LIBEXEC_DIR:-$layout_libexec}"
+SHARE_DIR="${FLAMEWM_SHARE_DIR:-$layout_share}"
 ETC_DIR="${FLAMEWM_ETC_DIR:-/etc}"
 
 OK_N=0
@@ -44,6 +63,15 @@ warn() { WARN_N=$((WARN_N + 1)); printf 'WARN  %s\n' "$*"; }
 fail() { FAIL_N=$((FAIL_N + 1)); printf 'FAIL  %s\n' "$*"; }
 fix() { printf '      fix: %s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
+
+# The repair for a missing FlameWM file: the package on a /usr layout, else the installer for that prefix.
+reinstall_hint() {
+    if [ "$BIN_DIR" = /usr/bin ]; then
+        printf '%s' 'sudo apt install --reinstall flamewm'
+    else
+        printf '%s' "re-run the installer for the same prefix: curl -fsSL https://raw.githubusercontent.com/ArkFlame/FlameWM/main/install.sh | sh -s -- --prefix $(dirname "$BIN_DIR")"
+    fi
+}
 
 # Collects one apt package, once, for the final install line.
 add_pkg() {
@@ -147,7 +175,7 @@ else
         path="$BIN_DIR/$name"
         if [ ! -x "$path" ]; then
             fail "$path is missing or not executable"
-            fix "sudo apt install --reinstall flamewm"
+            fix "$(reinstall_hint)"
             continue
         fi
         missing="$(ldd "$path" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]]*\)[[:space:]]*=> not found.*/\1/p')"
@@ -162,7 +190,7 @@ else
     done
     for alias in flamewm flamewm-desktop flamewm-shell flamewm-settings flamewm-explorer \
         flamewm-finder flamewm-terminal flamewm-task-manager flamefetch; do
-        [ -x "$BIN_DIR/$alias" ] || { fail "$BIN_DIR/$alias is missing (hard link to flamewm-apps)"; fix "sudo apt install --reinstall flamewm"; }
+        [ -x "$BIN_DIR/$alias" ] || { fail "$BIN_DIR/$alias is missing (hard link to flamewm-apps)"; fix "$(reinstall_hint)"; }
     done
 fi
 
@@ -171,7 +199,7 @@ section "Session files"
 for entry in "$SHARE_DIR/xsessions/flamewm.desktop" "$SHARE_DIR/wayland-sessions/flamewm-wayland.desktop"; do
     if [ ! -f "$entry" ]; then
         fail "$entry is missing"
-        fix "sudo apt install --reinstall flamewm"
+        fix "$(reinstall_hint)"
         continue
     fi
     ok "$entry present"
@@ -182,7 +210,7 @@ for entry in "$SHARE_DIR/xsessions/flamewm.desktop" "$SHARE_DIR/wayland-sessions
             ok "$key in $(basename "$entry") -> $target is executable"
         else
             fail "$key in $(basename "$entry") points at $target, which is missing or not executable"
-            fix "sudo apt install --reinstall flamewm"
+            fix "$(reinstall_hint)"
         fi
     done
 done
@@ -191,7 +219,7 @@ for helper in flamewm-session-wrapper flamewm-wayland-session flamewm-session-re
         ok "$LIBEXEC_DIR/$helper executable"
     else
         fail "$LIBEXEC_DIR/$helper is missing or not executable"
-        fix "sudo apt install --reinstall flamewm"
+        fix "$(reinstall_hint)"
     fi
 done
 for dm in lightdm sddm gdm3 lxdm slim; do
@@ -389,7 +417,7 @@ if [ -f "$SHARE_DIR/icons/FlameWM-Breeze-Dark/cursors/left_ptr" ] || [ -d "$SHAR
     ok "bundled cursor theme FlameWM-Breeze-Dark present"
 else
     warn "bundled cursor theme FlameWM-Breeze-Dark is missing; the default cursor falls back to the X core cursor"
-    fix "sudo apt install --reinstall flamewm  (or breeze-cursor-theme)"
+    fix "$(reinstall_hint)  (or breeze-cursor-theme from the distro)"
     add_pkg breeze-cursor-theme
 fi
 
@@ -458,7 +486,7 @@ pam_walk() {
 pam_service="$ETC_DIR/pam.d/flamewm-lock"
 if [ ! -f "$pam_service" ]; then
     fail "$pam_service is missing: the lock screen cannot authenticate"
-    fix "sudo apt install --reinstall flamewm"
+    fix "$(reinstall_hint)"
 else
     ok "$pam_service present"
     pam_before="$FAIL_N"

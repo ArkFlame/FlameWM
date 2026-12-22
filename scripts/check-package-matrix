@@ -2,7 +2,8 @@
 # Repeatable FlameWM dependency-matrix gate. Runs native APT in disposable
 # target-release containers; never changes host package lists, status or caches.
 # Usage: scripts/check-package-matrix [--deb PATH] [--only IMAGE ...] [--evidence DIR]
-# Default targets follow docs/DEPENDENCIES.md; EOL Ubuntu releases use old-releases.
+# Default targets follow docs/DEPENDENCIES.md; an Ubuntu series whose archive has moved to
+# old-releases is retried there after the normal archive has no Release file for it.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
@@ -33,32 +34,26 @@ done
 command -v docker >/dev/null || { echo 'MATRIX-ERROR: docker is required for isolated target APT' >&2; exit 2; }
 mkdir -p "$EVIDENCE"
 
-# Only 24.10 has moved to old-releases so far; 25.04/25.10 are still on the
-# normal archive. Recheck lifecycle before extending this list.
-is_eol() {
-    case "$1" in
-        ubuntu:24.10) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 fail=0
 for image in "${TARGETS[@]}"; do
     name="${image//:/_}"; name="${name//\//_}"
     log="$EVIDENCE/$name.log"
-    eol=0; is_eol "$image" && eol=1
-    printf 'MATRIX: %s (eol=%s) -> %s\n' "$image" "$eol" "$log"
-    docker run --rm -e "EOL=$eol" -v "$DEB:/tmp/flamewm.deb:ro" "$image" bash -c '
+    printf 'MATRIX: %s -> %s\n' "$image" "$log"
+    # No lifecycle table here: the normal archive is tried first. A series that has moved to
+    # old-releases.ubuntu.com answers "no Release file" there, and only then are the Ubuntu sources
+    # pointed at old-releases for one retry. Every other failure still fails the gate.
+    docker run --rm -v "$DEB:/tmp/flamewm.deb:ro" "$image" bash -c '
         set -e
-        if [[ "$EOL" == 1 && -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
-            sed -i "s|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g" \
-                /etc/apt/sources.list.d/ubuntu.sources
+        if ! apt-get update -qq; then
+            . /etc/os-release
+            [[ "$ID" == ubuntu ]] || exit 1
+            for src in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+                [[ -f "$src" ]] || continue
+                sed -i "s|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g" "$src"
+            done
+            echo "ARCHIVE=old-releases.ubuntu.com (normal archive has no Release file for $VERSION_CODENAME)"
+            apt-get update -qq
         fi
-        if [[ "$EOL" == 1 && -f /etc/apt/sources.list ]]; then
-            sed -i "s|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g" \
-                /etc/apt/sources.list
-        fi
-        apt-get update -qq
         . /etc/os-release
         printf "OS=%s ARCH=%s\n" "$PRETTY_NAME" "$(dpkg --print-architecture)"
         for p in polkitd policykit-1 pkexec; do
