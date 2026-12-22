@@ -4,7 +4,7 @@
 
 use super::scroll::is_scroll_container;
 use super::*;
-use flamewm_render_core::{ScrollDelta, ScrollState};
+use flamewm_render_core::{PointerEvents, ScrollDelta, ScrollState};
 
 /// Local raw-X-button mapping. Mirrors `PointerButton::from_raw_x` without
 /// importing feature logic; wheel buttons never act as press/release.
@@ -49,9 +49,11 @@ fn wheel_can_move(
         || (delta.1 != 0.0 && next.offset_y != current.offset_y)
 }
 
-/// Topmost node under the pointer whose overflow-y is user-scrollable
-/// (Auto/Scroll) and that can still move for `delta`. Walks the cached z-order
-/// in reverse like hit testing. A container that cannot move is skipped, so the
+/// The scroll container that takes a wheel tick at (x, y): the topmost node under the pointer
+/// that is an action node or a scroll container, then its ancestors, first one that can still
+/// move for `delta`. Plain nodes are transparent to the pointer, as in hit testing, so they never
+/// block a tick. An action node painted over a scroller (a menu over a page) does block it: the
+/// tick must not scroll the container it covers. A container that cannot move is skipped, so the
 /// tick chains to the next scroller up (usually the outer one).
 fn wheel_scroll_target(
     layout: &LayoutResult,
@@ -61,20 +63,33 @@ fn wheel_scroll_target(
     y: f32,
     delta: (f32, f32),
 ) -> Option<u32> {
-    layout.z_order.iter().rev().copied().find(|&index| {
-        layout
-            .boxes
-            .get(index as usize)
-            .is_some_and(|b| b.rect.contains(x, y))
+    let nodes = &document.compiled().nodes;
+    let top = layout.z_order.iter().rev().copied().find(|&index| {
+        let Some(node) = nodes.get(index as usize) else {
+            return false;
+        };
+        let takes_tick =
+            !node.action.is_empty() || is_scroll_container(document, index, interaction);
+        takes_tick
+            && node.style.pointer_events == PointerEvents::Auto
+            && layout
+                .boxes
+                .get(index as usize)
+                .is_some_and(|b| b.rect.contains(x, y))
             && document.is_effectively_visible(index)
-            && is_scroll_container(document, index, interaction)
-            && wheel_can_move(layout, document, index, delta)
-    })
+    })?;
+    // The node count bounds the walk, so a malformed parent cycle cannot loop forever.
+    std::iter::successors(Some(top), |&index| nodes.get(index as usize)?.parent)
+        .take(nodes.len())
+        .find(|&index| {
+            is_scroll_container(document, index, interaction)
+                && wheel_can_move(layout, document, index, delta)
+        })
 }
 
-/// Applies one wheel step to the topmost scrollable node under the pointer that
-/// can still move, clamped by that node's layout metrics. Returns the scrolled
-/// node index, or None when no scrollable node under the pointer can move.
+/// Applies one wheel step to the scroll container chosen by `wheel_scroll_target`,
+/// clamped by that node's layout metrics. Returns the scrolled node index, or None
+/// when no container reachable from the pointer's topmost target can move.
 pub(crate) fn apply_wheel_scroll(
     layout: &LayoutResult,
     document: &mut RuntimeDocument,
@@ -127,8 +142,8 @@ pub(crate) fn slider_value_from_pointer(
 mod tests {
     use super::*;
     use flamewm_render_core::{
-        CompiledDocument, CompiledNode, FlexDirection, Length, NodeKind, Overflow, ScrollState,
-        Style,
+        CompiledDocument, CompiledNode, FlexDirection, Length, NodeKind, Overflow, Position,
+        ScrollState, Style,
     };
 
     #[test]
@@ -356,6 +371,60 @@ mod tests {
         );
         assert_eq!(target, None);
         assert_eq!(doc.scroll_offset(0), ScrollState::default());
+        assert_eq!(doc.scroll_offset(1), ScrollState::default());
+    }
+
+    /// Column root (300x100, not scrolling) holds a 300x100 scroller with a 400 px spacer, then an
+    /// absolute 300x100 action node at the origin: a menu painted over the scroller.
+    fn menu_over_scroller_fixture() -> RuntimeDocument {
+        let root = Style {
+            width: Length::Px(300.0),
+            height: Length::Px(100.0),
+            flex_direction: FlexDirection::Column,
+            ..Style::default()
+        };
+        let scroller = Style {
+            width: Length::Px(300.0),
+            height: Length::Px(100.0),
+            overflow_y: Overflow::Auto,
+            ..Style::default()
+        };
+        let spacer = Style {
+            width: Length::Px(300.0),
+            height: Length::Px(400.0),
+            ..Style::default()
+        };
+        let menu = Style {
+            position: Position::Absolute,
+            width: Length::Px(300.0),
+            height: Length::Px(100.0),
+            ..Style::default()
+        };
+        let mut menu_node = wheel_node(Some(0), None, None, menu);
+        menu_node.action = std::borrow::Cow::Borrowed("menu.item");
+        wheel_document(vec![
+            wheel_node(None, Some(1), None, root),
+            wheel_node(Some(0), Some(2), Some(3), scroller),
+            wheel_node(Some(1), None, None, spacer),
+            menu_node,
+        ])
+    }
+
+    #[test]
+    fn wheel_over_action_node_above_a_scroller_does_not_scroll_the_covered_one() {
+        let mut doc = menu_over_scroller_fixture();
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        assert!(layout.metrics_for(1, ScrollState::default()).max_y > 0.0);
+
+        let target = apply_wheel_scroll(
+            &layout,
+            &mut doc,
+            InteractionState::default(),
+            10.0,
+            10.0,
+            (0.0, 24.0),
+        );
+        assert_eq!(target, None);
         assert_eq!(doc.scroll_offset(1), ScrollState::default());
     }
 
