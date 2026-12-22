@@ -7,7 +7,6 @@ mod keyboard_focus;
 mod startup_protocol;
 pub use startup_protocol::{StartupX11Event, StartupX11Observer};
 mod popup;
-mod reconcile;
 mod surface_runtime;
 pub use flamewm_ui_document::surface_style;
 #[cfg(any(test, feature = "test-support"))]
@@ -34,11 +33,8 @@ pub use flamewm_ui_document::{
     RuntimeImage, UiColor, UiDocument, UiDocumentAccess, UiDocumentView, UiProgress, UiTemplate,
     decode_document,
 };
-pub use input::{
-    SurfaceEvent, UiInputEvent, WHEEL_SCROLL_STEP, pointer_button_from_raw, wheel_scroll_delta,
-};
+pub use input::{SurfaceEvent, WHEEL_SCROLL_STEP, pointer_button_from_raw, wheel_scroll_delta};
 pub use popup::PopupState;
-pub use reconcile::{reconcile, update};
 pub use surface_runtime::{
     SlideConfig, SlideEdge, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
     SurfaceRuntime, UiBackendError,

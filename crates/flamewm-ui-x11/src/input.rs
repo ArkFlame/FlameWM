@@ -31,9 +31,3 @@ pub struct SurfaceEvent {
     pub surface: crate::SurfaceHandle,
     pub action: ActionEvent,
 }
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct UiInputEvent {
-    pub surface: crate::SurfaceHandle,
-    pub action: ActionEvent,
-}
