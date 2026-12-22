@@ -188,6 +188,17 @@ pub(super) fn scan_exits<T>(
     Ok(exits)
 }
 
+/// The exit a supervision pass acts on. A clean WM exit is a deliberate logout and wins over any
+/// dependent exit in the same pass, so that dependent is not restarted into a closing session.
+/// Other exits keep scan order; their statuses stay cached in `Child` for the next pass.
+pub(super) fn next_handled_exit(exits: &[(usize, ExitStatus)]) -> Option<(usize, ExitStatus)> {
+    exits
+        .iter()
+        .copied()
+        .find(|&(index, status)| clean_wm_exit(index, status))
+        .or_else(|| exits.first().copied())
+}
+
 pub(super) fn supervise(
     children: &mut Vec<Running>,
     parent: rustix::process::Pid,
@@ -202,7 +213,7 @@ pub(super) fn supervise(
                 .try_wait()
                 .map_err(|error| child_error(&children[index], "supervise", error))
         })?;
-        if let Some(&(index, status)) = exits.first() {
+        if let Some((index, status)) = next_handled_exit(&exits) {
             let exit = status_to_exit(status);
             session_diagnostics::log(
                 role_label(children[index].plan.role),

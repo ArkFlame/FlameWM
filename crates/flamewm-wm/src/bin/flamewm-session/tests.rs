@@ -351,6 +351,23 @@ fn scan_exits_reports_every_exited_child_before_blocking() {
 }
 
 #[test]
+fn clean_wm_exit_is_handled_before_a_dependent_exit_in_the_same_pass() {
+    let crash = ExitStatus::from_raw(1 << 8);
+    let clean = ExitStatus::from_raw(0);
+    // Scan order is descending index, so the shell and desktop are listed before the WM.
+    assert_eq!(
+        next_handled_exit(&[(2, crash), (1, crash), (0, clean)]),
+        Some((0, clean))
+    );
+    assert_eq!(
+        next_handled_exit(&[(2, crash), (0, crash)]),
+        Some((2, crash))
+    );
+    assert_eq!(next_handled_exit(&[(1, clean)]), Some((1, clean)));
+    assert_eq!(next_handled_exit(&[]), None);
+}
+
+#[test]
 fn allocator_tuning_fills_only_unset_keys() {
     let all = allocator_tuning_defaults(|_| false);
     assert_eq!(
