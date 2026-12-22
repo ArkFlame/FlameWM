@@ -156,8 +156,8 @@ pub(super) fn convert_media(source: &Path, format: &str) -> Result<PathBuf, Stri
     result
 }
 
-/// Upper bound on the one-time ffmpeg encoder query. Callers may be on the UI
-/// thread, so a hung ffmpeg must not block menu construction indefinitely.
+/// Upper bound on the background ffmpeg encoder query. A hung ffmpeg only occupies
+/// the probe worker; menu construction never waits for it (see [`ffmpeg_encoders`]).
 const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Run `read_to_end` through a hard cap so a talkative or malformed probe
@@ -189,42 +189,70 @@ const FFMPEG_READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Encoder names ffmpeg reports. A successful probe is reused while `PATH` is unchanged; a failed
 /// or timed-out probe is retried after `MISSING_PROGRAM_TTL`, so a transient hang does not hide
-/// every audio and video offer until restart.
-static FFMPEG_ENCODERS: std::sync::Mutex<Option<CachedProbe<std::sync::Arc<EncoderSet>>>> =
-    std::sync::Mutex::new(None);
+/// every audio and video offer until restart. The mutex is only held for cache bookkeeping, never
+/// across the probe process.
+static FFMPEG_ENCODERS: std::sync::Mutex<EncoderProbe> = std::sync::Mutex::new(EncoderProbe {
+    cached: None,
+    in_flight: false,
+});
+
+struct EncoderProbe {
+    cached: Option<CachedProbe<std::sync::Arc<EncoderSet>>>,
+    /// True while the single background probe worker runs; prevents a thread per menu build.
+    in_flight: bool,
+}
 
 /// Extra time a timed-out probe stays cached.
 const FFMPEG_HUNG_HOLD_OFF: Duration = Duration::from_secs(60);
 
 type EncoderSet = std::collections::HashSet<String>;
 
-/// `None` when ffmpeg cannot be queried right now.
-pub(super) fn ffmpeg_encoders() -> Option<std::sync::Arc<EncoderSet>> {
+/// Non-blocking answer to "which encoders does ffmpeg have?".
+pub(super) enum EncoderAnswer {
+    /// The probe has finished: the encoders, or `None` when ffmpeg is missing, cannot run or timed out.
+    Known(Option<std::sync::Arc<EncoderSet>>),
+    /// The background probe has not finished yet. Callers offer the conversion optimistically; the
+    /// conversion itself reports a missing encoder if ffmpeg lacks it.
+    Pending,
+}
+
+/// Answers from the cache, or starts the one background probe and reports `Pending`. Menu
+/// construction runs on the UI thread, so the process spawn and its polling never happen here.
+pub(super) fn ffmpeg_encoders() -> EncoderAnswer {
     let path_env = std::env::var_os("PATH");
-    // Held across the bounded probe so concurrent callers share one round, as `find_tool` does.
-    let mut cache = FFMPEG_ENCODERS
+    let mut probe = FFMPEG_ENCODERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache
+    if let Some(cached) = probe
+        .cached
         .as_ref()
         .filter(|cached| probe_reusable(cached, path_env.as_deref(), Instant::now()))
     {
-        return cached.found.clone();
+        return EncoderAnswer::Known(cached.found.clone());
     }
-    let started = Instant::now();
-    let found = probe_ffmpeg_encoders().map(std::sync::Arc::new);
-    // A hung ffmpeg would stall every menu build again after the short miss window.
-    let hold_off = if found.is_none() && started.elapsed() >= FFMPEG_PROBE_TIMEOUT {
-        FFMPEG_HUNG_HOLD_OFF
-    } else {
-        Duration::ZERO
-    };
-    *cache = Some(CachedProbe {
-        path_env,
-        found: found.clone(),
-        probed_at: Instant::now() + hold_off,
-    });
-    found
+    if !probe.in_flight {
+        probe.in_flight = true;
+        thread::spawn(move || {
+            let started = Instant::now();
+            let found = probe_ffmpeg_encoders().map(std::sync::Arc::new);
+            // A hung ffmpeg would stall the worker again after the short miss window.
+            let hold_off = if found.is_none() && started.elapsed() >= FFMPEG_PROBE_TIMEOUT {
+                FFMPEG_HUNG_HOLD_OFF
+            } else {
+                Duration::ZERO
+            };
+            let mut probe = FFMPEG_ENCODERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            probe.cached = Some(CachedProbe {
+                path_env,
+                found,
+                probed_at: Instant::now() + hold_off,
+            });
+            probe.in_flight = false;
+        });
+    }
+    EncoderAnswer::Pending
 }
 
 /// One bounded `ffmpeg -encoders` run. `None` when ffmpeg is missing, cannot spawn, or times out.
@@ -275,8 +303,11 @@ fn probe_ffmpeg_encoders() -> Option<EncoderSet> {
 /// True when every encoder named by `arguments` (plus the output muxer
 /// `format` when it needs one) is present. `copy` names no encoder.
 pub(super) fn codecs_available(format: &str, arguments: &[&str]) -> bool {
-    let Some(encoders) = ffmpeg_encoders() else {
-        return false;
+    let encoders = match ffmpeg_encoders() {
+        EncoderAnswer::Known(Some(encoders)) => encoders,
+        EncoderAnswer::Known(None) => return false,
+        // Optimistic until the probe lands; a missing encoder then fails the conversion, not the menu.
+        EncoderAnswer::Pending => return true,
     };
     if !arguments
         .windows(2)
