@@ -561,48 +561,65 @@ pub fn set_preferred_family(family: &str) {
 const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Output of `fc-match -f <format> <pattern>` with a 3 s bound; `None` when fontconfig is missing, fails or times out.
-///
-/// The answer is awaited on a channel with the bound as its timeout, so the caller wakes the moment
-/// stdout closes instead of on the next poll tick. A reader thread drains stdout; the child is only
-/// waited on after its stdout has closed, so that `wait` is brief.
 fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("fc-match")
+    let mut command = Command::new("fc-match");
+    command
         .args(["-f", format])
         .arg(pattern)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // No stdout pipe means no way to read the answer: reap the child instead of leaving it
-    // running behind a dropped handle.
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
+        .stderr(Stdio::null());
+    run_bounded(&mut command, FC_MATCH_TIMEOUT)
+}
+
+/// Runs `command` and returns its stdout when it exits successfully within `timeout`; `None` otherwise.
+///
+/// The reader thread owns the child: it drains stdout to EOF, reaps the child, and only then sends
+/// `(stdout, status)`. The caller's `recv_timeout` therefore bounds the whole run, including the wait
+/// that follows EOF (a child may close stdout and still hang). The caller holds the font lock, so an
+/// unbounded wait here would freeze every text draw. On timeout the child is killed by pid through
+/// `kill(1)`: std has no signal API and the handle lives on the reader thread, so no libc binding is
+/// needed.
+fn run_bounded(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        let _ = sender.send(text);
+        let read = child
+            .stdout
+            .take()
+            .is_some_and(|mut stdout| stdout.read_to_string(&mut text).is_ok());
+        let status = child.wait();
+        let _ = sender.send((read.then_some(text), status.ok()));
     });
-    let answer = receiver.recv_timeout(FC_MATCH_TIMEOUT);
-    if answer.is_err() {
-        // Timed out, or the reader is gone: stop the child so no process is left behind.
-        let _ = child.kill();
-    }
-    match child.wait() {
-        Ok(status) if status.success() => answer.ok(),
+    match receiver.recv_timeout(timeout) {
+        Ok((Some(text), Some(status))) => status.success().then_some(text),
         Ok(_) => None,
         Err(_) => {
-            // Unknown child state: never leave the process behind.
-            let _ = child.kill();
+            // Timed out, or the reader died before reporting: stop the child. Its pid can be reused only
+            // if the reader reaped the child in the instant before this kill.
+            kill_pid(pid);
             None
         }
     }
+}
+
+/// Sends SIGKILL to `pid` through `kill(1)`; failures are ignored because the child may have exited.
+fn kill_pid(pid: u32) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
@@ -2228,6 +2245,44 @@ mod preferred_family_tests {
             None
         );
         assert_eq!(parse_fc_match("", "X"), None);
+    }
+
+    /// A child that closes stdout after its answer and then hangs must not hold the caller past the bound:
+    /// the font lock is held across the lookup, so an unbounded `wait` after EOF froze every text draw.
+    #[test]
+    fn a_child_that_closes_stdout_and_hangs_is_bounded_by_the_timeout() {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "echo answer; exec 1>&-; exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            super::run_bounded(&mut command, std::time::Duration::from_millis(300)),
+            None
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "lookup held the caller for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_child_that_exits_successfully_returns_its_stdout() {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf 'Family\\n/f.ttf\\n'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        assert_eq!(
+            super::run_bounded(&mut command, std::time::Duration::from_secs(5)).as_deref(),
+            Some("Family\n/f.ttf\n")
+        );
     }
 
     /// Repro for the terminal's missing glyphs: the bundled monospace face maps no braille, so a spinner frame
