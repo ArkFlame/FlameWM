@@ -88,7 +88,9 @@ impl WindowPort for WaylandDesktop {
     /// left the layout, gets the primary output's area, as the single-output path always did.
     fn work_area(&self, window: WindowRef) -> FlameResult<Rect> {
         let mirror = self.mirror.borrow();
-        let output = self.with_window(window, |snapshot| snapshot.output.clone()).ok();
+        let output = self
+            .with_window(window, |snapshot| snapshot.output.clone())
+            .ok();
         let area = output
             .as_ref()
             .and_then(|id| work_area_for_id(&mirror.work_areas, id))
