@@ -381,6 +381,26 @@ fn edge_resize_moves_the_shared_seam_and_refuses_a_collapsed_tile() {
 }
 
 #[test]
+fn edge_resize_never_moves_a_tile_on_another_output() {
+    use flamewm_window_core::keyboard_tile::Direction;
+    let floating = Rect::new(120, 130, 640, 420);
+    // Output B sits right of output A, so A's right-half seam at x=1000 meets B's left half.
+    let output_b = Rect::new(1000, 0, 1000, 700);
+    let mut model = WindowModel::new(2);
+    model.configure(false, 0);
+    model.add(1, floating, 0);
+    model.add(2, floating, 0);
+    model.snap_to(1, SnapTarget::RightHalf, WORK, floating);
+    model.snap_to(2, SnapTarget::LeftHalf, output_b, floating);
+    assert_eq!(
+        model.resize_snapped_edge(1, Direction::Right, 100, WORK),
+        None
+    );
+    assert_eq!(model.get(1).unwrap().frame(), Rect::new(500, 0, 500, 700));
+    assert_eq!(model.get(2).unwrap().frame(), Rect::new(1000, 0, 500, 700));
+}
+
+#[test]
 fn snapped_modes_commit_every_shared_edge_and_corner_target() {
     let placements = [
         (SnapTarget::LeftHalf, Rect::new(0, 0, 500, 700)),

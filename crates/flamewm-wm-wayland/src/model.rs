@@ -1164,7 +1164,7 @@ impl WindowModel {
         if !matches!(focused.mode, Mode::Snapped(_)) {
             return None;
         }
-        let (frame, workspace) = (focused.snap_frame, focused.workspace);
+        let (frame, workspace, own_work) = (focused.snap_frame, focused.workspace, focused.work);
         let vertical = matches!(direction, Direction::Left | Direction::Right);
         let forward = matches!(direction, Direction::Right | Direction::Down);
         let axis = if vertical {
@@ -1181,7 +1181,13 @@ impl WindowModel {
         let edge = shared + if forward { step } else { -step };
         let work = api_rect(work);
         let found = self.windows.iter().find_map(|w| {
-            if w.id == id || w.workspace != workspace || !matches!(w.mode, Mode::Snapped(_)) {
+            // A seam joins tiles on one output only: a snapped window on another work area is not a
+            // neighbour, as on the X11 engine (`snapped_tile_of` work-area check).
+            if w.id == id
+                || w.workspace != workspace
+                || w.work != own_work
+                || !matches!(w.mode, Mode::Snapped(_))
+            {
                 return None;
             }
             let other = w.id;
