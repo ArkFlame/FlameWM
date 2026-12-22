@@ -1526,6 +1526,8 @@ struct OutputSurface {
     crtc: crtc::Handle,
     output: Output,
     global: Option<GlobalId>,
+    /// Saved-scale slot the output was built under: the primary's slot 0, or a secondary's slot.
+    scale_slot: usize,
     compositor: Compositor,
     /// Frame scheduling state: in flight, stale, retry owed.
     frames: OutputFrames,

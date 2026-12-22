@@ -891,11 +891,19 @@ pub(super) fn build_output(
     let surface = d.device.create_surface(crtc, mode, &[conn])?;
     let drm_mode = mode;
     let mode = presentation_mode(mode);
-    // Each output reads its own saved scale, keyed by its index; the mode stays physical, layout logical.
-    let percent = crate::control::output_scale_percent(d.surfaces.len());
-    let output_scale = crate::presentation_scale::output_scale(percent);
     // The first output is `State::output`, which already has a global; later ones get their own.
-    let (output, global) = if d.surfaces.iter().any(|out| out.global.is_none()) {
+    let secondary = d.surfaces.iter().any(|out| out.global.is_none());
+    // Each output reads the saved scale of its slot, not of the live count: a re-plugged primary
+    // must not pick up a secondary's `wayland-{N}` key. The mode stays physical, layout logical.
+    let scale_slot = if secondary {
+        let live: Vec<usize> = d.surfaces.iter().map(|out| out.scale_slot).collect();
+        crate::output_layout::secondary_scale_slot(&live)
+    } else {
+        crate::output_layout::PRIMARY_SCALE_SLOT
+    };
+    let percent = crate::control::output_scale_percent(scale_slot);
+    let output_scale = crate::presentation_scale::output_scale(percent);
+    let (output, global) = if secondary {
         let name = crate::backend::drm_output_name(info.interface().as_str(), info.interface_id());
         let size_mm = info
             .size()
@@ -1136,6 +1144,7 @@ pub(super) fn build_output(
         crtc,
         output,
         global,
+        scale_slot,
         compositor,
         // A connector that just appeared has never been painted.
         frames: OutputFrames {

@@ -83,6 +83,19 @@ pub(crate) fn output_scale_percent(scales: &BTreeMap<String, u16>, index: usize)
     }
 }
 
+/// Scale slot of the primary output. It is always `wayland-0`, whichever outputs are live when the
+/// primary is (re)built, so a re-plugged primary never reads a secondary's key.
+pub(crate) const PRIMARY_SCALE_SLOT: usize = 0;
+
+/// Scale slot for a secondary output: the lowest slot above the primary that no live output holds.
+/// A secondary re-added alone takes its old `wayland-1` slot back and keeps its saved scale.
+pub(crate) fn secondary_scale_slot(live_slots: &[usize]) -> usize {
+    // Of the `len + 1` candidates at most `len` are taken, so one is always free.
+    (PRIMARY_SCALE_SLOT + 1..=live_slots.len() + 1)
+        .find(|slot| !live_slots.contains(slot))
+        .unwrap_or(live_slots.len() + 1)
+}
+
 /// Logical size of a physical mode at `percent` scale, rounded to the nearest pixel, never below 1.
 pub(crate) fn logical_size(physical: (i32, i32), percent: u16) -> (i32, i32) {
     let percent = i64::from(percent.max(1));
@@ -567,6 +580,21 @@ mod tests {
         scales.insert("wayland-1".to_owned(), 137);
         assert_eq!(output_scale_percent(&scales, 1), 100);
         assert_eq!(output_scale_percent(&BTreeMap::new(), 3), 100);
+    }
+
+    #[test]
+    fn replugged_primary_reads_wayland_0_while_a_secondary_is_live() {
+        let mut scales = BTreeMap::new();
+        scales.insert("wayland-0".to_owned(), 150);
+        scales.insert("wayland-1".to_owned(), 100);
+        // Primary re-added while the secondary (slot 1) is live: slot 0, not the live count.
+        assert_eq!(output_scale_percent(&scales, PRIMARY_SCALE_SLOT), 150);
+        // Secondary re-added alone takes slot 1 back, so its own key still applies.
+        assert_eq!(secondary_scale_slot(&[PRIMARY_SCALE_SLOT]), 1);
+        assert_eq!(output_scale_percent(&scales, secondary_scale_slot(&[0])), 100);
+        // Slot 1 held: the next secondary takes the lowest free slot, filling gaps first.
+        assert_eq!(secondary_scale_slot(&[0, 1]), 2);
+        assert_eq!(secondary_scale_slot(&[0, 2]), 1);
     }
 
     fn mode(width: i32, height: i32, refresh_mhz: i32, preferred: bool) -> ModeCandidate {
