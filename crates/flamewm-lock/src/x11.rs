@@ -38,6 +38,8 @@ const SHIFT_MASK: c_uint = 1 << 0;
 const CONTROL_MASK: c_uint = 1 << 2;
 const MOD1_MASK: c_uint = 1 << 3;
 const LOCK_MASK: c_uint = 1 << 1;
+/// NumLock. Mod2 is the conventional binding, the same one the WM shortcut code assumes.
+const MOD2_MASK: c_uint = 1 << 4;
 const MOD4_MASK: c_uint = 1 << 6;
 const BUTTON_MASK: c_uint = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
 const DPMS_MODE_ON: u16 = 0;
@@ -54,6 +56,15 @@ const KEYSYM_Z: c_ulong = 0x7a;
 const KEYSYM_F1: c_ulong = 0xffbe;
 const KEYSYM_F4: c_ulong = 0xffc1;
 const KEYSYM_UNICODE_BASE: c_ulong = 0x0100_0000;
+const KEYSYM_KP_SPACE: c_ulong = 0xff80;
+const KEYSYM_KP_MULTIPLY: c_ulong = 0xffaa;
+const KEYSYM_KP_ADD: c_ulong = 0xffab;
+const KEYSYM_KP_SUBTRACT: c_ulong = 0xffad;
+const KEYSYM_KP_DECIMAL: c_ulong = 0xffae;
+const KEYSYM_KP_DIVIDE: c_ulong = 0xffaf;
+const KEYSYM_KP_0: c_ulong = 0xffb0;
+const KEYSYM_KP_9: c_ulong = 0xffb9;
+const KEYSYM_KP_EQUAL: c_ulong = 0xffbd;
 
 /// Interval between grab attempts while waiting for another client to let go.
 const GRAB_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -625,6 +636,26 @@ fn uses_upper_group(base: c_ulong, shift: bool, caps: bool) -> bool {
     shift != (letter && caps)
 }
 
+/// The character a keypad keysym types with NumLock on (xkb level 2 of the keypad keys).
+/// Returns `None` for keysyms that are not printable keypad keys, such as `KP_Enter`.
+#[must_use]
+fn keypad_char(keysym: c_ulong) -> Option<Key> {
+    let character = match keysym {
+        KEYSYM_KP_SPACE => ' ',
+        KEYSYM_KP_MULTIPLY => '*',
+        KEYSYM_KP_ADD => '+',
+        KEYSYM_KP_SUBTRACT => '-',
+        KEYSYM_KP_DECIMAL => '.',
+        KEYSYM_KP_DIVIDE => '/',
+        KEYSYM_KP_EQUAL => '=',
+        KEYSYM_KP_0..=KEYSYM_KP_9 => {
+            char::from_digit(u32::try_from(keysym - KEYSYM_KP_0).ok()?, 10)?
+        }
+        _ => return None,
+    };
+    Some(Key::Char(character))
+}
+
 /// Maps a key press to a lock key. Only unmodified or Shift-modified printable
 /// keys produce characters; Control, Alt and Super combinations are dropped.
 ///
@@ -634,9 +665,18 @@ unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
     if event.state & (CONTROL_MASK | MOD1_MASK | MOD4_MASK) != 0 {
         return None;
     }
+    let shift = event.state & SHIFT_MASK != 0;
+    if event.state & MOD2_MASK != 0 && !shift {
+        // With NumLock on, a keypad key's level 1 is its digit or operator (xkb's keypad rule).
+        // Other keys have no keypad keysym at level 1, so `keypad_char` returns None for them.
+        // SAFETY: as below.
+        let keypad = unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 1) };
+        if let Some(key) = keypad_char(keypad) {
+            return Some(key);
+        }
+    }
     // SAFETY: the caller guarantees a live display; the keycode comes from the server.
     let base = unsafe { XKeycodeToKeysym(display, event.keycode as c_uchar, 0) };
-    let shift = event.state & SHIFT_MASK != 0;
     let caps = event.state & LOCK_MASK != 0;
     let upper = uses_upper_group(base, shift, caps);
     let keysym = if upper {
@@ -672,6 +712,20 @@ mod tests {
         assert!(!uses_upper_group(a, true, true));
         assert!(uses_upper_group(one, true, false));
         assert!(!uses_upper_group(one, false, true));
+    }
+
+    #[test]
+    fn keypad_digits_and_operators_type_with_numlock() {
+        assert_eq!(keypad_char(KEYSYM_KP_0), Some(Key::Char('0')));
+        assert_eq!(keypad_char(KEYSYM_KP_0 + 7), Some(Key::Char('7')));
+        assert_eq!(keypad_char(KEYSYM_KP_9), Some(Key::Char('9')));
+        assert_eq!(keypad_char(KEYSYM_KP_DECIMAL), Some(Key::Char('.')));
+        assert_eq!(keypad_char(KEYSYM_KP_ADD), Some(Key::Char('+')));
+        assert_eq!(keypad_char(KEYSYM_KP_SPACE), Some(Key::Char(' ')));
+        // KP_Enter is handled by the named-key arm, and navigation keys are not characters.
+        assert_eq!(keypad_char(KEYSYM_KP_ENTER), None);
+        assert_eq!(keypad_char(0xff9c), None, "KP_End (level 0) types nothing");
+        assert_eq!(keypad_char(KEYSYM_A), None);
     }
 
     #[derive(Default)]
