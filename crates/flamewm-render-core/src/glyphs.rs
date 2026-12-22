@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings};
 
+use crate::bidi;
 use crate::hash::FastMap;
 
 /// Font files tried in order, matching the chrome font the X11 path prefers.
@@ -1427,7 +1428,10 @@ fn rasterize_text_mask(
         return None;
     }
     with_run(style, |run| {
-        let (x, y, width, height) = run.mask(text, coverage);
+        // Glyphs are drawn in visual order: a right-to-left line is reversed before shaping, so the
+        // shape cache, the origins and the coverage all describe the string that is drawn.
+        let visual = bidi::visual_order(text);
+        let (x, y, width, height) = run.mask(&visual, coverage);
         (
             (pen_x.round() as i32).saturating_add(x),
             (baseline_y.round() as i32).saturating_add(y),

@@ -1,4 +1,5 @@
 pub mod backdrop;
+mod bidi;
 pub mod codec;
 pub mod glyphs;
 pub mod hash;
