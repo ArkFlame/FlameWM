@@ -9,6 +9,28 @@ pub(super) enum DecorationHintChange {
     Changed(Option<Vec<u32>>),
 }
 
+/// Chrome a frame carries for `decoration` in the given fullscreen state. `server` is the Flame
+/// titlebar and border band. Fullscreen has no chrome whichever owner drew it, so the client is
+/// placed at the full frame size.
+pub(super) fn chrome_extents(
+    fullscreen: bool,
+    decoration: Decoration,
+    server: FrameExtents,
+) -> FrameExtents {
+    match (fullscreen, decoration) {
+        (false, Decoration::Server) => server,
+        (true, _) | (false, Decoration::ClientSide | Decoration::None) => FrameExtents::new(0, 0),
+    }
+}
+
+/// Frame rect after its chrome changes from `old` to `new` extents. The client area stays put;
+/// the titlebar growth or shrink moves the top edge and resizes the frame height by the same amount.
+pub(super) fn refreshed_frame_rect(outer: Rect, old: FrameExtents, new: FrameExtents) -> Rect {
+    let y = outer.y + old.titlebar_h - new.titlebar_h;
+    let height = (outer.height as i32 - old.titlebar_h + new.titlebar_h).max(1);
+    Rect::new(outer.x, y, outer.width, height as u32)
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn extents(&self) -> FrameExtents {
         FrameExtents::new(i32::from(self.titlebar_height()), 1)
@@ -49,9 +71,7 @@ impl<C: Connection> Wm<'_, C> {
 
     pub(super) fn extents_for(&self, client: Window) -> FrameExtents {
         match self.clients.get(&client) {
-            // Fullscreen has no chrome: the client is placed at the full frame size.
-            Some(state) if state.is_fullscreen() => FrameExtents::new(0, 0),
-            Some(state) => self.extents_for_decoration(state.decoration),
+            Some(state) => chrome_extents(state.is_fullscreen(), state.decoration, self.extents()),
             None => self.extents_for_decoration(Decoration::Server),
         }
     }
@@ -224,16 +244,21 @@ impl<C: Connection> Wm<'_, C> {
         if new == old {
             return Ok(());
         }
-        let old_ext = self.extents_for_decoration(old);
-        let new_ext = self.extents_for_decoration(new);
+        let Some(state) = self.clients.get(&client) else {
+            return Ok(());
+        };
+        // Fullscreen `outer` spans the output with no titlebar, so a decoration owner change must
+        // not move it: both sides are zero-chrome, which keeps the frame at the output rect.
+        let fullscreen = state.is_fullscreen();
+        let server = self.extents();
+        let old_ext = chrome_extents(fullscreen, old, server);
+        let new_ext = chrome_extents(fullscreen, new, server);
+        let outer = refreshed_frame_rect(state.outer, old_ext, new_ext);
         let Some(state) = self.clients.get_mut(&client) else {
             return Ok(());
         };
-        let outer = state.outer;
-        let y = outer.y + old_ext.titlebar_h - new_ext.titlebar_h;
-        let height = (outer.height as i32 - old_ext.titlebar_h + new_ext.titlebar_h).max(1);
         state.decoration = new;
-        state.set_outer(Rect::new(outer.x, y, outer.width, height as u32));
+        state.set_outer(outer);
         if let Some(resources) = self.registry.lookup_by_client(client) {
             for xid in resources.children() {
                 if input_child_mapped(

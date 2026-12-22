@@ -229,6 +229,50 @@ fn outline_band_insets_the_client_rect_and_the_overlay_does_not() {
     );
 }
 
+/// Regression (#164): a decoration owner change on a fullscreen window must not move its frame.
+/// Fullscreen `outer` spans the output, so both the old and new chrome are zero.
+#[test]
+fn fullscreen_decoration_refresh_keeps_the_output_rect() {
+    use super::window_state::{chrome_extents, refreshed_frame_rect};
+    let server = FrameExtents::new(31, 1);
+    let output = Rect::new(0, 0, 1920, 1080);
+    let owners = [Decoration::Server, Decoration::ClientSide, Decoration::None];
+    for old in owners {
+        for new in owners {
+            let old_ext = chrome_extents(true, old, server);
+            let new_ext = chrome_extents(true, new, server);
+            assert_eq!(
+                refreshed_frame_rect(output, old_ext, new_ext),
+                output,
+                "fullscreen {old:?} -> {new:?} must keep outer"
+            );
+        }
+    }
+    // Leaving fullscreen is unaffected: the restore path recomputes from the same helper.
+    assert_eq!(chrome_extents(false, Decoration::Server, server), server);
+}
+
+/// Not fullscreen: a titlebar change still moves the top edge and resizes height by the same delta,
+/// so the client area stays put (the behaviour the fullscreen gate must not disturb).
+#[test]
+fn windowed_decoration_refresh_moves_top_edge_by_the_titlebar() {
+    use super::window_state::{chrome_extents, refreshed_frame_rect};
+    let server = FrameExtents::new(31, 1);
+    let frame = Rect::new(100, 200, 800, 600);
+    let server_to_client = refreshed_frame_rect(
+        frame,
+        chrome_extents(false, Decoration::Server, server),
+        chrome_extents(false, Decoration::ClientSide, server),
+    );
+    assert_eq!(server_to_client, Rect::new(100, 231, 800, 569));
+    let client_to_server = refreshed_frame_rect(
+        frame,
+        chrome_extents(false, Decoration::ClientSide, server),
+        chrome_extents(false, Decoration::Server, server),
+    );
+    assert_eq!(client_to_server, Rect::new(100, 169, 800, 631));
+}
+
 /// The `ConfigureFrameRoot` arm commits the border/geometry, then publishes
 /// the effective extents through the single owner, `set_frame_extents`.
 #[test]
