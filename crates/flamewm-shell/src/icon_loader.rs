@@ -127,11 +127,14 @@ fn lowercase_if_needed(s: &str) -> Cow<'_, str> {
 /// artwork is still rejected by `is_brand_fallback`.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
 /// Themed generic application names tried, in order, after the requested name
-/// misses and before the bundled glyph. Themes vary in which of these they
+/// misses and before the bundled glyph. `applications-other` leads because it is
+/// the application-category generic; `application-x-executable` is a mimetype
+/// icon that many themes (breeze among them) ship, so it would win over the
+/// application-category icon if listed first. Themes vary in which of these they
 /// ship; the lookup follows theme inheritance and pixmaps like any other name.
 const GENERIC_APP_ICONS: &[&str] = &[
-    GENERIC_APP_ICON,
     "applications-other",
+    GENERIC_APP_ICON,
     "application-default-icon",
 ];
 /// Bound on visible requests waiting for worker queue capacity.
@@ -858,6 +861,44 @@ mod tests {
         assert!(
             raster.source.ends_with("application-x-executable.ppm"),
             "themed generic application icon expected, got {}",
+            raster.source
+        );
+    }
+
+    #[test]
+    fn missing_app_icon_prefers_applications_other_over_mimetype_generic() {
+        let themes = std::env::temp_dir().join(format!(
+            "flamewm-generic-order-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&themes);
+        let icons = themes.join("icons/breeze/16x16/apps");
+        std::fs::create_dir_all(&icons).expect("theme dir");
+        std::fs::write(
+            themes.join("icons/breeze/index.theme"),
+            "[Icon Theme]\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n",
+        )
+        .expect("index.theme");
+        // Both generics ship, as in breeze and MacTahoe: the application-category
+        // icon must win over the mimetype icon `application-x-executable`.
+        for name in ["application-x-executable", "applications-other"] {
+            let mut bytes = b"P6\n1 1\n255\n".to_vec();
+            bytes.extend_from_slice(&[200, 10, 10]);
+            std::fs::write(icons.join(format!("{name}.ppm")), bytes).expect("generic icon");
+        }
+        let mut resolver = IconResolver::new(
+            workspace_root(),
+            vec!["Breeze".to_owned()],
+            vec![themes.clone()],
+            0,
+        );
+        let raster = resolve_icon_raster(&mut resolver, "ks-menu-missing", IconSize::new(16, 16))
+            .expect("a missing launcher icon must still resolve");
+        let _ = std::fs::remove_dir_all(&themes);
+        assert!(
+            raster.source.ends_with("applications-other.ppm"),
+            "applications-other expected ahead of application-x-executable, got {}",
             raster.source
         );
     }
