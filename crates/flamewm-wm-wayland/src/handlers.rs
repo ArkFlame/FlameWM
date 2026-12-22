@@ -1168,6 +1168,9 @@ impl XdgShellHandler for State {
         // client gets `popup_done` (no configure), so it never maps a popup we will not render.
         // A popup with no resolvable root cannot be rendered and would only grow the unmapped
         // scan, so it is refused too.
+        // Smithay keeps dead popup trees (destroyed toplevels, closed menus) until `cleanup`
+        // prunes them; run it here so the trees and grab records stay bounded by live popups.
+        self.popups.cleanup();
         let root = find_popup_root_surface(&PopupKind::Xdg(surface.clone())).ok();
         let accepted = root.as_ref().is_some_and(|root| {
             popup_budget_allows(PopupManager::popups_for_surface(root).count())
