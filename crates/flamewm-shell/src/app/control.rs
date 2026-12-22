@@ -133,13 +133,14 @@ impl ShellLoop {
         self.reset_start_view();
     }
 
-    /// Session markers of a closed Start session. The fresh-open reset in
-    /// `open_start_surface` covers the toggle path, but `SelectStartCategory`
-    /// sets `start_open` before projecting, bypassing it: without this reset
-    /// at the session boundary its projection would repaint the previous
-    /// session's highlight. Context-menu restore never ends the session, so
-    /// it keeps its state. `start_highlight` stays: it is painted-slot memory,
-    /// never the selection source. Every fresh open resets `start_selection`
+    /// Session markers of a closed Start session. `open_start_surface` runs the
+    /// fresh-open reset only while `start_open` is false, and `SelectStartCategory`
+    /// sets `start_open` only after that open succeeds, so the rail path gets the
+    /// same reset as the toggle path. Clearing the markers at the session boundary
+    /// keeps a closed session's highlight from reaching the next projection.
+    /// Context-menu restore never ends the session, so it keeps its state.
+    /// `start_highlight` stays: it is painted-slot memory, never the selection
+    /// source. Every fresh open resets `start_selection`
     /// before projecting (the toggle Open/Transfer arms and the post-open
     /// reset above, `SelectStartCategory`, and `open_start_surface`'s
     /// fresh-session block), so the selection pass derives `highlighted` as
@@ -368,13 +369,17 @@ impl ShellLoop {
                     self.start_category = category;
                     // A rail hover always leaves the flat list: the flyout shows the category.
                     self.start_model.view = flamewm_shell_core::start_menu::StartView::Categories;
-                    self.start_open = true;
                     self.start_selection.reset();
                     self.start_scroll = 0;
                     // C07: SelectStartCategory owns the start total.
                     let started = Instant::now();
                     let _total = shell_stage!("shell.start.open.total");
+                    // `open_start_surface` runs the fresh-session reset only while `start_open` is
+                    // still false, so the flag is set after a successful open, as the toggle path
+                    // does. Setting it first skipped that reset (launcher rescan, stale launch
+                    // error, painted category) and left `start_open` true when the popup refused.
                     if self.open_start_surface(runtime, &target.output, started)? {
+                        self.start_open = true;
                         self.popup_session.commit(&transition);
                     }
                 }
@@ -996,5 +1001,26 @@ mod tests {
         assert!(!start_open);
         assert!(start_query.is_empty(), "close clears the search query");
         assert!(context_menu.is_none());
+    }
+
+    #[test]
+    fn rail_category_sets_start_open_only_after_the_surface_opens() {
+        let source = super::super::tests::production_source();
+        let arm = source
+            .split_once("ShellControl::SelectStartCategory {")
+            .and_then(|(_, rest)| rest.split_once("ShellControl::OpenPopover {"))
+            .map(|(body, _)| body)
+            .expect("SelectStartCategory branch must exist");
+        let open = arm
+            .find("self.open_start_surface(")
+            .expect("SelectStartCategory must open the surface");
+        let flag = arm
+            .find("self.start_open = true;")
+            .expect("SelectStartCategory must set start_open on success");
+        assert!(
+            flag > open,
+            "start_open must not be set before open_start_surface: its fresh-session reset runs \
+             only while the flag is still false"
+        );
     }
 }
