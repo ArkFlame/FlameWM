@@ -1197,7 +1197,7 @@ mod tests {
         switcher.set_chord(chord_anchor(MOD_SUPER));
         // Releasing Tab while Super is still held keeps the session open.
         assert!(chord_held(MOD_SUPER, switcher.chord()));
-        // Alt is not the anchor, so releasing it does not commit a Super+Tab session.
+        // Alt is not the anchor: Alt alone, with Super let go, does not keep the session open.
         assert!(chord_held(MOD_SUPER | MOD_ALT, switcher.chord()));
         assert!(!chord_held(MOD_ALT, switcher.chord()));
     }
