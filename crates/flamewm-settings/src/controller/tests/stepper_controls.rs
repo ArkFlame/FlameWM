@@ -63,6 +63,50 @@ fn blur_steppers_write_percent_steps_clamped_and_show_the_label() {
 }
 
 #[test]
+fn weather_refresh_stepper_moves_by_five_minutes_clamped_to_one_through_sixty() {
+    // (action, starting minutes, expected write); a step that cannot move writes nothing.
+    for (action, start, expected) in [
+        ("settings.weather-refresh.up", 15, Some(20)),
+        ("settings.weather-refresh.down", 15, Some(10)),
+        ("settings.weather-refresh.down", 3, Some(1)),
+        ("settings.weather-refresh.up", 60, None),
+    ] {
+        let (requests, mut transport) = recording_transport();
+        let mut before = SettingsSnapshot::new(1);
+        before
+            .values
+            .insert("weatherRefreshMinutes".to_owned(), SettingValue::Integer(start));
+        let mut after = SettingsSnapshot::new(2);
+        after.values.insert(
+            "weatherRefreshMinutes".to_owned(),
+            SettingValue::Integer(expected.unwrap_or(start)),
+        );
+        transport.responses.extend([
+            Ok(ControlResponse::Settings(before)),
+            Ok(ControlResponse::Settings(after)),
+        ]);
+        let mut application = settings_application(transport);
+        let mut document = ProbeDocument::default();
+
+        application
+            .handle_action(&release(action), &mut document)
+            .expect("refresh step");
+
+        let written = written_values(&requests, "weatherRefreshMinutes");
+        let expected_writes: Vec<SettingValue> =
+            expected.map(SettingValue::Integer).into_iter().collect();
+        assert_eq!(written, expected_writes, "{action} from {start}");
+        if let Some(minutes) = expected {
+            assert_eq!(
+                document.texts["weather-refresh-value"],
+                minutes.to_string(),
+                "{action} label"
+            );
+        }
+    }
+}
+
+#[test]
 fn avatar_clear_writes_empty_default_and_never_touches_background() {
     let (requests, mut transport) = recording_transport();
     transport.responses.extend([

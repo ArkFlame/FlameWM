@@ -190,6 +190,14 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 18] = [
         maximum: 240,
     },
     IntegerStepper {
+        slug: "weather-refresh",
+        key: "weatherRefreshMinutes",
+        unit: ValueUnit::Count,
+        step: 5,
+        minimum: 1,
+        maximum: 60,
+    },
+    IntegerStepper {
         slug: "lock-bg-blur",
         key: "lockBackgroundBlurPercent",
         unit: ValueUnit::Percent,

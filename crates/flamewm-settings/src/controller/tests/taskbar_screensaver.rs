@@ -166,6 +166,8 @@ fn taskbar_and_screensaver_action_ids_parse_to_typed_writes_and_reject_off_list_
         ("settings.weather.units.fahrenheit", true),
         ("settings.weather.units.kelvin", false),
         ("settings.weather.location.clear", true),
+        ("settings.weather-refresh.up", true),
+        ("settings.weather-refresh.sideways", false),
         ("settings.toggle.taskbarShowVolume", true),
         ("settings.toggle.taskbarShowNetwork", true),
         ("settings.toggle.taskbarShowBattery", true),

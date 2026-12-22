@@ -113,6 +113,7 @@ mod tests {
         "lock-background-image-value",
         "avatar-value",
         "weather-location-value",
+        "weather-refresh-value",
         "lock-bg-blur-value",
         "lock-bg-dim-value",
         "taskbar-size-value",
