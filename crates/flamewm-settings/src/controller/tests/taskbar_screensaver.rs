@@ -55,7 +55,12 @@ fn taskbar_visibility_twins_show_exactly_one_side_for_missing_default_and_explic
             "taskbar-workspaces-off",
             true,
         ),
-        ("workspaceWrap", "workspace-wrap-on", "workspace-wrap-off", true),
+        (
+            "workspaceWrap",
+            "workspace-wrap-on",
+            "workspace-wrap-off",
+            true,
+        ),
         (
             "weatherEnabled",
             "weather-enabled-on",
