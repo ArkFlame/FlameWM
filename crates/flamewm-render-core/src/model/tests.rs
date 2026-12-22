@@ -699,6 +699,61 @@ mod idempotent_mutation_tests {
     }
 
     #[test]
+    fn blurred_text_shadow_carries_the_element_family() {
+        let mut shadowed = CompiledNode {
+            parent: Some(1),
+            ..fixture_node(NodeKind::Text, "", "12:00", None)
+        };
+        Arc::make_mut(&mut shadowed.style).text_shadow = Some(TextShadow {
+            offset_x: 0.0,
+            offset_y: 1.0,
+            blur_radius: 2.0,
+            color: ColorValue::Literal(Color::BLACK),
+        });
+        let mut doc = fixture_document(
+            vec![
+                CompiledNode {
+                    first_child: Some(1),
+                    ..fixture_node(NodeKind::Element, "", "", None)
+                },
+                CompiledNode {
+                    parent: Some(0),
+                    first_child: Some(2),
+                    ..fixture_node(NodeKind::Element, "label", "", None)
+                },
+                shadowed,
+            ],
+            Vec::new(),
+        );
+        doc.text_families.insert(
+            1,
+            TextFamilySlot {
+                requested: "Fixture Sans".to_string(),
+                family: Some(crate::glyphs::FamilyId::unchecked("Fixture Sans")),
+            },
+        );
+        let layout = crate::layout::LayoutEngine::compute(
+            &doc,
+            800.0,
+            600.0,
+            InteractionState::default(),
+        );
+        let shadow_families: Vec<_> =
+            crate::paint::build_paint_commands(&doc, &layout, InteractionState::default())
+                .into_iter()
+                .filter_map(|command| match command {
+                    crate::paint::PaintCommand::TextShadow { family, .. } => Some(family),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            shadow_families,
+            vec![Some(crate::glyphs::FamilyId::unchecked("Fixture Sans"))],
+            "a blurred shadow draws in the same family as its text"
+        );
+    }
+
+    #[test]
     fn set_text_same_value_keeps_revision_and_damage() {
         let mut doc = fixture();
         let revision = doc.revision();

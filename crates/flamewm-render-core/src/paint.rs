@@ -52,6 +52,8 @@ pub enum PaintCommand {
         weight: u16,
         blur_radius: f32,
         text: Arc<str>,
+        /// Element family override, as on [`PaintCommand::Text`]. `None` keeps the document family.
+        family: Option<crate::glyphs::FamilyId>,
     },
     PushClip {
         rect: Rect,
@@ -250,6 +252,7 @@ pub fn build_paint_commands_with_scroll(
                                         weight: style.font_weight,
                                         blur_radius: shadow.blur_radius,
                                         text: Arc::clone(&text),
+                                        family: family.clone(),
                                     });
                                 } else {
                                     commands.push(PaintCommand::Text {

@@ -331,11 +331,16 @@ impl X11App {
                 weight,
                 blur_radius,
                 text,
+                family,
             } => {
                 let x = *x * scale;
                 let y = *y * scale;
                 let size = *size * scale;
                 let radius = (*blur_radius * scale).clamp(0.0, 8.0);
+                // A node family (Settings preview) shadows in its own face, as its glyphs do.
+                let shadow_family = family
+                    .as_ref()
+                    .map_or(document.ui_font_family(), |family| family.name());
                 // Xft/XRender may not be available on minimal X servers; an offset
                 // glyph is the compatibility fallback, not the primary blur path.
                 if !self.paint_text_shadow(
@@ -346,7 +351,7 @@ impl X11App {
                     *weight,
                     radius,
                     text,
-                    document.ui_font_family(),
+                    shadow_family,
                 )? {
                     // Preserve the legacy offset glyph if Xft A8 or XRender is unavailable.
                     let fallback = PaintCommand::Text {
@@ -356,7 +361,7 @@ impl X11App {
                         size: size / scale,
                         weight: *weight,
                         text: text.clone(),
-                        family: None,
+                        family: family.clone(),
                     };
                     unsafe { self.paint(&fallback, document, scale)? };
                 }

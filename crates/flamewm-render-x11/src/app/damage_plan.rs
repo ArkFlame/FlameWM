@@ -2253,6 +2253,7 @@ mod device_bounds_tests {
             weight: 400,
             blur_radius: blur,
             text: "label".into(),
+            family: None,
         };
         // Unit scale: radius 2 -> pad ceil(6) + 8 = 14 around origin (50, 60), size 12 -> (24, 34).
         let unit = command_bounds_at(&shadow(2.0), VIEW, 1.0).expect("unit shadow");
@@ -3094,6 +3095,7 @@ mod region_tests {
             weight: 400,
             blur_radius: 2.0,
             text: "x".into(),
+            family: None,
         };
         assert!(!region_eligible(&[shadow], 1.0, false));
         let text = |alpha| PaintCommand::Text {
@@ -3291,6 +3293,7 @@ mod region_tests {
             weight: 400,
             blur_radius: blur,
             text: "label".into(),
+            family: None,
         }
     }
 

@@ -167,7 +167,8 @@ impl X11App {
         scale: f32,
     ) {
         let family = document.ui_font_family();
-        // At most one run per retained command.
+        // At most one run per retained command. Family overrides are left out: a batch shares one
+        // preferred family, so they render per run through `paint_text_shadow` instead.
         let mut runs: Vec<(f32, u16, u32, std::sync::Arc<str>)> = Vec::with_capacity(count);
         for index in 0..count {
             let Some(command) = self.retained_command(index) else {
@@ -181,6 +182,7 @@ impl X11App {
                 blur_radius,
                 color,
                 text,
+                family: None,
                 ..
             } = command
                 && has_ink(text)

@@ -771,6 +771,7 @@ mod tests {
                 weight: 400,
                 blur_radius: 2.0,
                 text: text.clone(),
+                family: None,
             },
             PaintCommand::PushClip { rect: r },
             PaintCommand::PopClip,
@@ -828,6 +829,7 @@ mod tests {
                 weight: 400,
                 blur_radius: 2.0,
                 text: text.clone(),
+                family: None,
             },
             PaintCommand::PushClip {
                 rect: expect_rect(r),
