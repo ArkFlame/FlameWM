@@ -34,7 +34,10 @@ impl<C: Connection> Wm<'_, C> {
                     .get(w)
                     .is_some_and(|state| state.visible_on(target))
             });
-        if let Some(window) = restored {
+        // No remembered focus here (never focused, or its window was cleared): hand input to the
+        // most recently used visible window, as `unmanage` and `commit_minimize` do.
+        let target_focus = restored.or_else(|| self.next_focus_candidate(x11rb::NONE));
+        if let Some(window) = target_focus {
             self.focus(window)?;
         }
         if workspace_switch_touches_windows(visibility_changed, self.active != previous_active) {
