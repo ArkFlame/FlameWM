@@ -529,11 +529,6 @@ impl RuntimeDocument {
         &self.document
     }
 
-    /// Mutable access to the compiled document for in-place projection.
-    pub fn compiled_mut(&mut self) -> &mut CompiledDocument {
-        &mut self.document
-    }
-
     pub fn new(document: CompiledDocument) -> Result<Self, String> {
         document.validate()?;
         let runtime = Self::from_validated(document);
@@ -1190,53 +1185,6 @@ impl RuntimeDocument {
             }
             return Ok(());
         }
-        // One owner per node: drop any Vec-backed twin before taking ownership.
-        self.node_image_overrides.remove(&index);
-        self.node_image_overrides_slice.insert(
-            index,
-            RuntimeImageOverrideSlice {
-                source,
-                width,
-                height,
-                rgba8,
-                revision,
-            },
-        );
-        if same_box {
-            self.touch_node(index, DirtyReason::Paint, false);
-        } else {
-            self.touch();
-        }
-        Ok(())
-    }
-
-    /// Like [`Self::replace_image_for_node_slice_shared`], for a fresh `Arc` each frame:
-    /// unchanged only when source, box and the very same allocation repeat.
-    pub fn replace_image_for_node_slice_fresh_shared(
-        &mut self,
-        node_id: &str,
-        source: String,
-        width: u32,
-        height: u32,
-        rgba8: Arc<[u8]>,
-    ) -> Result<(), String> {
-        let index = self.require_image_override(node_id, width, height, rgba8.len())?;
-        let same_box = self
-            .node_image_override_meta(index)
-            .is_some_and(|(w, h)| w == width && h == height);
-        let unchanged = self
-            .node_image_overrides_slice
-            .get(&index)
-            .is_some_and(|entry| {
-                entry.width == width
-                    && entry.height == height
-                    && entry.source == source
-                    && Arc::ptr_eq(&entry.rgba8, &rgba8)
-            });
-        if unchanged {
-            return Ok(());
-        }
-        let revision = self.next_image_revision();
         // One owner per node: drop any Vec-backed twin before taking ownership.
         self.node_image_overrides.remove(&index);
         self.node_image_overrides_slice.insert(

@@ -543,14 +543,6 @@ impl App {
         cache
     }
 
-    /// Tab bar layout: labels, the new-tab button and their hit areas on row 0. The tab strip shows only with more
-    /// than one tab (or while renaming). Settings opens with Ctrl+, or by typing `/theme`. Returns copies of the
-    /// cached runs and hit areas.
-    pub fn tab_bar(&mut self) -> (Vec<Run>, Vec<(usize, usize, Hit)>) {
-        let cache = self.tab_bar_cached();
-        (cache.row.to_vec(), cache.hits.clone())
-    }
-
     /// The cached tab bar, rebuilt only when its inputs changed. Frames take its row (the same allocation while
     /// unchanged), and hit tests read its hit areas.
     pub(super) fn tab_bar_cached(&mut self) -> &TabBarCache {

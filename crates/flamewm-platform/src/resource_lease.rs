@@ -131,13 +131,6 @@ impl LeaseTable {
             .iter()
             .find(|entry| &entry.unit == unit && entry.property == property)
     }
-
-    /// Iterates over leases owned by a session token.
-    pub fn iter_for_session(&self, token: u64) -> impl Iterator<Item = &AppliedLease> {
-        self.leases
-            .iter()
-            .filter(move |entry| entry.session_token == token)
-    }
 }
 
 /// Result of comparing the current state with a lease.
@@ -168,17 +161,6 @@ pub fn decide_restore(lease: &AppliedLease, current: &Value) -> RestoreDecision 
 pub struct RestoreStep {
     /// Confirmed lease to compare and restore.
     pub lease: AppliedLease,
-}
-
-/// Plans rollback in reverse application order.
-#[must_use]
-pub fn plan_rollback(applied_so_far: &[AppliedLease]) -> Vec<RestoreStep> {
-    applied_so_far
-        .iter()
-        .rev()
-        .cloned()
-        .map(|lease| RestoreStep { lease })
-        .collect()
 }
 
 /// A reconciliation candidate, not an instruction to bypass identity or CAS checks.

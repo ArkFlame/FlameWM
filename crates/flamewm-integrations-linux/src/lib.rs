@@ -332,11 +332,6 @@ impl LinuxIntegrationRuntime {
         self.power_sysfs.next_poll_in(now)
     }
 
-    /// Reads sysfs now, for a kernel `power_supply` uevent instead of the timer.
-    pub fn refresh_power_sysfs(&mut self, now: std::time::Instant) -> bool {
-        self.power_sysfs.poll(now)
-    }
-
     /// Reads sysfs now for a kernel `power_supply` uevent. A uevent can mean a battery was added
     /// or removed, so the cached battery listing is dropped first and re-listed by this poll.
     /// The periodic fallback must keep using [`Self::poll_power_sysfs`], which reuses the listing.

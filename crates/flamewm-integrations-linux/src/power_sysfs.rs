@@ -108,15 +108,6 @@ fn read_listed(
     aggregate(batteries.as_slice())
 }
 
-/// True for a battery that feeds the system indicator. Peripheral batteries (`scope=Device`) are
-/// excluded. A missing `type` falls back to the usual battery directory names.
-#[must_use]
-pub fn is_system_battery(dir: &Path) -> bool {
-    let mut reader = AttrReader::new();
-    reader.enter(dir);
-    is_system_battery_in(&mut reader, dir)
-}
-
 fn is_system_battery_in(reader: &mut AttrReader, dir: &Path) -> bool {
     if reader
         .text("scope")

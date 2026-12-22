@@ -418,12 +418,6 @@ impl Reactor {
 pub struct ReactorHandle(std::rc::Weak<calloop::LoopHandle<'static, ()>>);
 
 impl ReactorHandle {
-    /// Whether the owning [`Reactor`] has been dropped and this handle can no longer register.
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.0.strong_count() == 0
-    }
-
     fn loop_handle(&self) -> calloop::Result<calloop::LoopHandle<'static, ()>> {
         self.0
             .upgrade()

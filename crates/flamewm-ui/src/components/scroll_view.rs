@@ -39,12 +39,6 @@ impl ScrollViewport {
         self.model(row_count).clamped_offset()
     }
 
-    /// Retain the current row by identity when the list is reordered or filtered.
-    pub fn retain_key<K: Eq>(&mut self, keys: &[K], key: &K) {
-        let model = self.model(keys.len()).ensure_key_visible(keys, key);
-        self.scroll_offset = model.clamped_offset();
-    }
-
     /// Map a viewport-local pointer coordinate to a visible row for hit testing.
     #[must_use]
     pub fn hit_row(

@@ -224,12 +224,6 @@ impl TrayWatcher {
         self.state.icons.peek(key)
     }
 
-    /// Exact bytes currently retained by the icon cache (including per-entry overhead).
-    #[must_use]
-    pub fn icon_cache_bytes(&self) -> usize {
-        self.state.icons.memory_estimate_bytes()
-    }
-
     /// Changes whenever the item set or an item's props change.
     #[must_use]
     pub fn revision(&self) -> u64 {

@@ -310,17 +310,6 @@ impl LayoutEngine {
         buffers
     }
 
-    /// [`compute`] at an explicit [`Viewport`] (logical extent + scale).
-    pub fn compute_viewport(
-        document: &RuntimeDocument,
-        viewport: Viewport,
-        interaction: InteractionState,
-    ) -> LayoutResult {
-        let mut buffers = LayoutResult::default();
-        Self::compute_with_viewport(document, viewport, interaction, &mut buffers);
-        buffers
-    }
-
     /// [`compute`] into caller-owned buffers. The memo owner keeps one
     /// `LayoutResult` per document and reuses its boxes/contents/z-order
     /// allocations on every recompute instead of reallocating them; every

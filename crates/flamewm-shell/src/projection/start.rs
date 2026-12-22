@@ -398,11 +398,6 @@ pub enum ProgramRow<'a> {
 }
 
 impl ProgramRow<'_> {
-    #[must_use]
-    pub fn is_app(&self) -> bool {
-        matches!(self, Self::App(_))
-    }
-
     /// True for rows the highlight and Enter may land on: apps and session entries.
     #[must_use]
     pub fn is_selectable(&self) -> bool {

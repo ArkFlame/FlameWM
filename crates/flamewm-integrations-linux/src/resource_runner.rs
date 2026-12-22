@@ -89,12 +89,6 @@ pub struct RunnerHandle {
 }
 
 impl RunnerHandle {
-    /// Reports whether any requested read, release, quota or policy write was refused.
-    #[must_use]
-    pub fn is_degraded(&self) -> bool {
-        self.degraded.load(Ordering::Acquire)
-    }
-
     /// Requests shutdown without waiting for the thread to finish.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);

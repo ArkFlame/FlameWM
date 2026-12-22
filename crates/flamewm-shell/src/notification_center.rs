@@ -242,29 +242,6 @@ pub fn hide_inactive_actions(view: &mut CenterView, is_active: impl Fn(u32) -> b
     }
 }
 
-/// Removes controls that no longer match the live notification after an in-place replacement.
-pub fn hide_unavailable_actions(view: &mut CenterView, active: &[NotificationView]) {
-    for item in view
-        .groups
-        .iter_mut()
-        .flat_map(|group| group.items.iter_mut())
-    {
-        let Some(notification) = active.iter().find(|entry| entry.id == item.notification_id)
-        else {
-            item.actions.clear();
-            item.default_action = false;
-            continue;
-        };
-        item.actions.retain(|action| {
-            notification
-                .actions
-                .iter()
-                .any(|current| current.key == action.key)
-        });
-        item.default_action &= notification.default_action;
-    }
-}
-
 /// Live controls of one active notification: its id, action keys in client order, and whether it
 /// offers a `default` action. Availability is derived from these at projection time; the history
 /// model keeps every client action, so an active-set change never has to rebuild row text.

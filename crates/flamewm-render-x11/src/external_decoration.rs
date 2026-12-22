@@ -67,12 +67,6 @@ pub enum FlushError {
 }
 
 impl FlushError {
-    /// Whether this is the fatal broken-connection variant.
-    #[must_use]
-    pub fn is_io_broken(&self) -> bool {
-        matches!(self, Self::IoBroken { .. })
-    }
-
     /// Collapse into the plain message carried by the legacy `String` error.
     #[must_use]
     pub fn into_message(self) -> String {

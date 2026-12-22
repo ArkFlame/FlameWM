@@ -1123,31 +1123,6 @@ const START_SESSION_ROWS: [&str; 6] = [
     "start-session-shutdown",
 ];
 
-/// Paints the highlighted session row from its ownership kind (hover wash, or
-/// keyboard fill plus ring via `paint_start_row`) and clears (transparent fill,
-/// no ring) every other session row. `highlighted` carries `SessionRow::index()`
-/// in the variant, or is `None` when no session row holds the highlight.
-/// Visibility is untouched: it stays with `project_start_power`. Clear writes
-/// tolerate a missing row node (already clear) so an absent cleared row cannot
-/// abort the pass; the highlighted row's paint stays strict, so a missing
-/// highlighted node still reports template drift.
-pub fn project_start_session_highlight(
-    document: &mut impl UiDocumentAccess,
-    highlighted: Option<StartHighlight>,
-) -> Result<(), String> {
-    let highlighted_index = match highlighted {
-        Some(StartHighlight::Keyboard(index) | StartHighlight::Hover(index)) => Some(index),
-        None => None,
-    };
-    for (index, node_id) in START_SESSION_ROWS.iter().enumerate() {
-        let row = (Some(index) == highlighted_index)
-            .then_some(highlighted)
-            .flatten();
-        paint_start_row_inner(document, node_id, row, true)?;
-    }
-    Ok(())
-}
-
 /// Repaints only the session rows whose highlight changed, mirroring
 /// `project_start_highlight_delta`: the previous row is cleared and the next one
 /// painted from its kind. The next row is repainted even when its index is
