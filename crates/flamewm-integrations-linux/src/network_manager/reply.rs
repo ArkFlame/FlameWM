@@ -956,7 +956,7 @@ impl NetworkManagerProvider {
                     if generation == self.controller.generation() {
                         self.mark_degraded();
                     }
-                    self.settle_profile_refresh(generation, refresh_id, profile, (None, None));
+                    self.settle_profile_refresh(generation, refresh_id, profile, None);
                     return Ok(());
                 }
             }
@@ -1298,10 +1298,18 @@ impl NetworkManagerProvider {
                     self.publish_wifi_profiles();
                     self.publish_access_points();
                 }
+                let mut queue_error = None;
                 for profile in listed {
-                    self.queue_profile_settings(generation, refresh_id, profile)?;
+                    // A profile that never queues gets no pending reply, so it settles here instead
+                    // of holding the pass open; the rest of the listing still queues.
+                    if let Err(error) =
+                        self.queue_profile_settings(generation, refresh_id, profile.clone())
+                    {
+                        self.settle_profile_refresh(generation, refresh_id, profile, None);
+                        queue_error = queue_error.or(Some(error));
+                    }
                 }
-                Ok(())
+                queue_error.map_or(Ok(()), Err)
             }
             PendingRequest::ProfileSettings {
                 generation,
@@ -1320,12 +1328,16 @@ impl NetworkManagerProvider {
                 let parsed = parse_profile_identity(items.first()).and_then(|identity| {
                     parse_wifi_profile_metadata(items.first()).map(|metadata| (identity, metadata))
                 });
-                let (entry, error) = match parsed {
-                    Ok(entry) => (entry, None),
-                    Err(error) => ((None, None), Some(error)),
-                };
-                self.settle_profile_refresh(generation, refresh_id, profile, entry);
-                error.map_or(Ok(()), Err)
+                match parsed {
+                    Ok(entry) => {
+                        self.settle_profile_refresh(generation, refresh_id, profile, Some(entry));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.settle_profile_refresh(generation, refresh_id, profile, None);
+                        Err(error)
+                    }
+                }
             }
         }
     }

@@ -251,7 +251,7 @@ struct ProfileRefresh {
 
 impl ProfileRefresh {
     /// Settles one listed profile of pass `(generation, id)` whatever its reply held: a readable
-    /// identity or metadata is kept, an error, timeout or unreadable reply contributes nothing.
+    /// identity or metadata is kept, a missing one contributes nothing to the pass.
     /// Returns true once no listed profile is left, so the pass can commit.
     fn settle(
         &mut self,
@@ -562,15 +562,23 @@ impl NetworkManagerProvider {
             .inject_status(self.status.clone(), generation);
     }
 
-    /// Settles one `ProfileSettings` request of the current refresh. The pass commits its
-    /// saved-profile list and metadata when its last listed profile settles.
+    /// Settles one `ProfileSettings` request of the current refresh. `None` marks an error,
+    /// timeout or unreadable reply: the profile keeps its committed entry instead of dropping out
+    /// of the saved list. The pass commits its saved-profile list and metadata when its last
+    /// listed profile settles.
     pub(super) fn settle_profile_refresh(
         &mut self,
         generation: u64,
         refresh_id: u64,
         profile: String,
-        entry: (Option<WirelessProfile>, Option<(String, bool)>),
+        entry: Option<(Option<WirelessProfile>, Option<(String, bool)>)>,
     ) {
+        let entry = entry.unwrap_or_else(|| {
+            (
+                self.wireless_profiles.get(&profile).cloned(),
+                self.wifi_profile_metadata.get(&profile).cloned(),
+            )
+        });
         let completed = self
             .profile_refresh
             .as_mut()
@@ -668,7 +676,7 @@ impl NetworkManagerProvider {
                     profile,
                 } => {
                     degraded |= generation == self.controller.generation();
-                    self.settle_profile_refresh(generation, refresh_id, profile, (None, None));
+                    self.settle_profile_refresh(generation, refresh_id, profile, None);
                 }
                 PendingRequest::VpnLookup
                 | PendingRequest::VpnAction
