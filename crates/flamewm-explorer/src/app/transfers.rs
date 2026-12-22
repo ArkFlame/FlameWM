@@ -50,11 +50,13 @@ pub(crate) fn count_clashes(
 
 
 impl ExplorerApp {
-    /// Filesystem facts for the transfer guard. Sources that are rows of the current listing already
-    /// carry their type, so a normal drag/drop selection costs no per-source `symlink_metadata` on the
-    /// UI thread (which blocks on a slow mount); only paths from outside the listing are stat'ed.
+    /// Filesystem facts for the transfer guard. Sources that are visible rows (search results while they
+    /// show, else the listing) already carry their type, so a normal drag/drop selection costs no
+    /// per-source `symlink_metadata` on the UI thread (which blocks on a slow mount); only paths outside
+    /// the visible rows are stat'ed.
     pub(crate) fn source_facts(&self, paths: &[PathBuf]) -> Vec<ops::Source> {
-        source_facts_from(paths, &self.model.tab().entries, |path| {
+        let tab = self.model.tab();
+        source_facts_from(paths, tab.search_rows().unwrap_or(tab.entries.as_slice()), |path| {
             crate::probe::symlink_metadata(path)
                 .ok()
                 .map(|meta| meta.is_dir())

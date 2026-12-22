@@ -353,9 +353,13 @@ pub struct Tab {
     pub band_epoch: u64,
     /// Rows a live remote refresh has streamed so far. They replace `entries` only when it completes.
     staged: Vec<Entry>,
+    /// Recursive-search results shown in place of the folder listing (`None` shows the folder). Every
+    /// row accessor reads them first, so the scroll limits, selection, keys, rubber band, type-ahead and
+    /// file operations all act on the rows the pane draws.
+    search_rows: Option<Vec<Entry>>,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, partial:false, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new() } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, partial:false, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new(), search_rows:None } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
@@ -486,10 +490,52 @@ impl Tab {
             }
             for path in stale { self.selected_paths.remove(&path); }
         }
+        self.settle_focus();
+    }
+    /// Keeps focus and anchor on a selected row: the lowest selected path when the focus left the selection.
+    fn settle_focus(&mut self) {
         if !self.selected.as_ref().is_some_and(|path|self.selected_paths.contains(path)) {
             self.selected=self.selected_paths.iter().min().cloned();
         }
         if !self.anchor.as_ref().is_some_and(|path|self.selected_paths.contains(path)) {self.anchor=self.selected.clone();}
+    }
+    /// Drops selected paths that the visible rows no longer show (a search hit that left the results, or
+    /// a folder row hidden by search results), then re-derives focus and anchor.
+    fn prune_hidden_selection(&mut self) {
+        if self.selected_paths.is_empty() { return; }
+        let hidden: Vec<PathBuf> = match self.search_rows.as_deref() {
+            Some(rows) => {
+                let shown: HashSet<&Path> = rows.iter().map(|entry| entry.path.as_path()).collect();
+                self.selected_paths.iter().filter(|path| !shown.contains(path.as_path())).cloned().collect()
+            }
+            None => self.selected_paths.iter().filter(|path| self.entry_row_of(path.as_path()).is_none()).cloned().collect(),
+        };
+        if hidden.is_empty() { return; }
+        for path in &hidden { self.selected_paths.remove(path); }
+        self.settle_focus();
+    }
+    /// Search results shown in place of the folder listing, or `None` for the folder.
+    #[must_use] pub fn search_rows(&self) -> Option<&[Entry]> { self.search_rows.as_deref() }
+    /// Shows `rows` as the visible rows, or the folder again with `None`. Selected paths the new rows no
+    /// longer show are dropped, so a hidden row can never stay selected for a file operation.
+    pub fn set_search_rows(&mut self, rows: Option<Vec<Entry>>) {
+        if rows.is_none() && self.search_rows.is_none() { return; }
+        self.search_rows = rows;
+        // The visible rows changed: projection caches and an active rubber band must see a new revision.
+        self.revision += 1;
+        self.prune_hidden_selection();
+    }
+    /// Edits the shown search results in place (streamed hits, a final sort). `None` when no search is shown.
+    /// Selection is pruned only when the edit removed rows, so streamed appends cost no selection pass.
+    pub fn edit_search_rows<R>(&mut self, edit: impl FnOnce(&mut Vec<Entry>) -> R) -> Option<R> {
+        let rows = self.search_rows.as_mut()?;
+        let before = rows.len();
+        let result = edit(rows);
+        self.revision += 1;
+        if self.search_rows.as_ref().is_some_and(|rows| rows.len() < before) {
+            self.prune_hidden_selection();
+        }
+        Some(result)
     }
     pub fn path(&self) -> &Path { &self.history[self.cursor] }
     /// Listing generation. Projection caches that key on the entry set (thumbnail pass) compare it.
@@ -554,7 +600,9 @@ impl Tab {
         // every shift-click walked every row above the anchor. Without a query the rows are the
         // entries themselves, so the range is one slice with no index build.
         let (lo,hi)=(start.min(target_index),start.max(target_index));
-        let range=if self.search.is_empty() {
+        let range=if let Some(rows)=&self.search_rows {
+            rows.get(lo..=hi).unwrap_or_default().iter().map(|entry|entry.path.clone()).collect::<Vec<_>>()
+        } else if self.search.is_empty() {
             self.entries.get(lo..=hi).unwrap_or_default().iter().map(|entry|entry.path.clone()).collect::<Vec<_>>()
         } else {
             self.with_matches(|rows| rows.get(lo..=hi).unwrap_or_default().iter()
@@ -565,40 +613,35 @@ impl Tab {
         self.selected=Some(target);
     }
     pub fn select_all_filtered(&mut self) {
-        // With a query active, read the cached match index instead of re-testing every entry; an
-        // empty query matches everything, so the listing is taken directly with no index build.
-        let all:Vec<PathBuf>=if self.search.is_empty() {
-            self.entries.iter().map(|entry|entry.path.clone()).collect()
-        } else {
-            self.with_matches(|rows| rows.iter().filter_map(|&row|self.entries.get(row))
-                .map(|entry|entry.path.clone()).collect())
-        };
-        // Focus lands on the first filtered row; the match index is in list order, so it is the first of `all`.
+        // Every visible row (`visible` reads the search results while they show, else the cached match index).
+        let all:Vec<PathBuf>=self.visible().map(|entry|entry.path.clone()).collect();
+        // Focus lands on the first visible row, which is the first of `all`.
         self.selected=all.first().cloned();
         self.anchor=self.selected.clone();
         self.selected_paths=all.into_iter().collect();
     }
     /// Invert selection among the current filtered rows, preserving selections outside the filter.
     pub fn invert_selection_filtered(&mut self) {
-        if self.search.is_empty() {
+        if self.search_rows.is_none() && self.search.is_empty() {
             for entry in &self.entries {
                 if !self.selected_paths.insert(entry.path.clone()) {
                     self.selected_paths.remove(&entry.path);
                 }
             }
         } else {
-            let paths=self.with_matches(|rows| rows.iter().filter_map(|&row|self.entries.get(row))
-                .map(|entry|entry.path.clone()).collect::<Vec<_>>());
+            let paths:Vec<PathBuf>=self.visible().map(|entry|entry.path.clone()).collect();
             for path in paths {
                 if !self.selected_paths.insert(path.clone()) {
                     self.selected_paths.remove(&path);
                 }
             }
         }
-        self.selected=self.entries.iter().find(|entry|self.selected_paths.contains(&entry.path))
+        // Focus lands on the first visible selected row; the `let` ends the iterator's borrow before the writes.
+        let focus:Option<PathBuf>=self.visible().find(|entry|self.selected_paths.contains(&entry.path))
             .map(|entry|entry.path.clone())
             .or_else(||self.selected_paths.iter().min().cloned());
-        self.anchor=self.selected.clone();
+        self.selected=focus.clone();
+        self.anchor=focus;
     }
     pub fn ordered_selection(&self) -> Vec<PathBuf> {
         // Never depend on HashSet iteration order for transfer job ordering.
@@ -727,6 +770,7 @@ impl Tab {
     /// Entries that pass the search filter, in list order. With a query the rows come from the
     /// cached match index (`with_matches`), so consuming this never re-tests the listing.
     pub fn visible(&self) -> impl Iterator<Item=&Entry> + '_ {
+        if let Some(rows)=&self.search_rows { return VisibleRows::All(rows.iter()); }
         // No query (the normal case): every entry is a row, so read the listing directly without
         // building an index that would cost O(listing) while a large folder is still streaming in.
         if self.search.is_empty() { return VisibleRows::All(self.entries.iter()); }
@@ -739,6 +783,7 @@ impl Tab {
     /// Filtered rows from filtered position `start`, at most `take` of them. With a query the
     /// position is read from the cached match index, so a scroll never re-tests the rows above it.
     pub fn visible_slice(&self, start: usize, take: usize) -> Vec<&Entry> {
+        if let Some(rows)=&self.search_rows { return rows.get(start..).unwrap_or_default().iter().take(take).collect(); }
         // No active query (the normal case): slice the listing directly.
         if self.search.is_empty() {
             return self.entries.get(start..).unwrap_or_default().iter().take(take).collect();
@@ -762,6 +807,7 @@ impl Tab {
         self.scroll=if index<start {index} else if index-start>=rows {index.saturating_add(1).saturating_sub(rows)} else {start};
     }
     pub fn visible_nth(&self, index:usize) -> Option<&Entry> {
+        if let Some(rows)=&self.search_rows { return rows.get(index); }
         // Without a query every row is visible, so the nth filtered row is the nth entry.
         if self.search.is_empty() {return self.entries.get(index);}
         let row=self.with_matches(|rows|rows.get(index).copied())?;
@@ -772,6 +818,7 @@ impl Tab {
     /// place, so a keystroke never re-tests the listing and never collects its rows into a `Vec`
     /// (one pointer per match, ~800 KB on a 100k-row folder).
     #[must_use] pub fn typeahead_match(&self,prefix:&str,from:usize) -> Option<usize> {
+        if let Some(rows)=&self.search_rows { return crate::view::typeahead_match_entries(rows,prefix,from); }
         if self.search.is_empty() {
             return crate::view::typeahead_match_entries(&self.entries,prefix,from);
         }
@@ -787,12 +834,15 @@ impl Tab {
     /// Position of `path` among the filtered rows: one path lookup, then a binary search of the
     /// cached match index (ascending by construction), so a keystroke never walks the listing.
     pub fn visible_index_of(&self, path:&Path) -> Option<usize> {
+        if let Some(rows)=&self.search_rows { return rows.iter().position(|entry| entry.path.as_path()==path); }
         let row=self.entry_row_of(path)?;
         if self.search.is_empty() {return Some(row);}
         self.with_matches(|rows|rows.binary_search(&row).ok())
     }
     /// The listed row at `path`, if any. Reads the path index, never the whole listing.
+    /// The row at `path` among the visible rows: a shown search result, else the listed folder row.
     pub fn entry_for_path(&self, path:&Path) -> Option<&Entry> {
+        if let Some(rows)=&self.search_rows { return rows.iter().find(|entry| entry.path.as_path()==path); }
         self.entries.get(self.entry_row_of(path)?)
     }
     fn entry_row_of(&self, path:&Path) -> Option<usize> {
@@ -814,6 +864,7 @@ impl Tab {
         slot.as_ref().and_then(|index|index.rows.get(path).copied())
     }
     pub fn filtered_count(&self) -> usize {
+        if let Some(rows)=&self.search_rows { return rows.len(); }
         // No query: every entry is a row, which keeps the count O(1) while a 100k-row listing is
         // still streaming in (each batch appends) and on every full projection.
         if self.search.is_empty() {return self.entries.len();}
@@ -915,10 +966,13 @@ impl Explorer {
     #[must_use] pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     /// Activates `index`. The tab left behind drops its listing (the caller rescans the new active tab);
-    /// its path, scroll, selection and search state stay.
+    /// its path, scroll and selection stay; its search results do not (they belong to the tab that ran them).
     pub fn switch_tab(&mut self, index:usize) -> bool {
         if index>=self.tabs.len() { return false; }
-        if index!=self.active { self.tabs[self.active].release_entries(); }
+        if index!=self.active {
+            self.tabs[self.active].set_search_rows(None);
+            self.tabs[self.active].release_entries();
+        }
         self.active=index;
         true
     }
@@ -933,7 +987,7 @@ impl Explorer {
         }
     }
     pub fn new_tab(&mut self) { let path=self.tab().path().to_path_buf(); self.new_tab_at(path); }
-    pub fn new_tab_at(&mut self,path:PathBuf) { self.tabs.push(Tab::new(path)); self.active=self.tabs.len()-1; self.generation+=1; }
+    pub fn new_tab_at(&mut self,path:PathBuf) { self.tabs[self.active].set_search_rows(None); self.tabs.push(Tab::new(path)); self.active=self.tabs.len()-1; self.generation+=1; }
     pub fn next_generation(&mut self) -> u64 { self.begin_listing(true) }
     /// Bumps the generation for a live refresh: the rows stay on screen and the worker sends one
     /// complete listing to merge, instead of batches the UI would clear and repaint.
@@ -1604,6 +1658,9 @@ mod filter_cache_tests;
 #[cfg(test)]
 #[path = "tests/listing_stream_tests.rs"]
 mod listing_stream_tests;
+#[cfg(test)]
+#[path = "tests/search_visible_tests.rs"]
+mod search_visible_tests;
 
 extern crate self as flamewm_explorer;
 

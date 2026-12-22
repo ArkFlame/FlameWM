@@ -35,9 +35,9 @@ fn target_directory_is_the_current_folder_without_an_entry_context() {
 #[test]
 fn blank_search_query_clears_results_and_reports_it() {
     let (mut app, _scan_rx) = app_at("/tmp");
-    app.search_rows = Some(Vec::new());
+    app.model.tab_mut().set_search_rows(Some(Vec::new()));
     app.start_search("   ".to_string());
-    assert!(app.search_rows.is_none());
+    assert!(app.model.tab().search_rows().is_none());
     assert!(!app.search_running);
     assert_eq!(app.model.status, "Search cleared");
 }

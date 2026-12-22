@@ -116,7 +116,6 @@ impl ExplorerApp {
             search_id: 0,
             search_text: String::new(),
             search_running: false,
-            search_rows: None,
             search_paths: None,
             watch: None,
             watched: None,

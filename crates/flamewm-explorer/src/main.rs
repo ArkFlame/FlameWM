@@ -955,7 +955,7 @@ struct ExplorerApp {
     search_text: String,
     /// True between a job's start and its `Done`, so re-committing the identical query does not restart the walk.
     search_running: bool,
-    search_rows: Option<Vec<Entry>>,
+    /// Paths of the shown search results, for de-duplicating streamed hits (the rows live on the tab).
     search_paths: Option<std::collections::HashSet<PathBuf>>,
     watch: Option<DirWatch>,
     watched: Option<PathBuf>,
@@ -1593,6 +1593,10 @@ mod input_focus_tests;
 #[cfg(test)]
 #[path = "tests/preview_key_tests.rs"]
 mod preview_key_tests;
+
+#[cfg(test)]
+#[path = "tests/search_visible_app_tests.rs"]
+mod search_visible_app_tests;
 
 #[cfg(test)]
 #[path = "tests/navigation_worker_tests.rs"]

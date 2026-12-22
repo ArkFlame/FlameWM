@@ -1333,7 +1333,7 @@ impl ExplorerApp {
                     self.cancel_job();
                     return;
                 }
-                if self.search_rows.is_some() {
+                if self.model.tab().search_rows().is_some() {
                     self.clear_search();
                     self.model.status = "Search cleared".into();
                     return;
@@ -1467,11 +1467,6 @@ impl ExplorerApp {
             return None;
         }
         let path = tab.selected_paths.iter().next()?;
-        if let Some(rows) = self.search_rows.as_ref()
-            && let Some(entry) = rows.iter().find(|entry| &entry.path == path)
-        {
-            return Some(entry.clone());
-        }
         tab.entry_for_path(path).cloned()
     }
 

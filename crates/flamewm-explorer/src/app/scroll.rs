@@ -167,14 +167,6 @@ impl ExplorerApp {
         (top, (self.window.1 - STATUS_STRIP_HEIGHT - top).max(0.0))
     }
 
-    /// Entries in the list, counting search results while a search is active.
-    pub(crate) fn scroll_total(&self) -> usize {
-        match self.search_rows.as_ref() {
-            Some(results) => results.len(),
-            None => self.model.tab().filtered_count(),
-        }
-    }
-
     /// Column dividers move with the pointer in window coordinates. Each motion applies only its own delta.
     pub(crate) fn column_grip(&mut self, divider: Divider, e: &UiActionEvent) {
         match e.phase {
@@ -202,7 +194,7 @@ impl ExplorerApp {
     pub(crate) fn scrollbar_event(&mut self, action: &str, e: &UiActionEvent) {
         let (track_top, track_h) = self.scrollbar_track();
         let rows = self.visible_rows();
-        let total = self.scroll_total();
+        let total = self.model.tab().filtered_count();
         match e.phase {
             UiActionPhase::Press if e.button == 1 && e.inside => {
                 let origin = self.origin(rows);

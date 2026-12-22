@@ -938,11 +938,13 @@ impl ExplorerApp {
         // The field shows only the query: a plain placeholder when empty, and the clear button while a search is active.
         match self.edit {
             Some(EditMode::Search) => {}
-            _ if self.search_rows.is_some() => doc.text_ref("search-text", &self.search_text)?,
+            _ if self.model.tab().search_rows().is_some() => {
+                doc.text_ref("search-text", &self.search_text)?
+            }
             _ => doc.text_ref("search-text", "Search")?,
         }
         self.project_field_parts(doc, &SEARCH_FIELD, matches!(self.edit, Some(EditMode::Search)), true)?;
-        doc.visible("search-clear", self.search_rows.is_some())?;
+        doc.visible("search-clear", self.model.tab().search_rows().is_some())?;
         doc.text_ref("menu-connect-label", "Connect to Server…")?;
         doc.text_ref(
             "menu-hidden-label",
@@ -1176,7 +1178,7 @@ impl ExplorerApp {
             )
         } else if self.activity.is_none()
             && self.model.status.is_empty()
-            && self.search_rows.is_none()
+            && tab.search_rows().is_none()
             && tab.search.is_empty()
             && tab.entries.is_empty()
         {
@@ -1247,7 +1249,7 @@ impl ExplorerApp {
             let selected_path = self.selected();
             let many = self.model.tab().selected_paths.len() > 1;
             let in_trash = self.is_trash_files(tab.path());
-            let searching = self.search_rows.is_some();
+            let searching = tab.search_rows().is_some();
             let enabled = self.menu_enabled(selected_path.as_deref(), many, in_trash, searching);
             // Offered indices, in menu order. A fixed array keeps this pass allocation-free: the menu
             // can stay open across frames, and a Vec allocated on every projection.
@@ -1436,7 +1438,7 @@ impl ExplorerApp {
         let (track_top, track_h) = self.scrollbar_track();
         let track_x = self.window.0 - SCROLLBAR_TRACK_WIDTH;
         if let Some((thumb_top, thumb_len)) =
-            scroll::thumb_geometry(track_h, self.scroll_total(), rows, origin)
+            scroll::thumb_geometry(track_h, self.model.tab().filtered_count(), rows, origin)
         {
             doc.position("scroll-track", track_x, track_top)?;
             doc.size("scroll-track", SCROLLBAR_TRACK_WIDTH, track_h)?;
@@ -1508,7 +1510,7 @@ impl ExplorerApp {
             return self.project_rows_positions(doc);
         }
         let mut window: [Option<&Entry>; ROW_SLOTS] = [None; ROW_SLOTS];
-        match self.search_rows.as_ref() {
+        match tab.search_rows() {
             Some(results) => {
                 for (slot, entry) in results.iter().skip(first).take(ROW_SLOTS).enumerate() {
                     window[slot] = Some(entry);
@@ -1546,7 +1548,7 @@ impl ExplorerApp {
             *shown = y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5;
         }
         if let Some(queue) = self.thumb_queue.as_ref()
-            && (self.search_rows.is_some() || thumb_pass_changed(tab, origin, rows, &visible))
+            && (tab.search_rows().is_some() || thumb_pass_changed(tab, origin, rows, &visible))
         {
             self.thumbs.borrow_mut().start_pass_keeping(queue, |key| {
                 // Window position `pos` holds the entry of absolute row `first + pos`, shown by slot

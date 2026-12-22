@@ -33,7 +33,7 @@ impl ExplorerApp {
     }
 
     pub(crate) fn clear_search(&mut self) {
-        self.search_rows = None;
+        self.model.tab_mut().set_search_rows(None);
         self.search_paths = None;
         self.search_running = false;
         if let Some(search) = self.search.as_mut() {
@@ -66,16 +66,17 @@ impl ExplorerApp {
             .as_ref()
             .is_some_and(|search| search.has_root(&root));
         let keep_hits = same_root
-            && self.search_rows.as_ref().is_some_and(|rows| {
+            && self.model.tab().search_rows().is_some_and(|rows| {
                 crate::search::extends_query(&query, &self.search_text)
                     && rows.iter().all(|entry| entry.path.starts_with(&root))
             });
-        if keep_hits
-            && let Some(rows) = self.search_rows.as_mut()
-        {
-            rows.retain(|entry| crate::search::name_matches(&entry.name, &query));
-            self.search_paths =
-                Some(rows.iter().map(|entry| entry.path.clone()).collect());
+        if keep_hits {
+            self.search_paths = self.model.tab_mut().edit_search_rows(|rows| {
+                rows.retain(|entry| crate::search::name_matches(&entry.name, &query));
+                rows.iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<std::collections::HashSet<PathBuf>>()
+            });
         }
         let hidden = self.model.hidden;
         let query_text = query.clone();
@@ -89,7 +90,7 @@ impl ExplorerApp {
                 self.search_text = query_text;
                 self.search_running = true;
                 if !keep_hits {
-                    self.search_rows = Some(Vec::new());
+                    self.model.tab_mut().set_search_rows(Some(Vec::new()));
                     self.search_paths = Some(std::collections::HashSet::new());
                 }
                 self.model.status = "Searching…".into();
@@ -113,31 +114,37 @@ impl ExplorerApp {
         for event in events {
             match event {
                 SearchEvent::Batch { id, hits } if id == self.search_id => {
-                    let rows = self.search_rows.get_or_insert_with(Vec::new);
-                    if self
-                        .search_paths
-                        .as_ref()
-                        .is_none_or(|paths| paths.len() != rows.len())
-                    {
-                        self.search_paths =
-                            Some(rows.iter().map(|entry| entry.path.clone()).collect());
+                    if self.model.tab().search_rows().is_none() {
+                        self.model.tab_mut().set_search_rows(Some(Vec::new()));
                     }
-                    let paths = self
-                        .search_paths
-                        .get_or_insert_with(std::collections::HashSet::new);
-                    for hit in hits {
-                        if paths.insert(hit.path.clone()) {
-                            rows.push(Entry::new(
-                                hit.path,
-                                hit.name,
-                                hit.directory,
-                                hit.symlink,
-                                hit.size,
-                                hit.modified,
-                            ));
+                    let search_paths = &mut self.search_paths;
+                    let Some(count) = self.model.tab_mut().edit_search_rows(|rows| {
+                        if search_paths
+                            .as_ref()
+                            .is_none_or(|paths| paths.len() != rows.len())
+                        {
+                            *search_paths =
+                                Some(rows.iter().map(|entry| entry.path.clone()).collect());
                         }
-                    }
-                    self.model.status = format!("Searching… {} found", rows.len());
+                        let paths = search_paths
+                            .get_or_insert_with(std::collections::HashSet::new);
+                        for hit in hits {
+                            if paths.insert(hit.path.clone()) {
+                                rows.push(Entry::new(
+                                    hit.path,
+                                    hit.name,
+                                    hit.directory,
+                                    hit.symlink,
+                                    hit.size,
+                                    hit.modified,
+                                ));
+                            }
+                        }
+                        rows.len()
+                    }) else {
+                        continue;
+                    };
+                    self.model.status = format!("Searching… {count} found");
                 }
                 SearchEvent::Done {
                     id,
@@ -149,12 +156,13 @@ impl ExplorerApp {
                         continue;
                     }
                     let query = self.search_text.as_str();
-                    if let Some(rows) = self.search_rows.as_mut() {
+                    let count = self.model.tab_mut().edit_search_rows(|rows| {
                         rows.sort_by_cached_key(|entry| {
                             crate::search::result_order(query, &entry.name)
                         });
-                    }
-                    let count = self.search_rows.as_ref().map_or(0, Vec::len);
+                        rows.len()
+                    });
+                    let count = count.unwrap_or(0);
                     self.model.status = if crate::search::hit_cap_reached(count) {
                         crate::search::cap_notice()
                     } else {
@@ -169,25 +177,15 @@ impl ExplorerApp {
         }
     }
 
-    /// Entries shown in the file pane: search results replace the folder listing while active.
-    /// First window row: the search-result window when searching, else the folder window.
+    /// First window row of the visible rows (search results while they show, else the folder).
     pub(crate) fn origin(&self, rows: usize) -> usize {
-        match self.search_rows.as_ref() {
-            Some(results) => self
-                .model
-                .tab()
-                .scroll
-                .min(results.len().saturating_sub(rows)),
-            None => self.model.tab().window_start(rows),
-        }
+        self.model.tab().window_start(rows)
     }
 
+    /// Visible row `index`: a shown search result, else the folder row.
     pub(crate) fn entry_at(&self, index: isize) -> Option<&Entry> {
         let index = usize::try_from(index).ok()?;
-        match self.search_rows.as_ref() {
-            Some(results) => results.get(index),
-            None => self.model.tab().visible_nth(index),
-        }
+        self.model.tab().visible_nth(index)
     }
 
     /// Rows that fit between the column header and the status strip. Paint, hit-testing and keys all use this.
@@ -221,14 +219,9 @@ impl ExplorerApp {
             .as_ref()
             .and_then(|p| tab.visible_index_of(p))
             .unwrap_or(0);
-        // No active filter: match names in place instead of collecting every name into a Vec.
-        // With a filter, walk the filter iterator itself: collecting every visible name used to
-        // allocate up to ~800 KB per typed character in a 100k-row folder.
-        let matched = if tab.search.is_empty() {
-            view::typeahead_match_entries(&tab.entries, &self.typed, from)
-        } else {
-            tab.typeahead_match(&self.typed, from)
-        };
+        // Tab matches the visible rows: search results while they show, else the folder. It matches in
+        // place (no Vec of names per keystroke).
+        let matched = tab.typeahead_match(&self.typed, from);
         if let Some(index) = matched {
             let Some(path) = tab.visible_nth(index).map(|entry| entry.path.clone()) else {
                 return;
