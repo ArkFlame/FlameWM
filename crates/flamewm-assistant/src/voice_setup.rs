@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use flamewm_assistant_core::{
     AssistantError, CancelToken, CurlFetcher, DiskModelStore, ModelStore, ProcessRunner, Sha256,
@@ -21,6 +23,10 @@ const LOCK: &str = "setup.lock";
 /// Held by a background run for its whole retry episode, retry delays included. The setup lock is
 /// free between attempts, so without this a second background run would start a full attempt there.
 const EPISODE_LOCK: &str = "background.lock";
+/// Probes hold a lock for an instant, so a busy answer is retried for about 100 ms before it counts
+/// as a real holder.
+const BUSY_RETRIES: u32 = 25;
+const BUSY_STEP: Duration = Duration::from_millis(4);
 /// One line per state, written by the background setup. Shared with the assistant window.
 pub const STATUS_FILE: &str = "status";
 /// Upstream pip bootstrap, used only when `python3` has no `ensurepip`. Pinned by SHA-256.
@@ -349,14 +355,18 @@ impl SetupLock {
             .mode(0o600)
             .custom_flags(flamewm_api::safe_config::O_NOFOLLOW)
             .open(dir.join(name))?;
-        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                AssistantError::Io(SETUP_BUSY.into())
-            } else {
-                AssistantError::Io(format!("cannot lock the voice setup: {error}"))
+        for _ in 0..BUSY_RETRIES {
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(BUSY_STEP);
+                }
+                Err(error) => {
+                    return Err(AssistantError::Io(format!("cannot lock the voice setup: {error}")));
+                }
             }
-        })?;
-        Ok(Self { _file: file })
+        }
+        Err(AssistantError::Io(SETUP_BUSY.into()))
     }
 }
 
@@ -367,8 +377,8 @@ pub fn setup_in_progress(dir: &Path) -> bool {
     lock_held(dir, LOCK) || lock_held(dir, EPISODE_LOCK)
 }
 
-/// Probes a lock file without waiting. Another open description holding it means held; a missing
-/// file is never held.
+/// Probes a lock file without waiting. A shared probe is refused only by an exclusive holder, so two
+/// probes never report each other as held; a missing file is never held.
 fn lock_held(dir: &Path, name: &str) -> bool {
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
@@ -377,8 +387,9 @@ fn lock_held(dir: &Path, name: &str) -> bool {
     else {
         return false;
     };
-    // A successful probe holds the lock until `file` drops at the end of this function.
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+    // A successful probe holds the shared lock until `file` drops at the end of this function. An
+    // exclusive acquire that meets it retries briefly in `acquire_named`.
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
         Ok(()) => false,
         Err(error) => error.kind() == io::ErrorKind::WouldBlock,
     }

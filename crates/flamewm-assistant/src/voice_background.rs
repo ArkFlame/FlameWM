@@ -48,6 +48,9 @@ pub fn run() -> Result<(), String> {
         Err(AssistantError::Io(message)) if message == SETUP_BUSY => return Ok(()),
         Err(error) => return Err(error.to_string()),
     };
+    // A status left by an earlier run is stale. A window that follows this run must not read it as a
+    // failure of this one, so it goes before the first attempt.
+    let _ = fs::remove_file(dir.join(STATUS_FILE));
     run_with(&dir, RETRY_DELAY, setup_default)
 }
 
@@ -262,19 +265,10 @@ mod tests {
     #[test]
     fn startup_needs_a_background_setup_only_when_speech_is_on_and_voice_is_not_ready() {
         let dir = scratch("startup");
-        assert!(
-            !startup_setup_needed(false, &dir),
-            "speech off never starts setup"
-        );
-        assert!(
-            startup_setup_needed(true, &dir),
-            "speech on and not ready starts setup"
-        );
+        assert!(!startup_setup_needed(false, &dir), "speech off never starts setup");
+        assert!(startup_setup_needed(true, &dir), "speech on and not ready starts setup");
         write_ready(&dir);
-        assert!(
-            !startup_setup_needed(true, &dir),
-            "a ready voice is not set up again"
-        );
+        assert!(!startup_setup_needed(true, &dir), "a ready voice is not set up again");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -394,10 +388,7 @@ mod tests {
         let episode = SetupLock::acquire_episode(&dir).expect("episode lock");
         assert!(!startup_setup_needed(true, &dir), "the held episode lock blocks a second start");
         drop(episode);
-        assert!(
-            startup_setup_needed(true, &dir),
-            "a finished run lets the next start proceed"
-        );
+        assert!(startup_setup_needed(true, &dir), "a finished run lets the next start proceed");
         let _ = fs::remove_dir_all(&dir);
     }
 }
