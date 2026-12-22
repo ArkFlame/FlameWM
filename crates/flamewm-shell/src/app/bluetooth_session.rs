@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use flamewm_integrations_linux::bluetooth_agent::{Decision, PromptKind};
-use flamewm_shell::bluetooth_dialog::{button_activation, PairingState, Shown};
+use flamewm_shell::bluetooth_dialog::{PairingState, Shown, button_activation};
 use flamewm_shell::projection;
 use flamewm_ui_x11::{SurfaceRuntime, UiBackendError};
 
@@ -175,6 +175,11 @@ impl ShellLoop {
         let decision = self.bluetooth_dialog.borrow_mut().accept(&kind);
         if let Some(decision) = decision {
             report(agent.decide(id, decision));
+            // The user's own answer is not a cancel: go idle so the next sync closes the card
+            // instead of reading the emptied queue as "Pairing was cancelled."
+            self.bluetooth_dialog
+                .borrow_mut()
+                .set_state(PairingState::Idle);
         }
     }
 }
