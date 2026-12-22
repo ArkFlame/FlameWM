@@ -4,6 +4,7 @@ use super::*;
 use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use smithay::backend::input::{GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent};
 use smithay::input::keyboard::ModifiersState;
+use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
 };
@@ -222,6 +223,14 @@ impl State {
     ) {
         let next: Option<KeyboardShortcutsInhibitor> = focus
             .as_ref()
+            .filter(|surface| {
+                surface.client().is_some_and(|client| {
+                    crate::compat::global_visible(
+                        &client,
+                        "zwp_keyboard_shortcuts_inhibit_manager_v1",
+                    )
+                })
+            })
             .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(surface));
         if self.active_shortcuts_inhibitor == next {
             return;
