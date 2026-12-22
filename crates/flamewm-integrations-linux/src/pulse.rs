@@ -44,6 +44,8 @@ struct ReconcileState {
     endpoints: Vec<AudioEndpointSnapshot>,
     streams: Vec<AudioStreamSnapshot>,
     pending: u8,
+    /// A list ended in error, so its partial contents must not replace the cached state.
+    failed: bool,
 }
 
 /// How a subscription event or a write acknowledgement touched one object.
@@ -774,7 +776,8 @@ fn request_sink_list(
             endpoint.is_default = lock(&state).default_sink_name == endpoint.name;
             lock(&state).endpoints.push(endpoint);
         }
-        _ => complete_audio_list(&state, &pass),
+        ListResult::End => complete_audio_list(&state, &pass, false),
+        ListResult::Error => complete_audio_list(&state, &pass, true),
     });
 }
 
@@ -789,7 +792,8 @@ fn request_source_list(
             endpoint.is_default = lock(&state).default_source_name == endpoint.name;
             lock(&state).endpoints.push(endpoint);
         }
-        _ => complete_audio_list(&state, &pass),
+        ListResult::End => complete_audio_list(&state, &pass, false),
+        ListResult::Error => complete_audio_list(&state, &pass, true),
     });
 }
 
@@ -800,14 +804,16 @@ fn request_stream_list(
 ) {
     let _operation = introspector.get_sink_input_info_list(move |result| match result {
         ListResult::Item(info) => lock(&state).streams.push(stream_from_info(info)),
-        _ => complete_audio_list(&state, &pass),
+        ListResult::End => complete_audio_list(&state, &pass, false),
+        ListResult::Error => complete_audio_list(&state, &pass, true),
     });
 }
 
-fn complete_audio_list(state: &Arc<Mutex<ReconcileState>>, pass: &FullPass) {
+fn complete_audio_list(state: &Arc<Mutex<ReconcileState>>, pass: &FullPass, failed: bool) {
     let completed = {
         let mut state = lock(state);
         state.pending = state.pending.saturating_sub(1);
+        state.failed |= failed;
         (state.pending == 0).then(|| std::mem::take(&mut *state))
     };
     if let Some(state) = completed {
@@ -815,8 +821,15 @@ fn complete_audio_list(state: &Arc<Mutex<ReconcileState>>, pass: &FullPass) {
     }
 }
 
-/// Splits a completed enumeration into the cached lists, publishes them and ends the pass.
+/// Splits a completed enumeration into the cached lists, publishes them and ends the pass. A pass with
+/// a failed list is discarded like a failed patch pass: publishing it would replace the cache with
+/// partial lists, and the next pass must enumerate in full again.
 fn finish_full_pass(pass: &FullPass, state: ReconcileState) {
+    if state.failed {
+        lock(&pass.hub.controller).reconcile_aborted(pass.generation);
+        end_pass(&pass.hub, pass.epoch, None);
+        return;
+    }
     let (mut sinks, mut sources): (Vec<AudioEndpointSnapshot>, Vec<AudioEndpointSnapshot>) = state
         .endpoints
         .into_iter()
