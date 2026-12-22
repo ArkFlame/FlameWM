@@ -676,9 +676,13 @@ impl BluetoothState {
     /// Drops everything the snapshot advertises for `path`: the adapter is gone, so its powered
     /// and discovery state and its devices must not outlive it.
     fn forget_adapter(&mut self, path: &str) {
+        // Removed before the `||` chain: a short-circuit would leave a stale `Discovering`
+        // flag behind whenever the adapter was still powered or available, and the snapshot
+        // publishes that flag regardless of `available`.
+        let discovery_cleared = self.discovering.remove(path).is_some();
         let changed = self.available
             || self.powered
-            || self.discovering.remove(path).is_some()
+            || discovery_cleared
             || self.devices.values().any(device_visible);
         self.available = false;
         self.powered = false;
@@ -1699,6 +1703,29 @@ mod tests {
         ]);
         assert!(state.apply_signal(&removed));
         assert_eq!(state.snapshot().devices.len(), 2);
+    }
+
+    #[test]
+    fn adapter_removal_clears_discovery_while_it_was_powered() {
+        let mut state = fixture_state();
+        let discovering_on = changed_signal(
+            ADAPTER,
+            ADAPTER_INTERFACE,
+            props(vec![("Discovering", MessageItem::Bool(true))]),
+        );
+        assert!(state.apply_signal(&discovering_on));
+        assert!(state.snapshot().discovering);
+
+        let mut removed = Message::new_signal("/", OBJECT_MANAGER_INTERFACE, "InterfacesRemoved")
+            .expect("removed");
+        removed.append_items(&[
+            MessageItem::ObjectPath(Path::new(ADAPTER.to_owned()).expect("path")),
+            MessageItem::new_array(vec![strs(ADAPTER_INTERFACE)]).expect("array"),
+        ]);
+        assert!(state.apply_signal(&removed));
+        let snapshot = state.snapshot();
+        assert!(!snapshot.available);
+        assert!(!snapshot.discovering);
     }
 
     #[test]
