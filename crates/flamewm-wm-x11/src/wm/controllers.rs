@@ -60,6 +60,17 @@ impl<C: Connection> Wm<'_, C> {
         to_root_rect(self.work_area())
     }
 
+    /// Work area for a placement that no output contains: the primary output, else the first
+    /// output, else the strut-reduced screen. A closed lid withholds the built-in panel from
+    /// `output_work_areas`, so this never selects the panel while another output remains.
+    pub(super) fn placement_work_area(&self) -> RootRect {
+        self.output_work_areas
+            .iter()
+            .find(|output| output.primary)
+            .or_else(|| self.output_work_areas.first())
+            .map_or_else(|| self.work_root(), |output| to_root_rect(output.work_area))
+    }
+
     pub(super) fn controller_for(&mut self, client: Window) -> Option<ControllerState> {
         let state = self.clients.get(&client)?;
         let res = self.registry.lookup_by_client(client)?;

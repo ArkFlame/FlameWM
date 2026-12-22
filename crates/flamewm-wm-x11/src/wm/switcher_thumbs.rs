@@ -3,8 +3,8 @@
 //! Pure: no X state, no pixels, no allocation beyond the cache itself. The capture path (a later
 //! slice) asks `thumb_size` for the target rect, keys its pixels by `ThumbKey`, and stores them in
 //! `ThumbCache`, which evicts the least recently shown entry once `MAX_THUMBS` is reached. Captures
-//! are lazy (taken when the switcher opens) and freed on close or eviction; nothing stays resident
-//! while idle (see docs/backlog/alttab.md).
+//! are lazy (taken when the switcher opens) and replaced on recapture or eviction; a stale frame is
+//! kept as the last image until its replacement lands (see `switcher_thumb_provider`).
 
 use std::collections::VecDeque;
 
@@ -174,6 +174,16 @@ impl<V> ThumbCache<V> {
         self.entries.iter().map(|(key, _)| key.window)
     }
 
+    /// Most recent key for `window`. This names the last image to keep showing while a capture for
+    /// the key currently on screen is pending (a resize changes the key).
+    pub(crate) fn last_key_for_window(&self, window: u32) -> Option<ThumbKey> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(key, _)| key.window == window)
+            .map(|(key, _)| *key)
+    }
+
     /// True when `window` holds an entry captured at a source size other than `(src_w, src_h)`.
     pub(crate) fn has_other_size(&self, window: u32, src_w: u32, src_h: u32) -> bool {
         self.entries
@@ -258,6 +268,24 @@ mod tests {
         };
         assert_eq!(cache.get(resized), None);
         assert_eq!(cache.get(key(7)), Some(&1));
+    }
+
+    #[test]
+    fn last_key_for_window_serves_the_previous_size() {
+        let mut cache = ThumbCache::with_capacity(4);
+        cache.insert(key(7), 1);
+        let resized = ThumbKey {
+            src_w: 640,
+            ..key(7)
+        };
+        assert_eq!(cache.last_key_for_window(7), Some(key(7)));
+        assert_eq!(cache.last_key_for_window(8), None);
+        cache.insert(resized, 2);
+        assert_eq!(
+            cache.last_key_for_window(7),
+            Some(resized),
+            "the newest frame of the window is the fallback"
+        );
     }
 
     #[test]

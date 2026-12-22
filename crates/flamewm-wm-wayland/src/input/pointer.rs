@@ -578,6 +578,9 @@ impl State {
                 } => {
                     let (dx, dy) = grab_delta(pointer, (location.x, location.y));
                     let activated = move_activated(dx, dy);
+                    if activated && let Some(live) = self.grab.as_mut() {
+                        live.mark_activated();
+                    }
                     // A client-side window draws its own bar: no band in its drag geometry. One
                     // lookup also keeps the pre-move rect for the live-rect guard below; each
                     // `get` walks the managed stack.

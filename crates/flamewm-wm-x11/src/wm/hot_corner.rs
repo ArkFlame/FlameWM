@@ -128,6 +128,9 @@ pub(super) fn corner_sampling_allowed(fullscreen_active: bool) -> bool {
 pub(super) fn root_event_mask() -> EventMask {
     EventMask::SUBSTRUCTURE_REDIRECT
         | EventMask::SUBSTRUCTURE_NOTIFY
+        // The root's own ConfigureNotify lands here after a RandR screen-size change; the WM
+        // handler publishes the new `_NET_DESKTOP_GEOMETRY`/`_NET_WORKAREA` from it.
+        | EventMask::STRUCTURE_NOTIFY
         | EventMask::PROPERTY_CHANGE
         | EventMask::KEY_PRESS
         | EventMask::KEY_RELEASE
@@ -407,9 +410,14 @@ mod tests {
     }
 
     #[test]
-    fn root_mask_never_selects_core_pointer_motion() {
-        assert!(!root_event_mask().contains(EventMask::POINTER_MOTION));
-        assert!(root_event_mask().contains(EventMask::SUBSTRUCTURE_REDIRECT));
+    fn root_mask_selects_own_configure_for_screen_resize() {
+        let mask = root_event_mask();
+        assert!(!mask.contains(EventMask::POINTER_MOTION));
+        assert!(mask.contains(EventMask::SUBSTRUCTURE_REDIRECT));
+        assert!(
+            mask.contains(EventMask::STRUCTURE_NOTIFY),
+            "the root's own ConfigureNotify must reach the RandR publication handler"
+        );
     }
 
     #[test]

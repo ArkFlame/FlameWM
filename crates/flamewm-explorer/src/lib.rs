@@ -895,7 +895,16 @@ impl Explorer {
         self.active=index;
         true
     }
-    pub fn close_tab(&mut self) { if self.tabs.len()>1 {self.tabs.remove(self.active);self.active=self.active.min(self.tabs.len()-1);} }
+    /// Closes the active tab. Returns `false` (and keeps the last tab) when it is the only one.
+    pub fn close_tab(&mut self) -> bool {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(self.active);
+            self.active = self.active.min(self.tabs.len() - 1);
+            true
+        } else {
+            false
+        }
+    }
     pub fn new_tab(&mut self) { let path=self.tab().path().to_path_buf(); self.new_tab_at(path); }
     pub fn new_tab_at(&mut self,path:PathBuf) { self.tabs.push(Tab::new(path)); self.active=self.tabs.len()-1; self.generation+=1; }
     pub fn next_generation(&mut self) -> u64 { self.begin_listing(true) }

@@ -47,6 +47,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         output_grids,
         entry_scale_percent: 100,
         output_geometries,
+        surface: work_area,
         default_output,
         icons: crate::entry::projection::ParallelIconService::spawn(root.clone()),
         icon_slots: Vec::new(),

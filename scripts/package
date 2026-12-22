@@ -197,6 +197,10 @@ install -m 0644 "$ROOT/packaging/xdg-desktop-portal/flamewm.portal" \
     "$STAGE/usr/share/xdg-desktop-portal/portals/flamewm.portal"
 install -m 0644 "$ROOT/packaging/dbus-1/org.freedesktop.impl.portal.desktop.flamewm.service" \
     "$STAGE/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.flamewm.service"
+# Session target template (install-manifest.txt): shipped, never started or enabled by a session script.
+install -d -m 0755 "$STAGE/usr/lib/systemd/user"
+install -m 0644 "$ROOT/packaging/systemd/user/flamewm-session.target" \
+    "$STAGE/usr/lib/systemd/user/flamewm-session.target"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/flamewm/LICENSE"
 install -m 0644 "$ROOT/README.md" "$STAGE/usr/share/doc/flamewm/README.md"
 cp -a "$ROOT/LICENSES" "$STAGE/usr/share/doc/flamewm/LICENSES"

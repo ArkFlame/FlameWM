@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use flamewm_api::ports::ShortcutPort;
 use flamewm_api::shortcuts::{KeyBinding, ShortcutSnapshot};
@@ -20,6 +20,21 @@ pub fn effective_registry(
     let mut desired = ShortcutRegistry::default().bindings().clone();
     for (action, binding) in &persisted {
         desired.insert(action.clone(), KeyBinding::assigned(binding.clone()));
+    }
+    // A default for an action the user never saved (added by a newer release) yields to a chord
+    // the user already bound, instead of silently taking that chord from them on upgrade.
+    let user_chords: BTreeSet<String> = persisted
+        .values()
+        .map(|raw| raw.to_ascii_lowercase())
+        .collect();
+    for (action, binding) in &mut desired {
+        let taken = binding
+            .0
+            .as_deref()
+            .is_some_and(|raw| user_chords.contains(&raw.to_ascii_lowercase()));
+        if taken && !persisted.contains_key(action) {
+            *binding = KeyBinding::unassigned();
+        }
     }
     for (action, chord) in ASSISTANT_CHORDS {
         if !assistant_enabled {
@@ -370,6 +385,24 @@ mod effective_registry_tests {
         assert_eq!(
             enabled.binding(ACTION_OPEN_ASSISTANT_SUPER),
             Some(&KeyBinding::assigned("Super+Shift+C"))
+        );
+    }
+
+    #[test]
+    fn a_newer_default_yields_to_a_chord_the_user_already_bound() {
+        use flamewm_api::shortcuts::{ACTION_WINDOW_CLOSE_CTRL_Q, ACTION_WINDOW_FULLSCREEN};
+
+        // Saved before WindowCloseCtrlQ existed: the user already owns Ctrl+Q for another action.
+        let persisted =
+            BTreeMap::from([(ACTION_WINDOW_FULLSCREEN.to_owned(), "Ctrl+Q".to_owned())]);
+        let effective = effective_registry(&persisted, false).expect("valid");
+        assert_eq!(
+            effective.binding(ACTION_WINDOW_FULLSCREEN),
+            Some(&KeyBinding::assigned("Ctrl+Q"))
+        );
+        assert_eq!(
+            effective.binding(ACTION_WINDOW_CLOSE_CTRL_Q),
+            Some(&KeyBinding::unassigned())
         );
     }
 

@@ -50,6 +50,7 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libdrm2 | libdrm | Depends | flamewm-wayland DRM backend (dlopen libdrm.so.2; probe requires it for native) | DRM Wayland session fails its probe |
 | libinput10 | libinput | Depends | flamewm-wayland (NEEDED); native input devices | Wayland binary does not start |
 | libudev1 | systemd-libs | Depends | flamewm-wayland (NEEDED); device enumeration | Wayland binary does not start |
+| libseat1 | seatd | Depends | flamewm-wayland drm build (NEEDED libseat.so.1; libseat.pc at build time); seatd backend in logind/seatd.rs when login1 does not answer | Wayland binary does not start |
 | libegl1 | libglvnd | Depends | Wayland EGL renderer (probe requires it on both backends); flamewm-apps GPU blur (dlopen, CPU fallback) | Wayland session fails its probe; X11 uses CPU blur |
 | libgles2 | libglvnd | Depends | Wayland GLES renderer (probe requires it on both backends); flamewm-apps GPU blur (dlopen, CPU fallback) | Wayland session fails its probe; X11 uses CPU blur |
 | libegl-mesa0 | mesa | Depends | Mesa EGL vendor library that glvnd loads behind libegl1 (Wayland EGL renderer) | No Mesa EGL vendor; Wayland session fails its probe |
@@ -124,7 +125,7 @@ depending on the transitional binary. The repeatable native-APT matrix
 - **Xvfb (xvfb)**: used only by `crates/*/tests`. Not runtime.
 - **pw-cli (pipewire-bin), tesseract (tesseract-ocr)**: used only by
   `crates/flamewm-x11-canary` (test harness). Not runtime.
-- **libseat**: probed as informational only; seat access uses systemd-logind over D-Bus.
+- **libseat**: linked (NEEDED) by the `drm` build, so it is listed in the table. Seat access tries systemd-logind over D-Bus first, and uses seatd through libseat only when login1 does not answer.
 - **kwallet-pam and KWallet packages**: a display-manager PAM concern, not a FlameWM binary
   requirement.
 - **Essential or base utilities**: bash, coreutils, util-linux (lsblk, setsid, renice),

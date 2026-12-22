@@ -89,7 +89,8 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 | Open ARK AI | `Super+C` or `Ctrl+Alt+C` (only when enabled) |
 | Switch workspace left / right | `Ctrl+Super+Left` / `Ctrl+Super+Right` |
 | Switch workspace up / down | `Ctrl+Super+Up` / `Ctrl+Super+Down` |
-| Close window | `Alt+F4` |
+| Close window | `Super+Q` or `Ctrl+Q` (`Alt+F4` fallback) |
+| Explorer: close tab | `Ctrl+W` (the last tab closes the window) |
 | Lock session | `Super+L` |
 | Screenshot, all screens | `Print` |
 | Screenshot, region with annotation | `Shift+Print` |

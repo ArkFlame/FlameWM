@@ -444,7 +444,9 @@ use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 
-use crate::model::{Hit, Managed, Mode, Rect, ResizeEdge, Shortcuts, WindowId, WindowModel};
+use crate::model::{
+    Hit, Managed, Mode, MovePlacement, Rect, ResizeEdge, Shortcuts, WindowId, WindowModel,
+};
 use crate::xwayland::{Props, Unmanaged};
 
 /// Per-client data required by `CompositorState`.
@@ -471,6 +473,10 @@ pub enum Grab {
         anchor_y: i32,
         titlebar: bool,
         client_owned: bool,
+        /// Placement at the press, restored when the move ends as a click.
+        placement: MovePlacement,
+        /// Set once the pointer passed the activation threshold; sticks for the rest of the grab.
+        activated: bool,
     },
     Resize {
         id: WindowId,
@@ -487,6 +493,13 @@ impl Grab {
     pub const fn client_owned(self) -> bool {
         match self {
             Self::Move { client_owned, .. } | Self::Resize { client_owned, .. } => client_owned,
+        }
+    }
+
+    /// Records that this move activated. A no-op for resizes.
+    pub fn mark_activated(&mut self) {
+        if let Self::Move { activated, .. } = self {
+            *activated = true;
         }
     }
 
@@ -515,6 +528,14 @@ impl Grab {
             anchor_y,
             titlebar,
             client_owned,
+            placement: MovePlacement {
+                rect: managed.rect,
+                mode: managed.mode,
+                restore: managed.restore,
+                maximize_restore_mode: managed.maximize_restore_mode,
+                maximize_restore_rect: managed.maximize_restore_rect,
+            },
+            activated: false,
         }
     }
 }

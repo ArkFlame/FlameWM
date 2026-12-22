@@ -131,6 +131,9 @@ pub(crate) struct DesktopState {
     pub(crate) output_grids: BTreeMap<OutputId, GridConfig>,
     pub(crate) entry_scale_percent: u16,
     pub(crate) output_geometries: Vec<(OutputId, Rect)>,
+    /// Root-sized surface this desktop paints; updated when a RandR/root `ConfigureNotify`
+    /// changes the root extent (see `surface_after_root_resize`).
+    pub(crate) surface: Rect,
     pub(crate) default_output: OutputId,
     pub(crate) icons: projection::ParallelIconService,
     pub(crate) icon_slots: Vec<Option<IconKey>>,

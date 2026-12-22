@@ -695,8 +695,10 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    /// Ready preview for `window`, or `None` (and a capture is queued). Never reads pixels here:
-    /// `geom` is the batched geometry read (width, height), which yields the cache key's size.
+    /// Ready preview for `window`: the freshest cached frame, or its last frame while a replacement
+    /// capture is queued. `None` (with a capture queued) only when the window has never been captured.
+    /// Never reads pixels here: `geom` is the batched geometry read (width, height), which yields the
+    /// cache key's size.
     fn switcher_thumb(
         &mut self,
         window: Window,
@@ -760,9 +762,10 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    /// A watched window repainted (open or closed): marks its preview dirty, so it is never served
-    /// stale. The damage region is not subtracted here; the arm right before the next capture
-    /// clears it, and `NON_EMPTY` then reports the following paint. A closed switcher only marks.
+    /// A watched window repainted (open or closed): marks its preview stale. The last frame keeps
+    /// showing until the recapture lands, so the row never drops back to the icon. The damage region
+    /// is not subtracted here; the arm right before the next capture clears it, and `NON_EMPTY` then
+    /// reports the following paint. A closed switcher only marks.
     pub(super) fn switcher_damaged(&mut self, window: Window, _damage_id: u32) {
         self.switcher_thumbs.damage(window);
         if self.switcher.is_open() {
@@ -770,8 +773,9 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    /// A managed client reported its size (`ConfigureNotify` on the client window). A size change drops
-    /// its cached thumbnail; a move keeps it. Minimised windows keep their last frame.
+    /// A managed client reported its size (`ConfigureNotify` on the client window). A size change
+    /// keeps the cached frame as the last image but marks it stale for a new-size capture; a move
+    /// keeps it clean. Minimised windows keep their last frame.
     pub(super) fn switcher_client_configured(&mut self, window: Window, width: u16, height: u16) {
         if self
             .clients
@@ -838,9 +842,18 @@ impl<C: Connection> Wm<'_, C> {
         stored
     }
 
-    /// True while an open switcher still has captures queued (the loop must not sleep).
-    pub(crate) fn switcher_thumbs_pending(&self) -> bool {
-        self.switcher.is_open() && self.switcher_thumbs.pending_len() > 0
+    /// How long the loop may sleep for an open switcher's thumbnails: 1 ms while captures are
+    /// queued, otherwise until the earliest throttled replacement is due. `None` when idle.
+    pub(crate) fn switcher_thumbs_wait(&self) -> Option<std::time::Duration> {
+        if !self.switcher.is_open() {
+            return None;
+        }
+        if self.switcher_thumbs.pending_len() > 0 {
+            return Some(std::time::Duration::from_millis(1));
+        }
+        self.switcher_thumbs
+            .next_due_in(monotonic_ms())
+            .map(|ms| std::time::Duration::from_millis(ms.max(1)))
     }
 
     /// Dispatches one key press while the switcher is open. Shared by both key feeds.

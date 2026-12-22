@@ -108,6 +108,9 @@ pub struct ControllerState {
     /// Last title click (release without drag activation); a second one
     /// inside the double-click window toggles maximize.
     pub last_title_click: Option<TitleClick>,
+    /// Placement a move replaced when it activated from snapped or maximized. A release that
+    /// stays inside the double-click slop puts it back, so a drifting tap is only a click.
+    pub pre_activation_placement: Option<PlacementState>,
     /// `false`: motion only moves an outline; the real frame/client change on release.
     pub contents_while_dragging: bool,
     pub window_margin: i32,
@@ -126,7 +129,14 @@ pub struct TitleClick {
 }
 
 const TITLE_DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
-const TITLE_DOUBLE_CLICK_SLOP_PX: i64 = 4;
+/// Distance between the two title clicks that still counts as a double click.
+///
+/// Deliberately larger than the 4 px move-activation threshold: a touchpad tap drifts a few
+/// pixels, and a second click that crosses the drag threshold must still pair with the first one.
+/// `KWin`'s decoration double-click check uses only the platform double-click interval
+/// (`QGuiApplication::styleHints()->mouseDoubleClickInterval()`), so a distance slop above the
+/// drag threshold keeps physical drags working while accepting a moved tap.
+const TITLE_DOUBLE_CLICK_SLOP_PX: i64 = 8;
 
 impl ControllerState {
     #[must_use]
@@ -150,6 +160,7 @@ impl ControllerState {
             hints,
             extents,
             last_title_click: None,
+            pre_activation_placement: None,
             contents_while_dragging: true,
             window_margin: 0,
             last_motion: None,

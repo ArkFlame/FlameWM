@@ -926,6 +926,9 @@ struct ExplorerApp {
     scroll_timer: Option<Sender<()>>,
     /// The window origin or its end-of-glide position changed since the last full projection.
     list_dirty: bool,
+    /// Set when a tab action asks the window to close (Ctrl+W on the last tab); the event loop
+    /// applies it after the event, as Settings does for Ctrl+Q.
+    close_requested: bool,
     /// Resize coalescing (one relayout per interval) and whether its trailing-edge timer is already queued.
     resize_gate: ResizeGate,
     resize_flush_scheduled: bool,
@@ -1411,6 +1414,10 @@ fn run() -> Result<(), String> {
                 UiControllerEvent::Key(key) => {
                     app.key(key);
                     app.sync_scroll();
+                    if app.close_requested {
+                        app.close_requested = false;
+                        document.request_close();
+                    }
                 }
                 // Settled client size: sizes, scroll window and rows all follow from `window` in project.
                 UiControllerEvent::Resized { width, height } => {

@@ -5,14 +5,16 @@
 pub struct OverflowPlan {
     /// Items shown inline, taken from the front of the registry order.
     pub visible: usize,
-    /// Items reachable only through the overflow chevron.
+    /// Items not shown inline; reachable through the overflow chevron when `chevron` is true.
     pub overflow: usize,
-    /// True when `overflow > 0`; the chevron occupies one of the `max_slots`.
+    /// True when the chevron occupies one of the `max_slots`. Never true when `max_slots == 0`,
+    /// because a chevron cannot take a slot that does not exist.
     pub chevron: bool,
 }
 
-/// Fits `total` items into `max_slots` inline slots. When items do not fit, one slot is reserved
-/// for the chevron, so `visible + usize::from(chevron) <= max_slots` always holds.
+/// Fits `total` items into `max_slots` inline slots. When items do not fit and at least one slot
+/// exists, one slot is reserved for the chevron; with no slots there is nowhere to put one. Either
+/// way `visible + usize::from(chevron) <= max_slots` always holds.
 #[must_use]
 pub const fn plan_overflow(total: usize, max_slots: usize) -> OverflowPlan {
     if total <= max_slots {
@@ -23,10 +25,13 @@ pub const fn plan_overflow(total: usize, max_slots: usize) -> OverflowPlan {
         };
     }
     let visible = max_slots.saturating_sub(1);
+    // A chevron needs one of the slots to exist; with zero slots there is nowhere to put it, so
+    // the plan must not claim one and violate `visible + usize::from(chevron) <= max_slots`.
+    let chevron = max_slots > 0;
     OverflowPlan {
         visible,
         overflow: total - visible,
-        chevron: true,
+        chevron,
     }
 }
 
@@ -78,15 +83,17 @@ mod tests {
     }
 
     #[test]
-    fn zero_slots_moves_everything_behind_chevron() {
+    fn zero_slots_has_no_room_for_a_chevron() {
+        let plan = plan_overflow(2, 0);
         assert_eq!(
-            plan_overflow(2, 0),
+            plan,
             OverflowPlan {
                 visible: 0,
                 overflow: 2,
-                chevron: true
+                chevron: false
             }
         );
+        assert_eq!(plan.visible + usize::from(plan.chevron), 0);
     }
 
     #[test]
@@ -99,5 +106,20 @@ mod tests {
                 chevron: true
             }
         );
+    }
+
+    #[test]
+    fn the_slot_invariant_holds_for_every_shape() {
+        for max_slots in 0..=8 {
+            for total in 0..=12 {
+                let plan = plan_overflow(total, max_slots);
+                assert!(
+                    plan.visible + usize::from(plan.chevron) <= max_slots,
+                    "total {total} max_slots {max_slots} produced {plan:?}"
+                );
+                assert_eq!(plan.visible + plan.overflow, total);
+                assert_eq!(plan.chevron, plan.overflow > 0 && max_slots > 0);
+            }
+        }
     }
 }

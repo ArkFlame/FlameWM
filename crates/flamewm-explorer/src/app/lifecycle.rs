@@ -99,6 +99,7 @@ impl ExplorerApp {
             scroll_ticking: false,
             scroll_timer: None,
             list_dirty: false,
+            close_requested: false,
             resize_gate: ResizeGate::default(),
             resize_flush_scheduled: false,
             widths: Widths::default(),

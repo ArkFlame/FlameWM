@@ -25,12 +25,128 @@ pub fn relocate_to_work_area(rect: Rect, source: Rect, target: Rect) -> Rect {
     crate::fit_into(moved, target, 1)
 }
 
+/// Connectors that drive the built-in panel: `eDP`, `LVDS`, `DSI` and parallel `DPI`. `RandR` and
+/// DRM both name connectors by these prefixes, so the classification needs no output metadata.
+///
+/// `KWin` asks `KScreen` for `Output::Capability::Internal` instead
+/// (`.vendor/kwin-master/src/outputconfigurationstore.cpp`); connector prefixes are the only
+/// source the `RandR` snapshot carries here.
+#[must_use]
+pub fn is_internal_connector(connector: &str) -> bool {
+    let connector = connector.to_ascii_lowercase();
+    ["edp", "lvds", "dsi", "dpi"]
+        .iter()
+        .any(|prefix| connector.starts_with(prefix))
+}
+
+/// Drops built-in panel outputs from placement while the lid is shut and another output remains.
+///
+/// `KWin` disables the internal output on a closed lid unless it is the only one
+/// (`.vendor/kwin-master/src/outputconfigurationstore.cpp`: `!isLidClosed || !isInternal ||
+/// outputs.size() == 1`). The window manager cannot disable a CRTC without stealing the display
+/// configuration, so it withholds the panel from placement instead: new windows, drag bounds and
+/// rehomes then only see the surviving outputs, and the standard rehome pass moves windows that
+/// were parked on the panel.
+///
+/// A panel that is the only output stays: with no external display the session must remain
+/// reachable. When the withheld panel held the primary flag, the first remaining output takes it
+/// over so the desktop always names a primary output.
+#[must_use]
+pub fn without_closed_lid_panel<T>(
+    mut outputs: Vec<(T, Rect, Rect, bool)>,
+    lid_closed: bool,
+    is_internal: impl Fn(&T) -> bool,
+) -> Vec<(T, Rect, Rect, bool)> {
+    if !lid_closed {
+        return outputs;
+    }
+    let externals = outputs
+        .iter()
+        .filter(|output| !is_internal(&output.0))
+        .count();
+    if externals == 0 {
+        return outputs;
+    }
+    outputs.retain(|output| !is_internal(&output.0));
+    if !outputs.iter().any(|output| output.3)
+        && let Some(first) = outputs.first_mut()
+    {
+        first.3 = true;
+    }
+    outputs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn area(x: i32, y: i32, width: i32, height: i32) -> Rect {
         Rect::new(x, y, width, height)
+    }
+
+    fn output(name: &str, x: i32, primary: bool) -> (String, Rect, Rect, bool) {
+        (
+            name.to_owned(),
+            area(x, 0, 1280, 800),
+            area(x, 0, 1280, 800),
+            primary,
+        )
+    }
+
+    fn names(outputs: &[(String, Rect, Rect, bool)]) -> Vec<&str> {
+        outputs.iter().map(|output| output.0.as_str()).collect()
+    }
+
+    #[test]
+    fn internal_connector_prefixes_match_case_insensitively() {
+        for connector in ["eDP-1", "EDP-2", "LVDS-1", "lvds-1", "DSI-1", "DPI-1"] {
+            assert!(is_internal_connector(connector), "{connector}");
+        }
+        for connector in ["HDMI-A-1", "DP-1", "DP-2", "Virtual-1", "DVI-I-1", ""] {
+            assert!(!is_internal_connector(connector), "{connector}");
+        }
+    }
+
+    #[test]
+    fn open_lid_keeps_every_output() {
+        let outputs = vec![output("eDP-1", 0, true), output("HDMI-A-1", 1280, false)];
+        let kept =
+            without_closed_lid_panel(outputs, false, |name: &String| is_internal_connector(name));
+        assert_eq!(names(&kept), ["eDP-1", "HDMI-A-1"]);
+    }
+
+    #[test]
+    fn closed_lid_drops_the_panel_and_hands_primary_to_the_external() {
+        let outputs = vec![output("eDP-1", 0, true), output("HDMI-A-1", 1280, false)];
+        let kept =
+            without_closed_lid_panel(outputs, true, |name: &String| is_internal_connector(name));
+        assert_eq!(names(&kept), ["HDMI-A-1"]);
+        assert!(kept[0].3, "the surviving output takes over primary");
+    }
+
+    #[test]
+    fn closed_lid_keeps_an_external_primary_flag_untouched() {
+        let outputs = vec![output("eDP-1", 0, false), output("DP-1", 1280, true)];
+        let kept =
+            without_closed_lid_panel(outputs, true, |name: &String| is_internal_connector(name));
+        assert_eq!(names(&kept), ["DP-1"]);
+        assert!(kept[0].3);
+    }
+
+    #[test]
+    fn closed_lid_keeps_the_panel_when_it_is_the_only_output() {
+        let outputs = vec![output("eDP-1", 0, true)];
+        let kept =
+            without_closed_lid_panel(outputs, true, |name: &String| is_internal_connector(name));
+        assert_eq!(names(&kept), ["eDP-1"]);
+        assert!(kept[0].3);
+    }
+
+    #[test]
+    fn no_outputs_stays_empty() {
+        let kept: Vec<((), Rect, Rect, bool)> =
+            without_closed_lid_panel(Vec::new(), true, |_: &()| true);
+        assert!(kept.is_empty());
     }
 
     #[test]
