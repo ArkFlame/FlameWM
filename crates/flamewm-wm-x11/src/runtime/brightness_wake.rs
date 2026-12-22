@@ -47,8 +47,7 @@ impl BrightnessWake {
                     if readiness.error || readiness.hangup {
                         return FdAction::Remove;
                     }
-                    wake.on_reply();
-                    FdAction::Continue
+                    wake.on_reply()
                 },
             );
             if let Err(error) = registered {
@@ -60,10 +59,18 @@ impl BrightnessWake {
         }
     }
 
-    /// A reply became readable: drain every queued answer on this turn.
-    fn on_reply(&self) {
-        if let Some(runtime) = self.integrations.borrow_mut().as_mut() {
-            self.drain(runtime);
+    /// A reply became readable: drain every queued answer on this turn. A bus that EOFs is readable
+    /// on every turn, so the watch is removed as soon as the bus reports disconnected.
+    fn on_reply(&self) -> FdAction {
+        let mut slot = self.integrations.borrow_mut();
+        let Some(runtime) = slot.as_mut() else {
+            return FdAction::Remove;
+        };
+        self.drain(runtime);
+        if runtime.brightness_bus_connected() {
+            FdAction::Continue
+        } else {
+            FdAction::Remove
         }
     }
 

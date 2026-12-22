@@ -394,16 +394,23 @@ impl LinuxIntegrationRuntime {
         result
     }
 
-    /// System-bus fd carrying queued `SetBrightness` replies. Handed out once, so the reactor watches
-    /// it a single time; `None` when there is no bus or it was already handed out.
+    /// System-bus fd carrying queued `SetBrightness` replies. Handed out once, and only while a write
+    /// is queued, so the reactor watches it a single time and never reads unrelated bus traffic.
+    /// `None` when nothing is queued, there is no bus, or it was already handed out.
     #[must_use]
     pub fn brightness_reply_fd(&self) -> Option<std::os::fd::RawFd> {
-        if self.brightness.wake_armed() {
+        if self.brightness.wake_armed() || !self.brightness.has_pending() {
             return None;
         }
         let fd = self.brightness.bus_fd()?;
         self.brightness.mark_wake_armed();
         Some(fd)
+    }
+
+    /// False once the reply bus is gone; the reactor then drops the reply watch.
+    #[must_use]
+    pub fn brightness_bus_connected(&self) -> bool {
+        self.brightness.bus_fd().is_some()
     }
 
     /// Deadline of the oldest queued brightness write, when no deadline timer is armed yet. Claims

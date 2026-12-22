@@ -178,9 +178,14 @@ impl BacklightProvider {
         self.observed_generation.set(None);
     }
 
-    /// System-bus fd the compositor watches for `SetBrightness` replies.
+    /// System-bus fd the compositor watches for `SetBrightness` replies. `None` once the bus is
+    /// disconnected: a dead fd reads as EOF forever, so the watch must be removed, not re-armed.
+    #[must_use]
     pub fn bus_fd(&self) -> Option<RawFd> {
-        self.pump.as_ref().map(|pump| pump.watch().fd)
+        self.pump
+            .as_ref()
+            .filter(|pump| pump.is_connected())
+            .map(|pump| pump.watch().fd)
     }
 
     pub fn wake_armed(&self) -> bool {
@@ -304,10 +309,10 @@ impl BacklightProvider {
 
     /// Drains queued-write replies. A rejected call retries through sysfs; unanswered calls are
     /// expired by the loop's timeout. The last completion flags the final level for publication.
+    /// Always reads the bus, even with nothing pending: an fd the reactor sees readable but nobody
+    /// drains is re-reported on every turn, which spins the compositor.
     pub fn drain_reply(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
+        let had_pending = !self.pending.is_empty();
         let mut errors: Option<Vec<String>> = None;
         let mut completed = self.completed_rank;
         if let Some(pump) = self.pump.as_ref() {
@@ -349,7 +354,7 @@ impl BacklightProvider {
                 eprintln!("flamewm-wayland: {error}");
             }
         }
-        if self.pending.is_empty() {
+        if had_pending && self.pending.is_empty() {
             self.completed.set(true);
             self.last_queued.set(None);
         }
