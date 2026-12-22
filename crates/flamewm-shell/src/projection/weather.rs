@@ -449,7 +449,12 @@ mod panel_tray_tests {
     const PANEL_VERTICAL_ARTIFACT: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-panel-vertical.rwr"));
 
-    // Verify the combined glyph and pill are centered in each compiled panel.
+    // OBSERVABLE, per compiled panel (horizontal 1080x72, vertical 44x1080 CSS viewport): the
+    // weather glyph is 14px and the temperature pill 11px tall, flush with each other (zero gap,
+    // no overlap), so the pair is one 25px group whose vertical centre equals the entry centre
+    // within 0.01. The pill text is written and the pill has non-zero size inside the entry.
+    // MUTATION: restoring the 8px margin-top, a 17px glyph, the absolute overlay anchored to the
+    // bottom, or the 1px bottom margin fails here.
     fn assert_weather_entry_clears_glyph(
         artifact: &'static [u8],
         viewport: (f32, f32),
@@ -493,11 +498,24 @@ mod panel_tray_tests {
             let entry_centre = button.1 + button.3 / 2.0;
             let glyph_bottom = glyph.1 + glyph.3;
             let pill_bottom = span.1 + span.3;
-            assert!(span.1 >= glyph_bottom - 0.01, "{panel}: glyph {glyph:?} overlaps pill {span:?}");
-            assert!(span.1 - glyph_bottom <= 1.0, "{panel}: unexpected gap {glyph:?} to {span:?}");
-            assert!(((glyph.1 + pill_bottom) / 2.0 - entry_centre).abs() <= 0.5,
-                "{panel}: glyph {glyph:?} and pill {span:?} not centered in {button:?}");
-
+            assert!(
+                (glyph.2 - 14.0).abs() <= 0.01 && (glyph.3 - 14.0).abs() <= 0.01,
+                "{panel}: glyph {glyph:?} is not 14px"
+            );
+            assert!(
+                (span.3 - 11.0).abs() <= 0.01,
+                "{panel}: pill {span:?} is not 11px tall"
+            );
+            assert!(
+                (span.1 - glyph_bottom).abs() <= 0.01,
+                "{panel}: pill top {} not flush with glyph bottom {glyph_bottom} ({span:?} vs {glyph:?})",
+                span.1
+            );
+            let group_centre = (glyph.1 + pill_bottom) / 2.0;
+            assert!(
+                (group_centre - entry_centre).abs() <= 0.01,
+                "{panel}: group centre {group_centre} != entry centre {entry_centre} ({glyph:?} and {span:?} in {button:?})"
+            );
         }
     }
 
@@ -576,5 +594,4 @@ mod panel_tray_tests {
         .unwrap();
         assert_eq!(unknown.foregrounds.len(), 0);
     }
-
 }
