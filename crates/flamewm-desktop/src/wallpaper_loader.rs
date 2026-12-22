@@ -75,6 +75,9 @@ pub struct WallpaperState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WallpaperRequest {
     generation: u64,
+    /// Root canvas extent this request composes for. Part of the pixel identity: a root resize
+    /// makes an otherwise identical path/fit request a new one.
+    canvas: (u32, u32),
     path: PathBuf,
     modified: Option<std::time::SystemTime>,
     fit: WallpaperFit,
@@ -86,7 +89,8 @@ impl WallpaperRequest {
     /// True when both requests would decode and compose exactly the same pixels. The generation is
     /// deliberately excluded so a repeat of the current layout can reuse its decoded raster.
     fn same_inputs(&self, other: &Self) -> bool {
-        self.path == other.path
+        self.canvas == other.canvas
+            && self.path == other.path
             && self.modified == other.modified
             && self.fit == other.fit
             && self.share == other.share
@@ -142,6 +146,9 @@ pub struct WallpaperLoader {
     #[cfg_attr(test, allow(dead_code))] // read only by `main`, which is cfg-excluded under test
     wake_read: UnixStream,
     next_generation: u64,
+    /// Root canvas the worker composes for; [`WallpaperLoader::resize`] retargets it in place
+    /// instead of restarting the worker.
+    canvas: (u32, u32),
     state: WallpaperState,
     /// Inputs that produced the image in `state`. A repeat of the same path/fit/monitors/share
     /// reuses that decoded raster instead of decoding and uploading the same pixels again.
@@ -177,7 +184,7 @@ impl WallpaperLoader {
             .spawn(move || {
                 let _ = flamewm_session_core::diagnostics::guard("wallpaper", move || {
                     flamewm_integrations_linux::background::lower_current_thread();
-                    wallpaper_worker(worker_control, (width, height), worker_root, wake_write);
+                    wallpaper_worker(worker_control, worker_root, wake_write);
                 });
             })
             .map_err(|error| format!("failed to start wallpaper loader: {error}"))?;
@@ -186,6 +193,7 @@ impl WallpaperLoader {
             worker: Some(worker),
             wake_read,
             next_generation: 0,
+            canvas: (width.max(1), height.max(1)),
             state: WallpaperState::default(),
             applied: None,
             requested: None,
@@ -208,6 +216,7 @@ impl WallpaperLoader {
             .ok();
         let request = WallpaperRequest {
             generation: self.next_generation.saturating_add(1),
+            canvas: self.canvas,
             path,
             modified,
             fit,
@@ -283,6 +292,30 @@ impl WallpaperLoader {
             diagnostic: None,
         };
         Ok(generation)
+    }
+
+    /// Retargets the worker at a new root canvas after a RandR/root resize. An equal extent is a
+    /// no-op. The old canvas's memoized raster and any in-flight request are invalidated, so the
+    /// next request composes exactly once at the new extent instead of scaling the old canvas.
+    /// The visible presentation is kept until that result lands, so the desktop does not flash.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        let canvas = (width.max(1), height.max(1));
+        if self.canvas == canvas {
+            return false;
+        }
+        self.canvas = canvas;
+        let mut state = self.control.lock();
+        // A turn already composing for the old extent can no longer be admitted.
+        self.next_generation = self.next_generation.saturating_add(1);
+        state.latest_generation = self.next_generation;
+        state.pending = None;
+        state.completion = None;
+        state.stale_generation = None;
+        drop(state);
+        self.requested = None;
+        self.applied = None;
+        release_shared_raster();
+        true
     }
 
     /// Admits one worker completion on the caller's turn. Decode and filesystem reads never run
@@ -387,7 +420,6 @@ impl Drop for WallpaperLoader {
 #[allow(clippy::if_not_else)]
 fn wallpaper_worker(
     control: Arc<WorkerControl>,
-    target: (u32, u32),
     packaged_root: PathBuf,
     mut wake_write: UnixStream,
 ) {
@@ -412,7 +444,7 @@ fn wallpaper_worker(
             let state = control.lock();
             state.shutdown || request.generation != state.latest_generation
         };
-        let result = load_wallpaper(&request, target, &packaged_root, &cancelled);
+        let result = load_wallpaper(&request, request.canvas, &packaged_root, &cancelled);
         let mut state = control.lock();
         if state.shutdown {
             return;
@@ -894,6 +926,42 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    #[test]
+    fn resize_retargets_the_canvas_exactly_once() {
+        // CONTRACT: a root resize retargets the existing worker in place; an equal extent is a
+        // no-op so a repeated display signal cannot restart the decode.
+        let mut loader = WallpaperLoader::new(2, 1, packaged_root()).expect("start loader");
+        assert!(loader.resize(4, 2), "a new root canvas retargets");
+        assert_eq!(loader.canvas, (4, 2));
+        assert!(!loader.resize(4, 2), "the same canvas is a no-op");
+        assert!(loader.resize(0, 0), "a zero extent still retargets");
+        assert_eq!(loader.canvas, (1, 1), "clamped to one pixel");
+        assert!(!loader.resize(0, 0), "clamped extent is stable");
+        loader.shutdown();
+    }
+
+    #[test]
+    fn canvas_change_invalidates_the_decoded_identity() {
+        // CONTRACT: the root canvas is part of a wallpaper request's pixel identity. A resized
+        // root must recompose, never reuse the previous canvas raster for the same path.
+        let request = WallpaperRequest {
+            generation: 1,
+            canvas: (1920, 1080),
+            path: PathBuf::from("wallpaper.png"),
+            modified: None,
+            fit: WallpaperFit::Fill,
+            monitors: Vec::new(),
+            share: true,
+        };
+        let mut resized = request.clone();
+        resized.canvas = (2560, 1440);
+        assert!(request.same_inputs(&request));
+        assert!(
+            !request.same_inputs(&resized),
+            "a new root canvas must recompose"
+        );
+    }
+
     fn production_source() -> &'static str {
         let source = include_str!("wallpaper_loader.rs");
         source
@@ -1059,6 +1127,7 @@ mod tests {
         let mut loader = WallpaperLoader::new(1, 1, packaged_root()).expect("start loader");
         let request = WallpaperRequest {
             generation: 2,
+            canvas: (1, 1),
             path: PathBuf::from("new.ppm"),
             modified: None,
             fit: WallpaperFit::Fill,

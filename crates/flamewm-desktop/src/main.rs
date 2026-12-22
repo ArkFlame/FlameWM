@@ -51,7 +51,7 @@ use flamewm_ui_x11::PointerButton;
 use flamewm_ui_x11::{
     RawPress, RawPressWatch, RuntimeImage, UiActionEvent, UiActionPhase, UiColor,
     UiControllerEvent, UiDocumentAccess, UiKeyEvent, UiKeyPhase, UiWindowConfig, UiWindowRole,
-    WindowGeometrySlot, decode_document, pointer_button_from_raw, root_geometry,
+    WindowGeometry, WindowGeometrySlot, decode_document, pointer_button_from_raw, root_geometry,
     run_with_controller_events_role_with_presses_and_reactor_geometry,
 };
 
@@ -139,7 +139,7 @@ use drag::{commit_item_drag, hide_drag_ghost, sync_drag_ghost};
 use output_layout::PROJECTED_CELLS_CALLS;
 use output_layout::{
     ProjectedCellsCache, desktop_surface_rect, grid_for_output, live_output, pointer_on_output,
-    projected_cells, resolve_output_layout,
+    projected_cells, resolve_output_layout, surface_after_root_resize,
 };
 #[cfg(test)]
 use output_layout::{
@@ -304,6 +304,7 @@ pub fn main() -> Result<(), String> {
             output_grids,
             entry_scale_percent,
             output_geometries,
+            surface,
             default_output,
             icons: projection::ParallelIconService::spawn(
                 flamewm_api::paths::workspace_packaged_root(),
@@ -498,6 +499,7 @@ pub fn main() -> Result<(), String> {
     // `MarqueeLink::next_flush_at`, so the loop wakes exactly when the deferred rect is due.
     let marquee_wake = reactor.owned_wake_deadline();
     let geometry_slot = WindowGeometrySlot::default();
+    let geometry_flush = std::rc::Rc::clone(&geometry_slot);
     // Armed while a menu or the delete confirm is open: root presses reach the close path.
     let press_watch = RawPressWatch::default();
     let run_result = run_with_controller_events_role_with_presses_and_reactor_geometry(
@@ -604,9 +606,37 @@ pub fn main() -> Result<(), String> {
             move |document| {
                 if !widgets::is_obscured(&flush_cell.borrow()) && panels_flag.replace(false) {
                     let mut state = flush_cell.borrow_mut();
+                    // A RandR change arrives as a coalesced display/panel signal on the reactor.
+                    // Read the live root extent once per burst instead of polling: a stale root
+                    // leaves the window, wallpaper canvas and grid at the old size.
+                    let (root_width, root_height) = root_geometry().unwrap_or_else(|error| {
+                        eprintln!(
+                            "desktop: root geometry read failed after a display change: {error}; keeping {}x{}",
+                            state.surface.width, state.surface.height
+                        );
+                        (state.surface.width as u32, state.surface.height as u32)
+                    });
+                    let root_changed =
+                        surface_after_root_resize(state.surface, root_width, root_height);
+                    if let Some(next) = root_changed {
+                        state.surface = next;
+                        geometry_flush.set(Some(WindowGeometry {
+                            x: next.x,
+                            y: next.y,
+                            width: next.width as u32,
+                            height: next.height as u32,
+                        }));
+                        // The old canvas's composed raster is invalid now. Retarget the worker
+                        // (dropping its memo) so the re-request below decodes once at the new
+                        // extent instead of scaling the previous canvas.
+                        state
+                            .wallpaper_loader
+                            .resize(next.width as u32, next.height as u32);
+                    }
                     let (next_outputs, next_grids, next_default) =
-                        resolve_output_layout(surface, state.entry_scale_percent);
-                    if next_outputs != state.output_geometries
+                        resolve_output_layout(state.surface, state.entry_scale_percent);
+                    if root_changed.is_some()
+                        || next_outputs != state.output_geometries
                         || next_grids != state.output_grids
                         || next_default != state.default_output
                     {
