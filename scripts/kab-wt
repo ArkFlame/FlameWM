@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# kab-wt NAME: lightweight worktree ../flamewm-webrender-wt/NAME on branch kab/NAME from origin/main.
+# Creation is serialized and skips the 12k theme files: parallel full checkouts stall the disk.
+set -euo pipefail
+repo=$(dirname "$(realpath "$(git -C "$(dirname "$0")" rev-parse --git-common-dir)")")
+dir="$repo-wt/$1"
+exec 9>"$repo/.git/kab-wt.lock"
+flock 9
+git -C "$repo" worktree add -q --no-checkout -B "kab/$1" "$dir" origin/main
+git -C "$dir" sparse-checkout set --no-cone '/*' '!/assets/themes/' '!/docs/fusion/' '!/docs/perf-loop/'
+git -C "$dir" checkout -q
+echo "$dir"
