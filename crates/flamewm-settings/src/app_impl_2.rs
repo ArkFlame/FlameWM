@@ -580,10 +580,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     JobFollow::None,
                 )
             }
-            HotkeyOperation::Reset => self.submit_job(
-                SettingsJob::ResetHotkey(action.to_owned()),
-                JobFollow::None,
-            ),
+            HotkeyOperation::Reset => {
+                self.submit_job(SettingsJob::ResetHotkey(action.to_owned()), JobFollow::None)
+            }
         }
     }
 
@@ -1128,7 +1127,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// The settings projection key: the snapshot revision, folded with the writes still queued on
     /// the worker. It is the input every keyed settings-only section is keyed on.
     pub(crate) fn settings_revision(&self) -> Option<u64> {
-        Some(settings_projection_key(self.client.settings()?.revision, &self.queued_settings))
+        Some(settings_projection_key(
+            self.client.settings()?.revision,
+            &self.queued_settings,
+        ))
     }
 
     pub(crate) fn sync_nav_selection_position(
@@ -1622,7 +1624,10 @@ mod settings_projection_tests {
 
     #[test]
     fn an_adopted_revision_is_its_own_projection_key() {
-        assert_ne!(settings_projection_key(7, &[]), settings_projection_key(8, &[]));
+        assert_ne!(
+            settings_projection_key(7, &[]),
+            settings_projection_key(8, &[])
+        );
     }
 }
 

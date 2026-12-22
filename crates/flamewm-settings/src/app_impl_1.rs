@@ -971,15 +971,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     return Ok(());
                 };
                 let write = match u16::try_from(target) {
-                    Ok(target) if target != current => {
-                        self.submit_job(
-                            SettingsJob::SetShellScale {
-                                output,
-                                percent: target,
-                            },
-                            JobFollow::None,
-                        )
-                    }
+                    Ok(target) if target != current => self.submit_job(
+                        SettingsJob::SetShellScale {
+                            output,
+                            percent: target,
+                        },
+                        JobFollow::None,
+                    ),
                     Ok(_) => Ok(()),
                     Err(_) => Err("display scale out of range".to_owned()),
                 };
@@ -2199,7 +2197,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     .selected_output
                     .clone()
                     .ok_or_else(|| "select an active monitor first".to_owned())?;
-                self.submit_job(SettingsJob::SetShellScale { output, percent }, JobFollow::None)?;
+                self.submit_job(
+                    SettingsJob::SetShellScale { output, percent },
+                    JobFollow::None,
+                )?;
             }
             SettingsAction::DisplayPrimary => self.set_primary_display()?,
             SettingsAction::DisplayRotation(rotation) => self.set_display_rotation(rotation)?,

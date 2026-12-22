@@ -872,7 +872,9 @@ fn run_job<T: ControlTransport>(
         } => {
             client.refresh_displays()?;
             check_generation(client, expected_generation)?;
-            client.set_display_arrangement(placements, now_ms).map(|_| ())
+            client
+                .set_display_arrangement(placements, now_ms)
+                .map(|_| ())
         }
         SettingsJob::SetPrimaryDisplay { output, now_ms } => {
             maybe_refresh(refresh_first, || client.refresh_displays())?;
@@ -884,7 +886,9 @@ fn run_job<T: ControlTransport>(
             now_ms,
         } => {
             maybe_refresh(refresh_first, || client.refresh_displays())?;
-            client.set_display_rotation(output, rotation, now_ms).map(|_| ())
+            client
+                .set_display_rotation(output, rotation, now_ms)
+                .map(|_| ())
         }
         SettingsJob::KeepDisplayMode { now_ms } => client.keep_display_mode(now_ms),
         SettingsJob::RevertDisplayMode => client.revert_display_mode(),

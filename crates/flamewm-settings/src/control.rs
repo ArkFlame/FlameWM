@@ -10,8 +10,8 @@ use flamewm_control_dbus::{ControlClient, ControlSignalClient};
 use flamewm_control_wire::ControlSignal;
 use flamewm_dbus_reactor::BusKind;
 use flamewm_settings_core::{
-    ControlTransport, DragWriteOutcome, DragWriteQueue, SettingsClient, SettingsJob,
-    SettingsState, apply_drag_batch, run_settings_job,
+    ControlTransport, DragWriteOutcome, DragWriteQueue, SettingsClient, SettingsJob, SettingsState,
+    apply_drag_batch, run_settings_job,
 };
 
 use crate::file_chooser::publish_background_completion;

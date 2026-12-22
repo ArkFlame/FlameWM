@@ -33,7 +33,9 @@ pub(crate) enum JobFollow {
     /// pending it saves the kept layout from the snapshot the keep's reply refreshed. `persist` is
     /// the decision taken before the job ran on this thread; a worker reply takes it again when it
     /// lands, because a keep queued before the begin's reply still has to save.
-    KeepDisplay { persist: bool },
+    KeepDisplay {
+        persist: bool,
+    },
     /// A managed media value moved from `previous` to `managed`. The old copy is released once
     /// no other setting names it.
     ReleaseManaged {
@@ -358,7 +360,9 @@ mod keep_display_tests {
             .responses
             .push_back(Ok(ControlResponse::Displays(snapshot)));
         let mut client = SettingsClient::new(transport);
-        client.refresh_displays().expect("scripted display snapshot");
+        client
+            .refresh_displays()
+            .expect("scripted display snapshot");
         client.state()
     }
 
