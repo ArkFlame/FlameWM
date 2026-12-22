@@ -1006,6 +1006,22 @@ fn visible_extent(
     (span(y, top, bottom, height), span(x, left, right, width))
 }
 
+/// Whether [`rasterize_coverage`] can model every command: clip pushes and pops plus the two rect
+/// primitives whose anti-aliased coverage it reproduces. [`stroke_coverage_xor_into`] checks both
+/// lists with this before either is rasterized, so a list with text, a text shadow, an image or a
+/// node backdrop never allocates a zero-filled region-sized buffer, not even for its rect-only peer.
+fn coverage_rasterizable(commands: &[PaintCommand]) -> bool {
+    commands.iter().all(|command| {
+        matches!(
+            command,
+            PaintCommand::PushClip { .. }
+                | PaintCommand::PopClip
+                | PaintCommand::FillRect { .. }
+                | PaintCommand::StrokeRect { .. }
+        )
+    })
+}
+
 /// Rasterizes only the two supported rect primitives into `region`. Every other command is a
 /// reason to fall back to the caller's full box, because its pixels cannot be predicted here.
 fn rasterize_coverage(
@@ -1147,6 +1163,9 @@ pub(crate) fn stroke_coverage_xor_into(
     out: &mut Vec<PixelRegion>,
 ) -> Option<()> {
     out.clear();
+    if !(coverage_rasterizable(old) && coverage_rasterizable(new)) {
+        return None;
+    }
     let Some(region) = bounded_region(region, viewport) else {
         return Some(());
     };
@@ -1194,6 +1213,102 @@ pub(crate) fn stroke_coverage_xor_into(
                 height: rect.height as u32,
             }),
     );
+    Some(())
+}
+
+/// Pushes the conservative device bounds of one changed command, when it has any and they cover
+/// pixels. `None` means the command has no bound, so the whole diff cannot be expressed as strips.
+fn push_command_bounds(
+    rects: &mut Vec<PixelRegion>,
+    command: &PaintCommand,
+    viewport: (u32, u32),
+    scale: f32,
+) -> Option<()> {
+    let bounds = command_bounds_at(command, viewport, scale)?;
+    if bounds.area() > 0 {
+        rects.push(bounds);
+    }
+    Some(())
+}
+
+/// Bounds-derived strips for lists the rect rasterizer cannot model: every changed command
+/// contributes [`command_bounds_at`], which already covers text rows, text shadows, images and node
+/// backdrops, and [`disjoint_union`] coalesces them so no pixel is painted twice. Every changed
+/// pixel lies inside its own command's bounds, so the union repaints all damage; pixels inside a
+/// bound that did not change are replayed exactly as a full paint would, which keeps the output
+/// identical. Only the space between two separated changes is left out, which is the whole point.
+///
+/// `Some(vec![])` for equal lists. `None` when the diff is not expressible as strips: a changed
+/// command without bounds, a changed clip command across different lengths (it re-clips every later
+/// command), or more pieces than the exact-strip path can paint disjointly. Callers then keep the
+/// planner's single bounded region.
+pub(crate) fn command_bounds_strips_at(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    scale: f32,
+    viewport: (u32, u32),
+) -> Option<Vec<PixelRegion>> {
+    let mut rects = Vec::new();
+    if old.len() != new.len() {
+        // Index pairing is meaningless once a command was inserted or removed, so every command
+        // between the shared prefix and suffix is repainted, changed or not.
+        let (old_changed, new_changed) = changed_command_spans(old, new);
+        for command in old_changed.iter().chain(new_changed) {
+            if matches!(
+                command,
+                PaintCommand::PushClip { .. } | PaintCommand::PopClip
+            ) {
+                return None;
+            }
+            push_command_bounds(&mut rects, command, viewport, scale)?;
+        }
+    } else {
+        for (before, after) in old.iter().zip(new) {
+            if before == after {
+                continue;
+            }
+            push_command_bounds(&mut rects, before, viewport, scale)?;
+            push_command_bounds(&mut rects, after, viewport, scale)?;
+        }
+    }
+    if rects.is_empty() {
+        return Some(Vec::new());
+    }
+    // `disjoint_union` passes its input through above this cap and for coordinates past i32::MAX;
+    // overlapping pieces would blend a translucent region twice, so refuse instead and let the
+    // caller paint its single bounded region.
+    if rects.len() > TILE_EXACT_MAX_STRIPS
+        || rects.iter().any(|rect| {
+            i64::from(rect.x) + i64::from(rect.width) > i64::from(i32::MAX)
+                || i64::from(rect.y) + i64::from(rect.height) > i64::from(i32::MAX)
+        })
+    {
+        return None;
+    }
+    // Subtraction can split the inputs into more pieces than the input cap; the exact-strip path
+    // cannot paint more than `TILE_EXACT_MAX_STRIPS` disjoint pieces, so refuse those too.
+    let pieces = disjoint_union(rects);
+    (pieces.len() <= TILE_EXACT_MAX_STRIPS).then_some(pieces)
+}
+
+/// Strips covering every pixel a region paint must repaint between `old` and `new`, into a
+/// caller-owned buffer. Rect-only lists keep the exact per-pixel XOR of [`stroke_coverage_xor_into`];
+/// a list with text, a text shadow, an image or a node backdrop takes the conservative bounds of
+/// [`command_bounds_strips_at`] instead of the planner's whole bounding box. `None` leaves `out`
+/// empty, which is the planner's cue to paint its bounded region.
+pub(crate) fn region_strips_into(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    scale: f32,
+    region: PixelRegion,
+    viewport: (u32, u32),
+    out: &mut Vec<PixelRegion>,
+) -> Option<()> {
+    // A refusal leaves `out` empty and costs no buffer, so the bounds path starts from nothing.
+    if stroke_coverage_xor_into(old, new, scale, region, viewport, out).is_some() {
+        return Some(());
+    }
+    out.extend(command_bounds_strips_at(old, new, scale, viewport)?);
     Some(())
 }
 
@@ -1834,6 +1949,25 @@ pub(crate) fn diff_region_at(
     union
 }
 
+/// The changed middle of two lists whose lengths differ: the shared prefix and suffix are equal
+/// command by command, so only the returned slices can hold a change. Comparing by index is
+/// meaningless once a command was inserted or removed, because every later index shifts.
+fn changed_command_spans<'a>(
+    old: &'a [PaintCommand],
+    new: &'a [PaintCommand],
+) -> (&'a [PaintCommand], &'a [PaintCommand]) {
+    let mut start = 0;
+    while start < old.len() && start < new.len() && old[start] == new[start] {
+        start += 1;
+    }
+    let (mut end_old, mut end_new) = (old.len(), new.len());
+    while end_old > start && end_new > start && old[end_old - 1] == new[end_new - 1] {
+        end_old -= 1;
+        end_new -= 1;
+    }
+    (&old[start..end_old], &new[start..end_new])
+}
+
 /// [`diff_region`] for a changed command count too: a selection border added or removed by a
 /// marquee toggle shifts every later command, so index pairing would report the whole tail.
 /// Equal prefix and suffix commands are trimmed; the region covers every command left on
@@ -1847,31 +1981,19 @@ pub(crate) fn diff_region_any_at(
     if old.len() == new.len() {
         return diff_region_at(old, new, viewport, scale);
     }
-    let mut start = 0;
-    while start < old.len() && start < new.len() && old[start] == new[start] {
-        start += 1;
-    }
-    let (mut end_old, mut end_new) = (old.len(), new.len());
-    while end_old > start && end_new > start && old[end_old - 1] == new[end_new - 1] {
-        end_old -= 1;
-        end_new -= 1;
-    }
+    let (old_changed, new_changed) = changed_command_spans(old, new);
     // A clip push or pop changes how every later command is clipped, so the unchanged suffix
     // is not provably unchanged: fall back to a full repaint.
-    if old[start..end_old]
-        .iter()
-        .chain(&new[start..end_new])
-        .any(|command| {
-            matches!(
-                command,
-                PaintCommand::PushClip { .. } | PaintCommand::PopClip
-            )
-        })
-    {
+    if old_changed.iter().chain(new_changed).any(|command| {
+        matches!(
+            command,
+            PaintCommand::PushClip { .. } | PaintCommand::PopClip
+        )
+    }) {
         return None;
     }
     let mut union: Option<PixelRegion> = None;
-    for command in old[start..end_old].iter().chain(&new[start..end_new]) {
+    for command in old_changed.iter().chain(new_changed) {
         let bounds = command_bounds_at(command, viewport, scale)?;
         union = Some(merge_region(union, bounds));
     }
@@ -3228,6 +3350,207 @@ mod region_tests {
         let region = diff_region(&old, &new, VIEW).expect("moved image");
         assert!(region.x <= 0 && region.x + region.width as i32 >= 56);
         assert!(region.area() < (VIEW.0 * VIEW.1) as u64 / 4);
+    }
+
+    fn text_run(x: f32, y: f32, text: &str) -> PaintCommand {
+        PaintCommand::Text {
+            x,
+            y,
+            color: Color {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 255,
+            },
+            size: 12.0,
+            weight: 400,
+            text: text.into(),
+            family: None,
+        }
+    }
+
+    /// True when the strips paint every pixel of `bounds`.
+    fn union_covers(strips: &[PixelRegion], bounds: PixelRegion) -> bool {
+        for y in bounds.y..bounds.y + bounds.height as i32 {
+            for x in bounds.x..bounds.x + bounds.width as i32 {
+                let inside = strips.iter().any(|strip| {
+                    x >= strip.x
+                        && y >= strip.y
+                        && x < strip.x + strip.width as i32
+                        && y < strip.y + strip.height as i32
+                });
+                if !inside {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn view_region() -> PixelRegion {
+        PixelRegion {
+            x: 0,
+            y: 0,
+            width: VIEW.0,
+            height: VIEW.1,
+        }
+    }
+
+    /// Regression for #41: two changed images at opposite corners used to repaint their whole
+    /// bounding box. Their bounds strips must stay local and still cover both changes.
+    #[test]
+    fn separated_image_edits_stay_local_strips() {
+        let old = vec![image(2.0, 2.0, 10.0, 10.0), image(180.0, 80.0, 10.0, 10.0)];
+        let new = vec![image(4.0, 4.0, 10.0, 10.0), image(176.0, 78.0, 10.0, 10.0)];
+        let boxed = diff_region(&old, &new, VIEW).expect("bounded image diff");
+        let strips = command_bounds_strips_at(&old, &new, 1.0, VIEW).expect("bounds strips");
+        assert!(
+            strips.len() >= 2,
+            "one strip per separated edit: {strips:?}"
+        );
+        let covered: u64 = strips.iter().map(|strip| strip.area()).sum();
+        assert!(
+            covered * 4 < boxed.area(),
+            "strips cover {covered} of the {} px bounding box",
+            boxed.area()
+        );
+        for command in old.iter().chain(&new) {
+            let bounds = command_bounds(command, VIEW).expect("image bounds");
+            assert!(
+                union_covers(&strips, bounds),
+                "{bounds:?} must be repainted"
+            );
+        }
+    }
+
+    /// Regression for #41: the rect rasterizer refuses text, so a text edit used to have no strips
+    /// at all. Bounds strips must cover the run and skip the empty middle of the frame.
+    #[test]
+    fn text_edits_get_strips_instead_of_the_bounding_box() {
+        let old = vec![
+            text_run(4.0, 20.0, "left one"),
+            text_run(150.0, 80.0, "right one"),
+        ];
+        let new = vec![
+            text_run(4.0, 20.0, "left two"),
+            text_run(150.0, 80.0, "right two"),
+        ];
+        // The rasterizer cannot model a text run, which is why the planner used the whole box.
+        assert_eq!(
+            stroke_coverage_xor(&old, &new, 1.0, view_region(), VIEW),
+            None
+        );
+        let boxed = diff_region(&old, &new, VIEW).expect("bounded text diff");
+        let strips = command_bounds_strips_at(&old, &new, 1.0, VIEW).expect("text strips");
+        assert!(!strips.is_empty());
+        // The dispatcher the region path calls must take the bounds fallback for text.
+        let mut dispatched = Vec::new();
+        region_strips_into(&old, &new, 1.0, boxed, VIEW, &mut dispatched)
+            .expect("text lists get bounds strips");
+        assert_eq!(dispatched, strips);
+        let covered: u64 = strips.iter().map(|strip| strip.area()).sum();
+        assert!(
+            covered < boxed.area(),
+            "strips cover {covered} of the {} px bounding box",
+            boxed.area()
+        );
+        for command in old.iter().chain(&new) {
+            let bounds = command_bounds(command, VIEW).expect("text bounds");
+            assert!(
+                union_covers(&strips, bounds),
+                "{bounds:?} must be repainted"
+            );
+        }
+    }
+
+    /// The dispatcher keeps the exact per-pixel XOR for rect-only lists and only falls back to
+    /// bounds when the rasterizer cannot model the list.
+    #[test]
+    fn region_strips_keeps_the_exact_xor_for_rect_lists() {
+        let old = vec![fill(10.0, 10.0, 40.0, 20.0, 255)];
+        let new = vec![fill(10.0, 10.0, 50.0, 20.0, 255)];
+        let mut dispatch = Vec::new();
+        region_strips_into(&old, &new, 1.0, view_region(), VIEW, &mut dispatch)
+            .expect("rect lists are rasterizable");
+        assert_eq!(
+            Some(dispatch),
+            stroke_coverage_xor(&old, &new, 1.0, view_region(), VIEW)
+        );
+    }
+
+    /// Overlapping old and new bounds of one moved run must be decomposed, never emitted twice: a
+    /// translucent region paint blends per rect, so an overlap would blend the pixel twice.
+    #[test]
+    fn bounds_strips_never_overlap() {
+        let old = vec![text_run(20.0, 40.0, "moved")];
+        let new = vec![text_run(26.0, 44.0, "moved")];
+        let strips = command_bounds_strips_at(&old, &new, 1.0, VIEW).expect("moved text");
+        assert!(
+            strips.len() > 1,
+            "overlapping bounds must split: {strips:?}"
+        );
+        for (index, first) in strips.iter().enumerate() {
+            for second in &strips[index + 1..] {
+                assert!(!first.intersects(*second), "{first:?} overlaps {second:?}");
+            }
+        }
+    }
+
+    /// A changed clip command re-clips every later command, so it cannot be expressed as strips;
+    /// the caller keeps its bounded region. A list with no bound at all is refused the same way.
+    #[test]
+    fn bounds_strips_refuse_unbounded_and_clip_changes() {
+        let old = vec![fill(0.0, 0.0, 100.0, 100.0, 255)];
+        let new = vec![
+            PaintCommand::PushClip {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+            },
+            fill(0.0, 0.0, 100.0, 100.0, 255),
+            PaintCommand::PopClip,
+        ];
+        assert_eq!(command_bounds_strips_at(&old, &new, 1.0, VIEW), None);
+        let unbounded = vec![PaintCommand::ScrollbarTrack {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            horizontal: false,
+        }];
+        assert_eq!(command_bounds_strips_at(&unbounded, &[], 1.0, VIEW), None);
+    }
+
+    /// One text side is enough to leave the rect rasterizer: a rect-only old list against a text new
+    /// list must take the bounds strips, the same ones a text-vs-text pair of that shape gets.
+    #[test]
+    fn mixed_rect_and_text_lists_take_bounds_strips() {
+        let old = vec![fill(10.0, 10.0, 40.0, 20.0, 255)];
+        let new = vec![text_run(10.0, 10.0, "mixed")];
+        let expected = command_bounds_strips_at(&old, &new, 1.0, VIEW).expect("bounds strips");
+        let mut dispatched = Vec::new();
+        region_strips_into(&old, &new, 1.0, view_region(), VIEW, &mut dispatched)
+            .expect("mixed lists take bounds strips");
+        assert!(!expected.is_empty());
+        assert_eq!(dispatched, expected);
+    }
+
+    /// Too many changed commands are refused rather than passed through as overlapping strips: 33
+    /// changed pairs give 66 bounds, more than the exact-strip path can paint.
+    #[test]
+    fn bounds_strips_refuse_more_changes_than_the_cap() {
+        let old: Vec<PaintCommand> = (0..TILE_EXACT_MAX_STRIPS / 2 + 1)
+            .map(|i| text_run(4.0, i as f32, "old"))
+            .collect();
+        let new: Vec<PaintCommand> = (0..TILE_EXACT_MAX_STRIPS / 2 + 1)
+            .map(|i| text_run(4.0, i as f32, "new"))
+            .collect();
+        assert_eq!(command_bounds_strips_at(&old, &new, 1.0, VIEW), None);
     }
 }
 

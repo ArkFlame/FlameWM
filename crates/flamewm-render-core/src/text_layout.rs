@@ -358,6 +358,11 @@ struct LayoutCache {
     /// Entries bucketed by key hash, so a lookup compares only same-hash stored keys. The keys
     /// are already hashes, so [`BucketBuildHasher`] replaces SipHash with one multiply-xor.
     entries: std::collections::HashMap<u64, Vec<CacheEntry>, BucketBuildHasher>,
+    /// Least-recently-used order as `stamp -> hash`. The clock is strictly increasing and one touch
+    /// updates one entry, so a stamp names exactly one cached entry: a hit re-files its token under
+    /// the new stamp, and the first key is always the oldest use, which lets eviction remove one
+    /// entry without scanning the map. The same `BTreeMap` order trick as `text_shadow_cache`.
+    order: std::collections::BTreeMap<u64, u64>,
     len: usize,
     clock: u64,
 }
@@ -369,8 +374,14 @@ impl LayoutCache {
             .get_mut(&hash)?
             .iter_mut()
             .find(|entry| key.matches(&entry.key))?;
+        let previous = entry.stamp;
         entry.stamp = now;
-        Some(Rc::clone(&entry.layout))
+        let layout = Rc::clone(&entry.layout);
+        // Re-filing under the new stamp is two `O(log n)` map operations and no copy, so a hit
+        // keeps the eviction order exact instead of leaving a stale token behind.
+        self.order.remove(&previous);
+        self.order.insert(now, hash);
+        Some(layout)
     }
 
     fn insert(&mut self, key: LayoutKey, hash: u64, layout: Rc<TextLayout>, now: u64) {
@@ -383,28 +394,26 @@ impl LayoutCache {
             layout,
         });
         self.len += 1;
+        self.order.insert(now, hash);
     }
 
+    /// Removes the least recently used entry in `O(log n)`. The first key names the oldest use, so
+    /// the entry is found by its stamp inside that one bucket: the map is never scanned.
     fn evict_oldest(&mut self) {
-        let oldest = self
-            .entries
-            .iter()
-            .flat_map(|(&hash, bucket)| bucket.iter().map(move |entry| (hash, entry.stamp)))
-            .min_by_key(|&(_, stamp)| stamp);
-        let Some((hash, stamp)) = oldest else {
+        let Some((stamp, hash)) = self.order.pop_first() else {
             return;
         };
-        let bucket = self
-            .entries
-            .get_mut(&hash)
-            .expect("bucket for evicted hash");
-        if let Some(position) = bucket.iter().position(|entry| entry.stamp == stamp) {
-            bucket.swap_remove(position);
-        }
+        let Some(bucket) = self.entries.get_mut(&hash) else {
+            return;
+        };
+        let Some(position) = bucket.iter().position(|entry| entry.stamp == stamp) else {
+            return;
+        };
+        bucket.swap_remove(position);
+        self.len -= 1;
         if bucket.is_empty() {
             self.entries.remove(&hash);
         }
-        self.len -= 1;
     }
 }
 
@@ -1236,6 +1245,89 @@ mod tests {
         let before = layout_pass_count();
         let _ = layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
         assert_eq!(layout_pass_count() - before, 0);
+    }
+
+    /// Live eviction tokens: one per entry that still carries the token's stamp. Every cached entry
+    /// must own at least one, or eviction could never remove it.
+    fn live_tokens(cache: &LayoutCache) -> usize {
+        cache
+            .order
+            .iter()
+            .filter(|token| {
+                let (stamp, hash) = (*token.0, *token.1);
+                cache
+                    .entries
+                    .get(&hash)
+                    .is_some_and(|bucket| bucket.iter().any(|entry| entry.stamp == stamp))
+            })
+            .count()
+    }
+
+    /// The eviction order is the whole eviction cost: a hit re-files its own token and never scans
+    /// a bucket, so the queue holds one token per entry no matter how many paints hit it.
+    #[test]
+    fn hit_tokens_keep_the_eviction_queue_bounded() {
+        clear_layout_cache();
+        for _ in 0..(LAYOUT_CACHE_CAPACITY * 4) {
+            let _ = layout_text("hot", 13.0, 1000.0, TextWrap::NoWrap, false);
+        }
+        let (len, order, live) = LAYOUT_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            (cache.len, cache.order.len(), live_tokens(&cache))
+        });
+        assert_eq!(len, 1);
+        assert_eq!(order, len, "one eviction token per entry");
+        assert_eq!(live, len);
+    }
+
+    /// After a stream of distinct inserts every entry keeps exactly one live token, so eviction
+    /// removes one entry instead of scanning the map.
+    #[test]
+    fn eviction_queue_tracks_every_entry_after_inserts() {
+        clear_layout_cache();
+        for i in 0..(LAYOUT_CACHE_CAPACITY * 4) {
+            let _ = layout_text(&format!("fill {i}"), 13.0, 1000.0, TextWrap::NoWrap, false);
+        }
+        let (len, order, live) = LAYOUT_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            (cache.len, cache.order.len(), live_tokens(&cache))
+        });
+        assert_eq!(len, LAYOUT_CACHE_CAPACITY);
+        assert_eq!(order, len, "one eviction token per entry");
+        assert_eq!(live, len, "every live entry must own one live token");
+    }
+
+    /// A hit moves an entry to the most recently used end, so the next eviction takes its
+    /// neighbour instead: the order must describe LRU, not insertion order.
+    #[test]
+    fn eviction_keeps_a_recently_hit_entry() {
+        clear_layout_cache();
+        let key = |index: usize| format!("lru {index}");
+        for index in 0..LAYOUT_CACHE_CAPACITY {
+            let _ = layout_text(&key(index), 13.0, 1000.0, TextWrap::NoWrap, false);
+        }
+        // Touch the oldest entry, then overflow by one.
+        let _ = layout_text(&key(0), 13.0, 1000.0, TextWrap::NoWrap, false);
+        let _ = layout_text(
+            &key(LAYOUT_CACHE_CAPACITY),
+            13.0,
+            1000.0,
+            TextWrap::NoWrap,
+            false,
+        );
+        assert_eq!(
+            LAYOUT_CACHE.with(|cache| cache.borrow().len),
+            LAYOUT_CACHE_CAPACITY
+        );
+        let before = layout_pass_count();
+        let _ = layout_text(&key(0), 13.0, 1000.0, TextWrap::NoWrap, false);
+        assert_eq!(
+            layout_pass_count() - before,
+            0,
+            "recently hit entry evicted"
+        );
+        let _ = layout_text(&key(1), 13.0, 1000.0, TextWrap::NoWrap, false);
+        assert_eq!(layout_pass_count() - before, 1, "oldest entry survived");
     }
 
     #[test]

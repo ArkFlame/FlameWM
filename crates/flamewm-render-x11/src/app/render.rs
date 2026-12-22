@@ -28,7 +28,7 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 use super::damage_plan::{
     CommandDiff, DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, damage_buffer_from_base,
     log_redraw_counters, plan_damage_paint, plan_exact_strip_paint, plan_region_paint,
-    planning_base_after_paint, pointer_gesture_ended, region_translucent, stroke_coverage_xor_into,
+    planning_base_after_paint, pointer_gesture_ended, region_strips_into, region_translucent,
     tile_damage_enabled, tile_damage_env_override, tile_damage_strips_into,
 };
 
@@ -543,8 +543,10 @@ impl X11App {
                 if let Some(regions) = interaction_regions {
                     strips = regions;
                 } else if let Some(old) = previous.as_ref() {
-                    // On `None` the fill leaves `strips` empty, as `unwrap_or_default` did.
-                    let _ = stroke_coverage_xor_into(
+                    // On `None` the fill leaves `strips` empty, as `unwrap_or_default` did; the
+                    // cost model then paints the bounded region. Text, shadow, image and node
+                    // backdrop frames get conservative bounds strips here instead of that fallback.
+                    let _ = region_strips_into(
                         &old.commands,
                         &fresh,
                         scale,
