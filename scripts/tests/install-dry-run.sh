@@ -35,6 +35,7 @@ expect "distribution arch -> pacman" "$out"
 expect "pacman -S --needed" "$out"
 expect "artifact: source (main)" "$out"
 expect "cargo build --release --workspace --locked --features flamewm-wm-wayland/drm" "$out"
+expect "+ register x-session-manager and link" "$out"
 
 out=$(plan debian --ref main) || fail "debian dry-run exited non-zero"
 expect "distribution debian -> apt" "$out"
@@ -67,6 +68,18 @@ expect "artifact: release (v1.2.3)" "$out"
 # flamewm-startx must answer help before it reaches startx or the wrapper.
 startx_out=$(sh "$ROOT/scripts/flamewm-startx" --help) || fail "flamewm-startx --help exited non-zero"
 expect "usage: flamewm-startx" "$startx_out"
+
+# Reverse check: a manifest entry that needs a post-install step must have one in install.sh, so a
+# source install cannot silently drop the default-apps list or the session alternative again.
+MANIFEST_LIST=$ROOT/packaging/install-manifest.txt
+if grep -q 'flamewm-mimeapps.list' "$MANIFEST_LIST"; then
+    grep -q 'share/applications/mimeapps.list' "$INSTALL" \
+        || fail "install-manifest.txt installs flamewm-mimeapps.list but install.sh never links it into share/applications"
+fi
+if grep -q 'flamewm-session-wrapper' "$MANIFEST_LIST"; then
+    grep -q 'x-session-manager' "$INSTALL" \
+        || fail "install-manifest.txt installs flamewm-session-wrapper but install.sh never registers x-session-manager"
+fi
 
 after=$(find "$WORK" | sort)
 [ "$before" = "$after" ] || fail "--dry-run changed the filesystem"
