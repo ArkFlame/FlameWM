@@ -649,7 +649,8 @@ impl ShellLoop {
         let (layout, frame) = if let Some(cache) = cached {
             (cache.layout, cache.frame)
         } else {
-            // Cut to what fits this output, so no entry is dropped silently at the slot cap.
+            // Cut to what fits this output: the cap drops trailing entries (running apps first)
+            // and never Trash.
             let capacity = dock::slot_capacity(
                 output_rect,
                 settings.edge,
@@ -1866,7 +1867,8 @@ impl ShellLoop {
         match action {
             flamewm_shell_core::dock::DockMenuAction::KeepInDock => {
                 let mut ids = pinned_ids;
-                if !ids.contains(&entry.app_id) && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
+                if !ids.contains(&entry.app_id)
+                    && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
                 {
                     ids.push(entry.app_id.clone());
                     self.persist_dock_pins(ids);

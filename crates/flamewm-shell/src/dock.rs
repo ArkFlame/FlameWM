@@ -1063,7 +1063,7 @@ mod tests {
 
     #[test]
     fn slot_capacity_fits_the_output_on_its_edge() {
-        // 1920 px wide at 96 px icons: (1920 - 2*8 - 2*6) / (96 + 6) = 18.6 -> 18 slots.
+        // 1920 px wide at 96 px icons: (1920 - 2*8 - 2*6) / (96 + 6) = 1892 / 102 = 18.5 -> 18.
         let bottom = slot_capacity((0, 0, 1920, 1080), Edge::Bottom, 1.0, 96.0, 0.0);
         assert_eq!(bottom, 18);
         let frame = dock_frame(&vec![true; bottom], None, None, 96.0, Edge::Bottom);
@@ -1098,7 +1098,7 @@ mod tests {
     #[test]
     fn place_pulls_an_oversized_bar_back_onto_its_output() {
         // Backstop only: a bar wider than the output cannot fit, but its start stays on screen.
-        let frame = dock_frame(&vec![true; MAX_SLOTS], None, None, 96.0, Edge::Bottom);
+        let frame = dock_frame(&[true; MAX_SLOTS], None, None, 96.0, Edge::Bottom);
         let (x, _, _, _) = place(&frame, (0, 0, 1920, 1080), 1.0, 0);
         assert_eq!(x, 0);
     }
