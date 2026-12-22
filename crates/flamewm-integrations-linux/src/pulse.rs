@@ -41,6 +41,13 @@ type PulseTimer = TimeEvent<<Mainloop as PulseMainloop>::MI>;
 type ContextSlot = Rc<RefCell<Option<Context>>>;
 type TimerSlot = Rc<RefCell<Option<PulseTimer>>>;
 
+/// Pulse stream metadata retained with the exact enumeration result that supplied it.
+#[derive(Clone)]
+struct StreamRecord {
+    data: AudioStreamSnapshot,
+    pid: Option<i32>,
+}
+
 /// Object kind of a channel count. Sinks and sources have separate index spaces, so kind and index
 /// together identify one object.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,7 +68,7 @@ struct ReconcileState {
     default_sink_name: String,
     default_source_name: String,
     endpoints: Vec<AudioEndpointSnapshot>,
-    streams: Vec<AudioStreamSnapshot>,
+    streams: Vec<StreamRecord>,
     pending: u8,
     /// A list ended in error, so its partial contents must not replace the cached state.
     failed: bool,
@@ -84,7 +91,7 @@ struct ListCache {
     default_source_name: String,
     sinks: Vec<AudioEndpointSnapshot>,
     sources: Vec<AudioEndpointSnapshot>,
-    streams: Vec<AudioStreamSnapshot>,
+    streams: Vec<StreamRecord>,
 }
 
 /// Work queued by subscription events, write acknowledgements and the lifecycle. One coalesced
@@ -121,6 +128,7 @@ struct Hub {
     context: Weak<RefCell<Option<Context>>>,
     controller: Arc<Mutex<PulseController>>,
     on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
+    steam: Option<Arc<crate::steam_publish::Publisher>>,
     timer: Weak<RefCell<Option<PulseTimer>>>,
     coalesce: Weak<RefCell<Option<PulseTimer>>>,
     dirty: Arc<Mutex<Dirty>>,
@@ -169,10 +177,17 @@ impl PulseAdapter {
                 last_published = Some(snapshot.clone());
                 on_snapshot(snapshot);
             })));
+        let controller = Arc::new(Mutex::new(PulseController::default()));
+        let steam = crate::steam_publish::Publisher::start(
+            Arc::clone(&on_snapshot),
+            Arc::clone(&controller),
+        )
+        .map(Arc::new);
         let hub = Hub {
             context: Rc::downgrade(&context),
-            controller: Arc::new(Mutex::new(PulseController::default())),
+            controller,
             on_snapshot,
+            steam,
             timer: Rc::downgrade(&timer),
             coalesce: Rc::downgrade(&coalesce),
             dirty: Arc::new(Mutex::new(Dirty::default())),
@@ -241,7 +256,11 @@ impl PulseAdapter {
 
     #[must_use]
     pub fn snapshot(&self) -> AudioSnapshot {
-        lock(&self.hub.controller).snapshot()
+        let snapshot = lock(&self.hub.controller).snapshot();
+        self.hub
+            .steam
+            .as_ref()
+            .map_or(snapshot.clone(), |steam| steam.project(snapshot))
     }
 
     #[must_use]
@@ -458,6 +477,9 @@ impl PulseAdapter {
 
 impl Drop for PulseAdapter {
     fn drop(&mut self) {
+        if let Some(steam) = &self.hub.steam {
+            steam.close();
+        }
         let mut mainloop = self.mainloop.borrow_mut();
         mainloop.lock();
         if let Some(mut context) = self.context.borrow_mut().take() {
@@ -748,7 +770,11 @@ fn publish_lists(hub: &Hub, generation: u64, cache: &ListCache) {
         .chain(cache.sources.iter())
         .cloned()
         .collect();
-    let streams = cache.streams.clone();
+    let streams = cache
+        .streams
+        .iter()
+        .map(|stream| stream.data.clone())
+        .collect();
     let server_generation = lock(&hub.controller).server_generation();
     let applied =
         lock(&hub.controller).reconcile(endpoints, streams, generation, server_generation);
@@ -756,7 +782,7 @@ fn publish_lists(hub: &Hub, generation: u64, cache: &ListCache) {
     // counts that the current connection's listing just recorded.
     if applied {
         prune_channels(hub, cache);
-        emit_snapshot(hub);
+        emit_snapshot_with_streams(hub, &cache.streams);
     }
 }
 
@@ -919,7 +945,7 @@ fn finish_full_pass(pass: &FullPass, state: ReconcileState) {
     let mut streams = state.streams;
     sinks.sort_by_key(|endpoint| endpoint.id);
     sources.sort_by_key(|endpoint| endpoint.id);
-    streams.sort_by_key(|stream| stream.id);
+    streams.sort_by_key(|stream| stream.data.id);
     let cache = ListCache {
         default_sink_name: state.default_sink_name,
         default_source_name: state.default_source_name,
@@ -941,7 +967,7 @@ struct PatchState {
     cache: ListCache,
     sinks: Vec<(u32, Option<AudioEndpointSnapshot>)>,
     sources: Vec<(u32, Option<AudioEndpointSnapshot>)>,
-    streams: Vec<(u32, Option<AudioStreamSnapshot>)>,
+    streams: Vec<(u32, Option<StreamRecord>)>,
 }
 
 /// Handles of one incremental pass, cloned into each per-object callback.
@@ -957,7 +983,7 @@ struct PatchRef {
 enum PatchEntry {
     Sink(u32, Option<AudioEndpointSnapshot>),
     Source(u32, Option<AudioEndpointSnapshot>),
-    Stream(u32, Option<AudioStreamSnapshot>),
+    Stream(u32, Option<StreamRecord>),
     Defaults(String, String),
 }
 
@@ -1158,7 +1184,7 @@ fn apply_patch(
     cache: &mut ListCache,
     sinks: Vec<(u32, Option<AudioEndpointSnapshot>)>,
     sources: Vec<(u32, Option<AudioEndpointSnapshot>)>,
-    streams: Vec<(u32, Option<AudioStreamSnapshot>)>,
+    streams: Vec<(u32, Option<StreamRecord>)>,
 ) {
     for (id, entry) in sinks {
         let entry = entry.map(|mut endpoint| {
@@ -1185,12 +1211,9 @@ fn apply_patch(
         );
     }
     for (id, entry) in streams {
-        upsert(
-            &mut cache.streams,
-            id,
-            entry,
-            |stream: &AudioStreamSnapshot| stream.id,
-        );
+        upsert(&mut cache.streams, id, entry, |stream: &StreamRecord| {
+            stream.data.id
+        });
     }
 }
 
@@ -1260,9 +1283,22 @@ fn mark_disconnected(hub: &Hub, generation: u64) {
 }
 
 fn emit_snapshot(hub: &Hub) {
+    emit_snapshot_with_streams(hub, &[]);
+}
+
+fn emit_snapshot_with_streams(hub: &Hub, streams: &[StreamRecord]) {
     let snapshot = lock(&hub.controller).snapshot();
-    let mut callback = lock(&hub.on_snapshot);
-    callback(snapshot);
+    if let Some(steam) = &hub.steam {
+        steam.publish(
+            snapshot,
+            streams
+                .iter()
+                .filter_map(|stream| Some((stream.data.id, stream.pid?)))
+                .collect(),
+        );
+    } else {
+        lock(&hub.on_snapshot)(snapshot);
+    }
 }
 
 fn sink_endpoint(info: &SinkInfo<'_>) -> AudioEndpointSnapshot {
@@ -1291,15 +1327,20 @@ fn source_endpoint(info: &SourceInfo<'_>) -> AudioEndpointSnapshot {
     }
 }
 
-fn stream_from_info(info: &SinkInputInfo<'_>) -> AudioStreamSnapshot {
-    stream_snapshot_from_proplist(
+fn stream_from_info(info: &SinkInputInfo<'_>) -> StreamRecord {
+    let pid = info
+        .proplist
+        .get_str("application.process.id")
+        .and_then(|value| value.parse().ok());
+    let data = stream_snapshot_from_proplist(
         info.index,
         info.sink,
         info.name.as_deref().unwrap_or_default().to_owned(),
         volume_percent(info.volume.avg()),
         info.mute,
         |key| info.proplist.get_str(key),
-    )
+    );
+    StreamRecord { data, pid }
 }
 
 /// Builds a stream snapshot; identity keys come from the sink-input proplist via `lookup`.
@@ -1311,7 +1352,7 @@ fn stream_snapshot_from_proplist(
     muted: bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> AudioStreamSnapshot {
-    let mut stream = AudioStreamSnapshot {
+    AudioStreamSnapshot {
         id,
         endpoint_id,
         // Same bound as the proplist text: a 10 KiB (or 70 KiB, past the 64 KiB line limit that
@@ -1324,9 +1365,7 @@ fn stream_snapshot_from_proplist(
         icon_name: sanitize_stream_text(lookup("application.icon_name")),
         process_binary: sanitize_stream_text(lookup("application.process.binary")),
         media_name: sanitize_stream_text(lookup("media.name")),
-    };
-    crate::steam_audio::enrich_legacy_stream(&mut stream, lookup("application.process.id"));
-    stream
+    }
 }
 
 /// Drops control characters, trims, and bounds proplist text; empty text becomes `None`.
@@ -1350,7 +1389,10 @@ fn prune_channels(hub: &Hub, cache: &ListCache) {
     lock(&hub.channels).retain(|(kind, index), _| match kind {
         ObjectKind::Sink => cache.sinks.binary_search_by_key(index, |e| e.id).is_ok(),
         ObjectKind::Source => cache.sources.binary_search_by_key(index, |e| e.id).is_ok(),
-        ObjectKind::Stream => cache.streams.binary_search_by_key(index, |s| s.id).is_ok(),
+        ObjectKind::Stream => cache
+            .streams
+            .binary_search_by_key(index, |s| s.data.id)
+            .is_ok(),
     });
 }
 
@@ -1509,6 +1551,7 @@ mod tests {
             context: Weak::new(),
             controller: Arc::new(Mutex::new(PulseController::default())),
             on_snapshot,
+            steam: None,
             timer: Weak::new(),
             coalesce: Weak::new(),
             dirty: Arc::new(Mutex::new(Dirty::default())),
@@ -1567,6 +1610,7 @@ mod tests {
             context: Rc::downgrade(&context),
             controller: Arc::new(Mutex::new(PulseController::default())),
             on_snapshot,
+            steam: None,
             timer: Rc::downgrade(&timer),
             coalesce: Weak::new(),
             dirty: Arc::new(Mutex::new(Dirty::default())),

@@ -31,6 +31,7 @@ const IDLE_EXIT: Duration = Duration::from_secs(60);
 struct Emitter {
     out: io::Stdout,
     last: Option<String>,
+    order: Option<(u64, u64, u64, usize)>,
 }
 
 type Stdout = Arc<Mutex<Emitter>>;
@@ -177,6 +178,10 @@ fn publish(stdout: &Stdout, snapshot: &AudioSnapshot) {
     // A poisoned lock (a panicked publisher) must not silence every later snapshot: the emitter
     // holds plain data, so recovering the guard is safe.
     let mut emitter = stdout.lock().unwrap_or_else(PoisonError::into_inner);
+    let order = publication_order(snapshot);
+    if emitter.order.is_some_and(|last| order < last) {
+        return;
+    }
     let block = encode_snapshot(snapshot);
     if emitter.last.as_deref() == Some(block.as_str()) {
         return;
@@ -184,13 +189,52 @@ fn publish(stdout: &Stdout, snapshot: &AudioSnapshot) {
     let written = emitter.out.write_all(block.as_bytes()).is_ok();
     if written && emitter.out.flush().is_ok() {
         emitter.last = Some(block);
+        emitter.order = Some(order);
     }
+}
+
+/// A delayed identity result must never overwrite a newer device state or replace
+/// an enriched snapshot with the raw copy of the same revision.
+fn publication_order(snapshot: &AudioSnapshot) -> (u64, u64, u64, usize) {
+    let identities = snapshot
+        .streams
+        .iter()
+        .map(|stream| {
+            usize::from(
+                stream
+                    .app_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("steam_app_")),
+            ) + usize::from(
+                stream
+                    .icon_name
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("steam_icon_")),
+            ) + usize::from(
+                stream
+                    .process_binary
+                    .as_deref()
+                    .is_some_and(|binary| binary.ends_with("hl_linux"))
+                    && stream
+                        .app_name
+                        .as_deref()
+                        .is_some_and(|name| name != "hl_linux"),
+            )
+        })
+        .sum();
+    (
+        snapshot.generation,
+        snapshot.server_generation,
+        snapshot.revision,
+        identities,
+    )
 }
 
 fn main() -> ExitCode {
     let stdout: Stdout = Arc::new(Mutex::new(Emitter {
         out: io::stdout(),
         last: None,
+        order: None,
     }));
     let publisher = Arc::clone(&stdout);
     let wake = Arc::new((Mutex::new(()), Condvar::new()));
@@ -248,6 +292,26 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_order_fences_old_and_unresolved_snapshots() {
+        let raw = AudioSnapshot {
+            generation: 4,
+            server_generation: 2,
+            revision: 10,
+            streams: vec![flamewm_api::system::AudioStreamSnapshot {
+                process_binary: Some("hl_linux".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut enriched = raw.clone();
+        enriched.streams[0].app_id = Some("steam_app_70".to_owned());
+        assert!(publication_order(&raw) < publication_order(&enriched));
+        let mut newer = raw;
+        newer.revision += 1;
+        assert!(publication_order(&enriched) < publication_order(&newer));
+    }
 
     #[test]
     fn full_queue_coalesces_only_matching_target_and_generation() {
