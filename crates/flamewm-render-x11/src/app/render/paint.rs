@@ -340,7 +340,7 @@ impl X11App {
                 // A node family (Settings preview) shadows in its own face, as its glyphs do.
                 let shadow_family = family
                     .as_ref()
-                    .map_or(document.ui_font_family(), |family| family.name());
+                    .map_or(document.ui_font_family(), flamewm_render_core::glyphs::FamilyId::name);
                 // Xft/XRender may not be available on minimal X servers; an offset
                 // glyph is the compatibility fallback, not the primary blur path.
                 if !self.paint_text_shadow(
