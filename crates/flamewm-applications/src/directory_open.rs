@@ -505,12 +505,13 @@ mod tests {
             default_in_mimeapps(text, "inode/directory"),
             ["b.desktop", "c.desktop"]
         );
-        assert!(
+        assert_eq!(
             default_in_mimeapps(
                 "[Added Associations]\ninode/directory=a.desktop;\n",
                 "inode/directory"
             )
-            .is_empty()
+            .len(),
+            0
         );
     }
 

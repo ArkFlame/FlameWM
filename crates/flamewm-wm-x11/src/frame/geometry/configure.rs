@@ -180,7 +180,7 @@ pub fn may_restore_remembered_frame(
 }
 
 /// Only the unpositioned first map of a top-level window that takes the default placement may follow
-/// the mouse: a normal window, or a utility window without a parent (KWin also gives those the default
+/// the mouse: a normal window, or a utility window without a parent (`KWin` also gives those the default
 /// policy). A non-zero pre-map origin without position flags is ambiguous: it may have
 /// come from an application `ConfigureWindow`, so we conservatively preserve it.
 #[must_use]

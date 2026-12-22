@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::env;
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;

@@ -24,7 +24,13 @@ fn slow_failed_connect_waits_the_full_cap_from_its_end() {
     retry.failed_after(start, slow);
     assert_eq!(retry.delay, BUS_RETRY_MAX);
     assert!(!retry.due(end + BUS_RETRY_MIN));
-    assert!(!retry.due(end + BUS_RETRY_MAX - std::time::Duration::from_millis(1)));
+    assert!(
+        !retry.due(
+            (end + BUS_RETRY_MAX)
+                .checked_sub(std::time::Duration::from_millis(1))
+                .unwrap()
+        )
+    );
     assert!(retry.due(end + BUS_RETRY_MAX));
 }
 

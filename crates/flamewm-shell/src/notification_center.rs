@@ -6,9 +6,7 @@
 use std::time::{Duration, Instant};
 
 use flamewm_integrations_linux::notification_history::NotificationHistory;
-use flamewm_integrations_linux::notifications::{
-    NotificationAction, NotificationUrgency, NotificationView,
-};
+use flamewm_integrations_linux::notifications::{NotificationAction, NotificationUrgency};
 
 /// Width of a row's progress track in px: the row content width at the 380 px centre.
 ///

@@ -939,7 +939,7 @@ impl ExplorerApp {
         match self.edit {
             Some(EditMode::Search) => {}
             _ if self.model.tab().search_rows().is_some() => {
-                doc.text_ref("search-text", &self.search_text)?
+                doc.text_ref("search-text", &self.search_text)?;
             }
             _ => doc.text_ref("search-text", "Search")?,
         }

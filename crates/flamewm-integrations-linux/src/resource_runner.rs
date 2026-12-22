@@ -83,7 +83,6 @@ const MEMBERS_MAX_BYTES: u64 = 4_096;
 /// Owns the runner thread. Dropping the handle requests a stop and joins within a deadline.
 pub struct RunnerHandle {
     stop: Arc<AtomicBool>,
-    degraded: Arc<AtomicBool>,
     finished: Option<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -178,7 +177,6 @@ pub fn spawn(
         })?;
     Ok(RunnerHandle {
         stop,
-        degraded,
         finished: Some(finished_rx),
         thread: Some(thread),
     })

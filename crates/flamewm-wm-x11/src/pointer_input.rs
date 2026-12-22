@@ -295,7 +295,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 mod tests {
     use super::*;
 
-    /// One XIDeviceInfo: id, type, name `name` (padded to 4), then one class of `class_words` words.
+    /// One `XIDeviceInfo`: id, type, name `name` (padded to 4), then one class of `class_words` words.
     fn device(id: u16, kind: u16, name: &[u8], class_words: u16) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&id.to_ne_bytes());

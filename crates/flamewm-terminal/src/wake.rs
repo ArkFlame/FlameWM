@@ -515,7 +515,7 @@ mod tests {
             .screen
             .sync_deadline()
             .expect("window open");
-        assert!(app.presentation_held(deadline - Duration::from_millis(1)));
+        assert!(app.presentation_held(deadline.checked_sub(Duration::from_millis(1)).unwrap()));
         assert!(
             !app.presentation_held(deadline),
             "the deadline ends the hold"

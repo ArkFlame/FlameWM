@@ -1138,7 +1138,7 @@ fn theme_root_dir(root: &str) -> Option<PathBuf> {
 }
 
 /// Whether a canonical directory may be an item's icon directory: a private temp or runtime
-/// directory below its base (Electron, Flatpak and AppImage keep their icons there), or an
+/// directory below its base (Electron, Flatpak and `AppImage` keep their icons there), or an
 /// `icons`/`pixmaps` directory below a standard data root. Anything else is refused, so an item
 /// cannot make the tray walk arbitrary parts of the disk.
 fn theme_root_allowed(dir: &Path) -> bool {

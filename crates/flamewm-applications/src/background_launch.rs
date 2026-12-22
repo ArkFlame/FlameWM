@@ -1,6 +1,6 @@
 //! Runs an application launch off the caller's thread and tells the user when it fails.
 //!
-//! A browser launch can block for ~2 s on a locked KWallet, so callers that must keep servicing
+//! A browser launch can block for ~2 s on a locked `KWallet`, so callers that must keep servicing
 //! events (the WM reactor, the finder's UI thread) hand the finished launch job here. Nobody joins
 //! the worker, so a failure is posted to the session's freedesktop notification server as well as
 //! logged.
@@ -157,7 +157,7 @@ mod tests {
             move |reason| {
                 sender
                     .send(reason.to_owned())
-                    .expect("test receiver is alive")
+                    .expect("test receiver is alive");
             },
         )
         .expect("worker starts");
