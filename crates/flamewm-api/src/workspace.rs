@@ -228,13 +228,16 @@ pub fn grid_neighbor_wrapping(
         }
     };
     let across_row = || {
-        (1..columns).find_map(|step| {
-            grid_index(position.row, cycle(step, columns, position.column), count)
-        })
+        (1..columns)
+            .find_map(|step| grid_index(position.row, cycle(step, columns, position.column), count))
     };
     let across_column = || {
         (1..WORKSPACE_ROWS).find_map(|step| {
-            grid_index(cycle(step, WORKSPACE_ROWS, position.row), position.column, count)
+            grid_index(
+                cycle(step, WORKSPACE_ROWS, position.row),
+                position.column,
+                count,
+            )
         })
     };
     match direction {
@@ -438,8 +441,14 @@ mod tests {
     #[test]
     fn workspace_neighbor_selects_edge_limited_or_wrapping_mode() {
         assert_eq!(workspace_neighbor(2, 6, GridDirection::Right, false), None);
-        assert_eq!(workspace_neighbor(2, 6, GridDirection::Right, true), Some(0));
+        assert_eq!(
+            workspace_neighbor(2, 6, GridDirection::Right, true),
+            Some(0)
+        );
         assert_eq!(workspace_neighbor(1, 2, GridDirection::Right, false), None);
-        assert_eq!(workspace_neighbor(1, 2, GridDirection::Right, true), Some(0));
+        assert_eq!(
+            workspace_neighbor(1, 2, GridDirection::Right, true),
+            Some(0)
+        );
     }
 }
