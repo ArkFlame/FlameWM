@@ -486,8 +486,10 @@ impl PowerProvider {
                     if pending_serial != serial {
                         continue;
                     }
-                    let stale = pending_generation != self.generation
-                        || self.snapshot.available == ServiceAvailability::Unavailable;
+                    // Only an owner change or failure since the read was sent makes it stale. The
+                    // snapshot is still `Unavailable` while the recovery read after a restart is
+                    // in flight, so that state must not discard its reply.
+                    let stale = pending_generation != self.generation;
                     self.request.settle();
                     if stale {
                         continue;
@@ -524,7 +526,10 @@ impl PowerProvider {
     }
 
     fn apply_change(&mut self, items: &[MessageItem]) {
+        // A partial signal cannot rebuild an unavailable snapshot, but its arrival proves the
+        // daemon is back: request a full re-read instead of staying dark until an owner change.
         if self.snapshot.available == ServiceAvailability::Unavailable {
+            self.request.request_refresh();
             return;
         }
         self.apply_properties(items.get(1));
@@ -1024,6 +1029,23 @@ mod tests {
         provider
             .flush_refresh()
             .expect("retain the refresh intent without a bus pump");
+        assert_eq!(provider.request, RequestState::Ready);
+    }
+
+    #[test]
+    fn signal_while_unavailable_requests_a_full_reread() {
+        let mut provider = test_provider();
+        provider.mark_unavailable();
+        assert_eq!(provider.request, RequestState::Idle);
+        provider.apply_change(&[
+            MessageItem::Str(UPOWER_DEVICE_INTERFACE.to_owned()),
+            props(vec![("Percentage", MessageItem::Double(70.0))]),
+        ]);
+        // The partial dictionary must not revive the snapshot; the read it asks for is queued.
+        assert_eq!(
+            provider.snapshot().available,
+            ServiceAvailability::Unavailable
+        );
         assert_eq!(provider.request, RequestState::Ready);
     }
 
