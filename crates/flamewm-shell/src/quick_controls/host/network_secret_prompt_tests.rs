@@ -117,6 +117,36 @@ fn network_secret_edits_and_errors_request_reprojection() {
     );
 }
 
+/// Network and Bluetooth rows put a name, a status and an action in one
+/// fixed-height flex row. The text column must be able to shrink below its
+/// longest word, and names must ellipsize on one line; otherwise a long SSID or
+/// device name pushes Connect/Forget out of the popup and wraps into the row below.
+#[test]
+fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
+    for (sheet, html) in [
+        ("network", include_str!("../../../../../ui/shell/network.html")),
+        (
+            "bluetooth-popup",
+            include_str!("../../../../../ui/shell/bluetooth-popup.html"),
+        ),
+    ] {
+        let text_rule = css_rule(html, ".network-text");
+        assert!(
+            text_rule.contains("min-width:0"),
+            "{sheet}: row text column must be shrinkable: {text_rule}"
+        );
+        for selector in [".network-name", ".network-status"] {
+            let rule = css_rule(html, selector);
+            assert!(
+                rule.contains("white-space:nowrap")
+                    && rule.contains("overflow:hidden")
+                    && rule.contains("text-overflow:ellipsis"),
+                "{sheet}: {selector} must ellipsize on one line: {rule}"
+            );
+        }
+    }
+}
+
 #[test]
 fn empty_password_builds_no_submit_request() {
     assert!(network_secret_submit_request((4, 9), "", 7).is_none());
