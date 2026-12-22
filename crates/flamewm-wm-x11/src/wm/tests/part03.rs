@@ -106,88 +106,136 @@ fn workspace_switch_publishes_before_reporting_a_focus_error() {
 }
 
 #[test]
-fn workspace_left_right_stay_inside_the_current_row() {
-    // Four workspaces read 1 2 / 3 4: the row edge is a no-op, never a row jump.
+fn workspace_shortcuts_can_wrap_at_grid_edges() {
     assert_eq!(
-        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(1, 2, ACTION_WORKSPACE_RIGHT, true),
+        Some(0)
+    );
+    assert_eq!(
+        workspace_shortcut_target(0, 2, ACTION_WORKSPACE_LEFT, true),
         Some(1)
     );
     assert_eq!(
-        workspace_shortcut_target(1, 4, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_UP, true),
+        Some(2)
+    );
+    assert_eq!(
+        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_DOWN, true),
+        Some(0)
+    );
+    assert_eq!(
+        workspace_shortcut_target(2, 5, ACTION_WORKSPACE_DOWN, true),
+        None
+    );
+}
+
+#[test]
+fn workspace_left_right_stay_inside_the_current_row() {
+    // Four workspaces read 1 2 / 3 4: the row edge is a no-op, never a row jump.
+    assert_eq!(
+        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_RIGHT, false),
+        Some(1)
+    );
+    assert_eq!(
+        workspace_shortcut_target(1, 4, ACTION_WORKSPACE_RIGHT, false),
         None
     );
     assert_eq!(
-        workspace_shortcut_target(1, 4, ACTION_WORKSPACE_LEFT),
+        workspace_shortcut_target(1, 4, ACTION_WORKSPACE_LEFT, false),
         Some(0)
     );
-    assert_eq!(workspace_shortcut_target(0, 4, ACTION_WORKSPACE_LEFT), None);
     assert_eq!(
-        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_LEFT, false),
+        None
+    );
+    assert_eq!(
+        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_RIGHT, false),
         Some(3)
     );
-    assert_eq!(workspace_shortcut_target(2, 4, ACTION_WORKSPACE_LEFT), None);
     assert_eq!(
-        workspace_shortcut_target(3, 4, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_LEFT, false),
+        None
+    );
+    assert_eq!(
+        workspace_shortcut_target(3, 4, ACTION_WORKSPACE_RIGHT, false),
         None
     );
     // Six workspaces read 1 2 3 / 4 5 6 with the same same-row rule.
     assert_eq!(
-        workspace_shortcut_target(0, 6, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(0, 6, ACTION_WORKSPACE_RIGHT, false),
         Some(1)
     );
     assert_eq!(
-        workspace_shortcut_target(2, 6, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(2, 6, ACTION_WORKSPACE_RIGHT, false),
         None
     );
     assert_eq!(
-        workspace_shortcut_target(5, 6, ACTION_WORKSPACE_LEFT),
+        workspace_shortcut_target(5, 6, ACTION_WORKSPACE_LEFT, false),
         Some(4)
     );
-    assert_eq!(workspace_shortcut_target(3, 6, ACTION_WORKSPACE_LEFT), None);
+    assert_eq!(
+        workspace_shortcut_target(3, 6, ACTION_WORKSPACE_LEFT, false),
+        None
+    );
 }
 
 #[test]
 fn workspace_up_down_switch_rows_without_wrap() {
     // Four workspaces 1 2 / 3 4: down from 1 lands on 3, never on 2.
     assert_eq!(
-        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_DOWN),
+        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_DOWN, false),
         Some(2)
     );
     assert_eq!(
-        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_UP),
+        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_UP, false),
         Some(0)
     );
-    assert_eq!(workspace_shortcut_target(0, 4, ACTION_WORKSPACE_UP), None);
-    assert_eq!(workspace_shortcut_target(2, 4, ACTION_WORKSPACE_DOWN), None);
+    assert_eq!(
+        workspace_shortcut_target(0, 4, ACTION_WORKSPACE_UP, false),
+        None
+    );
+    assert_eq!(
+        workspace_shortcut_target(2, 4, ACTION_WORKSPACE_DOWN, false),
+        None
+    );
     // Six workspaces 1 2 3 / 4 5 6: down from 3 (index 2) lands on 6 (index 5).
     assert_eq!(
-        workspace_shortcut_target(2, 6, ACTION_WORKSPACE_DOWN),
+        workspace_shortcut_target(2, 6, ACTION_WORKSPACE_DOWN, false),
         Some(5)
     );
     assert_eq!(
-        workspace_shortcut_target(5, 6, ACTION_WORKSPACE_UP),
+        workspace_shortcut_target(5, 6, ACTION_WORKSPACE_UP, false),
         Some(2)
     );
     // Odd tail: five workspaces 1 2 3 / 4 5 hold no cell under 3.
-    assert_eq!(workspace_shortcut_target(2, 5, ACTION_WORKSPACE_DOWN), None);
-    // Vertical-only topologies: one workspace has no neighbour, a pair moves down/up only.
-    assert_eq!(workspace_shortcut_target(0, 1, ACTION_WORKSPACE_DOWN), None);
     assert_eq!(
-        workspace_shortcut_target(0, 1, ACTION_WORKSPACE_RIGHT),
+        workspace_shortcut_target(2, 5, ACTION_WORKSPACE_DOWN, false),
         None
     );
-    assert_eq!(workspace_shortcut_target(0, 1, ACTION_WORKSPACE_LEFT), None);
+    // A single workspace has no neighbour. A pair also accepts horizontal shortcuts.
     assert_eq!(
-        workspace_shortcut_target(0, 2, ACTION_WORKSPACE_DOWN),
+        workspace_shortcut_target(0, 1, ACTION_WORKSPACE_DOWN, false),
+        None
+    );
+    assert_eq!(
+        workspace_shortcut_target(0, 1, ACTION_WORKSPACE_RIGHT, false),
+        None
+    );
+    assert_eq!(
+        workspace_shortcut_target(0, 1, ACTION_WORKSPACE_LEFT, false),
+        None
+    );
+    assert_eq!(
+        workspace_shortcut_target(0, 2, ACTION_WORKSPACE_DOWN, false),
         Some(1)
     );
     assert_eq!(
-        workspace_shortcut_target(1, 2, ACTION_WORKSPACE_UP),
+        workspace_shortcut_target(1, 2, ACTION_WORKSPACE_UP, false),
         Some(0)
     );
     assert_eq!(
-        workspace_shortcut_target(0, 2, ACTION_WORKSPACE_RIGHT),
-        None
+        workspace_shortcut_target(0, 2, ACTION_WORKSPACE_RIGHT, false),
+        Some(1)
     );
 }
 
@@ -210,9 +258,15 @@ fn workspace_shortcut_actions_pin_their_grid_direction() {
         Some(flamewm_api::workspace::GridDirection::Down)
     );
     // The window close shortcut must never resolve to a workspace target.
-    assert_eq!(workspace_shortcut_target(0, 4, ACTION_WINDOW_CLOSE), None);
+    assert_eq!(
+        workspace_shortcut_target(0, 4, ACTION_WINDOW_CLOSE, false),
+        None
+    );
     // An out-of-range current workspace is a no-op rather than a panic.
-    assert_eq!(workspace_shortcut_target(9, 4, ACTION_WORKSPACE_LEFT), None);
+    assert_eq!(
+        workspace_shortcut_target(9, 4, ACTION_WORKSPACE_LEFT, false),
+        None
+    );
 }
 
 #[test]

@@ -39,6 +39,7 @@ static FOCUS_FOLLOWS_MOUSE: AtomicBool = AtomicBool::new(DEFAULT_FOCUS_FOLLOWS_M
 static SHOW_CONTENT_WHILE_DRAGGING: AtomicBool =
     AtomicBool::new(DEFAULT_SHOW_CONTENT_WHILE_DRAGGING);
 static TITLEBARS: AtomicBool = AtomicBool::new(DEFAULT_TITLEBARS);
+static WORKSPACE_WRAP: AtomicBool = AtomicBool::new(flamewm_api::workspace::DEFAULT_WORKSPACE_WRAP);
 static TASKBAR_ACTIVITIES: AtomicBool = AtomicBool::new(DEFAULT_TASKBAR_ACTIVITIES);
 /// `shareWallpaper`: one wallpaper spans the outputs instead of one copy per output.
 static SHARE_WALLPAPER: AtomicBool = AtomicBool::new(false);
@@ -169,6 +170,14 @@ fn window_margin_from_snapshot(snapshot: &SettingsSnapshot) -> u32 {
 
 /// Called from the single settings sync point on the WM thread.
 pub(crate) fn sync(snapshot: &SettingsSnapshot) {
+    WORKSPACE_WRAP.store(
+        setting_bool(
+            snapshot,
+            "workspaceWrap",
+            flamewm_api::workspace::DEFAULT_WORKSPACE_WRAP,
+        ),
+        Ordering::Relaxed,
+    );
     let (snap_preview, focus_follows_mouse) = window_behaviour_from_snapshot(snapshot);
     SNAP_PREVIEW_ENABLED.store(snap_preview, Ordering::Relaxed);
     let (edge_snap, edge_threshold) = edge_snap_from_snapshot(snapshot);
@@ -260,6 +269,10 @@ pub(crate) fn show_content_while_dragging() -> bool {
 /// `titlebars` (default `true`): Server frames include the titlebar band.
 pub(crate) fn titlebars() -> bool {
     TITLEBARS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn workspace_wrap() -> bool {
+    WORKSPACE_WRAP.load(Ordering::Relaxed)
 }
 
 /// `taskbarActivities` (default `true`): the shell lists running windows, so minimize is allowed.

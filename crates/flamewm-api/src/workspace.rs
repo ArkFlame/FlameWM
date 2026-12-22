@@ -187,6 +187,50 @@ pub enum GridDirection {
     Down,
 }
 
+/// Directional workspace shortcuts wrap by default.
+pub const DEFAULT_WORKSPACE_WRAP: bool = true;
+
+/// Resolve a shortcut in the same row or column, optionally wrapping to the
+/// opposite occupied cell. A row or column with only one cell is a no-op.
+/// A pair also accepts horizontal shortcuts as a linear pair, while retaining
+/// its vertical grid layout and vertical shortcuts.
+#[must_use]
+pub fn grid_neighbor_with_wrap(
+    index: usize,
+    count: usize,
+    direction: GridDirection,
+    wrap: bool,
+) -> Option<usize> {
+    if count == 2 && index < count {
+        match direction {
+            GridDirection::Right if index == 0 => return Some(1),
+            GridDirection::Left if index == 1 => return Some(0),
+            GridDirection::Right | GridDirection::Left if wrap => return Some(1 - index),
+            GridDirection::Right | GridDirection::Left => return None,
+            GridDirection::Up | GridDirection::Down => {}
+        }
+    }
+    if let Some(neighbor) = grid_neighbor(index, count, direction) {
+        return Some(neighbor);
+    }
+    if !wrap {
+        return None;
+    }
+    let position = grid_position(index, count)?;
+    let columns = workspace_columns(count);
+    let target = match direction {
+        GridDirection::Left => {
+            let start = position.row * columns;
+            Some(start.saturating_add(columns - 1).min(count - 1))
+        }
+        GridDirection::Right => grid_index(position.row, 0, count),
+        GridDirection::Up | GridDirection::Down => {
+            grid_index(1 - position.row, position.column, count)
+        }
+    };
+    target.filter(|target| *target != index)
+}
+
 /// Neighbour of `index` in `direction`.
 ///
 /// Left/right move inside the current row, up/down move to the same column of the other row.
@@ -216,6 +260,31 @@ pub fn remapped_desktop(plan: &WorkspacePlan, desktop: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_wrap_respects_rows_columns_and_empty_cells() {
+        use GridDirection::*;
+        assert!(DEFAULT_WORKSPACE_WRAP);
+        assert_eq!(grid_neighbor_with_wrap(1, 2, Right, true), Some(0));
+        assert_eq!(grid_neighbor_with_wrap(0, 2, Left, true), Some(1));
+        assert_eq!(grid_neighbor_with_wrap(0, 2, Right, true), Some(1));
+        assert_eq!(grid_neighbor_with_wrap(0, 2, Right, false), Some(1));
+        assert_eq!(grid_neighbor_with_wrap(1, 2, Left, false), Some(0));
+        assert_eq!(grid_neighbor_with_wrap(1, 2, Right, false), None);
+        assert_eq!(grid_neighbor_with_wrap(0, 2, Left, false), None);
+        assert_eq!(grid_neighbor_with_wrap(0, 6, Left, true), Some(2));
+        assert_eq!(grid_neighbor_with_wrap(5, 6, Right, true), Some(3));
+        assert_eq!(grid_neighbor_with_wrap(0, 6, Up, true), Some(3));
+        assert_eq!(grid_neighbor_with_wrap(3, 6, Down, true), Some(0));
+        assert_eq!(grid_neighbor_with_wrap(4, 5, Right, true), Some(3));
+        assert_eq!(grid_neighbor_with_wrap(2, 5, Down, true), None);
+        assert_eq!(grid_neighbor_with_wrap(2, 5, Up, true), None);
+        for direction in [Left, Right, Up, Down] {
+            assert_eq!(grid_neighbor_with_wrap(0, 1, direction, true), None);
+            assert_eq!(grid_neighbor_with_wrap(0, 0, direction, true), None);
+            assert_eq!(grid_neighbor_with_wrap(5, 5, direction, true), None);
+        }
+    }
 
     // REGRESSION: occupancy counts per-workspace windows; sticky (-1) and out-of-range windows count nowhere.
     #[test]

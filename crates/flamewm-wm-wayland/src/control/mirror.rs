@@ -389,6 +389,13 @@ impl Service {
     /// The values are read the way X11 `live_settings` reads them: a missing or ill-typed value
     /// keeps the product default, so a hand-edited file cannot put the model in an odd state.
     fn apply_chrome_settings(state: &mut State, snapshot: flamewm_api::settings::SettingsSnapshot) {
+        state
+            .model
+            .set_workspace_wrap(flamewm_api::settings::setting_bool(
+                &snapshot,
+                "workspaceWrap",
+                flamewm_api::workspace::DEFAULT_WORKSPACE_WRAP,
+            ));
         let (titlebars, window_margin) = chrome_settings(&snapshot);
         if state.model.titlebars() != titlebars || state.model.window_margin() != window_margin {
             state.model.configure(titlebars, window_margin);

@@ -134,9 +134,24 @@ fn workspaces_hide_other_windows_and_respect_grid_bounds() {
     assert_eq!(model.visible_top_first(), vec![9]);
     assert!(!model.switch_workspace(1), "same workspace is a no-op");
     assert!(!model.switch_workspace(4), "out of range is rejected");
-    // 4 workspaces form a 2x2 grid: right of 0 is 1, down of 1 is 3, nothing right of 1.
-    assert_eq!(model.workspace_step(D::Right), None);
+    // Four workspaces form a 2x2 grid. Wrapping is enabled until explicitly disabled.
+    assert_eq!(model.workspace_step(D::Right), Some(0));
     assert_eq!(model.workspace_step(D::Down), Some(3));
+    model.set_workspace_wrap(false);
+    assert_eq!(model.workspace_step(D::Right), None);
+    model.set_workspace_wrap(true);
+    assert_eq!(model.workspace_step(D::Right), Some(0));
+}
+
+#[test]
+fn workspace_pair_wrap_setting_applies_to_horizontal_shortcuts() {
+    let mut model = WindowModel::new(2);
+    assert_eq!(model.workspace_step(D::Right), Some(1));
+    assert!(model.switch_workspace(1));
+    assert_eq!(model.workspace_step(D::Right), Some(0));
+    model.set_workspace_wrap(false);
+    assert_eq!(model.workspace_step(D::Right), None);
+    assert_eq!(model.workspace_step(D::Left), Some(0));
 }
 
 #[test]

@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 use flamewm_api::shortcuts::KeyBinding;
-use flamewm_api::workspace::{GridDirection, MAX_WORKSPACES, grid_neighbor};
+use flamewm_api::workspace::{
+    DEFAULT_WORKSPACE_WRAP, GridDirection, MAX_WORKSPACES, grid_neighbor_with_wrap,
+};
 use flamewm_window_core::edge_resize::{Axis, move_shared_edge};
 use flamewm_window_core::keyboard_tile::Direction;
 use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
@@ -338,6 +340,7 @@ pub struct WindowModel {
     windows: Vec<Managed>,
     current: usize,
     count: usize,
+    workspace_wrap: bool,
     show_desktop_hidden: Vec<WindowId>,
     /// `titlebars` (`DEFAULT_TITLEBARS` until [`WindowModel::configure`] says otherwise).
     titlebars: bool,
@@ -369,6 +372,7 @@ impl WindowModel {
             windows: Vec::new(),
             current: 0,
             count: workspace_count.clamp(1, MAX_WORKSPACES),
+            workspace_wrap: DEFAULT_WORKSPACE_WRAP,
             show_desktop_hidden: Vec::new(),
             titlebars: DEFAULT_TITLEBARS,
             window_margin: DEFAULT_WINDOW_MARGIN,
@@ -942,9 +946,14 @@ impl WindowModel {
         }
     }
 
+    /// Update directional workspace navigation from the live settings.
+    pub fn set_workspace_wrap(&mut self, wrap: bool) {
+        self.workspace_wrap = wrap;
+    }
+
     /// Workspace neighbour in the shared two-row grid; `None` is a deliberate no-op.
     pub fn workspace_step(&self, direction: GridDirection) -> Option<usize> {
-        grid_neighbor(self.current, self.count, direction)
+        grid_neighbor_with_wrap(self.current, self.count, direction, self.workspace_wrap)
     }
 
     /// Switch workspace; returns `false` when the target is invalid or already current.
