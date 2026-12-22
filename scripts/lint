@@ -26,7 +26,7 @@ echo "lint: $(cargo --version) | $(rustc --version)"
 
 echo "lint: [1/5] architecture boundary guard"
 python3 -I tools/architecture_guard.py
-python3 -I -m unittest discover -s tools -p 'test_architecture_guard.py' -q
+python3 -I -m unittest discover -s tools -p 'test_architecture_guard*.py' -q
 
 echo "lint: [2/5] cargo fmt --check"
 cargo fmt --all -- --check
