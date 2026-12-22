@@ -1,6 +1,9 @@
 //! Per-window decoration, extents, and move/resize state reads.
 use super::*;
 
+/// `_NET_WM_MOVERESIZE` direction that asks the WM to cancel the move or resize in progress.
+pub(super) const NET_MOVERESIZE_CANCEL: u32 = 11;
+
 /// Result of comparing a fresh decoration hint property with the cached raw payload.
 pub(super) enum DecorationHintChange {
     /// Fresh payload equals the cached one.
@@ -327,10 +330,22 @@ impl<C: Connection> Wm<'_, C> {
         .map(|(_, button)| button))
     }
 
+    /// `_NET_WM_MOVERESIZE` cancel from the client that owns the live session. Ends the session
+    /// through the reducer's Cancel, which undoes an activated move and releases the grab, the
+    /// same as KWin's `NET::MoveResizeCancel` (`events.cpp`, `finishInteractiveMoveResize(true)`).
+    /// Needs no held button: the client may cancel after its own release.
+    pub(super) fn cancel_client_moveresize(&mut self, client: Window) -> Result<(), ReplyError> {
+        if self.session_client() != Some(client) {
+            return Ok(());
+        }
+        self.edge_drag = None;
+        self.reduce_and_execute(client, FrameEvent::Cancel)
+    }
+
     /// `_NET_WM_MOVERESIZE` from the client's own header bar or edges.
-    /// Directions 0-7 are the edges/corners, 8 is move; keyboard (9-10) and
-    /// cancel (11) are not honoured. Starts the same frame reducer press that
-    /// a real button press would, so the existing pointer grab drives it.
+    /// Directions 0-7 are the edges/corners, 8 is move; keyboard (9-10) is not
+    /// honoured, and cancel (11) is routed to `cancel_client_moveresize`. Starts the same frame
+    /// reducer press that a real button press would, so the existing pointer grab drives it.
     /// `button` is the held button that the session ends on.
     pub(super) fn begin_client_moveresize(
         &mut self,

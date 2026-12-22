@@ -1,6 +1,6 @@
 use super::raw_keys::is_escape_chord;
 use super::window_ops::{FrameMapReason, set_frame_mapped};
-use super::window_state::DecorationHintChange;
+use super::window_state::{DecorationHintChange, NET_MOVERESIZE_CANCEL};
 use super::*;
 use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
@@ -1383,9 +1383,13 @@ impl<C: Connection> Wm<'_, C> {
         } else if event.type_ == self.atoms.net_wm_moveresize
             && self.clients.contains_key(&event.window)
         {
-            let pointer = RootPoint::new(data[0] as i32, data[1] as i32);
-            if let Some(button) = self.held_pointer_button()? {
-                self.begin_client_moveresize(event.window, pointer, data[2], button)?;
+            if data[2] == NET_MOVERESIZE_CANCEL {
+                self.cancel_client_moveresize(event.window)?;
+            } else {
+                let pointer = RootPoint::new(data[0] as i32, data[1] as i32);
+                if let Some(button) = self.held_pointer_button()? {
+                    self.begin_client_moveresize(event.window, pointer, data[2], button)?;
+                }
             }
         } else if event.type_ == self.atoms.net_moveresize_window
             && self.clients.contains_key(&event.window)
