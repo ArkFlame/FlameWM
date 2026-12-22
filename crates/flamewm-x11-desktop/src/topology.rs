@@ -100,8 +100,8 @@ fn apply_change(conn: &RustConnection, root: Window, change: &TopologyChange) ->
                     "RandR output does not support this rotation",
                 ));
             }
-            // The CRTC keeps its origin, so the turned panel must still fit the X screen. Without screen
-            // resize the server refuses such a request with an opaque status; refuse it here instead.
+            // The CRTC keeps its origin, so the turned panel must still fit the X screen. Without
+            // screen resize the server rejects such a request opaquely; refuse it here instead.
             let screen = conn
                 .get_geometry(root)
                 .map_err(FlameError::io)?
