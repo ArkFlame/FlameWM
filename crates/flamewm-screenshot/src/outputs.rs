@@ -112,7 +112,8 @@ pub fn px_to_root(grid: Grid, px: Rect) -> Rect {
 }
 
 /// Frame size for `region` joined from the `touched` outputs, each given as its grid. Each axis
-/// takes the densest output's pixels per root unit, so no output is downsampled. `None` on overflow.
+/// takes the densest output's pixels per root unit, so no output is downsampled. `None` on
+/// overflow.
 #[must_use]
 pub fn joined_px(region: Rect, touched: &[(usize, Grid)]) -> Option<(u32, u32)> {
     // Densities as (pixels, logical units), compared by cross-multiplication.
