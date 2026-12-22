@@ -345,11 +345,9 @@ impl<C: Connection> Wm<'_, C> {
             0..=7 => FrameRegion::Resize(resize_edges_for_direction(direction)),
             _ => return Ok(()),
         };
-        if self
-            .sessions
-            .get(&client)
-            .is_some_and(|session| !session.session.is_idle())
-        {
+        // One pointer grab serves one session. A request from any client while a session runs must
+        // not replace it or overwrite `session_button`, which decides which release ends it.
+        if self.session_client().is_some() {
             return Ok(());
         }
         let Some(resources) = self.registry.lookup_by_client(client) else {
