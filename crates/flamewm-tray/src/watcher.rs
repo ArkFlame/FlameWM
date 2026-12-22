@@ -600,13 +600,18 @@ impl WatcherState {
         self.icons.retain_keys(&live);
     }
 
-    /// Queues a signal-driven refresh. Repeated signals for one item union their refreshes.
-    fn mark_dirty(&mut self, key: ItemKey, refresh: Refresh) {
-        let refresh = if self.needs_full.contains(&key) {
+    /// An item without a full snapshot only ever gets a full refresh, whichever path asks for one.
+    fn effective_refresh(&self, key: &ItemKey, refresh: Refresh) -> Refresh {
+        if self.needs_full.contains(key) {
             Refresh::EVERYTHING
         } else {
             refresh
-        };
+        }
+    }
+
+    /// Queues a signal-driven refresh. Repeated signals for one item union their refreshes.
+    fn mark_dirty(&mut self, key: ItemKey, refresh: Refresh) {
+        let refresh = self.effective_refresh(&key, refresh);
         self.dirty
             .entry(key)
             .and_modify(|held| *held = held.union(refresh))
@@ -649,6 +654,9 @@ impl WatcherState {
 
     /// `false` when the pending table was full and nothing was sent.
     fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) -> bool {
+        // A failure can land after a signal's `mark_dirty` but before the flush of the same drain,
+        // so the full-refresh rule is applied here too, where every `GetAll` is built.
+        let refresh = self.effective_refresh(key, refresh);
         // The outstanding request for this item is superseded below, so its refresh folds into
         // the new one: a title change must not be lost behind an icon change.
         let refresh = self
