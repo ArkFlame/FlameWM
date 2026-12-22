@@ -425,8 +425,7 @@ fn read_tail(file: &mut File, len: u64, budget: u64) -> io::Result<Vec<u8>> {
             .iter()
             .position(|&byte| byte == b'\n')
             .map_or(bytes.len(), |at| at + 1);
-        let tail = bytes.split_off(cut);
-        bytes = tail;
+        bytes.drain(..cut);
     }
     Ok(bytes)
 }
