@@ -58,8 +58,7 @@ impl State {
             .iter()
             .enumerate()
             .filter_map(|(index, stream)| {
-                let binary = stream.process_binary.as_deref()?.rsplit('/').next()?;
-                if binary != "hl_linux" {
+                if !crate::steam_audio::needs_identity(stream) {
                     return None;
                 }
                 let pid = *pids.get(&stream.id)?;

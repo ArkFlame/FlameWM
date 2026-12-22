@@ -94,13 +94,32 @@ fn steam_roots() -> Vec<PathBuf> {
         .collect()
 }
 
+fn executable_name(path: &str) -> Option<&str> {
+    path.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+/// True when `name` only repeats the process executable (`hl_linux`, `factorio`) or is a
+/// Wine executable (`Half-Life.exe`). Such a name says nothing about the game.
+fn names_executable(name: &str, binary: Option<&str>) -> bool {
+    binary == Some(name)
+        || name.eq_ignore_ascii_case("hl_linux")
+        || name
+            .get(name.len().saturating_sub(4)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
+}
+
+/// A stream needs a Steam identity when it has no name or only an executable-shaped one.
+pub(crate) fn needs_identity(stream: &AudioStreamSnapshot) -> bool {
+    let binary = stream.process_binary.as_deref().and_then(executable_name);
+    stream
+        .app_name
+        .as_deref()
+        .is_none_or(|name| names_executable(name, binary))
+}
+
 /// Fill only missing or executable-shaped fields after identifying a local Steam game.
 pub(crate) fn enrich_legacy_stream(stream: &mut AudioStreamSnapshot, pid: Option<String>) {
-    let binary = stream
-        .process_binary
-        .as_deref()
-        .and_then(|path| path.rsplit('/').next());
-    if binary != Some("hl_linux") {
+    if !needs_identity(stream) {
         return;
     }
     let Some(pid) = pid.and_then(|value| value.parse::<i32>().ok()) else {
@@ -110,13 +129,6 @@ pub(crate) fn enrich_legacy_stream(stream: &mut AudioStreamSnapshot, pid: Option
         return;
     };
     let proc = PathBuf::from(format!("/proc/{pid}"));
-    if std::fs::read_link(proc.join("exe"))
-        .ok()
-        .and_then(|path| path.file_name().map(|name| name == "hl_linux"))
-        != Some(true)
-    {
-        return;
-    }
     let Ok(file) = std::fs::File::open(proc.join("environ")) else {
         return;
     };
@@ -140,25 +152,19 @@ pub(crate) fn enrich_legacy_stream(stream: &mut AudioStreamSnapshot, pid: Option
     else {
         return;
     };
-    if stream
-        .app_name
-        .as_deref()
-        .is_none_or(|value| value.eq_ignore_ascii_case("hl_linux"))
-    {
-        stream.app_name = Some(name);
-    }
+    // `needs_identity` held on entry, so the name is missing or executable-shaped.
+    stream.app_name = Some(name);
+    let binary = stream.process_binary.as_deref().and_then(executable_name);
     if stream
         .app_id
         .as_deref()
-        .is_none_or(|value| value.eq_ignore_ascii_case("hl_linux"))
+        .is_none_or(|value| names_executable(value, binary))
     {
         stream.app_id = Some(format!("steam_app_{id}"));
     }
     if stream.icon_name.as_deref().is_none_or(|value| {
-        matches!(
-            value,
-            "hl_linux" | "application-x-executable" | "audio-x-generic"
-        )
+        names_executable(value, binary)
+            || matches!(value, "application-x-executable" | "audio-x-generic")
     }) {
         stream.icon_name = Some(format!("steam_icon_{id}"));
     }
@@ -205,5 +211,26 @@ mod tests {
         std::fs::write(&manifest, "\"appid\" \"71\"\n\"name\" \"Other\"\n").unwrap();
         assert_eq!(installed_game(&steam, 70), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_executable_shaped_streams_need_a_steam_identity() {
+        let stream = |name: Option<&str>, binary: &str| AudioStreamSnapshot {
+            app_name: name.map(str::to_owned),
+            process_binary: Some(binary.to_owned()),
+            ..AudioStreamSnapshot::default()
+        };
+        assert!(needs_identity(&stream(Some("hl_linux"), "/games/hl_linux")));
+        assert!(needs_identity(&stream(Some("factorio"), "/games/factorio")));
+        assert!(needs_identity(&stream(
+            Some("Half-Life.exe"),
+            "/usr/lib/wine/wine64-preloader"
+        )));
+        assert!(needs_identity(&AudioStreamSnapshot::default()));
+        assert!(!needs_identity(&stream(
+            Some("Firefox"),
+            "/usr/lib/firefox/firefox"
+        )));
+        assert!(!needs_identity(&stream(Some("Spotify"), "/usr/bin/spotify")));
     }
 }
