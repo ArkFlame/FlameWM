@@ -486,7 +486,13 @@ impl<C: Connection> Wm<'_, C> {
             },
             pointer_delta: (0, 0),
             edges: crate::frame::model::ResizeEdges::none(),
-            work_area: placement_work,
+            // An explicit ICCCM position keeps the whole-desktop clamp, so a client can still open
+            // on any output. Other maps clamp into the placement output, never a withheld panel.
+            work_area: if hints.position_specified {
+                work_root
+            } else {
+                placement_work
+            },
             outputs: &output_rects,
             hints,
             frame_extents: extents,

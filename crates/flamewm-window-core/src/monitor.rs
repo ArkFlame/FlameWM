@@ -25,10 +25,10 @@ pub fn relocate_to_work_area(rect: Rect, source: Rect, target: Rect) -> Rect {
     crate::fit_into(moved, target, 1)
 }
 
-/// Connectors that drive the built-in panel: `eDP`, `LVDS`, `DSI` and parallel `DPI`. RandR and
+/// Connectors that drive the built-in panel: `eDP`, `LVDS`, `DSI` and parallel `DPI`. `RandR` and
 /// DRM both name connectors by these prefixes, so the classification needs no output metadata.
 ///
-/// KWin asks KScreen for `Output::Capability::Internal` instead
+/// `KWin` asks `KScreen` for `Output::Capability::Internal` instead
 /// (`.vendor/kwin-master/src/outputconfigurationstore.cpp`); connector prefixes are the only
 /// source the `RandR` snapshot carries here.
 #[must_use]
@@ -41,7 +41,7 @@ pub fn is_internal_connector(connector: &str) -> bool {
 
 /// Drops built-in panel outputs from placement while the lid is shut and another output remains.
 ///
-/// KWin disables the internal output on a closed lid unless it is the only one
+/// `KWin` disables the internal output on a closed lid unless it is the only one
 /// (`.vendor/kwin-master/src/outputconfigurationstore.cpp`: `!isLidClosed || !isInternal ||
 /// outputs.size() == 1`). The window manager cannot disable a CRTC without stealing the display
 /// configuration, so it withholds the panel from placement instead: new windows, drag bounds and
@@ -110,18 +110,16 @@ mod tests {
     #[test]
     fn open_lid_keeps_every_output() {
         let outputs = vec![output("eDP-1", 0, true), output("HDMI-A-1", 1280, false)];
-        let kept = without_closed_lid_panel(outputs, false, |name: &String| {
-            is_internal_connector(name)
-        });
+        let kept =
+            without_closed_lid_panel(outputs, false, |name: &String| is_internal_connector(name));
         assert_eq!(names(&kept), ["eDP-1", "HDMI-A-1"]);
     }
 
     #[test]
     fn closed_lid_drops_the_panel_and_hands_primary_to_the_external() {
         let outputs = vec![output("eDP-1", 0, true), output("HDMI-A-1", 1280, false)];
-        let kept = without_closed_lid_panel(outputs, true, |name: &String| {
-            is_internal_connector(name)
-        });
+        let kept =
+            without_closed_lid_panel(outputs, true, |name: &String| is_internal_connector(name));
         assert_eq!(names(&kept), ["HDMI-A-1"]);
         assert!(kept[0].3, "the surviving output takes over primary");
     }
