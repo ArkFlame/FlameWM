@@ -144,13 +144,16 @@ impl NotificationHistory {
     }
 
     /// Whether `view` repeats the newest entry within [`REPEAT_WINDOW_MS`]: same application,
-    /// text, urgency, progress and actions. A repeat is not recorded again, so a looping sender
-    /// cannot evict other applications' entries. Icons are not kept in history, so not compared.
+    /// text, urgency, progress, default action and actions. A repeat is not recorded again, so a
+    /// looping sender cannot evict other applications' entries. Icons are not kept in history, so
+    /// not compared. A clock that moved backwards is not a repeat, so it cannot suppress history.
     #[must_use]
     pub fn is_repeat_of_newest(&self, view: &NotificationView, received_at_ms: u64) -> bool {
         self.entries.back().is_some_and(|newest| {
             let stored = &newest.view;
-            received_at_ms.saturating_sub(newest.received_at_ms) < REPEAT_WINDOW_MS
+            received_at_ms
+                .checked_sub(newest.received_at_ms)
+                .is_some_and(|age| age < REPEAT_WINDOW_MS)
                 && stored.urgency == view.urgency
                 && stored.progress == view.progress
                 && stored.default_action == view.default_action
@@ -765,18 +768,21 @@ fn parse_urgency(code: &str) -> Option<NotificationUrgency> {
 /// boundary. This is the same prefix [`push_escaped`] persists, so the retained field and the counted
 /// persisted bytes match exactly (escaping is applied to the same characters either way).
 fn truncate_persisted(value: &mut String) {
-    if let Some((end, _)) = value.char_indices().nth(MAX_PERSISTED_TEXT_CHARS) {
-        value.truncate(end);
-    }
+    let end = persisted_end(value);
+    value.truncate(end);
+}
+
+/// Byte length of the persisted prefix of `value`, on a character boundary.
+fn persisted_end(value: &str) -> usize {
+    value
+        .char_indices()
+        .nth(MAX_PERSISTED_TEXT_CHARS)
+        .map_or(value.len(), |(end, _)| end)
 }
 
 /// Compares a stored field with an incoming one, applying the same cap as [`truncate_persisted`].
 fn same_stored_text(stored: &str, incoming: &str) -> bool {
-    let end = incoming
-        .char_indices()
-        .nth(MAX_PERSISTED_TEXT_CHARS)
-        .map_or(incoming.len(), |(end, _)| end);
-    stored == &incoming[..end]
+    stored == &incoming[..persisted_end(incoming)]
 }
 
 /// Appends `value` escaped and capped into `out`, without an intermediate `String`.
@@ -879,6 +885,10 @@ mod tests {
         let same = view("chat", "again", NotificationUrgency::Normal);
         assert!(history.is_repeat_of_newest(&same, 1_000 + REPEAT_WINDOW_MS - 1));
         assert!(!history.is_repeat_of_newest(&same, 1_000 + REPEAT_WINDOW_MS));
+        assert!(
+            !history.is_repeat_of_newest(&same, 999),
+            "a clock that moved backwards is not a repeat"
+        );
         let other_text = view("chat", "other", NotificationUrgency::Normal);
         assert!(!history.is_repeat_of_newest(&other_text, 1_001));
         let other_urgency = view("chat", "again", NotificationUrgency::Critical);
