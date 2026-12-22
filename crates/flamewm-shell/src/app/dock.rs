@@ -618,6 +618,7 @@ impl ShellLoop {
         } else {
             projection::dock_status_width(&snapshot.system, items)
         };
+        let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
         // Layout and frame are the expensive part of a menu-open tick: pointer motion keeps
         // calling sync_dock, so reuse them while every input but the menu itself is unchanged.
         let layout_key = DockLayoutKey {
@@ -648,7 +649,15 @@ impl ShellLoop {
         let (layout, frame) = if let Some(cache) = cached {
             (cache.layout, cache.frame)
         } else {
-            let layout = dock::layout_for(&settings, &snapshot.windows);
+            // Cut to what fits this output, so no entry is dropped silently at the slot cap.
+            let capacity = dock::slot_capacity(
+                output_rect,
+                settings.edge,
+                scale,
+                settings.icon_size,
+                status_width,
+            );
+            let layout = dock::layout_for(&settings, &snapshot.windows, capacity);
             let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
             let frame = dock::dock_frame_with_status(
                 &running,
@@ -660,7 +669,6 @@ impl ShellLoop {
             );
             (layout, frame)
         };
-        let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
         let inset = if taskbar_shown && dock_edge(panel.edge) == settings.edge {
             if settings.edge.is_vertical() {
                 panel.geometry.width
@@ -1858,7 +1866,7 @@ impl ShellLoop {
         match action {
             flamewm_shell_core::dock::DockMenuAction::KeepInDock => {
                 let mut ids = pinned_ids;
-                if !ids.contains(&entry.app_id) && ids.len() < flamewm_shell_core::dock::MAX_PINNED
+                if !ids.contains(&entry.app_id) && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
                 {
                     ids.push(entry.app_id.clone());
                     self.persist_dock_pins(ids);

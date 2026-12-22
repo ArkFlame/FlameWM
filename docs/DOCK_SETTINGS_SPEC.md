@@ -23,7 +23,7 @@ Keys are final and implemented in `crates/flamewm-platform/src/settings.rs` (tes
 | `dock.surfaceOutlineColor` | colour | unset | colour | Per-dock override of `surfaceOutlineColor`. |
 | `dock.surfaceOutlineOpacity` | integer % | unset | 0..100 | Per-dock override of `surfaceOutlineOpacity`. |
 | `dock.surfaceOutlineWidth` | integer px | unset | see validation | Per-dock override of `surfaceOutlineWidth`. |
-| `dock.pinned` | comma list | empty | app ids: `[A-Za-z0-9._-]`, 1..128 bytes, max 32 | Duplicates dropped on load. Invalid id: parse error. Unknown ids kept. |
+| `dock.pinned` | comma list | empty | app ids: `[A-Za-z0-9._-]`, 1..128 bytes, max 32 | Duplicates dropped on load. Invalid id: parse error. Unknown ids kept. The dock menu adds at most 23 (one of its 24 slots stays free for Trash). Pins past the slots that fit the output are kept and shown when there is room. |
 | `dock.showRunning` | bool | `true` | bool | Unpinned running apps after the separator. |
 | `taskbar.enabled` | bool | `true` | bool | False: taskbar panel not created, reserves no work area. |
 | `taskbar.fill` | enum | `solid` | `solid`, `gradient` | Surface fill. Gradient uses the surface colour token. |

@@ -8,7 +8,8 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::dock::{
-    merge_dock, DockEntry, DockLayout, DockMenuAction, Edge, MAX_PINNED, TRASH_SLOT_ID,
+    merge_dock, DockEntry, DockLayout, DockMenuAction, Edge, MAX_PINNED, MAX_VISIBLE_PINS,
+    TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
 
@@ -194,9 +195,16 @@ pub fn running_apps(windows: &[WindowSnapshot]) -> Vec<String> {
     apps
 }
 
-/// Dock layout for the current settings and windows.
+/// Dock layout for the current settings and windows, cut to `capacity` slots (see
+/// [`slot_capacity`]). Pinned entries are kept first, then running apps, and Trash always keeps
+/// the last slot, so a full dock drops running apps before it drops Trash.
 #[must_use]
-pub fn layout_for(settings: &DockSettings, windows: &[WindowSnapshot]) -> DockLayout {
+pub fn layout_for(
+    settings: &DockSettings,
+    windows: &[WindowSnapshot],
+    capacity: usize,
+) -> DockLayout {
+    let capacity = capacity.min(MAX_SLOTS);
     // `merge_dock` ignores the running list when `show_running` is off, so skip scanning the
     // window list (and cloning app ids) entirely in that case.
     let running = if settings.show_running {
@@ -205,7 +213,12 @@ pub fn layout_for(settings: &DockSettings, windows: &[WindowSnapshot]) -> DockLa
         Vec::new()
     };
     let mut layout = merge_dock(&settings.pinned, &running, settings.show_running);
-    if settings.show_trash {
+    let trash = settings.show_trash && capacity > 0;
+    layout.entries.truncate(capacity - usize::from(trash));
+    layout.separator_after = layout
+        .separator_after
+        .filter(|after| after + 1 < layout.entries.len());
+    if trash {
         // Trash is the last slot, after its own separator (drawn in addition to any group separator).
         layout.trash_separator_after = layout.entries.len().checked_sub(1);
         layout.entries.push(DockEntry {
@@ -215,6 +228,25 @@ pub fn layout_for(settings: &DockSettings, windows: &[WindowSnapshot]) -> DockLa
         });
     }
     layout
+}
+
+/// Slots that fit along the length of `edge` on `output` (device px), at `scale` device px per
+/// CSS px, after the screen margins, padding and status strip. Counts the Trash slot too.
+/// Clamped to `0..=MAX_SLOTS`.
+#[must_use]
+pub fn slot_capacity(
+    output: (i32, i32, i32, i32),
+    edge: Edge,
+    scale: f32,
+    icon: f32,
+    status_width: f32,
+) -> usize {
+    let (_, _, ow, oh) = output;
+    let length = if edge.is_vertical() { oh } else { ow };
+    let css_length = length as f32 / scale;
+    let room = css_length - 2.0 * DOCK_MARGIN - 2.0 * PAD - status_width.max(0.0);
+    let fit = room / (icon + 2.0 * GAP);
+    (fit.max(0.0) as usize).min(MAX_SLOTS)
 }
 
 /// `$XDG_DATA_HOME` or `~/.local/share`: the base of the freedesktop Trash folder.
@@ -291,6 +323,8 @@ fn activate_or_restore(window: &WindowSnapshot) -> ControlRequest {
 
 /// Document slots available in `dock.html`; entries beyond this are not shown.
 pub const MAX_SLOTS: usize = 24;
+// One slot is always left for Trash, so every pin the UI accepts can be shown.
+const _: () = assert!(MAX_VISIBLE_PINS < MAX_SLOTS);
 const PAD: f32 = 6.0;
 const GAP: f32 = 3.0;
 /// Gap between the bar and the screen edge it floats above, in CSS px.
@@ -573,7 +607,18 @@ pub fn place(
         Edge::Left => (ox + inset + margin, oy + (oh - h) / 2),
         Edge::Right => (ox + ow - w - inset - margin, oy + (oh - h) / 2),
     };
+    // A bar larger than its output is pulled back onto it, so no dock window maps partly
+    // off-screen (`slot_capacity` keeps well-sized bars inside, this is the backstop).
+    let x = fit_within(x, ox, ow, w);
+    let y = fit_within(y, oy, oh, h);
     (x, y, w.max(1) as u32, h.max(1) as u32)
+}
+
+/// `start` moved so a span of `size` lies inside `[origin, origin + length)`. A span wider than
+/// `length` stays at `origin`.
+fn fit_within(start: i32, origin: i32, length: i32, size: i32) -> i32 {
+    let last = (origin + length - size).max(origin);
+    start.clamp(origin, last)
 }
 
 fn device_px(css: f32, scale: f32) -> i32 {
@@ -960,14 +1005,102 @@ mod tests {
             squared_corners: false,
             reserve_space: false,
         };
-        let layout = layout_for(&settings, &[]);
+        let layout = layout_for(&settings, &[], MAX_SLOTS);
         let ids: Vec<&str> = layout.entries.iter().map(|e| e.app_id.as_str()).collect();
         assert_eq!(ids, ["term", TRASH_SLOT_ID]);
         assert_eq!(layout.separator_after, None);
         assert_eq!(layout.trash_separator_after, Some(0));
         assert!(!layout.entries[1].pinned && !layout.entries[1].running);
         settings.show_trash = false;
-        assert_eq!(layout_for(&settings, &[]).entries.len(), 1);
+        assert_eq!(layout_for(&settings, &[], MAX_SLOTS).entries.len(), 1);
+    }
+
+    fn dock_settings_with_pins(pinned: Vec<String>, show_trash: bool) -> DockSettings {
+        DockSettings {
+            enabled: true,
+            edge: Edge::Bottom,
+            icon_size: 44.0,
+            pinned,
+            show_running: false,
+            show_trash,
+            hover_scale: false,
+            auto_hide_covered: false,
+            launch_bounce: false,
+            auto_hide: false,
+            squared_corners: false,
+            reserve_space: false,
+        }
+    }
+
+    #[test]
+    fn full_dock_keeps_trash_as_the_last_slot() {
+        // 23 pins (the UI limit) plus Trash fill all 24 slots.
+        let pins: Vec<String> = (0..MAX_VISIBLE_PINS).map(|i| format!("app{i}")).collect();
+        let layout = layout_for(&dock_settings_with_pins(pins, true), &[], MAX_SLOTS);
+        assert_eq!(layout.entries.len(), MAX_SLOTS);
+        assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
+        assert_eq!(layout.trash_separator_after, Some(MAX_SLOTS - 2));
+        // A stored list longer than the slots (hand-edited config) still ends in Trash.
+        let stored: Vec<String> = (0..MAX_PINNED).map(|i| format!("app{i}")).collect();
+        let layout = layout_for(&dock_settings_with_pins(stored, true), &[], MAX_SLOTS);
+        assert_eq!(layout.entries.len(), MAX_SLOTS);
+        assert_eq!(layout.entries[MAX_SLOTS - 2].app_id, format!("app{}", MAX_SLOTS - 2));
+        assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
+    }
+
+    #[test]
+    fn layout_respects_a_smaller_capacity_and_drops_no_trash() {
+        let pins = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let layout = layout_for(&dock_settings_with_pins(pins.clone(), true), &[], 2);
+        let ids: Vec<&str> = layout.entries.iter().map(|e| e.app_id.as_str()).collect();
+        assert_eq!(ids, ["a", TRASH_SLOT_ID]);
+        assert_eq!(layout.trash_separator_after, Some(0));
+        // Zero capacity fits nothing, so Trash is not forced in either.
+        assert!(layout_for(&dock_settings_with_pins(pins, true), &[], 0)
+            .entries
+            .is_empty());
+    }
+
+    #[test]
+    fn slot_capacity_fits_the_output_on_its_edge() {
+        // 1920 px wide at 96 px icons: (1920 - 2*8 - 2*6) / (96 + 6) = 18.6 -> 18 slots.
+        let bottom = slot_capacity((0, 0, 1920, 1080), Edge::Bottom, 1.0, 96.0, 0.0);
+        assert_eq!(bottom, 18);
+        let frame = dock_frame(&vec![true; bottom], None, None, 96.0, Edge::Bottom);
+        assert!(frame.width <= 1920.0 - 2.0 * DOCK_MARGIN);
+        // Vertical docks fit against the output height instead.
+        assert_eq!(
+            slot_capacity((0, 0, 1920, 1080), Edge::Left, 1.0, 96.0, 0.0),
+            10
+        );
+        // A status strip takes room from the same length.
+        assert!(slot_capacity((0, 0, 1920, 1080), Edge::Bottom, 1.0, 96.0, 400.0) < bottom);
+        // Scale maps device px to CSS px: 2x scale halves the CSS length.
+        assert_eq!(
+            slot_capacity((0, 0, 1920, 1080), Edge::Bottom, 2.0, 96.0, 0.0),
+            9
+        );
+        assert_eq!(slot_capacity((0, 0, 100, 100), Edge::Bottom, 1.0, 96.0, 0.0), 0);
+        assert_eq!(slot_capacity((0, 0, 100_000, 100), Edge::Bottom, 1.0, 24.0, 0.0), MAX_SLOTS);
+    }
+
+    #[test]
+    fn dock_bar_fits_its_output_after_capacity_fit() {
+        // 24 slots at 96 px would be 2460 CSS px on a 1920 px output: the capacity cut keeps the
+        // bar on screen, so the frame placed from it lies inside the output.
+        let output = (0, 0, 1920, 1080);
+        let count = slot_capacity(output, Edge::Bottom, 1.0, 96.0, 0.0);
+        let frame = dock_frame(&vec![true; count], None, None, 96.0, Edge::Bottom);
+        let (x, _, w, _) = place(&frame, output, 1.0, 0);
+        assert!(x >= 0 && x + w as i32 <= 1920, "bar {x}..{} leaves the output", x + w as i32);
+    }
+
+    #[test]
+    fn place_pulls_an_oversized_bar_back_onto_its_output() {
+        // Backstop only: a bar wider than the output cannot fit, but its start stays on screen.
+        let frame = dock_frame(&vec![true; MAX_SLOTS], None, None, 96.0, Edge::Bottom);
+        let (x, _, _, _) = place(&frame, (0, 0, 1920, 1080), 1.0, 0);
+        assert_eq!(x, 0);
     }
 
     #[test]

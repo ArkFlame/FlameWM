@@ -30,13 +30,21 @@ impl Edge {
     }
 }
 
-/// Maximum pinned entries kept; bounds the persisted `dock.pinned` list.
+/// Maximum pinned entries kept; bounds the persisted `dock.pinned` list. Pins past what the dock
+/// can show stay stored and reappear when the output or entry count allows.
 pub const MAX_PINNED: usize = 32;
 
+/// Pins the UI accepts. The dock has 24 slots (`flamewm_shell::dock::MAX_SLOTS`) and keeps one for
+/// Trash, so this is the most pins that can all be visible at once.
+pub const MAX_VISIBLE_PINS: usize = 23;
+
 /// Adds `app_id` at the end unless already pinned (dedupe). Returns `false`
-/// when nothing changed (duplicate, empty id, or list full).
+/// when nothing changed (duplicate, empty id, or the visible pin limit is reached).
 pub fn pin_app(pinned: &mut Vec<String>, app_id: &str) -> bool {
-    if app_id.is_empty() || pinned.iter().any(|id| id == app_id) || pinned.len() >= MAX_PINNED {
+    if app_id.is_empty()
+        || pinned.iter().any(|id| id == app_id)
+        || pinned.len() >= MAX_VISIBLE_PINS
+    {
         return false;
     }
     pinned.push(app_id.to_owned());
@@ -291,9 +299,9 @@ mod tests {
 
     #[test]
     fn pin_respects_cap() {
-        let mut p: Vec<String> = (0..MAX_PINNED).map(|i| format!("app{i}")).collect();
+        let mut p: Vec<String> = (0..MAX_VISIBLE_PINS).map(|i| format!("app{i}")).collect();
         assert!(!pin_app(&mut p, "extra"));
-        assert_eq!(p.len(), MAX_PINNED);
+        assert_eq!(p.len(), MAX_VISIBLE_PINS);
     }
 
     #[test]
