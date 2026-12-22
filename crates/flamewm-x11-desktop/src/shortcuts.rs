@@ -1419,7 +1419,11 @@ mod tests {
             .expect("Super+1 resolves on the AZERTY row");
         let mut backend = FakeBackend::default();
         grabs.commit(&mut backend).expect("grabs commit");
-        assert_eq!(grabs.action_for_key(10, MOD_SUPER), None, "plain & must not fire");
+        assert_eq!(
+            grabs.action_for_key(10, MOD_SUPER),
+            None,
+            "plain & must not fire"
+        );
         assert_eq!(
             grabs.action_for_key(10, MOD_SUPER | MOD_SHIFT),
             Some(action),
