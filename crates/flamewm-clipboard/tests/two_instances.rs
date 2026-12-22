@@ -27,8 +27,19 @@ fn start_server() -> Option<(TestServer, String)> {
         if Path::new(&format!("/tmp/.X{n}-lock")).exists() {
             continue;
         }
+        // `-noreset`: by default Xvfb resets when its last client disconnects, and the readiness
+        // probe below is that first client. The reset races the test's own connections
+        // (ECONNRESET on connect), so the server must stay up for the whole test.
         let child = Command::new("Xvfb")
-            .args([&display, "-screen", "0", "640x480x24", "-nolisten", "tcp"])
+            .args([
+                &display,
+                "-screen",
+                "0",
+                "640x480x24",
+                "-nolisten",
+                "tcp",
+                "-noreset",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
