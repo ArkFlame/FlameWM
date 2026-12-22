@@ -1122,6 +1122,33 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_visible_pin_keeps_the_pins_hidden_behind_the_count_cell() {
+        // 30 stored pins in a 24-slot dock with Trash: 22 show, 8 wait behind the `+N` cell. The
+        // menu and drag writes start from the stored list, so the hidden pins must survive.
+        let stored: Vec<String> = (0..30).map(|i| format!("app{i}")).collect();
+        let snapshot = with_dock(&[("dock.pinned", SettingValue::Text(stored.join(",")))]);
+        let mut settings = dock_settings(Some(&snapshot));
+        settings.show_trash = true;
+        assert_eq!(settings.pinned, stored);
+        assert_eq!(layout_for(&settings, &[], MAX_SLOTS).overflow, 8);
+        let mut ids = settings.pinned;
+        assert!(flamewm_shell_core::dock::unpin_app(&mut ids, "app3"));
+        assert_eq!(ids.len(), 29);
+        let after = layout_for(
+            &DockSettings {
+                pinned: ids.clone(),
+                ..settings
+            },
+            &[],
+            MAX_SLOTS,
+        );
+        // 29 pins: 22 visible and the `+7` cell, and the last stored pin is still kept.
+        assert_eq!(after.overflow, 7);
+        assert_eq!(after.entries[MAX_SLOTS - 2].app_id, OVERFLOW_SLOT_ID);
+        assert_eq!(ids.last().map(String::as_str), Some("app29"));
+    }
+
+    #[test]
     fn layout_respects_a_smaller_capacity_and_drops_no_trash() {
         let pins = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let layout = layout_for(&dock_settings_with_pins(pins.clone(), true), &[], 2);

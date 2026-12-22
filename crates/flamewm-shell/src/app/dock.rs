@@ -1277,6 +1277,13 @@ impl ShellLoop {
         }
     }
 
+    /// Every stored pin in order, including those past the visible capacity (they stay hidden
+    /// behind the `+N` cell). Rebuilding the list from `dock_entries` would drop them on the next
+    /// pin write.
+    fn stored_dock_pins(&self) -> Vec<String> {
+        dock::dock_settings(self.settings_cache.as_ref()).pinned
+    }
+
     /// Writes the pinned list to `dock.pinned` through the settings service.
     fn persist_dock_pins(&mut self, ids: Vec<String>) {
         self.submit(ControlRequest::ApplySettings(
@@ -1356,12 +1363,8 @@ impl ShellLoop {
             strip.w
         };
         let pinned_count = self.dock_entries.iter().take_while(|e| e.pinned).count();
-        let mut ids: Vec<String> = self
-            .dock_entries
-            .iter()
-            .take(pinned_count)
-            .map(|e| e.app_id.clone())
-            .collect();
+        // Visible pinned slots are a prefix of the stored list, so `drag.from` indexes both.
+        let mut ids = self.stored_dock_pins();
         if drag_off_removes(cross, bar_extent, DRAG_OFF_PX) {
             if drag.from < ids.len() {
                 ids.remove(drag.from);
@@ -1905,15 +1908,9 @@ impl ShellLoop {
         let Some(entry) = self.dock_entries.get(slot).cloned() else {
             return Ok(());
         };
-        let pinned_ids: Vec<String> = self
-            .dock_entries
-            .iter()
-            .take_while(|e| e.pinned)
-            .map(|e| e.app_id.clone())
-            .collect();
         match action {
             flamewm_shell_core::dock::DockMenuAction::KeepInDock => {
-                let mut ids = pinned_ids;
+                let mut ids = self.stored_dock_pins();
                 if !ids.contains(&entry.app_id)
                     && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
                     && dock::can_keep_in_dock(&entry.app_id)
@@ -1923,10 +1920,8 @@ impl ShellLoop {
                 }
             }
             flamewm_shell_core::dock::DockMenuAction::RemoveFromDock => {
-                let ids: Vec<String> = pinned_ids
-                    .into_iter()
-                    .filter(|id| *id != entry.app_id)
-                    .collect();
+                let mut ids = self.stored_dock_pins();
+                flamewm_shell_core::dock::unpin_app(&mut ids, &entry.app_id);
                 self.persist_dock_pins(ids);
             }
             flamewm_shell_core::dock::DockMenuAction::Open => {
