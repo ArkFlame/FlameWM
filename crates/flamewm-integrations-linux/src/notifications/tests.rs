@@ -718,7 +718,11 @@ fn dnd_loop_of_one_sender_does_not_evict_other_history() {
     for _ in 0..300 {
         inbox.notify("chat", "again", 1);
     }
-    assert_eq!(inbox.history.len(), 2, "one chat entry beside the mail entry");
+    assert_eq!(
+        inbox.history.len(),
+        2,
+        "one chat entry beside the mail entry"
+    );
     assert!(
         inbox
             .history
@@ -726,7 +730,11 @@ fn dnd_loop_of_one_sender_does_not_evict_other_history() {
             .any(|entry| entry.view.app_name == "mail"),
         "the other application's entry survives the loop"
     );
-    assert_eq!(inbox.notifications.len(), 1, "only the pre-DND toast is live");
+    assert_eq!(
+        inbox.notifications.len(),
+        1,
+        "only the pre-DND toast is live"
+    );
 }
 
 #[test]
