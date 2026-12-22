@@ -304,6 +304,11 @@ impl X11App {
         };
         let result = self.draw_shadow(&image, &mut scratch, visual, clip, (dx, dy));
         SHADOW_SCRATCH.with(|slot| slot.replace(scratch));
+        // An image the cache declined to keep (oversized or over-long key) has no other owner.
+        // Its server copy, set by `draw_shadow`, must be freed here, on success and on error.
+        if std::rc::Rc::strong_count(&image) == 1 {
+            self.free_shadow_images(vec![image]);
+        }
         result.map(|()| true)
     }
 

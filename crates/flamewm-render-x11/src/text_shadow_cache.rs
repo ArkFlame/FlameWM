@@ -408,6 +408,8 @@ mod tests {
         assert_eq!(returned.argb.len(), 64);
         assert!(cache.is_empty());
         assert_eq!(cache.bytes(), 0);
+        // The caller is the only owner, so it must free the server copy it attaches.
+        assert_eq!(std::rc::Rc::strong_count(&returned), 1);
     }
 
     #[test]
