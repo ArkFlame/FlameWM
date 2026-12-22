@@ -26,19 +26,22 @@ impl GeometryMemory {
     #[must_use]
     pub fn parse(text: &str) -> Self {
         let mut memory = Self::default();
-        for line in text.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
+        for line in text.lines() {
+            if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((app_id, value)) = line.split_once('=') else {
                 continue;
             };
+            // `serialize` writes `{id} = ...`: exactly one separator space precedes '='. Any other
+            // edge whitespace belongs to the id, and `remember` refuses it rather than trimming it.
+            let app_id = app_id.strip_suffix(' ').unwrap_or(app_id);
             let numbers = value
                 .split_whitespace()
                 .map(str::parse::<i32>)
                 .collect::<Result<Vec<_>, _>>();
             if let Ok([x, y, width, height]) = numbers.as_deref() {
-                memory.remember(app_id.trim(), Rect::new(*x, *y, *width, *height));
+                memory.remember(app_id, Rect::new(*x, *y, *width, *height));
             }
         }
         memory
@@ -54,8 +57,9 @@ impl GeometryMemory {
 
     /// Stores `rect` for `app_id`. Returns true when the memory changed and needs a write.
     pub fn remember(&mut self, app_id: &str, rect: Rect) -> bool {
-        // `parse` trims each line and id and skips lines starting with `#`, so an id that does not
-        // survive that trip would be lost or stored under another app's geometry on reload.
+        // `parse` skips lines starting with `#` and removes only the separator space before `=`, so
+        // an id that does not survive that trip would be lost or stored under another app's
+        // geometry on reload.
         if app_id.is_empty()
             || app_id.len() > MAX_APP_ID_BYTES
             || app_id.contains(['\n', '\r', '='])
@@ -183,6 +187,17 @@ mod tests {
         assert_eq!(memory.recall("app0"), None);
         assert_eq!(memory.recall("app1"), Some(rect(1)));
         assert_eq!(memory.recall("new"), Some(rect(-1)));
+    }
+
+    #[test]
+    fn legacy_lines_with_edge_whitespace_are_not_reloaded_under_a_trimmed_id() {
+        let memory = GeometryMemory::parse(
+            " foo = 1 2 3 4\n\t bar = 1 2 3 4\n  # x = 1 2 3 4\nbaz = 5 6 7 8\n",
+        );
+        assert_eq!(memory.recall("foo"), None);
+        assert_eq!(memory.recall("bar"), None);
+        assert_eq!(memory.recall("x"), None);
+        assert_eq!(memory.recall("baz"), Some(Rect::new(5, 6, 7, 8)));
     }
 
     #[test]
