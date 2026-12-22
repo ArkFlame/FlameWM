@@ -473,6 +473,10 @@ impl<C: Connection> Wm<'_, C> {
             .filter(|_| !adopt && transient_placement::centres_over_parent(kind))
             .and_then(|owner| self.clients.get(&owner))
             .map(|parent| parent.placement.current);
+        // Toolkits often name a hidden owner (Java, Wine, GTK group leaders) that is not a managed
+        // client. Such a window has no parent to follow, so it takes the pointer's output like a
+        // top-level window instead of falling back to the primary output.
+        let parent_managed = transient_for.is_some_and(|owner| self.clients.contains_key(&owner));
         let hints = self.read_hints(window);
         let rule = self
             .window_config
@@ -559,7 +563,7 @@ impl<C: Connection> Wm<'_, C> {
             && crate::frame::geometry::can_place_near_pointer(
                 adopt,
                 matches!(kind, WindowKind::Normal | WindowKind::Utility),
-                transient_for.is_some(),
+                parent_managed,
                 hints,
             ))
         .then(|| self.conn.query_pointer(screen.root).ok()?.reply().ok())
