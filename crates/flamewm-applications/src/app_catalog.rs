@@ -683,18 +683,13 @@ fn hold_file_windows() {
 #[must_use]
 pub fn xdg_application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let data_home = flamewm_api::paths::XdgDirs::from_env()
-        .data_dir()
-        .map(PathBuf::from);
+    let xdg = flamewm_api::paths::XdgDirs::from_env();
+    let data_home = xdg.data_dir().map(PathBuf::from);
     if let Some(path) = &data_home {
         dirs.push(path.join("applications"));
     }
-    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
-        .map(|value| value.to_string_lossy().into_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    for path in data_dirs.split(':').filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(path).join("applications");
+    for path in xdg.data_dirs() {
+        let path = path.join("applications");
         if !dirs.contains(&path) {
             dirs.push(path);
         }

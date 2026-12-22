@@ -689,23 +689,21 @@ pub fn cursor_environment(
         .unwrap_or_else(|| paths.cursor_search_root().display().to_string());
     let mut cursor_roots = vec![search_root];
     if explicit_cursor_path.is_none() {
-        let home = non_empty("HOME")
-            .map(PathBuf::from)
-            .or_else(|| paths.config_home.parent().map(Path::to_path_buf));
-        if let Some(data_home) = non_empty("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|home| home.join(".local/share")))
-        {
+        let xdg = flamewm_api::paths::XdgDirs::from_lookup(|key| {
+            existing_env.get(key).map(std::ffi::OsString::from)
+        });
+        // Without a usable HOME, the session's config home still names the user's home.
+        let data_home = xdg.data_dir().map(Path::to_path_buf).or_else(|| {
+            paths
+                .config_home
+                .parent()
+                .map(|home| home.join(".local/share"))
+        });
+        if let Some(data_home) = data_home {
             cursor_roots.push(data_home.join("icons").display().to_string());
         }
-        let data_dirs = non_empty("XDG_DATA_DIRS")
-            .map(String::as_str)
-            .unwrap_or("/usr/local/share:/usr/share");
-        for dir in data_dirs
-            .split(':')
-            .filter(|dir| Path::new(dir).is_absolute())
-        {
-            let root = Path::new(dir).join("icons").display().to_string();
+        for dir in xdg.data_dirs() {
+            let root = dir.join("icons").display().to_string();
             if !cursor_roots.contains(&root) {
                 cursor_roots.push(root);
             }

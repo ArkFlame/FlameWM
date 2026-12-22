@@ -5,18 +5,24 @@ const HICOLOR_16_INDEX: &str =
     "[Icon Theme]\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n";
 
 #[test]
-fn xdg_data_search_dirs_never_yields_relative_home_paths() {
-    let empty = OsStr::new("");
-    assert_eq!(user_data_home(Some(empty), None), None);
+fn icon_data_search_dirs_never_yield_relative_home_paths() {
+    let xdg = |pairs: &[(&str, &str)]| {
+        flamewm_api::paths::XdgDirs::from_lookup(|key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(*value))
+        })
+    };
     assert_eq!(
-        xdg_data_search_dirs(Some(empty), Some(empty), Some("")),
+        xdg(&[("HOME", ""), ("XDG_DATA_HOME", "")]).data_search_dirs(),
         vec![
             PathBuf::from("/usr/local/share"),
             PathBuf::from("/usr/share")
         ]
     );
     assert_eq!(
-        xdg_data_search_dirs(Some(OsStr::new("/home/u")), None, Some("/opt/share:")),
+        xdg(&[("HOME", "/home/u"), ("XDG_DATA_DIRS", "/opt/share:")]).data_search_dirs(),
         vec![
             PathBuf::from("/home/u/.local/share"),
             PathBuf::from("/opt/share")

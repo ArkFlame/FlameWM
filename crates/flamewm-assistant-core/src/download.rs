@@ -623,11 +623,13 @@ fn validate_tar_listing(names: &str, kinds: &str) -> Result<(), AssistantError> 
 
 /// `$XDG_DATA_HOME/flamewm/assistant/models`, falling back to `~/.local/share`.
 pub fn default_models_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))?;
-    Some(base.join("flamewm").join("assistant").join("models"))
+    let xdg = flamewm_api::paths::XdgDirs::from_env();
+    Some(
+        xdg.data_dir()?
+            .join("flamewm")
+            .join("assistant")
+            .join("models"),
+    )
 }
 
 #[cfg(test)]

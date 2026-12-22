@@ -6,13 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::icon_theme::IconThemeCaches as ThemeLookupCaches;
-use crate::icon_theme::{configured_icon_theme, unique_paths};
+use crate::icon_theme::configured_icon_theme;
 
 mod decode;
 mod resolver;
@@ -614,8 +614,9 @@ pub fn theme_chain(preferred: Option<&str>) -> Vec<String> {
     if let Some(value) = preferred.filter(|value| !value.is_empty()) {
         theme_names.push(value.to_owned());
     }
-    if let Some(config_home) = xdg_config_home()
-        && let Some(configured) = configured_icon_theme(&config_home)
+    if let Some(configured) = flamewm_api::paths::XdgDirs::from_env()
+        .config_dir()
+        .and_then(configured_icon_theme)
     {
         theme_names.push(configured);
     }
@@ -633,57 +634,6 @@ fn unique_strings(values: Vec<String>) -> Vec<String> {
         }
     }
     unique
-}
-
-fn xdg_config_home() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".config"))
-        })
-}
-
-fn xdg_data_dirs() -> Vec<PathBuf> {
-    xdg_data_search_dirs(
-        env::var_os("HOME").as_deref(),
-        env::var_os("XDG_DATA_HOME").as_deref(),
-        env::var("XDG_DATA_DIRS").ok().as_deref(),
-    )
-}
-
-/// `$XDG_DATA_HOME`, or `$HOME/.local/share`. Empty values are unset.
-pub fn user_data_home(home: Option<&OsStr>, xdg_data_home: Option<&OsStr>) -> Option<PathBuf> {
-    xdg_data_home
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/share"))
-        })
-}
-
-/// User data home first, then `XDG_DATA_DIRS` (default `/usr/local/share:/usr/share`).
-pub fn xdg_data_search_dirs(
-    home: Option<&OsStr>,
-    xdg_data_home: Option<&OsStr>,
-    xdg_data_dirs: Option<&str>,
-) -> Vec<PathBuf> {
-    let system = xdg_data_dirs
-        .filter(|value| !value.is_empty())
-        .unwrap_or("/usr/local/share:/usr/share");
-    let dirs = user_data_home(home, xdg_data_home)
-        .into_iter()
-        .chain(
-            system
-                .split(':')
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from),
-        )
-        .collect();
-    unique_paths(dirs)
 }
 
 #[cfg(test)]

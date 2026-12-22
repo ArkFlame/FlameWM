@@ -9,6 +9,7 @@ repository.workspace = true
 description = "FlameWM assistant core: ARK AI chat client, chat history store, speech and model downloads"
 
 [dependencies]
+flamewm-api = { path = "../flamewm-api" }
 serde_json = { workspace = true }
 
 [lints]

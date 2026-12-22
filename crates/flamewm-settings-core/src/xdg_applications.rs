@@ -45,28 +45,25 @@ pub struct StartupEntry {
 impl ApplicationSettings {
     /// Resolve standard XDG paths; relative or empty XDG values are ignored.
     pub fn from_environment() -> io::Result<Self> {
-        let home = std::env::var_os("HOME")
+        let xdg = flamewm_api::paths::XdgDirs::from_env();
+        if xdg.home().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HOME must be absolute",
+            ));
+        }
+        let config_dirs = xdg
+            .config_dir()
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HOME must be absolute"))?;
-        let user = |key: &str, fallback: &str| {
-            std::env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| home.join(fallback))
-        };
-        let dirs = |key: &str, fallback: &str| {
-            let raw = std::env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| fallback.into());
-            std::env::split_paths(&raw)
-                .filter(|p| p.is_absolute())
-                .collect::<Vec<_>>()
-        };
-        let mut config_dirs = vec![user("XDG_CONFIG_HOME", ".config")];
-        config_dirs.extend(dirs("XDG_CONFIG_DIRS", "/etc/xdg"));
-        let mut data_dirs = vec![user("XDG_DATA_HOME", ".local/share")];
-        data_dirs.extend(dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+            .into_iter()
+            .chain(xdg.config_dirs().iter().cloned())
+            .collect();
+        let data_dirs = xdg
+            .data_dir()
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(xdg.data_dirs().iter().cloned())
+            .collect();
         let desktops = std::env::var("XDG_CURRENT_DESKTOP")
             .unwrap_or_default()
             .split(':')

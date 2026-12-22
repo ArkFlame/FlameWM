@@ -28,10 +28,9 @@ const FONT_DIRS: &[&str] = &["/usr/share/fonts", "/usr/local/share/fonts"];
 
 /// The per-user font directory, from `XDG_DATA_HOME` or the `~/.local/share` default.
 fn user_font_dir() -> Option<std::path::PathBuf> {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        return Some(std::path::PathBuf::from(data_home).join("fonts"));
-    }
-    std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share/fonts"))
+    flamewm_api::paths::XdgDirs::from_env()
+        .data_dir()
+        .map(|data_home| data_home.join("fonts"))
 }
 
 /// A rasterized glyph and where its bitmap sits relative to the pen.

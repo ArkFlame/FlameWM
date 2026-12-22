@@ -10,6 +10,7 @@ description = "Dependency-free precompiled system-UI runtime core for FlameWM Re
 path = "src/lib.rs"
 
 [dependencies]
+flamewm-api = { path = "../flamewm-api" }
 flamewm-image-core = { path = "../flamewm-image-core" }
 fontdue.workspace = true
 

@@ -516,15 +516,12 @@ fn purge_filtered(path: &Path) -> io::Result<()> {
 
 /// The store locations: `$XDG_DATA_HOME/flamewm/terminal-history` and the user's shell history files.
 pub fn default_locations() -> (Option<PathBuf>, Vec<PathBuf>) {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
-    let store = data.map(|data| data.join("flamewm/terminal-history"));
-    let seeds = home
+    let xdg = flamewm_api::paths::XdgDirs::from_env();
+    let store = xdg
+        .data_dir()
+        .map(|data| data.join("flamewm/terminal-history"));
+    let seeds = xdg
+        .home()
         .map(|home| vec![home.join(".zsh_history"), home.join(".bash_history")])
         .unwrap_or_default();
     (store, seeds)

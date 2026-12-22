@@ -2,7 +2,6 @@
 //! desktop and lock wallpapers keep working after the original file is removed.
 
 use std::collections::HashSet;
-use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -12,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use flamewm_image_core::{ImageSourceFormat, decode_bytes};
 
-use crate::icons::user_data_home;
 
 /// Largest source file accepted for import (64 MiB).
 pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
@@ -110,11 +108,9 @@ impl MediaStore {
     /// `$XDG_DATA_HOME/flamewm/wallpapers`, falling back to `$HOME/.local/share/...`.
     #[must_use]
     pub fn default_root() -> Option<PathBuf> {
-        user_data_home(
-            env::var_os("HOME").as_deref(),
-            env::var_os("XDG_DATA_HOME").as_deref(),
-        )
-        .map(|data| data.join(STORE_SUBDIR))
+        flamewm_api::paths::XdgDirs::from_env()
+            .data_dir()
+            .map(|data| data.join(STORE_SUBDIR))
     }
 
     /// Copies `src` into the store and returns the managed copy.
@@ -498,6 +494,7 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -1128,13 +1125,21 @@ mod tests {
 
     #[test]
     fn default_root_prefers_xdg_then_home() {
+        let root = |pairs: &[(&str, &str)]| {
+            let xdg = flamewm_api::paths::XdgDirs::from_lookup(|key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(*value))
+            });
+            xdg.data_dir().map(|data| data.join(STORE_SUBDIR))
+        };
         assert_eq!(
-            user_data_home(Some(OsStr::new("/home/u")), Some(OsStr::new("/data")))
-                .map(|data| data.join(STORE_SUBDIR)),
+            root(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/data")]),
             Some(PathBuf::from("/data/flamewm/wallpapers"))
         );
         assert_eq!(
-            user_data_home(Some(OsStr::new("/home/u")), None).map(|data| data.join(STORE_SUBDIR)),
+            root(&[("HOME", "/home/u")]),
             Some(PathBuf::from("/home/u/.local/share/flamewm/wallpapers"))
         );
     }

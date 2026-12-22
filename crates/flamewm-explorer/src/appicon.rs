@@ -6,7 +6,6 @@
 //!
 //! Resolution runs on the thumbnail worker (see `thumbs::render_thumbnail`); the UI thread only
 //! reads the resulting raster from the cache, and falls back to the embedded file icon.
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,17 +78,12 @@ pub fn parse_desktop_entry(text: &str) -> Option<Launcher> {
 pub fn icon_dirs() -> &'static [PathBuf] {
     static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     DIRS.get_or_init(|| {
-        let home = env::var_os("HOME").map(PathBuf::from);
+        let xdg = flamewm_api::paths::XdgDirs::from_env();
         let mut dirs = Vec::with_capacity(6);
-        match env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-            Some(data) => dirs.push(data.join("icons")),
-            None => {
-                if let Some(home) = &home {
-                    dirs.push(home.join(".local/share/icons"));
-                }
-            }
+        if let Some(data) = xdg.data_dir() {
+            dirs.push(data.join("icons"));
         }
-        if let Some(home) = home {
+        if let Some(home) = xdg.home() {
             dirs.push(home.join(".icons"));
         }
         for root in [
@@ -219,6 +213,7 @@ pub fn icon_file(desktop: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(tag: &str) -> PathBuf {

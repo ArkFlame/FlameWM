@@ -1,7 +1,7 @@
 //! XDG base-directory resolution from the process environment.
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// `$HOME` as a path, when set to a non-empty absolute value.
@@ -39,53 +39,67 @@ pub fn xdg_dir(var: &str, home_relative: &str) -> Option<PathBuf> {
         .or_else(|| home_dir().map(|home| home.join(home_relative)))
 }
 
-/// The four XDG user directories, resolved once from the process environment.
+/// Packaged fallback for `XDG_CONFIG_DIRS` when the variable is unset or empty.
+pub const DEFAULT_XDG_CONFIG_DIRS: &str = "/etc/xdg";
+/// Packaged fallback for `XDG_DATA_DIRS` when the variable is unset or empty.
+pub const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+
+/// The XDG base directories and search lists, resolved once from an environment.
 ///
-/// An environment value is honoured only when it is non-empty and absolute; empty
-/// or relative values fall back to `$HOME` as required by the XDG specification.
-/// `XDG_RUNTIME_DIR` has no home fallback, so it stays `None` when unusable.
+/// Only non-empty absolute values are honoured, as the XDG specification requires.
+/// An empty or relative `$HOME` counts as unset. Empty or relative `XDG_*_HOME`
+/// values fall back to `$HOME/...`; `XDG_RUNTIME_DIR` has no home fallback, so it
+/// stays `None` when unusable. `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` keep their
+/// absolute entries; an unset or empty value selects the packaged default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdgDirs {
+    home: Option<PathBuf>,
     config_home: Option<PathBuf>,
     data_home: Option<PathBuf>,
     cache_home: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
+    config_dirs: Vec<PathBuf>,
+    data_dirs: Vec<PathBuf>,
 }
 
 impl XdgDirs {
-    /// Resolve all four directories from the current environment.
+    /// Resolve all directories from the current process environment.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_values(
-            home_dir().as_deref(),
-            env::var_os("XDG_CONFIG_HOME").as_deref(),
-            env::var_os("XDG_DATA_HOME").as_deref(),
-            env::var_os("XDG_CACHE_HOME").as_deref(),
-            env::var_os("XDG_RUNTIME_DIR").as_deref(),
-        )
+        Self::from_lookup(|key| env::var_os(key))
     }
 
-    fn from_values(
-        home: Option<&Path>,
-        config: Option<&OsStr>,
-        data: Option<&OsStr>,
-        cache: Option<&OsStr>,
-        runtime: Option<&OsStr>,
-    ) -> Self {
-        let home = home.filter(|home| home.is_absolute());
-        let resolve = |value: Option<&OsStr>, relative: Option<&str>| {
-            value
+    /// Resolve all directories from a variable lookup, for callers that carry their own
+    /// environment map. `lookup` returns the raw value of a variable when it is set.
+    #[must_use]
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let home = lookup("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let absolute = |key: &str| {
+            lookup(key)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .or_else(|| relative.and_then(|relative| home.map(|home| home.join(relative))))
+        };
+        let or_home = |key: &str, relative: &str| {
+            absolute(key).or_else(|| home.as_ref().map(|home| home.join(relative)))
         };
         Self {
-            config_home: resolve(config, Some(".config")),
-            data_home: resolve(data, Some(".local/share")),
-            cache_home: resolve(cache, Some(".cache")),
-            runtime_dir: resolve(runtime, None),
+            config_home: or_home("XDG_CONFIG_HOME", ".config"),
+            data_home: or_home("XDG_DATA_HOME", ".local/share"),
+            cache_home: or_home("XDG_CACHE_HOME", ".cache"),
+            runtime_dir: absolute("XDG_RUNTIME_DIR"),
+            config_dirs: search_dirs(lookup("XDG_CONFIG_DIRS"), DEFAULT_XDG_CONFIG_DIRS),
+            data_dirs: search_dirs(lookup("XDG_DATA_DIRS"), DEFAULT_XDG_DATA_DIRS),
+            home,
         }
+    }
+
+    /// `$HOME` when it is absolute.
+    #[must_use]
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
     }
 
     /// `$XDG_CONFIG_HOME`, else `$HOME/.config`.
@@ -111,6 +125,41 @@ impl XdgDirs {
     pub fn runtime_dir(&self) -> Option<&Path> {
         self.runtime_dir.as_deref()
     }
+
+    /// Absolute `$XDG_CONFIG_DIRS` entries in order, else `/etc/xdg`.
+    #[must_use]
+    pub fn config_dirs(&self) -> &[PathBuf] {
+        &self.config_dirs
+    }
+
+    /// Absolute `$XDG_DATA_DIRS` entries in order, else `/usr/local/share:/usr/share`.
+    #[must_use]
+    pub fn data_dirs(&self) -> &[PathBuf] {
+        &self.data_dirs
+    }
+
+    /// Search order for installed data: the user data home first, then `data_dirs`,
+    /// without repeated entries.
+    #[must_use]
+    pub fn data_search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.data_home.iter().cloned().collect();
+        for dir in &self.data_dirs {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+}
+
+/// Absolute entries of a colon-separated search list; the default when unset or empty.
+fn search_dirs(value: Option<OsString>, default: &str) -> Vec<PathBuf> {
+    let raw = value
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from(default));
+    env::split_paths(&raw)
+        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 /// `usr/share/flamewm` for an executable installed as `usr/bin/<name>`.
@@ -185,33 +234,87 @@ mod tests {
         );
     }
 
+    fn xdg_from(pairs: &[(&str, &str)]) -> XdgDirs {
+        XdgDirs::from_lookup(|key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(*value))
+        })
+    }
+
     #[test]
     fn xdg_dirs_honour_absolute_environment_values() {
-        let dirs = XdgDirs::from_values(
-            Some(Path::new("/home/u")),
-            Some(OsStr::new("/cfg")),
-            Some(OsStr::new("/data")),
-            Some(OsStr::new("/cache")),
-            Some(OsStr::new("/run/u")),
+        let xdg = xdg_from(&[
+            ("HOME", "/home/u"),
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("XDG_DATA_HOME", "/data"),
+            ("XDG_CACHE_HOME", "/cache"),
+            ("XDG_RUNTIME_DIR", "/run/u"),
+            ("XDG_CONFIG_DIRS", "/etc/one:/etc/two"),
+            ("XDG_DATA_DIRS", "/opt/share:relative:/usr/share"),
+        ]);
+        assert_eq!(xdg.home(), Some(Path::new("/home/u")));
+        assert_eq!(xdg.config_dir(), Some(Path::new("/cfg")));
+        assert_eq!(xdg.data_dir(), Some(Path::new("/data")));
+        assert_eq!(xdg.cache_dir(), Some(Path::new("/cache")));
+        assert_eq!(xdg.runtime_dir(), Some(Path::new("/run/u")));
+        assert_eq!(
+            xdg.config_dirs(),
+            [PathBuf::from("/etc/one"), PathBuf::from("/etc/two")]
         );
-        assert_eq!(dirs.config_dir(), Some(Path::new("/cfg")));
-        assert_eq!(dirs.data_dir(), Some(Path::new("/data")));
-        assert_eq!(dirs.cache_dir(), Some(Path::new("/cache")));
-        assert_eq!(dirs.runtime_dir(), Some(Path::new("/run/u")));
+        assert_eq!(
+            xdg.data_dirs(),
+            [PathBuf::from("/opt/share"), PathBuf::from("/usr/share")]
+        );
     }
 
     #[test]
     fn xdg_dirs_ignore_empty_and_relative_environment_values() {
-        let dirs = XdgDirs::from_values(
-            Some(Path::new("/home/u")),
-            Some(OsStr::new("")),
-            Some(OsStr::new("relative")),
-            None,
-            Some(OsStr::new("relative/run")),
+        let xdg = xdg_from(&[
+            ("HOME", "/home/u"),
+            ("XDG_CONFIG_HOME", ""),
+            ("XDG_DATA_HOME", "relative"),
+            ("XDG_RUNTIME_DIR", "relative/run"),
+            ("XDG_DATA_DIRS", "relative"),
+        ]);
+        assert_eq!(xdg.config_dir(), Some(Path::new("/home/u/.config")));
+        assert_eq!(xdg.data_dir(), Some(Path::new("/home/u/.local/share")));
+        assert_eq!(xdg.cache_dir(), Some(Path::new("/home/u/.cache")));
+        assert_eq!(xdg.runtime_dir(), None);
+        assert!(xdg.data_dirs().is_empty());
+    }
+
+    #[test]
+    fn relative_home_counts_as_unset() {
+        let xdg = xdg_from(&[("HOME", "relative/home"), ("XDG_DATA_HOME", "")]);
+        assert_eq!(xdg.home(), None);
+        assert_eq!(xdg.config_dir(), None);
+        assert_eq!(xdg.data_dir(), None);
+    }
+
+    #[test]
+    fn unset_search_lists_use_packaged_defaults() {
+        let xdg = xdg_from(&[("HOME", "/home/u"), ("XDG_DATA_DIRS", "")]);
+        assert_eq!(xdg.config_dirs(), [PathBuf::from("/etc/xdg")]);
+        assert_eq!(
+            xdg.data_dirs(),
+            [PathBuf::from("/usr/local/share"), PathBuf::from("/usr/share")]
         );
-        assert_eq!(dirs.config_dir(), Some(Path::new("/home/u/.config")));
-        assert_eq!(dirs.data_dir(), Some(Path::new("/home/u/.local/share")));
-        assert_eq!(dirs.cache_dir(), Some(Path::new("/home/u/.cache")));
-        assert_eq!(dirs.runtime_dir(), None);
+    }
+
+    #[test]
+    fn data_search_dirs_put_user_home_first_without_repeats() {
+        let xdg = xdg_from(&[
+            ("HOME", "/home/u"),
+            ("XDG_DATA_DIRS", "/opt/share:/home/u/.local/share"),
+        ]);
+        assert_eq!(
+            xdg.data_search_dirs(),
+            vec![
+                PathBuf::from("/home/u/.local/share"),
+                PathBuf::from("/opt/share"),
+            ]
+        );
     }
 }

@@ -120,7 +120,7 @@ impl IconResolver {
         Self::new(
             packaged_root,
             theme_chain(preferred),
-            xdg_data_dirs(),
+            flamewm_api::paths::XdgDirs::from_env().data_search_dirs(),
             theme_generation,
         )
     }

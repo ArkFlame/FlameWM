@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 
 use flamewm_api::settings::AppearanceMode;
 
@@ -20,8 +20,6 @@ pub const KDE_COLOR_SCHEME_LIGHT: &str = "BreezeLight";
 /// never writes portal or GSettings state.
 pub const PORTAL_COLOR_SCHEME_DARK: u32 = 1;
 pub const PORTAL_COLOR_SCHEME_LIGHT: u32 = 2;
-const DEFAULT_XDG_CONFIG_DIRS: &str = "/etc/xdg";
-const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 
 /// GTK3 theme candidates in preference order. A candidate is used only when
 /// `<root>/<name>/gtk-3.0` is a directory under a themes root.
@@ -293,26 +291,18 @@ fn breeze_color_scheme_file_at(
 }
 
 fn gtk3_theme_roots(existing_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
-    let non_empty = |key: &str| existing_env.get(key).filter(|value| !value.is_empty());
+    let xdg = flamewm_api::paths::XdgDirs::from_lookup(|key| {
+        existing_env.get(key).map(std::ffi::OsString::from)
+    });
     let mut roots = Vec::new();
-    if let Some(home) = non_empty("HOME") {
-        roots.push(Path::new(home).join(".themes"));
-        roots.push(Path::new(home).join(".local/share/themes"));
+    if let Some(home) = xdg.home() {
+        roots.push(home.join(".themes"));
+        roots.push(home.join(".local/share/themes"));
     }
-    let data_home = non_empty("XDG_DATA_HOME").map_or_else(
-        || non_empty("HOME").map(|home| Path::new(home).join(".local/share")),
-        |value| Some(PathBuf::from(value)),
-    );
-    if let Some(data_home) = data_home {
+    if let Some(data_home) = xdg.data_dir() {
         roots.push(data_home.join("themes"));
     }
-    let data_dirs = non_empty("XDG_DATA_DIRS").map_or(DEFAULT_XDG_DATA_DIRS, String::as_str);
-    roots.extend(
-        data_dirs
-            .split(':')
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| Path::new(dir).join("themes")),
-    );
+    roots.extend(xdg.data_dirs().iter().map(|dir| dir.join("themes")));
     roots
 }
 
@@ -392,7 +382,7 @@ pub fn plan_appearance(
             let inherited = existing_env
                 .get("XDG_CONFIG_DIRS")
                 .filter(|value| !value.is_empty())
-                .map_or(DEFAULT_XDG_CONFIG_DIRS, String::as_str);
+                .map_or(flamewm_api::paths::DEFAULT_XDG_CONFIG_DIRS, String::as_str);
             environment.insert(
                 "XDG_CONFIG_DIRS".to_owned(),
                 format!("{}:{inherited}", owned_root.display()),
@@ -467,6 +457,7 @@ pub fn materialize_owned_files(plan: &AppearancePlan) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn isolated_home(name: &str) -> PathBuf {
         let home =

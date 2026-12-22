@@ -154,10 +154,7 @@ pub(super) fn theme_dir(root: &Path, theme: &str) -> Option<PathBuf> {
 #[must_use]
 pub fn search_roots(data_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
-    {
+    if let Some(home) = flamewm_api::paths::home_dir() {
         roots.push(home.join(".icons"));
     }
     for data_dir in data_dirs {

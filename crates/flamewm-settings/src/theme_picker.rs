@@ -2,8 +2,6 @@
 //! install jobs. Filesystem scans and previews never run on the UI thread.
 
 use std::collections::BTreeSet;
-use std::env;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -11,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use flamewm_integrations_linux::PortalFileChooser;
-use flamewm_integrations_linux::icons::{self, IconSize, Rgba8Raster, rasterize_path};
+use flamewm_integrations_linux::icons::{IconSize, Rgba8Raster, rasterize_path};
 use flamewm_integrations_linux::themes::cursor::{self, CursorPreview};
 use flamewm_integrations_linux::themes::import::{
     ImportError, InstallOptions, InstalledTheme, install_theme,
@@ -484,22 +482,9 @@ fn cursor_image(preview: CursorPreview) -> PreviewImage {
     }
 }
 
-/// `$XDG_DATA_HOME`, or `$HOME/.local/share`. Installs go here, never to a system prefix.
-pub fn user_data_home(home: Option<&str>, xdg_data_home: Option<&str>) -> Option<PathBuf> {
-    icons::user_data_home(home.map(OsStr::new), xdg_data_home.map(OsStr::new))
-}
-
 /// Search order for the catalog: the user data home first, then `XDG_DATA_DIRS`.
-pub fn theme_data_dirs(
-    home: Option<&str>,
-    xdg_data_home: Option<&str>,
-    xdg_data_dirs: Option<&str>,
-) -> Vec<PathBuf> {
-    let mut roots = icons::xdg_data_search_dirs(
-        home.map(OsStr::new),
-        xdg_data_home.map(OsStr::new),
-        xdg_data_dirs,
-    );
+pub fn theme_data_dirs(xdg: &flamewm_api::paths::XdgDirs) -> Vec<PathBuf> {
+    let mut roots = xdg.data_search_dirs();
     // XDG_DATA_DIRS may be replaced by a sandbox/session; packaged themes in the
     // standard system locations must remain visible in the installed-theme picker.
     for system in ["/usr/local/share", "/usr/share"] {
@@ -511,26 +496,17 @@ pub fn theme_data_dirs(
     roots
 }
 
-fn env_var(name: &str) -> Option<String> {
-    env::var(name).ok()
-}
-
 #[must_use]
 pub fn theme_data_dirs_from_env() -> Vec<PathBuf> {
-    theme_data_dirs(
-        env_var("HOME").as_deref(),
-        env_var("XDG_DATA_HOME").as_deref(),
-        env_var("XDG_DATA_DIRS").as_deref(),
-    )
+    theme_data_dirs(&flamewm_api::paths::XdgDirs::from_env())
 }
 
+/// Installs go to the user data home (`$XDG_DATA_HOME/icons`), never to a system prefix.
 #[must_use]
 pub fn user_icons_dir_from_env() -> Option<PathBuf> {
-    user_data_home(
-        env_var("HOME").as_deref(),
-        env_var("XDG_DATA_HOME").as_deref(),
-    )
-    .map(|home| home.join("icons"))
+    flamewm_api::paths::XdgDirs::from_env()
+        .data_dir()
+        .map(|data| data.join("icons"))
 }
 
 /// Starts one catalog scan. The result wakes the Settings reactor when it is ready.
@@ -607,6 +583,7 @@ pub fn install_error_message(error: &ImportError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use std::cell::Cell;
 
     #[test]
@@ -829,21 +806,32 @@ mod tests {
 
     #[test]
     fn install_dir_is_user_data_only_and_search_puts_user_home_first() {
+        let xdg = |pairs: &[(&str, &str)]| {
+            flamewm_api::paths::XdgDirs::from_lookup(|key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(*value))
+            })
+        };
         assert_eq!(
-            user_data_home(Some("/home/u"), None),
-            Some(PathBuf::from("/home/u/.local/share"))
+            xdg(&[("HOME", "/home/u")]).data_dir(),
+            Some(Path::new("/home/u/.local/share"))
         );
         assert_eq!(
-            user_data_home(Some("/home/u"), Some("/xdg")),
-            Some(PathBuf::from("/xdg"))
+            xdg(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/xdg")]).data_dir(),
+            Some(Path::new("/xdg"))
         );
         assert_eq!(
-            user_data_home(None, Some("")),
+            xdg(&[("XDG_DATA_HOME", "")]).data_dir(),
             None,
             "never install into a system prefix"
         );
         assert_eq!(
-            theme_data_dirs(Some("/home/u"), None, Some("/opt/share:")),
+            theme_data_dirs(&xdg(&[
+                ("HOME", "/home/u"),
+                ("XDG_DATA_DIRS", "/opt/share:")
+            ])),
             vec![
                 PathBuf::from("/home/u/.local/share"),
                 PathBuf::from("/opt/share"),
@@ -852,7 +840,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            theme_data_dirs(Some("/home/u"), None, None),
+            theme_data_dirs(&xdg(&[("HOME", "/home/u")])),
             vec![
                 PathBuf::from("/home/u/.local/share"),
                 PathBuf::from("/usr/local/share"),
