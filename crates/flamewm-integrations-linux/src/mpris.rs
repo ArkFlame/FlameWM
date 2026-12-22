@@ -946,17 +946,21 @@ fn parse_metadata(item: &MessageItem, changes: &mut PropertyChanges) -> FlameRes
     let MessageItem::Dict(dict) = item else {
         return Err(FlameError::invalid("MPRIS metadata is not a dictionary"));
     };
+    // `Metadata` is a complete replacement map: a key it omits means "no value", not "unchanged",
+    // so both fields are always set and an absent title or artist clears the previous one.
+    let mut title = String::new();
+    let mut artist = String::new();
     for (key, value) in dict.iter() {
         let key = item_text(key, "MPRIS metadata key")?;
         let value = variant_ref(value);
         match key {
-            "xesam:title" => {
-                changes.track_title = Some(clip_text(item_text(value, "MPRIS title")?));
-            }
-            "xesam:artist" => changes.artist = Some(artists(value)?),
+            "xesam:title" => title = clip_text(item_text(value, "MPRIS title")?),
+            "xesam:artist" => artist = artists(value)?,
             _ => {}
         }
     }
+    changes.track_title = Some(title);
+    changes.artist = Some(artist);
     Ok(())
 }
 
@@ -1258,5 +1262,41 @@ mod tests {
                 parse_message(&owner_changed_signal(path, interface, member), &owners).is_none()
             );
         }
+    }
+
+    #[test]
+    fn metadata_replacement_clears_title_and_artist_it_omits() {
+        let mut info = PlayerInfo {
+            bus_name: "org.mpris.MediaPlayer2.a".to_owned(),
+            identity: "a".to_owned(),
+            track_title: "Old title".to_owned(),
+            artist: "Old artist".to_owned(),
+            playback: PlaybackState::Playing,
+            can_play: true,
+            can_pause: true,
+            can_next: true,
+            can_previous: true,
+        };
+        let without_text = MessageItem::new_dict(vec![(
+            MessageItem::Str("mpris:trackid".to_owned()),
+            MessageItem::Variant(Box::new(MessageItem::Str("/track/2".to_owned()))),
+        )])
+        .expect("valid metadata dict");
+        let mut changes = PropertyChanges::default();
+        parse_metadata(&without_text, &mut changes).expect("metadata without text parses");
+        apply_changes(&mut info, changes);
+        assert_eq!(info.track_title, "");
+        assert_eq!(info.artist, "");
+
+        let with_title = MessageItem::new_dict(vec![(
+            MessageItem::Str("xesam:title".to_owned()),
+            MessageItem::Variant(Box::new(MessageItem::Str("New title".to_owned()))),
+        )])
+        .expect("valid metadata dict");
+        let mut changes = PropertyChanges::default();
+        parse_metadata(&with_title, &mut changes).expect("metadata with title parses");
+        apply_changes(&mut info, changes);
+        assert_eq!(info.track_title, "New title");
+        assert_eq!(info.artist, "");
     }
 }
