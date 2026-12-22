@@ -35,6 +35,18 @@ printf 'run\n' >>"$record"
 exit 0
 EOF
 chmod 0755 "$BIN/flamewm-wayland"
+cat >"$BIN/flamewm-session" <<'EOF'
+#!/bin/sh
+printf 'helper %s\n' "$1" >>"${STUB_RECORD:?}"
+case "$1" in
+    --prepare-wayland-compat)
+        printf '%s\n' "$HOME/.config/flamewm-test" "$HOME/.local/share/flamewm-test"
+        ;;
+    --finish-kwallet-login) ;;
+    *) exit 64 ;;
+esac
+EOF
+chmod 0755 "$BIN/flamewm-session"
 : >"$RECORD"
 
 # No FLAMEWM_WAYLAND_BINARY / FLAMEWM_BINDIR: the wrapper must derive both from its own path.
@@ -72,4 +84,10 @@ if ! grep -Fq "autostart=$BIN/flamewm-desktop:$BIN/flamewm-shell" "$RECORD"; the
     fail "autostart did not use the prefix bin directory"
 fi
 
+if ! grep -Fq 'helper --prepare-wayland-compat' "$RECORD"; then
+    fail "Wayland compatibility helper was not invoked"
+fi
+if ! grep -Fq 'Wayland application compatibility prepared' "$LOG"; then
+    fail "Wayland compatibility directories were not accepted"
+fi
 printf 'OK wayland prefix bindir\n'

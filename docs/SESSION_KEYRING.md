@@ -36,6 +36,9 @@ The display manager's PAM stack must load the KWallet PAM module for automatic
 unlock. FlameWM uses the supplied PAM handoff when available and cannot recover
 a login password when it is absent. Unlock the existing wallet through the
 normal KDE prompt or wallet manager, then retry. See `docs/PACKAGING.md`.
+Both the X11 session and the Wayland wrapper use the same handoff helper.
+Wayland also prepares the FlameWM-owned browser and MIME overlays before
+starting clients. The handoff is attempted after the Wayland socket is ready.
 
 ## Limits and recovery
 
