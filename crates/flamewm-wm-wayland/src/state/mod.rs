@@ -457,7 +457,15 @@ pub struct ClientState {
     pub kind: flamewm_wm_wayland::protocols::security_context::ClientKind,
 }
 
-impl smithay::reexports::wayland_server::backend::ClientData for ClientState {}
+impl smithay::reexports::wayland_server::backend::ClientData for ClientState {
+    fn disconnected(
+        &self,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _reason: smithay::reexports::wayland_server::backend::DisconnectReason,
+    ) {
+        crate::idle_notify::client_gone();
+    }
+}
 
 /// Pointer-driven interactive operation in progress.
 #[derive(Clone, Copy, Debug)]

@@ -16,9 +16,11 @@
 //!
 //! The `State` field and the registration lines are in `docs/fusion/hunks/idle-notify.md`.
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::ping::{Ping, make_ping};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
@@ -27,13 +29,50 @@ use flamewm_wm_wayland::output_power::{IdleStep, idle_step, lock_due, next_idle_
 
 use crate::state::State;
 
+thread_local! {
+    /// Wakes the inhibition re-check on the loop thread. Set once by [`init`].
+    static CLIENT_GONE_WAKE: RefCell<Option<Ping>> = const { RefCell::new(None) };
+}
+
 /// Creates the `ext_idle_notifier_v1` global. The loop handle is how smithay arms the
 /// per-notification idle timers, so it must belong to the same loop that runs the compositor.
+///
+/// Also registers the client-gone wake: see [`client_gone`].
 pub fn init(
     display: &DisplayHandle,
     loop_handle: LoopHandle<'static, State>,
 ) -> IdleNotifierState<State> {
+    match make_ping() {
+        Ok((ping, source)) => {
+            let inserted = loop_handle.insert_source(source, |(), (), state: &mut State| {
+                state.publish_idle_inhibition();
+            });
+            if inserted.is_ok() {
+                CLIENT_GONE_WAKE.with(|slot| *slot.borrow_mut() = Some(ping));
+            } else {
+                eprintln!(
+                    "flamewm-wayland: client-gone wake not registered; idle inhibit may outlive a dead client"
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!("flamewm-wayland: client-gone wake not created: {error}");
+        }
+    }
     IdleNotifierState::new(display, loop_handle)
+}
+
+/// A client disconnected. A client killed while inhibiting never sends `uninhibit`, and smithay
+/// gives no callback for its dead surface, so the inhibit level stays set and the idle-off timer
+/// stays absent until the next input. Wakes the loop to re-check liveness. Called from
+/// `ClientData::disconnected`, which runs on the loop thread; the check runs on the next iteration,
+/// after the dead client's objects are gone.
+pub fn client_gone() {
+    CLIENT_GONE_WAKE.with(|slot| {
+        if let Some(ping) = slot.borrow().as_ref() {
+            ping.ping();
+        }
+    });
 }
 
 impl IdleNotifierHandler for State {
@@ -173,5 +212,16 @@ pub fn reschedule_idle_timer(state: &mut State) {
 pub fn on_inhibit_changed(state: &mut State, was: bool, now: bool) {
     if was != now {
         reschedule_idle_timer(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_gone;
+
+    #[test]
+    fn client_gone_without_an_installed_wake_is_a_no_op() {
+        // Clients can disconnect before `init` runs in a unit test thread; the wake must not panic.
+        client_gone();
     }
 }
