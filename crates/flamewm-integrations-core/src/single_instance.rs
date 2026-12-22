@@ -5,9 +5,11 @@
 //! another program whose `comm` differs) is ignored.
 
 use std::fs;
-use std::io::Read as _;
-use std::path::Path;
+use std::io::{self, Read as _};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 
 /// Upper bound for a pid file read. A pid is at most a few bytes; anything longer is not ours.
@@ -47,16 +49,68 @@ pub fn is_live_program(pid: i32, proc_root: &Path, comm: &str) -> bool {
         .is_ok_and(|text| text.trim_end() == comm)
 }
 
-/// Stops the open instance named by `path` if there is one, otherwise records this process as the open one.
-#[must_use]
-pub fn claim(path: &Path, proc_root: &Path, comm: &str) -> Claim {
-    let me = std::process::id();
-    if let Some(pid) = read_pid_file(path)
+/// Name of the lock file that serialises claims on `path` (`<path>.lock`, a sibling in the same directory).
+fn claim_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Blocking exclusive `flock` on the claim's lock file, held until the returned descriptor drops.
+/// `O_NOFOLLOW`: a symlink planted at the lock name is refused rather than locked through. Returns
+/// `None` when the lock cannot be taken; the claim then runs unserialised, as it did before the lock.
+fn lock_claim(path: &Path) -> Option<OwnedFd> {
+    let fd = rustix::fs::open(
+        claim_lock_path(path),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .ok()?;
+    flock(&fd, FlockOperation::LockExclusive).ok()?;
+    Some(fd)
+}
+
+/// The pid recorded at `path` when that process is alive, runs `comm`, and is not `me`.
+fn live_owner(path: &Path, proc_root: &Path, comm: &str, me: u32) -> Option<i32> {
+    read_pid_file(path)
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())
         .filter(|&pid| pid > 0 && pid as u32 != me)
         .filter(|&pid| is_live_program(pid, proc_root, comm))
+}
+
+/// Creates the pid file exclusively. `Owned` is returned only when this call created it. A create
+/// that loses to a live owner defers to that owner (`Toggled`), so two launches never open two windows.
+fn record_owner(path: &Path, me: u32, proc_root: &Path, comm: &str) -> Claim {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
     {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            let _ = file.write_all(format!("{me}\n").as_bytes());
+            Claim::Owned
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && live_owner(path, proc_root, comm, me).is_some() =>
+        {
+            Claim::Toggled
+        }
+        // The slot cannot be recorded (unwritable runtime dir, or a stale file this launch cannot
+        // replace). Fail open and keep the window: exiting silently would be worse than a second window.
+        Err(_) => Claim::Owned,
+    }
+}
+
+/// Stops the open instance named by `path` if there is one, otherwise records this process as the open one.
+#[must_use]
+pub fn claim(path: &Path, proc_root: &Path, comm: &str) -> Claim {
+    let me = std::process::id();
+    // Held across the check, the stop and the create, so a second launch cannot see the slot free too.
+    let _lock = lock_claim(path);
+    if let Some(pid) = live_owner(path, proc_root, comm, me) {
         if let Some(pid) = Pid::from_raw(pid) {
             let _ = kill_process(pid, Signal::TERM);
         }
@@ -66,15 +120,7 @@ pub fn claim(path: &Path, proc_root: &Path, comm: &str) -> Claim {
     // Replace whatever sits at the path, then create it exclusively: `fs::write` would follow a
     // symlink planted at a predictable runtime-dir name and truncate its target.
     let _ = fs::remove_file(path);
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        use std::io::Write as _;
-        let _ = file.write_all(format!("{me}\n").as_bytes());
-    }
-    Claim::Owned
+    record_owner(path, me, proc_root, comm)
 }
 
 /// Removes the pid file when it still names this process.
@@ -109,6 +155,26 @@ mod tests {
         std::os::unix::fs::symlink(&target, &lock).unwrap();
         assert_eq!(claim(&lock, &dir.join("no-proc"), "x"), Claim::Owned);
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lost_create_race_defers_to_live_owner() {
+        let dir =
+            std::env::temp_dir().join(format!("single-instance-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // The winner is this test process: live, and its fake `comm` matches. Nothing is signalled,
+        // because the lost-race path never stops the owner.
+        let winner = std::process::id();
+        let proc_root = dir.join("proc");
+        fs::create_dir_all(proc_root.join(winner.to_string())).unwrap();
+        fs::write(proc_root.join(winner.to_string()).join("comm"), "winner\n").unwrap();
+        let slot = dir.join("slot");
+        fs::write(&slot, format!("{winner}\n")).unwrap();
+        // `me` is a different launch than the winner; the create then fails with EEXIST.
+        let me = winner.wrapping_add(1);
+        assert_eq!(record_owner(&slot, me, &proc_root, "winner"), Claim::Toggled);
+        assert_eq!(fs::read_to_string(&slot).unwrap(), format!("{winner}\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
