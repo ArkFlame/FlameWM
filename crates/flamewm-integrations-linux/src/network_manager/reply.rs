@@ -897,11 +897,15 @@ impl NetworkManagerProvider {
                 PendingRequest::VpnLookup
                 | PendingRequest::VpnAction
                 | PendingRequest::VpnActiveList { .. }
-                | PendingRequest::VpnActiveUuid { .. }
                 | PendingRequest::VpnRowsActiveUuid { .. } => {
                     // The reply items are not logged: VPN request payloads can carry secret material.
                     eprintln!("flamewm: NetworkManager VPN request failed");
                     return Ok(());
+                }
+                PendingRequest::VpnActiveUuid { uuid, remaining, .. } => {
+                    // A candidate that vanished must not end the deactivation: probe the rest.
+                    eprintln!("flamewm: NetworkManager VPN request failed");
+                    return self.probe_vpn_active(uuid, remaining);
                 }
                 PendingRequest::RegisterSecretAgent { generation } => {
                     // Registration did not take effect; clear the mark only

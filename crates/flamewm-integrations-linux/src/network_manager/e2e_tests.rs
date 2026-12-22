@@ -44,7 +44,12 @@ enum Seen {
     Deactivate(String),
 }
 
-fn answer(message: &Message, seen: &mpsc::Sender<Seen>) -> MessageDisposition {
+/// `refuse` names one active path whose `Uuid` read gets an error reply, as if it vanished.
+fn answer(
+    message: &Message,
+    seen: &mpsc::Sender<Seen>,
+    refuse: Option<&str>,
+) -> MessageDisposition {
     let member = message.member().map(|m| m.to_string()).unwrap_or_default();
     let path = message.path().map(|p| p.to_string()).unwrap_or_default();
     let items = message.get_items();
@@ -88,6 +93,9 @@ fn answer(message: &Message, seen: &mpsc::Sender<Seen>) -> MessageDisposition {
             if interface == ACTIVE_INTERFACE && name == "Uuid" =>
         {
             let _ = seen.send(Seen::ActiveUuid(active.to_owned()));
+            if refuse == Some(active) {
+                return fail(message, "org.freedesktop.NetworkManager.Connection.NotFound");
+            }
             let uuid = if active == ACTIVE_VPN {
                 VPN_UUID
             } else {
@@ -126,6 +134,7 @@ fn run_mock(
     ready: &mpsc::Sender<()>,
     seen: &mpsc::Sender<Seen>,
     stop: &mpsc::Receiver<()>,
+    refuse: Option<&'static str>,
 ) -> Result<(), String> {
     let pump = BusPump::connect_address(address).map_err(|e| e.to_string())?;
     pump.own_name(NETWORK_MANAGER_SERVICE)
@@ -134,7 +143,7 @@ fn run_mock(
     while stop.try_recv().is_err() {
         pump.wait_ready(Duration::from_millis(10))
             .map_err(|e| e.to_string())?;
-        pump.on_ready(|message| answer(message, seen))
+        pump.on_ready(|message| answer(message, seen, refuse))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -189,7 +198,7 @@ fn vpn_activate_and_deactivate_run_end_to_end_on_a_private_bus() {
     let (seen_tx, seen_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = mpsc::channel();
     let address = daemon.address.clone();
-    let mock = thread::spawn(move || run_mock(&address, &ready_tx, &seen_tx, &stop_rx));
+    let mock = thread::spawn(move || run_mock(&address, &ready_tx, &seen_tx, &stop_rx, None));
     ready_rx
         .recv_timeout(TIMEOUT)
         .expect("mock NetworkManager ready");
@@ -240,6 +249,56 @@ fn vpn_activate_and_deactivate_run_end_to_end_on_a_private_bus() {
             Seen::ActiveUuid(ACTIVE_OTHER.to_owned()),
             Seen::ActiveUuid(ACTIVE_VPN.to_owned()),
         ]
+    );
+
+    drop(provider);
+    stop_tx.send(()).expect("stop mock");
+    mock.join()
+        .expect("mock thread")
+        .expect("mock NetworkManager");
+    let address = daemon.address.clone();
+    drop(daemon);
+    assert!(
+        BusPump::connect_address(&address).is_err(),
+        "private bus must be torn down"
+    );
+}
+
+/// A candidate whose `Uuid` read fails (it vanished between the list and the probe) must not
+/// end the deactivation: the next candidate is probed and the matching connection deactivated.
+#[test]
+fn vpn_deactivate_probes_next_candidate_after_refused_probe() {
+    let dir = std::env::temp_dir().join(format!("flamewm-nm-e2e-refused-{}", std::process::id()));
+    let Some(daemon) = start_daemon(&dir) else {
+        eprintln!("skipped: dbus-daemon unavailable");
+        return;
+    };
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let address = daemon.address.clone();
+    let mock = thread::spawn(move || {
+        run_mock(&address, &ready_tx, &seen_tx, &stop_rx, Some(ACTIVE_OTHER))
+    });
+    ready_rx
+        .recv_timeout(TIMEOUT)
+        .expect("mock NetworkManager ready");
+    let pump = BusPump::connect_address(&daemon.address).expect("provider bus");
+    let mut provider = NetworkManagerProvider::with_pump(pump);
+
+    queue(&mut provider, VpnConnectionOp::Deactivate, VPN_UUID);
+    assert_eq!(next(&mut provider, &seen_rx), Seen::ActiveList);
+    assert_eq!(
+        next(&mut provider, &seen_rx),
+        Seen::ActiveUuid(ACTIVE_OTHER.to_owned())
+    );
+    assert_eq!(
+        next(&mut provider, &seen_rx),
+        Seen::ActiveUuid(ACTIVE_VPN.to_owned())
+    );
+    assert_eq!(
+        next(&mut provider, &seen_rx),
+        Seen::Deactivate(ACTIVE_VPN.to_owned())
     );
 
     drop(provider);
