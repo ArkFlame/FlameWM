@@ -54,9 +54,13 @@ impl GeometryMemory {
 
     /// Stores `rect` for `app_id`. Returns true when the memory changed and needs a write.
     pub fn remember(&mut self, app_id: &str, rect: Rect) -> bool {
+        // `parse` trims each line and id and skips lines starting with `#`, so an id that does not
+        // survive that trip would be lost or stored under another app's geometry on reload.
         if app_id.is_empty()
             || app_id.len() > MAX_APP_ID_BYTES
             || app_id.contains(['\n', '\r', '='])
+            || app_id.trim() != app_id
+            || app_id.starts_with('#')
             || rect.width <= 0
             || rect.height <= 0
         {
@@ -152,6 +156,20 @@ mod tests {
         let mut memory = GeometryMemory::default();
         assert!(!memory.remember("", rect(1)));
         assert!(!memory.remember("app", Rect::new(0, 0, 0, 10)));
+    }
+
+    #[test]
+    fn ids_that_would_not_survive_a_save_and_load_are_refused() {
+        let mut memory = GeometryMemory::default();
+        for id in ["#xterm", " foo", "foo ", "   ", "a\tb\t"] {
+            assert!(!memory.remember(id, rect(1)), "{id:?} must be refused");
+            assert_eq!(memory.recall(id), None);
+        }
+        assert!(memory.remember("a\tb", rect(1)));
+        assert!(memory.remember("x#y", rect(2)));
+        let reloaded = GeometryMemory::parse(&memory.serialize());
+        assert_eq!(reloaded, memory);
+        assert_eq!(reloaded.recall("x#y"), Some(rect(2)));
     }
 
     #[test]
