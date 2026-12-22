@@ -371,8 +371,8 @@ pub fn main() -> Result<(), String> {
         };
         // Seed the shell game-mode fact so widgets start suspended when a fullscreen game already
         // has focus; the suspend edge runs on the first turn.
-        let seeded = game_mode_suspends(&state.settings, GameFacts { scheduler: None, window_scan: game_mode });
-        widgets::set_game_mode_flag(&mut state, seeded);
+        let seeded = GameFacts { scheduler: None, window_scan: game_mode };
+        widgets::set_game_mode_flag(&mut state, game_mode_suspends(&state.settings, seeded));
         refresh_launchers(&mut state);
         update_gauges(&state);
         state
@@ -1005,8 +1005,9 @@ fn register_workspace_signals(
                                 // replaced, never accumulated; the WM verdict still wins when cached.
                                 let mut facts_now = facts.get();
                                 let mut state = state_cell.borrow_mut();
+                                let settings = &state.settings;
                                 facts_now.window_scan =
-                                    windows.iter().any(|window| is_game_window(&state.settings, window));
+                                    windows.iter().any(|window| is_game_window(settings, window));
                                 facts.set(facts_now);
                                 let suspends = game_mode_suspends(&state.settings, facts_now);
                                 widgets::set_game_mode_flag(&mut state, suspends);
@@ -1641,9 +1642,15 @@ mod game_mode_gate_tests {
         assert!(game_mode_suspends(&snapshot(None), scan_only), "a missing switch defaults on");
 
         let wm_clear = GameFacts { scheduler: Some(false), window_scan: true };
-        assert!(!game_mode_suspends(&snapshot(None), wm_clear), "the WM verdict wins over the scan");
+        assert!(
+            !game_mode_suspends(&snapshot(None), wm_clear),
+            "the WM verdict wins over the scan"
+        );
         let wm_fullscreen = GameFacts { scheduler: Some(true), window_scan: false };
         assert!(game_mode_suspends(&snapshot(None), wm_fullscreen));
-        assert!(!game_mode_suspends(&snapshot(Some(false)), wm_fullscreen), "switch off gates the WM verdict");
+        assert!(
+            !game_mode_suspends(&snapshot(Some(false)), wm_fullscreen),
+            "switch off gates the WM verdict"
+        );
     }
 }

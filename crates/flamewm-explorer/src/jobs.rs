@@ -233,7 +233,8 @@ pub fn undo_with(
             // An undo of a cross-device move needs the copy-then-remove path; move_publish
             // stays a plain no-replace rename unless the rename reports EXDEV.
             let moved = move_publish(to, from, false, &CancellationToken::new(), &mut |_| {})?;
-            Ok((Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(from) }, moved.warning))
+            let next = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(from) };
+            Ok((next, moved.warning))
         }
         Undo::Created { path } => fs::remove_dir(path).map(|()| (entry.clone(), None)),
         Undo::Trashed { original, stored, info, .. } => {
@@ -252,13 +253,17 @@ pub fn undo_with(
 
 /// Re-applies an undone entry. Returns the entry to keep on the undo stack (a trashed item gets a new Trash record)
 /// and the cleanup warning of a re-applied move, as in [`undo_with`].
-pub fn redo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<(Undo, Option<String>)> {
+pub fn redo_with(
+    entry: &Undo,
+    trash: &mut dyn FnMut(&Path) -> io::Result<Undo>,
+) -> io::Result<(Undo, Option<String>)> {
     match entry {
         Undo::Moved { from, to, id } => {
             ensure_unchanged(from, *id)?;
             // Same EXDEV fallback as undo: a redo may also cross devices.
             let moved = move_publish(from, to, false, &CancellationToken::new(), &mut |_| {})?;
-            Ok((Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(to) }, moved.warning))
+            let next = Undo::Moved { from: from.clone(), to: to.clone(), id: FileId::of(to) };
+            Ok((next, moved.warning))
         }
         Undo::Created { path } => fs::create_dir(path).map(|()| (entry.clone(), None)),
         Undo::Trashed { original, id, .. } => {
