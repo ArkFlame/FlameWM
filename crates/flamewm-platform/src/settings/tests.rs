@@ -979,6 +979,49 @@ fn invalid_new_appearance_values_are_rejected() {
     ]);
 }
 
+/// Clamped parse, as the startup load and the write-back use it.
+fn load_clamped(text: &str) -> ProductSettings {
+    ConfigStore::default()
+        .parse_snapshot_clamped(text)
+        .expect("clamped parse keeps the file")
+        .0
+}
+
+#[test]
+fn clamped_parse_ignores_values_it_cannot_read_and_keeps_the_rest() {
+    let long_output = "x".repeat(super::product_validate::MAX_OUTPUT_ID_BYTES + 1);
+    let text = format!(
+        "revision=2\naccentOpacity=40\nscale.eDP-1=big\nscale.DP-1=150\nscale.{long_output}=100\n\
+         panel.edge.DP-1=left-ish\ntitlebarCloseStyle=round\ntitlebarMinimizeStyle=square\n\
+         taskbarOpacity=lots\n"
+    );
+    assert!(load(&text).is_err(), "strict load still rejects these values");
+    let parsed = load_clamped(&text);
+    assert_eq!(parsed.accent_opacity, 40, "other keys survive");
+    assert_eq!(parsed.per_output_scale.get("DP-1"), Some(&150));
+    assert_eq!(parsed.per_output_scale.len(), 1, "bad scale rows are dropped");
+    assert!(parsed.panel_edges.is_empty(), "unknown panel edge is dropped");
+    assert_eq!(
+        parsed.titlebar_button_style, "square",
+        "only the readable legacy style counts"
+    );
+}
+
+#[test]
+fn clamped_parse_resets_unknown_enum_values_to_their_defaults() {
+    let text = "revision=2\ntaskbarMaterialMode=neon\ncolourFilter=sepia\ndecoration=neon\n\
+        keyboardLayout=klingon\naccentOpacity=40\n";
+    assert!(load(text).is_err(), "strict load still rejects these values");
+    let parsed = load_clamped(text);
+    let defaults = default_settings();
+    assert_eq!(parsed.taskbar_material_mode, defaults.taskbar_material_mode);
+    assert_eq!(parsed.colour_filter, defaults.colour_filter);
+    assert_eq!(parsed.decoration, defaults.decoration);
+    assert_eq!(parsed.keyboard_layout, defaults.keyboard_layout);
+    assert_eq!(parsed.accent_opacity, 40);
+    assert!(parsed.validate().is_ok(), "the reset file passes validate");
+}
+
 #[test]
 fn wallpaper_path_with_newline_is_rejected() {
     let settings = ProductSettings {

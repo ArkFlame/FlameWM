@@ -1,5 +1,23 @@
 use super::*;
 
+/// Notes on stderr that a setting was ignored. Used only by the clamped parse.
+fn ignore_unsupported(key: &str) {
+    eprintln!("flamewm: setting {key} has an unsupported value; ignoring it");
+}
+
+/// Clamped parse: a value this build cannot read is ignored, so the field keeps its default and
+/// the rest of the file survives. Strict callers still get the error.
+fn tolerate<T>(result: FlameResult<T>, clamp_ranges: bool, key: &str) -> FlameResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if !clamp_ranges => Err(error),
+        Err(_) => {
+            ignore_unsupported(key);
+            Ok(None)
+        }
+    }
+}
+
 impl ConfigStore {
     pub fn parse_snapshot(&self, text: &str) -> FlameResult<ProductSettings> {
         self.parse_snapshot_with(text, false)
@@ -67,7 +85,7 @@ impl ConfigStore {
                     if !clamp_ranges {
                         return Err(error);
                     }
-                    eprintln!("flamewm: setting {key} has an unsupported value; ignoring it");
+                    ignore_unsupported(key);
                     // An ignored row is not an explicit choice: migrations keyed on "was this key
                     // present" (render backend, wallpaper mode, button style, surface colour) must
                     // still run as if it were absent.
@@ -88,16 +106,18 @@ impl ConfigStore {
             match key {
                 // A malformed revision keeps the current one on the clamped path, like any other
                 // value-level error; load bumps it past the defaults' revision as usual.
-                "revision" => match parse(value, "revision") {
-                    Ok(revision) => snapshot.revision = revision,
-                    Err(error) if !clamp_ranges => return Err(error),
-                    Err(_) => {
-                        eprintln!("flamewm: setting revision has an unsupported value; ignoring it");
+                "revision" => {
+                    if let Some(revision) = tolerate(parse(value, key), clamp_ranges, key)? {
+                        snapshot.revision = revision;
                     }
-                },
+                }
                 // Legacy titlebar button styles: read only, never kept as unknown keys.
                 "titlebarMinimizeStyle" | "titlebarMaximizeStyle" | "titlebarCloseStyle" => {
-                    legacy_square_flags.push(legacy_button_style_is_square(value)?);
+                    if let Some(square) =
+                        tolerate(legacy_button_style_is_square(value), clamp_ranges, key)?
+                    {
+                        legacy_square_flags.push(square);
+                    }
                 }
                 // Legacy titlebar background colour: tolerated and ignored, never stored or written.
                 "titlebarColor" => {}
@@ -109,23 +129,43 @@ impl ConfigStore {
                 // Removed Hermes URL key: tolerated and dropped, never stored or written.
                 "assistant.hermesUrl" => {}
                 // Legacy taskbar surface keys: read only, promoted to surface* below.
-                "taskbarColor" => snapshot.taskbar_color = Slot::from_text(value, key)?,
-                "taskbarOpacity" => snapshot.taskbar_opacity = Slot::from_text(value, key)?,
+                "taskbarColor" => {
+                    if let Some(color) = tolerate(Slot::from_text(value, key), clamp_ranges, key)? {
+                        snapshot.taskbar_color = color;
+                    }
+                }
+                "taskbarOpacity" => {
+                    if let Some(opacity) = tolerate(Slot::from_text(value, key), clamp_ranges, key)? {
+                        snapshot.taskbar_opacity = opacity;
+                    }
+                }
                 "taskbarBlurPercent" => {
-                    snapshot.taskbar_blur_percent = Slot::from_text(value, key)?;
+                    if let Some(blur) = tolerate(Slot::from_text(value, key), clamp_ranges, key)? {
+                        snapshot.taskbar_blur_percent = blur;
+                    }
                 }
                 _ if key.starts_with("scale.") => {
                     let output = key.trim_start_matches("scale.");
-                    snapshot
-                        .per_output_scale
-                        .insert(output.to_owned(), parse(value, key)?);
+                    // The clamped path would otherwise quarantine the file on an id `validate`
+                    // rejects; the strict path keeps reporting it from `validate`.
+                    let usable_id = is_valid_output_id(output)
+                        && output.len() <= super::product_validate::MAX_OUTPUT_ID_BYTES;
+                    if clamp_ranges && !usable_id {
+                        ignore_unsupported(key);
+                    } else if let Some(scale) = tolerate(parse(value, key), clamp_ranges, key)? {
+                        snapshot.per_output_scale.insert(output.to_owned(), scale);
+                    }
                 }
                 _ if key.starts_with("panel.edge.") => {
                     let output = key.trim_start_matches("panel.edge.");
-                    match parse_panel_edge(value) {
-                        Some(edge) => snapshot.panel_edges.insert(output.to_owned(), edge),
-                        None => return invalid("panel.edge must be bottom/top/left/right"),
-                    };
+                    let edge = parse_panel_edge(value);
+                    if clamp_ranges && (edge.is_none() || !is_valid_output_id(output)) {
+                        ignore_unsupported(key);
+                    } else if let Some(edge) = edge {
+                        snapshot.panel_edges.insert(output.to_owned(), edge);
+                    } else {
+                        return invalid("panel.edge must be bottom/top/left/right");
+                    }
                 }
                 _ if key.starts_with("hotkey.") => {
                     let action = key.trim_start_matches("hotkey.");

@@ -240,7 +240,12 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(payload) = pending.take() {
                         match sink(payload.clone()) {
-                            Ok(()) => failures = 0,
+                            Ok(()) => {
+                                failures = 0;
+                                // The file is current again, so an earlier failure no caller has
+                                // seen yet is stale and must not surface on the next flush.
+                                background_error = None;
+                            }
                             Err(error) => {
                                 background_error = Some(error.message);
                                 failures = failures.saturating_add(1);
@@ -529,6 +534,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(writer.flush().is_err(), "background failure must surface");
         assert!(writer.flush().is_ok(), "failure is reported once");
+    }
+
+    #[test]
+    fn retry_delay_doubles_from_five_seconds_and_caps_without_overflow() {
+        assert_eq!(retry_delay(0), Duration::from_secs(5));
+        assert_eq!(retry_delay(1), Duration::from_secs(5));
+        assert_eq!(retry_delay(2), Duration::from_secs(10));
+        assert_eq!(retry_delay(6), Duration::from_secs(160));
+        assert_eq!(retry_delay(7), WRITE_RETRY_MAX_DELAY);
+        assert_eq!(retry_delay(u32::MAX), WRITE_RETRY_MAX_DELAY);
     }
 
     /// Scratch directory under the system temp dir, removed on drop. Tests never touch the real config dir.

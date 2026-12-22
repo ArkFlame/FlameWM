@@ -502,4 +502,44 @@ mod tests {
             .insert("x".repeat(MAX_OUTPUT_ID_BYTES), 100);
         assert!(settings.validate().is_ok());
     }
+
+    /// Every member of each shared list passes `validate`; a stranger fails it, and the clamped
+    /// parse's reset makes it pass again. Keeps the reset lists in step with `validate`.
+    #[test]
+    fn enum_lists_match_validate_and_strangers_reset_to_a_valid_default() {
+        type Setter = fn(&mut ProductSettings, &str);
+        let cases: &[(&[&str], Setter)] = &[
+            (TASKBAR_MATERIAL_MODES, |s, v| {
+                s.taskbar_material_mode = v.to_owned();
+            }),
+            (COLOUR_FILTERS, |s, v| s.colour_filter = v.to_owned()),
+            (ZOOM_FOLLOW_MODES, |s, v| s.zoom_follow_mode = v.to_owned()),
+            (RENDER_ACCELERATIONS, |s, v| {
+                s.render_acceleration = v.to_owned();
+            }),
+            (RENDER_BACKENDS, |s, v| s.render_backend = v.to_owned()),
+            (DECORATIONS, |s, v| s.decoration = v.to_owned()),
+            (TITLEBAR_BUTTON_STYLES, |s, v| {
+                s.titlebar_button_style = v.to_owned();
+            }),
+            (flamewm_api::settings::APPEARANCE_STYLES, |s, v| {
+                s.appearance_style = v.to_owned();
+            }),
+            (flamewm_api::settings::KEYBOARD_LAYOUTS, |s, v| {
+                s.keyboard_layout = v.to_owned();
+            }),
+        ];
+        for (allowed, set) in cases {
+            for value in *allowed {
+                let mut settings = ProductSettings::default();
+                set(&mut settings, value);
+                assert!(settings.validate().is_ok(), "{value} must pass validate");
+            }
+            let mut stranger = ProductSettings::default();
+            set(&mut stranger, "not-a-listed-value");
+            assert!(stranger.validate().is_err(), "a stranger must fail validate");
+            assert!(stranger.clamp_ranges(), "the clamped path resets it");
+            assert!(stranger.validate().is_ok(), "and the reset passes validate");
+        }
+    }
 }
