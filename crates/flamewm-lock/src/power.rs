@@ -42,19 +42,18 @@ impl ControlPower {
     /// needs only the bus.
     #[must_use]
     pub fn connect_for_action(kind: BusKind) -> Self {
-        Self::open(|| ControlClient::connect(kind), false)
+        Self {
+            client: ControlClient::connect(kind).ok(),
+            capabilities: SessionCapabilities::default(),
+        }
     }
 
     /// Builds the port from a fallible connect; a failed connect fails closed.
+    #[must_use]
     pub fn from_connect<E>(connect: impl FnOnce() -> Result<ControlClient, E>) -> Self {
-        Self::open(connect, true)
-    }
-
-    fn open<E>(connect: impl FnOnce() -> Result<ControlClient, E>, query: bool) -> Self {
         let client = connect().ok();
         let capabilities = client
             .as_ref()
-            .filter(|_| query)
             .and_then(|client| {
                 client
                     .call_with_timeout(
@@ -303,7 +302,7 @@ impl PowerUi {
             return Effect::None;
         }
         if !button.enabled(self.capabilities) {
-            return self.retry_capabilities();
+            return Effect::None;
         }
         match button {
             PowerButton::Sleep => {
@@ -748,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn click_on_disabled_button_requests_capabilities_once_the_interval_passed() {
+    fn tick_queries_capabilities_and_a_disabled_click_does_not() {
         let mut p = PowerUi::new(SessionCapabilities::default());
         assert_eq!(
             p.handle(PowerEvent::Tick(Duration::from_secs(5))),
