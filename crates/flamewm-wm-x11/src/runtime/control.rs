@@ -92,8 +92,10 @@ pub(super) fn connect_control_session(
     match ControlServer::connect_session_within(CONTROL_NAME_TIMEOUT) {
         Ok(server) => {
             // The delay is not reset here: a link that drops again inside BUS_RETRY_MIN must keep
-            // backing off. `BusRetry::lost` resets it once a link has stayed up.
-            retry.connected_at = Some(now);
+            // backing off. `BusRetry::lost` resets it once a link has stayed up. The stamp is the
+            // moment the link was built. A connect that blocked for a second must not make a
+            // prompt drop look stable.
+            retry.connected_at = Some(Instant::now());
             let server = match status {
                 Some(publisher) => {
                     // A fresh bus connection has published nothing, so the current verdict is due.
