@@ -4,7 +4,7 @@
 //! title-bar control press plus the maximized-restore anchor helper.
 
 use super::coords::{RootPoint, RootRect};
-use super::model::{FrameControl, PlacementSnapshot, ResizeEdges};
+use super::model::{FrameControl, FrameRegion, PlacementSnapshot, ResizeEdges};
 
 /// Anchor of the pointer within the frame when a move starts.
 ///
@@ -96,6 +96,13 @@ impl ControlPressSession {
 
     pub fn leave(&mut self) {
         self.armed = false;
+    }
+
+    /// The control a release fires: only while armed and only when the release lands on the
+    /// pressed control. `released_on` is the region under the pointer at release.
+    #[must_use]
+    pub fn fires_on(self, released_on: FrameRegion) -> Option<FrameControl> {
+        (self.armed && released_on == FrameRegion::Control(self.control)).then_some(self.control)
     }
 }
 
@@ -287,6 +294,23 @@ mod tests {
         ));
         // Motion is N/A for control presses.
         assert_eq!(s.update_motion(RootPoint::new(0, 0)), None);
+    }
+
+    #[test]
+    fn control_release_fires_only_on_the_pressed_control() {
+        let press = ControlPressSession::new(7, FrameControl::Close, 99);
+        assert_eq!(
+            press.fires_on(FrameRegion::Control(FrameControl::Close)),
+            Some(FrameControl::Close)
+        );
+        // Released on another button, the title bar, or the client: no action.
+        assert_eq!(press.fires_on(FrameRegion::Control(FrameControl::Minimize)), None);
+        assert_eq!(press.fires_on(FrameRegion::TitleDrag), None);
+        assert_eq!(press.fires_on(FrameRegion::Client), None);
+        // A disarmed press never fires, even back over its own control.
+        let mut left = press;
+        left.leave();
+        assert_eq!(left.fires_on(FrameRegion::Control(FrameControl::Close)), None);
     }
 
     #[test]

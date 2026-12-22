@@ -270,11 +270,11 @@ impl<C: Connection> Wm<'_, C> {
             match self.sessions.get(&client_id).map(|session| session.session) {
                 Some(InteractionSession::ControlPress(session)) => (
                     true,
-                    if session.armed {
-                        Some(session.control)
-                    } else {
-                        None
-                    },
+                    session.fires_on(
+                        self.registry
+                            .lookup_by_xid(source)
+                            .map_or(FrameRegion::Client, |target| target.region),
+                    ),
                 ),
                 _ => (false, None),
             };
@@ -285,6 +285,11 @@ impl<C: Connection> Wm<'_, C> {
             move_counters().record_toggle_max();
             self.toggle_maximize(client_id)?;
             return Ok(());
+        }
+        if was_control && control.is_none() {
+            // Released off the pressed control: disarm the press so the reducer's release ends
+            // it with no action. Enter and Leave never reach the reducer during a press.
+            self.reduce_and_execute(client_id, FrameEvent::Leave)?;
         }
         let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
         let mode_before = self.clients.get(&client_id).map(|s| s.placement.mode);
