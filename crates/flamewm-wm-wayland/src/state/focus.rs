@@ -393,6 +393,10 @@ impl State {
         if self.focused == Some(id) {
             return;
         }
+        // Same invariant as `set_focus`: hover never gives keys to a window nothing shows.
+        if self.model.is_hidden(id) {
+            return;
+        }
         let previous = self.focused;
         self.focused = Some(id);
         self.forget_swallowed_keys();

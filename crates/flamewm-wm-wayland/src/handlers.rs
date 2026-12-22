@@ -1065,7 +1065,15 @@ impl XdgShellHandler for State {
                 .set(Some(parent_id));
         });
         self.set_surface_output(surface.wl_surface(), output);
-        self.set_focus(Some(child_id));
+        if self.model.is_hidden(child_id) {
+            // The parent's workspace is not the current one, so the child is off screen. `set_focus`
+            // refuses it, and a child that was focused when created must not keep the keyboard.
+            if self.focused == Some(child_id) {
+                self.refocus();
+            }
+        } else {
+            self.set_focus(Some(child_id));
+        }
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
