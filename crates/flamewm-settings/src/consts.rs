@@ -295,7 +295,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "workspace-osd-off",
         false,
     ),
-    ("workspaceWrap", "workspace-wrap-on", "workspace-wrap-off", true),
+    (
+        "workspaceWrap",
+        "workspace-wrap-on",
+        "workspace-wrap-off",
+        true,
+    ),
     (
         "autoLocationEnabled",
         "weather-auto-location-on",
