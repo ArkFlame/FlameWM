@@ -60,6 +60,7 @@ const KEYSYM_KP_SPACE: c_ulong = 0xff80;
 const KEYSYM_KP_MULTIPLY: c_ulong = 0xffaa;
 const KEYSYM_KP_ADD: c_ulong = 0xffab;
 const KEYSYM_KP_SUBTRACT: c_ulong = 0xffad;
+const KEYSYM_KP_SEPARATOR: c_ulong = 0xffac;
 const KEYSYM_KP_DECIMAL: c_ulong = 0xffae;
 const KEYSYM_KP_DIVIDE: c_ulong = 0xffaf;
 const KEYSYM_KP_0: c_ulong = 0xffb0;
@@ -646,6 +647,7 @@ fn keypad_char(keysym: c_ulong) -> Option<Key> {
         KEYSYM_KP_ADD => '+',
         KEYSYM_KP_SUBTRACT => '-',
         KEYSYM_KP_DECIMAL => '.',
+        KEYSYM_KP_SEPARATOR => ',',
         KEYSYM_KP_DIVIDE => '/',
         KEYSYM_KP_EQUAL => '=',
         KEYSYM_KP_0..=KEYSYM_KP_9 => {
@@ -720,6 +722,7 @@ mod tests {
         assert_eq!(keypad_char(KEYSYM_KP_0 + 7), Some(Key::Char('7')));
         assert_eq!(keypad_char(KEYSYM_KP_9), Some(Key::Char('9')));
         assert_eq!(keypad_char(KEYSYM_KP_DECIMAL), Some(Key::Char('.')));
+        assert_eq!(keypad_char(KEYSYM_KP_SEPARATOR), Some(Key::Char(',')));
         assert_eq!(keypad_char(KEYSYM_KP_ADD), Some(Key::Char('+')));
         assert_eq!(keypad_char(KEYSYM_KP_SPACE), Some(Key::Char(' ')));
         // KP_Enter is handled by the named-key arm, and navigation keys are not characters.
