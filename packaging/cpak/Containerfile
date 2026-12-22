@@ -34,6 +34,8 @@ COPY --from=build /flamewm-files /tmp/flamewm-files
 RUN set -eu; \
     test -x /usr/bin/flamefetch; \
     test -x /usr/bin/flamewm-terminal; \
+    test -r /tmp/flamewm-files; \
+    test -s /tmp/flamewm-files; \
     elf="$(printf '\177ELF')"; \
     failed=0; \
     while read -r binary; do \
