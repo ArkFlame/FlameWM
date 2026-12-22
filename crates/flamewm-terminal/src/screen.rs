@@ -995,6 +995,13 @@ impl Screen {
                     index += consumed + 1;
                     continue;
                 }
+                // Underline colour has no pen slot, but its operands must still be consumed: a semicolon-form
+                // `58;2;r;g;b` otherwise applies `2` (dim) and any `0` channel (full reset) as SGR codes.
+                58 => {
+                    let (_, consumed) = extended_color(group, params, index);
+                    index += consumed + 1;
+                    continue;
+                }
                 _ => {}
             }
             index += 1;

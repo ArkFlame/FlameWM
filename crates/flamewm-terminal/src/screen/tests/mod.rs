@@ -75,6 +75,20 @@ fn sgr_sets_attributes_and_colours_in_all_forms() {
 }
 
 #[test]
+fn underline_colour_operands_are_consumed_not_applied_as_sgr() {
+    let mut screen = Screen::new(10, 2, 10);
+    // Semicolon-form operands (2, 0, 255, 0) must not set dim or reset the pen; colon form is one group.
+    feed(
+        &mut screen,
+        b"\x1b[1;31m\x1b[58;2;255;0;0mA\x1b[58;5;200mB\x1b[58:2::1:2:3mC",
+    );
+    let row = screen.line(0);
+    for cell in &row[..3] {
+        assert_eq!((cell.fg, cell.attrs), (Color::Indexed(1), attr::BOLD));
+    }
+}
+
+#[test]
 fn scroll_region_limits_linefeed_scrolling_and_keeps_outside_rows() {
     let mut screen = Screen::new(5, 5, 100);
     feed(&mut screen, b"1\r\n2\r\n3\r\n4\r\n5");
