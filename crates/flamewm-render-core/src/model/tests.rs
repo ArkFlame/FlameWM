@@ -894,6 +894,16 @@ mod idempotent_mutation_tests {
     }
 
     #[test]
+    fn group_opacity_rejects_non_finite_and_unknown_targets() {
+        let mut doc = fixture();
+        let revision = doc.revision();
+        assert!(doc.set_group_opacity("label", f32::NAN).is_err());
+        assert!(doc.set_group_opacity("label", f32::INFINITY).is_err());
+        assert!(doc.set_group_opacity("missing", 0.5).is_err());
+        assert_eq!(doc.revision(), revision);
+    }
+
+    #[test]
     fn text_style_setters_bump_revision_only_on_change() {
         let mut doc = fixture();
         let _ = doc.take_damage();

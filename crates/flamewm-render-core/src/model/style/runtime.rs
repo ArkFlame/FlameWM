@@ -365,8 +365,12 @@ impl RuntimeDocument {
     }
 
     /// Multiplies the paint alpha of `id` and all its descendants by `opacity` (clamped to 0..=1).
-    /// Layout and hit testing are unchanged.
+    /// Layout and hit testing are unchanged. A non-finite value is rejected: clamping keeps NaN,
+    /// which would hide the subtree and never compare equal to the stored value.
     pub fn set_group_opacity(&mut self, id: &str, opacity: f32) -> Result<(), String> {
+        if !opacity.is_finite() {
+            return Err("group opacity must be finite".to_string());
+        }
         let index = self.require_node(id)?;
         let value = opacity.clamp(0.0, 1.0);
         let changed = if value >= 1.0 {
