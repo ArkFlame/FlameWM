@@ -188,6 +188,9 @@ impl Readiness {
 
     pub fn wait(&self, child: &Child, timeout: Duration) -> Result<(), String> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        // A failed component should be reported promptly when pidfds are available.
+        let pidfd = pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok();
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -195,12 +198,18 @@ impl Readiness {
                 return Err("component did not report readiness before the deadline".into());
             }
             let time = Timespec::try_from(remaining).map_err(|error| error.to_string())?;
-            let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
+            let mut fds = vec![PollFd::new(&self.listener, PollFlags::IN)];
+            if let Some(fd) = pidfd.as_ref() {
+                fds.push(PollFd::new(fd, PollFlags::IN));
+            }
             match poll(&mut fds, Some(&time)) {
                 Ok(0) => continue,
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.to_string()),
+            }
+            if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
+                return Err("component exited before reporting readiness".into());
             }
             let (stream, _) = self.listener.accept().map_err(|error| error.to_string())?;
             if same_user(&stream).is_ok_and(|pid| pid.as_raw_pid() as u32 == child.id()) {
@@ -244,5 +253,17 @@ mod tests {
         assert_eq!(request.operation, Operation::Check);
         request.reply.send(Ok(())).unwrap();
         client.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn readiness_reports_an_exited_child_without_waiting_for_the_deadline() {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let mut child = std::process::Command::new("/bin/false").spawn().unwrap();
+        if pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).is_ok() {
+            let ready = Readiness::new().unwrap();
+            let error = ready.wait(&child, Duration::from_secs(5)).unwrap_err();
+            assert!(error.contains("exited"), "{error}");
+        }
+        let _ = child.wait();
     }
 }
