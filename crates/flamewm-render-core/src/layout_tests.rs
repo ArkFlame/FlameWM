@@ -520,6 +520,44 @@ fn explicit_px_width_overflows_parent_but_max_width_percent_clamps_to_it() {
     assert_eq!(layout.boxes[2].rect.width, 200.0);
 }
 
+/// A right- or bottom-anchored absolute box with an explicit size above its max must end flush
+/// with that edge: the anchor uses the clamped size, not the explicit one.
+#[test]
+fn right_and_bottom_anchored_absolute_box_clamps_before_anchoring() {
+    let anchored = Style {
+        position: Position::Absolute,
+        right: Length::Px(0.0),
+        bottom: Length::Px(0.0),
+        width: Length::Px(300.0),
+        height: Length::Px(120.0),
+        max_width: Length::Px(100.0),
+        max_height: Length::Px(40.0),
+        ..Style::default()
+    };
+    let root = Style {
+        width: Length::Px(200.0),
+        height: Length::Px(200.0),
+        ..Style::default()
+    };
+    let document = RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes: vec![
+            geometry_node(NodeKind::Element, None, Some(1), None, "root", root),
+            geometry_node(NodeKind::Element, Some(0), None, None, "anchored", anchored),
+        ],
+    })
+    .expect("document validates");
+
+    let layout = LayoutEngine::compute(&document, 200.0, 200.0, InteractionState::default());
+    let rect = layout.boxes[1].rect;
+    assert_eq!((rect.width, rect.height), (100.0, 40.0));
+    assert_eq!(rect.x + rect.width, 200.0);
+    assert_eq!(rect.y + rect.height, 200.0);
+}
+
 /// An absolute element with no children (a caret-like marker) beside a text box. Repeated
 /// isolated position writes must patch to the same boxes a full compute produces.
 #[test]

@@ -604,8 +604,21 @@ impl<'a, 'b> Engine<'a, 'b> {
                     _ => None,
                 });
             let measured = self.measure_node_styled(child, width, height, &style);
-            let child_w = forced_w.unwrap_or(measured.0);
-            let child_h = forced_h.unwrap_or(measured.1);
+            // Clamp before anchoring: a right or bottom anchor places the box by this size, and
+            // the placement pass clamps it again, so an unclamped size would leave the box short
+            // of its anchored edge.
+            let child_w = clamp_length(
+                forced_w.unwrap_or(measured.0),
+                style.min_width,
+                style.max_width,
+                width,
+            );
+            let child_h = clamp_length(
+                forced_h.unwrap_or(measured.1),
+                style.min_height,
+                style.max_height,
+                height,
+            );
             let child_x = x + left
                 .unwrap_or_else(|| right.map(|value| width - value - child_w).unwrap_or(0.0));
             let child_y = y + top
