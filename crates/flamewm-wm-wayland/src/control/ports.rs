@@ -87,7 +87,9 @@ impl WindowPort for WaylandDesktop {
     /// The work area of the output the window sits on; the primary's for an unknown window, as before.
     fn work_area(&self, window: WindowRef) -> FlameResult<Rect> {
         let mirror = self.mirror.borrow();
-        let output = self.with_window(window, |snapshot| snapshot.output.clone()).ok();
+        let output = self
+            .with_window(window, |snapshot| snapshot.output.clone())
+            .ok();
         Ok(output
             .and_then(|id| mirror.output(&id))
             .or_else(|| mirror.primary())

@@ -168,7 +168,8 @@ pub(super) fn mirror_matches(
                     && snap.state == window_state_of(window.minimized, window.mode)
                     && snap.focused == (focused == Some(window.id))
                     && snap.workspace.index == window.workspace as i32
-                    && snap.output.as_str() == output_key(state, state.window_output_name(window.id))
+                    && snap.output.as_str()
+                        == output_key(state, state.window_output_name(window.id))
                     && toplevel_metadata_matches(
                         state,
                         x11,

@@ -480,9 +480,9 @@ fn mirror_occupancy_counts_windows_per_workspace() {
 #[test]
 fn every_mirror_output_is_reported_with_its_own_work_area() {
     use flamewm_api::Rect;
+    use flamewm_api::WorkspaceRef;
     use flamewm_api::ports::{DisplayPort, WindowPort, WorkAreaPort};
     use flamewm_api::window::WindowState;
-    use flamewm_api::WorkspaceRef;
 
     let primary = OutputId::new("wayland-0");
     let side = OutputId::new("VGA-1");
@@ -531,7 +531,9 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
     assert_eq!(display.outputs[1].connector, "VGA-1");
     assert_eq!(display.outputs[1].geometry, Rect::new(1600, 0, 1360, 768));
     assert_eq!(
-        desktop.work_area(WindowRef::new(7, 1)).expect("managed window"),
+        desktop
+            .work_area(WindowRef::new(7, 1))
+            .expect("managed window"),
         Rect::new(1600, 0, 1360, 740),
         "a window on the side output reserves against that output's work area"
     );
