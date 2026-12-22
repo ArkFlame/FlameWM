@@ -26,6 +26,10 @@ check 'portal advertises Screenshot only' eq "$interfaces" 'org.freedesktop.impl
 check 'portal does not advertise ScreenCast' not_contains ScreenCast "$interfaces"
 check 'portals.conf keeps the working Screenshot chain' \
     grep -qxF 'org.freedesktop.impl.portal.Screenshot=flamewm;gtk;' "$CONF"
+check 'portals.conf routes the OpenURI app chooser to KDE with GTK fallback' \
+    grep -qxF 'org.freedesktop.impl.portal.AppChooser=kde;gtk;' "$CONF"
+check 'portals.conf does not route a nonexistent OpenURI backend interface' \
+    not_contains 'org.freedesktop.impl.portal.OpenURI=' "$(<"$CONF")"
 check 'portals.conf does not select flamewm for ScreenCast' \
     not_contains 'org.freedesktop.impl.portal.ScreenCast=' "$(<"$CONF")"
 check 'portals.conf keeps the generic backend fallback' grep -qxF 'default=gtk;kde;' "$CONF"
