@@ -772,7 +772,8 @@ pub struct State {
     pub output_power_objects: crate::handlers::wlr_output_power::Objects,
     /// Title release that moved nothing, awaiting a possible double click (see `TitleClick`).
     pub last_title_click: Option<crate::input::TitleClick>,
-    /// `focusFollowsMouse`, read once at startup: pointer entry focuses the window under it.
+    /// `focusFollowsMouse`: pointer entry focuses the window under it. Seeded at startup and
+    /// refreshed on every settings change by `apply_chrome_settings`.
     pub focus_follows_mouse: bool,
     /// Bare Super press that has not been combined with another key yet.
     pub super_tap: bool,

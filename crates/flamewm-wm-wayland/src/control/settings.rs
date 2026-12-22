@@ -37,6 +37,12 @@ pub(super) fn show_content_while_dragging(
     )
 }
 
+/// `focusFollowsMouse`: pointer entry focuses the window under the pointer. Off by default, as on
+/// X11 `live_settings`; only an explicit `true` turns it on.
+pub(super) fn focus_follows_mouse(snapshot: &flamewm_api::settings::SettingsSnapshot) -> bool {
+    flamewm_api::settings::setting_bool(snapshot, "focusFollowsMouse", false)
+}
+
 /// `snapPreviewEnabled`: the snap-zone ring while a move targets a zone. On by default, as on X11
 /// `live_settings`; only an explicit `false` hides it.
 pub(super) fn snap_preview_enabled(snapshot: &flamewm_api::settings::SettingsSnapshot) -> bool {
@@ -246,6 +252,43 @@ mod content_drag_tests {
         assert!(super::show_content_while_dragging(&snapshot(Some(
             SettingValue::Boolean(true)
         ))));
+    }
+}
+
+#[cfg(test)]
+mod focus_follows_mouse_tests {
+    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+    use std::collections::BTreeMap;
+
+    fn snapshot(value: Option<SettingValue>) -> SettingsSnapshot {
+        let mut values = BTreeMap::new();
+        if let Some(value) = value {
+            values.insert("focusFollowsMouse".to_owned(), value);
+        }
+        SettingsSnapshot {
+            revision: 1,
+            values,
+        }
+    }
+
+    #[test]
+    fn off_by_default_and_only_true_turns_it_on() {
+        assert!(!super::focus_follows_mouse(&snapshot(None)));
+        assert!(!super::focus_follows_mouse(&snapshot(Some(
+            SettingValue::Boolean(false)
+        ))));
+        assert!(super::focus_follows_mouse(&snapshot(Some(
+            SettingValue::Boolean(true)
+        ))));
+    }
+
+    #[test]
+    fn a_later_snapshot_flips_the_live_value() {
+        // The mirror re-reads this on every settings generation: off then on must flip, not stick.
+        let off = super::focus_follows_mouse(&snapshot(Some(SettingValue::Boolean(false))));
+        let on = super::focus_follows_mouse(&snapshot(Some(SettingValue::Boolean(true))));
+        let off_again = super::focus_follows_mouse(&snapshot(Some(SettingValue::Boolean(false))));
+        assert!(!off && on && !off_again);
     }
 }
 

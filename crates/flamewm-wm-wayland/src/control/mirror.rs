@@ -396,6 +396,7 @@ impl Service {
         }
         let (edge_snap, edge_px) = edge_snap_settings(&snapshot);
         state.show_content_while_dragging = show_content_while_dragging(&snapshot);
+        state.focus_follows_mouse = focus_follows_mouse(&snapshot);
         state.snap_preview_enabled = snap_preview_enabled(&snapshot);
         state.apply_aids(crate::input::aids::Aids::from_snapshot(&snapshot));
         // The titlebar font re-resolves only when `fontFamily` actually changes, so this stays cheap per sync.
