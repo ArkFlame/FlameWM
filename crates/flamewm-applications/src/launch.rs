@@ -159,20 +159,60 @@ pub(super) fn launch_argv_for_app(
     )
 }
 
+/// Variables for a launched application that needs the KDE platform theme. Dolphin gets the theme
+/// KIO uses when it is opened through KIO, scoped to Dolphin so FlameWM does not start KDE session
+/// services. Every other application gets none.
+pub(super) fn kde_theme_env(
+    program: &str,
+    app_id: Option<&DesktopAppId>,
+) -> &'static [(&'static str, &'static str)] {
+    if is_dolphin_application(program, app_id) {
+        &[
+            ("XDG_CURRENT_DESKTOP", "KDE"),
+            ("KDE_FULL_SESSION", "true"),
+            ("KDE_SESSION_VERSION", "6"),
+            ("QT_QPA_PLATFORMTHEME", "KDE"),
+        ]
+    } else {
+        &[]
+    }
+}
+
 pub(super) fn configure_kde_theme(
     command: &mut Command,
     program: &str,
     app_id: Option<&DesktopAppId>,
 ) {
-    if is_dolphin_application(program, app_id) {
-        // Match the KDE platform theme used when Dolphin is opened through KIO,
-        // scoped to Dolphin so FlameWM does not start KDE session services.
-        command
-            .env("XDG_CURRENT_DESKTOP", "KDE")
-            .env("KDE_FULL_SESSION", "true")
-            .env("KDE_SESSION_VERSION", "6")
-            .env("QT_QPA_PLATFORMTHEME", "KDE");
-    }
+    command.envs(kde_theme_env(program, app_id).iter().copied());
+}
+
+/// A launch the compositor starts itself. It carries what [`launch_argv_for_app`] gives an X11
+/// child: the working directory and the desktop-environment variables. `startup_id` is already
+/// announced to the feedback service; whoever spawns the child cancels it when the spawn fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationSpawn {
+    pub argv: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub env: Vec<(&'static str, &'static str)>,
+    pub startup_id: Option<String>,
+}
+
+/// Announces a launch to the startup-feedback service. Returns the ID the child must carry in
+/// `DESKTOP_STARTUP_ID`, or `None` when feedback is off or the service did not take the message.
+pub(super) fn begin_startup_feedback(
+    name: &str,
+    icon: &str,
+    wm_class: &str,
+    enabled: bool,
+) -> Option<String> {
+    let id = enabled.then(launch_feedback::new_id)?;
+    launch_feedback::broadcast(launch_feedback::MessageKind::New, &id, name, icon, wm_class)
+        .then_some(id)
+}
+
+/// Withdraws a launch announced by [`begin_startup_feedback`] whose child never started.
+pub fn cancel_startup_feedback(id: &str) {
+    let _ = launch_feedback::broadcast(launch_feedback::MessageKind::Remove, id, "", "", "");
 }
 
 pub(super) fn is_dolphin_application(program: &str, app_id: Option<&DesktopAppId>) -> bool {
@@ -204,16 +244,12 @@ pub(super) fn spawn_with_startup(
     wm_class: &str,
     enabled: bool,
 ) -> FlameResult<()> {
-    let id = enabled.then(launch_feedback::new_id);
-    let sent = id.as_deref().is_some_and(|id| {
-        launch_feedback::broadcast(launch_feedback::MessageKind::New, id, name, icon, wm_class)
-    });
+    let startup_id = begin_startup_feedback(name, icon, wm_class, enabled);
     // Never pass a stale launch ID from the parent shell to an unrelated child.
     command.env_remove("DESKTOP_STARTUP_ID");
-    if sent {
-        command.env("DESKTOP_STARTUP_ID", id.as_deref().unwrap_or_default());
+    if let Some(id) = &startup_id {
+        command.env("DESKTOP_STARTUP_ID", id);
     }
-    let startup_id = if sent { id.clone() } else { None };
     // Fallback only when the systemd-run wrapper itself fails to spawn (binary missing); the
     // application is then launched unscoped. A systemd-run that starts and exits non-zero (scope
     // refused) is not retried, so the probe in `set_app_scopes` is what keeps that case rare.
@@ -225,14 +261,8 @@ pub(super) fn spawn_with_startup(
     match spawned {
         Ok(_) => Ok(()),
         Err(error) => {
-            if sent {
-                let _ = launch_feedback::broadcast(
-                    launch_feedback::MessageKind::Remove,
-                    id.as_deref().unwrap_or_default(),
-                    "",
-                    "",
-                    "",
-                );
+            if let Some(id) = &startup_id {
+                cancel_startup_feedback(id);
             }
             Err(error)
         }

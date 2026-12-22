@@ -292,6 +292,32 @@ fn spawned_application_is_reaped_after_exit() {
     }
 }
 
+#[test]
+fn spawn_plan_carries_path_and_kde_environment_for_dolphin_only() {
+    let options = ApplicationLaunchOptions::default();
+    let dolphin = DesktopEntry::from_text(
+        Path::new("/apps/org.kde.dolphin.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Dolphin\nExec=dolphin %U\nPath=/srv/files\n",
+    )
+    .unwrap()
+    .unwrap();
+    let plan = dolphin.spawn_plan(&options).unwrap();
+    assert_eq!(plan.argv, vec!["dolphin"]);
+    assert_eq!(plan.working_dir, Some(PathBuf::from("/srv/files")));
+    assert!(plan.env.contains(&("QT_QPA_PLATFORMTHEME", "KDE")));
+    assert!(plan.env.contains(&("KDE_SESSION_VERSION", "6")));
+
+    let plain = DesktopEntry::from_text(
+        Path::new("/apps/example.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Example\nExec=example\n",
+    )
+    .unwrap()
+    .unwrap();
+    let plan = plain.spawn_plan(&options).unwrap();
+    assert_eq!(plan.working_dir, None);
+    assert!(plan.env.is_empty());
+}
+
 fn app_with_icon(icon: &str) -> DesktopApplication {
     DesktopApplication {
         id: DesktopAppId::new("example.desktop"),

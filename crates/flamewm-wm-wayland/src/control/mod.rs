@@ -118,6 +118,9 @@ pub enum Command {
     MoveToWorkspace(WindowId, usize),
     /// Starts a program through `State::spawn`, so `XWayland` clients get the compositor's `DISPLAY`.
     Spawn(Vec<String>),
+    /// Starts a desktop entry through `State::spawn_application`, with its working directory,
+    /// desktop-environment variables and startup-feedback ID.
+    LaunchApplication(flamewm_applications::ApplicationSpawn),
     /// Places a window at an absolute rect, from a shell geometry request.
     SetGeometry(WindowId, crate::model::Rect),
     /// Rebuilds the live shortcut table from the shell's committed bindings.

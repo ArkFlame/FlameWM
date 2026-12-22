@@ -288,8 +288,9 @@ impl ApplicationPort for WaylandDesktop {
         options: &ApplicationLaunchOptions,
     ) -> FlameResult<()> {
         // Shared catalog with refresh-on-miss: an app installed after WM start still launches.
-        let argv = flamewm_applications::with_application_entry(app, |entry| entry.argv(options))?;
-        self.queue(Command::Spawn(argv))
+        let launch =
+            flamewm_applications::with_application_entry(app, |entry| entry.spawn_plan(options))?;
+        self.queue(Command::LaunchApplication(launch))
     }
 
     fn launch_uri(&mut self, uri: &str) -> FlameResult<()> {

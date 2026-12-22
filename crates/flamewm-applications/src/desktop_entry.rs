@@ -232,6 +232,34 @@ impl DesktopEntry {
             self.working_dir.as_deref(),
         )
     }
+
+    /// The compositor-spawned form of [`Self::launch`]: the argv with this entry's `Path=`,
+    /// desktop-environment variables and startup-feedback ID. The feedback launch is announced
+    /// here, so the spawner must cancel it if the child does not start.
+    pub fn spawn_plan(&self, options: &ApplicationLaunchOptions) -> FlameResult<ApplicationSpawn> {
+        let argv = self.argv(options)?;
+        let Some(program) = argv.first() else {
+            return Err(FlameError::invalid("empty application argv"));
+        };
+        let app = &self.application;
+        let icon = if app.icon_name.is_empty() {
+            &app.startup_wm_class
+        } else {
+            &app.icon_name
+        };
+        let startup_id = begin_startup_feedback(
+            &app.name,
+            icon,
+            &app.startup_wm_class,
+            self.startup_notify != Some(false),
+        );
+        Ok(ApplicationSpawn {
+            env: kde_theme_env(program, Some(&app.id)).to_vec(),
+            working_dir: self.working_dir.clone(),
+            startup_id,
+            argv,
+        })
+    }
 }
 
 /// Deepest directory level the desktop-entry scan descends into below an applications root.

@@ -135,10 +135,44 @@ fn queue_priority_reset(program: &str, pid: u32) {
 /// swept on each spawn.
 const MAX_LIVE_CHILDREN: usize = 512;
 
+/// Withdraws a startup-feedback launch whose child never started; a plain spawn has none.
+fn cancel_feedback(startup_id: Option<&str>) {
+    if let Some(id) = startup_id {
+        flamewm_applications::cancel_startup_feedback(id);
+    }
+}
+
 impl State {
     /// Starts a program. Once `XWayland` runs, children get `DISPLAY` and no `WAYLAND_DISPLAY`,
     /// so toolkits use X11 and reach the compositor through `XWayland`.
     pub fn spawn(&self, program: &str, args: &[&str]) {
+        let mut command = Command::new(program);
+        command.args(args);
+        self.start_child(&mut command, program, None);
+    }
+
+    /// Starts a desktop entry with the settings the X11 launcher applies: its `Path=` working
+    /// directory, its desktop-environment variables and its startup-feedback ID.
+    pub fn spawn_application(&self, launch: &flamewm_applications::ApplicationSpawn) {
+        let Some((program, args)) = launch.argv.split_first() else {
+            return;
+        };
+        let mut command = Command::new(program);
+        command.args(args).envs(launch.env.iter().copied());
+        if let Some(dir) = &launch.working_dir {
+            command.current_dir(dir);
+        }
+        // Never pass a stale launch ID from the compositor's environment to an unrelated child.
+        command.env_remove("DESKTOP_STARTUP_ID");
+        if let Some(id) = &launch.startup_id {
+            command.env("DESKTOP_STARTUP_ID", id);
+        }
+        self.start_child(&mut command, program, launch.startup_id.as_deref());
+    }
+
+    /// Spawns a prepared command with the compositor's display overrides and tracks the child.
+    /// A launch that never starts cancels its startup-feedback ID.
+    fn start_child(&self, command: &mut Command, program: &str, startup_id: Option<&str>) {
         // Sweep children whose pidfd watch failed; they have no wake-up of their own.
         self.reap_children();
         // A loop of control-API launches must not become a process flood: refuse past a generous
@@ -147,11 +181,10 @@ impl State {
             eprintln!(
                 "flamewm-wayland: spawn {program} refused: {MAX_LIVE_CHILDREN} children are live"
             );
+            cancel_feedback(startup_id);
             return;
         }
-        let mut command = Command::new(program);
         command
-            .args(args)
             // A launched app never reads the compositor's own stdin.
             .stdin(std::process::Stdio::null())
             // Only the compositor records a deliberate logout; a launched app must never be able
@@ -182,7 +215,10 @@ impl State {
                 self.watch_exit(&child);
                 self.children.borrow_mut().push(child);
             }
-            Err(error) => eprintln!("flamewm-wayland: spawn {program} failed: {error}"),
+            Err(error) => {
+                eprintln!("flamewm-wayland: spawn {program} failed: {error}");
+                cancel_feedback(startup_id);
+            }
         }
     }
 
