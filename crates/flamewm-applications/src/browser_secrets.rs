@@ -187,6 +187,8 @@ pub(super) fn browser_launch_command(
     // browser. Its desktop ID still identifies the launch as Chromium.
     let chromium_entry =
         app_id.is_some_and(|id| flamewm_session_core::CHROMIUM_DESKTOP_IDS.contains(&id.as_str()));
+    let other_chromium = chromium_entry
+        && app_id.is_some_and(|id| !flamewm_session_core::is_brave_desktop_id(id.as_str()));
     let explicit_desktop =
         flamewm_session_core::explicit_desktop_identity(args.iter().map(String::as_str));
     use flamewm_session_core::BrowserPasswordStore as Store;
@@ -202,7 +204,16 @@ pub(super) fn browser_launch_command(
         return Ok(Command::new(program));
     }
     let explicit = explicit_password_store(args);
-    let version = browser_secret_version(detected_program, args)?;
+    let version = if other_chromium {
+        match explicit {
+            Store::KWallet5 => Some("5"),
+            Store::KWallet6 => Some("6"),
+            Store::Other => None,
+            Store::Unspecified | Store::Ambiguous => Some("unknown"),
+        }
+    } else {
+        browser_secret_version(detected_program, args)?
+    };
     let explicitly_opted_out = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE")
         .is_ok_and(|value| matches!(value.as_str(), "basic" | "none" | "gnome-libsecret"));
     if version.is_none()

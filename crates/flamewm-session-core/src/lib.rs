@@ -437,6 +437,12 @@ pub const CHROMIUM_DESKTOP_IDS: &[&str] = &[
     "opera.desktop",
 ];
 
+/// Only Brave profiles are covered by `FLAMEWM_BRAVE_PASSWORD_STORE`.
+#[must_use]
+pub fn is_brave_desktop_id(id: &str) -> bool {
+    matches!(id, "brave-browser.desktop" | "brave-browser-stable.desktop" | "com.brave.Browser.desktop")
+}
+
 /// Resolve a browser backend only from explicit selection or a KDE session
 /// identity. Installed daemons alone do not establish a profile's key.
 #[must_use]
@@ -468,6 +474,15 @@ pub fn resolve_browser_kwallet_version(
 #[cfg(test)]
 mod browser_provenance_tests {
     use super::*;
+
+    #[test]
+    fn brave_setting_applies_only_to_brave_desktop_ids() {
+        for id in ["brave-browser.desktop", "brave-browser-stable.desktop", "com.brave.Browser.desktop"] {
+            assert!(is_brave_desktop_id(id));
+        }
+        assert!(!is_brave_desktop_id("chromium.desktop"));
+        assert!(!is_brave_desktop_id("google-chrome.desktop"));
+    }
 
     #[test]
     fn browser_wallet_requires_explicit_or_kde_session_provenance() {
