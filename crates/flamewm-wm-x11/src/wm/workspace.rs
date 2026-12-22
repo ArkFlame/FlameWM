@@ -37,9 +37,12 @@ impl<C: Connection> Wm<'_, C> {
         // No remembered focus here (never focused, or its window was cleared): hand input to the
         // most recently used visible window, as `unmanage` and `commit_minimize` do.
         let target_focus = restored.or_else(|| self.next_focus_candidate(x11rb::NONE));
-        if let Some(window) = target_focus {
-            self.focus(window)?;
-        }
+        // A failed focus step (e.g. a window whose DestroyNotify is still queued returns
+        // BadWindow) must not skip the publish below: hold its result and report it last.
+        let focus = match target_focus {
+            Some(window) => self.focus(window),
+            None => Ok(()),
+        };
         if workspace_switch_touches_windows(visibility_changed, self.active != previous_active) {
             self.mark_windows();
         }
@@ -50,7 +53,8 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_active()?;
             workspace_counters().shell_publish.increment();
         }
-        visibility.map(|_| ())
+        visibility.map(|_| ())?;
+        focus
     }
 
     /// Move the already-grabbed window into an adjacent workspace without

@@ -92,6 +92,20 @@ fn grab_reaches_dismissed_counter_static_shape() {
 }
 
 #[test]
+fn workspace_switch_publishes_before_reporting_a_focus_error() {
+    // A focus failure during a switch must not early-return past the publish tail:
+    // the focus result is held and returned only after the desktop state is published.
+    let src = WM_SOURCE;
+    assert!(src.contains("let focus = match target_focus {"));
+    assert!(src.contains(
+        "self.publish_active()?;\n        }\n        visibility.map(|_| ())?;\n        focus\n"
+    ));
+    assert!(!src.contains(
+        "            self.focus(window)?;\n        }\n        if workspace_switch_touches_windows"
+    ));
+}
+
+#[test]
 fn workspace_left_right_stay_inside_the_current_row() {
     // Four workspaces read 1 2 / 3 4: the row edge is a no-op, never a row jump.
     assert_eq!(
