@@ -446,15 +446,15 @@ impl LaunchFeedback {
             runtime.show(surface)?;
             self.visible = true;
         }
-        // The badge follows its own pointer deadline even when the dock has
-        // no live backdrop. Unchanged scene frames skip the upload.
-        {
-            // Blend translucent icon edges over the window actually beneath the badge.
-            // The desktop layer is the fallback when redirected frames are unavailable.
+        // Blend translucent icon edges over the window actually beneath the badge. The live
+        // composition is a server round trip, so it follows the pointer poll (windows beneath can
+        // move while the pointer stays still) and the badge's own changes, never every shell tick.
+        // The desktop layer is the fallback when redirected frames are unavailable.
+        if should_poll || icon_ready || !was_visible {
             let rect = (x, y, side, side);
             match runtime.live_backdrop(surface, rect, 0).ok().flatten() {
                 Some(flamewm_ui_x11::backdrop::LiveSurfaceFrame::Pixels(words)) => {
-                    runtime.set_surface_backdrop(surface, Some((&words, side, side)))?;
+                    runtime.set_surface_backdrop(surface, Some((words.as_slice(), side, side)))?;
                 }
                 Some(flamewm_ui_x11::backdrop::LiveSurfaceFrame::Unchanged) => {}
                 None => {
@@ -465,9 +465,9 @@ impl LaunchFeedback {
                     )?;
                 }
             }
-            if moved || icon_ready || !was_visible {
-                runtime.redraw(surface)?;
-            }
+        }
+        if moved || icon_ready || !was_visible {
+            runtime.redraw(surface)?;
         }
         // One wakeup covers everything still in flight: the launch expiry and the pointer
         // poll. A skipped query keeps the original deadline, so unrelated ticks never
@@ -628,8 +628,7 @@ fn downscale_rgba8_box(
             let x1 = x_end.div_ceil(dw as u64) as usize;
             let (mut sum_r, mut sum_g, mut sum_b, mut sum_a) = (0u128, 0u128, 0u128, 0u128);
             for y in y0..y1 {
-                let wy = y_end.min((y + 1) as u64 * dh as u64)
-                    - y_start.max(y as u64 * dh as u64);
+                let wy = y_end.min((y + 1) as u64 * dh as u64) - y_start.max(y as u64 * dh as u64);
                 for x in x0..x1 {
                     let wx = x_end.min((x + 1) as u64 * dw as u64)
                         - x_start.max(x as u64 * dw as u64);
@@ -1013,10 +1012,7 @@ mod downscale_tests {
         let row = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
         let src = row.repeat(3);
         let out = downscale_rgba8_box(&src, 3, 3, 2, 2).expect("downscale");
-        assert_eq!(
-            out,
-            [170, 85, 0, 255, 0, 85, 170, 255].repeat(2)
-        );
+        assert_eq!(out, [170, 85, 0, 255, 0, 85, 170, 255].repeat(2));
     }
 
     #[test]
