@@ -74,6 +74,7 @@ pub fn apply_surface_glass(
     root: &str,
 ) -> Result<(), String> {
     let (fill, blur) = surface_glass(snapshot);
+    document.surface_root(root)?;
     document.background(root, fill)?;
     document.node_backdrop(root, Some(blur))
 }

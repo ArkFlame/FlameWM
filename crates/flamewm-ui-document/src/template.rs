@@ -249,6 +249,10 @@ pub trait UiDocumentAccess {
     }
     fn background(&mut self, id: &str, color: UiColor) -> Result<(), String>;
     fn border(&mut self, id: &str, color: UiColor) -> Result<(), String>;
+    /// Select the visible surface node used for native window shaping.
+    fn surface_root(&mut self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Corner radius in px for a surface root. Documents without shape support ignore it.
     fn corner_radius(&mut self, _id: &str, _radius_px: f32) -> Result<(), String> {
         Ok(())
@@ -577,6 +581,10 @@ macro_rules! document_access_methods {
 
         fn corner_radius(&mut self, id: &str, radius_px: f32) -> Result<(), String> {
             self.document.set_border_radius(id, radius_px)
+        }
+
+        fn surface_root(&mut self, id: &str) -> Result<(), String> {
+            self.document.set_surface_root(id)
         }
 
         fn surface_padding(&mut self, id: &str, padding_px: Option<f32>) -> Result<(), String> {

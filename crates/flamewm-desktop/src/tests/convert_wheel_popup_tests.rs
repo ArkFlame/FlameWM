@@ -103,6 +103,37 @@ fn switching_to_another_popup_menu_hides_the_wheel_root() {
 }
 
 #[test]
+fn native_popup_shape_follows_each_visible_menu_when_switching_to_and_from_wheel() {
+    let doc = flamewm_ui_x11::decode_document(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/flamewm-desktop-menu.rwr"
+    )))
+    .expect("decode compiled menu popup");
+    let (mut runtime, ..) = doc.into_parts();
+    for root in [
+        "desktop-menu",
+        "desktop-entry-menu",
+        "desktop-convert-wheel",
+        "widget-menu",
+        "sticky-menu",
+        "desktop-menu",
+    ] {
+        {
+            let mut view = flamewm_ui_x11::UiDocumentView::from_runtime(&mut runtime, None);
+            hide_other_popup_roots(&mut view, root).expect("select popup surface");
+            view.visible(root, true).expect("show selected menu");
+            if root == "desktop-convert-wheel" {
+                view.corner_radius(root, 164.0).expect("round wheel");
+            }
+        }
+        assert_eq!(
+            runtime.surface_root_index(),
+            runtime.node_by_id(root).unwrap()
+        );
+    }
+}
+
+#[test]
 fn outside_press_dismisses_the_wheel_and_inside_press_keeps_it() {
     let rect = wheel_rect(Point::new(300, 200));
     let mut rects = vec![rect];
