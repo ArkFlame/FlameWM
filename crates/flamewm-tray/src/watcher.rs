@@ -2,6 +2,7 @@
 //! `flamewm-dbus-reactor` pump. Owns no thread and no timer: all work happens in `on_ready`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use flamewm_api::FlameResult;
@@ -44,6 +45,9 @@ const MAX_THEME_PATH_BYTES: usize = 4096;
 /// Directory levels and entries examined when looking for an `IconName` under `IconThemePath`.
 const MAX_THEME_SCAN_DEPTH: usize = 4;
 const MAX_THEME_SCAN_ENTRIES: usize = 2048;
+/// Largest icon file taken from `IconThemePath`, in bytes. The shell decodes the file on its
+/// thread, so a tray glyph larger than this is left to the standard theme.
+const MAX_THEME_ICON_BYTES: u64 = 1024 * 1024;
 
 /// `org.kde.StatusNotifierItem` methods the tray forwards on user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1102,13 +1106,17 @@ fn pixmaps_from_wire(entry: &mut Iter<'_>) -> Option<Vec<IconPixmap>> {
 /// private icon directory is meant to be read: `<name>.svg` or `<name>.png` at the top, then the
 /// first such file in a bounded walk of the subdirectories. `None` leaves the name to the theme.
 fn themed_icon_file(root: &str, name: &str) -> Option<String> {
-    if name.is_empty() || !usable_theme_root(root) {
+    // A name with a separator (an absolute `IconName`, say) cannot be a file inside the theme
+    // directory; walking the whole budget for it would only miss.
+    if name.is_empty() || name.contains('/') || !usable_theme_root(root) {
         return None;
     }
     let mut budget = MAX_THEME_SCAN_ENTRIES;
-    find_named_icon(Path::new(root), name, MAX_THEME_SCAN_DEPTH, &mut budget)?
-        .to_str()
-        .map(str::to_owned)
+    let path = find_named_icon(Path::new(root), name, MAX_THEME_SCAN_DEPTH, &mut budget)?;
+    if std::fs::metadata(&path).ok()?.len() > MAX_THEME_ICON_BYTES {
+        return None;
+    }
+    path.to_str().map(str::to_owned)
 }
 
 /// An absolute, plain directory path: no `..`, no `.`, no NUL, and bounded in length. An item
@@ -1150,10 +1158,9 @@ fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> 
                 subdirs.push(path);
             }
         } else if kind.is_file()
-            && path.file_stem().is_some_and(|stem| stem == name)
             && path
-                .extension()
-                .is_some_and(|extension| extension == "svg" || extension == "png")
+                .file_name()
+                .is_some_and(|file| file_is_named_icon(file, name))
         {
             return Some(path);
         }
@@ -1161,6 +1168,21 @@ fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> 
     subdirs
         .into_iter()
         .find_map(|subdir| find_named_icon(&subdir, name, depth - 1, budget))
+}
+
+/// True when `file_name` is `<name>.svg` or `<name>.png`, or is `<name>` itself when the name
+/// already ends in one of those extensions: `IconName=app.png` names the file `app.png`.
+fn file_is_named_icon(file_name: &OsStr, name: &str) -> bool {
+    let Some(file_name) = file_name.to_str() else {
+        return false;
+    };
+    let Some(stem) = file_name
+        .strip_suffix(".svg")
+        .or_else(|| file_name.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    stem == name || file_name == name
 }
 
 fn watcher_property(registry: &Registry, name: &str) -> Option<MessageItem> {
@@ -1574,5 +1596,151 @@ mod tests {
             None
         );
         assert_eq!(themed_icon_file("/usr/share", ""), None);
+    }
+
+    /// A directory under the system temp dir, unique to one test and removed on drop. No new
+    /// dependency: the same `temp_dir` pattern the shell's icon tests use.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("flamewm-tray-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+
+        fn touch(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("subdir");
+            std::fs::write(&path, b"icon").expect("icon file");
+            path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn resolved(root: &Path, name: &str) -> Option<PathBuf> {
+        themed_icon_file(root.to_str().expect("utf-8 root"), name).map(PathBuf::from)
+    }
+
+    #[test]
+    fn icon_name_resolves_to_a_file_in_a_real_theme_directory() {
+        let scratch = ScratchDir::new("resolve");
+        let top = scratch.touch("app-status.svg");
+        let nested = scratch.touch("hicolor/48x48/apps/deep.png");
+        let root = scratch.0.clone();
+        assert_eq!(resolved(&root, "app-status"), Some(top));
+        assert_eq!(resolved(&root, "deep"), Some(nested));
+        assert_eq!(resolved(&root, "missing"), None);
+        // Only `.svg` and `.png` count; another extension is never picked up.
+        scratch.touch("other.xpm");
+        assert_eq!(resolved(&root, "other"), None);
+    }
+
+    #[test]
+    fn dotted_icon_name_matches_the_file_it_spells_out() {
+        let scratch = ScratchDir::new("dotted");
+        let named = scratch.touch("app.png");
+        let reverse_domain = scratch.touch("org.example.Tray.svg");
+        let root = scratch.0.clone();
+        // `IconName=app.png` names `app.png`, not `app.png.png`.
+        assert_eq!(resolved(&root, "app.png"), Some(named));
+        // A reverse-domain name matches `<name>.svg` through the file stem, as before.
+        assert_eq!(resolved(&root, "org.example.Tray"), Some(reverse_domain));
+        // The extension in the name must match the file's extension.
+        assert_eq!(resolved(&root, "app.svg"), None);
+    }
+
+    #[test]
+    fn theme_scan_stops_at_the_depth_bound() {
+        let scratch = ScratchDir::new("depth");
+        // Four directory levels below the root are searched; a fifth is not.
+        let within = scratch.touch("a/b/c/d/within.png");
+        scratch.touch("a/b/c/d/e/beyond.png");
+        let root = scratch.0.clone();
+        assert_eq!(resolved(&root, "within"), Some(within));
+        assert_eq!(resolved(&root, "beyond"), None);
+    }
+
+    #[test]
+    fn theme_scan_skips_symlinks_and_oversized_files() {
+        let scratch = ScratchDir::new("hostile");
+        let outside = scratch.touch("outside/secret.png");
+        let root = scratch.0.join("icons");
+        std::fs::create_dir_all(&root).expect("icons dir");
+        std::os::unix::fs::symlink(outside, root.join("linked.png")).expect("symlink");
+        assert_eq!(resolved(&root, "linked"), None);
+
+        let huge = root.join("huge.png");
+        std::fs::File::create(huge)
+            .and_then(|file| file.set_len(MAX_THEME_ICON_BYTES + 1))
+            .expect("sparse file");
+        assert_eq!(resolved(&root, "huge"), None);
+    }
+
+    #[test]
+    fn icon_name_with_a_separator_is_never_a_theme_file() {
+        let scratch = ScratchDir::new("separator");
+        scratch.touch("app.png");
+        let root = scratch.0.clone();
+        assert_eq!(resolved(&root, "/usr/share/app.png"), None);
+        assert_eq!(resolved(&root, "../app"), None);
+    }
+
+    /// Marshals a `GetAll` reply carrying `entries` and reads it back, so the parse under test
+    /// is the wire decoder the watcher uses on a live reply.
+    fn get_all_reply(entries: Vec<(MessageItem, MessageItem)>) -> Message {
+        let mut call = Message::new_method_call(
+            "org.example.Item",
+            "/StatusNotifierItem",
+            PROPERTIES_INTERFACE,
+            "GetAll",
+        )
+        .expect("call");
+        call.set_serial(1);
+        let mut reply = call.method_return();
+        reply.set_serial(2);
+        reply.append_items(&[MessageItem::new_dict(entries).expect("dict")]);
+        let mut bytes = Vec::new();
+        reply
+            .marshal(|chunk| -> Result<(), ()> {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })
+            .expect("marshal");
+        Message::demarshal(&bytes).expect("demarshal")
+    }
+
+    fn variant_str(value: &str) -> MessageItem {
+        MessageItem::Variant(Box::new(MessageItem::Str(value.into())))
+    }
+
+    #[test]
+    fn icon_theme_path_is_parsed_on_icon_refreshes_only() {
+        let reply = get_all_reply(vec![
+            (MessageItem::Str("IconName".into()), variant_str("app")),
+            (
+                MessageItem::Str("IconThemePath".into()),
+                variant_str("/opt/app/icons"),
+            ),
+            (MessageItem::Str("Title".into()), variant_str("Not an icon")),
+        ]);
+        let icon = props_from_reply(&reply, Refresh::ICON).expect("a{sv} reply");
+        assert_eq!(
+            icon.get("IconThemePath"),
+            Some(&PropValue::Str("/opt/app/icons".into()))
+        );
+        assert_eq!(icon.get("IconName"), Some(&PropValue::Str("app".into())));
+        assert!(!icon.contains_key("Title"));
+
+        let title = props_from_reply(&reply, Refresh::TITLE).expect("a{sv} reply");
+        assert!(!title.contains_key("IconThemePath"));
+        assert!(title.contains_key("Title"));
     }
 }
