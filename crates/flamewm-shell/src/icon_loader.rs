@@ -564,22 +564,31 @@ impl IconLoader {
         self.submit(req);
     }
 
+    /// Holds a request that could not be sent now. Its key stays pending so duplicate requests
+    /// coalesce; a full hold list releases the key instead.
+    fn park(&mut self, req: IconRequest) {
+        if self.retry.len() < RETRY_CAP {
+            self.retry.push(req);
+        } else {
+            self.pending
+                .remove(req.target, &req.name, req.width, req.height);
+        }
+    }
+
     fn submit(&mut self, req: IconRequest) {
+        // A theme change still waiting for queue room must reach the worker first. Sent now, this
+        // request would resolve under the old theme while carrying the new generation, and the
+        // wrong raster would be kept as current.
+        self.flush_theme();
+        if self.theme_outbox.is_some() {
+            self.park(req);
+            return;
+        }
         match self.req_tx.try_send(WorkerMsg::Icon(req)) {
             Ok(()) => self.replies_outstanding += 1,
             Err(TrySendError::Full(WorkerMsg::Icon(returned))) => {
                 self.queue_full_drops = self.queue_full_drops.saturating_add(1);
-                if self.retry.len() < RETRY_CAP {
-                    // Key stays pending so duplicate requests coalesce.
-                    self.retry.push(returned);
-                } else {
-                    self.pending.remove(
-                        returned.target,
-                        &returned.name,
-                        returned.width,
-                        returned.height,
-                    );
-                }
+                self.park(returned);
             }
             Err(TrySendError::Disconnected(WorkerMsg::Icon(returned))) => {
                 // Worker is gone: clear the key so it is never stranded.
@@ -599,6 +608,10 @@ impl IconLoader {
     /// and their keys released.
     fn flush_retries(&mut self) {
         self.flush_theme();
+        // Requests held behind a theme change that is still unsent wait for it.
+        if self.theme_outbox.is_some() {
+            return;
+        }
         for req in std::mem::take(&mut self.retry) {
             if req.generation != self.generation {
                 self.pending
@@ -1242,5 +1255,27 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].generation, new_generation);
         assert_eq!(loader.stale_drops, 1);
+    }
+
+    #[test]
+    fn request_waits_behind_a_theme_change_that_had_no_queue_room() {
+        let (tx, rx) = sync_channel::<WorkerMsg>(1);
+        let (_res_tx, res_rx) = sync_channel::<IconResult>(4);
+        let mut loader = loader_with_channels(tx.clone(), res_rx);
+        loader.theme = "ThemeA".to_owned();
+        tx.try_send(WorkerMsg::Theme("filler".to_owned()))
+            .expect("fill queue");
+        assert!(loader.set_theme("ThemeB"));
+        assert_eq!(loader.theme_outbox.as_deref(), Some("ThemeB"));
+
+        assert!(matches!(rx.try_recv(), Ok(WorkerMsg::Theme(name)) if name == "filler"));
+        loader.request(IconTarget::StartSlot(0), "new", 20, 20);
+        // The theme change goes first; the icon waits for room behind it instead of overtaking.
+        assert!(matches!(rx.try_recv(), Ok(WorkerMsg::Theme(name)) if name == "ThemeB"));
+        assert!(rx.try_recv().is_err(), "icon must not overtake the theme");
+        assert_eq!(loader.retry.len(), 1);
+
+        loader.drain_ready();
+        assert!(matches!(rx.try_recv(), Ok(WorkerMsg::Icon(req)) if req.name == "new"));
     }
 }
