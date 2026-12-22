@@ -573,10 +573,9 @@ impl ShellLoop {
                         .map_err(UiBackendError::Renderer)?;
                     self.context_menu = None;
                     let start_reopened = if let Some(output) = start_output {
-                        // Restoring after a context menu is a real Start open, so it
-                        // re-applies the configured view; only a rail category selection
-                        // keeps the category view.
-                        self.reset_start_view();
+                        // Start never closed while its context menu was up, so restoring it
+                        // keeps the view the user had, including a rail category selection.
+                        // Only a real open re-applies the configured view.
                         match self.open_start_surface(runtime, &output, Instant::now()) {
                             Ok(opened) => opened,
                             Err(error) => {
