@@ -13,7 +13,7 @@ use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::settings::SettingValue;
 use flamewm_settings_core::{ControlTransport, SettingsJob, run_settings_job};
 
-use crate::control::{SettingsScope, SettingsWorker, SettingsWorkerEvent};
+use crate::control::{SettingsReply, SettingsScope, SettingsWorker, SettingsWorkerEvent};
 use crate::display_layout::{self, Arrangement};
 use crate::fixture_transport::FIXTURE_ENV;
 use crate::{SettingsApplication, control_error};
@@ -30,7 +30,9 @@ pub(crate) enum JobFollow {
     Arrangement(Arrangement),
     Rotation(OutputId, Rotation),
     /// A keep landed. It takes the pending arrangement and rotation, and when a transaction was
-    /// pending it saves the kept layout from the snapshot the keep's reply refreshed.
+    /// pending it saves the kept layout from the snapshot the keep's reply refreshed. `persist` is
+    /// the decision taken before the job ran on this thread; a worker reply takes it again when it
+    /// lands, because a keep queued before the begin's reply still has to save.
     KeepDisplay { persist: bool },
     /// A managed media value moved from `previous` to `managed`. The old copy is released once
     /// no other setting names it.
@@ -117,20 +119,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             };
             match event {
                 Ok(SettingsWorkerEvent::Done(reply)) => {
-                    let follow = self.take_job_follow(reply.seq);
-                    self.queued_settings
-                        .retain(|(queued_seq, _, _)| *queued_seq != reply.seq);
-                    self.client.adopt_state(reply.state);
-                    changed |= match &follow {
-                        JobFollow::PanelsRead(before) => crate::runtime::panels_refresh_changed(
-                            SettingsScope::Panels,
-                            before.as_ref(),
-                            self.client.panels(),
-                        ),
-                        _ => true,
-                    };
-                    let result = reply.result.map_err(control_error);
-                    if let Err(error) = self.finish_job(follow, result) {
+                    let (job_changed, error) = self.adopt_finished_job(reply);
+                    changed |= job_changed;
+                    if let Some(error) = error {
                         errors.push(error);
                     }
                 }
@@ -155,6 +146,33 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
         }
         (changed, errors)
+    }
+
+    /// Adopts one finished job: its follow-up is taken, the reply's state is adopted, and the
+    /// follow-up completes. Returns whether the document needs a settle, and the error to show.
+    fn adopt_finished_job(&mut self, reply: SettingsReply) -> (bool, Option<String>) {
+        let mut follow = self.take_job_follow(reply.seq);
+        // The keep's own reply clears the pending transaction, so whether one was pending is read
+        // from the state that reply replaces. A keep clicked before the begin's or rotation's reply
+        // landed found no transaction at queue time, and still saves the layout it kept.
+        if let JobFollow::KeepDisplay { persist } = &mut follow {
+            *persist = self.client.ui().pending_display_transaction.is_some();
+        }
+        self.queued_settings
+            .retain(|(queued_seq, _, _)| *queued_seq != reply.seq);
+        self.client.adopt_state(reply.state);
+        let changed = match &follow {
+            JobFollow::PanelsRead(before) => crate::runtime::panels_refresh_changed(
+                SettingsScope::Panels,
+                before.as_ref(),
+                self.client.panels(),
+            ),
+            _ => true,
+        };
+        let error = self
+            .finish_job(follow, reply.result.map_err(control_error))
+            .err();
+        (changed, error)
     }
 
     /// Takes the follow-up of the job `seq`. Replies arrive in queue order, so it is the oldest.
@@ -282,5 +300,81 @@ fn queued_settings(job: &SettingsJob) -> Vec<(String, SettingValue)> {
             SettingValue::Integer(i64::from(*height)),
         )],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod keep_display_tests {
+    use flamewm_api::display::{DisplaySnapshot, PendingModeChange};
+    use flamewm_api::{ModeId, OutputId, TransactionId};
+    use flamewm_control_core::ControlResponse;
+    use flamewm_settings_core::{SettingsClient, SettingsState};
+
+    use super::*;
+    use crate::control::SettingsReply;
+    use crate::test_transport::ScriptedTransport;
+
+    /// The display state a reply carries back, with `pending` the transaction it leaves open.
+    fn display_state(pending: Option<TransactionId>) -> SettingsState {
+        let mut transport = ScriptedTransport::default();
+        let snapshot = DisplaySnapshot {
+            generation: 1,
+            outputs: Vec::new(),
+            pending: pending.map(|transaction| PendingModeChange {
+                transaction,
+                output: OutputId::new("DP-0"),
+                mode: ModeId(1),
+                deadline_ms: 0,
+            }),
+        };
+        transport
+            .responses
+            .push_back(Ok(ControlResponse::Displays(snapshot)));
+        let mut client = SettingsClient::new(transport);
+        client.refresh_displays().expect("scripted display snapshot");
+        client.state()
+    }
+
+    #[test]
+    fn a_keep_queued_before_the_begin_reply_still_saves_the_layout() {
+        let mut app = SettingsApplication::new(ScriptedTransport::default());
+        // The begin's reply lands first and leaves its transaction pending.
+        app.pending_jobs.push_back(PendingJob {
+            seq: 1,
+            follow: JobFollow::None,
+        });
+        let (_, error) = app.adopt_finished_job(SettingsReply {
+            seq: 1,
+            result: Ok(()),
+            state: display_state(Some(TransactionId(7))),
+        });
+        assert!(error.is_none());
+        // The keep was queued before that reply, so the mirror showed no transaction then.
+        app.pending_jobs.push_back(PendingJob {
+            seq: 2,
+            follow: JobFollow::KeepDisplay { persist: false },
+        });
+        let (_, error) = app.adopt_finished_job(SettingsReply {
+            seq: 2,
+            result: Ok(()),
+            state: display_state(None),
+        });
+        // It saves anyway: the snapshot holds no output to save, which is how the attempt shows.
+        assert!(error.is_some_and(|error| error.starts_with("monitor layout kept, not saved")));
+    }
+
+    #[test]
+    fn a_keep_without_a_pending_transaction_saves_nothing() {
+        let mut app = SettingsApplication::new(ScriptedTransport::default());
+        app.pending_jobs.push_back(PendingJob {
+            seq: 1,
+            follow: JobFollow::KeepDisplay { persist: true },
+        });
+        let (_, error) = app.adopt_finished_job(SettingsReply {
+            seq: 1,
+            result: Ok(()),
+            state: display_state(None),
+        });
+        assert!(error.is_none());
     }
 }

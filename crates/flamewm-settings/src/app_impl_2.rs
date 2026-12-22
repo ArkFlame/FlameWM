@@ -1125,9 +1125,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
-    /// The settings snapshot revision, the input every keyed settings-only section is keyed on.
+    /// The settings projection key: the snapshot revision, folded with the writes still queued on
+    /// the worker. It is the input every keyed settings-only section is keyed on.
     pub(crate) fn settings_revision(&self) -> Option<u64> {
-        self.client.settings().map(|snapshot| snapshot.revision)
+        Some(settings_projection_key(self.client.settings()?.revision, &self.queued_settings))
     }
 
     pub(crate) fn sync_nav_selection_position(
@@ -1457,14 +1458,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.sync_appearance(document)?;
         // Settings is its own document: it projects the appearance's text and overlay tokens here,
         // the same owner the desktop, Explorer and Task Manager use. Those tokens depend only on
-        // the settings revision, so an unchanged snapshot (input, page switch, cursor drag) keeps
-        // the variables already in the document instead of rewriting them on every settle.
+        // the settings projection key, so an unchanged snapshot (input, page switch, cursor drag)
+        // keeps the variables already in the document instead of rewriting them on every settle.
+        let token_key = self.settings_revision();
         if let Some(snapshot) = self.client.settings()
-            && self.token_revision.get() != Some(snapshot.revision)
+            && self.token_revision.get() != token_key
         {
             flamewm_ui_x11::project_appearance_tokens(document, snapshot)?;
             flamewm_ui_x11::project_nav_row_tokens(document, snapshot)?;
-            self.token_revision.set(Some(snapshot.revision));
+            self.token_revision.set(token_key);
         }
         self.keyed_section(
             "option:decoration",
@@ -1570,6 +1572,58 @@ fn queued_percent(pending: &[(String, SettingValue)], key: &str) -> Option<u8> {
 fn stepped_percent(current: u8, direction: i8, maximum: u8) -> u8 {
     let next = i16::from(current) + i16::from(direction) * 5;
     next.clamp(0, i16::from(maximum)) as u8
+}
+
+/// The projection key for the settings snapshot: its revision, folded with the writes still queued
+/// on the worker. A queued write shows its optimistic value before the snapshot holds it, and its
+/// reply replaces that value with the authoritative one, so the key moves at both ends even when
+/// the adopted revision does not.
+fn settings_projection_key(revision: u64, queued: &[(u64, String, SettingValue)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    revision.hash(&mut hasher);
+    queued.len().hash(&mut hasher);
+    for (seq, key, _) in queued {
+        seq.hash(&mut hasher);
+        key.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod settings_projection_tests {
+    use super::settings_projection_key;
+    use flamewm_api::settings::SettingValue;
+
+    fn queued(seq: u64, key: &str) -> (u64, String, SettingValue) {
+        (seq, key.to_owned(), SettingValue::Integer(1))
+    }
+
+    #[test]
+    fn a_queued_write_moves_the_projection_key_away_and_back() {
+        let idle = settings_projection_key(7, &[]);
+        let queued_accent = settings_projection_key(7, &[queued(1, "accent")]);
+        assert_ne!(idle, queued_accent);
+        // The reply clears the queued write: the key returns to the idle one even when the adopted
+        // revision did not move, so the authoritative value is projected again.
+        assert_eq!(settings_projection_key(7, &[]), idle);
+    }
+
+    #[test]
+    fn each_queued_job_is_its_own_projection_key() {
+        let first = settings_projection_key(7, &[queued(1, "accent")]);
+        let second = settings_projection_key(7, &[queued(2, "accent")]);
+        let two_queued = settings_projection_key(7, &[queued(1, "accent"), queued(2, "accent")]);
+        assert_ne!(first, second);
+        // The first reply drops one write while the second stays optimistic: the key still moves.
+        assert_ne!(second, two_queued);
+    }
+
+    #[test]
+    fn an_adopted_revision_is_its_own_projection_key() {
+        assert_ne!(settings_projection_key(7, &[]), settings_projection_key(8, &[]));
+    }
 }
 
 #[cfg(test)]

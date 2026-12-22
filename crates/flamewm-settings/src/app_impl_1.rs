@@ -2197,8 +2197,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::DisplayPrimary => self.set_primary_display()?,
             SettingsAction::DisplayRotation(rotation) => self.set_display_rotation(rotation)?,
             SettingsAction::DisplayKeep => {
-                // The keep's reply refreshes the snapshot the layout is saved from, and takes the
-                // pending arrangement and rotation only once the keep has landed.
+                // Whether the kept layout is saved is decided when the keep runs. Without a worker
+                // that is now; a worker decides again when the reply lands, because a keep clicked
+                // before the begin's or rotation's reply finds no transaction pending here yet.
                 let persist = self.client.ui().pending_display_transaction.is_some();
                 self.submit_job(
                     SettingsJob::KeepDisplayMode {
