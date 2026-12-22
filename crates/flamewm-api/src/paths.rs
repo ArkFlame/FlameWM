@@ -162,6 +162,41 @@ fn search_dirs(value: Option<OsString>, default: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where the session settings file lives, and the rule that chose it, from a variable lookup.
+///
+/// Precedence: `FLAMEWM_SETTINGS_PATH`, then `FLAMEWM_CONFIG_DIR/settings.toml`, then
+/// `flamewm/settings.toml` under the XDG config home. With no usable config home the path is
+/// empty: it reads as missing and is never written, instead of guessing `/root/.config`.
+/// Both window managers call this, so the rule has one owner.
+#[must_use]
+pub fn settings_path_from_lookup(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> (PathBuf, &'static str) {
+    let set = |key: &str| lookup(key).filter(|value| !value.is_empty());
+    if let Some(path) = set("FLAMEWM_SETTINGS_PATH") {
+        return (PathBuf::from(path), "FLAMEWM_SETTINGS_PATH");
+    }
+    if let Some(dir) = set("FLAMEWM_CONFIG_DIR") {
+        return (
+            PathBuf::from(dir).join("settings.toml"),
+            "FLAMEWM_CONFIG_DIR",
+        );
+    }
+    match XdgDirs::from_lookup(&lookup).config_dir() {
+        Some(config_home) => (
+            config_home.join("flamewm").join("settings.toml"),
+            "xdg-default",
+        ),
+        None => (PathBuf::new(), "no-home"),
+    }
+}
+
+/// [`settings_path_from_lookup`] over the current process environment.
+#[must_use]
+pub fn settings_path() -> (PathBuf, &'static str) {
+    settings_path_from_lookup(|key| env::var_os(key))
+}
+
 /// `usr/share/flamewm` for an executable installed as `usr/bin/<name>`.
 #[must_use]
 pub fn installed_data_root(executable: &Path) -> Option<PathBuf> {
@@ -304,6 +339,72 @@ mod tests {
                 PathBuf::from("/usr/share")
             ]
         );
+    }
+
+    fn settings_from(pairs: &[(&str, &str)]) -> (PathBuf, &'static str) {
+        settings_path_from_lookup(|key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(*value))
+        })
+    }
+
+    #[test]
+    fn settings_path_precedence_is_explicit_file_then_dir_then_xdg() {
+        let all = [
+            ("FLAMEWM_SETTINGS_PATH", "/s.toml"),
+            ("FLAMEWM_CONFIG_DIR", "/c"),
+            ("XDG_CONFIG_HOME", "/cfg"),
+            ("HOME", "/home/u"),
+        ];
+        assert_eq!(
+            settings_from(&all),
+            (PathBuf::from("/s.toml"), "FLAMEWM_SETTINGS_PATH")
+        );
+        assert_eq!(
+            settings_from(&all[1..]),
+            (PathBuf::from("/c/settings.toml"), "FLAMEWM_CONFIG_DIR")
+        );
+        assert_eq!(
+            settings_from(&all[2..]),
+            (
+                PathBuf::from("/cfg/flamewm/settings.toml"),
+                "xdg-default"
+            )
+        );
+    }
+
+    #[test]
+    fn settings_path_ignores_empty_overrides_and_resolves_xdg_or_home() {
+        assert_eq!(
+            settings_from(&[("FLAMEWM_SETTINGS_PATH", ""), ("FLAMEWM_CONFIG_DIR", "")]),
+            (PathBuf::new(), "no-home")
+        );
+        assert_eq!(
+            settings_from(&[("FLAMEWM_CONFIG_DIR", ""), ("HOME", "/home/u")]),
+            (
+                PathBuf::from("/home/u/.config/flamewm/settings.toml"),
+                "xdg-default"
+            )
+        );
+        // A relative XDG_CONFIG_HOME is not honoured, so the HOME fallback applies.
+        assert_eq!(
+            settings_from(&[("XDG_CONFIG_HOME", "rel/cfg"), ("HOME", "/home/u")]),
+            (
+                PathBuf::from("/home/u/.config/flamewm/settings.toml"),
+                "xdg-default"
+            )
+        );
+    }
+
+    #[test]
+    fn settings_path_without_any_config_home_is_empty_not_root_config() {
+        assert_eq!(
+            settings_from(&[("HOME", "relative/home")]),
+            (PathBuf::new(), "no-home")
+        );
+        assert_eq!(settings_from(&[]), (PathBuf::new(), "no-home"));
     }
 
     #[test]

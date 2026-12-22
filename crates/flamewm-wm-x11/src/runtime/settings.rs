@@ -38,16 +38,6 @@ fn load_persisted_settings() -> Option<flamewm_platform::settings::ProductSettin
     Some(loaded.settings.effective())
 }
 
-/// Pure: the settings file under a resolved config root. `None` (no usable `HOME` and no absolute
-/// `XDG_CONFIG_HOME`) yields an empty path, which reads as missing and is never written, instead of
-/// guessing `/root/.config` for an arbitrary user.
-pub(crate) fn settings_file_under(config_home: Option<PathBuf>) -> (PathBuf, &'static str) {
-    match config_home {
-        Some(home) => (home.join("flamewm").join("settings.toml"), "xdg-default"),
-        None => (PathBuf::new(), "no-home"),
-    }
-}
-
 /// Single settings sync point: applies the WM-owned snapshot effects, then
 /// notifies the optional observer with the same snapshot.
 pub(super) fn publish_settings_snapshot(
@@ -99,41 +89,8 @@ pub(super) fn sync_snap_preview_opacity(snapshot: &SettingsSnapshot) {
 /// snapshots, emit one snapshot signal per changed domain plus legacy
 /// revision-only compat. MANAGE/MINIMIZE/RESTORE/CLOSE -> Windows+Panels,
 /// WORKSPACE SWITCH -> Workspaces+Panels. `work_area`-only turns emit nothing.
-/// Resolves the product settings file. Precedence: `FLAMEWM_SETTINGS_PATH`,
-/// then `FLAMEWM_CONFIG_DIR/settings.toml`, then the XDG default
-/// (`XDG_CONFIG_HOME` or `$HOME/.config`, `/flamewm/settings.toml`). The
-/// last fallback never depends on the current working directory.
+/// Resolves the product settings file; the rule lives in `flamewm_api::paths::settings_path`,
+/// shared with the Wayland compositor.
 pub(crate) fn settings_path() -> (PathBuf, &'static str) {
-    if let Some(path) = env::var_os("FLAMEWM_SETTINGS_PATH").filter(|value| !value.is_empty()) {
-        return (PathBuf::from(path), "FLAMEWM_SETTINGS_PATH");
-    }
-    if let Some(dir) = env::var_os("FLAMEWM_CONFIG_DIR").filter(|value| !value.is_empty()) {
-        return (
-            PathBuf::from(dir).join("settings.toml"),
-            "FLAMEWM_CONFIG_DIR",
-        );
-    }
-    let config_home = flamewm_api::paths::XdgDirs::from_env()
-        .config_dir()
-        .map(PathBuf::from);
-    settings_file_under(config_home)
-}
-
-#[cfg(test)]
-mod settings_path_fault_tests {
-    use super::*;
-
-    #[test]
-    fn resolved_config_home_places_settings_under_flamewm() {
-        let (path, source) = settings_file_under(Some(PathBuf::from("/home/u/.config")));
-        assert_eq!(path, PathBuf::from("/home/u/.config/flamewm/settings.toml"));
-        assert_eq!(source, "xdg-default");
-    }
-
-    #[test]
-    fn empty_home_never_falls_back_to_root_config() {
-        let (path, source) = settings_file_under(None);
-        assert!(path.as_os_str().is_empty(), "{}", path.display());
-        assert_eq!(source, "no-home");
-    }
+    flamewm_api::paths::settings_path()
 }
