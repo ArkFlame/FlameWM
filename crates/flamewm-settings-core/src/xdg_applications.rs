@@ -621,8 +621,11 @@ impl ApplicationSettings {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            // Directory enumeration order is filesystem-dependent. Keep
+            // precedence between roots, and order entries within each root.
+            let mut files = files.collect::<io::Result<Vec<_>>>()?;
+            files.sort_by_key(|file| file.file_name());
             for file in files {
-                let file = file?;
                 let Some(id) = file.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
