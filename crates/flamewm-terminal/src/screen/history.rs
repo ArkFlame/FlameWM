@@ -43,8 +43,8 @@ fn packed_cost(text_len: usize, runs: usize) -> usize {
 const FREE_LIMIT: usize = 64;
 
 /// A pooled buffer is reused only when its capacity covers the request without more than double it, so a tiny
-/// request never keeps a huge buffer alive. A reused buffer is then trimmed to the request, so the bytes it holds
-/// are the bytes the ledger charges.
+/// request never keeps a huge buffer alive. A reused buffer keeps its capacity and `charged_bytes` charges that
+/// capacity; trimming it with `shrink_to` would cost an allocator call on every reuse of the capture path.
 fn fits(capacity: usize, need: usize) -> bool {
     capacity >= need && capacity <= need.saturating_mul(2).max(16)
 }
@@ -89,7 +89,6 @@ impl FreeList {
         match self.texts.pop() {
             Some(mut text) if fits(text.capacity(), need) => {
                 text.clear();
-                text.shrink_to(need);
                 text
             }
             _ => String::with_capacity(need),
@@ -101,7 +100,6 @@ impl FreeList {
         match self.runs.pop() {
             Some(mut runs) if fits(runs.capacity(), need) => {
                 runs.clear();
-                runs.shrink_to(need);
                 runs
             }
             _ => Vec::with_capacity(need),
@@ -113,7 +111,6 @@ impl FreeList {
         match self.cells.pop() {
             Some(mut cells) if fits(cells.capacity(), need) => {
                 cells.clear();
-                cells.shrink_to(need);
                 cells
             }
             _ => Vec::with_capacity(need),
@@ -201,13 +198,13 @@ impl History {
         }
     }
 
-    /// Exact bytes this retained line charges to scrollback RAM, by stored form. Shares `packed_cost` with `pack`
-    /// so what admission compares is what the account reports, and the byte budget evicts what this counts.
+    /// Bytes this retained line holds in scrollback RAM: the allocated capacity of each buffer, by stored form. Shares
+    /// `packed_cost` with `pack`, and the byte budget evicts what this counts.
     pub(super) fn charged_bytes(&self) -> usize {
         match self {
-            Self::Plain(line) => std::mem::size_of_val(line.as_slice()),
-            Self::Uniform { text, .. } => packed_cost(text.len(), 1),
-            Self::Packed { text, runs } => packed_cost(text.len(), runs.len()),
+            Self::Plain(line) => line.capacity() * size_of::<Cell>(),
+            Self::Uniform { text, .. } => packed_cost(text.capacity(), 1),
+            Self::Packed { text, runs } => packed_cost(text.capacity(), runs.capacity()),
         }
     }
 
@@ -299,9 +296,9 @@ mod tests {
     fn charged_bytes_uses_the_same_cost_model_as_pack() {
         // The account must charge exactly the cost `pack` compared against the plain-cell size.
         let charged = |history: &History| match history {
-            History::Plain(line) => std::mem::size_of_val(line.as_slice()),
-            History::Uniform { text, .. } => packed_cost(text.len(), 1),
-            History::Packed { text, runs } => packed_cost(text.len(), runs.len()),
+            History::Plain(line) => line.capacity() * size_of::<Cell>(),
+            History::Uniform { text, .. } => packed_cost(text.capacity(), 1),
+            History::Packed { text, runs } => packed_cost(text.capacity(), runs.capacity()),
         };
 
         let uniform_line: Line = "abcdefgh"
@@ -377,9 +374,9 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_buffer_is_trimmed_to_the_line_it_holds() {
-        // A pooled buffer may be up to double the request. Reusing it must not keep the spare capacity alive, or
-        // the ledger (which charges the length) undercounts the RAM the scrollback really holds.
+    fn a_reused_buffer_is_charged_at_the_capacity_it_holds() {
+        // A pooled buffer may be up to double the request. Reusing it keeps that spare capacity, so the ledger must
+        // charge the capacity, or the byte budget undercounts the RAM the scrollback really holds.
         let mut free = FreeList::default();
         let long: Line = "abcdefghij"
             .chars()
@@ -394,7 +391,8 @@ mod tests {
         let reused = History::pack_in(&short, &mut free);
         match &reused {
             History::Uniform { text, .. } => {
-                assert_eq!(text.capacity(), text.len(), "no spare capacity is kept");
+                assert!(text.capacity() > text.len(), "the pooled buffer was reused, spare capacity and all");
+                assert_eq!(reused.charged_bytes(), packed_cost(text.capacity(), 1));
             }
             other => panic!("expected uniform, got {other:?}"),
         }
