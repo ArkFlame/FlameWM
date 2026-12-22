@@ -50,8 +50,9 @@ enum ObjectKind {
     Stream,
 }
 
-/// Channel count of each listed sink, source and sink input. A volume write must carry the object's
-/// own count: the server rejects a `ChannelVolumes` whose count differs from the object's sample spec.
+/// Channel count of each listed sink, source and sink input. A volume write must carry the
+/// object's own count: the server rejects a `ChannelVolumes` whose count differs from the object's
+/// sample spec.
 type ChannelMap = BTreeMap<(ObjectKind, u32), u8>;
 
 /// Lists gathered by one full enumeration, filled by its list callbacks.
@@ -248,8 +249,8 @@ impl PulseAdapter {
         lock(&self.hub.controller).generation()
     }
 
-    /// Channel count of a listed object. `NotFound` until a listing has reported it, rather than a guessed
-    /// layout that the server would refuse.
+    /// Channel count of a listed object. `NotFound` until a listing has reported it, rather than a
+    /// guessed layout that the server would refuse.
     fn channel_count(&self, (kind, index): (ObjectKind, u32)) -> FlameResult<u8> {
         lock(&self.hub.channels)
             .get(&(kind, index))
@@ -260,7 +261,8 @@ impl PulseAdapter {
     /// Queue one real `PulseAudio` object mutation. Snapshot publication waits for the matching
     /// provider subscription/refresh path rather than synthesizing optimistic state.
     pub fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()> {
-        // Checked before the controller records the write, so a refused write leaves no pending state.
+        // Checked before the controller records the write, so a refused write leaves no pending
+        // state.
         let channels = self.channel_count(target_object(action.target))?;
         let intent = lock(&self.hub.controller).set_volume(action)?;
         let PulseIntent::SetVolume(action) = intent else {
@@ -740,7 +742,6 @@ fn abort_pass(hub: &Hub, epoch: u64, generation: u64) {
 
 /// Hands the lists to the controller and emits a snapshot when they were applied.
 fn publish_lists(hub: &Hub, generation: u64, cache: &ListCache) {
-    prune_channels(hub, cache);
     let endpoints: Vec<AudioEndpointSnapshot> = cache
         .sinks
         .iter()
@@ -751,7 +752,10 @@ fn publish_lists(hub: &Hub, generation: u64, cache: &ListCache) {
     let server_generation = lock(&hub.controller).server_generation();
     let applied =
         lock(&hub.controller).reconcile(endpoints, streams, generation, server_generation);
+    // A pass the controller refused belongs to a superseded connection. Pruning on it could drop
+    // counts that the current connection's listing just recorded.
     if applied {
+        prune_channels(hub, cache);
         emit_snapshot(hub);
     }
 }
