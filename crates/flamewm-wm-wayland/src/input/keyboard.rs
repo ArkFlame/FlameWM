@@ -293,6 +293,8 @@ impl State {
     pub(crate) fn forget_swallowed_keys(&mut self) {
         forget_swallowed(&mut self.swallowed_keys);
         self.super_tap = false;
+        // A forwarded Super press went to the old client; its release must not reach the new one.
+        self.super_forwarded = false;
     }
 
     /// Releases every key the seat still believes held, after the last keyboard goes away.
@@ -598,11 +600,17 @@ impl State {
                     ) {
                         // A bare Super press before the inhibitor must not open the menu on release.
                         state.super_tap = false;
+                        // The client got this press, so it gets the release, even if the inhibitor
+                        // ends first.
+                        if is_super {
+                            state.super_forwarded = true;
+                        }
                         return FilterResult::Forward;
                     }
                     if is_super {
                         // Bare Super: decided on release, so Super+x chords never also toggle the menu.
                         state.super_tap = true;
+                        state.super_forwarded = false;
                         return FilterResult::Intercept(None);
                     }
                     // Escape closes an open Alt+Tab switcher without activating; the press and its
@@ -682,6 +690,11 @@ impl State {
                     };
                 }
                 if is_super {
+                    // A forwarded Super press is released to the same client, whatever the
+                    // inhibitor state is now. Only an intercepted press has its release consumed.
+                    if std::mem::take(&mut state.super_forwarded) {
+                        return FilterResult::Forward;
+                    }
                     let tapped = std::mem::take(&mut state.super_tap);
                     let action = tapped.then(|| ACTION_TOGGLE_START_MENU.to_owned());
                     return FilterResult::Intercept(action);

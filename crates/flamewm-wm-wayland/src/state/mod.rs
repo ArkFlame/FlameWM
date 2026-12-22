@@ -752,6 +752,8 @@ pub struct State {
     pub focus_follows_mouse: bool,
     /// Bare Super press that has not been combined with another key yet.
     pub super_tap: bool,
+    /// Super was forwarded to a shortcut-inhibited client, so its release is forwarded too.
+    pub super_forwarded: bool,
     /// Keycodes whose press was consumed as a shortcut; their release is consumed too.
     pub swallowed_keys: Vec<u32>,
     /// Open Alt+F7/F8 keyboard move or resize: the focused window and its grab state.
@@ -1015,6 +1017,7 @@ impl State {
             last_title_click: None,
             focus_follows_mouse: crate::input::saved_focus_follows_mouse(),
             super_tap: false,
+            super_forwarded: false,
             swallowed_keys: Vec::new(),
             kbd_grab: None,
             backend: None,

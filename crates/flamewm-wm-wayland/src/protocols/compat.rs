@@ -205,6 +205,9 @@ impl XdgActivationHandler for State {
             return;
         }
         if let Some(id) = self.window_for_surface(&surface) {
+            // An activation request brings the window on screen, as `Command::Activate` does; a
+            // minimised or other-workspace window would otherwise take keys while staying hidden.
+            self.model.reveal(id);
             self.set_focus(Some(id));
         }
     }

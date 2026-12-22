@@ -268,15 +268,25 @@ impl State {
         if self.pin_focus_to_lock() {
             return;
         }
+        // Keys never go to a window nothing shows (minimised or on another workspace). Callers that
+        // mean to focus one reveal it first, as `Command::Activate` and xdg activation do.
+        if id.is_some_and(|id| self.model.is_hidden(id)) {
+            return;
+        }
         // A live exclusive layer keeps the keyboard (and X input focus). The window still activates:
         // the model records it, it is raised and its geometry applied, so shortcuts and the stack
         // act on it and it regains the keyboard when the layer goes away.
         let pinned = self.pin_focus_to_exclusive_layer();
+        // A popup chain whose root window was just hidden (by `reveal` or a shortcut) ends here, so
+        // its keyboard grab does not keep sending keys to an invisible menu. The pinned clear below
+        // keeps the model focus, so it dismisses first; the restore inside skips keys when pinned.
         if pinned && id.is_none() {
+            self.dismiss_popup_grab_if_root_hidden();
             return;
         }
         let previous = self.focused;
         self.focused = id;
+        self.dismiss_popup_grab_if_root_hidden();
         if previous != id {
             // A release the old focus never delivered must not swallow the next Alt+Enter, and a
             // bare Super pressed before the change must not open the launcher when it is released.
@@ -298,12 +308,7 @@ impl State {
             self.model.raise(id);
         }
         let stack_changed = self.model.visible_top_first_iter().next() != top_before;
-        if let Some(prev) = previous.filter(|prev| Some(*prev) != id) {
-            self.apply_geometry(prev);
-        }
-        if let Some(id) = id {
-            self.apply_geometry(id);
-        }
+        self.apply_focus_geometry(previous, id);
         let keyboard = self.seat.get_keyboard();
         let surface = id.and_then(|id| self.window_wl_surface(id));
         if focus_needs_restack(previous, id, stack_changed) {
@@ -364,7 +369,6 @@ impl State {
 
     /// Focuses the topmost visible window, or clears focus when the workspace is empty.
     pub fn refocus(&mut self) {
-        self.dismiss_popup_grab_if_root_hidden();
         // A pointer move or resize on a window that a shortcut just minimised or sent to another
         // workspace must end, or the hidden window keeps following the pointer until release.
         if self.grab.is_some_and(|grab| {
@@ -396,6 +400,9 @@ impl State {
             self.release_mode_lease(left, crate::mode_lease_queue::EndReason::FocusLost);
         }
         self.end_keyboard_move_on_focus(Some(id));
+        // Activation travels only on geometry configures, so hover focus pushes it like click focus
+        // does. Neither window is restacked here: `apply_geometry` never raises.
+        self.apply_focus_geometry(previous, Some(id));
         let keyboard = self.seat.get_keyboard();
         let surface = self.window_wl_surface(id);
         if let Some(keyboard) = keyboard {
@@ -408,6 +415,19 @@ impl State {
         self.on_keyboard_focus_changed(previous);
         self.capture_owner_transition();
         self.request_redraw();
+    }
+
+    /// Sends the activation change of a focus move: the window that lost focus and the one that
+    /// gained it each get a configure, because `xdg_toplevel.activated` and the X11 focused state
+    /// are carried only by geometry configures. Every focus path calls this, so the client's view
+    /// of which window is active cannot depend on how focus moved.
+    fn apply_focus_geometry(&mut self, previous: Option<WindowId>, current: Option<WindowId>) {
+        if let Some(prev) = previous.filter(|prev| Some(*prev) != current) {
+            self.apply_geometry(prev);
+        }
+        if let Some(id) = current {
+            self.apply_geometry(id);
+        }
     }
 }
 
