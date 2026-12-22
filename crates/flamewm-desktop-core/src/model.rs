@@ -341,14 +341,20 @@ fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
     let file_type = entry
         .file_type()
         .map_err(|error| io_error("query desktop entry type", error))?;
+    let path = entry.path();
+    let is_desktop = path.extension().and_then(|extension| extension.to_str()) == Some("desktop");
     if file_type.is_symlink() {
+        // Desktop launchers are commonly links to system-installed entries. Follow the
+        // link only to check its target type; retain the link path for file operations.
+        if is_desktop && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            return Ok(DesktopItemKind::DesktopLauncher);
+        }
         return Ok(DesktopItemKind::Symlink);
     }
     if file_type.is_dir() {
         return Ok(DesktopItemKind::Directory);
     }
-    let path = entry.path();
-    if path.extension().and_then(|extension| extension.to_str()) == Some("desktop") {
+    if is_desktop {
         return Ok(DesktopItemKind::DesktopLauncher);
     }
     Ok(DesktopItemKind::File)
@@ -358,6 +364,38 @@ fn classify(entry: &fs::DirEntry) -> FlameResult<DesktopItemKind> {
 mod tests {
     use super::*;
     use crate::atomic_file::unique_test_root;
+
+    #[test]
+    fn desktop_links_to_regular_files_are_launchers() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_root("flamewm-model-desktop-links");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("app"), "[Desktop Entry]\nType=Application\n").unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+        symlink("app", root.join("app.desktop")).unwrap();
+        symlink("app", root.join("ordinary-link")).unwrap();
+        symlink("folder", root.join("folder.desktop")).unwrap();
+        symlink("missing", root.join("broken.desktop")).unwrap();
+        let kinds: BTreeMap<_, _> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), classify(&entry).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            kinds.get(std::ffi::OsStr::new("app.desktop")),
+            Some(&DesktopItemKind::DesktopLauncher)
+        );
+        for name in ["ordinary-link", "folder.desktop", "broken.desktop"] {
+            assert_eq!(
+                kinds.get(std::ffi::OsStr::new(name)),
+                Some(&DesktopItemKind::Symlink)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn rescan_never_places_unstored_entry_on_a_stored_cell() {
