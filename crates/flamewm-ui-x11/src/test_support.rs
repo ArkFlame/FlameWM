@@ -38,6 +38,8 @@ pub(crate) fn compiled_node(id: &str, kind: NodeKind) -> CompiledNode {
 #[derive(Default)]
 pub struct RecordingUiDoc {
     pub texts: HashMap<String, String>,
+    /// Accessibility and tooltip attributes, keyed by node and attribute name.
+    pub attributes: HashMap<(String, String), String>,
     pub visible: HashMap<String, bool>,
     pub toggles: HashMap<String, bool>,
     pub backgrounds: HashMap<String, UiColor>,
@@ -58,6 +60,11 @@ pub struct RecordingUiDoc {
 }
 
 impl UiDocumentAccess for RecordingUiDoc {
+    fn attribute(&mut self, id: &str, name: &str, value: &str) -> Result<(), String> {
+        self.attributes
+            .insert((id.to_owned(), name.to_owned()), value.to_owned());
+        Ok(())
+    }
     fn node_backdrop(&mut self, id: &str, blur_percent: Option<u8>) -> Result<(), String> {
         self.backdrops.insert(id.to_owned(), blur_percent);
         Ok(())
@@ -151,6 +158,21 @@ impl UiDocumentAccess for RecordingUiDoc {
     }
     fn layer(&mut self, _id: &str, _layer: UiLayer) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::*;
+
+    #[test]
+    fn records_attribute_updates_per_node() {
+        let mut document = RecordingUiDoc::default();
+        document.attribute("clock", "title", "Monday").unwrap();
+        document.attribute("clock", "title", "Tuesday").unwrap();
+        document.attribute("other", "title", "Other").unwrap();
+        assert_eq!(document.attributes[&("clock".into(), "title".into())], "Tuesday");
+        assert_eq!(document.attributes[&("other".into(), "title".into())], "Other");
     }
 }
 
