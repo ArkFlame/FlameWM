@@ -14,6 +14,11 @@ def wayland_render_source():
     base = ROOT / 'crates/flamewm-wm-wayland/src/render'
     return '\n'.join(p.read_text() for p in sorted(base.glob('*.rs')))
 
+def wayland_state_source():
+    """wm-wayland state owner, split from state.rs into state/*.rs (recursive)."""
+    base = ROOT / 'crates/flamewm-wm-wayland/src/state'
+    return '\n'.join(p.read_text() for p in sorted(base.rglob('*.rs')))
+
 class WaylandVisualContract(unittest.TestCase):
     def test_nested_matches_xephyr_viewport_and_has_override(self):
         w = source('crates/flamewm-wm-wayland/src/main.rs')
@@ -68,7 +73,7 @@ class WaylandVisualContract(unittest.TestCase):
         self.assertIn(re.sub(r'\s+', '', 'request={}'), re.sub(r'\s+', '', resource))
 
     def test_shutdown_cleans_nested_children(self):
-        state = source('crates/flamewm-wm-wayland/src/state.rs')
+        state = wayland_state_source()
         self.assertIn(re.sub(r'\s+', '', 'impl Drop for State'), re.sub(r'\s+', '', state))
         self.assertIn(re.sub(r'\s+', '', 'child.kill()'), re.sub(r'\s+', '', state))
 
