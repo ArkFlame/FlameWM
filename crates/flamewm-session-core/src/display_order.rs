@@ -1,7 +1,8 @@
-//! Persistent left-to-right monitor order. Contains connector names only.
-//! No X11 dependency, no KDE config modification, no saved display modes.
+//! Reader for the legacy left-to-right monitor order and the shared preference file helpers.
+//! No X11 dependency, no KDE config modification. Writes belong to
+//! [`super::display_layout`], which stores the v3 layouts in the same file.
 //!
-//! Format v2 is one line, `order=A,B,C`. Format v1 (`left=A` / `right=B`, two
+//! Legacy format v2 is one line, `order=A,B,C`. Format v1 (`left=A` / `right=B`, two
 //! outputs) still reads as `[A, B]`, so a preference saved before v2 keeps working.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -52,9 +53,6 @@ pub fn parse_order(text: &str) -> Option<Vec<String>> {
     order_is_valid(&names).then_some(names)
 }
 
-/// Largest preference file read. A valid file is under 2 KiB (16 names of at most 128 bytes).
-const MAX_PREFERENCE_BYTES: u64 = 4096;
-
 /// Capped preference read: a corrupt or hostile file cannot make a restore allocate without
 /// bound. `limit` is the largest accepted file; the layout store passes its own bound.
 pub(crate) fn read_preference(limit: u64) -> Option<String> {
@@ -66,23 +64,6 @@ pub(crate) fn read_preference(limit: u64) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     (text.len() as u64 <= limit).then_some(text)
-}
-
-pub fn load_order() -> Option<Vec<String>> {
-    parse_order(&read_preference(MAX_PREFERENCE_BYTES)?)
-}
-
-/// Saves `order` (left to right). Always writes v2.
-pub fn save_order(order: &[String]) -> Result<(), String> {
-    if !order_is_valid(order) {
-        return Err("invalid RandR connector preference".to_owned());
-    }
-    let dest = preference_path().ok_or("XDG config directory unavailable")?;
-    write_preference_atomic(
-        "display-order",
-        &dest,
-        &format!("order={}\n", order.join(",")),
-    )
 }
 
 /// Atomically replaces `dest` with `text`: a unique temporary in the same directory, a flush

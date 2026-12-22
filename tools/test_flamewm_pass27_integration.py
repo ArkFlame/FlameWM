@@ -66,9 +66,10 @@ class Pass27Contracts(unittest.TestCase):
         order = source('crates/flamewm-session-core/src/display_order.rs')
         wm = source('crates/flamewm-wm/src/main.rs')
         self.assertIn('run_pre_wm_commands(', runner)
-        self.assertIn('display_order::load_order()', runner)
+        self.assertIn('display_layout::load_store()', runner)
         self.assertIn('"--right-of"', runner)
-        self.assertIn('save_order(order: &[String])', order)
+        # The legacy order writer is gone: one writer (display_layout::save_store) owns the file.
+        self.assertNotIn('save_order', order)
         self.assertIn('key == "XDG_SESSION_DESKTOP"', wm)
     def test_packager_preflights_required_portal_config(self):
         package = source('scripts/package')

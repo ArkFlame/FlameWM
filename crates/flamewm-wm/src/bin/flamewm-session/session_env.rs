@@ -912,14 +912,15 @@ pub(super) fn run_pre_wm_commands(
     environment: &BTreeMap<String, String>,
 ) -> Option<ActivationEnvironmentSnapshot> {
     let store = display_layout::load_store();
-    let mut steps = vec![
+    // The display steps run even without a saved layout: a shut lid with an external output still
+    // hides the built-in panel.
+    let steps = [
         PreWmStep::BusctlProbe,
         PreWmStep::ManagerBaseline,
         PreWmStep::ActivationPublish,
+        PreWmStep::DisplayQuery,
+        PreWmStep::DisplayApply,
     ];
-    if !store.is_empty() {
-        steps.extend([PreWmStep::DisplayQuery, PreWmStep::DisplayApply]);
-    }
     let mut activation = None;
     let mut done = run_pre_wm_waves(&steps, |step, results| match step {
         PreWmStep::BusctlProbe => Some(program_command("busctl", ["--version"])),
@@ -938,7 +939,12 @@ pub(super) fn run_pre_wm_commands(
             let query = results.remove(&PreWmStep::DisplayQuery)?.ok()?;
             let query =
                 display_layout::DisplayQuery::parse(&String::from_utf8_lossy(&query.stdout));
-            let lid = display_layout::read_lid_state();
+            // The same UPower reader the window manager uses; a silent bus leaves the lid unknown.
+            let lid = display_layout::lid_state_from(
+                flamewm_integrations_linux::power::read_lid_closed_once(
+                    std::time::Duration::from_secs(1),
+                ),
+            );
             let arguments = display_layout::restore_arguments(&store, &query, lid)?;
             Some(program_command("xrandr", arguments))
         }

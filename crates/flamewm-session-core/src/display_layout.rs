@@ -17,8 +17,8 @@
 //! left-to-right chain.
 //!
 //! This module is pure except for [`preference_path`], [`load_store`],
-//! [`save_store`], [`read_lid_state`] and [`store_layout`]; planning and argument
-//! construction never touch the X server.
+//! [`save_store`] and [`store_layout`]; planning and argument construction never touch the X
+//! server. The lid is an input: callers pass the `UPower` reading through [`lid_state_from`].
 
 use std::collections::BTreeSet;
 
@@ -396,33 +396,13 @@ pub enum LidState {
     Closed,
 }
 
-/// Reads the ACPI lid state once; no polling. `Unknown` when the platform hides it.
+/// Maps the `UPower` `LidIsClosed` reading. No reading yet (or no `UPower`) is `Unknown`.
 #[must_use]
-pub fn read_lid_state() -> LidState {
-    let Ok(entries) = std::fs::read_dir("/proc/acpi/button/lid") else {
-        return LidState::Unknown;
-    };
-    for entry in entries.flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("state")) else {
-            continue;
-        };
-        match parse_lid_state(&text) {
-            Some(true) => return LidState::Closed,
-            Some(false) => return LidState::Open,
-            None => {}
-        }
-    }
-    LidState::Unknown
-}
-
-/// `state: open` or `state: closed` from `/proc/acpi/button/lid/*/state`.
-#[must_use]
-pub fn parse_lid_state(text: &str) -> Option<bool> {
-    let value = text.split_once(':')?.1.trim();
-    match value {
-        "open" => Some(false),
-        "closed" => Some(true),
-        _ => None,
+pub const fn lid_state_from(closed: Option<bool>) -> LidState {
+    match closed {
+        Some(true) => LidState::Closed,
+        Some(false) => LidState::Open,
+        None => LidState::Unknown,
     }
 }
 
@@ -620,23 +600,26 @@ pub struct PlannedOutput {
     pub primary: bool,
 }
 
-/// Outputs to configure plus outputs to switch off (a closed internal panel).
+/// Outputs to configure, outputs to switch off (a shut internal panel) and internal panels the
+/// saved layout does not list, to switch on when they are off.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RestorePlan {
     pub outputs: Vec<PlannedOutput>,
     pub disable: Vec<String>,
+    pub enable: Vec<String>,
 }
 
 impl RestorePlan {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.outputs.is_empty() && self.disable.is_empty()
+        self.outputs.is_empty() && self.disable.is_empty() && self.enable.is_empty()
     }
 }
 
 /// Chooses the saved layout with the most connected outputs, preferring an exact set, and
 /// drops outputs that are no longer present. A closed lid removes the internal panel and
-/// switches it off whenever an external output remains, then normalizes the group origin.
+/// switches it off whenever an external output remains, then normalizes the group origin. An
+/// internal panel the layout does not list is planned under `enable`, unless the lid hides it.
 #[must_use]
 pub fn plan_restore(
     store: &LayoutStore,
@@ -663,36 +646,55 @@ pub fn plan_restore(
             best = Some((exact, present, layout));
         }
     }
-    let (_, _, layout) = best?;
-    let mut outputs: Vec<PlannedOutput> = layout
-        .outputs
+    let mut outputs: Vec<PlannedOutput> = best.map_or_else(Vec::new, |(_, _, layout)| {
+        layout
+            .outputs
+            .iter()
+            .filter(|saved| available.contains(saved.connector.as_str()))
+            .map(|saved| PlannedOutput {
+                connector: saved.connector.clone(),
+                mode: saved.mode,
+                refresh_millihz: saved.refresh_millihz,
+                rotation: saved.rotation,
+                position: saved.position,
+                primary: saved.primary,
+            })
+            .collect()
+    });
+    let saved_primary = best.is_some_and(|(_, _, layout)| layout.primary_connector().is_some());
+    let listed: BTreeSet<&str> = outputs.iter().map(|output| output.connector.as_str()).collect();
+    let enable: Vec<String> = connected
         .iter()
-        .filter(|saved| available.contains(saved.connector.as_str()))
-        .map(|saved| PlannedOutput {
-            connector: saved.connector.clone(),
-            mode: saved.mode,
-            refresh_millihz: saved.refresh_millihz,
-            rotation: saved.rotation,
-            position: saved.position,
-            primary: saved.primary,
+        .filter(|connector| {
+            internal.contains(connector.as_str()) && !listed.contains(connector.as_str())
         })
+        .cloned()
         .collect();
+    // A shut lid hides every built-in panel while any other output is connected. `arguments_for`
+    // keeps the panel on when nothing else would stay lit, so the desktop is never dark.
     let mut disable: Vec<String> = Vec::new();
     if lid == LidState::Closed
-        && outputs
+        && connected
             .iter()
-            .any(|output| !internal.contains(output.connector.as_str()))
+            .any(|connector| !internal.contains(connector.as_str()))
     {
-        // Every connected panel goes dark, including one the saved set never listed.
-        disable = internal.iter().map(|connector| (*connector).to_owned()).collect();
+        disable = connected
+            .iter()
+            .filter(|connector| internal.contains(connector.as_str()))
+            .cloned()
+            .collect();
         outputs.retain(|output| !internal.contains(output.connector.as_str()));
     }
-    if outputs.is_empty() {
+    let enable: Vec<String> = enable
+        .into_iter()
+        .filter(|connector| !disable.contains(connector))
+        .collect();
+    if outputs.is_empty() && enable.is_empty() && disable.is_empty() {
         return None;
     }
     // The saved primary may be the panel switched off above; promote the first remaining
     // output so windows keep following a visible primary.
-    if layout.primary_connector().is_some()
+    if saved_primary
         && !outputs.iter().any(|output| output.primary)
         && let Some(first) = outputs.first_mut()
     {
@@ -720,7 +722,11 @@ pub fn plan_restore(
             output.position = None;
         }
     }
-    Some(RestorePlan { outputs, disable })
+    Some(RestorePlan {
+        outputs,
+        disable,
+        enable,
+    })
 }
 
 /// The complete `xrandr` argument list for a plan, or `None` when nothing would change.
@@ -788,14 +794,32 @@ pub fn arguments_for(plan: &RestorePlan, query: &DisplayQuery) -> Option<Vec<Str
         }
         previous = Some(output.connector.as_str());
     }
+    // An internal panel the layout does not list comes on only while it is off: a live output
+    // the user arranged is never moved by a restore.
+    for connector in &plan.enable {
+        if query.is_active(connector) {
+            continue;
+        }
+        arguments.extend(["--output".to_owned(), connector.clone(), "--auto".to_owned()]);
+        if let Some(previous) = previous {
+            arguments.extend(["--right-of".to_owned(), previous.to_owned()]);
+        }
+        previous = Some(connector.as_str());
+        lit = true;
+    }
     // xrandr applies one call atomically: switching a panel off is only safe while another
-    // planned output stays lit, otherwise the whole desktop goes dark.
-    if !lit {
+    // output stays lit, otherwise the whole desktop goes dark. A live output the plan does not
+    // switch off counts as lit.
+    let stays_lit = query
+        .connected_connectors()
+        .iter()
+        .any(|connector| query.is_active(connector) && !plan.disable.contains(connector));
+    if !lit && !stays_lit {
         return None;
     }
     let mut disables: Vec<String> = Vec::new();
     for connector in &plan.disable {
-        if query.output(connector).is_none() {
+        if !query.is_active(connector) {
             continue;
         }
         disables.extend(["--output".to_owned(), connector.clone(), "--off".to_owned()]);
@@ -1155,10 +1179,82 @@ mod tests {
     }
 
     #[test]
-    fn lid_state_parser_reads_the_acpi_line() {
-        assert_eq!(parse_lid_state("state:      open\n"), Some(false));
-        assert_eq!(parse_lid_state("state:      closed\n"), Some(true));
-        assert_eq!(parse_lid_state("garbage"), None);
+    fn upower_lid_reading_maps_to_the_lid_state() {
+        assert_eq!(lid_state_from(Some(true)), LidState::Closed);
+        assert_eq!(lid_state_from(Some(false)), LidState::Open);
+        assert_eq!(lid_state_from(None), LidState::Unknown);
+    }
+
+    #[test]
+    fn reopened_lid_switches_on_an_internal_panel_the_layout_does_not_list() {
+        // eDP-1 is connected but off (no live CRTC) and the saved layout only lists HDMI-1.
+        let query = DisplayQuery::parse(
+            "Screen 0: minimum 8 x 8, current 1920 x 1080, maximum 32767 x 32767\n\
+             eDP-1 connected (normal left inverted right x axis y axis) 344mm x 194mm\n\
+             \x201920x1080     60.00 +\n\
+             HDMI-1 connected 1920x1080+0+0 (normal left inverted) 527mm x 296mm\n\
+             \x201920x1080     60.00*+\n",
+        );
+        let store = LayoutStore::parse("layout=3\nHDMI-1 mode=1920x1080 pos=0x0\n");
+        assert_eq!(
+            restore_arguments(&store, &query, LidState::Open),
+            Some(names(&[
+                "--output",
+                "HDMI-1",
+                "--mode",
+                "1920x1080",
+                "--pos",
+                "0x0",
+                "--output",
+                "eDP-1",
+                "--auto",
+                "--right-of",
+                "HDMI-1",
+            ]))
+        );
+    }
+
+    #[test]
+    fn closed_lid_hides_the_panel_even_without_a_saved_layout() {
+        let query = DisplayQuery::parse(
+            "eDP-1 connected primary 1920x1080+0+0 (normal left inverted) 344mm x 194mm\n\
+             \x201920x1080     60.00*+\n\
+             DP-1 connected 2560x1440+1920+0 (normal left inverted) 597mm x 336mm\n\
+             \x202560x1440     60.00*+\n",
+        );
+        assert_eq!(
+            restore_arguments(&LayoutStore::default(), &query, LidState::Closed),
+            Some(names(&["--output", "eDP-1", "--off"]))
+        );
+    }
+
+    #[test]
+    fn closed_lid_keeps_the_panel_when_the_external_output_is_dark() {
+        // DP-1 is connected but has no live CRTC: hiding the panel would blank the desktop.
+        let query = DisplayQuery::parse(
+            "eDP-1 connected primary 1920x1080+0+0 (normal left inverted) 344mm x 194mm\n\
+             \x201920x1080     60.00*+\n\
+             DP-1 connected (normal left inverted) 597mm x 336mm\n\
+             \x202560x1440     60.00\n",
+        );
+        assert_eq!(
+            restore_arguments(&LayoutStore::default(), &query, LidState::Closed),
+            None
+        );
+    }
+
+    #[test]
+    fn open_lid_leaves_a_live_or_unlisted_external_output_alone() {
+        let query = DisplayQuery::parse(
+            "eDP-1 connected primary 1920x1080+0+0 (normal left inverted) 344mm x 194mm\n\
+             \x201920x1080     60.00*+\n\
+             DP-1 connected (normal left inverted) 597mm x 336mm\n\
+             \x202560x1440     60.00\n",
+        );
+        assert_eq!(
+            restore_arguments(&LayoutStore::default(), &query, LidState::Open),
+            None
+        );
     }
 
     #[test]
