@@ -208,12 +208,16 @@ impl Readiness {
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.to_string()),
             }
+            // Prefer a readiness connection already queued by the child: it may exit right
+            // after reporting, and the pidfd becomes readable at the same time.
+            if fds[0].revents().contains(PollFlags::IN) {
+                let (stream, _) = self.listener.accept().map_err(|error| error.to_string())?;
+                if same_user(&stream).is_ok_and(|pid| pid.as_raw_pid() as u32 == child.id()) {
+                    return Ok(());
+                }
+            }
             if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
                 return Err("component exited before reporting readiness".into());
-            }
-            let (stream, _) = self.listener.accept().map_err(|error| error.to_string())?;
-            if same_user(&stream).is_ok_and(|pid| pid.as_raw_pid() as u32 == child.id()) {
-                return Ok(());
             }
         }
     }
