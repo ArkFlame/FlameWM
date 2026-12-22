@@ -30,9 +30,9 @@ impl Edge {
     }
 }
 
-/// Pins the dock keeps, both when accepted and when loaded from `dock.pinned`. The dock has 24
-/// slots (`flamewm_shell::dock::MAX_SLOTS`) and keeps one for Trash, so this is the most pins that
-/// can all be visible at once.
+/// Most pins the dock menu adds. The dock has 24 slots (`flamewm_shell::dock::MAX_SLOTS`) and keeps
+/// one for Trash, so this is the most pins that can all be visible at once. Stored pins past it
+/// still load (see `DOCK_PINNED_MAX`) and show behind the `+N` cell.
 pub const MAX_VISIBLE_PINS: usize = 23;
 
 /// Adds `app_id` at the end unless already pinned (dedupe). Returns `false`

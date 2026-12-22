@@ -152,7 +152,9 @@ pub fn dock_settings(snapshot: Option<&SettingsSnapshot>) -> DockSettings {
     let mut pinned: Vec<String> = Vec::new();
     for id in text("dock.pinned").unwrap_or("").split(',').map(str::trim) {
         if !id.is_empty()
-            && pinned.len() < MAX_VISIBLE_PINS
+            // Every stored pin is kept (the platform cap is `DOCK_PINNED_MAX`); the entries that
+            // do not fit the output end in the `+N` cell, so no pin is dropped on the next write.
+            && pinned.len() < flamewm_platform::settings::DOCK_PINNED_MAX
             && flamewm_platform::settings::is_valid_dock_app_id(id)
             && !pinned.iter().any(|known| known == id)
         {
@@ -240,8 +242,8 @@ pub fn layout_for(
         // The cell takes one slot, so it only fits when at least one slot is left for it.
         let keep = room.saturating_sub(1);
         layout.entries.truncate(keep);
-        layout.overflow = total - keep;
         if room > 0 {
+            layout.overflow = total - keep;
             layout.entries.push(DockEntry {
                 app_id: OVERFLOW_SLOT_ID.to_owned(),
                 pinned: false,
@@ -1099,8 +1101,8 @@ mod tests {
     #[test]
     fn overflowing_entries_end_in_a_count_cell_before_trash() {
         // 30 pins in a 24-slot dock with Trash: 22 pins, the `+N` cell, Trash. The cell counts the
-        // 8 entries it replaces. (The loader caps stored pins at `MAX_VISIBLE_PINS`; this checks
-        // the layout alone.)
+        // 8 entries it replaces. (The loader keeps every stored pin up to `DOCK_PINNED_MAX`; this
+        // checks the layout alone.)
         let stored: Vec<String> = (0..30).map(|i| format!("app{i}")).collect();
         let layout = layout_for(&dock_settings_with_pins(stored, true), &[], MAX_SLOTS);
         assert_eq!(layout.entries.len(), MAX_SLOTS);
