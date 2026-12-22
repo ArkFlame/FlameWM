@@ -109,7 +109,10 @@ pub(super) fn opaque_covers(
     opaque: &[Rectangle<i32, Physical>],
     geometry: Rectangle<i32, Physical>,
 ) -> bool {
-    opaque.iter().any(|rect| super::covers(*rect, geometry))
+    let geometry = super::physical_rect(geometry);
+    opaque
+        .iter()
+        .any(|rect| super::physical_rect(*rect).covers(geometry))
 }
 
 /// Whether the surface's current buffer is provably opaque. Returns `Some(false)` only for a `wl_shm`
@@ -393,14 +396,6 @@ pub(super) struct PendingDamage {
     capture_key: Option<CaptureKey>,
 }
 
-/// Whether `outer` contains `inner`.
-fn covers(outer: Rectangle<i32, Physical>, inner: Rectangle<i32, Physical>) -> bool {
-    inner.loc.x >= outer.loc.x
-        && inner.loc.y >= outer.loc.y
-        && inner.loc.x + inner.size.w <= outer.loc.x + outer.size.w
-        && inner.loc.y + inner.size.h <= outer.loc.y + outer.size.h
-}
-
 impl PendingDamage {
     /// Adds ignored damage, keeping the set exact until it overflows.
     pub(super) fn add(&mut self, damage: Rectangle<i32, Physical>) {
@@ -413,10 +408,16 @@ impl PendingDamage {
         }
         // Covered damage adds nothing, and damage covering a stored rect subsumes it, so repeats
         // and nested commits do not consume the exact budget.
-        if self.rects.iter().any(|rect| covers(*rect, damage)) {
+        let damage_rect = physical_rect(damage);
+        if self
+            .rects
+            .iter()
+            .any(|rect| physical_rect(*rect).covers(damage_rect))
+        {
             return;
         }
-        self.rects.retain(|rect| !covers(damage, *rect));
+        self.rects
+            .retain(|rect| !damage_rect.covers(physical_rect(*rect)));
         if self.rects.len() < MAX_PENDING_DAMAGE_RECTS {
             self.rects.push(damage);
         } else {

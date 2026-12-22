@@ -892,7 +892,7 @@ fn root_skips_wrapper(
         unclipped,
         buffer_has_alpha: backdrop::surface_buffer_has_alpha(surface),
         opaque_covers_geometry: backdrop::opaque_covers(&opaque, geometry),
-        covers_output: covers(geometry, visible),
+        covers_output: physical_rect(geometry).covers(physical_rect(visible)),
         nothing_above,
     })
 }
@@ -1193,15 +1193,10 @@ fn give_scene_buffer(mut buffer: Vec<Elem>) {
     });
 }
 
-/// Whether `outer` fully contains `inner`, so every pixel of `inner` has an opaque `outer` pixel
-/// in front of it.
-fn covers(outer: Rectangle<i32, Physical>, inner: Rectangle<i32, Physical>) -> bool {
-    inner.size.w > 0
-        && inner.size.h > 0
-        && outer.loc.x <= inner.loc.x
-        && outer.loc.y <= inner.loc.y
-        && outer.loc.x.saturating_add(outer.size.w) >= inner.loc.x.saturating_add(inner.size.w)
-        && outer.loc.y.saturating_add(outer.size.h) >= inner.loc.y.saturating_add(inner.size.h)
+/// The model rect for a physical-space rectangle, so physical callers use [`Rect::covers`] and its
+/// overflow-safe edge math rather than a copy of it.
+fn physical_rect(rect: Rectangle<i32, Physical>) -> Rect {
+    Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
 }
 
 /// Whether a managed window's frame can contribute a pixel to `visible`.
@@ -1528,8 +1523,11 @@ fn scene_elements_with(
                         let frame_rect = client_backdrop_rect(frame, scale);
                         // `frame_rect` is exactly `client_backdrop_rect(frame, scale)`: reuse it instead
                         // of letting `frame_reaches_output` recompute the same mapping.
+                        let frame_model = physical_rect(frame_rect);
                         if !frame_rect.overlaps(visible)
-                            || occluders.iter().any(|outer| covers(*outer, frame_rect))
+                            || occluders
+                                .iter()
+                                .any(|outer| physical_rect(*outer).covers(frame_model))
                         {
                             return;
                         }
@@ -3158,11 +3156,15 @@ mod decoration_tests;
 
 #[cfg(test)]
 mod occluder_tests {
-    use super::covers;
+    use super::physical_rect;
     use smithay::utils::{Physical, Rectangle};
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn covers(outer: Rectangle<i32, Physical>, inner: Rectangle<i32, Physical>) -> bool {
+        physical_rect(outer).covers(physical_rect(inner))
     }
 
     #[test]

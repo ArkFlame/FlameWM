@@ -260,7 +260,7 @@ pub(crate) fn output_for_rect(outputs: &[Rect], rect: Rect) -> Option<usize> {
     outputs
         .iter()
         .enumerate()
-        .map(|(index, output)| (index, overlap_area(*output, rect)))
+        .map(|(index, output)| (index, output.overlap_area(rect)))
         .filter(|(_, area)| *area > 0)
         .max_by(|(ai, a), (bi, b)| a.cmp(b).then(bi.cmp(ai)))
         .map(|(index, _)| index)
@@ -301,19 +301,6 @@ pub(crate) fn popups_to_dismiss<K>(popups: Vec<(K, String, String)>, removed: &s
 #[cfg(test)]
 pub(crate) fn changes_output(previous: &str, next: &str) -> bool {
     previous != next
-}
-
-fn overlap_area(a: Rect, b: Rect) -> i64 {
-    // i64 throughout: an output placed near i32::MAX by a client must not wrap the edge sums.
-    let (ax, ay, bx, by) = (
-        i64::from(a.x),
-        i64::from(a.y),
-        i64::from(b.x),
-        i64::from(b.y),
-    );
-    let w = (ax + i64::from(a.w)).min(bx + i64::from(b.w)) - ax.max(bx);
-    let h = (ay + i64::from(a.h)).min(by + i64::from(b.h)) - ay.max(by);
-    if w <= 0 || h <= 0 { 0 } else { w * h }
 }
 
 /// Pointer position on the layout. A point on any output stays put. A point in a gap or past an
@@ -740,8 +727,8 @@ mod tests {
         // A client-chosen position near i32::MAX: x + w would wrap in release if summed as i32.
         let far = Rect::new(i32::MAX - 100, 0, 200, 50);
         let near = Rect::new(i32::MAX - 150, 0, 200, 50);
-        assert_eq!(overlap_area(far, near), 50 * 150);
-        assert_eq!(overlap_area(far, Rect::new(0, 0, 10, 10)), 0);
+        assert_eq!(far.overlap_area(near), 50 * 150);
+        assert_eq!(far.overlap_area(Rect::new(0, 0, 10, 10)), 0);
         let (x, _) = clamp_point_to_layout(0.0, 0.0, &[far]);
         assert_eq!(x, f64::from(i32::MAX - 100));
     }

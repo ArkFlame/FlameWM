@@ -153,20 +153,10 @@ pub(crate) fn primary_output_index(outputs: &OutputLayout, rect: Rect) -> usize 
     outputs
         .iter()
         .enumerate()
-        .map(|(index, (output, _))| (index, overlap_area(*output, rect)))
+        .map(|(index, (output, _))| (index, output.overlap_area(rect)))
         .filter(|(_, area)| *area > 0)
         .max_by(|(ia, a), (ib, b)| a.cmp(b).then(ib.cmp(ia)))
         .map_or(PRIMARY_OUTPUT, |(index, _)| index)
-}
-
-fn overlap_area(a: Rect, b: Rect) -> i64 {
-    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
-    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
-    if w <= 0 || h <= 0 {
-        0
-    } else {
-        i64::from(w) * i64::from(h)
-    }
 }
 
 #[derive(Clone)]

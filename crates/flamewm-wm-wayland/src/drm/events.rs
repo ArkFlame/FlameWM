@@ -703,7 +703,7 @@ const OPAQUE_PERCENT: u8 = 100;
 fn covered_by_opaque_above(above: &[(WindowId, Rect, bool)], rect: Rect) -> bool {
     above
         .iter()
-        .any(|&(_, outer, opaque)| opaque && occlusion::covers(outer, rect))
+        .any(|&(_, outer, opaque)| opaque && outer.covers(rect))
 }
 
 /// Paints a covered toplevel may go unanswered before it is throttled, so a window that was just

@@ -78,6 +78,31 @@ impl Rect {
             && py < f64::from(self.y + self.h)
     }
 
+    /// Pixels shared by `self` and `other`; zero when they do not overlap. Edge sums are taken in
+    /// i64, so a client placing a rect near `i32::MAX` cannot wrap it.
+    #[must_use]
+    pub fn overlap_area(self, other: Self) -> i64 {
+        let (ax, ay) = (i64::from(self.x), i64::from(self.y));
+        let (bx, by) = (i64::from(other.x), i64::from(other.y));
+        let w = (ax + i64::from(self.w)).min(bx + i64::from(other.w)) - ax.max(bx);
+        let h = (ay + i64::from(self.h)).min(by + i64::from(other.h)) - ay.max(by);
+        if w <= 0 || h <= 0 { 0 } else { w * h }
+    }
+
+    /// True when `inner` lies entirely within `self`, edges included. Empty rectangles are never
+    /// covered. Edge sums are taken in i64, as in [`Rect::overlap_area`].
+    #[must_use]
+    pub fn covers(self, inner: Self) -> bool {
+        let (ox, oy) = (i64::from(self.x), i64::from(self.y));
+        let (ix, iy) = (i64::from(inner.x), i64::from(inner.y));
+        inner.w > 0
+            && inner.h > 0
+            && ix >= ox
+            && iy >= oy
+            && ix + i64::from(inner.w) <= ox + i64::from(self.w)
+            && iy + i64::from(inner.h) <= oy + i64::from(self.h)
+    }
+
     /// The decorated frame: the client rectangle plus the titlebar above it.
     pub const fn frame(self) -> Self {
         Self {
@@ -1597,6 +1622,36 @@ impl WindowModel {
             })
             .map(|window| window.id)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod rect_overflow_tests {
+    use super::Rect;
+
+    #[test]
+    fn overlap_and_cover_hold_at_the_i32_max_edge() {
+        let max = i32::MAX;
+        // Two rects that end exactly at i32::MAX: the shared area is 10 x 10, and their edge sums
+        // would wrap in i32.
+        let a = Rect::new(max - 20, max - 20, 20, 20);
+        let b = Rect::new(max - 10, max - 10, 10, 10);
+        assert_eq!(a.overlap_area(b), 100);
+        assert_eq!(b.overlap_area(a), 100);
+        assert!(a.covers(b));
+        assert!(!b.covers(a));
+        // A rect whose right edge would exceed i32::MAX must not wrap into a false cover.
+        let wide = Rect::new(max - 5, 0, 10, 10);
+        assert_eq!(a.overlap_area(wide), 0);
+        assert!(!a.covers(wide));
+        assert!(!Rect::new(0, 0, max, max).covers(Rect::new(1, 1, max, 1)));
+        // Full-range rect against itself: w * h stays inside i64.
+        let full = Rect::new(i32::MIN, i32::MIN, max, max);
+        assert_eq!(full.overlap_area(full), i64::from(max) * i64::from(max));
+        assert!(full.covers(full));
+        // Empty rects overlap nothing and cover nothing, even at the edge.
+        assert_eq!(a.overlap_area(Rect::new(max, max, 0, 0)), 0);
+        assert!(!a.covers(Rect::new(max - 10, max - 10, 0, 0)));
     }
 }
 

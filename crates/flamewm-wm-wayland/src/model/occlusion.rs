@@ -8,17 +8,6 @@
 use super::{Rect, WindowId};
 use std::cell::RefCell;
 
-/// True when `inner` lies entirely within `outer`. Empty rectangles are never covered.
-#[must_use]
-pub fn covers(outer: Rect, inner: Rect) -> bool {
-    inner.w > 0
-        && inner.h > 0
-        && inner.x >= outer.x
-        && inner.y >= outer.y
-        && inner.x + inner.w <= outer.x + outer.w
-        && inner.y + inner.h <= outer.y + outer.h
-}
-
 /// The windows in `top_first` (topmost first, visible only) that lie inside one window above them.
 ///
 /// Front to back, one pass: a window is covered when some window above it covers it. A covered
@@ -40,7 +29,7 @@ pub fn occluded_into(
     out.clear();
     covers_seen.reserve(top_first.len());
     for &(id, rect) in top_first {
-        if covers_seen.iter().any(|outer| covers(*outer, rect)) {
+        if covers_seen.iter().any(|outer| outer.covers(rect)) {
             out.push(id);
         } else if rect.w > 0 && rect.h > 0 {
             covers_seen.push(rect);
@@ -96,14 +85,14 @@ mod tests {
     #[test]
     fn a_window_inside_one_above_it_is_covered() {
         let small = Rect::new(100, 100, 200, 200);
-        assert!(covers(BIG, small));
+        assert!(BIG.covers(small));
         assert_eq!(occluded(&[(2, BIG), (1, small)]), vec![1]);
     }
 
     #[test]
     fn a_window_poking_out_is_not_covered() {
         let poking = Rect::new(900, 100, 200, 200);
-        assert!(!covers(BIG, poking));
+        assert!(!BIG.covers(poking));
         assert_eq!(occluded(&[(2, BIG), (1, poking)]), Vec::<WindowId>::new());
     }
 
@@ -128,7 +117,7 @@ mod tests {
 
     #[test]
     fn empty_rectangles_are_never_covered() {
-        assert!(!covers(BIG, Rect::new(10, 10, 0, 0)));
+        assert!(!BIG.covers(Rect::new(10, 10, 0, 0)));
     }
 
     /// The original all-pairs algorithm, kept verbatim as the oracle for the incremental version.
@@ -139,7 +128,7 @@ mod tests {
             .filter(|(index, (_, rect))| {
                 top_first[..*index]
                     .iter()
-                    .any(|(_, above)| covers(*above, *rect))
+                    .any(|(_, above)| above.covers(*rect))
             })
             .map(|(_, (id, _))| *id)
             .collect()

@@ -1047,7 +1047,12 @@ pub(crate) fn refresh_dock_backdrops(
                 occluders.clear();
                 collect_occluders(&front, scale, &mut occluders);
                 give_scene_buffer(front);
-                if occluders.iter().any(|outer| covers(*outer, client)) {
+                // `physical_rect` here is this module's RectKey helper; the render-level one is qualified.
+                let client_rect = super::physical_rect(client);
+                if occluders
+                    .iter()
+                    .any(|outer| super::physical_rect(*outer).covers(client_rect))
+                {
                     continue;
                 }
             }
