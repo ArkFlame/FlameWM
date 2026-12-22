@@ -24,7 +24,7 @@ impl SurfaceController {
             unsafe {
                 XNextEvent(self.display, event.as_mut_ptr());
             }
-            let event = unsafe { event.assume_init() };
+            let mut event = unsafe { event.assume_init() };
             let root = unsafe { XRootWindow(self.display, self.screen) };
             if unsafe { event.type_ } == GENERIC_EVENT
                 && Some(unsafe { generic_cookie(&event) }.extension)
@@ -51,6 +51,11 @@ impl SurfaceController {
                 continue;
             }
             let Some(id) = self.windows.get(&unsafe { event.xany.window }).copied() else {
+                // Not a surface of ours, so it is never dispatched. The input method still has to
+                // see it: its protocol replies arrive on a private window of Xlib's own. XFilterEvent
+                // with window 0 matches the filter registered for the event's window.
+                // SAFETY: event is a complete XEvent read from this display; Xlib only reads it.
+                unsafe { XFilterEvent(&mut event, 0) };
                 continue;
             };
             let event_type = unsafe { event.type_ };
