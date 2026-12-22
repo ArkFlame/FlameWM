@@ -52,8 +52,8 @@ impl SurfaceController {
             }
             let Some(id) = self.windows.get(&unsafe { event.xany.window }).copied() else {
                 // Not a surface of ours, so it is never dispatched. The input method still has to
-                // see it: its protocol replies arrive on a private window of Xlib's own. XFilterEvent
-                // with window 0 matches the filter registered for the event's window.
+                // see it: its protocol replies arrive on a private window of Xlib's own.
+                // XFilterEvent with window 0 matches the filter registered for the event's window.
                 // SAFETY: event is a complete XEvent read from this display; Xlib only reads it.
                 unsafe { XFilterEvent(&mut event, 0) };
                 continue;
