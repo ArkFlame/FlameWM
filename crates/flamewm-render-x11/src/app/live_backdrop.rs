@@ -75,7 +75,8 @@ struct XPropertyEventFields {
 }
 
 /// The fields of `XDamageNotifyEvent` this module reads: the common prefix, then `drawable`, the
-/// damaged frame (Xlib's `damage.h` layout; the damaged area is relative to that frame).
+/// damaged frame, and `damage`, the reporting subscription (Xlib's `damage.h` layout; the damaged
+/// area is relative to that frame).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct XDamageNotifyFields {
@@ -686,7 +687,8 @@ impl LiveScene {
         // Multiple scenes can watch the same drawable on one display. Damage
         // notifications identify the subscription as well as the drawable.
         if unsafe { event.type_ } == self.extensions.damage_event_base {
-            let damage = unsafe { (*(event as *const XEvent).cast::<XDamageNotifyFields>()).damage };
+            let damage =
+                unsafe { (*(event as *const XEvent).cast::<XDamageNotifyFields>()).damage };
             if !self.damages.values().any(|owned| *owned == damage) {
                 return (false, false);
             }

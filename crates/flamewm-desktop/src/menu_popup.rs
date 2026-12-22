@@ -98,7 +98,11 @@ impl MenuPopup {
     }
 
     pub(crate) fn pump_if_live_due(&mut self) -> Result<(), String> {
-        if self.runtime.popup_live_deadline().is_some_and(|due| due <= std::time::Instant::now()) {
+        let deadline = self.runtime.popup_live_deadline();
+        if let Some(wake) = &self.live_wake {
+            wake.set(deadline);
+        }
+        if deadline.is_some_and(|due| due <= std::time::Instant::now()) {
             self.pump()?;
         }
         Ok(())
@@ -186,11 +190,19 @@ impl MenuPopup {
         if self.origin.take().is_none() {
             return Ok(());
         }
-        self.runtime
+        let result = self
+            .runtime
             .release_keyboard_focus(self.surface)
-            .map_err(|error| format!("menu popup focus restore: {error:?}"))?;
-        self.runtime
-            .hide(self.surface)
-            .map_err(|error| format!("menu popup hide: {error:?}"))
+            .map_err(|error| format!("menu popup focus restore: {error:?}"))
+            .and_then(|()| {
+                self.runtime
+                    .hide(self.surface)
+                    .map_err(|error| format!("menu popup hide: {error:?}"))
+            });
+        // Hiding releases the live scene, so a pending refresh deadline must leave the reactor too.
+        if let Some(wake) = &self.live_wake {
+            wake.set(self.runtime.popup_live_deadline());
+        }
+        result
     }
 }

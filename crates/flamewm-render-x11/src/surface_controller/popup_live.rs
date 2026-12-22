@@ -109,7 +109,12 @@ impl SurfaceController {
         for (id, popup) in &mut self.popup_live {
             let (handled, relevant) = popup.scene.classify(event);
             consumed |= handled;
-            if relevant && self.surfaces.get(id).is_some_and(|surface| surface.popup_backdrop.is_some()) {
+            if relevant
+                && self
+                    .surfaces
+                    .get(id)
+                    .is_some_and(|surface| surface.popup_backdrop.is_some())
+            {
                 popup.refresh.invalidate(now);
             }
         }
@@ -122,6 +127,7 @@ impl SurfaceController {
     }
 
     /// Next event-driven popup refresh, or no deadline while idle.
+    #[must_use]
     pub fn popup_live_deadline(&self) -> Option<Instant> {
         self.popup_live
             .values()
@@ -130,7 +136,10 @@ impl SurfaceController {
     }
 
     pub(super) fn invalidate_popup_geometry(&mut self, id: SurfaceId) {
-        if self.surfaces.get(&id).is_some_and(|surface| surface.popup_backdrop.is_some())
+        if self
+            .surfaces
+            .get(&id)
+            .is_some_and(|surface| surface.popup_backdrop.is_some())
             && let Some(popup) = self.popup_live.get_mut(&id)
         {
             popup.refresh.invalidate(Instant::now());

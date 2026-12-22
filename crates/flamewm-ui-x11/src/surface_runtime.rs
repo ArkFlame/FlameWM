@@ -580,6 +580,7 @@ impl SurfaceRuntime {
     }
 
     /// Next pending live-popup refresh on this connection.
+    #[must_use]
     pub fn popup_live_deadline(&self) -> Option<std::time::Instant> {
         self.controller.popup_live_deadline()
     }

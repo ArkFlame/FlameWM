@@ -410,6 +410,15 @@ impl DropWindow {
         self.runtime.connection_fd()
     }
 
+    fn live_deadline(&self) -> Option<Instant> {
+        self.runtime.popup_live_deadline()
+    }
+
+    fn popup_live_due(&self) -> bool {
+        self.live_deadline()
+            .is_some_and(|due| due <= Instant::now())
+    }
+
     fn pump(&mut self) -> Result<(), String> {
         let (ox, oy) = self.origin.unwrap_or((0, 0));
         let actions = &mut self.actions;
@@ -608,8 +617,16 @@ pub(crate) fn on_jobs_done(state: &mut DesktopState) -> Result<(), String> {
     sync(state)
 }
 
-/// Flush-turn check for the progress delay.
+/// Flush-turn check for the progress delay and a due popup backdrop refresh.
 pub(crate) fn poll(state: &mut DesktopState) -> Result<(), String> {
+    if state
+        .drop_dialog
+        .window
+        .as_ref()
+        .is_some_and(DropWindow::popup_live_due)
+    {
+        on_window_event(state)?;
+    }
     // With no pending progress line `tick` never acts, so the clock read is skipped entirely:
     // this runs on every flush turn of the desktop.
     if state.drop_dialog.model.progress_due().is_none() {
@@ -627,18 +644,16 @@ fn inside(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
 }
 
-/// Projects the model onto the window, shows or hides it, and arms the progress delay.
+/// Projects the model onto the window, shows or hides it, and arms the next wake.
 fn sync(state: &mut DesktopState) -> Result<(), String> {
     let view = state.drop_dialog.model.view();
-    state
-        .drop_dialog
-        .wake
-        .set(state.drop_dialog.model.progress_due());
+    let progress_due = state.drop_dialog.model.progress_due();
     if view.page == Page::Hidden {
         state.drop_dialog.rect = None;
         if let Some(window) = state.drop_dialog.window.as_mut() {
             window.hide()?;
         }
+        sync_wake(state, progress_due);
         return Ok(());
     }
     let size = dialog_size(&view);
@@ -654,7 +669,21 @@ fn sync(state: &mut DesktopState) -> Result<(), String> {
             |document| project(document, &view, settings, size),
         )?;
     }
+    sync_wake(state, progress_due);
     Ok(())
+}
+
+/// Arms the earliest of the progress delay and the popup live-backdrop refresh.
+fn sync_wake(state: &mut DesktopState, progress_due: Option<Instant>) {
+    let live_due = state
+        .drop_dialog
+        .window
+        .as_ref()
+        .and_then(DropWindow::live_deadline);
+    state
+        .drop_dialog
+        .wake
+        .set(flamewm_reactor::earliest_deadline([progress_due, live_due]));
 }
 
 /// Window size in desktop px for a page. Acknowledge grows one row per listed line.

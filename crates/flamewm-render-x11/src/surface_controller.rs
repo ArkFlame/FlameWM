@@ -179,6 +179,7 @@ const ROOT_CHILD_MAP_NOTIFY: std::os::raw::c_int = 19;
 const ROOT_CHILD_CONFIGURE_NOTIFY: std::os::raw::c_int = 22;
 const ROOT_SUBSTRUCTURE_NOTIFY_MASK: std::ffi::c_long = 1 << 19;
 const ROOT_STRUCTURE_NOTIFY_MASK: std::ffi::c_long = 1 << 17;
+const ROOT_PROPERTY_CHANGE_MASK: std::ffi::c_long = 1 << 22;
 
 fn is_root_geometry_configure(
     kind: std::os::raw::c_int,
@@ -411,7 +412,10 @@ impl SurfaceController {
         let token = self.register_x_wakeup(reactor)?;
         let mut events = Vec::new();
         let result: Result<usize, String> = (|| {
-            let timeout = match (self.motion_frame_timeout(), self.popup_live_timeout(Instant::now())) {
+            let timeout = match (
+                self.motion_frame_timeout(),
+                self.popup_live_timeout(Instant::now()),
+            ) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -515,10 +519,13 @@ impl SurfaceController {
             sync_dock_geometry(display, instance, x, y, w, h);
         }
         flush_checked(display)?;
+        let origin_changed = instance.origin != (x, y);
         instance.origin = (x, y);
         instance.slide_drawn = None;
         span_trace.retained((x, y, w as i32, h as i32));
-        self.invalidate_popup_geometry(id);
+        if size_changed || origin_changed {
+            self.invalidate_popup_geometry(id);
+        }
         Ok(())
     }
 

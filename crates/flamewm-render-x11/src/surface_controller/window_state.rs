@@ -297,7 +297,9 @@ impl SurfaceController {
             XSelectInput(
                 self.display,
                 XRootWindow(self.display, self.screen),
-                ROOT_SUBSTRUCTURE_NOTIFY_MASK | ROOT_STRUCTURE_NOTIFY_MASK | (1 << 22),
+                ROOT_SUBSTRUCTURE_NOTIFY_MASK
+                    | ROOT_STRUCTURE_NOTIFY_MASK
+                    | ROOT_PROPERTY_CHANGE_MASK,
             );
         }
     }
