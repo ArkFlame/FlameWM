@@ -19,6 +19,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -448,6 +449,31 @@ impl Drop for EncoderChild {
     }
 }
 
+/// Combines the writer result with the encoder's exit. An encoder that dies early closes its
+/// stdin, so the writer fails first (`Broken pipe`); the exit code it chose is the real cause and
+/// is appended. A signal status is ours: `finish_encoder` killed an encoder that was still running.
+fn encoder_outcome(
+    recorded: Result<record::Stats, String>,
+    status: Result<std::process::ExitStatus, String>,
+) -> Result<record::Stats, String> {
+    match recorded {
+        Ok(stats) => {
+            let status = status?;
+            if status.success() {
+                Ok(stats)
+            } else {
+                Err(format!("recording failed: ffmpeg exited {status}"))
+            }
+        }
+        Err(error) => match status {
+            Ok(status) if !status.success() && status.signal().is_none() => {
+                Err(format!("{error}; ffmpeg exited {status}"))
+            }
+            _ => Err(error),
+        },
+    }
+}
+
 fn record_video(
     rect: Rect,
     duration: u64,
@@ -520,14 +546,7 @@ fn record_video(
         let _ = encoder.child.kill();
         let _ = encoder.child.wait();
     }
-    let outcome = recorded.and_then(|stats| {
-        let status = status?;
-        if status.success() {
-            Ok(stats)
-        } else {
-            Err(format!("recording failed: ffmpeg exited {status}"))
-        }
-    });
+    let outcome = encoder_outcome(recorded, status);
     partial.keep = outcome.is_ok();
     outcome
 }
@@ -1045,6 +1064,34 @@ mod tests {
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(fs::read(&existing).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoder_exit_explains_a_writer_error_but_not_our_own_kill() {
+        fn writer_error() -> Result<record::Stats, String> {
+            Err("encoder write failed: Broken pipe".to_owned())
+        }
+        // Raw wait status: an exit code sits in the high byte, a bare signal number is a kill.
+        let exited_one = std::process::ExitStatus::from_raw(1 << 8);
+        let killed = std::process::ExitStatus::from_raw(9);
+        let clean = std::process::ExitStatus::from_raw(0);
+        assert_eq!(
+            encoder_outcome(writer_error(), Ok(exited_one)),
+            Err("encoder write failed: Broken pipe; ffmpeg exited exit status: 1".to_owned())
+        );
+        assert_eq!(encoder_outcome(writer_error(), Ok(killed)), writer_error());
+        assert_eq!(
+            encoder_outcome(writer_error(), Err("wait failed".to_owned())),
+            writer_error()
+        );
+        assert_eq!(
+            encoder_outcome(Ok(record::Stats::default()), Ok(exited_one)),
+            Err("recording failed: ffmpeg exited exit status: 1".to_owned())
+        );
+        assert_eq!(
+            encoder_outcome(Ok(record::Stats::default()), Ok(clean)),
+            Ok(record::Stats::default())
+        );
     }
 
     #[test]
