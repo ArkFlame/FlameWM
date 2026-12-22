@@ -147,7 +147,7 @@ fn run() -> Result<(), String> {
     // First paint never waits on the desktop: it uses the last-known snapshot (or defaults on a first run). The live
     // `GetSettings` answer arrives on a worker thread and is applied from the wake socket.
     let cache_path = settings_cache::cache_path();
-    let cached = settings_cache::load(&cache_path);
+    let cached = cache_path.as_deref().and_then(settings_cache::load);
     let snapshot = cached.clone();
     let (settings_tx, settings_rx) = mpsc::channel::<SettingsSnapshot>();
     let settings_wake = writer.try_clone().map_err(|error| error.to_string())?;
@@ -356,7 +356,7 @@ const SETTINGS_RETRY_PAUSE: Duration = Duration::from_millis(100);
 /// Fetches the live snapshot on a worker thread. A changed snapshot is persisted to the cache, sent to the UI loop and
 /// announced on the wake socket; an unchanged one is only sent (the UI loop skips the repaint).
 fn spawn_settings_fetch(
-    cache_path: PathBuf,
+    cache_path: Option<PathBuf>,
     cached: Option<SettingsSnapshot>,
     tx: Sender<SettingsSnapshot>,
     mut wake: UnixStream,
@@ -368,8 +368,10 @@ fn spawn_settings_fetch(
             let Some(snapshot) = initial_settings() else {
                 return;
             };
-            if cached.as_ref() != Some(&snapshot) {
-                let _ = settings_cache::store(&cache_path, &snapshot);
+            if let Some(path) = cache_path.as_deref()
+                && cached.as_ref() != Some(&snapshot)
+            {
+                let _ = settings_cache::store(path, &snapshot);
             }
             if tx.send(snapshot).is_ok() {
                 let _ = wake.write(&[1]);

@@ -12,6 +12,7 @@ use std::fs;
 use std::io;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
 
+use flamewm_api::paths::XdgDirs;
 use flamewm_remote_fs::{
     Cancel as RemoteCancel, Entry as RemoteEntry, Error, Kind, RemoteFs, TransferEvent, Url,
 };
@@ -613,16 +614,14 @@ pub fn display_text(url: &Url) -> String {
     }
 }
 
-/// Local cache for files opened from remote locations.
-pub fn cache_root() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"),
-            PathBuf::from,
-        )
-        .join("flamewm-explorer")
-        .join("remote")
+/// Local cache for files opened from remote locations. `None` without an absolute cache base, so
+/// downloads are never written into the working directory.
+pub fn cache_root() -> Option<PathBuf> {
+    cache_root_in(&XdgDirs::from_env())
+}
+
+fn cache_root_in(dirs: &XdgDirs) -> Option<PathBuf> {
+    Some(dirs.cache_dir()?.join("flamewm-explorer").join("remote"))
 }
 
 /// Per-URL cache file. Every open downloads again, so the cache never serves stale content.
@@ -662,6 +661,28 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn cache_root_needs_an_absolute_cache_base() {
+        let dirs = |vars: &[(&str, &str)]| {
+            XdgDirs::from_lookup(|key| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(*value))
+            })
+        };
+        assert_eq!(
+            cache_root_in(&dirs(&[("XDG_CACHE_HOME", "/cache")])),
+            Some(PathBuf::from("/cache/flamewm-explorer/remote"))
+        );
+        assert_eq!(
+            cache_root_in(&dirs(&[("XDG_CACHE_HOME", "rel"), ("HOME", "/home/u")])),
+            Some(PathBuf::from("/home/u/.cache/flamewm-explorer/remote"))
+        );
+        // Neither an unset HOME nor a relative cache base may leave downloads under the working directory.
+        assert_eq!(cache_root_in(&dirs(&[])), None);
+        assert_eq!(cache_root_in(&dirs(&[("XDG_CACHE_HOME", "rel")])), None);
     }
 
     #[test]

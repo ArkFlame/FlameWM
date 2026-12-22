@@ -329,14 +329,9 @@ pub(super) fn canvas_cache_path(
         BLUR_DOWNSCALE,
     )
         .hash(&mut hasher);
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".cache"))
-        })?;
+    // Absolute `XDG_CACHE_HOME` or `$HOME/.cache` only, so a relative value never writes into the cwd.
+    let dirs = flamewm_api::paths::XdgDirs::from_env();
+    let base = dirs.cache_dir()?;
     Some(
         base.join("flamewm/backdrops")
             .join(format!("{:016x}.canvas", hasher.finish())),

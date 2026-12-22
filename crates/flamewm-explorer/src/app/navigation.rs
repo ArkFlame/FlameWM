@@ -364,7 +364,11 @@ impl ExplorerApp {
             self.model.status = "Remote open needs the event loop".into();
             return;
         };
-        let local = remote::cache_path(&remote::cache_root(), &url, url.file_name());
+        let Some(cache_root) = remote::cache_root() else {
+            self.model.status = "Remote open needs an absolute HOME or XDG_CACHE_HOME".into();
+            return;
+        };
+        let local = remote::cache_path(&cache_root, &url, url.file_name());
         // Same-path re-open re-attaches instead of restarting: an unfinished download of
         // this URL to this exact destination is still in flight, and its completion
         // (`RemoteDownloaded { local, result: Ok(()) }`) opens the local copy

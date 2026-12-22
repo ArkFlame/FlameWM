@@ -7,21 +7,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::format::hex;
+use flamewm_api::paths::XdgDirs;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 
 const HEADER: &str = "flamewm-settings-cache 1";
 
 /// Cache file path: `$XDG_CACHE_HOME/flamewm/terminal/settings.snapshot`, else `~/.cache/...`.
+/// `None` without an absolute cache base, so the snapshot is never written into the working directory.
 #[must_use]
-pub fn cache_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from(".cache"));
-    base.join("flamewm")
-        .join("terminal")
-        .join("settings.snapshot")
+pub fn cache_path() -> Option<PathBuf> {
+    cache_path_in(&XdgDirs::from_env())
+}
+
+fn cache_path_in(dirs: &XdgDirs) -> Option<PathBuf> {
+    Some(
+        dirs.cache_dir()?
+            .join("flamewm")
+            .join("terminal")
+            .join("settings.snapshot"),
+    )
 }
 
 fn unhex(text: &str) -> Option<String> {
@@ -141,6 +145,41 @@ mod tests {
             decode("flamewm-settings-cache 1\nrevision 1\ntext 6162 zz\n"),
             None
         );
+    }
+
+    fn env_dirs(vars: &[(&str, &str)]) -> XdgDirs {
+        XdgDirs::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| std::ffi::OsString::from(*value))
+        })
+    }
+
+    #[test]
+    fn cache_path_needs_an_absolute_cache_base() {
+        assert_eq!(
+            cache_path_in(&env_dirs(&[
+                ("XDG_CACHE_HOME", "/cache"),
+                ("HOME", "/home/u")
+            ])),
+            Some(PathBuf::from("/cache/flamewm/terminal/settings.snapshot"))
+        );
+        // A relative XDG_CACHE_HOME is ignored, so the home fallback applies.
+        assert_eq!(
+            cache_path_in(&env_dirs(&[
+                ("XDG_CACHE_HOME", "relative"),
+                ("HOME", "/home/u")
+            ])),
+            Some(PathBuf::from(
+                "/home/u/.cache/flamewm/terminal/settings.snapshot"
+            ))
+        );
+        // Without an absolute base there is no cache: nothing is written under the working directory.
+        assert_eq!(
+            cache_path_in(&env_dirs(&[("XDG_CACHE_HOME", "relative")])),
+            None
+        );
+        assert_eq!(cache_path_in(&env_dirs(&[("HOME", "relative-home")])), None);
     }
 
     #[test]
