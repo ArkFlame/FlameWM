@@ -322,6 +322,12 @@ fn default_output(
     Ok(dir.join(name))
 }
 
+/// The XFixes pointer is positioned in X root coordinates, so it only lines up with pixels read
+/// from the X11 root. Screencopy frames are output-local, so the pointer is skipped for them.
+fn draws_pointer(requested: bool, from_screencopy: bool) -> bool {
+    requested && !from_screencopy
+}
+
 fn new_file(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<(), String>,
@@ -692,6 +698,7 @@ fn run(args: &[String]) -> Result<(), String> {
         println!("{}", path.display());
         return Ok(());
     }
+    let from_screencopy = full_image.is_some();
     let mut captured = if let Some(full) = full_image {
         full.crop(rect)?
     } else {
@@ -701,7 +708,10 @@ fn run(args: &[String]) -> Result<(), String> {
     backend.finish();
     // The pointer is optional: a failed XFixes readback is reported once and the image is saved
     // without it, so a broken cursor extension cannot abort an otherwise valid capture.
-    if o.cursor
+    if o.cursor && from_screencopy {
+        eprintln!("FlameWM: --cursor is not drawn on Wayland screencopy captures");
+    }
+    if draws_pointer(o.cursor, from_screencopy)
         && let Err(error) = capture::blend_cursor(&conn, &mut captured, rect)
     {
         eprintln!("FlameWM: cursor unavailable; continuing without pointer: {error}");
@@ -1024,6 +1034,14 @@ mod tests {
         .expect("custom path");
         assert_eq!(fs::read(&custom).unwrap(), b"custom");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_is_blended_only_for_x11_root_pixels() {
+        assert!(draws_pointer(true, false), "X11 root capture keeps the pointer");
+        assert!(!draws_pointer(true, true), "screencopy pixels are output-local");
+        assert!(!draws_pointer(false, false), "no --cursor, no pointer");
+        assert!(!draws_pointer(false, true));
     }
 
     #[test]
