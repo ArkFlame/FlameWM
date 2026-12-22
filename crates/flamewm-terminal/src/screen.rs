@@ -469,13 +469,11 @@ impl Screen {
         if cols_changed {
             let blank = Cell::blank(Color::Default);
             for line in &mut self.primary {
-                line.resize(cols, blank);
-                repair_wide_at(line, cols);
+                resize_line(line, cols, blank);
             }
             if self.alt_active {
                 for line in &mut self.alt {
-                    line.resize(cols, blank);
-                    repair_wide_at(line, cols);
+                    resize_line(line, cols, blank);
                 }
             }
         }
@@ -523,6 +521,7 @@ impl Screen {
             }
             Ordering::Greater => {
                 let grow = rows - self.rows;
+                // A pulled line keeps its soft-wrap mark through the width change, as a live row does.
                 // One capacity for the whole batch: growing the window never reallocates the pull list per row.
                 let mut pulled = Vec::with_capacity(grow);
                 if !self.alt_active {
@@ -534,8 +533,7 @@ impl Screen {
                             .scrollback_bytes
                             .saturating_sub(history.charged_bytes());
                         let mut line = history.cells().into_owned();
-                        line.resize(cols, Cell::blank(Color::Default));
-                        repair_wide_at(&mut line, cols);
+                        resize_line(&mut line, cols, Cell::blank(Color::Default));
                         pulled.push(line);
                     }
                 }
@@ -660,11 +658,41 @@ impl Screen {
         }
     }
 
+    /// A line feed from the program: the row the cursor leaves really ends, so any soft-wrap mark on it is cleared.
     fn linefeed(&mut self) {
+        self.set_wrap_mark(self.row, false);
+        self.step_down();
+    }
+
+    /// Autowrap at the right margin: the row the cursor leaves continues on the next row, so it gets the soft-wrap mark.
+    fn autowrap_linefeed(&mut self) {
+        self.set_wrap_mark(self.row, true);
+        self.step_down();
+    }
+
+    /// Moves the cursor down one row, scrolling the region when it is at the bottom.
+    fn step_down(&mut self) {
         if self.row == self.scroll_bottom {
             self.scroll_up(1);
         } else if self.row + 1 < self.rows {
             self.row += 1;
+        }
+    }
+
+    /// Sets or clears the soft-wrap mark on live row `row`, its last cell. A mark is not a content change, so the row
+    /// is not marked dirty: the glyphs and attributes drawn stay the same.
+    fn set_wrap_mark(&mut self, row: usize, on: bool) {
+        let last = self.cols - 1;
+        let grid = if self.alt_active {
+            &mut self.alt
+        } else {
+            &mut self.primary
+        };
+        let cell = &mut grid[row][last];
+        if on {
+            cell.attrs |= attr::WRAPPED;
+        } else {
+            cell.attrs &= !attr::WRAPPED;
         }
     }
 
@@ -781,7 +809,7 @@ impl Screen {
         }
         if self.wrap_next && self.autowrap {
             self.col = 0;
-            self.linefeed();
+            self.autowrap_linefeed();
             self.wrap_next = false;
         }
         if self.col + width > self.cols {
@@ -789,7 +817,7 @@ impl Screen {
                 return;
             }
             self.col = 0;
-            self.linefeed();
+            self.autowrap_linefeed();
         }
         let row = self.row;
         let col = self.col;
@@ -1012,6 +1040,22 @@ impl Screen {
     }
 }
 
+/// Pads or cuts `line` to `cols` cells and keeps its soft-wrap mark on the new last cell. The mark only means
+/// something on the last cell, so a mark a shift left mid-line is cleared first and cannot become one later.
+fn resize_line(line: &mut Line, cols: usize, blank: Cell) {
+    let wrapped = line
+        .last()
+        .is_some_and(|cell| cell.attrs & attr::WRAPPED != 0);
+    for cell in line.iter_mut() {
+        cell.attrs &= !attr::WRAPPED;
+    }
+    line.resize(cols, blank);
+    repair_wide_at(line, cols);
+    if wrapped && let Some(last) = line.last_mut() {
+        last.attrs |= attr::WRAPPED;
+    }
+}
+
 /// Repairs a double-width pair cut at `boundary`, the seam between cells `boundary - 1` and `boundary`: a WIDE
 /// lead whose SPACER is gone, or a SPACER whose lead is gone, becomes blank with its background kept, exactly as
 /// the write paths blank the orphan half. Only the two cells the seam separates are read, so a line without a
@@ -1062,7 +1106,7 @@ impl Perform for Screen {
             // Same wrap rule as `put_char`, once per run instead of once per cell.
             if self.wrap_next && self.autowrap {
                 self.col = 0;
-                self.linefeed();
+                self.autowrap_linefeed();
                 self.wrap_next = false;
             }
             let (row, col, cols, pen) = (self.row, self.col, self.cols, self.pen);

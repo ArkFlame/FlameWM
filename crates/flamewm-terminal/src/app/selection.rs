@@ -140,6 +140,8 @@ impl App {
         // joined copy handed back to the caller.
         let mut out = String::new();
         let mut first = true;
+        // A row that ended at the margin continues on the next one: its text joins without a newline.
+        let mut previous_wrapped = false;
         // One decoded-line buffer for the whole selection: copying a long scrollback range no longer allocates a
         // `Line` per selected line.
         let mut decoded = crate::screen::Line::new();
@@ -154,10 +156,14 @@ impl App {
                 }
                 decoded.as_slice()
             };
-            if !first {
+            if !first && !previous_wrapped {
                 out.push('\n');
             }
             first = false;
+            let wrapped = line
+                .last()
+                .is_some_and(|cell| cell.attrs & crate::screen::attr::WRAPPED != 0);
+            previous_wrapped = wrapped;
             let mut from = if index == span.start.0 {
                 span.start.1
             } else {
@@ -185,9 +191,12 @@ impl App {
                     out.extend(screen.combining_marks(cell).iter().copied());
                 }
             }
-            // Trim this line's trailing blanks only, so a later empty line still adds its own newline.
-            let trimmed = out[line_start..].trim_end().len();
-            out.truncate(line_start + trimmed);
+            // Trim this line's trailing blanks only, so a later empty line still adds its own newline. A wrapped row keeps
+            // them: a blank at the margin is text the next row continues.
+            if !wrapped {
+                let trimmed = out[line_start..].trim_end().len();
+                out.truncate(line_start + trimmed);
+            }
         }
         pane.selection_text = out;
         true

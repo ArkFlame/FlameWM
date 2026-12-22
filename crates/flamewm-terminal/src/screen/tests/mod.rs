@@ -728,3 +728,64 @@ fn mark_table_reclaims_entries_of_dropped_lines() {
         sequence(70_000).as_slice()
     );
 }
+
+fn wrapped(cell: &Cell) -> bool {
+    cell.attrs & attr::WRAPPED != 0
+}
+
+#[test]
+fn autowrap_marks_the_row_it_leaves_and_a_line_feed_does_not() {
+    let mut screen = Screen::new(4, 2, 10);
+    feed(&mut screen, b"abcdef");
+    assert!(
+        wrapped(&screen.line(0)[3]),
+        "the row cut at the margin is soft-wrapped"
+    );
+    assert!(
+        !wrapped(&screen.line(1)[3]),
+        "the row still being written is not"
+    );
+    let mut hard = Screen::new(4, 2, 10);
+    feed(&mut hard, b"abcd\r\nef");
+    assert!(
+        !wrapped(&hard.line(0)[3]),
+        "an exact-width line ended by CR LF is a real line end"
+    );
+}
+
+#[test]
+fn a_line_feed_clears_the_mark_of_the_row_it_leaves() {
+    let mut screen = Screen::new(4, 2, 10);
+    feed(&mut screen, b"abcdef\x1b[1;1H\n");
+    assert_eq!(screen.cursor(), (1, 0));
+    assert!(!wrapped(&screen.line(0)[3]));
+    assert_eq!(
+        text(&screen, 0),
+        "abcd",
+        "the glyphs are untouched by the mark"
+    );
+}
+
+#[test]
+fn the_mark_moves_with_its_row_into_scrollback() {
+    let mut screen = Screen::new(4, 2, 100);
+    feed(&mut screen, b"abcdefghijk");
+    assert_eq!(screen.scrollback_len(), 1);
+    assert!(wrapped(&screen.line_abs(0).expect("scrollback line")[3]));
+    assert!(
+        wrapped(&screen.line(0)[3]),
+        "the second row also wrapped into the third"
+    );
+    assert!(!wrapped(&screen.line(1)[3]));
+}
+
+#[test]
+fn a_resize_keeps_the_mark_on_the_new_last_cell() {
+    let mut screen = Screen::new(4, 2, 10);
+    feed(&mut screen, b"abcdef");
+    screen.resize(6, 2);
+    assert!(wrapped(&screen.line(0)[5]));
+    assert!(!wrapped(&screen.line(0)[3]));
+    screen.resize(3, 2);
+    assert!(wrapped(&screen.line(0)[2]));
+}

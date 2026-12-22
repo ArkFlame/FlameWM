@@ -19,6 +19,9 @@ pub mod attr {
     pub const WIDE: u16 = 64;
     /// Second cell of a double-width character; holds no glyph of its own.
     pub const SPACER: u16 = 128;
+    /// Last cell of a row whose text continues on the next row: the row ended at the right margin (autowrap), not at a
+    /// line feed. It rides with the row through scrolls and scrollback, and copy joins such rows without a newline.
+    pub const WRAPPED: u16 = 256;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
