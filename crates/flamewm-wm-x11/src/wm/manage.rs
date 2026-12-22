@@ -259,16 +259,25 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// EWMH leaves splash placement to the client; the WM centres a splash window once on the work
-    /// area before its first map. Other popup types keep their requested position.
+    /// EWMH leaves splash placement to the client; the WM centres a splash window once before its
+    /// first map: over its `WM_TRANSIENT_FOR` parent when that is a managed window, else on the
+    /// work area. Other popup types keep their requested position.
     pub(super) fn centre_splash(&self, window: Window, types: &[Atom]) -> Result<(), ReplyError> {
         if !types.contains(&self.atoms.net_wm_window_type_splash) {
             return Ok(());
         }
         let geometry = self.conn.get_geometry(window)?.reply()?;
         let work = self.placement_work_area();
+        // KWin centres a splash on its main window when it names one (placement.cpp,
+        // placeOnMainWindow). A failed property read falls back to the work area.
+        let anchor = self
+            .read_transient_for(window)
+            .ok()
+            .flatten()
+            .and_then(|owner| self.clients.get(&owner))
+            .map_or(work, |parent| parent.placement.current);
         let frame = super::transient_placement::centre_over_parent(
-            work,
+            anchor,
             i32::from(geometry.width),
             i32::from(geometry.height),
             work,
