@@ -62,16 +62,16 @@ pub(super) fn apply_border(
         style.border_color = ColorValue::Literal(Color::TRANSPARENT);
         return Ok(());
     }
-    let mut parts = input.split_ascii_whitespace();
-    let (Some(width), Some("solid"), Some(color), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    // split_values keeps `rgba(0, 0, 0, .5)` and `var(--a, #fff)` as one token; a plain
+    // whitespace split would cut the colour function apart and reject valid CSS.
+    let values = split_values(input);
+    let [width, "solid", color] = values.as_slice() else {
         return Err(format!(
             "border shorthand '{input}' is unsupported; expected 'none', '0', or '<px> solid <color>'"
         ));
     };
-    let width = parse_px(width)?;
-    let color = parse_color_value(color, variables)?;
+    let width = parse_px(*width)?;
+    let color = parse_color_value(*color, variables)?;
     style.border_width = width;
     style.border_color = color;
     Ok(())

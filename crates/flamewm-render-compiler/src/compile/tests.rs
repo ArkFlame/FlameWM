@@ -88,6 +88,23 @@ fn css_border_reset_rejects_unsupported_values_without_partial_mutation() {
 }
 
 #[test]
+fn css_border_shorthand_keeps_colour_functions_whole() {
+    let output = compile_body(
+        r#"<body><style>.rgba { border: 1px solid rgba(0, 0, 0, 0.5); }</style><div id="rgba" class="rgba">r</div></body>"#,
+    );
+    assert_eq!(style_of(&output, "rgba").border_width, 1.0);
+    assert_eq!(
+        style_of(&output, "rgba").border_color,
+        ColorValue::Literal(Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 128
+        })
+    );
+}
+
+#[test]
 fn scrollbar_width_none_hides_scrollbars_per_node() {
     let output = compile_str(
         r#"<body><div class="list" id="list">x</div><div id="plain">x</div></body>"#,
