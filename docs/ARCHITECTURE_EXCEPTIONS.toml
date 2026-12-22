@@ -274,6 +274,13 @@ canonical_target = "crates/flamewm-wm/src/session_diagnostics.rs"
 remove_by = "0.3.0"
 
 [[exception]]
+path = "crates/flamewm-wm/src/bin/flamewm-session.rs"
+capability = "j11-g08-prefixed-env"
+reason = "`DISPLAY` names the X display whose component control socket a live reload addresses; it is the X connection name, not a FlameWM setting."
+canonical_target = "crates/flamewm-session-core/src/component_reload.rs"
+remove_by = "0.3.0"
+
+[[exception]]
 path = "crates/flamewm-wm/src/session_diagnostics.rs"
 capability = "x11rb-symbol"
 reason = "The diagnostics probe calls `x11rb::connect` to test whether the display answers at all."
