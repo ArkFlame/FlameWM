@@ -334,10 +334,11 @@ fn parse_all_at(mut buf: &[u8], depth: u8) -> Result<Vec<Pod>, PodError> {
     Ok(out)
 }
 
+/// Requires the body to be exactly `N` bytes. A longer body is malformed too: accepting its
+/// prefix would silently drop trailing bytes and hide a size or type mismatch from the peer.
 fn fixed<const N: usize>(type_: u32, body: &[u8]) -> Result<[u8; N], PodError> {
-    body.get(..N)
-        .and_then(|b| b.try_into().ok())
-        .ok_or(PodError::BadBody { type_ })
+    // `<[u8; N]>::try_from(&[u8])` succeeds only when the lengths are equal.
+    body.try_into().map_err(|_| PodError::BadBody { type_ })
 }
 
 fn decode_body(type_: u32, body: &[u8], depth: u8) -> Result<Pod, PodError> {
@@ -553,6 +554,31 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_ne_bytes());
         bytes.extend_from_slice(&TYPE_INT.to_ne_bytes());
         bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(parse(&bytes), Err(PodError::BadBody { type_: TYPE_INT }));
+    }
+
+    #[test]
+    fn oversized_fixed_body_is_rejected_not_truncated() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_ne_bytes());
+        bytes.extend_from_slice(&TYPE_INT.to_ne_bytes());
+        bytes.extend_from_slice(&[0; 8]);
+        assert_eq!(parse(&bytes), Err(PodError::BadBody { type_: TYPE_INT }));
+    }
+
+    #[test]
+    fn choice_element_size_must_match_child_type() {
+        // Declares 8-byte elements of TYPE_INT (whose fixed body is 4 bytes): malformed.
+        let mut body = Vec::new();
+        body.extend_from_slice(&CHOICE_NONE.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        body.extend_from_slice(&8u32.to_ne_bytes());
+        body.extend_from_slice(&TYPE_INT.to_ne_bytes());
+        body.extend_from_slice(&[0; 8]);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(body.len() as u32).to_ne_bytes());
+        bytes.extend_from_slice(&TYPE_CHOICE.to_ne_bytes());
+        bytes.extend_from_slice(&body);
         assert_eq!(parse(&bytes), Err(PodError::BadBody { type_: TYPE_INT }));
     }
 
