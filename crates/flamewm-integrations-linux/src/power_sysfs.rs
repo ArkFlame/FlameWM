@@ -211,9 +211,11 @@ pub fn state_of(status: Option<&str>) -> PowerState {
 }
 
 /// Combines the system batteries into one indicator. Percent is the rounded mean of the readable
-/// batteries; state prefers an active flow, then Full, then Unknown.
+/// batteries; state prefers an active flow, then Full, then Unknown. When no battery reports a level
+/// the result is "no battery" rather than 0%, so `merge_power` can use `UPower` and no false caution
+/// glyph shows.
 fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
-    if batteries.is_empty() {
+    if batteries.iter().all(|battery| battery.percent.is_none()) {
         return PowerSnapshot {
             available: ServiceAvailability::Available,
             ..PowerSnapshot::default()
@@ -759,6 +761,27 @@ mod tests {
         assert!(snapshot.present);
         assert_eq!(snapshot.percent, 100);
         assert_eq!(snapshot.state, PowerState::Unknown);
+    }
+
+    #[test]
+    fn battery_without_any_level_yields_to_upower_instead_of_zero_percent() {
+        let sysfs = FakeSysfs::new("nolevel");
+        sysfs.device("BAT0", &[("type", "Battery"), ("status", "Discharging")]);
+        let from_sysfs = read_power_supply(&sysfs.root);
+        assert!(!from_sysfs.present);
+        let upower = PowerSnapshot {
+            available: ServiceAvailability::Available,
+            present: true,
+            percent: 80,
+            state: PowerState::Discharging,
+            cpu_percent: None,
+            power_rate_mw: None,
+            time_to_empty_secs: None,
+            time_to_full_secs: None,
+        };
+        let merged = merge_power(from_sysfs, upower);
+        assert!(merged.present);
+        assert_eq!(merged.percent, 80);
     }
 
     #[test]
