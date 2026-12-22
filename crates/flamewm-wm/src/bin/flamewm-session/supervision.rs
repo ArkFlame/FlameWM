@@ -337,10 +337,8 @@ pub(super) fn supervise(
                             record_failure(&recovery.record);
                             let _ = stop_role(&mut children[0]);
                             check_stop(stop_requested)?;
-                            children[0] = spawn_replacement(fallback_plan(
-                                &role_plans[0],
-                                &log_path_text(),
-                            ))?;
+                            children[0] =
+                                spawn_replacement(fallback_plan(&role_plans[0], &log_path_text()))?;
                         }
                         // Dependents reuse the original launch plans, strictly after WM readiness.
                         for plan in role_plans.iter().skip(1) {

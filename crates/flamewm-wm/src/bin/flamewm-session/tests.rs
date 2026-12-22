@@ -456,7 +456,10 @@ fn exited_desktop_replacement_drops_its_slot_and_the_session_keeps_running() {
         "session returned before the window manager exited"
     );
     assert!(result.is_ok(), "supervise failed: {result:?}");
-    assert!(children[1].retired, "the replacement's slot was not dropped");
+    assert!(
+        children[1].retired,
+        "the replacement's slot was not dropped"
+    );
     assert_eq!(
         children[1].child.id(),
         desktop_pid,
@@ -482,7 +485,11 @@ fn failed_respawn_fallback_keeps_its_spent_budget_and_never_restarts_the_origina
     desktop.child.wait().expect("wait for desktop crash");
     let role_plans = [
         wm_plan.clone(),
-        test_plan(SessionRole::Desktop, "/nonexistent/flamewm-test-desktop", &[]),
+        test_plan(
+            SessionRole::Desktop,
+            "/nonexistent/flamewm-test-desktop",
+            &[],
+        ),
         test_plan(SessionRole::Shell, "/bin/sleep", &["30"]),
     ];
     let mut children = vec![spawn(wm_plan).expect("spawn window manager"), desktop];
