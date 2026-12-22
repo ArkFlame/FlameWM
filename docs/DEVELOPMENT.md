@@ -24,7 +24,7 @@ The Wayland session is developed in `crates/flamewm-wm-wayland` against
 cargo check -p flamewm-wm-wayland --features drm   # native backend compiles
 cargo test -p flamewm-wm-wayland --features drm    # logind, frame planner, probe tables (no GPU needed)
 ./scripts/tests/wayland-session-matrix.sh          # wrapper backend/gate matrix (no display needed)
-flamewm-wayland --backend=nested                   # nested winit window inside the current session
+FLAMEWM_WAYLAND_BACKEND=nested flamewm-wayland                 # nested winit window inside the current session
 flamewm-wayland --capabilities                     # build facts only, no seat access
 ```
 
