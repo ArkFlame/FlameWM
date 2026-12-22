@@ -1,8 +1,8 @@
 use super::*;
 
-fn payload(state: u32, symbol: u64) -> String {
+fn payload(state: u32, symbol: u64, input_text: Option<&str>) -> String {
     let mut out = String::new();
-    typed_key_payload(state, symbol, None, &mut out);
+    typed_key_payload(state, symbol, input_text, &mut out);
     out
 }
 
@@ -11,7 +11,7 @@ fn input_method_text_wins_over_keysym_for_legacy_and_composed_keys() {
     // Greek alpha (0x7e1) has no keysym-to-character path, so only the input method can type it.
     assert_eq!(printable_text(0x7e1, Some("α")), Some("α".to_string()));
     assert_eq!(
-        payload_with_text(0, 0x7e1, Some("α")),
+        payload(0, 0x7e1, Some("α")),
         "\u{1f}Keysym(0x7e1)\u{1f}α"
     );
     // A composed character (dead acute then e) arrives as the method's text for the `e` press.
@@ -24,14 +24,8 @@ fn input_method_text_wins_over_keysym_for_legacy_and_composed_keys() {
 #[test]
 fn control_text_from_the_input_method_is_not_typed_text() {
     assert_eq!(printable_text(XK_RETURN, Some("\r")), None);
-    assert_eq!(payload_with_text(0, XK_RETURN, Some("\r")), "\u{1f}Return\u{1f}");
+    assert_eq!(payload(0, XK_RETURN, Some("\r")), "\u{1f}Return\u{1f}");
     assert_eq!(keyboard_text(XK_RETURN, Some("\r")), Some("\n".to_string()));
-}
-
-fn payload_with_text(state: u32, symbol: u64, input_text: Option<&str>) -> String {
-    let mut out = String::new();
-    typed_key_payload(state, symbol, input_text, &mut out);
-    out
 }
 
 #[test]
@@ -50,21 +44,21 @@ fn plain_altgr_and_alt_keys_carry_text_while_ctrl_and_super_do_not() {
 
 #[test]
 fn ctrl_a_is_key_a_with_ctrl_and_no_text() {
-    assert_eq!(payload(CONTROL_MASK, 'a' as u64), "Ctrl\u{1f}a\u{1f}");
+    assert_eq!(payload(CONTROL_MASK, 'a' as u64, None), "Ctrl\u{1f}a\u{1f}");
     assert_eq!(
-        payload(CONTROL_MASK | SHIFT_MASK, 'A' as u64),
+        payload(CONTROL_MASK | SHIFT_MASK, 'A' as u64, None),
         "Ctrl+Shift\u{1f}A\u{1f}"
     );
 }
 
 #[test]
 fn plain_and_altgr_keys_carry_their_text() {
-    assert_eq!(payload(0, 'q' as u64), "\u{1f}q\u{1f}q");
-    assert_eq!(payload(MOD5_MASK, '@' as u64), "\u{1f}@\u{1f}@");
-    assert_eq!(payload(MOD1_MASK, 'q' as u64), "Alt\u{1f}q\u{1f}q");
-    assert_eq!(payload(MOD1_MASK, '.' as u64), "Alt\u{1f}.\u{1f}.");
+    assert_eq!(payload(0, 'q' as u64, None), "\u{1f}q\u{1f}q");
+    assert_eq!(payload(MOD5_MASK, '@' as u64, None), "\u{1f}@\u{1f}@");
+    assert_eq!(payload(MOD1_MASK, 'q' as u64, None), "Alt\u{1f}q\u{1f}q");
+    assert_eq!(payload(MOD1_MASK, '.' as u64, None), "Alt\u{1f}.\u{1f}.");
     assert_eq!(
-        payload(MOD1_MASK, XK_BACK_SPACE),
+        payload(MOD1_MASK, XK_BACK_SPACE, None),
         "Alt\u{1f}BackSpace\u{1f}"
     );
 }

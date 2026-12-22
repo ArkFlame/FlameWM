@@ -3,12 +3,14 @@
 //! supplies the text a key inserts. With no input method the context stays null and callers keep
 //! the keysym path.
 
+use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_ulong};
 use std::ptr;
 
 use crate::xlib::{
-    Display, FOCUS_OUT, KEY_PRESS, Status, Window, XCreateIC, XEvent, XFilterEvent, XIC,
-    XKeyEvent, XOpenIM, XSetICFocus, XSetLocaleModifiers, XUnsetICFocus, Xutf8LookupString,
+    Display, FOCUS_IN, FOCUS_OUT, KEY_PRESS, Status, Window, XCloseIM, XCreateIC, XDestroyIC,
+    XEvent, XFilterEvent, XIC, XIM, XKeyEvent, XOpenIM, XSetICFocus, XSetLocaleModifiers,
+    XUnsetICFocus, Xutf8LookupString, x_error_seen, x_io_broken,
 };
 
 // glibc and musl both define LC_CTYPE as 0.
@@ -25,10 +27,16 @@ const XLOOKUP_CHARS: Status = 2;
 const XLOOKUP_BOTH: Status = 4;
 const XBUFFER_OVERFLOW: Status = -1;
 
+/// Whether an LC_CTYPE name is single-byte, so the method has no Unicode text to give.
+fn is_byte_ctype_locale(ctype: &[u8]) -> bool {
+    matches!(ctype, b"C" | b"POSIX")
+}
+
 /// The input context of one native window. `context` stays null when the display has no usable
 /// input method, and every method then does nothing.
 pub(crate) struct TextInput {
     window: Window,
+    im: XIM,
     context: XIC,
     focused: bool,
 }
@@ -38,23 +46,28 @@ impl TextInput {
     ///
     /// # Safety
     ///
-    /// `display` must be a live Xlib display and `window` a window on it. Xlib closes input
-    /// methods and their contexts in `XCloseDisplay`, so nothing else releases them.
+    /// `display` must be a live Xlib display and `window` a window on it. The owner drops this
+    /// value before `XCloseDisplay`, which releases the method and context.
     pub(crate) unsafe fn open(display: *mut Display, window: Window) -> Self {
         let mut text_input = Self {
             window,
+            im: ptr::null_mut(),
             context: ptr::null_mut(),
             focused: false,
         };
-        // SAFETY: the literals are NUL-terminated. Unicode text needs a multibyte LC_CTYPE, so the
-        // process adopts the environment's locale before the method opens.
+        // SAFETY: the literals are NUL-terminated. Unicode text needs a multibyte LC_CTYPE: the
+        // environment's locale is adopted, and C/POSIX (single-byte) falls back to C.UTF-8.
         unsafe {
-            setlocale(LC_CTYPE, c"".as_ptr());
+            let adopted = setlocale(LC_CTYPE, c"".as_ptr());
+            if adopted.is_null() || is_byte_ctype_locale(CStr::from_ptr(adopted).to_bytes()) {
+                setlocale(LC_CTYPE, c"C.UTF-8".as_ptr());
+            }
             XSetLocaleModifiers(c"".as_ptr());
             let im = XOpenIM(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             if im.is_null() {
                 return text_input;
             }
+            text_input.im = im;
             text_input.context = XCreateIC(
                 im,
                 c"inputStyle".as_ptr(),
@@ -76,11 +89,11 @@ impl TextInput {
         // SAFETY: xany is the common prefix of every XEvent variant.
         let (kind, window) = unsafe { (event.type_, event.xany.window) };
         if window == self.window {
-            if kind == KEY_PRESS {
-                // A key press is the first sign of keyboard focus here, so it focuses the context.
-                self.set_focus(true);
-            } else if kind == FOCUS_OUT {
-                self.set_focus(false);
+            match kind {
+                // Focus-in, or a key press on this window, gives the context focus.
+                KEY_PRESS | FOCUS_IN => self.set_focus(true),
+                FOCUS_OUT => self.set_focus(false),
+                _ => {}
             }
         }
         // SAFETY: event is a complete XEvent from the display it names; Xlib only reads it.
@@ -138,5 +151,38 @@ impl TextInput {
                 XUnsetICFocus(self.context);
             }
         }
+    }
+}
+
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        // Same backstop as X11App::drop: after an I/O error or a failed X request the display may
+        // be dead, so Xlib is not called again and the handles leak with it.
+        if x_io_broken() || x_error_seen() {
+            return;
+        }
+        // SAFETY: the owner drops this before XCloseDisplay. Each handle came from this display and
+        // is released once: the context first, then the method that owns it.
+        unsafe {
+            if !self.context.is_null() {
+                XDestroyIC(self.context);
+            }
+            if !self.im.is_null() {
+                XCloseIM(self.im);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_byte_ctype_locale;
+
+    #[test]
+    fn only_c_and_posix_are_single_byte_ctype() {
+        assert!(is_byte_ctype_locale(b"C"));
+        assert!(is_byte_ctype_locale(b"POSIX"));
+        assert!(!is_byte_ctype_locale(b"C.UTF-8"));
+        assert!(!is_byte_ctype_locale(b"en_US.UTF-8"));
     }
 }

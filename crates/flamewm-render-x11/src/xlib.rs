@@ -796,6 +796,8 @@ unsafe extern "C" {
     pub fn XCreateIC(im: XIM, ...) -> XIC;
     pub fn XSetICFocus(ic: XIC);
     pub fn XUnsetICFocus(ic: XIC);
+    pub fn XDestroyIC(ic: XIC);
+    pub fn XCloseIM(im: XIM) -> Status;
     pub fn XFilterEvent(event: *mut XEvent, window: Window) -> Bool;
     pub fn Xutf8LookupString(
         ic: XIC,
