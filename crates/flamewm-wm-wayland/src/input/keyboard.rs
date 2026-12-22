@@ -568,6 +568,8 @@ impl State {
             // behind the lock (close, focus cycling, launchers), so none is intercepted. A release
             // whose press a shortcut consumed before the lock is dropped too: the lock client never
             // saw that press, and the pending entry must not outlive its key.
+            // A latch armed before the lock must not reach the first shortcut after unlock.
+            self.sticky.clear();
             let _ = self.pin_focus_to_lock();
             keyboard.input::<(), _>(self, keycode, key_state, serial, time, |state, _, _| {
                 if key_state == KeyState::Released

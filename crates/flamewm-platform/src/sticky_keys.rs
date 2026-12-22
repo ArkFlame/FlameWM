@@ -88,6 +88,13 @@ impl StickyKeys {
         }
     }
 
+    /// Drops any armed or locked latch but keeps the feature enabled. Used when the session locks:
+    /// keys typed on the lock screen never pass the filter, so a latch must not survive into the
+    /// first shortcut after unlock.
+    pub fn clear(&mut self) {
+        self.state = Latch::Idle;
+    }
+
     #[must_use]
     pub const fn latch(&self) -> Latch {
         self.state
