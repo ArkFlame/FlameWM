@@ -820,6 +820,11 @@ impl ShellLoop {
         // Compare against the last published dock frame by reference, so an idle tick does not
         // clone the frame, the name list or the entry list just to throw them away.
         let squared = settings.squared_corners;
+        // A settings edit past the slot cut changes only the hidden pins, which leaves the visible
+        // dock unchanged; refresh them here so the next pin write does not resurrect a removed one.
+        if self.dock_hidden_pins != layout.hidden_pins {
+            self.dock_hidden_pins.clone_from(&layout.hidden_pins);
+        }
         let unchanged = self.dock_last.as_ref().is_some_and(|last| {
             last.0 == frame
                 && last.1 == placed
@@ -895,7 +900,6 @@ impl ShellLoop {
                 // `dock_entries` is the single retained copy of the entries; the retained key
                 // compares against it, so a rebuild clones them once instead of twice.
                 self.dock_entries.clone_from(&layout.entries);
-                self.dock_hidden_pins.clone_from(&layout.hidden_pins);
                 self.dock_last = Some((frame.clone(), placed, names, squared));
                 // A rebuilt slot table may put a different app under the stationary pointer.
                 // Drop the old identity until the next real hover event hit-tests the new geometry.
@@ -1924,6 +1928,9 @@ impl ShellLoop {
                 let mut ids = self.stored_dock_pins();
                 if !ids.contains(&entry.app_id)
                     && ids.len() < flamewm_shell_core::dock::MAX_VISIBLE_PINS
+                    // Hidden pins are written back after the visible ones, so they count too.
+                    && ids.len() + self.dock_hidden_pins.len()
+                        < flamewm_platform::settings::DOCK_PINNED_MAX
                     && dock::can_keep_in_dock(&entry.app_id)
                 {
                     ids.push(entry.app_id.clone());
