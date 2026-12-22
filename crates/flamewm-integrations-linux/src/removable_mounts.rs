@@ -633,7 +633,10 @@ mod tests {
     fn bounded_run_reports_a_missing_program() {
         let error = run_bounded("/nonexistent/flamewm-test-binary", &[], UDISKS_TIMEOUT)
             .expect_err("missing program");
-        assert!(error.starts_with("/nonexistent/flamewm-test-binary unavailable"), "{error}");
+        assert!(
+            error.starts_with("/nonexistent/flamewm-test-binary unavailable"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -643,8 +646,10 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<io::Result<std::process::ExitStatus>>();
         let mut killed = false;
         let started = Instant::now();
-        let error = wait_bounded("stuck", &receiver, Duration::from_millis(50), || killed = true)
-            .expect_err("a silent waiter must time out");
+        let error = wait_bounded("stuck", &receiver, Duration::from_millis(50), || {
+            killed = true
+        })
+        .expect_err("a silent waiter must time out");
         assert!(error.contains("timed out"), "{error}");
         assert!(killed, "the kill is sent before the call returns");
         assert!(started.elapsed() < Duration::from_secs(5));
