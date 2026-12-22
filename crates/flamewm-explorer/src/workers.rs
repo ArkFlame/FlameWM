@@ -528,7 +528,9 @@ pub(crate) fn trash_one(path: &Path) -> std::io::Result<Undo> {
         })
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
-/// Undo (`undoing`) or redo the newest entry of the bounded history and report it in status text.
+/// Undo (`undoing`) or redo the newest operation of the bounded history and report it in status text.
+/// An operation that stops part-way leaves the items it did not reach on their stack, so the rest of
+/// the batch can still be reverted or re-applied.
 pub(crate) fn history_step(
     undoing: bool,
     trash: &mut dyn FnMut(&Path) -> std::io::Result<Undo>,
@@ -536,36 +538,29 @@ pub(crate) fn history_step(
     let mut journal = jobs::journal()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let group = if undoing { journal.take_last() } else { journal.take_redo() };
+    let Some(group) = group else {
+        return Err(if undoing { "Nothing to undo" } else { "Nothing to redo" }.to_owned());
+    };
+    let total = group.len();
+    let label = jobs::describe_group(&group);
+    let jobs::Applied { done, rest, error } = jobs::apply_group(&group, undoing, trash);
+    let count = done.len();
+    // Entries that went through move to the other stack; the ones not reached stay where they were.
     if undoing {
-        let Some(entry) = journal.take_last() else {
-            return Err("Nothing to undo".to_owned());
-        };
-        match jobs::undo_with(&entry, trash) {
-            Ok(next) => {
-                let text = format!("Undid: {}", jobs::describe(&entry));
-                journal.push_redo(next);
-                Ok(text)
-            }
-            Err(error) => {
-                journal.restore(entry);
-                Err(format!("Undo failed: {error}"))
-            }
-        }
+        if !done.is_empty() { journal.push_redo(done); }
+        if !rest.is_empty() { journal.push_undo(rest); }
     } else {
-        let Some(entry) = journal.take_redo() else {
-            return Err("Nothing to redo".to_owned());
-        };
-        match jobs::redo_with(&entry, trash) {
-            Ok(next) => {
-                let text = format!("Redid: {}", jobs::describe(&next));
-                journal.push_undo(next);
-                Ok(text)
-            }
-            Err(error) => {
-                journal.push_redo(entry);
-                Err(format!("Redo failed: {error}"))
-            }
+        if !done.is_empty() { journal.push_undo(done); }
+        if !rest.is_empty() { journal.push_redo(rest); }
+    }
+    let verb = if undoing { "Undid" } else { "Redid" };
+    match error {
+        None => Ok(format!("{verb}: {label}")),
+        Some(error) if count == 0 => {
+            Err(format!("{} failed: {error}", if undoing { "Undo" } else { "Redo" }))
         }
+        Some(error) => Err(format!("{verb} {count} of {total} items; stopped: {error}")),
     }
 }
 pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {

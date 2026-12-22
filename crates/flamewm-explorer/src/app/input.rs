@@ -2109,11 +2109,12 @@ impl ExplorerApp {
                 self.busy = false;
                 self.cancel = CancellationToken::new();
                 if let Some(sources) = cut_sources.as_ref() {
-                    // Partial moves keep only the failed sources for a safe retry; the system list is spent.
+                    // Every source the cut did not move (failed, skipped or never reached) stays cut for a
+                    // retry; the system list is spent, so its full copy is not moved a second time.
                     self.model.clipboard = settle_cut(
                         self.model.clipboard.take(),
                         sources,
-                        report.failed_sources.clone(),
+                        report.unmoved.clone(),
                     );
                     self.system_spent = Some(sources.clone());
                 }

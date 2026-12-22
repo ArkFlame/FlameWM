@@ -1261,6 +1261,9 @@ pub struct BatchReport {
     pub failed: usize,
     pub first_error: Option<String>,
     pub failed_sources: Vec<PathBuf>,
+    /// Top-level sources still in place: failed, skipped, cancelled before their turn, or partly merged.
+    /// A cut keeps exactly these for a retry.
+    pub unmoved: Vec<PathBuf>,
     pub skipped: usize,
     pub cancelled: bool,
     pub undo: Vec<jobs::Undo>,
@@ -1285,6 +1288,7 @@ impl BatchReport {
         if self.first_error.is_none() {self.first_error=other.first_error;}
         if self.first_access_denied.is_none() {self.first_access_denied=other.first_access_denied;}
         self.failed_sources.extend(other.failed_sources);
+        self.unmoved.extend(other.unmoved);
         self.skipped+=other.skipped;
         self.cancelled|=other.cancelled;
         self.undo.extend(other.undo);

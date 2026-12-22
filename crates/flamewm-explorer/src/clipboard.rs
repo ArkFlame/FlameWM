@@ -24,17 +24,20 @@ pub fn resolve_paste(
     in_app.cloned()
 }
 
-/// Updates the in-app clipboard after a cut batch finished. A cut that moved everything
-/// clears the clipboard; a partial move keeps only the failed sources for a safe retry.
-/// Clipboards that hold other content, or copies, are left untouched.
+/// Updates the in-app clipboard after a cut batch finished. `unmoved` are the sources still in place
+/// (failed, skipped or never reached); they stay cut for a retry, and a fully moved cut clears the
+/// clipboard. A cut that came from the system list (nothing in-app) keeps its retry set too. Other
+/// content, and copies, are left untouched.
 #[must_use]
 pub fn settle_cut(
     clipboard: Option<FileClip>,
     sources: &[PathBuf],
-    failed: Vec<PathBuf>,
+    unmoved: Vec<PathBuf>,
 ) -> Option<FileClip> {
+    let retry = (!unmoved.is_empty()).then_some((unmoved, true));
     match clipboard {
-        Some((paths, true)) if paths == sources => (!failed.is_empty()).then_some((failed, true)),
+        Some((paths, true)) if paths == sources => retry,
+        None => retry,
         other => other,
     }
 }
@@ -132,6 +135,25 @@ mod tests {
             settle_cut(clip, &[p("/a"), p("/b")], vec![p("/b")]),
             Some((vec![p("/b")], true))
         );
+    }
+
+    #[test]
+    fn settle_cut_keeps_unreached_and_skipped_sources_after_cancel() {
+        let clip = Some((vec![p("/a"), p("/b"), p("/c")], true));
+        // Cancelled after `/a` moved: `/b` and `/c` were never attempted and must stay cut.
+        assert_eq!(
+            settle_cut(clip, &[p("/a"), p("/b"), p("/c")], vec![p("/b"), p("/c")]),
+            Some((vec![p("/b"), p("/c")], true))
+        );
+    }
+
+    #[test]
+    fn settle_cut_keeps_retry_set_when_the_cut_came_from_the_system_list() {
+        assert_eq!(
+            settle_cut(None, &[p("/a"), p("/b")], vec![p("/a")]),
+            Some((vec![p("/a")], true))
+        );
+        assert_eq!(settle_cut(None, &[p("/a")], vec![]), None);
     }
 
     #[test]

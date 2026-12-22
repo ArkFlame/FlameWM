@@ -2,15 +2,20 @@
 //! verified cross-device moves, conflict policy and the undo journal.
 //! All filesystem I/O runs on the worker thread; the UI only sends requests.
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{lchown, symlink, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{renameat_with, RenameFlags, CWD};
+use rustix::fs::{
+    lgetxattr, lgetxattr_query, llistxattr, llistxattr_query, lsetxattr, renameat_with,
+    RenameFlags, XattrFlags, CWD,
+};
 use rustix::io::Errno;
 
 use flamewm_desktop_core::paste::{check_removable, check_writable_directory};
@@ -27,6 +32,7 @@ const CHUNK_UNKNOWN: usize = 128 * 1024;
 /// Guards against huge or deeply nested trees while counting on the worker.
 pub const MAX_COUNT_ITEMS: u64 = 1_000_000;
 pub const MAX_COUNT_DEPTH: usize = 128;
+/// Operations (journal groups, not items) kept on each of the undo and redo stacks.
 const MAX_UNDO: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,29 +140,31 @@ pub enum Undo {
     Copied { from: PathBuf, to: PathBuf, id: Option<FileId> },
 }
 
-/// Bounded undo and redo stacks. A new operation clears redo; undo and redo move entries between the stacks.
+/// Bounded undo and redo stacks of operation groups. One user action (a batch, a trash, a rename) is
+/// one group, so undo and redo reverse it as a whole. A new operation clears redo.
 #[derive(Debug, Default)]
-pub struct Journal { entries: Vec<Undo>, redo: Vec<Undo> }
+pub struct Journal { entries: Vec<Vec<Undo>>, redo: Vec<Vec<Undo>> }
 impl Journal {
+    /// Records one operation as a single group. An operation that changed nothing keeps the history as it was.
     pub fn record(&mut self, entries: impl IntoIterator<Item = Undo>) {
+        let group: Vec<Undo> = entries.into_iter().collect();
+        if group.is_empty() { return; }
         self.redo.clear();
-        self.push_undo_entries(entries);
+        self.push_undo(group);
     }
-    fn push_undo_entries(&mut self, entries: impl IntoIterator<Item = Undo>) {
-        self.entries.extend(entries);
+    pub fn take_last(&mut self) -> Option<Vec<Undo>> { self.entries.pop() }
+    /// Puts a group on the undo stack. Entries produced by a redo keep the redo stack.
+    pub fn push_undo(&mut self, group: Vec<Undo>) {
+        self.entries.push(group);
         let excess = self.entries.len().saturating_sub(MAX_UNDO);
         self.entries.drain(..excess);
     }
-    pub fn take_last(&mut self) -> Option<Undo> { self.entries.pop() }
-    pub fn restore(&mut self, entry: Undo) { self.entries.push(entry); }
-    /// Keeps an entry produced by a redo, without clearing the redo stack.
-    pub fn push_undo(&mut self, entry: Undo) { self.push_undo_entries([entry]); }
-    pub fn push_redo(&mut self, entry: Undo) {
-        self.redo.push(entry);
+    pub fn push_redo(&mut self, group: Vec<Undo>) {
+        self.redo.push(group);
         let excess = self.redo.len().saturating_sub(MAX_UNDO);
         self.redo.drain(..excess);
     }
-    pub fn take_redo(&mut self) -> Option<Undo> { self.redo.pop() }
+    pub fn take_redo(&mut self) -> Option<Vec<Undo>> { self.redo.pop() }
     #[must_use] pub fn len(&self) -> usize { self.entries.len() }
     #[must_use] pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 }
@@ -172,6 +180,15 @@ impl Journal {
         Undo::Created { path } => format!("new folder {}", name(path)),
         Undo::Trashed { original, .. } => format!("trash of {}", name(original)),
         Undo::Copied { to, .. } => format!("copy {}", name(to)),
+    }
+}
+
+/// Status text for one journal group. A batch names its first item and its size.
+#[must_use] pub fn describe_group(group: &[Undo]) -> String {
+    match group {
+        [] => "nothing".to_owned(),
+        [only] => describe(only),
+        [first, ..] => format!("{} ({} items)", describe(first), group.len()),
     }
 }
 
@@ -251,6 +268,41 @@ pub fn redo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>)
             Ok(Undo::Copied { from: from.clone(), to: to.clone(), id: FileId::of(to) })
         }
     }
+}
+
+/// What happened when a journal group was reversed or re-applied.
+#[derive(Debug)]
+pub struct Applied {
+    /// Entries that went through, as their counterpart for the other stack, in recorded order.
+    pub done: Vec<Undo>,
+    /// Entries that did not go through, in recorded order. They stay on the stack they came from.
+    pub rest: Vec<Undo>,
+    /// The refusal that stopped the group, if any. The entry that raised it is in `rest`.
+    pub error: Option<io::Error>,
+}
+
+/// Reverses (`undoing`) or re-applies a whole group. Undo runs newest-first and redo runs oldest-first,
+/// so the group's order is kept in both directions. Stops at the first entry that refuses, which leaves
+/// a partial batch exactly as far as it got.
+pub fn apply_group(group: &[Undo], undoing: bool,
+    trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> Applied {
+    let len = group.len();
+    let mut applied = Vec::with_capacity(len);
+    let mut error = None;
+    let mut reached = 0;
+    while reached < len {
+        let index = if undoing { len - 1 - reached } else { reached };
+        let result = if undoing { undo_with(&group[index], trash) } else { redo_with(&group[index], trash) };
+        match result {
+            Ok(next) => applied.push((index, next)),
+            Err(refusal) => { error = Some(refusal); break; }
+        }
+        reached += 1;
+    }
+    applied.sort_unstable_by_key(|(index, _)| *index);
+    let done = applied.into_iter().map(|(_, next)| next).collect();
+    let rest = if undoing { group[..len - reached].to_vec() } else { group[reached..].to_vec() };
+    Applied { done, rest, error }
 }
 
 fn cancelled() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, "cancelled") }
@@ -415,15 +467,22 @@ fn copy_chunk(from: &Path, to: &Path) -> usize {
         .unwrap_or(CHUNK_FALLBACK)
 }
 
+/// What a copy must keep. A plain copy keeps content, mode and mtime. A cross-device move deletes its
+/// source afterwards, so its copy also keeps extended attributes and the owner, and every write is
+/// synced before the source goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyKind { Plain, MoveSource }
+
 /// Copies into a fresh staging entry. Symlinks are recreated, never followed.
 /// Permissions are preserved; hardlinks become independent copies. The returned
 /// totals describe exactly what was written, so a cross-device move can verify
 /// the copy without walking the destination a second time.
-fn copy_tree(from: &Path, to: &Path, cancel: &CancellationToken, sink: &mut impl TransferSink) -> io::Result<Totals> {
+fn copy_tree(from: &Path, to: &Path, cancel: &CancellationToken, sink: &mut impl TransferSink,
+    kind: CopyKind) -> io::Result<Totals> {
     // One transfer buffer per top-level copy: a fresh zeroed `Vec` per file was the largest
     // allocation cost when copying trees of many small files. It is filled on first use, so a
     // directory-only copy allocates nothing. The size follows the block devices involved.
-    let mut walk = CopyWalk { buffer: Vec::new(), chunk: copy_chunk(from, to), totals: Totals::default() };
+    let mut walk = CopyWalk { buffer: Vec::new(), chunk: copy_chunk(from, to), totals: Totals::default(), kind };
     copy_tree_with(from, to, cancel, sink, &mut walk, 0)?;
     Ok(walk.totals)
 }
@@ -433,6 +492,36 @@ struct CopyWalk {
     buffer: Vec<u8>,
     chunk: usize,
     totals: Totals,
+    kind: CopyKind,
+}
+
+/// Carries over what a cross-device move would otherwise lose: every extended attribute (ACLs, file
+/// capabilities, SELinux labels, user attributes) and the owner. A refusal is an error, so the move
+/// keeps its source. Never follows a symlink.
+fn keep_metadata(from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    copy_xattrs(from, to).map_err(|error| io::Error::new(error.kind(), format!(
+        "{}: extended attributes could not be kept: {error}", from.display())))?;
+    lchown(to, Some(meta.uid()), Some(meta.gid())).map_err(|error| io::Error::new(error.kind(), format!(
+        "{}: owner could not be kept: {error}", from.display())))
+}
+
+fn copy_xattrs(from: &Path, to: &Path) -> io::Result<()> {
+    let names_len = match llistxattr_query(from) {
+        Ok(len) => len,
+        // A filesystem without extended attributes has none to lose.
+        Err(error) if error == Errno::NOTSUP => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if names_len == 0 { return Ok(()); }
+    let mut names = vec![0_u8; names_len];
+    let used = llistxattr(from, &mut names[..])?;
+    for name in names[..used].split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+        let name = OsStr::from_bytes(name);
+        let mut value = vec![0_u8; lgetxattr_query(from, name)?];
+        let read = lgetxattr(from, name, &mut value[..])?;
+        lsetxattr(to, name, &value[..read], XattrFlags::empty())?;
+    }
+    Ok(())
 }
 
 fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
@@ -443,8 +532,10 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
     if cancel.is_cancelled() { return Err(cancelled()); }
     let meta = fs::symlink_metadata(from)?;
     walk.totals.items += 1;
+    let keep = walk.kind == CopyKind::MoveSource;
     if meta.file_type().is_symlink() {
-        return symlink(fs::read_link(from)?, to);
+        symlink(fs::read_link(from)?, to)?;
+        return if keep { keep_metadata(from, to, &meta) } else { Ok(()) };
     }
     if meta.is_dir() {
         fs::create_dir(to)?;
@@ -459,14 +550,15 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
             from_child.pop();
             to_child.pop();
         }
-        // Every file is `sync_all`ed, but its directory entry is only durable once the directory
-        // is: a cross-device move deletes the source right after, so a power loss must not leave
-        // entries that exist on neither side. Best effort, like the parent sync in `publish`.
+        // A cross-device move deletes the source right after, so its directory entries must be
+        // durable before that: a power loss must not leave entries that exist on neither side.
+        // Best effort, like the parent sync in `publish`.
         let _ = File::open(to).and_then(|dir| {
-            dir.sync_all()?;
+            if keep { dir.sync_all()?; }
             // Children are written, so the directory mtime is final; restore the source one.
             meta.modified().and_then(|modified| dir.set_modified(modified))
         });
+        if keep { keep_metadata(from, to, &meta)?; }
         return fs::set_permissions(to, meta.permissions());
     }
     if !meta.is_file() {
@@ -493,7 +585,10 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
     if let Ok(modified) = meta.modified() {
         let _ = output.set_modified(modified);
     }
-    output.sync_all()?;
+    if keep {
+        output.sync_all()?;
+        keep_metadata(from, to, &meta)?;
+    }
     drop(output);
     walk.totals.bytes += written;
     fs::set_permissions(to, meta.permissions())
@@ -501,9 +596,9 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
 
 /// Atomically publish a staging entry. `replace=false` uses renameat2(NOREPLACE)
 /// so a path created after the existence check is never overwritten.
-fn publish(staging: &Path, to: &Path, replace: bool) -> io::Result<()> {
+fn publish(staging: &Path, to: &Path, replace: bool, kind: CopyKind) -> io::Result<()> {
     rename_into(staging, to, replace)?;
-    if let Some(parent) = to.parent() {
+    if let (CopyKind::MoveSource, Some(parent)) = (kind, to.parent()) {
         let _ = File::open(parent).and_then(|dir| dir.sync_all());
     }
     Ok(())
@@ -539,8 +634,8 @@ fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &Cancell
     reject_into_self(from, to)?;
     let staging = staging_path(to);
     register_staging(&staging);
-    let result = copy_tree(from, &staging, cancel, sink)
-        .and_then(|totals| publish(&staging, to, replace).map(|()| totals));
+    let result = copy_tree(from, &staging, cancel, sink, CopyKind::Plain)
+        .and_then(|totals| publish(&staging, to, replace, CopyKind::Plain).map(|()| totals));
     forget_staging(&staging);
     if result.is_err() {
         let _ = remove_entry(&staging);
@@ -580,7 +675,7 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         .and_then(|before| rename_into(from, &parked, false).map(|()| before).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", from.display()))
         }))
-        .and_then(|before| publish(&staging, to, replace).map(|()| before).map_err(|error| {
+        .and_then(|before| publish(&staging, to, replace, CopyKind::MoveSource).map(|()| before).map_err(|error| {
             match rename_into(&parked, from, false) {
                 Ok(()) => error,
                 Err(restore) => io::Error::new(error.kind(), format!(
@@ -658,7 +753,7 @@ fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> 
 fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<u64> {
     let before = tree_fingerprint(from, cancel)?;
-    let copied = copy_tree(from, staging, cancel, sink)?;
+    let copied = copy_tree(from, staging, cancel, sink, CopyKind::MoveSource)?;
     let want = count_tree(from, cancel)?;
     if want.errors != 0 || want != copied || tree_fingerprint(from, cancel)? != before {
         return Err(io::Error::other("copy verification failed; source kept"));
@@ -976,23 +1071,42 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
 pub fn transfer_batch_with(sources: &[PathBuf], directory: &Path, move_it: bool, conflict: Conflict,
     cancel: &CancellationToken, sink: &mut impl TransferSink) -> BatchReport {
     let mut outcome = BatchReport::default();
-    for source in sources {
-        if cancel.is_cancelled() { outcome.cancelled = true; break; }
+    for (index, source) in sources.iter().enumerate() {
+        if cancel.is_cancelled() {
+            outcome.cancelled = true;
+            outcome.unmoved.extend_from_slice(&sources[index..]);
+            break;
+        }
         match transfer_one(source, directory, move_it, conflict, cancel, sink) {
             Ok(Step::Done(undo)) => {
                 outcome.completed += 1;
                 outcome.undo.extend(undo);
                 sink.item_done();
             }
-            Ok(Step::Skipped) => outcome.skipped += 1,
+            Ok(Step::Skipped) => {
+                outcome.skipped += 1;
+                outcome.unmoved.push(source.clone());
+            }
             Ok(Step::Merged(report)) => {
+                // A folder that kept anything (failed, skipped or cancelled inside) is still a source left behind.
+                if report.failed > 0 || report.skipped > 0 || report.cancelled {
+                    outcome.unmoved.push(source.clone());
+                }
                 outcome.append(report);
-                if outcome.cancelled { break; }
+                if outcome.cancelled {
+                    outcome.unmoved.extend_from_slice(&sources[index + 1..]);
+                    break;
+                }
                 sink.item_done();
             }
             Err(error) => {
-                if cancel.is_cancelled() { outcome.cancelled = true; break; }
+                if cancel.is_cancelled() {
+                    outcome.cancelled = true;
+                    outcome.unmoved.extend_from_slice(&sources[index..]);
+                    break;
+                }
                 outcome.record(source, Err(error));
+                outcome.unmoved.push(source.clone());
             }
         }
     }
@@ -1386,25 +1500,27 @@ mod tests {
         let mut journal = Journal::default();
         journal.record(report.undo.clone());
         // Undo trashes the copy and keeps the original.
-        let entry = journal.take_last().unwrap();
-        undo_with(&entry, &mut fake_trash).unwrap();
+        let group = journal.take_last().unwrap();
+        undo_with(&group[0], &mut fake_trash).unwrap();
         assert!(!copy.exists() && src.exists());
-        journal.push_redo(entry);
+        journal.push_redo(group);
         // Redo copies it back from the source.
-        let entry = journal.take_redo().unwrap();
-        let next = redo_with(&entry, &mut fake_trash).unwrap();
+        let group = journal.take_redo().unwrap();
+        let next = redo_with(&group[0], &mut fake_trash).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"data");
         // The redo copy is a new object, so the entry carries its fresh identity.
         let copied = Undo::Copied { from: src.clone(), to: copy.clone(), id: FileId::of(&copy) };
         assert_eq!(next, copied);
-        journal.push_undo(next);
+        journal.push_undo(vec![next]);
         assert_eq!(journal.len(), 1);
         assert!(journal.take_redo().is_none());
-        // A new operation drops the redo history; the undo stack is capped.
-        journal.push_redo(Undo::Created { path: scratch.path().join("gone") });
+        // A new operation drops the redo history; the undo stack is capped in operations.
+        journal.push_redo(vec![Undo::Created { path: scratch.path().join("gone") }]);
         journal.record([Undo::Created { path: scratch.path().join("new") }]);
         assert!(journal.take_redo().is_none());
-        journal.record((0..MAX_UNDO + 10).map(|n| Undo::Created { path: scratch.path().join(n.to_string()) }));
+        for n in 0..MAX_UNDO + 10 {
+            journal.record([Undo::Created { path: scratch.path().join(n.to_string()) }]);
+        }
         assert_eq!(journal.len(), MAX_UNDO);
         assert_eq!(describe(&Undo::Copied { from: src, to: copy, id: None }), "copy src.txt");
     }
@@ -1570,5 +1686,137 @@ mod tests {
         let chunk = copy_chunk(scratch.path(), scratch.path());
         assert!((CHUNK_UNKNOWN..=CHUNK_ROTATIONAL).contains(&chunk));
         assert!(chunk.is_power_of_two());
+    }
+
+    fn no_trash(_: &Path) -> io::Result<Undo> {
+        Err(io::Error::other("no trash in test"))
+    }
+
+    #[test]
+    fn batch_is_one_journal_group_and_undo_reverts_every_item() {
+        let scratch = Scratch::new("group");
+        let src = scratch.path().join("src");
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let sources: Vec<PathBuf> = (0..3).map(|n| {
+            let path = src.join(format!("f{n}"));
+            fs::write(&path, b"x").unwrap();
+            path
+        }).collect();
+        let outcome = transfer_batch_with(&sources, &dest, true, Conflict::KeepBoth,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.completed, 3, "{outcome:?}");
+
+        let mut journal = Journal::default();
+        journal.record(outcome.undo);
+        assert_eq!(journal.len(), 1, "a batch is one operation");
+        let group = journal.take_last().unwrap();
+        let undone = apply_group(&group, true, &mut no_trash);
+        assert!(undone.error.is_none(), "{undone:?}");
+        assert_eq!(undone.done.len(), 3);
+        assert!(undone.rest.is_empty());
+        assert!(sources.iter().all(|path| path.exists()));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+
+        // Redo replays the same group forwards, so the batch moves again in one step.
+        let redone = apply_group(&undone.done, false, &mut no_trash);
+        assert!(redone.error.is_none(), "{redone:?}");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+        assert!(sources.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn partial_undo_reverts_what_it_reached_and_keeps_the_rest_in_order() {
+        let scratch = Scratch::new("partial-undo");
+        let src = scratch.path().join("src");
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let sources: Vec<PathBuf> = (0..3).map(|n| {
+            let path = src.join(format!("f{n}"));
+            fs::write(&path, b"x").unwrap();
+            path
+        }).collect();
+        let outcome = transfer_batch_with(&sources, &dest, true, Conflict::KeepBoth,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.completed, 3, "{outcome:?}");
+        let recorded = outcome.undo.clone();
+
+        // Another program rewrites f1 in the destination: its undo refuses, so undo stops there.
+        fs::write(dest.join("f1"), b"replaced with a longer body").unwrap();
+        let applied = apply_group(&recorded, true, &mut no_trash);
+        assert!(applied.error.is_some());
+        assert_eq!(applied.done.len(), 1, "only f2 was reversed");
+        assert_eq!(applied.rest, recorded[..2].to_vec(), "f0 and f1 stay in recorded order");
+        assert!(src.join("f2").exists());
+        assert!(!src.join("f0").exists() && !src.join("f1").exists());
+        assert!(dest.join("f0").exists() && dest.join("f1").exists());
+    }
+
+    #[test]
+    fn empty_operation_changes_nothing_in_the_journal() {
+        let mut journal = Journal::default();
+        journal.push_redo(vec![Undo::Created { path: PathBuf::from("/redo") }]);
+        journal.record(std::iter::empty());
+        assert!(journal.is_empty());
+        assert!(journal.take_redo().is_some(), "an empty operation keeps the redo history");
+    }
+
+    #[test]
+    fn cancelled_batch_reports_every_unreached_source_as_unmoved() {
+        let scratch = Scratch::new("unmoved-cancel");
+        let src = scratch.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let sources: Vec<PathBuf> = ["a", "b", "c"].iter().map(|name| src.join(name)).collect();
+        for path in &sources {
+            fs::write(path, vec![1_u8; 4096]).unwrap();
+        }
+        let dest = scratch.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        // The first written chunk cancels: `a` is cut short and `b` and `c` are never attempted.
+        let outcome = transfer_batch_with(&sources, &dest, false, Conflict::KeepBoth, &cancel,
+            &mut |_: u64| trigger.cancel());
+        assert!(outcome.cancelled, "{outcome:?}");
+        assert_eq!(outcome.completed, 0);
+        assert_eq!(outcome.unmoved, sources, "nothing moved, so every source stays cut");
+        assert_eq!(staging_left(&dest), 0);
+    }
+
+    #[test]
+    fn skipped_source_is_reported_unmoved_while_the_rest_moves() {
+        let scratch = Scratch::new("unmoved-skip");
+        let src = scratch.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("taken"), b"new").unwrap();
+        fs::write(src.join("free"), b"new").unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("taken"), b"old").unwrap();
+        let sources = vec![src.join("taken"), src.join("free")];
+        let outcome = transfer_batch_with(&sources, &dest, true, Conflict::Skip,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!((outcome.completed, outcome.skipped), (1, 1), "{outcome:?}");
+        assert_eq!(outcome.unmoved, vec![src.join("taken")]);
+        assert!(src.join("taken").exists());
+        assert!(!src.join("free").exists());
+    }
+
+    #[test]
+    fn cross_device_style_copy_keeps_extended_attributes() {
+        let scratch = Scratch::new("xattr");
+        let src = scratch.path().join("tagged.txt");
+        fs::write(&src, b"tag").unwrap();
+        if rustix::fs::lsetxattr(&src, "user.flamewm.test", b"kept", XattrFlags::empty()).is_err() {
+            eprintln!("skipped: filesystem has no user extended attributes");
+            return;
+        }
+        let kept = scratch.path().join("kept.txt");
+        copy_tree(&src, &kept, &CancellationToken::new(), &mut |_| {}, CopyKind::MoveSource).unwrap();
+        let mut value = [0_u8; 16];
+        let len = rustix::fs::lgetxattr(&kept, "user.flamewm.test", &mut value[..]).unwrap();
+        assert_eq!(&value[..len], b"kept");
     }
 }
