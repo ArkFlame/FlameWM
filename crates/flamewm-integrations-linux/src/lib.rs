@@ -60,6 +60,8 @@ pub mod resource_sweep_io;
 pub mod resource_systemd;
 pub mod resource_systemd_backend;
 pub mod sender_pin;
+#[cfg(feature = "pulse-audio")]
+mod steam_audio;
 pub mod themes;
 
 pub use absent_service::AbsentRetry;

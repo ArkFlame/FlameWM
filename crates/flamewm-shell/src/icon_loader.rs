@@ -43,6 +43,12 @@ fn resolve_icon_raster(
     let accept = |raster: &Rgb8Raster| !is_brand_fallback(raster);
     candidate_names(name)
         .find_map(|candidate| resolver.prepare_name(candidate, size).ok().filter(accept))
+        // Steam may omit a per-game icon when no desktop shortcut was created.
+        .or_else(|| {
+            name.strip_prefix("steam_icon_")
+                .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|_| resolver.prepare_name("steam", size).ok().filter(accept))
+        })
         // A missing launcher icon still shows a normal application icon from the
         // current theme (theme inheritance and pixmaps included), not a blank row.
         // The bundled glyph is only the last resort when the theme has none of them.

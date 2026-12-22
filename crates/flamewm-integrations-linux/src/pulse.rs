@@ -1311,7 +1311,7 @@ fn stream_snapshot_from_proplist(
     muted: bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> AudioStreamSnapshot {
-    AudioStreamSnapshot {
+    let mut stream = AudioStreamSnapshot {
         id,
         endpoint_id,
         // Same bound as the proplist text: a 10 KiB (or 70 KiB, past the 64 KiB line limit that
@@ -1324,7 +1324,9 @@ fn stream_snapshot_from_proplist(
         icon_name: sanitize_stream_text(lookup("application.icon_name")),
         process_binary: sanitize_stream_text(lookup("application.process.binary")),
         media_name: sanitize_stream_text(lookup("media.name")),
-    }
+    };
+    crate::steam_audio::enrich_legacy_stream(&mut stream, lookup("application.process.id"));
+    stream
 }
 
 /// Drops control characters, trims, and bounds proplist text; empty text becomes `None`.

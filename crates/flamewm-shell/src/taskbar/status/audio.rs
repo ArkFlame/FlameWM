@@ -685,12 +685,22 @@ fn desktop_entry_for_stream<'a>(
     let binary = identity_text(stream.process_binary.as_deref())
         .map(executable_basename)
         .filter(|value| !value.is_empty());
-    for value in [app_id, binary].into_iter().flatten() {
+    // Steam's app ID identifies the game. A shared engine binary can belong to
+    // several games and must not select another game's desktop entry.
+    let candidates = if app_id.is_some_and(|id| id.starts_with("steam_app_")) {
+        [app_id, None]
+    } else {
+        [app_id, binary]
+    };
+    for value in candidates.into_iter().flatten() {
         for candidate in crate::icon_loader::candidate_names(value) {
             if let Some(application) = match_candidate(candidate.as_ref()) {
                 return Some(application);
             }
         }
+    }
+    if app_id.is_some_and(|id| id.starts_with("steam_app_")) {
+        return None;
     }
     let binary = binary?;
     applications.iter().find(|application| {
@@ -1346,5 +1356,34 @@ mod tests {
             stream_identity(&generic, &[]).icon_name,
             crate::icon_loader::GENERIC_APP_ICON
         );
+    }
+
+    #[test]
+    fn steam_game_identity_never_matches_a_shared_engine_desktop() {
+        let engine = desktop_application(
+            "other-game.desktop",
+            "Other game",
+            "other-game",
+            "hl_linux",
+            "hl_linux",
+        );
+        let game = AudioStreamSnapshot {
+            app_id: Some("steam_app_70".to_owned()),
+            app_name: Some("Half-Life".to_owned()),
+            process_binary: Some("hl_linux".to_owned()),
+            icon_name: Some("steam_icon_70".to_owned()),
+            ..stream(9)
+        };
+        let identity = stream_identity(&game, &[engine]);
+        assert_eq!(identity.display_name, "Half-Life");
+        assert_eq!(identity.icon_name, "steam_icon_70");
+        let exact = desktop_application(
+            "steam_app_70.desktop",
+            "Half-Life",
+            "steam_icon_70",
+            "",
+            "steam",
+        );
+        assert_eq!(stream_identity(&game, &[exact]).display_name, "Half-Life");
     }
 }
