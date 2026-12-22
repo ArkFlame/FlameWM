@@ -33,7 +33,9 @@ fn owned_file_matches(path: &Path, contents: &str) -> bool {
     {
         return false;
     }
-    fs::read(path).is_ok_and(|existing| existing == contents.as_bytes())
+    // Bounded, regular-file-only read: the stat above can be raced by a swap.
+    flamewm_api::safe_config::read_bounded(path)
+        .is_ok_and(|existing| existing == contents.as_bytes())
 }
 
 fn atomic_owned_file(path: &Path, contents: &str) -> Result<(), String> {
@@ -379,10 +381,13 @@ fn remove_owned_brave_override(path: &Path) -> Result<(), String> {
         && !metadata.file_type().is_file() {
             return Err("Brave overlay is not a regular file; preserving it".to_owned());
         }
-    let content = match fs::read_to_string(path) {
+    // Bounded read. An oversized or non-UTF-8 file is not ours: preserve it, do not remove it.
+    let content = match flamewm_api::safe_config::read_text(path) {
         Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.to_string()),
+        Err(flamewm_api::safe_config::ReadFailure::NotFound) => return Ok(()),
+        Err(failure) => {
+            return Err(flamewm_api::safe_config::failure_reason(failure).to_owned());
+        }
     };
     let legacy = content
         .lines()
