@@ -560,15 +560,27 @@ impl Write for EncoderInput {
 
 impl FrameSink for EncoderInput {
     /// Waits in `poll(POLLOUT)` for at most `timeout`. Returns early on `EINTR` as well,
-    /// so the caller re-checks its stop, deadline and stall bounds.
+    /// so the caller re-checks its stop, deadline and stall bounds. A reader that hung up
+    /// (`POLLERR`, `POLLHUP`) or a dead descriptor (`POLLNVAL`) is reported here as
+    /// `BrokenPipe`: such a pipe never drains, so it must not look writable and make the
+    /// caller poll again.
     fn wait_writable(&mut self, timeout: Duration) -> io::Result<()> {
         let timeout = Timespec {
-            tv_sec: timeout.as_secs() as _,
-            tv_nsec: timeout.subsec_nanos().into(),
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
         };
         let mut fds = [PollFd::new(&self.0, PollFlags::OUT)];
         match poll(&mut fds, Some(&timeout)) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Ok(_) => {
+                if fds[0]
+                    .revents()
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "encoder pipe closed"));
+                }
+                Ok(())
+            }
+            Err(rustix::io::Errno::INTR) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
