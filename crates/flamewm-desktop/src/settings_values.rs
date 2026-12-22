@@ -63,6 +63,7 @@ pub(crate) const DESKTOP_CONSUMED_KEYS: &[&str] = &[
     "surfaceOutlineColor",
     "surfaceOutlineOpacity",
     "textColor",
+    "textScalePercent",
     "textShadow",
     "textSize",
     "timeSize",

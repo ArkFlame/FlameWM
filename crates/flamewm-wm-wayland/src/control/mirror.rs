@@ -372,8 +372,7 @@ impl Service {
         // Blue light filter: the compositor has no DRM gamma ramp through Smithay, so it paints the
         // shared amber veil instead. One comparison per turn keeps this off the paint path.
         if let Some(config) = self.blue_light_config.get() {
-            let blue_light =
-                flamewm_api::blue_light::resolve_at(config, local_clock()).intensity;
+            let blue_light = flamewm_api::blue_light::resolve_at(config, local_clock()).intensity;
             if state.blue_light_intensity != blue_light {
                 state.blue_light_intensity = blue_light;
                 // The intensity is a lane of the DRM scene cache's veil stamp, so an

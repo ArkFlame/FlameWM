@@ -138,6 +138,7 @@ impl<D: UiDocumentAccess> UiDocumentAccess for Recording<'_, D> {
     fn ui_text_scale(&mut self, scale: f32) -> Result<(), String> {
         self.inner.ui_text_scale(scale)
     }
+
     fn ui_text_shadow(&mut self, enabled: bool) -> Result<(), String> {
         self.inner.ui_text_shadow(enabled)
     }

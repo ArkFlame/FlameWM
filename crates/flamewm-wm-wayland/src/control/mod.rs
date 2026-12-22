@@ -19,7 +19,6 @@ use std::time::Instant;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::background::BackgroundState;
-use flamewm_api::blue_light::resolve_at;
 use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputSnapshot};
 use flamewm_api::input::PointerPosition;
 use flamewm_api::panels::PanelsSnapshot;
