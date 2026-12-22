@@ -16,22 +16,26 @@ fn failed_connects_back_off_and_cap() {
 }
 
 #[test]
-fn slow_failed_connect_waits_the_full_cap() {
+fn slow_failed_connect_waits_the_full_cap_from_its_end() {
     let start = Instant::now();
+    let slow = std::time::Duration::from_secs(25);
+    let end = start + slow;
     let mut retry = BusRetry::new();
-    retry.failed_after(start, SLOW_CONNECT_ATTEMPT);
+    retry.failed_after(start, slow);
     assert_eq!(retry.delay, BUS_RETRY_MAX);
-    assert!(!retry.due(start + BUS_RETRY_MIN));
-    assert!(retry.due(start + BUS_RETRY_MAX));
+    assert!(!retry.due(end + BUS_RETRY_MIN));
+    assert!(!retry.due(end + BUS_RETRY_MAX - std::time::Duration::from_millis(1)));
+    assert!(retry.due(end + BUS_RETRY_MAX));
 }
 
 #[test]
 fn fast_failed_connect_keeps_doubling() {
     let start = Instant::now();
+    let fast = std::time::Duration::from_millis(1);
     let mut retry = BusRetry::new();
-    retry.failed_after(start, std::time::Duration::from_millis(1));
+    retry.failed_after(start, fast);
     assert_eq!(retry.delay, BUS_RETRY_MIN * 2);
-    assert!(retry.due(start + BUS_RETRY_MIN));
+    assert!(retry.due(start + fast + BUS_RETRY_MIN));
 }
 
 #[test]

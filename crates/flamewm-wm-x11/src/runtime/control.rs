@@ -40,14 +40,15 @@ impl BusRetry {
         self.delay = (self.delay * 2).min(BUS_RETRY_MAX);
     }
 
-    /// [`Self::failed`] for an attempt that blocked the reactor for `elapsed`. A slow attempt means the
-    /// daemon is alive but unresponsive, and every retry stalls the WM again, so it waits the full cap
-    /// instead of doubling toward it.
-    pub(super) fn failed_after(&mut self, now: Instant, elapsed: std::time::Duration) {
+    /// [`Self::failed`] for an attempt that started at `started` and blocked the reactor for
+    /// `elapsed`. A slow attempt means the daemon is alive but unresponsive, and every retry stalls
+    /// the WM again, so it waits the full cap instead of doubling toward it. The wait runs from the
+    /// end of the attempt.
+    pub(super) fn failed_after(&mut self, started: Instant, elapsed: std::time::Duration) {
         if elapsed >= SLOW_CONNECT_ATTEMPT {
             self.delay = BUS_RETRY_MAX;
         }
-        self.failed(now);
+        self.failed(started + elapsed);
     }
 }
 
