@@ -779,3 +779,42 @@ fn secret_agent_cancel_with_args_replies_invalid_args() {
     );
     assert_error_reply(&message, "org.freedesktop.DBus.Error.InvalidArgs");
 }
+
+#[test]
+fn profile_refresh_commits_after_error_timeout_and_unreadable_replies() {
+    let identity = WirelessProfile {
+        ssid: b"home".to_vec(),
+        security: NetworkSecurity::WpaPsk,
+    };
+    let mut refresh = ProfileRefresh {
+        generation: 3,
+        id: 9,
+        remaining: 3,
+        wireless: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    assert!(!refresh.settle(3, 9, "/profile/1".to_owned(), (None, None)));
+    assert!(!refresh.settle(3, 9, "/profile/2".to_owned(), (None, None)));
+    assert!(refresh.settle(
+        3,
+        9,
+        "/profile/3".to_owned(),
+        (Some(identity), Some(("home".to_owned(), true))),
+    ));
+    assert_eq!(refresh.wireless.len(), 1);
+    assert_eq!(refresh.metadata.len(), 1);
+}
+
+#[test]
+fn profile_refresh_ignores_replies_from_another_pass() {
+    let mut refresh = ProfileRefresh {
+        generation: 3,
+        id: 9,
+        remaining: 1,
+        wireless: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    assert!(!refresh.settle(3, 8, "/profile/1".to_owned(), (None, None)));
+    assert!(!refresh.settle(2, 9, "/profile/1".to_owned(), (None, None)));
+    assert_eq!(refresh.remaining, 1);
+}

@@ -249,6 +249,31 @@ struct ProfileRefresh {
     metadata: BTreeMap<String, (String, bool)>,
 }
 
+impl ProfileRefresh {
+    /// Settles one listed profile of pass `(generation, id)` whatever its reply held: a readable
+    /// identity or metadata is kept, an error, timeout or unreadable reply contributes nothing.
+    /// Returns true once no listed profile is left, so the pass can commit.
+    fn settle(
+        &mut self,
+        generation: u64,
+        id: u64,
+        profile: String,
+        (identity, metadata): (Option<WirelessProfile>, Option<(String, bool)>),
+    ) -> bool {
+        if self.generation != generation || self.id != id {
+            return false;
+        }
+        if let Some(identity) = identity {
+            self.wireless.insert(profile.clone(), identity);
+        }
+        if let Some(metadata) = metadata {
+            self.metadata.insert(profile, metadata);
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        self.remaining == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WifiDevice {
     interface: String,
@@ -537,6 +562,27 @@ impl NetworkManagerProvider {
             .inject_status(self.status.clone(), generation);
     }
 
+    /// Settles one `ProfileSettings` request of the current refresh. The pass commits its
+    /// saved-profile list and metadata when its last listed profile settles.
+    pub(super) fn settle_profile_refresh(
+        &mut self,
+        generation: u64,
+        refresh_id: u64,
+        profile: String,
+        entry: (Option<WirelessProfile>, Option<(String, bool)>),
+    ) {
+        let completed = self
+            .profile_refresh
+            .as_mut()
+            .is_some_and(|refresh| refresh.settle(generation, refresh_id, profile, entry));
+        if completed && let Some(refresh) = self.profile_refresh.take() {
+            self.wireless_profiles = refresh.wireless;
+            self.wifi_profile_metadata = refresh.metadata;
+            self.publish_wifi_profiles();
+            self.publish_access_points();
+        }
+    }
+
     /// Drops pending entries whose reply never arrived within `PENDING_TIMEOUT`
     /// and completes each expired request exactly as an error reply would in
     /// `apply_reply`: connect attempts are failed (not left busy forever),
@@ -613,9 +659,16 @@ impl NetworkManagerProvider {
                 | PendingRequest::WirelessProperties { generation, .. }
                 | PendingRequest::AccessPoints { generation, .. }
                 | PendingRequest::AccessPointProperties { generation, .. }
-                | PendingRequest::Profiles { generation, .. }
-                | PendingRequest::ProfileSettings { generation, .. } => {
+                | PendingRequest::Profiles { generation, .. } => {
                     degraded |= generation == self.controller.generation();
+                }
+                PendingRequest::ProfileSettings {
+                    generation,
+                    refresh_id,
+                    profile,
+                } => {
+                    degraded |= generation == self.controller.generation();
+                    self.settle_profile_refresh(generation, refresh_id, profile, (None, None));
                 }
                 PendingRequest::VpnLookup
                 | PendingRequest::VpnAction

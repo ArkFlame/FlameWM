@@ -942,11 +942,21 @@ impl NetworkManagerProvider {
                 | PendingRequest::WirelessProperties { generation, .. }
                 | PendingRequest::AccessPoints { generation, .. }
                 | PendingRequest::AccessPointProperties { generation, .. }
-                | PendingRequest::Profiles { generation, .. }
-                | PendingRequest::ProfileSettings { generation, .. } => {
+                | PendingRequest::Profiles { generation, .. } => {
                     if generation == self.controller.generation() {
                         self.mark_degraded();
                     }
+                    return Ok(());
+                }
+                PendingRequest::ProfileSettings {
+                    generation,
+                    refresh_id,
+                    profile,
+                } => {
+                    if generation == self.controller.generation() {
+                        self.mark_degraded();
+                    }
+                    self.settle_profile_refresh(generation, refresh_id, profile, (None, None));
                     return Ok(());
                 }
             }
@@ -1305,30 +1315,17 @@ impl NetworkManagerProvider {
                     self.vpn_profiles.insert(profile.clone(), vpn_profile);
                     self.publish_vpn();
                 }
-                let identity = parse_profile_identity(items.first())?;
-                let metadata = parse_wifi_profile_metadata(items.first())?;
-                let completed =
-                    if let Some(refresh) = self.profile_refresh.as_mut().filter(|refresh| {
-                        refresh.generation == generation && refresh.id == refresh_id
-                    }) {
-                        if let Some(identity) = identity {
-                            refresh.wireless.insert(profile.clone(), identity);
-                        }
-                        if let Some(metadata) = metadata {
-                            refresh.metadata.insert(profile, metadata);
-                        }
-                        refresh.remaining = refresh.remaining.saturating_sub(1);
-                        refresh.remaining == 0
-                    } else {
-                        false
-                    };
-                if completed && let Some(refresh) = self.profile_refresh.take() {
-                    self.wireless_profiles = refresh.wireless;
-                    self.wifi_profile_metadata = refresh.metadata;
-                    self.publish_wifi_profiles();
-                    self.publish_access_points();
-                }
-                Ok(())
+                // Every listed profile settles exactly once, even when its reply is unreadable,
+                // so one bad profile cannot hold the pass open or discard the others.
+                let parsed = parse_profile_identity(items.first()).and_then(|identity| {
+                    parse_wifi_profile_metadata(items.first()).map(|metadata| (identity, metadata))
+                });
+                let (entry, error) = match parsed {
+                    Ok(entry) => (entry, None),
+                    Err(error) => ((None, None), Some(error)),
+                };
+                self.settle_profile_refresh(generation, refresh_id, profile, entry);
+                error.map_or(Ok(()), Err)
             }
         }
     }
