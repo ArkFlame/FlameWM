@@ -161,21 +161,6 @@ impl UiDocumentAccess for RecordingUiDoc {
     }
 }
 
-#[cfg(test)]
-mod attribute_tests {
-    use super::*;
-
-    #[test]
-    fn records_attribute_updates_per_node() {
-        let mut document = RecordingUiDoc::default();
-        document.attribute("clock", "title", "Monday").unwrap();
-        document.attribute("clock", "title", "Tuesday").unwrap();
-        document.attribute("other", "title", "Other").unwrap();
-        assert_eq!(document.attributes[&("clock".into(), "title".into())], "Tuesday");
-        assert_eq!(document.attributes[&("other".into(), "title".into())], "Other");
-    }
-}
-
 /// Lays out and paints a popup `document` over `backdrop` at `viewport` through the software chain
 /// (`PaintCommand` -> glyph masks -> `PixelOp` -> RGBA8), as a Wayland presenter does. Returns
 /// `width * height * 4` bytes; set `FLAMEWM_AUDIO_SHOT_DIR` in the caller to dump them.
@@ -273,4 +258,19 @@ pub fn paint_popup_software(
         .paint(&mut frame, width, height, &ops)
         .expect("software paint");
     frame
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::*;
+
+    #[test]
+    fn records_attribute_updates_per_node() {
+        let mut document = RecordingUiDoc::default();
+        document.attribute("clock", "title", "Monday").unwrap();
+        document.attribute("clock", "title", "Tuesday").unwrap();
+        document.attribute("other", "title", "Other").unwrap();
+        assert_eq!(document.attributes[&("clock".into(), "title".into())], "Tuesday");
+        assert_eq!(document.attributes[&("other".into(), "title".into())], "Other");
+    }
 }
