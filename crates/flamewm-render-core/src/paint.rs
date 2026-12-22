@@ -218,7 +218,8 @@ pub fn build_paint_commands_with_scroll(
                     let text = document.text_for(index as u32);
                     if !text.is_empty() {
                         let family = document.text_family_for(index as u32).cloned();
-                        let laid = crate::text_layout::layout_styled(
+                        let laid = crate::text_layout::layout_styled_in(
+                            family.as_ref().map(crate::glyphs::FamilyId::name),
                             text,
                             style.font_size,
                             style.font_weight,

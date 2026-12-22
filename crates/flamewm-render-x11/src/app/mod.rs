@@ -100,8 +100,8 @@ struct CachedImage {
 /// classifies since-capture mutations through `RuntimeDocument::change_since`: paint-only
 /// edits (colors) stay layout-equal, isolated geometry moves only advance geometry, and
 /// layout or font changes force a full compute. The font stamp covers the family setters,
-/// which bump neither revision (`set_ui_font_family` bumps nothing, `set_text_family` is
-/// paint-only).
+/// which bump neither revision (`set_ui_font_family` bumps nothing); a per-node family
+/// (`set_text_family`) changes measured advances, so it is a font-stamp change too.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LayoutKey {
     pub(crate) mark: ChangeMark,

@@ -377,9 +377,9 @@ pub struct ChangeMark {
 }
 
 /// Exact snapshot of every document-owned input that changes text metrics: the global font
-/// family, size offset, bold default and UI scale. Per-element text families are not metric
-/// inputs: layout measures every run with the interface font and paint draws the chosen face
-/// (see `set_text_family`), so they stay out of the snapshot. `set_ui_font_family` bumps no
+/// family, size offset, bold default, UI scale, text scale, and each per-element text family slot
+/// (requested name and resolved family). Layout measures a family-chosen run in that face (see
+/// `layout_styled_in`), so the slots are metric inputs. `set_ui_font_family` bumps no
 /// `layout_revision`, so the memo and the isolated-geometry patch path compare this snapshot
 /// directly and recompute on a mismatch instead of reusing stale glyph advances. Exact stored values
 /// replace a hash fingerprint: a crafted name cannot collide into stale metrics. The single
@@ -395,6 +395,7 @@ struct FontLayoutState {
     bold: bool,
     scale_bits: u32,
     text_scale_bits: u32,
+    text_families: BTreeMap<u32, TextFamilySlot>,
 }
 
 /// Cloning is derived, so memo-adjacent interior state is copied per document, never shared:
@@ -450,7 +451,8 @@ pub struct RuntimeDocument {
     /// (see `patch_layout`), so `layout_revision` stays put.
     pub(super) geometry_revision: u64,
     /// Bumped by every setter that mutates a `font_layout_stamp` input (UI family, size
-    /// offset, bold, scale), including the ones that bump no other revision (`set_ui_font_family`).
+    /// offset, bold, scale, per-element text families), including the ones that bump no other
+    /// revision (`set_ui_font_family`, `set_text_family`).
     /// Keys the cached stamp:
     /// a stamp computed at any other revision is recomputed from the live fields.
     pub(super) font_revision: u64,
@@ -723,13 +725,18 @@ impl RuntimeDocument {
 
     /// Whether the current font inputs exactly equal a stored snapshot, without allocating:
     /// strings compare by length then bytes and each per-element slot by exact equality.
-    /// Paint-only inputs (colors, text shadow, per-element text families) are excluded, so they keep the memo.
+    /// Paint-only inputs (colors, text shadow) are excluded, so they keep the memo.
     fn font_layout_matches(&self, stored: &FontLayoutState) -> bool {
         stored.ui_font_family == self.ui_font_family
             && stored.size_offset_bits == self.ui_font_size_offset.to_bits()
             && stored.bold == self.ui_font_bold
             && stored.scale_bits == self.ui_scale.to_bits()
             && stored.text_scale_bits == self.ui_text_scale.to_bits()
+            && stored.text_families.len() == self.text_families.len()
+            && stored
+                .text_families
+                .iter()
+                .all(|(index, slot)| self.text_families.get(index) == Some(slot))
     }
 
     /// Snapshots the current font inputs for storage. Callers take this only when a state is
@@ -741,6 +748,11 @@ impl RuntimeDocument {
             bold: self.ui_font_bold,
             scale_bits: self.ui_scale.to_bits(),
             text_scale_bits: self.ui_text_scale.to_bits(),
+            text_families: self
+                .text_families
+                .iter()
+                .map(|(index, slot)| (*index, slot.clone()))
+                .collect(),
         }
     }
 
@@ -749,11 +761,11 @@ impl RuntimeDocument {
     /// untracked `set_ui_font_family`), so repeat calls with unchanged fonts return the stored
     /// stamp and any font setter forces one recompute from the live fields. The hash algorithm
     /// and its inputs are unchanged, so stamp values are identical to the uncached computation
-    /// for the same inputs. Per-element text families are paint-only and are not stamp inputs.
-    /// Callers that retain a layout across frames (the X11 render path and the UI surface
-    /// runtime) put this stamp in their validity key: `set_ui_font_family` bumps no revision,
-    /// so without it a font-only change would reuse a
-    /// layout measured under the old fonts and never reach the exact snapshot checks in
+    /// for the same inputs. Per-element text families are stamp inputs: they change the advances
+    /// a run is measured with. Callers that retain a layout across frames (the X11 render path
+    /// and the UI surface runtime) put this stamp in their validity key: `set_ui_font_family`
+    /// bumps no revision, so without it a font-only change would reuse a layout measured under
+    /// the old fonts and never reach the exact snapshot checks in
     /// `cached_layout`/`patch_layout`. The stamp is computed from the live fields, never from
     /// the stored snapshot, so it also changes when no snapshot exists yet (the direct-compute
     /// path leaves the store empty). Strings enter with their lengths, so concatenation
@@ -782,6 +794,19 @@ impl RuntimeDocument {
         mix(&mut hash, &[u8::from(self.ui_font_bold)]);
         mix(&mut hash, &self.ui_scale.to_bits().to_le_bytes());
         mix(&mut hash, &self.ui_text_scale.to_bits().to_le_bytes());
+        // `text_families` is a `BTreeMap`, so iteration is already in ascending index order.
+        mix(&mut hash, &(self.text_families.len() as u64).to_le_bytes());
+        for (index, slot) in &self.text_families {
+            mix(&mut hash, &index.to_le_bytes());
+            mix_str(&mut hash, &slot.requested);
+            match &slot.family {
+                Some(family) => {
+                    mix(&mut hash, &[1]);
+                    mix_str(&mut hash, family.name());
+                }
+                None => mix(&mut hash, &[0]),
+            }
+        }
         self.font_stamp_cache.set(Some((self.font_revision, hash)));
         hash
     }

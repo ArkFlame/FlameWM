@@ -890,7 +890,7 @@ mod idempotent_mutation_tests {
     }
 
     #[test]
-    fn text_family_is_not_a_layout_font_stamp_input() {
+    fn text_family_is_a_layout_font_stamp_input() {
         let mut doc = fixture();
         let element = doc.node_by_id("label").expect("label");
         let stamp = doc.font_layout_stamp();
@@ -903,15 +903,15 @@ mod idempotent_mutation_tests {
         );
         // Force the stamp cache to recompute from the live fields, as any font setter would.
         doc.bump_font_revision();
-        assert_eq!(
+        assert_ne!(
             doc.font_layout_stamp(),
             stamp,
-            "a per-element family is paint-only, so it must not change the layout stamp"
+            "a per-element family changes the measured advances, so it must change the layout stamp"
         );
     }
 
     #[test]
-    fn text_family_step_classifies_as_paint_not_structure() {
+    fn text_family_step_classifies_as_structure() {
         let mut doc = fixture();
         let element = doc.node_by_id("label").expect("label");
         doc.text_families.insert(
@@ -928,10 +928,10 @@ mod idempotent_mutation_tests {
         doc.set_text_family("label", None).expect("clear");
         assert_eq!(
             doc.change_since(mark),
-            LayoutChange::Paint,
-            "a family step must keep the retained layout (paint only, no re-measure)"
+            LayoutChange::Structure,
+            "a family step changes advances, so the retained layout must be re-measured"
         );
-        assert_eq!(doc.font_layout_stamp(), stamp);
+        assert_ne!(doc.font_layout_stamp(), stamp);
     }
 
     #[test]

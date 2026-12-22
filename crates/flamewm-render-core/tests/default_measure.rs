@@ -3,11 +3,11 @@ use flamewm_render_core::text_layout::{
     layout_text, set_default_measure, unscoped_measure_count, with_measure,
 };
 
-fn ten_per_char(text: &str, _: f32, _: u16) -> f32 {
+fn ten_per_char(text: &str, _: Option<&str>, _: f32, _: u16) -> f32 {
     text.chars().count() as f32 * 10.0
 }
 
-static DEFAULT: fn(&str, f32, u16) -> f32 = ten_per_char;
+static DEFAULT: fn(&str, Option<&str>, f32, u16) -> f32 = ten_per_char;
 
 #[test]
 fn installed_default_measure_drives_unscoped_layout_without_counting() {
@@ -21,7 +21,7 @@ fn installed_default_measure_drives_unscoped_layout_without_counting() {
         "default measure is not an unscoped measure"
     );
 
-    let scoped = |text: &str, _: f32, _: u16| text.chars().count() as f32;
+    let scoped = |text: &str, _: Option<&str>, _: f32, _: u16| text.chars().count() as f32;
     let width = with_measure(&scoped, || {
         layout_text("abc", 13.0, 1000.0, TextWrap::NoWrap, false).lines[0].width
     });

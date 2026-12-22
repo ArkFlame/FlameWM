@@ -811,7 +811,7 @@ fn shrink_wrapped_bubble_splits_with_the_paint_measure() {
     // re-laid at it, so the split must come from the same measure, not the fractional
     // render-core caret model (which would drop the last glyph of "Hola" onto a second line).
     let text = "Hola";
-    let fake = |text: &str, _: f32, _: u16| text.chars().count() as f32 * 5.0;
+    let fake = |text: &str, _: Option<&str>, _: f32, _: u16| text.chars().count() as f32 * 5.0;
     let doc = chat_bubble_doc(text, 14.0, true);
     let layout = crate::text_layout::with_measure(&fake, || {
         LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default())

@@ -93,12 +93,12 @@ pub(crate) fn scoped_text_measure<R>(
             let epoch =
                 (backend.measure_epoch() & 0xFFFF_FFFF) | (u64::from(scale.to_bits()) << 32);
             let cell = std::cell::RefCell::new(backend);
-            let measure = |text: &str, size: f32, weight: u16| {
+            let measure = |text: &str, family: Option<&str>, size: f32, weight: u16| {
                 // SAFETY: the backend's display, fonts and draw surface live as long as the
                 // surface, and `f` runs strictly inside this scope.
                 unsafe {
                     cell.borrow_mut()
-                        .measure_text((size * scale).round(), weight, text)
+                        .measure_text_in(family, (size * scale).round(), weight, text)
                         .0
                         / scale
                 }
@@ -121,10 +121,10 @@ pub(super) struct DefaultXft {
 }
 
 impl DefaultXft {
-    pub(super) fn measure(&self, size: f32, weight: u16, text: &str) -> f32 {
+    pub(super) fn measure(&self, family: Option<&str>, size: f32, weight: u16, text: &str) -> f32 {
         match self.backend.borrow_mut().as_mut() {
             // SAFETY: `backend` was built on `display`, which stays open until `Drop`.
-            Some(backend) => unsafe { backend.measure_text(size, weight, text).0 },
+            Some(backend) => unsafe { backend.measure_text_in(family, size, weight, text).0 },
             None => xft_measure_estimate(text, size).0,
         }
     }
@@ -173,9 +173,14 @@ pub(super) fn open_default_xft() -> Option<DefaultXft> {
     }
 }
 
-pub(super) fn default_text_measure(text: &str, size: f32, weight: u16) -> f32 {
+pub(super) fn default_text_measure(
+    text: &str,
+    family: Option<&str>,
+    size: f32,
+    weight: u16,
+) -> f32 {
     DEFAULT_XFT.with(|cell| match cell.get_or_init(open_default_xft) {
-        Some(xft) => xft.measure(size, weight, text),
+        Some(xft) => xft.measure(family, size, weight, text),
         None => xft_measure_estimate(text, size).0,
     })
 }
@@ -183,7 +188,7 @@ pub(super) fn default_text_measure(text: &str, size: f32, weight: u16) -> f32 {
 /// Installs Xft as the process-wide layout measure, so layout outside a scoped measure matches
 /// the X11 paint. Each thread opens its own display lazily. First install wins.
 pub fn install_default_layout_measure() -> bool {
-    static MEASURE: fn(&str, f32, u16) -> f32 = default_text_measure;
+    static MEASURE: fn(&str, Option<&str>, f32, u16) -> f32 = default_text_measure;
     flamewm_render_core::text_layout::set_default_measure(&MEASURE)
 }
 

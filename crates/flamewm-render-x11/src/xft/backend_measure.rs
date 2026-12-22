@@ -14,12 +14,34 @@ impl XftBackend {
     /// # Safety
     /// `display` stays live for the backend lifetime (same as `draw_text`).
     pub unsafe fn measure_text(&mut self, size: f32, weight: u16, text: &str) -> (f32, f32) {
+        unsafe { self.measure_text_in(None, size, weight, text) }
+    }
+
+    /// [`Self::measure_text`] in `family` (`None` is the document family). It takes the advances of
+    /// the same face [`Self::draw_text_in`] paints, so a layout of a node-chosen family breaks and
+    /// sizes its lines like the drawn text.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::measure_text`].
+    pub unsafe fn measure_text_in(
+        &mut self,
+        family: Option<&str>,
+        size: f32,
+        weight: u16,
+        text: &str,
+    ) -> (f32, f32) {
         // Wrapping measures every growing prefix of a paragraph, so the same advances are asked
         // for many times per layout. A hit skips the XftTextExtentsUtf8 server round trip and the
         // estimate's character scan: only the cached width and the height formula are needed.
         let cacheable = text.len() <= MAX_MEASURE_TEXT_BYTES;
         if cacheable {
-            let key = TextMaskRef::new(&self.preferred_family, text, size, weight, 0);
+            let key = TextMaskRef::new(
+                family.unwrap_or(self.preferred_family.as_str()),
+                text,
+                size,
+                weight,
+                0,
+            );
             if let Some(width) = self.measures.get(&key as &dyn MaskKeyView).copied() {
                 return (width, (size.max(1.0) * 1.30).round());
             }
@@ -28,7 +50,11 @@ impl XftBackend {
         if text.is_empty() {
             return estimate;
         }
-        let Ok(font) = (unsafe { self.font_for(size, weight) }) else {
+        let font = match family {
+            Some(family) => unsafe { self.font_for_family(family, size, weight) },
+            None => unsafe { self.font_for(size, weight) },
+        };
+        let Ok(font) = font else {
             return estimate;
         };
         if self.api.text_extents_utf8.is_none() {
@@ -48,7 +74,13 @@ impl XftBackend {
                 self.measures.remove(&oldest);
             }
             self.measures.insert(
-                TextMaskKey::new(&self.preferred_family, text, size, weight, 0),
+                TextMaskKey::new(
+                    family.unwrap_or(self.preferred_family.as_str()),
+                    text,
+                    size,
+                    weight,
+                    0,
+                ),
                 width,
             );
         }

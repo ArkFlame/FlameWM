@@ -25,7 +25,7 @@ mod cases {
                 .lines[0]
                     .width
             });
-            let painted = default.measure(13.0, 400, &text);
+            let painted = default.measure(None, 13.0, 400, &text);
             assert!(
                 (scoped - painted).abs() < 0.01,
                 "{chars} chars: {scoped} vs {painted}"

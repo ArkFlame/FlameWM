@@ -64,8 +64,10 @@ pub fn fits(width: f32, avail: f32) -> bool {
     width <= avail + FIT_EPSILON_PX
 }
 
-/// Advance measure `(text, size_px, weight) -> px` supplied by the paint backend.
-pub type MeasureFn<'a> = &'a dyn Fn(&str, f32, u16) -> f32;
+/// Advance measure `(text, family, size_px, weight) -> px` supplied by the paint backend. `family`
+/// is the node-chosen family (`None` is the backend's document family), so a backend measures in
+/// the same face its paint draws.
+pub type MeasureFn<'a> = &'a dyn Fn(&str, Option<&str>, f32, u16) -> f32;
 
 /// CSS `font-weight: normal`, the weight a node without an explicit weight uses.
 pub const REGULAR_WEIGHT: u16 = 400;
@@ -125,11 +127,13 @@ fn install_measure<R>(measure: MeasureFn<'_>, source: MeasureSource, f: impl FnO
 }
 
 /// Process-wide layout measure, used on any thread without a scoped [`with_measure`].
-type SyncMeasureFn = &'static (dyn Fn(&str, f32, u16) -> f32 + Sync);
+type SyncMeasureFn = &'static (dyn Fn(&str, Option<&str>, f32, u16) -> f32 + Sync);
 static DEFAULT_MEASURE: std::sync::OnceLock<SyncMeasureFn> = std::sync::OnceLock::new();
 
 /// Installs the process-wide layout measure. The first install wins; `false` means one was already set.
-pub fn set_default_measure(measure: &'static (dyn Fn(&str, f32, u16) -> f32 + Sync)) -> bool {
+pub fn set_default_measure(
+    measure: &'static (dyn Fn(&str, Option<&str>, f32, u16) -> f32 + Sync),
+) -> bool {
     DEFAULT_MEASURE.set(measure).is_ok()
 }
 
@@ -142,11 +146,12 @@ fn measure_hook() -> Option<MeasureFn<'static>> {
     })
 }
 
-/// Layout width of `text` at `font_size`, measured by the scoped hook, else the process-wide
-/// default, else by the render-core fontdue model, else by the per-char estimate.
-fn text_width(text: &str, font_size: f32, weight: u16) -> f32 {
+/// Layout width of `text` in `family` at `font_size`, measured by the scoped hook, else the
+/// process-wide default, else by the render-core fontdue model (one face, so `family` is ignored
+/// there), else by the per-char estimate.
+fn text_width(text: &str, family: Option<&str>, font_size: f32, weight: u16) -> f32 {
     if let Some(measure) = measure_hook() {
-        return measure(text, font_size, weight);
+        return measure(text, family, font_size, weight);
     }
     UNSCOPED_MEASURES.with(|count| count.set(count.get() + 1));
     glyphs::advance_width(text, font_size)
@@ -218,6 +223,7 @@ const LAYOUT_CACHE_TEXT_CAP: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
+    family: Option<String>,
     text: String,
     size_bits: u32,
     weight: u16,
@@ -231,6 +237,7 @@ struct LayoutKey {
 /// Borrowed form of [`LayoutKey`]: lookup hashes and compares these fields without owning text.
 #[derive(Clone, Copy, Debug, Hash)]
 struct LayoutKeyRef<'a> {
+    family: Option<&'a str>,
     text: &'a str,
     size_bits: u32,
     weight: u16,
@@ -244,7 +251,8 @@ struct LayoutKeyRef<'a> {
 impl LayoutKeyRef<'_> {
     /// True when this borrowed key names exactly the stored key.
     fn matches(&self, key: &LayoutKey) -> bool {
-        self.text == key.text.as_str()
+        self.family == key.family.as_deref()
+            && self.text == key.text.as_str()
             && self.size_bits == key.size_bits
             && self.weight == key.weight
             && self.avail_bits == key.avail_bits
@@ -462,7 +470,37 @@ pub fn layout_styled(
     break_anywhere: bool,
     overflow: TextOverflow,
 ) -> Rc<TextLayout> {
+    layout_styled_in(
+        None,
+        text,
+        font_size,
+        weight,
+        avail_width,
+        wrap,
+        break_anywhere,
+        overflow,
+    )
+}
+
+/// [`layout_styled`] measured in `family`: `None` is the document family, `Some` a node-chosen
+/// family (`RuntimeDocument::text_family`). Line breaks, the ellipsis cut and the width are the
+/// advances of that face, which is the face paint draws, so a box sized from this layout holds the
+/// painted text.
+#[must_use]
+// Eight parameters mirror `layout_styled` plus the family; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_styled_in(
+    family: Option<&str>,
+    text: &str,
+    font_size: f32,
+    weight: u16,
+    avail_width: f32,
+    wrap: TextWrap,
+    break_anywhere: bool,
+    overflow: TextOverflow,
+) -> Rc<TextLayout> {
     let key = LayoutKeyRef {
+        family,
         text,
         size_bits: font_size.to_bits(),
         weight,
@@ -486,6 +524,7 @@ pub fn layout_styled(
     // layout cannot hit a `BorrowMutError`.
     LAYOUT_PASSES.with(|count| count.set(count.get() + 1));
     let layout = Rc::new(layout_styled_uncached(
+        family,
         text,
         font_size,
         weight,
@@ -500,6 +539,7 @@ pub fn layout_styled(
             cache.clock += 1;
             let now = cache.clock;
             let owned = LayoutKey {
+                family: key.family.map(str::to_owned),
                 text: text.to_owned(),
                 size_bits: key.size_bits,
                 weight: key.weight,
@@ -515,7 +555,10 @@ pub fn layout_styled(
     layout
 }
 
+// Eight parameters mirror `layout_styled_in`; the family is threaded to every measure call.
+#[allow(clippy::too_many_arguments)]
 fn layout_styled_uncached(
+    family: Option<&str>,
     text: &str,
     font_size: f32,
     weight: u16,
@@ -560,14 +603,14 @@ fn layout_styled_uncached(
             // A degenerate width (0 from an explicit `width:0`) must still measure one line:
             // the greedy path below would split the run into one line per character.
             if overflow == TextOverflow::Ellipsis && avail_ok {
-                push_ellipsized(&mut lines, &collapsed, size, avail_width, weight);
+                push_ellipsized(&mut lines, &collapsed, family, size, avail_width, weight);
             } else {
-                push_measured(&mut lines, &collapsed, size, weight);
+                push_measured(&mut lines, &collapsed, family, size, weight);
             }
         } else if break_anywhere {
-            let tail = push_chunks(&mut lines, &collapsed, size, avail_width, weight);
+            let tail = push_chunks(&mut lines, &collapsed, family, size, avail_width, weight);
             if !tail.is_empty() {
-                push_measured(&mut lines, tail, size, weight);
+                push_measured(&mut lines, tail, family, size, weight);
             }
         } else {
             // Greedy word fill; overlong or degenerate-avail tokens char-split.
@@ -589,14 +632,14 @@ fn layout_styled_uncached(
                 *current_w = 0.0;
             };
             for word in collapsed.split(' ') {
-                let word_w = text_width(word, size, weight);
+                let word_w = text_width(word, family, size, weight);
                 if !avail_ok || !fits(word_w, avail_width) {
                     flush(&mut current, &mut current_w, &mut lines);
                     // The unfinished last piece stays open so the next word can still join it.
-                    let tail = push_chunks(&mut lines, word, size, avail_width, weight);
+                    let tail = push_chunks(&mut lines, word, family, size, avail_width, weight);
                     if !tail.is_empty() {
                         current.push_str(tail);
-                        current_w = text_width(tail, size, weight);
+                        current_w = text_width(tail, family, size, weight);
                     }
                     continue;
                 }
@@ -611,7 +654,7 @@ fn layout_styled_uncached(
                 let kept = current.len();
                 current.push(' ');
                 current.push_str(word);
-                let candidate = text_width(&current, size, weight);
+                let candidate = text_width(&current, family, size, weight);
                 if fits(candidate, avail_width) {
                     current_w = candidate;
                 } else {
@@ -640,9 +683,16 @@ fn layout_styled_uncached(
 
 /// Pushes `text` whole when it fits, else its longest char-boundary prefix plus `…` whose measured
 /// width (the exact string paint draws) fits `avail`. Nothing fits: pushes an empty line.
-fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail: f32, weight: u16) {
-    if fits(text_width(text, font_size, weight), avail) {
-        push_measured(lines, text, font_size, weight);
+fn push_ellipsized(
+    lines: &mut Vec<TextLine>,
+    text: &str,
+    family: Option<&str>,
+    font_size: f32,
+    avail: f32,
+    weight: u16,
+) {
+    if fits(text_width(text, family, font_size, weight), avail) {
+        push_measured(lines, text, family, font_size, weight);
         return;
     }
     // Byte offsets of char boundaries, ascending; `cuts[k]` keeps `k` leading chars.
@@ -660,7 +710,7 @@ fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail:
         probe.clear();
         probe.push_str(text[..cut].trim_end_matches(' '));
         probe.push(ELLIPSIS);
-        if fits(text_width(&probe, font_size, weight), avail) {
+        if fits(text_width(&probe, family, font_size, weight), avail) {
             best_cut = Some(cut);
             lo = mid + 1;
         } else {
@@ -672,17 +722,23 @@ fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail:
             let mut out = String::with_capacity(cut + ELLIPSIS.len_utf8());
             out.push_str(text[..cut].trim_end_matches(' '));
             out.push(ELLIPSIS);
-            push_measured(lines, &out, font_size, weight);
+            push_measured(lines, &out, family, font_size, weight);
         }
         None => lines.push(TextLine::default()),
     }
 }
 
-/// Measures `text` and stores it as one line. Takes the text by reference so the caller does
-/// not build an intermediate `String` that `Arc::from` would copy again.
-fn push_measured(lines: &mut Vec<TextLine>, text: &str, font_size: f32, weight: u16) {
+/// Measures `text` in `family` and stores it as one line. Takes the text by reference so the caller
+/// does not build an intermediate `String` that `Arc::from` would copy again.
+fn push_measured(
+    lines: &mut Vec<TextLine>,
+    text: &str,
+    family: Option<&str>,
+    font_size: f32,
+    weight: u16,
+) {
     lines.push(TextLine {
-        width: text_width(text, font_size, weight),
+        width: text_width(text, family, font_size, weight),
         text: Arc::from(text),
     });
 }
@@ -695,6 +751,7 @@ fn push_measured(lines: &mut Vec<TextLine>, text: &str, font_size: f32, weight: 
 fn push_chunks<'a>(
     lines: &mut Vec<TextLine>,
     text: &'a str,
+    family: Option<&str>,
     font_size: f32,
     avail_width: f32,
     weight: u16,
@@ -720,17 +777,25 @@ fn push_chunks<'a>(
         let end_byte = byte + character.len_utf8();
         let width = match &boundaries {
             Some(boundaries) => boundaries[end] - boundaries[start],
-            None if has_backend => text_width(&text[start_byte..end_byte], font_size, weight),
+            None if has_backend => {
+                text_width(&text[start_byte..end_byte], family, font_size, weight)
+            }
             None => end as f32 * estimate - start as f32 * estimate,
         };
         let fit = usable && fits(width, avail_width);
         if !fit && end - start > 1 {
-            push_measured(lines, &text[start_byte..byte], font_size, weight);
+            push_measured(lines, &text[start_byte..byte], family, font_size, weight);
             start = end - 1;
             start_byte = byte;
         } else if !fit {
             // One char wider than the available width still gets its own line.
-            push_measured(lines, &text[start_byte..end_byte], font_size, weight);
+            push_measured(
+                lines,
+                &text[start_byte..end_byte],
+                family,
+                font_size,
+                weight,
+            );
             start = end;
             start_byte = end_byte;
         }
@@ -811,7 +876,7 @@ mod tests {
     fn char_split_tail_keeps_following_word_on_its_line() {
         // One px per char at 7px: "abcdefghi" splits into "abcdefg" and "hi". "jk" still fits
         // beside "hi" (5px of 7px), so it must join that line instead of starting a third one.
-        let fake = |text: &str, _: f32, _: u16| text.chars().count() as f32;
+        let fake = |text: &str, _: Option<&str>, _: f32, _: u16| text.chars().count() as f32;
         let layout = with_measure(&fake, || {
             layout_text("abcdefghi jk", 10.0, 7.0, TextWrap::Wrap, false)
         });
@@ -875,7 +940,7 @@ mod tests {
     #[test]
     fn bold_layout_passes_its_weight_to_the_measure() {
         let seen = std::cell::RefCell::new(Vec::new());
-        let fake = |_: &str, size: f32, weight: u16| {
+        let fake = |_: &str, _: Option<&str>, size: f32, weight: u16| {
             seen.borrow_mut().push(weight);
             size
         };
@@ -893,7 +958,7 @@ mod tests {
     #[test]
     fn scoped_layout_leaves_the_unscoped_counter_unchanged() {
         let before = unscoped_measure_count();
-        let fake = |text: &str, size: f32, _: u16| text.len() as f32 * size;
+        let fake = |text: &str, _: Option<&str>, size: f32, _: u16| text.len() as f32 * size;
         with_measure(&fake, || {
             let _ = layout_text("scoped text", 13.0, 1000.0, TextWrap::NoWrap, false);
         });
@@ -913,7 +978,7 @@ mod tests {
 
     #[test]
     fn layout_width_comes_from_the_installed_measure_and_is_restored_after() {
-        let fake = |text: &str, size: f32, weight: u16| {
+        let fake = |text: &str, _: Option<&str>, size: f32, weight: u16| {
             assert_eq!(weight, 400);
             text.chars().count() as f32 * size * 0.5
         };
@@ -971,7 +1036,7 @@ mod tests {
         // Xft reports whole-string advances rounded to whole px per call. Summing per-word
         // measures rounds every word and space separately, so a long line drifts from the width
         // its paint (and the caret placed after it) uses.
-        let fake = |text: &str, _: f32, _: u16| {
+        let fake = |text: &str, _: Option<&str>, _: f32, _: u16| {
             let advance: f32 = text.chars().map(|c| if c == ' ' { 3.4 } else { 5.2 }).sum();
             advance.round()
         };
@@ -1004,7 +1069,7 @@ mod tests {
         // model is fractional. A shrink-wrapped box re-lays the text at exactly its measured
         // width, so deciding the split from the caret model can drop the last glyph even
         // though the measured line fits.
-        let fake = |text: &str, _: f32, _: u16| text.chars().count() as f32 * 5.0;
+        let fake = |text: &str, _: Option<&str>, _: f32, _: u16| text.chars().count() as f32 * 5.0;
         let laid = with_measure(&fake, || {
             layout_text("Hola", 14.0, 20.0, TextWrap::Wrap, true)
         });
@@ -1038,7 +1103,10 @@ mod tests {
             "width {} exceeds box {avail}",
             line.width
         );
-        assert_eq!(line.width, text_width(&line.text, 13.0, REGULAR_WEIGHT));
+        assert_eq!(
+            line.width,
+            text_width(&line.text, None, 13.0, REGULAR_WEIGHT)
+        );
     }
 
     #[test]
@@ -1180,7 +1248,9 @@ mod tests {
     #[test]
     fn same_measure_epoch_hits_across_installs() {
         clear_layout_cache();
-        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let fake = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
         assert_eq!(epoch_probe_layout(7, &fake), 1);
         assert_eq!(epoch_probe_layout(7, &fake), 0);
     }
@@ -1189,7 +1259,9 @@ mod tests {
     #[test]
     fn different_measure_epoch_misses() {
         clear_layout_cache();
-        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let fake = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
         assert_eq!(epoch_probe_layout(7, &fake), 1);
         assert_eq!(epoch_probe_layout(8, &fake), 1);
         assert_eq!(epoch_probe_layout(7, &fake), 0);
@@ -1199,7 +1271,9 @@ mod tests {
     #[test]
     fn epoch_and_install_token_keys_do_not_alias() {
         clear_layout_cache();
-        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let fake = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
         assert_eq!(epoch_probe_layout(1, &fake), 1);
         let before = layout_pass_count();
         with_measure(&fake, || {
@@ -1355,7 +1429,7 @@ mod tests {
     fn oversized_layout_is_not_retained() {
         clear_layout_cache();
         let text = "a".repeat(LAYOUT_CACHE_TEXT_CAP + 1);
-        let measure = |text: &str, _: f32, _: u16| text.len() as f32;
+        let measure = |text: &str, _: Option<&str>, _: f32, _: u16| text.len() as f32;
         with_measure(&measure, || {
             let first = layout_text(&text, 13.0, 1000.0, TextWrap::NoWrap, false);
             let second = layout_text(&text, 13.0, 1000.0, TextWrap::NoWrap, false);
@@ -1370,8 +1444,12 @@ mod tests {
     #[test]
     fn scoped_measures_never_share_cached_layouts() {
         clear_layout_cache();
-        let narrow = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
-        let wide = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 2.0;
+        let narrow = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
+        let wide = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 2.0
+        };
         let width_under = |measure: MeasureFn<'_>| {
             with_measure(measure, || {
                 layout_text("fonts differ", 13.0, 10_000.0, TextWrap::NoWrap, false).lines[0].width
@@ -1390,8 +1468,12 @@ mod tests {
     #[test]
     fn nested_measure_restores_outer_generation() {
         clear_layout_cache();
-        let outer = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
-        let inner = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 2.0;
+        let outer = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
+        let inner = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 2.0
+        };
         with_measure(&outer, || {
             let before = layout_pass_count();
             let first = layout_text("nested", 13.0, 10_000.0, TextWrap::NoWrap, false);
@@ -1445,6 +1527,7 @@ mod tests {
     #[test]
     fn borrowed_key_matches_only_the_identical_stored_key() {
         let stored = LayoutKey {
+            family: None,
             text: "hello".to_owned(),
             size_bits: 13.0f32.to_bits(),
             weight: REGULAR_WEIGHT,
@@ -1455,6 +1538,7 @@ mod tests {
             measure: MeasureSource::Fontdue,
         };
         let borrowed = LayoutKeyRef {
+            family: None,
             text: "hello",
             size_bits: stored.size_bits,
             weight: stored.weight,
@@ -1489,8 +1573,50 @@ mod tests {
                 avail_bits: 101.0f32.to_bits(),
                 ..borrowed
             },
+            LayoutKeyRef {
+                family: Some("Other Face"),
+                ..borrowed
+            },
         ] {
             assert!(!changed.matches(&stored), "{changed:?} matched {stored:?}");
         }
+    }
+
+    /// A node-chosen family wraps with its own advances, not the document family's, and the two
+    /// layouts never share a cache entry: the same text and width split differently per face.
+    #[test]
+    fn family_layout_wraps_with_the_advances_of_its_own_face() {
+        let faces = |text: &str, family: Option<&str>, size: f32, _: u16| {
+            let per_char = if family == Some("Wide Face") {
+                1.0
+            } else {
+                0.5
+            };
+            text.chars().count() as f32 * size * per_char
+        };
+        with_measure(&faces, || {
+            let document = layout_styled_in(
+                None,
+                "aaaa bbbb cccc",
+                10.0,
+                REGULAR_WEIGHT,
+                60.0,
+                TextWrap::Wrap,
+                false,
+                TextOverflow::Clip,
+            );
+            let wide = layout_styled_in(
+                Some("Wide Face"),
+                "aaaa bbbb cccc",
+                10.0,
+                REGULAR_WEIGHT,
+                60.0,
+                TextWrap::Wrap,
+                false,
+                TextOverflow::Clip,
+            );
+            assert_eq!(texts(&document), ["aaaa bbbb", "cccc"]);
+            assert_eq!(texts(&wide), ["aaaa", "bbbb", "cccc"]);
+        });
     }
 }

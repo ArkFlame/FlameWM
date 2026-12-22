@@ -106,7 +106,13 @@ impl<'a, 'b> Engine<'a, 'b> {
         }
         if node.kind == NodeKind::Text {
             let text = self.document.text_for(index);
-            let laid = crate::text_layout::layout_styled(
+            // The node's family is a metric input: line breaks and width come from the face paint draws.
+            let family = self
+                .document
+                .text_family_for(index)
+                .map(crate::glyphs::FamilyId::name);
+            let laid = crate::text_layout::layout_styled_in(
+                family,
                 text,
                 style.font_size,
                 style.font_weight,

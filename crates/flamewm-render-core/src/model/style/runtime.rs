@@ -226,9 +226,10 @@ impl RuntimeDocument {
                 family: resolved,
             },
         );
-        // Paint-only: layout measures with the interface font, so the family is not a stamp
-        // input and must not bump `font_revision` (that would classify as `Structure` and
-        // re-measure every text node for nothing).
+        // The family is a metric input (layout measures the run in that face), so the insert
+        // always changes the font stamp, including when `changed` is false and no paint bump
+        // happens: keep the cached font stamp from going stale.
+        self.bump_font_revision();
         if changed {
             self.touch_paint();
         }
