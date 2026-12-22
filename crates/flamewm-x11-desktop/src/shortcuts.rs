@@ -197,8 +197,8 @@ pub trait KeycodeLookup {
     fn keycodes_for(&self, keysym: u32) -> Vec<u8>;
 
     /// Keycodes that produce `keysym`, each with the modifier bits its level needs: `MOD_SHIFT`
-    /// for a keysym on the Shift level (column 1), none otherwise. A grab on the unshifted
-    /// keycode would fire on the plain key, so the level must be part of the grab.
+    /// for a keysym on the Shift level (column 1, not keypad), none otherwise. A grab on the
+    /// unshifted keycode would fire on the plain key, so the level must be part of the grab.
     fn keycode_levels_for(&self, keysym: u32) -> Vec<(u8, u16)> {
         self.keycodes_for(keysym)
             .into_iter()
@@ -243,11 +243,16 @@ impl KeycodeLookup for KeyboardTable {
             .enumerate()
             .filter_map(|(index, row)| {
                 // The first column holding the keysym decides the level: column 0 is unshifted,
-                // column 1 is the Shift level. Columns 2 and up (AltGr) keep the unshifted grab.
+                // column 1 is the Shift level. Keypad keys take column 1 from NumLock, which the
+                // grab variants already cover. Columns 2 and up (AltGr) keep the unshifted grab.
                 let column = row.iter().position(|&symbol| symbol == keysym)?;
                 let offset = u8::try_from(index).ok()?;
                 let keycode = self.min_keycode.checked_add(offset)?;
-                let level = if column == 1 { MOD_SHIFT } else { 0 };
+                let level = if column == 1 && !is_keypad_keysym(keysym) {
+                    MOD_SHIFT
+                } else {
+                    0
+                };
                 Some((keycode, level))
             })
             .collect()
@@ -285,6 +290,11 @@ const MODIFIER_KEYSYMS: [u32; 12] = [
     0xffeb, 0xffec, // Super_L, Super_R
     0xffed, 0xffee, // Hyper_L, Hyper_R
 ];
+
+/// True for a keypad keysym (`KP_*`, keysymdef.h 0xff80..=0xffbd).
+fn is_keypad_keysym(keysym: u32) -> bool {
+    (0xff80..=0xffbd).contains(&keysym)
+}
 
 /// True for a chord that is one modifier key with no other key and no modifier bits.
 #[must_use]
@@ -1420,6 +1430,14 @@ mod tests {
             modifiers: MOD_SUPER | MOD_SHIFT,
             sync: false,
         }));
+    }
+
+    #[test]
+    fn keypad_second_column_keeps_the_unshifted_grab() {
+        // Keypad keys pick column 1 with NumLock, not Shift: KP_7 sits beside KP_Home on keycode 8.
+        let table = KeyboardTable::new(8, 2, vec![0xff95, 0xffb7]);
+        assert_eq!(table.keycode_levels_for(0xffb7), vec![(8, 0)]);
+        assert_eq!(table.keycode_levels_for(0xff95), vec![(8, 0)]);
     }
 
     #[test]
