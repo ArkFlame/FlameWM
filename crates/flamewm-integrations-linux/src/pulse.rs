@@ -41,6 +41,19 @@ type PulseTimer = TimeEvent<<Mainloop as PulseMainloop>::MI>;
 type ContextSlot = Rc<RefCell<Option<Context>>>;
 type TimerSlot = Rc<RefCell<Option<PulseTimer>>>;
 
+/// Object kind of a channel count. Sinks and sources have separate index spaces, so kind and index
+/// together identify one object.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ObjectKind {
+    Sink,
+    Source,
+    Stream,
+}
+
+/// Channel count of each listed sink, source and sink input. A volume write must carry the object's
+/// own count: the server rejects a `ChannelVolumes` whose count differs from the object's sample spec.
+type ChannelMap = BTreeMap<(ObjectKind, u32), u8>;
+
 /// Lists gathered by one full enumeration, filled by its list callbacks.
 #[derive(Default)]
 struct ReconcileState {
@@ -110,6 +123,7 @@ struct Hub {
     timer: Weak<RefCell<Option<PulseTimer>>>,
     coalesce: Weak<RefCell<Option<PulseTimer>>>,
     dirty: Arc<Mutex<Dirty>>,
+    channels: Arc<Mutex<ChannelMap>>,
 }
 
 /// Event-driven PulseAudio/PipeWire-Pulse adapter.
@@ -161,6 +175,7 @@ impl PulseAdapter {
             timer: Rc::downgrade(&timer),
             coalesce: Rc::downgrade(&coalesce),
             dirty: Arc::new(Mutex::new(Dirty::default())),
+            channels: Arc::default(),
         };
 
         let timer_callback = {
@@ -233,9 +248,20 @@ impl PulseAdapter {
         lock(&self.hub.controller).generation()
     }
 
+    /// Channel count of a listed object. `NotFound` until a listing has reported it, rather than a guessed
+    /// layout that the server would refuse.
+    fn channel_count(&self, (kind, index): (ObjectKind, u32)) -> FlameResult<u8> {
+        lock(&self.hub.channels)
+            .get(&(kind, index))
+            .copied()
+            .ok_or_else(|| FlameError::not_found("PulseAudio object channel count is unknown"))
+    }
+
     /// Queue one real `PulseAudio` object mutation. Snapshot publication waits for the matching
     /// provider subscription/refresh path rather than synthesizing optimistic state.
     pub fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()> {
+        // Checked before the controller records the write, so a refused write leaves no pending state.
+        let channels = self.channel_count(target_object(action.target))?;
         let intent = lock(&self.hub.controller).set_volume(action)?;
         let PulseIntent::SetVolume(action) = intent else {
             return Err(FlameError::new(
@@ -243,8 +269,7 @@ impl PulseAdapter {
                 "unexpected PulseAudio volume intent",
             ));
         };
-        let mut target = ChannelVolumes::default();
-        target.set(2, pulse_volume(action.percent));
+        let target = channel_volumes(channels, action.percent);
         self.with_ready_context(|context| {
             let mut introspector = context.introspect();
             match action.target {
@@ -715,6 +740,7 @@ fn abort_pass(hub: &Hub, epoch: u64, generation: u64) {
 
 /// Hands the lists to the controller and emits a snapshot when they were applied.
 fn publish_lists(hub: &Hub, generation: u64, cache: &ListCache) {
+    prune_channels(hub, cache);
     let endpoints: Vec<AudioEndpointSnapshot> = cache
         .sinks
         .iter()
@@ -804,6 +830,12 @@ fn request_sink_list(
 ) {
     let _operation = introspector.get_sink_info_list(move |result| match result {
         ListResult::Item(info) => {
+            record_channels(
+                &pass.hub,
+                ObjectKind::Sink,
+                info.index,
+                info.sample_spec.channels,
+            );
             let mut endpoint = sink_endpoint(info);
             endpoint.is_default = lock(&state).default_sink_name == endpoint.name;
             lock(&state).endpoints.push(endpoint);
@@ -820,6 +852,12 @@ fn request_source_list(
 ) {
     let _operation = introspector.get_source_info_list(move |result| match result {
         ListResult::Item(info) => {
+            record_channels(
+                &pass.hub,
+                ObjectKind::Source,
+                info.index,
+                info.sample_spec.channels,
+            );
             let mut endpoint = source_endpoint(info);
             endpoint.is_default = lock(&state).default_source_name == endpoint.name;
             lock(&state).endpoints.push(endpoint);
@@ -835,7 +873,15 @@ fn request_stream_list(
     pass: FullPass,
 ) {
     let _operation = introspector.get_sink_input_info_list(move |result| match result {
-        ListResult::Item(info) => lock(&state).streams.push(stream_from_info(info)),
+        ListResult::Item(info) => {
+            record_channels(
+                &pass.hub,
+                ObjectKind::Stream,
+                info.index,
+                info.sample_spec.channels,
+            );
+            lock(&state).streams.push(stream_from_info(info));
+        }
         ListResult::End => complete_audio_list(&state, &pass, false),
         ListResult::Error => complete_audio_list(&state, &pass, true),
     });
@@ -994,7 +1040,15 @@ fn query_sink(introspector: &Introspector, pass: &PatchRef, index: u32) {
         }
         answered = true;
         let answer = match result {
-            ListResult::Item(info) => Some(PatchEntry::Sink(index, Some(sink_endpoint(info)))),
+            ListResult::Item(info) => {
+                record_channels(
+                    &pass.hub,
+                    ObjectKind::Sink,
+                    index,
+                    info.sample_spec.channels,
+                );
+                Some(PatchEntry::Sink(index, Some(sink_endpoint(info))))
+            }
             ListResult::End => Some(PatchEntry::Sink(index, None)),
             ListResult::Error => None,
         };
@@ -1011,7 +1065,15 @@ fn query_source(introspector: &Introspector, pass: &PatchRef, index: u32) {
         }
         answered = true;
         let answer = match result {
-            ListResult::Item(info) => Some(PatchEntry::Source(index, Some(source_endpoint(info)))),
+            ListResult::Item(info) => {
+                record_channels(
+                    &pass.hub,
+                    ObjectKind::Source,
+                    index,
+                    info.sample_spec.channels,
+                );
+                Some(PatchEntry::Source(index, Some(source_endpoint(info))))
+            }
             ListResult::End => Some(PatchEntry::Source(index, None)),
             ListResult::Error => None,
         };
@@ -1028,7 +1090,15 @@ fn query_stream(introspector: &Introspector, pass: &PatchRef, index: u32) {
         }
         answered = true;
         let answer = match result {
-            ListResult::Item(info) => Some(PatchEntry::Stream(index, Some(stream_from_info(info)))),
+            ListResult::Item(info) => {
+                record_channels(
+                    &pass.hub,
+                    ObjectKind::Stream,
+                    index,
+                    info.sample_spec.channels,
+                );
+                Some(PatchEntry::Stream(index, Some(stream_from_info(info))))
+            }
             ListResult::End => Some(PatchEntry::Stream(index, None)),
             ListResult::Error => None,
         };
@@ -1260,6 +1330,45 @@ fn sanitize_stream_text(raw: Option<String>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.chars().take(STREAM_TEXT_MAX_CHARS).collect())
 }
 
+/// Keeps the channel count of an object each listing reports. A zero count is not a layout, so it is
+/// not recorded.
+fn record_channels(hub: &Hub, kind: ObjectKind, index: u32, channels: u8) {
+    if channels > 0 {
+        lock(&hub.channels).insert((kind, index), channels);
+    }
+}
+
+/// Drops counts of objects the published lists no longer contain, so the map does not grow with every
+/// stream an application ever opened.
+fn prune_channels(hub: &Hub, cache: &ListCache) {
+    lock(&hub.channels).retain(|(kind, index), _| match kind {
+        ObjectKind::Sink => cache.sinks.binary_search_by_key(index, |e| e.id).is_ok(),
+        ObjectKind::Source => cache.sources.binary_search_by_key(index, |e| e.id).is_ok(),
+        ObjectKind::Stream => cache.streams.binary_search_by_key(index, |s| s.id).is_ok(),
+    });
+}
+
+fn target_object(target: AudioTarget) -> (ObjectKind, u32) {
+    match target {
+        AudioTarget::Endpoint {
+            id,
+            kind: AudioEndpointKind::Sink,
+        } => (ObjectKind::Sink, id),
+        AudioTarget::Endpoint {
+            id,
+            kind: AudioEndpointKind::Source,
+        } => (ObjectKind::Source, id),
+        AudioTarget::Stream { id } => (ObjectKind::Stream, id),
+    }
+}
+
+/// One volume entry per channel, as the set-volume commands require for the object's sample spec.
+fn channel_volumes(channels: u8, percent: u8) -> ChannelVolumes {
+    let mut volumes = ChannelVolumes::default();
+    volumes.set(channels, pulse_volume(percent));
+    volumes
+}
+
 fn pulse_volume(percent: u8) -> Volume {
     let normal = u64::from(Volume::NORMAL.0);
     let raw = (normal
@@ -1373,6 +1482,61 @@ mod tests {
     }
 
     #[test]
+    fn channel_volumes_carry_one_entry_per_object_channel() {
+        for channels in [1_u8, 2, 6, 8] {
+            let volumes = channel_volumes(channels, 40);
+            assert_eq!(volumes.len(), channels);
+            assert!(
+                volumes
+                    .get()
+                    .iter()
+                    .all(|volume| volume.0 == pulse_volume(40).0),
+                "every channel of a {channels}-channel object gets the same volume"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_drops_counts_of_objects_no_longer_listed() {
+        let on_snapshot: Arc<Mutex<Box<SnapshotCallback>>> = Arc::new(Mutex::new(Box::new(|_| {})));
+        let hub = Hub {
+            context: Weak::new(),
+            controller: Arc::new(Mutex::new(PulseController::default())),
+            on_snapshot,
+            timer: Weak::new(),
+            coalesce: Weak::new(),
+            dirty: Arc::new(Mutex::new(Dirty::default())),
+            channels: Arc::default(),
+        };
+        record_channels(&hub, ObjectKind::Sink, 3, 1);
+        record_channels(&hub, ObjectKind::Stream, 7, 6);
+        record_channels(&hub, ObjectKind::Stream, 8, 0);
+        assert_eq!(
+            lock(&hub.channels).len(),
+            2,
+            "zero channel counts are not kept"
+        );
+        let cache = ListCache {
+            sinks: vec![AudioEndpointSnapshot {
+                id: 3,
+                kind: AudioEndpointKind::Sink,
+                name: String::new(),
+                description: String::new(),
+                volume_percent: 0,
+                muted: false,
+                is_default: false,
+            }],
+            ..ListCache::default()
+        };
+        prune_channels(&hub, &cache);
+        assert_eq!(
+            lock(&hub.channels).get(&(ObjectKind::Sink, 3)).copied(),
+            Some(1)
+        );
+        assert_eq!(lock(&hub.channels).get(&(ObjectKind::Stream, 7)), None);
+    }
+
+    #[test]
     fn failed_pass_retry_doubles_from_the_window_and_caps() {
         assert_eq!(retry_delay(0), COALESCE_WINDOW);
         assert_eq!(retry_delay(1), COALESCE_WINDOW);
@@ -1400,6 +1564,7 @@ mod tests {
             timer: Rc::downgrade(&timer),
             coalesce: Weak::new(),
             dirty: Arc::new(Mutex::new(Dirty::default())),
+            channels: Arc::default(),
         };
         let callback_mainloop = Rc::clone(&mainloop);
         let retry_mainloop = Rc::clone(&mainloop);
