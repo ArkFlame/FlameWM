@@ -96,7 +96,8 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 | Screenshot, region with annotation | `Shift+Print` |
 | Screenshot, active window | `Ctrl+Print` |
 | Volume up / down / mute | `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` |
-| Minimize / maximize window | unassigned |
+| Minimize window | `Super+M` |
+| Maximize window | unassigned |
 
 ## Configuration
 
@@ -129,7 +130,7 @@ sh install.sh --dry-run    # prints every action, changes nothing
 sh install.sh              # as root: /usr/local; otherwise ~/.local
 ```
 
-`--prefix DIR`, `--ref TAG|BRANCH`, `--yes` and `--uninstall` are also available. Debian-family systems install the published `.deb` when the release has one; other systems build the latest release tag from source. The script never touches `~/.config`. Session entries are installed with the prefix written into them, but the lock-screen PAM file and the XDG menu under `/etc` are only installed with `--prefix /usr`.
+`--prefix DIR`, `--ref TAG|BRANCH`, `--yes` and `--uninstall` are also available. Debian-family systems install the published `.deb` when the release has one; other systems build the latest release tag from source. The script never touches `~/.config`. Session entries are installed with the prefix written into them, The lock-screen PAM file and the XDG menu under `/etc` are installed to the system whatever the prefix, but only when the script runs as root; otherwise it warns and skips them.
 
 Tagged versions attach the Arch package and the `.deb` to the [GitHub releases](https://github.com/ArkFlame/FlameWM/releases). To build your own package, see [Packaging](#packaging).
 
