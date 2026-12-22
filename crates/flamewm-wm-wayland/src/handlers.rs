@@ -2217,10 +2217,10 @@ impl State {
         Some(popup_target_bounds(self.work_area_of(id), origin, stretch))
     }
 
-    /// Constraint target for a submenu: a popup whose parent is itself a popup hanging from a
-    /// layer-shell surface. The layer target is stated in the root layer surface's coordinates, so it
-    /// is shifted into the parent popup's window-geometry space, where the submenu's geometry is
-    /// stated. `None` when the popup tree has no layer-shell root.
+    /// Constraint target for a submenu: a popup whose parent is a popup in the popup tree of a
+    /// layer-shell surface, at any depth. The layer target is stated in the root layer surface's
+    /// coordinates, so it is shifted into the parent popup's window-geometry space, where the
+    /// submenu's geometry is stated. `None` when the popup tree has no layer-shell root.
     fn nested_layer_popup_target(
         &self,
         surface: &PopupSurface,
@@ -2228,10 +2228,7 @@ impl State {
     ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
         let root = find_popup_root_surface(&PopupKind::Xdg(surface.clone())).ok()?;
         let layer = self.layer_popup_target(&root)?;
-        let (_, offset) = PopupManager::popups_for_surface(&root)
-            .find(|(popup, _)| popup.wl_surface() == parent)?;
-        let (gx, gy) = xdg_window_geometry_offset(parent);
-        let parent_origin = (offset.x.saturating_add(gx), offset.y.saturating_add(gy)).into();
+        let parent_origin = popup_window_origin(&root, (0, 0).into(), parent)?;
         Some(nested_popup_target_bounds(layer, parent_origin))
     }
 
@@ -2389,6 +2386,32 @@ fn nested_popup_target_bounds(
             .into(),
         layer.size,
     )
+}
+
+/// Window-geometry origin of the popup `target` in the popup tree under `surface`, where `origin` is
+/// `surface`'s own window-geometry origin. A popup's origin is its parent's origin plus its offset from
+/// the parent and its own window-geometry offset, the convention `surface_origin_and_window` uses.
+fn popup_window_origin(
+    surface: &WlSurface,
+    origin: smithay::utils::Point<i32, smithay::utils::Logical>,
+    target: &WlSurface,
+) -> Option<smithay::utils::Point<i32, smithay::utils::Logical>> {
+    for (popup, offset) in PopupManager::popups_for_surface(surface) {
+        let child = popup.wl_surface();
+        let (gx, gy) = xdg_window_geometry_offset(child);
+        let child_origin: smithay::utils::Point<i32, smithay::utils::Logical> = (
+            origin.x.saturating_add(offset.x).saturating_add(gx),
+            origin.y.saturating_add(offset.y).saturating_add(gy),
+        )
+            .into();
+        if child == target {
+            return Some(child_origin);
+        }
+        if let Some(found) = popup_window_origin(child, child_origin, target) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn finite_scale(scale: f64) -> f64 {
