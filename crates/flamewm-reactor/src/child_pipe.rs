@@ -54,6 +54,78 @@ pub fn reset_wait_calls() {
     WAIT_CALLS.with(|count| count.set(0));
 }
 
+/// Result of one nonblocking socket connect attempt.
+pub enum Connect {
+    /// The socket is connected.
+    Connected(ChildPipe),
+    /// The listen backlog was full. Wait [`Backlog::delay`], then call [`Backlog::retry`].
+    Backlogged(Backlog),
+}
+
+/// A socket connect that the listen backlog refused. It owns the nonblocking socket and the
+/// deadline, so the caller decides when to retry; nothing here sleeps.
+pub struct Backlog {
+    fd: OwnedFd,
+    addr: SocketAddrUnix,
+    until: Instant,
+    delay: Duration,
+}
+
+impl Backlog {
+    /// How long to wait before the next [`retry`](Self::retry). Starts at [`CONNECT_BACKOFF_START`]
+    /// and doubles up to [`CONNECT_BACKOFF_MAX`], as the blocking loop did.
+    #[must_use]
+    pub fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// Makes the next connect attempt.
+    ///
+    /// # Errors
+    /// Returns `TimedOut` when the backlog is still full past the deadline, or the socket error.
+    pub fn retry(self) -> io::Result<Connect> {
+        let next = (self.delay * 2).min(CONNECT_BACKOFF_MAX);
+        attempt_connect(self.fd, self.addr, self.until, next)
+    }
+}
+
+/// One connect attempt. On a full backlog returns [`Connect::Backlogged`] holding `delay`, unless the
+/// deadline has already passed, which is `TimedOut`.
+fn attempt_connect(
+    fd: OwnedFd,
+    addr: SocketAddrUnix,
+    until: Instant,
+    delay: Duration,
+) -> io::Result<Connect> {
+    match connect(fd.as_fd(), &addr) {
+        Ok(()) => Ok(Connect::Connected(ChildPipe {
+            transport: Transport::Socket {
+                stream: UnixStream::from(fd),
+                write_open: true,
+                reaped: false,
+            },
+        })),
+        Err(error) => {
+            let error = io::Error::from(error);
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper socket backlog full past the connect deadline",
+                ));
+            }
+            Ok(Connect::Backlogged(Backlog {
+                fd,
+                addr,
+                until,
+                delay,
+            }))
+        }
+    }
+}
+
 /// The I/O behind a [`ChildPipe`].
 enum Transport {
     Process {
@@ -196,10 +268,9 @@ impl ChildPipe {
         })
     }
 
-    /// Connects a nonblocking stream socket at `path`.
-    ///
-    /// The socket is created nonblocking and `connect` is retried until `deadline`, so a full listen
-    /// backlog cannot block the caller longer than that. Nothing is written by this call.
+    /// Connects a nonblocking stream socket at `path`, sleeping between retries when the listen
+    /// backlog is full. Use it only off the event-loop thread; on the loop, use
+    /// [`begin_connect_unix`](Self::begin_connect_unix) and retry from a timer.
     ///
     /// A socket transport has no child process. [`pid`](Self::pid) returns 0, which
     /// [`ChildPipe::kill_pid`] refuses. [`wait`](Self::wait) never blocks: it closes the write side
@@ -210,6 +281,26 @@ impl ChildPipe {
     /// Returns `NotFound` when nothing listens at `path`, `TimedOut` when the backlog stayed full
     /// past `deadline`, or the socket error.
     pub fn connect_unix(path: &Path, deadline: Duration) -> io::Result<Self> {
+        let mut connect = Self::begin_connect_unix(path, deadline)?;
+        loop {
+            match connect {
+                Connect::Connected(pipe) => return Ok(pipe),
+                Connect::Backlogged(backlog) => {
+                    thread::sleep(backlog.delay());
+                    connect = backlog.retry()?;
+                }
+            }
+        }
+    }
+
+    /// Makes one nonblocking connect attempt at `path` and never sleeps. A refused attempt comes
+    /// back as [`Connect::Backlogged`]: the caller waits [`Backlog::delay`] and calls
+    /// [`Backlog::retry`]. The deadline is measured from this call.
+    ///
+    /// # Errors
+    /// Returns `NotFound` when nothing listens at `path`, `TimedOut` from a later
+    /// [`Backlog::retry`] once `deadline` has passed, or the socket error.
+    pub fn begin_connect_unix(path: &Path, deadline: Duration) -> io::Result<Connect> {
         let addr = SocketAddrUnix::new(path).map_err(io::Error::from)?;
         let fd = socket_with(
             AddressFamily::UNIX,
@@ -218,34 +309,7 @@ impl ChildPipe {
             None,
         )
         .map_err(io::Error::from)?;
-        let until = Instant::now() + deadline;
-        let mut pause = CONNECT_BACKOFF_START;
-        loop {
-            match connect(fd.as_fd(), &addr) {
-                Ok(()) => break,
-                Err(error) => {
-                    let error = io::Error::from(error);
-                    if error.kind() != io::ErrorKind::WouldBlock {
-                        return Err(error);
-                    }
-                    if Instant::now() >= until {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "helper socket backlog full past the connect deadline",
-                        ));
-                    }
-                    thread::sleep(pause);
-                    pause = (pause * 2).min(CONNECT_BACKOFF_MAX);
-                }
-            }
-        }
-        Ok(Self {
-            transport: Transport::Socket {
-                stream: UnixStream::from(fd),
-                write_open: true,
-                reaped: false,
-            },
-        })
+        attempt_connect(fd, addr, Instant::now() + deadline, CONNECT_BACKOFF_START)
     }
 
     /// Writes `line` plus a newline to the peer's stdin (or socket). Never blocks.
@@ -1026,6 +1090,61 @@ mod tests {
             .expect("nothing listens");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A full listen backlog must not hold the caller: the refused attempt returns at once, and the
+    /// retries report `TimedOut` only after the deadline has passed.
+    #[test]
+    fn full_backlog_returns_to_the_caller_and_times_out_at_the_deadline() {
+        let dir = TempDir::new("backlog");
+        // The listener never accepts. A zero backlog makes the second connect refused on any kernel,
+        // where the std default (128) was not filled within the loop bound on newer kernels.
+        let listener = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socket");
+        let addr = SocketAddrUnix::new(dir.socket()).expect("addr");
+        rustix::net::bind(&listener, &addr).expect("bind");
+        rustix::net::listen(&listener, 0).expect("listen");
+        let deadline = Duration::from_millis(300);
+        let mut held = Vec::new();
+        let (mut connect, begun, returned_after) = loop {
+            let begun = Instant::now();
+            let connect = ChildPipe::begin_connect_unix(&dir.socket(), deadline).expect("begin");
+            let returned_after = begun.elapsed();
+            match connect {
+                Connect::Connected(pipe) => held.push(pipe),
+                refused @ Connect::Backlogged(_) => break (refused, begun, returned_after),
+            }
+            assert!(held.len() < 4096, "backlog never filled");
+        };
+        assert!(
+            returned_after < Duration::from_millis(100),
+            "a refused connect must return at once, took {returned_after:?}"
+        );
+
+        let error = loop {
+            match connect {
+                Connect::Connected(_) => panic!("a full backlog must not connect"),
+                Connect::Backlogged(waiting) => {
+                    thread::sleep(waiting.delay());
+                    match waiting.retry() {
+                        Ok(next) => connect = next,
+                        Err(error) => break error,
+                    }
+                }
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            begun.elapsed() >= deadline,
+            "timed out before the deadline: {:?}",
+            begun.elapsed()
+        );
+        drop(held);
     }
 
     #[test]

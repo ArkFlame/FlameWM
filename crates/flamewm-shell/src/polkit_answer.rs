@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use flamewm_integrations_linux::polkit_agent::{AuthOutcome, PolkitAgent, PolkitEvent};
 use flamewm_integrations_linux::polkit_helper::{
-    drive, spawn_helper, start_helper, user_name_for_uid, HelperConversation, HelperStep,
+    drive, spawn_helper, start_helper, user_name_for_uid, HelperConversation, HelperStart,
+    HelperStep, PendingSocketHelper,
 };
 use flamewm_reactor::child_pipe::KillHandle;
 use flamewm_reactor::{ChildPipe, FdAction, ReactorHandle};
@@ -31,10 +32,11 @@ pub const HELPER_CONVERSATION_LIMIT: Duration = Duration::from_secs(120);
 /// One helper conversation's shared lifecycle. The pipe callback advances it; the answer and
 /// conversation timers and the external cancel read it. `finished` is the single stale-kill
 /// guard: it is set before the helper is reaped, so a late timer or cancel never signals a pid
-/// that may already belong to another process.
+/// that may already belong to another process. `kill` is empty while a socket connect is still
+/// waiting on the helper's backlog: there is no process to signal yet.
 struct ActiveAuth {
     cookie: String,
-    kill: KillHandle,
+    kill: RefCell<Option<KillHandle>>,
     finished: Cell<bool>,
 }
 
@@ -43,9 +45,36 @@ impl ActiveAuth {
     /// (or is being) reaped, so its pid must not be signalled again.
     fn kill_if_running(&self) {
         if !self.finished.get() {
-            let _ = self.kill.kill();
+            self.stop();
         }
     }
+
+    /// Signals the helper if it is connected. Callers own the `finished` guard.
+    fn stop(&self) {
+        if let Some(kill) = self.kill.borrow().as_ref() {
+            let _ = kill.kill();
+        }
+    }
+}
+
+/// Where a settled outcome goes. Shared by the pipe callback and the connect retry timer, which
+/// both settle the same conversation, so each needs its own handle.
+type Settle = Rc<RefCell<Box<dyn FnMut(&str, AuthOutcome)>>>;
+
+/// Everything a conversation needs once its helper is connected.
+struct Job {
+    submission: Submission,
+    answer_timeout: Duration,
+    conversation_limit: Duration,
+    settle: Settle,
+}
+
+/// A socket connect the backlog refused. The reactor timer owns it until it connects, fails, or
+/// the prompt is cancelled.
+struct Waiting {
+    helper: PendingSocketHelper,
+    auth: Rc<ActiveAuth>,
+    job: Job,
 }
 
 std::thread_local! {
@@ -86,7 +115,7 @@ pub(crate) fn cancel_running(cookie: &str) {
     });
     if let Some(auth) = active {
         auth.finished.set(true);
-        let _ = auth.kill.kill();
+        auth.stop();
     }
 }
 
@@ -156,45 +185,92 @@ where
         answer_timeout,
         HELPER_CONVERSATION_LIMIT,
         settle,
-        move |cookie| spawn_helper(command, &user, cookie),
+        move |cookie| spawn_helper(command, &user, cookie).map(HelperStart::Ready),
     )
 }
 
 /// [`start_with`] with the helper supplied by `spawn`, which receives the submitted cookie, so the
 /// transport is whatever `spawn` builds. `conversation_limit` bounds the whole conversation from
-/// this call: at the limit a still-pending helper is killed through its [`KillHandle`] and settles
-/// `Failed`.
+/// the connect: at the limit a still-pending helper is killed through its [`KillHandle`] and
+/// settles `Failed`. A socket connect that the backlog refuses is retried from a reactor timer, so
+/// the caller never sleeps; a connect that never lands settles `Failed` at its own deadline.
 ///
 /// # Errors
-/// Returns the spawn or registration error. Errors after registration are reported as `Failed`.
+/// Returns the spawn error, or the registration error when the first arming fails. Errors that
+/// happen later, on a retry, are reported as `Failed`.
 pub fn start_with_spawn<F, S>(
     reactor: &ReactorHandle,
     submission: Submission,
     answer_timeout: Duration,
     conversation_limit: Duration,
-    mut settle: F,
+    settle: F,
     spawn: S,
 ) -> io::Result<()>
 where
     F: FnMut(&str, AuthOutcome) + 'static,
-    S: FnOnce(&str) -> io::Result<ChildPipe>,
+    S: FnOnce(&str) -> io::Result<HelperStart>,
 {
     let cookie = submission.cookie.clone();
-    let pipe = spawn(&cookie)?;
-    // One owner for the helper's lifecycle: kill handle, stale-kill guard and cookie. The timers,
-    // the external cancel and the pipe callback all share this `Rc`.
+    let helper = spawn(&cookie)?;
+    let job = Job {
+        submission,
+        answer_timeout,
+        conversation_limit,
+        settle: Rc::new(RefCell::new(Box::new(settle) as Box<dyn FnMut(&str, AuthOutcome)>)),
+    };
+    // One owner for the helper's lifecycle: kill handle, stale-kill guard and cookie. It is the
+    // active conversation from here, so a cancel reaches it even while a socket connect waits.
     let auth = Rc::new(ActiveAuth {
         cookie,
-        kill: pipe.kill_handle()?,
+        kill: RefCell::new(None),
         finished: Cell::new(false),
     });
-    let limit_auth = Rc::clone(&auth);
+    ACTIVE_AUTH.with(|active| {
+        *active.borrow_mut() = Some(Rc::clone(&auth));
+    });
+    let armed = match helper {
+        HelperStart::Ready(pipe) => attach(reactor, pipe, &auth, job),
+        HelperStart::Backlogged(helper) => {
+            let delay = helper.delay();
+            let waiting = Waiting {
+                helper,
+                auth: Rc::clone(&auth),
+                job,
+            };
+            retry_later(reactor, waiting, delay)
+        }
+    };
+    if armed.is_err() {
+        clear_active(&auth.cookie);
+    }
+    armed
+}
+
+/// Registers a connected helper's pipe and arms its conversation limit. Consumes the job: from
+/// here the pipe callback settles the conversation.
+///
+/// # Errors
+/// Returns the kill-handle, timer or registration error. The helper is stopped and reaped first.
+fn attach(
+    reactor: &ReactorHandle,
+    pipe: ChildPipe,
+    auth: &Rc<ActiveAuth>,
+    job: Job,
+) -> io::Result<()> {
+    *auth.kill.borrow_mut() = Some(pipe.kill_handle()?);
+    let Job {
+        submission,
+        answer_timeout,
+        conversation_limit,
+        settle,
+    } = job;
+    let limit_auth = Rc::clone(auth);
     if let Err(error) = reactor
         .register_timer(conversation_limit, move || limit_auth.kill_if_running())
         .map(|_| ())
     {
-        // The timer never armed, so this path still owns the spawned helper: stop it, guard its
-        // pid, then reap without waiting before reporting the failure.
+        // The timer never armed, so this path still owns the helper: stop it, guard its pid, then
+        // reap without waiting before reporting the failure.
         let mut pipe = pipe;
         let _ = pipe.kill();
         auth.finished.set(true);
@@ -206,14 +282,14 @@ where
     let mut pending = Some(submission);
     let mut conversation = HelperConversation::default();
     let handle = reactor.clone();
-    let callback_auth = Rc::clone(&auth);
+    let callback_auth = Rc::clone(auth);
     reactor
         .register_child_pipe_recoverable(pipe, move |_fd, pipe: &mut ChildPipe, _| {
             let step = match drive(pipe, &mut conversation) {
                 Ok(step) => step,
                 Err(error) => {
                     eprintln!("flamewm-shell: polkit helper read failed: {error}");
-                    finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &mut settle);
+                    finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &settle);
                     return FdAction::Remove;
                 }
             };
@@ -226,7 +302,7 @@ where
                             .is_ok_and(|text| pipe.write_line(text).is_ok())
                     });
                     if !answered {
-                        finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &mut settle);
+                        finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &settle);
                         return FdAction::Remove;
                     }
                     conversation.answered();
@@ -237,13 +313,13 @@ where
                         timer_auth.kill_if_running();
                     });
                     if armed.is_err() {
-                        finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &mut settle);
+                        finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &settle);
                         return FdAction::Remove;
                     }
                     FdAction::Continue
                 }
                 HelperStep::Done(outcome) => {
-                    finish_helper(pipe, &callback_auth, outcome, false, &mut settle);
+                    finish_helper(pipe, &callback_auth, outcome, false, &settle);
                     FdAction::Remove
                 }
             }
@@ -251,17 +327,74 @@ where
         .map(|_| ())
         .map_err(|(mut pipe, error)| {
             // Registration does not reap the helper: stop it, guard its pid, then reap without
-            // waiting before reporting the failure. `auth` stays borrowed so it can still be
-            // stored as the active conversation.
+            // waiting before reporting the failure.
             let _ = pipe.kill();
             auth.finished.set(true);
             let _ = pipe.try_reap();
             io::Error::other(format!("register polkit helper: {error}"))
         })?;
-    ACTIVE_AUTH.with(|active| {
-        *active.borrow_mut() = Some(auth);
-    });
     Ok(())
+}
+
+/// Arms one reactor timer that makes the next connect attempt for `waiting`. When the attempt
+/// connects, the conversation is attached; when it is refused again, the timer re-arms with the
+/// backoff delay; when it fails or the prompt was cancelled, the timer stops.
+///
+/// # Errors
+/// Returns the timer registration error. Later failures settle `Failed` instead.
+fn retry_later(reactor: &ReactorHandle, waiting: Waiting, delay: Duration) -> io::Result<()> {
+    let handle = reactor.clone();
+    let slot = Cell::new(Some(waiting));
+    reactor
+        .register_timer(delay, move || {
+            let Some(Waiting { helper, auth, job }) = slot.take() else {
+                return;
+            };
+            // A cancel already reported its outcome and took the active slot; stay silent.
+            if cancelled(&auth.cookie) {
+                return;
+            }
+            let settle = Rc::clone(&job.settle);
+            match helper.retry() {
+                Ok(HelperStart::Ready(pipe)) => {
+                    if let Err(error) = attach(&handle, pipe, &auth, job) {
+                        eprintln!("flamewm-shell: polkit helper attach failed: {error}");
+                        fail_connecting(&auth, &settle);
+                    }
+                }
+                Ok(HelperStart::Backlogged(helper)) => {
+                    let delay = helper.delay();
+                    let next = Waiting {
+                        helper,
+                        auth: Rc::clone(&auth),
+                        job,
+                    };
+                    if let Err(error) = retry_later(&handle, next, delay) {
+                        eprintln!("flamewm-shell: polkit helper retry failed: {error}");
+                        fail_connecting(&auth, &settle);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("flamewm-shell: polkit helper connect failed: {error}");
+                    fail_connecting(&auth, &settle);
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| io::Error::other(format!("arm polkit helper retry: {error}")))
+}
+
+/// Settles a conversation whose helper never connected, unless it was cancelled meanwhile.
+fn fail_connecting(auth: &ActiveAuth, settle: &Settle) {
+    auth.finished.set(true);
+    if !cancelled(&auth.cookie) {
+        clear_active(&auth.cookie);
+        settle_with(settle, &auth.cookie, AuthOutcome::Failed);
+    }
+}
+
+fn settle_with(settle: &Settle, cookie: &str, outcome: AuthOutcome) {
+    (*settle.borrow_mut())(cookie, outcome);
 }
 
 /// One cleanup path for every terminal branch of a helper conversation: optionally stop the
@@ -272,7 +405,7 @@ fn finish_helper(
     auth: &ActiveAuth,
     outcome: AuthOutcome,
     kill: bool,
-    settle: &mut impl FnMut(&str, AuthOutcome),
+    settle: &Settle,
 ) {
     if kill {
         let _ = pipe.kill();
@@ -283,7 +416,7 @@ fn finish_helper(
     let _ = pipe.try_reap();
     if !cancelled(&auth.cookie) {
         clear_active(&auth.cookie);
-        settle(&auth.cookie, outcome);
+        settle_with(settle, &auth.cookie, outcome);
     }
 }
 
@@ -622,7 +755,7 @@ exec sleep 30
             Duration::from_secs(30),
             Duration::from_millis(200),
             move |cookie, outcome| sink.borrow_mut().push((cookie.to_owned(), outcome)),
-            |cookie| start_socket_helper(&socket, "alice", cookie),
+            |cookie| start_socket_helper(&socket, "alice", cookie).map(HelperStart::Ready),
         )
         .expect("start");
         let deadline = Instant::now() + Duration::from_secs(5);

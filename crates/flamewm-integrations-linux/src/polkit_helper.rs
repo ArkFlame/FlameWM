@@ -23,6 +23,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use flamewm_reactor::ChildPipe;
+use flamewm_reactor::child_pipe::{Backlog, Connect};
 
 use crate::polkit_agent::AuthOutcome;
 
@@ -199,31 +200,104 @@ fn is_setuid_root(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o4000 != 0)
 }
 
+/// A started helper: either its pipe is ready, or the socket backlog refused the connect and the
+/// caller retries it without blocking.
+pub enum HelperStart {
+    /// The helper is running and its framing lines are written.
+    Ready(ChildPipe),
+    /// The helper socket's backlog is full. Wait [`PendingSocketHelper::delay`], then call
+    /// [`PendingSocketHelper::retry`].
+    Backlogged(PendingSocketHelper),
+}
+
+/// A socket helper connect the backlog refused. It keeps the framing lines until the connect lands.
+pub struct PendingSocketHelper {
+    connect: Backlog,
+    user: String,
+    cookie: String,
+}
+
+impl PendingSocketHelper {
+    /// How long to wait before the next [`retry`](Self::retry).
+    #[must_use]
+    pub fn delay(&self) -> Duration {
+        self.connect.delay()
+    }
+
+    /// Makes the next connect attempt, writing the framing lines once it lands.
+    ///
+    /// # Errors
+    /// Returns `TimedOut` when the backlog stayed full past [`CONNECT_DEADLINE`], or the connect
+    /// and write error.
+    pub fn retry(self) -> io::Result<HelperStart> {
+        let Self {
+            connect,
+            user,
+            cookie,
+        } = self;
+        match connect.retry()? {
+            Connect::Connected(pipe) => frame(pipe, &user, &cookie).map(HelperStart::Ready),
+            Connect::Backlogged(connect) => Ok(HelperStart::Backlogged(Self {
+                connect,
+                user,
+                cookie,
+            })),
+        }
+    }
+}
+
 /// Starts the helper conversation for `user` and `cookie` over the transport that
-/// [`select_transport`] chooses on this machine. The caller registers the returned pipe.
+/// [`select_transport`] chooses on this machine. The caller registers the ready pipe, or retries a
+/// backlogged socket connect from the reactor.
 ///
 /// # Errors
 /// Returns `NotFound` when no helper is available, `InvalidInput` for a bad user or cookie, or the
 /// spawn, connect and write error.
-pub fn start_helper(user: &str, cookie: &str) -> io::Result<ChildPipe> {
+pub fn start_helper(user: &str, cookie: &str) -> io::Result<HelperStart> {
     check_user_and_cookie(user, cookie)?;
     let helper = helper_path();
     match select_transport(helper.as_deref(), Path::new(AGENT_SOCKET))? {
-        HelperTransport::Setuid(path) => spawn_helper(Command::new(path), user, cookie),
-        HelperTransport::Socket(path) => start_socket_helper(&path, user, cookie),
+        HelperTransport::Setuid(path) => {
+            spawn_helper(Command::new(path), user, cookie).map(HelperStart::Ready)
+        }
+        HelperTransport::Socket(path) => begin_socket_helper(&path, user, cookie),
     }
 }
 
-/// Connects to the socket-activated helper at `path` and sends the framing lines: the user name,
-/// then the cookie. The connect is bounded by [`CONNECT_DEADLINE`]. Validation runs before any
-/// connect, so an injected newline never reaches the socket.
+/// Makes the first nonblocking connect to the socket-activated helper at `path` and never sleeps.
+/// A connected socket gets the framing lines at once; a refused one comes back as
+/// [`HelperStart::Backlogged`]. Validation runs before any connect, so an injected newline never
+/// reaches the socket.
+///
+/// # Errors
+/// Returns `InvalidInput` for a bad user or cookie, `NotFound` from the connect, or the write error.
+pub fn begin_socket_helper(path: &Path, user: &str, cookie: &str) -> io::Result<HelperStart> {
+    check_user_and_cookie(user, cookie)?;
+    match ChildPipe::begin_connect_unix(path, CONNECT_DEADLINE)? {
+        Connect::Connected(pipe) => frame(pipe, user, cookie).map(HelperStart::Ready),
+        Connect::Backlogged(connect) => Ok(HelperStart::Backlogged(PendingSocketHelper {
+            connect,
+            user: user.to_owned(),
+            cookie: cookie.to_owned(),
+        })),
+    }
+}
+
+/// Connects to the socket-activated helper at `path`, blocking on a full backlog for at most
+/// [`CONNECT_DEADLINE`], then sends the framing lines. Not for the event-loop thread; the shell
+/// uses [`begin_socket_helper`].
 ///
 /// # Errors
 /// Returns `InvalidInput` for a bad user or cookie, `NotFound` or `TimedOut` from the connect, or
 /// the write error.
 pub fn start_socket_helper(path: &Path, user: &str, cookie: &str) -> io::Result<ChildPipe> {
     check_user_and_cookie(user, cookie)?;
-    let mut pipe = ChildPipe::connect_unix(path, CONNECT_DEADLINE)?;
+    let pipe = ChildPipe::connect_unix(path, CONNECT_DEADLINE)?;
+    frame(pipe, user, cookie)
+}
+
+/// Sends the two framing lines of a socket helper: the user name, then the cookie.
+fn frame(mut pipe: ChildPipe, user: &str, cookie: &str) -> io::Result<ChildPipe> {
     pipe.write_line(user)?;
     pipe.write_line(cookie)?;
     Ok(pipe)
