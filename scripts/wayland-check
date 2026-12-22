@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# clippy/test flamewm-wm-wayland without root: unpacks the libseat headers into the cargo cache.
+# Usage: scripts/wayland-check [clippy|test]
+set -euo pipefail
+root=${XDG_CACHE_HOME:-$HOME/.cache}/flamewm-sysroot
+lib=$root/usr/lib/$(uname -m)-linux-gnu
+if [[ ! -f $lib/pkgconfig/libseat.pc ]]; then
+    mkdir -p "$root/debs"
+    (cd "$root/debs" && apt-get download libseat-dev libseat1 && for deb in *.deb; do dpkg -x "$deb" "$root"; done)
+fi
+export PKG_CONFIG_PATH=$lib/pkgconfig RUSTFLAGS="-L $lib" LD_LIBRARY_PATH=$lib
+case ${1:-clippy} in
+    clippy) exec cargo clippy --keep-going -p flamewm-wm-wayland --all-targets --all-features -- -D warnings ;;
+    test) exec cargo test --no-fail-fast -p flamewm-wm-wayland --all-features ;;
+    *) sed -n '2,3p' "$0" >&2; exit 2 ;;
+esac

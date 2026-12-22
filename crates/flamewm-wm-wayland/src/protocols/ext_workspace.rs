@@ -207,7 +207,7 @@ mod tests {
             }
         }
         // Out-of-range current and count normalise to the same state, so nothing is sent.
-        assert_eq!(delta_for_model((3, 9), (3, 2)).len(), 0);
+        assert!(delta_for_model((3, 9), (3, 2)).is_empty());
     }
 
     #[test]
