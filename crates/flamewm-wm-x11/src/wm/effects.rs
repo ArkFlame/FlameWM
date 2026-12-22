@@ -620,6 +620,12 @@ impl<C: Connection> Wm<'_, C> {
         client: Window,
         event: FrameEvent,
     ) -> Result<(), ReplyError> {
+        // A running maximize flight has not committed its end state yet. A press, release or
+        // toggle must read the landed placement: otherwise it toggles from the pre-flight state
+        // and the flight's own landing toggles again, so a double click shows no change (#328).
+        if !matches!(event, FrameEvent::Motion { .. }) {
+            self.land_maximize_flight(client)?;
+        }
         let Some(controller) = self.controller_for(client) else {
             return Ok(());
         };
