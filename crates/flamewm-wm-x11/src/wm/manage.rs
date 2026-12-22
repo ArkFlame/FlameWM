@@ -268,20 +268,30 @@ impl<C: Connection> Wm<'_, C> {
         }
         let geometry = self.conn.get_geometry(window)?.reply()?;
         let work = self.placement_work_area();
+        let (w, h) = (i32::from(geometry.width), i32::from(geometry.height));
         // KWin centres a splash on its main window when it names one (placement.cpp,
         // placeOnMainWindow). A failed property read falls back to the work area.
-        let anchor = self
+        let parent = self
             .read_transient_for(window)
             .ok()
             .flatten()
             .and_then(|owner| self.clients.get(&owner))
-            .map_or(work, |parent| parent.placement.current);
-        let frame = super::transient_placement::centre_over_parent(
-            anchor,
-            i32::from(geometry.width),
-            i32::from(geometry.height),
-            work,
-        );
+            .map(|state| state.placement.current);
+        let frame = match parent {
+            // Clamp into the work area of the output holding the parent, as the transient path
+            // does: the primary output's area would pull a splash over a secondary output back.
+            Some(parent) => {
+                let (cx, cy) = (
+                    parent.x.saturating_add(parent.w / 2),
+                    parent.y.saturating_add(parent.h / 2),
+                );
+                let parent_work = self
+                    .output_for_point(cx, cy, Rect::new(cx, cy, 1, 1))
+                    .map_or(work, |output| RootRect::from_legacy(output.work_area));
+                super::transient_placement::centre_over_parent(parent, w, h, parent_work)
+            }
+            None => super::transient_placement::centre_over_parent(work, w, h, work),
+        };
         self.conn
             .configure_window(window, &ConfigureWindowAux::new().x(frame.x).y(frame.y))?;
         Ok(())
