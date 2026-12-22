@@ -13,6 +13,8 @@ use flamewm_dbus_reactor::BusKind;
 use crate::wake::Waker;
 
 const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
+/// Minimum gap between capability queries while every answer so far was all-false.
+const CAPABILITIES_RETRY: Duration = Duration::from_secs(2);
 const PERFORM_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a failure message stays visible.
 const ERROR_TTL: Duration = Duration::from_secs(4);
@@ -23,8 +25,8 @@ pub trait PowerPort {
     fn perform(&mut self, action: SessionAction) -> Result<(), String>;
 }
 
-/// [`PowerPort`] backed by the control client. Capabilities are fetched once;
-/// a missing bus or failed fetch yields all-false capabilities (fail closed).
+/// [`PowerPort`] backed by the control client. A missing bus or failed query yields
+/// all-false capabilities (fail closed); the lock loop asks again later.
 pub struct ControlPower {
     client: Option<ControlClient>,
     capabilities: SessionCapabilities,
@@ -36,22 +38,34 @@ impl ControlPower {
         Self::from_connect(|| ControlClient::connect(kind))
     }
 
+    /// Connects for one action: the capabilities round trip is skipped, since `perform`
+    /// needs only the bus.
+    #[must_use]
+    pub fn connect_for_action(kind: BusKind) -> Self {
+        Self::open(|| ControlClient::connect(kind), false)
+    }
+
     /// Builds the port from a fallible connect; a failed connect fails closed.
     pub fn from_connect<E>(connect: impl FnOnce() -> Result<ControlClient, E>) -> Self {
+        Self::open(connect, true)
+    }
+
+    fn open<E>(connect: impl FnOnce() -> Result<ControlClient, E>, query: bool) -> Self {
         let client = connect().ok();
         let capabilities = client
             .as_ref()
+            .filter(|_| query)
             .and_then(|client| {
-                match client
+                client
                     .call_with_timeout(
                         &ControlRequest::GetSessionCapabilities,
                         CAPABILITIES_TIMEOUT,
                     )
-                    .ok()?
-                {
-                    ControlResponse::SessionCapabilities(caps) => Some(caps),
-                    _ => None,
-                }
+                    .ok()
+            })
+            .and_then(|reply| match reply {
+                ControlResponse::SessionCapabilities(caps) => Some(caps),
+                _ => None,
             })
             .unwrap_or_default();
         Self {
@@ -89,7 +103,7 @@ pub fn perform_on_worker(action: SessionAction, events: Sender<PowerEvent>, wake
     let spawned = thread::Builder::new()
         .name("flamewm-lock-power".to_string())
         .spawn(move || {
-            let outcome = ControlPower::connect(BusKind::Session).perform(action);
+            let outcome = ControlPower::connect_for_action(BusKind::Session).perform(action);
             // The receiver lives as long as the lock loop; a send error means it is gone.
             let _ = events.send(PowerEvent::Result(outcome));
             let _ = wake.wake();
@@ -206,6 +220,8 @@ pub enum PowerEvent {
 pub enum Effect {
     None,
     Perform(SessionAction),
+    /// Query the session capabilities again on a worker thread.
+    FetchCapabilities,
 }
 
 /// Pure reducer for the power buttons.
@@ -214,6 +230,8 @@ pub struct PowerUi {
     capabilities: SessionCapabilities,
     state: PowerState,
     error_age: Duration,
+    /// Time since the last capability query was requested or answered.
+    capabilities_age: Duration,
 }
 
 impl PowerUi {
@@ -223,6 +241,7 @@ impl PowerUi {
             capabilities,
             state: PowerState::Idle,
             error_age: Duration::ZERO,
+            capabilities_age: Duration::ZERO,
         }
     }
 
@@ -235,6 +254,7 @@ impl PowerUi {
         match event {
             PowerEvent::Capabilities(capabilities) => {
                 self.capabilities = capabilities;
+                self.capabilities_age = Duration::ZERO;
                 Effect::None
             }
             PowerEvent::Click(button) => self.click(button),
@@ -263,7 +283,8 @@ impl PowerUi {
                         self.set(PowerState::Idle);
                     }
                 }
-                Effect::None
+                self.capabilities_age += elapsed;
+                self.retry_capabilities()
             }
             PowerEvent::Result(outcome) => {
                 if self.state == PowerState::Busy {
@@ -278,10 +299,11 @@ impl PowerUi {
     }
 
     fn click(&mut self, button: PowerButton) -> Effect {
-        if !matches!(self.state, PowerState::Idle | PowerState::Error(_))
-            || !button.enabled(self.capabilities)
-        {
+        if !matches!(self.state, PowerState::Idle | PowerState::Error(_)) {
             return Effect::None;
+        }
+        if !button.enabled(self.capabilities) {
+            return self.retry_capabilities();
         }
         match button {
             PowerButton::Sleep => {
@@ -318,6 +340,19 @@ impl PowerUi {
             self.set(PowerState::Idle);
             Effect::None
         }
+    }
+
+    /// Asks again while every answer so far was the fail-closed default, at most once per
+    /// [`CAPABILITIES_RETRY`]. A session that really has no capabilities costs one bus call
+    /// per interval; a transient failure no longer disables the power row for the whole lock.
+    fn retry_capabilities(&mut self) -> Effect {
+        if self.capabilities != SessionCapabilities::default()
+            || self.capabilities_age < CAPABILITIES_RETRY
+        {
+            return Effect::None;
+        }
+        self.capabilities_age = Duration::ZERO;
+        Effect::FetchCapabilities
     }
 
     fn set(&mut self, state: PowerState) {
@@ -653,5 +688,101 @@ mod tests {
             port.perform(SessionAction::Suspend),
             Err("control bus unavailable".into())
         );
+    }
+
+    #[test]
+    fn later_capabilities_answer_enables_sleep_after_all_false_start() {
+        let mut p = PowerUi::new(SessionCapabilities::default());
+        assert_eq!(
+            p.handle(PowerEvent::Capabilities(SessionCapabilities::default())),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Click(PowerButton::Sleep)),
+            Effect::None
+        );
+        let suspend_only = SessionCapabilities {
+            suspend: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            p.handle(PowerEvent::Capabilities(suspend_only)),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Click(PowerButton::Sleep)),
+            Effect::Perform(SessionAction::Suspend)
+        );
+    }
+
+    #[test]
+    fn all_false_capabilities_are_requested_again_on_a_bounded_interval() {
+        let mut p = PowerUi::new(SessionCapabilities::default());
+        // The startup query is still in flight: no second query before the interval.
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(1))),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(1))),
+            Effect::FetchCapabilities
+        );
+        // A click inside the same interval does not query again.
+        assert_eq!(
+            p.handle(PowerEvent::Click(PowerButton::Sleep)),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(1))),
+            Effect::None
+        );
+        // A still-false answer restarts the interval.
+        assert_eq!(
+            p.handle(PowerEvent::Capabilities(SessionCapabilities::default())),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(2))),
+            Effect::FetchCapabilities
+        );
+    }
+
+    #[test]
+    fn click_on_disabled_button_requests_capabilities_once_the_interval_passed() {
+        let mut p = PowerUi::new(SessionCapabilities::default());
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(5))),
+            Effect::FetchCapabilities
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Click(PowerButton::Shutdown)),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(2))),
+            Effect::FetchCapabilities
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Click(PowerButton::Shutdown)),
+            Effect::None
+        );
+        assert_eq!(p.state(), &PowerState::Idle);
+    }
+
+    #[test]
+    fn known_capabilities_are_never_requested_again() {
+        let mut p = ui(SessionCapabilities {
+            suspend: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(60))),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Click(PowerButton::Restart)),
+            Effect::None
+        );
+        assert_eq!(p.state(), &PowerState::Idle);
     }
 }

@@ -67,8 +67,14 @@ impl LockLoop {
             self.power_state_seen = self.power.state().clone();
             self.power_revision += 1;
         }
-        if let PowerEffect::Perform(action) = effect {
-            power::perform_on_worker(action, self.power_tx.clone(), self.waker.clone());
+        match effect {
+            PowerEffect::None => {}
+            PowerEffect::Perform(action) => {
+                power::perform_on_worker(action, self.power_tx.clone(), self.waker.clone());
+            }
+            PowerEffect::FetchCapabilities => {
+                power::fetch_capabilities_on_worker(self.power_tx.clone(), self.waker.clone());
+            }
         }
     }
 
