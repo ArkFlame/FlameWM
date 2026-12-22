@@ -1274,6 +1274,49 @@ fn context_menu_near_bottom_panel_clamps_above_the_panel_strip() {
 }
 
 #[test]
+fn task_context_menu_uses_clicked_output_and_device_coordinates() {
+    use flamewm_api::{Point, Size};
+
+    // The reported arrangement has a shorter left monitor and a right panel
+    // beginning at x=1360. Exercise a scaled right panel as well as 100%.
+    let mut snapshot = two_output_snapshot();
+    snapshot.displays.outputs[0].geometry = Rect::new(0, 0, 1360, 768);
+    snapshot.displays.outputs[1].geometry = Rect::new(1360, 0, 1600, 900);
+    snapshot.panels.panels[0] =
+        panel_entry("HDMI-1", PanelEdge::Bottom, Rect::new(0, 724, 1360, 44));
+    snapshot.panels.panels[1] =
+        panel_entry("HDMI-2", PanelEdge::Bottom, Rect::new(1360, 834, 1600, 66));
+    snapshot.displays.outputs[1].shell_scale_percent = 150;
+    let contexts = panel_contexts_for_snapshot(&snapshot, PanelEdge::Bottom);
+    let size = Size::new(308, 180);
+
+    // X11 supplies device-local positions, and action events divide by the UI
+    // scale. Convert back before adding the native panel window's root origin.
+    for (placement, scale, device_x, device_y) in [
+        (&contexts[0], 1.0, 1300, 22),
+        (&contexts[1], 1.5, 80, 33),
+        (&contexts[1], 1.5, 1540, 33),
+        (&contexts[1], 1.5, 80, 33),
+    ] {
+        let window = placement.panel.window;
+        let pointer = panels::root_pointer_from_panel(
+            Point::new(window.x, window.y),
+            device_x as f32 / scale,
+            device_y as f32 / scale,
+            (scale * 100.0) as u16,
+        );
+        assert_eq!(
+            pointer,
+            Point::new(window.x + device_x, window.y + device_y)
+        );
+        let menu = context_menu_rect_for_placement(placement, Some(pointer), size);
+        let work = placement.work_area;
+        assert!(menu.x >= work.x && menu.right() <= work.right());
+        assert!(menu.y >= work.y && menu.bottom() <= work.bottom());
+    }
+}
+
+#[test]
 fn secondary_monitor_swap_with_unchanged_generation_is_detected() {
     let previous = two_output_snapshot();
     let contexts = panel_contexts_for_snapshot(&previous, PanelEdge::Bottom);
