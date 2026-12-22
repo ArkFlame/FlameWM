@@ -545,6 +545,13 @@ pub(crate) fn open_item_inner(
                     path.display()
                 ));
             }
+            if !flamewm_applications::desktop_file_is_trusted(path) {
+                notify_untrusted_launcher(path);
+                return Err(format!(
+                    "desktop entry is not marked executable: {}",
+                    path.display()
+                ));
+            }
             // Derive the catalog's canonical id before parsing, so coalescing keys on the
             // same identity a WM or catalog launch uses instead of a bare file name.
             let id = flamewm_applications::desktop_id_for_path(path);
@@ -588,6 +595,19 @@ pub(crate) fn open_item_inner(
         }
         LauncherOpen::RegularFile => flamewm_applications::open_target(path.as_os_str())
             .map_err(|error| format!("{error:?}")),
+    }
+}
+
+fn notify_untrusted_launcher(path: &Path) {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let mut command = std::process::Command::new("notify-send");
+    command
+        .arg("--app-name=FlameWM Desktop")
+        .arg("--")
+        .arg(format!("Launcher blocked: {}", name.to_string_lossy()))
+        .arg("It is not marked executable. If you trust it, run chmod +x on it and open it again.");
+    if let Err(error) = flamewm_applications::spawn_reaped(&mut command) {
+        eprintln!("desktop: notification unavailable: {error}");
     }
 }
 
