@@ -93,6 +93,9 @@ impl NetworkManagerSlot {
             Self::Unavailable(unavailable) => {
                 unavailable.wanted = false;
                 unavailable.retry_at = None;
+                // The next start opens a new failure series, so its first reconnect waits the floor
+                // instead of the backoff left over from an outage that ended before the stop.
+                unavailable.failures = 1;
             }
         }
     }
@@ -294,6 +297,29 @@ mod tests {
         }
         assert_eq!(attempts.get(), 8);
         assert_eq!(waits, [5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    // OBSERVABLE: a restart after stop waits the 5 s floor, not the backoff of the earlier outage.
+    // MUTATION: keeping the failure count across stop makes the first wait 40 s or more.
+    #[test]
+    fn restart_after_stop_begins_a_new_failure_series() {
+        let mut slot = NetworkManagerSlot::connect_with(failing_connector)
+            .expect("unreachable system bus must not fail the constructor");
+        slot.start().expect("start arms the first retry");
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            now += slot.next_retry_in(now).expect("armed while wanted");
+            assert!(!slot.retry_if_due(now), "the bus is still absent");
+        }
+        slot.stop();
+        slot.start().expect("restart arms the first retry");
+        let wait = slot
+            .next_retry_in(Instant::now())
+            .expect("armed after restart");
+        assert!(
+            wait > Duration::from_secs(4) && wait <= Duration::from_secs(5),
+            "restart waited {wait:?}, expected the 5 s floor"
+        );
     }
 
     #[test]
