@@ -230,13 +230,10 @@ impl SessionLockHandler for State {
         if let Some(pointer) = self.seat.get_pointer()
             && pointer.is_grabbed()
         {
-            let time: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-                .now()
-                .into();
             pointer.unset_grab(
                 self,
                 crate::state::next_serial(),
-                u32::try_from(time.as_millis()).unwrap_or(0),
+                crate::input::monotonic_msec(),
             );
         }
         // A drag started by touch holds the same `DnDGrab` on the touch handle; end it too, or its

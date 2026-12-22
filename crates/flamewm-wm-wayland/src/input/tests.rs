@@ -563,3 +563,11 @@ fn resize_handles_name_their_drag_direction() {
     );
     assert_eq!(resize_cursor(edge(false, false, false, false)), None);
 }
+
+#[test]
+fn synthetic_timestamps_keep_counting_past_the_u32_wrap() {
+    use std::time::Duration;
+    assert_eq!(wrapping_msec(Duration::from_millis(1_500)), 1_500);
+    let past_wrap = u64::from(u32::MAX) + 5;
+    assert_eq!(wrapping_msec(Duration::from_millis(past_wrap)), 4);
+}

@@ -1177,11 +1177,7 @@ impl State {
         invalidate_managed_hit();
         let target = self.pointer_target(location);
         self.pointer_hit = target.managed_hit;
-        let now: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-            .now()
-            .into();
-        let time = u32::try_from(now.as_millis()).unwrap_or(0);
-        self.update_pointer_focus(location, target.focus, time);
+        self.update_pointer_focus(location, target.focus, monotonic_msec());
         self.request_cursor_paint();
     }
 
@@ -1977,14 +1973,6 @@ pub(crate) fn refocus_blocked(
 /// pair of the last resolve. An unchanged pair (every idle frame) is false.
 pub(crate) fn refocus_due(resolved: (u64, u64), current: (u64, u64), blocked: bool) -> bool {
     !blocked && resolved != current
-}
-
-/// Monotonic milliseconds for a focus delivery that has no backend timestamp.
-fn monotonic_msec() -> u32 {
-    let time: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-        .now()
-        .into();
-    u32::try_from(time.as_millis()).unwrap_or(0)
 }
 
 /// Opt-in gate for swallowing the pointer press that wakes dark outputs. `FLAMEWM_SWALLOW_WAKE_BUTTON=1`

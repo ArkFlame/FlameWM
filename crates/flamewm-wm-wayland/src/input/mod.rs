@@ -78,6 +78,21 @@ fn name_candidates<'a>(raw: &'a str, modified: &'a str) -> impl Iterator<Item = 
         .filter(|name| !name.is_empty())
 }
 
+/// Monotonic milliseconds for a stamp the compositor writes itself, when no backend supplied one.
+pub(crate) fn monotonic_msec() -> u32 {
+    let now: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into();
+    wrapping_msec(now)
+}
+
+/// Wayland timestamps are wrapping `u32` milliseconds. Keeps the low 32 bits, as smithay's frame
+/// callbacks and the libinput times do, so the stamp keeps counting past about 49.7 days of uptime
+/// instead of sticking at zero.
+fn wrapping_msec(time: std::time::Duration) -> u32 {
+    time.as_millis() as u32
+}
+
 pub(crate) mod activity;
 pub(crate) mod aids;
 mod buttons;

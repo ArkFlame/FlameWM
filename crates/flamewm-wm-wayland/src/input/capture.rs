@@ -191,13 +191,6 @@ pub(crate) fn capture_key_matches(
     focused == Some(cached.id) && cached.revision == revision && cached.layout == layout
 }
 
-fn now_msec() -> u32 {
-    let time: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-        .now()
-        .into();
-    u32::try_from(time.as_millis()).unwrap_or(0)
-}
-
 impl State {
     /// Whether a constraint on `surface` may be active now: a managed window's constraint needs that
     /// window to hold keyboard focus. A constraint on a managed window is wanted only while that window
@@ -560,7 +553,7 @@ impl State {
         let location = self.pointer;
         let target = self.pointer_target(location);
         self.pointer_hit = target.managed_hit;
-        self.update_pointer_target(location, target, now_msec());
+        self.update_pointer_target(location, target, monotonic_msec());
     }
 
     /// Keyboard focus moved away from `previous`. The old window's lock or confine is released now,

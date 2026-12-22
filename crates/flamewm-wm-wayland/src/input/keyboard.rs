@@ -326,10 +326,7 @@ impl State {
             return;
         };
         // No backend timestamp here: use the monotonic clock such events follow.
-        let now: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
-            .now()
-            .into();
-        let time = u32::try_from(now.as_millis()).unwrap_or(0);
+        let time = monotonic_msec();
         for keycode in keyboard.pressed_keys() {
             let serial = next_serial();
             let _ = keyboard.input::<(), _>(
