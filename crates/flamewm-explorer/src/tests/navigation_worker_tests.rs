@@ -58,6 +58,7 @@ fn breadcrumb_dispatch_uses_validated_navigation_and_history() {
         generation,
         path,
         entries: Ok(vec![]),
+        truncated: false,
     });
     assert_eq!(app.model.tab().path(), Path::new("/a/b"));
     assert!(app.model.tab_mut().back());
@@ -78,6 +79,7 @@ fn result(
         generation,
         path,
         entries,
+        truncated: false,
     });
 }
 
@@ -118,6 +120,7 @@ fn stale_failure_cannot_override_newer_success() {
         generation,
         path,
         entries: Err(std::io::ErrorKind::NotFound.into()),
+        truncated: false,
     });
     assert_eq!(app.model.tab().path(), Path::new("/new"));
     assert!(app.activity.is_none());
@@ -170,12 +173,14 @@ fn rapid_history_navigation_accumulates_and_ignores_stale_results() {
         generation,
         path,
         entries: Ok(vec![]),
+        truncated: false,
     });
     assert_eq!(app.model.tab().path(), Path::new("/c"));
     app.wake(WorkerResult::Scanned {
         generation: g2,
         path: p2,
         entries: Ok(vec![]),
+        truncated: false,
     });
     assert_eq!(app.model.tab().path(), Path::new("/a"));
 }
@@ -206,11 +211,13 @@ fn rapid_back_forward_returns_to_original_cursor() {
         generation: g2,
         path: p2,
         entries: Ok(vec![]),
+        truncated: false,
     });
     app.wake(WorkerResult::Scanned {
         generation,
         path,
         entries: Ok(vec![]),
+        truncated: false,
     });
     assert_eq!(app.model.tab().path(), Path::new("/c"));
     assert!(app.model.tab_mut().back());
@@ -248,6 +255,7 @@ fn dirty_notification_does_not_replace_newer_success() {
         generation,
         path,
         entries: Err(std::io::ErrorKind::NotFound.into()),
+        truncated: false,
     });
     let WorkerJob::Scan {
         generation: g2,
@@ -264,6 +272,7 @@ fn dirty_notification_does_not_replace_newer_success() {
         generation: g2,
         path: p2,
         entries: Ok(vec![]),
+        truncated: false,
     });
     let WorkerJob::Scan {
         path: refreshed, ..
@@ -298,6 +307,7 @@ fn cancelling_pending_navigation_refreshes_the_committed_directory() {
         generation,
         path,
         entries: Ok(vec![]),
+        truncated: false,
     });
     assert_eq!(app.model.tab().path(), Path::new("/a"));
 }

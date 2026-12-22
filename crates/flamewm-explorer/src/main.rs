@@ -34,8 +34,8 @@ use flamewm_explorer::view::{self, Column, ColumnSort};
 use flamewm_explorer::{
     AddressTarget, BatchReport, Entry, Explorer, Place, PlaceGroup, ROW_SLOTS, SidebarRow,
     add_bookmark, display_location, fill_entry_facts_cancellable, fill_entry_facts_in_place,
-    fill_sidebar_rows, home_dir, home_dir_opt, is_archive, list_directory_streamed_cancellable,
-    parse_address, prefs,
+    fill_sidebar_rows, home_dir, home_dir_opt, is_archive, list_directory_capped, parse_address,
+    prefs,
 };
 use flamewm_explorer::{
     archive, places as bookmarks, properties,
@@ -519,6 +519,8 @@ enum WorkerResult {
         generation: u64,
         path: PathBuf,
         entries: std::io::Result<Vec<Entry>>,
+        /// The folder holds more rows than the listing kept (`MAX_LISTED_ENTRIES`).
+        truncated: bool,
     },
     /// One sorted batch of a local listing still being read; `first` restarts the rows of a fresh load.
     ScanBatch {

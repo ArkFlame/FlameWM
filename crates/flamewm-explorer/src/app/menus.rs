@@ -502,12 +502,14 @@ impl ExplorerApp {
                 }
             }
             "restore" => {
+                // The record sits in the Trash that holds the item (`<base>/files/<name>`): the home
+                // Trash or a per-mount one.
                 if let Some(path) = selected
-                    && let Some(base) = &self.trash_base
+                    && let Some(base) = path.parent().and_then(Path::parent).map(Path::to_path_buf)
                     && self
                         .tx
                         .send(WorkerJob::Restore {
-                            base: base.clone(),
+                            base,
                             stored: path,
                         })
                         .is_ok()
@@ -517,11 +519,19 @@ impl ExplorerApp {
                 }
             }
             "emptytrash" => {
-                if let Some(base) = &self.trash_base {
+                // The Trash to empty: the sidebar row whose menu is open, else the folder being viewed.
+                let files = self
+                    .context_place_path()
+                    .unwrap_or_else(|| self.model.tab().path().to_path_buf());
+                let base = files
+                    .parent()
+                    .filter(|_| self.is_trash_files(&files))
+                    .map(Path::to_path_buf);
+                if let Some(base) = base {
                     self.dialog = Some(Dialog::Confirm {
                         title: "Empty Trash?".into(),
                         lines: vec!["Permanently empty the Trash? This cannot be undone.".into()],
-                        pending: Pending::EmptyTrash(base.clone()),
+                        pending: Pending::EmptyTrash(base),
                     });
                 } else {
                     self.model.status = "Trash unavailable".into();

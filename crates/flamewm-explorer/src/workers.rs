@@ -358,7 +358,7 @@ pub(crate) fn scan_worker(
             Err(mpsc::TryRecvError::Disconnected) => true,
             Err(mpsc::TryRecvError::Empty) => false,
         };
-        let streamed = list_directory_streamed_cancellable(
+        let streamed = list_directory_capped(
             &path,
             hidden,
             |mut batch| {
@@ -386,7 +386,8 @@ pub(crate) fn scan_worker(
             },
             &mut newer_job,
         );
-        match streamed {
+        let truncated = streamed.as_ref().is_ok_and(|outcome| outcome.truncated);
+        match streamed.map(|outcome| outcome.completed) {
             Ok(false) => {}
             Ok(true) => {
                 view::sort_entries(&mut all, sort);
@@ -416,6 +417,7 @@ pub(crate) fn scan_worker(
                             generation,
                             entries: Ok(all),
                             path,
+                            truncated,
                         },
                     ) {
                         return;
@@ -440,6 +442,7 @@ pub(crate) fn scan_worker(
                             generation,
                             entries: Ok(all.clone()),
                             path: path.clone(),
+                            truncated,
                         },
                     ) {
                         return;
@@ -480,6 +483,7 @@ pub(crate) fn scan_worker(
                         generation,
                         entries: Err(error),
                         path,
+                        truncated: false,
                     },
                 );
             }
@@ -729,14 +733,13 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 )
             }
             WorkerJob::Restore { base, stored } => {
-                // A failed listing is reported as the job's error, not as "no longer in the Trash".
-                let done = match trash::list(&base) {
-                    Ok(entries) => match entries.into_iter().find(|e| e.stored == stored) {
-                        Some(entry) => trash::restore(&entry)
-                            .map(|dest| format!("Restored to {}", dest.display()))
-                            .map_err(|e| e.to_string()),
-                        None => Err("Item is no longer in the Trash".to_owned()),
-                    },
+                // The record is read by its stored name, not searched for in a capped listing, so a large
+                // Trash restores any item. A failed read is the job's error, not "no longer in the Trash".
+                let done = match trash::entry_for_stored(&base, &stored) {
+                    Ok(Some(entry)) => trash::restore(&entry)
+                        .map(|dest| format!("Restored to {}", dest.display()))
+                        .map_err(|e| e.to_string()),
+                    Ok(None) => Err("Item is no longer in the Trash".to_owned()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         Err("Item is no longer in the Trash".to_owned())
                     }

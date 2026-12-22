@@ -143,12 +143,34 @@ pub fn list_directory_streamed(dir: &Path, show_hidden: bool, mut emit: impl FnM
     list_directory_streamed_cancellable(dir, show_hidden, &mut emit, || false)
 }
 
+/// What a streamed listing reached. `completed` is false when the scan was cancelled or its consumer
+/// stopped; `truncated` is true when the folder holds more rows than `MAX_LISTED_ENTRIES` kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListOutcome { pub completed: bool, pub truncated: bool }
+
 /// Like `list_directory_streamed`, but checks for cancellation even when all entries are hidden.
-pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut emit: impl FnMut(Vec<Entry>) -> bool, mut cancelled: impl FnMut() -> bool) -> io::Result<bool> {
+pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, emit: impl FnMut(Vec<Entry>) -> bool, cancelled: impl FnMut() -> bool) -> io::Result<bool> {
+    list_directory_capped(dir, show_hidden, emit, cancelled).map(|outcome| outcome.completed)
+}
+
+/// The streamed listing of [`list_directory_streamed_cancellable`], also reporting whether the
+/// `MAX_LISTED_ENTRIES` cap cut the folder short, so the UI can say the view is partial.
+pub fn list_directory_capped(dir: &Path, show_hidden: bool, emit: impl FnMut(Vec<Entry>) -> bool, cancelled: impl FnMut() -> bool) -> io::Result<ListOutcome> {
+    list_with_cap(dir, show_hidden, MAX_LISTED_ENTRIES, emit, cancelled)
+}
+
+/// Status-line text for a listing that the cap cut short.
+#[must_use] pub fn truncated_notice() -> String {
+    format!("Showing the first {MAX_LISTED_ENTRIES} items; the folder has more. Bulk actions only reach the shown items.")
+}
+
+/// [`list_directory_capped`] with an explicit row cap (tests use a small one).
+pub(crate) fn list_with_cap(dir: &Path, show_hidden: bool, cap: usize, mut emit: impl FnMut(Vec<Entry>) -> bool, mut cancelled: impl FnMut() -> bool) -> io::Result<ListOutcome> {
     let mut batch = Vec::with_capacity(FIRST_BATCH);
     let mut total = 0usize;
+    let mut truncated = false;
     for (index, item) in fs::read_dir(dir)?.enumerate() {
-        if index % 64 == 0 && cancelled() { return Ok(false); }
+        if index % 64 == 0 && cancelled() { return Ok(ListOutcome { completed: false, truncated }); }
         // One unreadable entry must not hide its siblings: a failed readdir step is skipped.
         let Ok(item) = item else { continue };
         // Reuse the `OsString` name for both the hidden check and the path; `item.path()` would
@@ -156,6 +178,8 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
         let os_name = item.file_name();
         let name = os_name.to_string_lossy();
         if !show_hidden && name.starts_with('.') { continue; }
+        // Only a row past the cap marks the listing partial: a folder of exactly `cap` rows is complete.
+        if total >= cap { truncated = true; break; }
         let name = name.into_owned();
         let path = dir.join(&os_name);
         // Folder-ness comes from the d_type that readdir already returned. A symlink's target type
@@ -169,10 +193,10 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
         total += 1;
         let limit = if total <= FIRST_BATCH { FIRST_BATCH } else { LATER_BATCH };
         if batch.len() >= limit
-            && !emit(std::mem::replace(&mut batch, Vec::with_capacity(LATER_BATCH))) { return Ok(false); }
-        if total >= MAX_LISTED_ENTRIES { break; }
+            && !emit(std::mem::replace(&mut batch, Vec::with_capacity(LATER_BATCH))) { return Ok(ListOutcome { completed: false, truncated }); }
     }
-    Ok(!(!batch.is_empty() && !emit(batch)))
+    let completed = batch.is_empty() || emit(batch);
+    Ok(ListOutcome { completed, truncated })
 }
 
 /// Fills the facts of one pending row with a single `symlink_metadata` stat: size, modified time,
@@ -1168,12 +1192,18 @@ pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
     let mut places=base_places(home);
     // One mountinfo snapshot feeds both the removable and the network sections.
     let mountinfo=fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let uid=trash::current_uid();
     for device in places::parse_mountinfo(&mountinfo) {
         if probe::is_dir(&device.mount_point) {
             let name=places::sanitize_label(&device.mount_point.file_name().unwrap_or_default().to_string_lossy());
             // Nameless mounts are not listed, matching Dolphin's sidebar.
             if name.is_empty() {continue;}
-            places.push(Place{name,path:device.mount_point,removable:true,group:PlaceGroup::Devices,icon:"usb",device:Some(format!("/dev/{}",device.block_name))});
+            // A device with its own per-mount Trash (files deleted there, spec 1.0) gets a Trash row too.
+            let mount_trash=uid.and_then(|uid|trash::mount_trash_base(&device.mount_point,uid));
+            places.push(Place{name:name.clone(),path:device.mount_point,removable:true,group:PlaceGroup::Devices,icon:"usb",device:Some(format!("/dev/{}",device.block_name))});
+            if let Some(base)=mount_trash {
+                places.push(Place{name:format!("Trash ({name})"),path:base.join("files"),removable:false,group:PlaceGroup::Devices,icon:"trash",device:None});
+            }
         }
     }
     places.extend(unmounted.iter().map(unmounted_place));

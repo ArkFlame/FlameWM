@@ -72,17 +72,16 @@ pub fn parse_trashinfo(text: &str) -> Option<(PathBuf, String)> {
                 .collect();
         }
     }
-    let path = path.filter(|p| !p.is_empty() && p.contains(&b'/') && !p.contains(&0))?;
+    // Relative paths are kept: a per-mount record (spec 1.0) stores its path relative to the mount top.
+    let path = path.filter(|p| !p.is_empty() && !p.contains(&0))?;
     Some((PathBuf::from(std::ffi::OsString::from_vec(path)), date))
 }
 
-/// Lists trash entries for a trash base directory (the one containing `files/` and `info/`).
-/// Entries whose info file is missing or unparseable are skipped; the result is capped.
-pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
+/// The `info` and `files` directories of a trash base. A symlinked or non-directory one is refused:
+/// `read_dir` and the later removals would otherwise follow the link (the shared trash code refuses these too).
+fn trash_dirs(base: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let info_dir = base.join("info");
     let files_dir = base.join("files");
-    // `read_dir` and the later removals follow a symlinked `info`/`files`, which would let Empty
-    // Trash or Restore act on the link target; the shared trash code refuses these too.
     for dir in [&info_dir, &files_dir] {
         match fs::symlink_metadata(dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -94,53 +93,121 @@ pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
             _ => {}
         }
     }
-    let mut entries = Vec::new();
-    for item in fs::read_dir(&info_dir)? {
-        let item = item?;
-        let info = item.path();
-        if info.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
-            continue;
-        }
-        let Some(stem) = info.file_stem().map(PathBuf::from) else {
-            continue;
-        };
-        // `...trashinfo` has the stem `..`, which would point `stored` at the Trash base itself and
-        // let empty/restore act on the whole folder. A stored name is one plain component.
-        if stem.as_os_str() == "." || stem.as_os_str() == ".." {
-            continue;
-        }
-        let stored = files_dir.join(&stem);
-        if stored.symlink_metadata().is_err() {
-            continue;
-        }
-        // lstat, like the directory entry, but via `symlink_metadata` so a symlink fails `is_file()`: a
-        // link to `/dev/zero` never ends and a pipe blocks, so only a regular file within the cap passes.
-        let Ok(meta) = fs::symlink_metadata(&info) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_INFO_BYTES {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&info) else {
-            continue;
-        };
-        let Some((original, deleted)) = parse_trashinfo(&text) else {
-            continue;
-        };
-        entries.push(TrashEntry {
-            stored,
-            info,
-            original,
-            deleted,
-        });
-        if entries.len() >= MAX_TRASH_ENTRIES {
-            break;
-        }
+    Ok((info_dir, files_dir))
+}
+
+/// The mount top directory of a per-mount trash base (`<top>/.Trash-<uid>` or `<top>/.Trash/<uid>`).
+/// `None` for the home Trash, whose records hold absolute paths.
+fn mount_top(base: &Path) -> Option<&Path> {
+    let name = base.file_name()?.to_str()?;
+    if name.starts_with(".Trash-") {
+        return base.parent();
     }
+    let shared = base.parent()?;
+    if shared.file_name()? == ".Trash" {
+        shared.parent()
+    } else {
+        None
+    }
+}
+
+/// Reads one `.trashinfo` file into an entry, or `None` when it is not a restorable record. A relative
+/// `Path=` (per-mount trash, spec 1.0) is resolved against the mount top directory.
+fn read_entry(files_dir: &Path, top: Option<&Path>, info: PathBuf) -> Option<TrashEntry> {
+    if info.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
+        return None;
+    }
+    let stem = PathBuf::from(info.file_stem()?);
+    // `...trashinfo` has the stem `..`, which would point `stored` at the Trash base itself and
+    // let empty/restore act on the whole folder. A stored name is one plain component.
+    if stem.as_os_str() == "." || stem.as_os_str() == ".." {
+        return None;
+    }
+    let stored = files_dir.join(&stem);
+    // `symlink_metadata` so a dangling symlink counts as present.
+    if stored.symlink_metadata().is_err() {
+        return None;
+    }
+    // lstat, like the directory entry, but via `symlink_metadata` so a symlink fails `is_file()`: a
+    // link to `/dev/zero` never ends and a pipe blocks, so only a regular file within the cap passes.
+    let meta = fs::symlink_metadata(&info).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INFO_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(&info).ok()?;
+    let (original, deleted) = parse_trashinfo(&text)?;
+    let original = match top {
+        Some(top) if original.is_relative() => top.join(original),
+        _ => original,
+    };
+    Some(TrashEntry {
+        stored,
+        info,
+        original,
+        deleted,
+    })
+}
+
+/// Newest deletion first (ties by name), then at most `cap` entries. The cap applies after the sort, so
+/// the kept rows are the newest, not whichever the directory happened to list first.
+fn newest_first(mut entries: Vec<TrashEntry>, cap: usize) -> Vec<TrashEntry> {
     // Cached key: `name()` allocates a String, so compute it once per entry, not per comparison.
     // `sort_by_cached_key` is stable, matching the former `sort_by` ordering.
     entries.sort_by_cached_key(|entry| (std::cmp::Reverse(entry.deleted.clone()), entry.name()));
-    Ok(entries)
+    entries.truncate(cap);
+    entries
+}
+
+/// Lists every restorable entry of a trash base (the directory containing `files/` and `info/`),
+/// newest first, capped at `MAX_TRASH_ENTRIES`. Entries whose info file is missing or unparseable are skipped.
+pub fn list(base: &Path) -> io::Result<Vec<TrashEntry>> {
+    let (info_dir, files_dir) = trash_dirs(base)?;
+    let top = mount_top(base);
+    let mut entries = Vec::new();
+    for item in fs::read_dir(&info_dir)? {
+        let item = item?;
+        if let Some(entry) = read_entry(&files_dir, top, item.path()) {
+            entries.push(entry);
+        }
+    }
+    Ok(newest_first(entries, MAX_TRASH_ENTRIES))
+}
+
+/// The entry whose stored item is `stored` (a direct child of `<base>/files/`), read from its own
+/// `.trashinfo`. Restore uses this, so it never depends on which rows a listing kept.
+pub fn entry_for_stored(base: &Path, stored: &Path) -> io::Result<Option<TrashEntry>> {
+    let (info_dir, files_dir) = trash_dirs(base)?;
+    let (Some(name), Some(parent)) = (stored.file_name(), stored.parent()) else {
+        return Ok(None);
+    };
+    if parent != files_dir.as_path() {
+        return Ok(None);
+    }
+    // The info name is the stored name plus `.trashinfo`, the inverse of `read_entry`'s stem.
+    let mut info_name = name.to_os_string();
+    info_name.push(".trashinfo");
+    Ok(read_entry(
+        &files_dir,
+        mount_top(base),
+        info_dir.join(info_name),
+    ))
+}
+
+/// Trash base of the filesystem mounted at `top` for uid `uid`, when that base already holds a `files`
+/// folder (so a sidebar row is shown only for a trash that exists).
+#[must_use]
+pub fn mount_trash_base(top: &Path, uid: u32) -> Option<PathBuf> {
+    let base = flamewm_desktop_core::trash::top_directory_base(top, uid);
+    let meta = fs::symlink_metadata(base.join("files")).ok()?;
+    (meta.is_dir() && !meta.file_type().is_symlink()).then_some(base)
+}
+
+/// Real uid of this process, read from `/proc/self/status`.
+#[must_use]
+pub fn current_uid() -> Option<u32> {
+    flamewm_desktop_core::trash::current_uid_from_proc(
+        &fs::read_to_string("/proc/self/status").ok()?,
+    )
 }
 
 /// Returns a destination path that does not exist, appending ` (restored N)` before the extension.
@@ -291,8 +358,74 @@ mod tests {
         .unwrap();
         assert_eq!(path, PathBuf::from("/home/u/a b.txt"));
         assert_eq!(date, "2026-10-21T10:00:00");
-        assert!(parse_trashinfo("[Trash Info]\nPath=relative\n").is_none());
+        assert!(parse_trashinfo("[Trash Info]\nPath=\n").is_none());
         assert!(parse_trashinfo("Path=/x\n").is_none());
+        let (relative, _) = parse_trashinfo("[Trash Info]\nPath=Docs/a.txt\n").unwrap();
+        assert_eq!(relative, PathBuf::from("Docs/a.txt"));
+    }
+
+    #[test]
+    fn cap_keeps_the_newest_entries_not_the_first_listed() {
+        let entry = |name: &str, deleted: &str| TrashEntry {
+            stored: PathBuf::from(format!("/t/files/{name}")),
+            info: PathBuf::from(format!("/t/info/{name}.trashinfo")),
+            original: PathBuf::from(format!("/home/u/{name}")),
+            deleted: deleted.to_owned(),
+        };
+        // Listed oldest-first, as a directory might return them.
+        let entries = vec![
+            entry("old", "2026-01-01T00:00:00"),
+            entry("new", "2026-12-01T00:00:00"),
+            entry("mid", "2026-06-01T00:00:00"),
+        ];
+        let kept = newest_first(entries, 2);
+        let names: Vec<String> = kept.iter().map(TrashEntry::name).collect();
+        assert_eq!(names, ["new", "mid"]);
+    }
+
+    #[test]
+    fn per_mount_record_resolves_relative_path_and_is_found_by_stored_name() {
+        let root = std::env::temp_dir().join(format!("flamewm-trash-mount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let top = root.join("usb");
+        let base = top.join(".Trash-1000");
+        fs::create_dir_all(base.join("files")).unwrap();
+        fs::create_dir_all(base.join("info")).unwrap();
+        fs::write(base.join("files/report.txt"), b"x").unwrap();
+        fs::write(
+            base.join("info/report.txt.trashinfo"),
+            "[Trash Info]\nPath=Docs/report.txt\nDeletionDate=2026-10-21T09:00:00\n",
+        )
+        .unwrap();
+
+        assert_eq!(mount_top(&base), Some(top.as_path()));
+        let listed = list(&base).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original, top.join("Docs/report.txt"));
+
+        let found = entry_for_stored(&base, &base.join("files/report.txt"))
+            .unwrap()
+            .expect("record found by its stored name");
+        assert_eq!(found.original, top.join("Docs/report.txt"));
+        // Not a direct child of `files/`, or no record: nothing is found.
+        assert!(entry_for_stored(&base, &base.join("info/report.txt.trashinfo"))
+            .unwrap()
+            .is_none());
+        assert!(entry_for_stored(&base, &base.join("files/missing.txt"))
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mount_trash_base_needs_an_existing_files_folder() {
+        let root = std::env::temp_dir().join(format!("flamewm-trash-base-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(mount_trash_base(&root, 1000), None);
+        fs::create_dir_all(root.join(".Trash-1000/files")).unwrap();
+        assert_eq!(mount_trash_base(&root, 1000), Some(root.join(".Trash-1000")));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

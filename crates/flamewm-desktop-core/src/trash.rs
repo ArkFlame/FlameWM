@@ -63,18 +63,11 @@ impl Trash {
         }
 
         let top = filesystem_top(path, target_meta.dev())?;
-        let shared = top.join(".Trash");
-        if is_valid_shared_trash(&shared) {
-            return Ok(TrashLocation {
-                scope: TrashScope::TopDirectory,
-                top_directory: Some(top),
-                base: shared.join(uid.to_string()),
-            });
-        }
+        let base = top_directory_base(&top, uid);
         Ok(TrashLocation {
             scope: TrashScope::TopDirectory,
-            top_directory: Some(top.clone()),
-            base: top.join(format!(".Trash-{uid}")),
+            top_directory: Some(top),
+            base,
         })
     }
 
@@ -204,6 +197,19 @@ fn filesystem_top(path: &Path, device: u64) -> FlameResult<PathBuf> {
         current = parent.to_path_buf();
     }
     Ok(current)
+}
+
+/// Per-mount Trash base for files on the filesystem mounted at `top` (freedesktop Trash spec 1.0):
+/// `top/.Trash/<uid>` when `top/.Trash` is a safe sticky directory, else `top/.Trash-<uid>`.
+/// Records in such a base hold paths relative to `top`.
+#[must_use]
+pub fn top_directory_base(top: &Path, uid: u32) -> PathBuf {
+    let shared = top.join(".Trash");
+    if is_valid_shared_trash(&shared) {
+        shared.join(uid.to_string())
+    } else {
+        top.join(format!(".Trash-{uid}"))
+    }
 }
 
 fn is_valid_shared_trash(path: &Path) -> bool {
@@ -397,6 +403,22 @@ mod tests {
         let root = unique_test_root(&format!("flamewm-trash-{label}"));
         fs::create_dir_all(&root).unwrap();
         TempTree(root)
+    }
+
+    #[test]
+    fn top_directory_base_prefers_a_safe_sticky_shared_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = unique_temp_root("top-base");
+        let top = &tree.0;
+        // No `.Trash`: the per-mount `.Trash-<uid>` name.
+        assert_eq!(top_directory_base(top, 1000), top.join(".Trash-1000"));
+        // A sticky `.Trash` directory is used with the uid beneath it.
+        fs::create_dir_all(top.join(".Trash")).unwrap();
+        fs::set_permissions(top.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(top_directory_base(top, 1000), top.join(".Trash").join("1000"));
+        // A non-sticky `.Trash` is unsafe: fall back to `.Trash-<uid>`.
+        fs::set_permissions(top.join(".Trash"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(top_directory_base(top, 1000), top.join(".Trash-1000"));
     }
 
     #[test]

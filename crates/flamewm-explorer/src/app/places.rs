@@ -13,13 +13,17 @@ impl ExplorerApp {
         })
     }
 
-    /// True when `path` is the current Trash `files` folder. Compared by parent and file name so the
-    /// projection (which asks on every full pass) does not build a `trash_base.join("files")` `PathBuf`.
+    /// True when `path` is a Trash `files` folder: the home Trash, or a per-mount Trash row of the sidebar.
+    /// Compared without building a `PathBuf`, since the projection asks on every full pass.
     pub(crate) fn is_trash_files(&self, path: &Path) -> bool {
-        path.parent() == self.trash_base.as_deref()
+        let home = path.parent() == self.trash_base.as_deref()
             && path
                 .file_name()
-                .is_some_and(|name| name.to_str() == Some("files"))
+                .is_some_and(|name| name.to_str() == Some("files"));
+        home || self
+            .places
+            .iter()
+            .any(|place| place.icon == "trash" && place.path == path)
     }
 
     /// Edits the GTK bookmarks file atomically; the sidebar is rebuilt from the saved file.

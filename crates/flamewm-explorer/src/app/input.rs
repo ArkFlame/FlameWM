@@ -1681,6 +1681,7 @@ impl ExplorerApp {
                 generation,
                 path,
                 entries,
+                truncated,
             } => {
                 let matches_pending =
                     self.pending_navigation
@@ -1706,6 +1707,9 @@ impl ExplorerApp {
                             );
                             if !view::is_sorted_by(&self.model.tab().entries, self.column_sort) {
                                 self.model.tab_mut().sort_entries(self.column_sort);
+                            }
+                            if truncated {
+                                self.model.status = flamewm_explorer::truncated_notice();
                             }
                             self.request_listing();
                         }
@@ -1746,6 +1750,7 @@ impl ExplorerApp {
                     && generation == self.model.generation
                     && path == *self.model.tab().path()
                     && !self.model.tab().streaming
+                    && !truncated
                     && view::is_sorted_by(items, self.column_sort)
                     && flamewm_explorer::refresh::listing_unchanged(
                         &self.model.tab().entries,
@@ -1769,6 +1774,9 @@ impl ExplorerApp {
                         } else {
                             tab.sort_entries(self.column_sort);
                         }
+                    }
+                    if truncated {
+                        self.model.status = flamewm_explorer::truncated_notice();
                     }
                 }
                 if let Some(kind) = refused

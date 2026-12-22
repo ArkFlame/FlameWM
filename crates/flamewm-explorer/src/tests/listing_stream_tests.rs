@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::view::{self, Column, ColumnSort};
 use crate::{
-    Entry, FIRST_BATCH, SortBy, Tab, fill_entry_facts_cancellable, list_directory,
-    list_directory_streamed, sort_listing,
+    Entry, FIRST_BATCH, ListOutcome, SortBy, Tab, fill_entry_facts_cancellable, list_directory,
+    list_directory_streamed, list_with_cap, sort_listing,
 };
 
 struct Scratch(PathBuf);
@@ -108,6 +108,42 @@ fn small_directory_is_one_batch_and_empty_directory_emits_nothing() {
         .unwrap()
     );
     assert_eq!(emitted, 0);
+}
+
+#[test]
+fn capped_listing_reports_truncation_only_past_the_cap() {
+    let scratch = Scratch::new("capped");
+    for index in 0..5 {
+        fs::write(scratch.path().join(format!("f{index}")), b"x").unwrap();
+    }
+    let mut rows = 0;
+    let outcome = list_with_cap(
+        scratch.path(),
+        true,
+        3,
+        |batch| {
+            rows += batch.len();
+            true
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ListOutcome {
+            completed: true,
+            truncated: true
+        }
+    );
+    assert_eq!(rows, 3, "only the cap's rows are emitted");
+
+    // A folder of exactly `cap` rows is complete, not truncated.
+    let exact = Scratch::new("capped-exact");
+    for index in 0..3 {
+        fs::write(exact.path().join(format!("f{index}")), b"x").unwrap();
+    }
+    let outcome = list_with_cap(exact.path(), true, 3, |_| true, || false).unwrap();
+    assert!(outcome.completed && !outcome.truncated);
 }
 
 #[test]

@@ -453,9 +453,11 @@ impl ExplorerApp {
             self.context = None;
             return;
         }
-        // Opening Trash creates the XDG layout (files/ and info/) when it is missing; it never errors on a fresh home.
-        if self.is_trash_files(&path)
-            && let Some(trash_base) = &self.trash_base
+        // Opening the home Trash creates its XDG layout (files/ and info/) when it is missing; it never
+        // errors on a fresh home. A per-mount Trash already exists (the sidebar lists only existing ones).
+        if let Some(trash_base) = &self.trash_base
+            && path.parent() == Some(trash_base.as_path())
+            && self.is_trash_files(&path)
             && let Err(e) =
                 fs::create_dir_all(&path).and_then(|()| fs::create_dir_all(trash_base.join("info")))
         {
