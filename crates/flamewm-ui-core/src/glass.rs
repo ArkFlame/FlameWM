@@ -12,7 +12,6 @@
 //! Light: clear glass `rgba(255,255,255,.045)`, 13px blur, saturate 155%, rim `.23`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::settings_groups::is_group_custom;
@@ -301,30 +300,50 @@ fn ink_for(appearance: Appearance) -> Option<Palette> {
     ink_for_key(InkKey::from_appearance(appearance))
 }
 
+/// The regular-glass material `(tint_rgb, alpha_permille, blur_px)` memoized per [`Appearance`].
+type RegularMaterial = (u32, u16, u16);
+
 thread_local! {
-    /// Pure ink solves, one per distinct [`InkKey`] on this thread. A thread-local map keeps the
-    /// per-frame `resolve` and text-token projections off a shared mutex: the solve is pure in the
-    /// key, so a per-thread copy cannot disagree with another thread's.
-    static INK_CACHE: RefCell<HashMap<InkKey, Option<Palette>>> = RefCell::new(HashMap::new());
-    /// Pure regular-glass materials, one per distinct [`Appearance`] on this thread.
-    static REGULAR_CACHE: RefCell<HashMap<Appearance, (u32, u16, u16)>> = RefCell::new(HashMap::new());
+    /// Pure ink solves, one per distinct [`InkKey`] on this thread, least recently used first. A
+    /// thread-local table keeps the per-frame `resolve` and text-token projections off a shared
+    /// mutex: the solve is pure in the key, so a per-thread copy cannot disagree with another thread's.
+    static INK_CACHE: RefCell<Vec<(InkKey, Option<Palette>)>> = const { RefCell::new(Vec::new()) };
+    /// Pure regular-glass materials, one per distinct [`Appearance`] on this thread, least recently
+    /// used first.
+    static REGULAR_CACHE: RefCell<Vec<(Appearance, RegularMaterial)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Looks `key` up in a table kept least recently used first. A hit moves its entry to the back, so
+/// the front is always the entry a later insert evicts.
+fn lru_get<K: PartialEq, V: Copy>(entries: &mut Vec<(K, V)>, key: &K) -> Option<V> {
+    let index = entries.iter().rposition(|(candidate, _)| candidate == key)?;
+    let value = entries[index].1;
+    if index + 1 != entries.len() {
+        let entry = entries.remove(index);
+        entries.push(entry);
+    }
+    Some(value)
+}
+
+/// Stores `key` as the most recently used entry, dropping the least recently used one when the table
+/// is full. Callers insert only after a miss, so `key` is never already present.
+fn lru_insert<K, V>(entries: &mut Vec<(K, V)>, cap: usize, key: K, value: V) {
+    if entries.len() >= cap {
+        entries.remove(0);
+    }
+    entries.push((key, value));
 }
 
 fn ink_for_key(key: InkKey) -> Option<Palette> {
-    if let Some(hit) = INK_CACHE.with(|cache| cache.borrow().get(&key).copied()) {
+    if let Some(hit) = INK_CACHE.with(|cache| lru_get(&mut cache.borrow_mut(), &key)) {
         return hit;
     }
     let resolved = ink_for_uncached(key);
+    // Only the coldest solve is dropped: the ink solve is the expensive part of every frame's
+    // projection, so clearing the memo would re-solve every key.
     INK_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // One eviction, not a full reset: the ink solve is the expensive part of
-        // every frame's projection, so clearing the memo re-solves every key.
-        if cache.len() >= INK_CACHE_CAP
-            && let Some(oldest) = cache.keys().next().copied()
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(key, resolved);
+        lru_insert(&mut cache.borrow_mut(), INK_CACHE_CAP, key, resolved);
     });
     resolved
 }
@@ -437,20 +456,14 @@ const INK_CACHE_CAP: usize = 16;
 /// go stale when settings change: the changed value hashes to a different key. The map is
 /// thread-local, so paint threads never serialise on one cache lock.
 fn regular(appearance: Appearance) -> (u32, u16, u16) {
-    if let Some(hit) = REGULAR_CACHE.with(|cache| cache.borrow().get(&appearance).copied()) {
+    if let Some(hit) = REGULAR_CACHE.with(|cache| lru_get(&mut cache.borrow_mut(), &appearance)) {
         return hit;
     }
     let resolved = regular_uncached(appearance);
+    // Evict only the least recently used material so the others stay warm; a reset made the next
+    // frame re-run the scrim binary searches for every appearance.
     REGULAR_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // Evict one entry so the other cached materials stay warm; a reset made
-        // the next frame re-run the scrim binary searches for every appearance.
-        if cache.len() >= REGULAR_CACHE_CAP
-            && let Some(oldest) = cache.keys().next().copied()
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(appearance, resolved);
+        lru_insert(&mut cache.borrow_mut(), REGULAR_CACHE_CAP, appearance, resolved);
     });
     resolved
 }

@@ -787,4 +787,19 @@ mod fast_path_tests {
     fn inherit_mode_needs_the_full_solve() {
         assert!(non_inherit_dock_material_from_settings(&SettingsSnapshot::new(1)).is_none());
     }
+
+    #[test]
+    fn lru_evicts_the_least_recently_used_entry_not_an_arbitrary_one() {
+        use crate::glass::{lru_get, lru_insert};
+        let mut table: Vec<(u8, u8)> = Vec::new();
+        for key in 0..4 {
+            lru_insert(&mut table, 4, key, key * 10);
+        }
+        // Touch 0 so 1 becomes the coldest entry.
+        assert_eq!(lru_get(&mut table, &0), Some(0));
+        lru_insert(&mut table, 4, 4, 40);
+        assert_eq!(lru_get(&mut table, &1), None, "coldest key 1 must be evicted");
+        assert_eq!(lru_get(&mut table, &0), Some(0), "touched key 0 must survive");
+        assert_eq!(table.len(), 4);
+    }
 }
