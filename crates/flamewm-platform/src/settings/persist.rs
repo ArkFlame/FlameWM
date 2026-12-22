@@ -10,6 +10,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use flamewm_api::safe_config::quarantine_before_save;
+
 use super::{ConfigStore, ProductSettings};
 
 /// Mode the atomic writer gives every settings file (`mode(0o600)` in `storage.rs`).
@@ -111,6 +113,17 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
     if already_persisted(path, &text) {
         return PersistOutcome::Durable;
     }
+    // Bad bytes on disk (a hand edit or truncation since startup) are moved aside before the
+    // replace, never overwritten. A blank file counts as bad, as it does at load time.
+    let usable = |current: &str| {
+        !current.trim().is_empty()
+            && ConfigStore::default()
+                .parse_snapshot_clamped(current)
+                .is_ok()
+    };
+    if let Err(error) = quarantine_before_save(path, usable) {
+        return PersistOutcome::Degraded(degraded_notice(path, &error.to_string()));
+    }
     match crate::storage::write_atomic_text(path, &text) {
         Ok(()) => PersistOutcome::Durable,
         Err(error) => PersistOutcome::Degraded(degraded_notice(path, &error.to_string())),
@@ -198,6 +211,36 @@ mod tests {
         let degraded = PersistOutcome::Degraded("notice".to_owned());
         assert_ne!(PersistOutcome::Durable, degraded);
         assert_eq!(degraded, PersistOutcome::Degraded("notice".to_owned()));
+    }
+
+    #[test]
+    fn save_quarantines_unparsable_bytes_instead_of_overwriting_them() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-persist-quarantine-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create fixture dir");
+        let path = dir.join("settings");
+        let hand_edit = "this line has no equals sign\n";
+        fs::write(&path, hand_edit).expect("seed bad settings");
+
+        let settings = ProductSettings::default();
+        let text = ConfigStore::serialize(&settings);
+        assert_eq!(persist_settings(&path, &settings), PersistOutcome::Durable);
+        assert_eq!(fs::read_to_string(&path).expect("settings"), text);
+
+        let preserved: Vec<String> = fs::read_dir(&dir)
+            .expect("read fixture dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.corrupt-")
+            })
+            .map(|entry| fs::read_to_string(entry.path()).expect("quarantine copy"))
+            .collect();
+        assert_eq!(preserved, vec![hand_edit.to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
