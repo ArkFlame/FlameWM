@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -78,6 +79,9 @@ pub fn load(path: &Path) -> Vec<String> {
     parse(&fs::read_to_string(path).unwrap_or_default())
 }
 
+/// Per-save sequence number, so two saves in one process never share a temporary file.
+static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 /// Writes the list through a temporary file, so a crash never leaves a truncated state file.
 pub fn save(path: &Path, known: &[String]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -88,7 +92,11 @@ pub fn save(path: &Path, known: &[String]) -> io::Result<()> {
         text.push_str(uuid);
         text.push('\n');
     }
-    let temp = path.with_extension("tmp");
+    // The explorer and the session worker both save this file. A shared temporary name lets one
+    // writer truncate or rename the other's file mid-write, so each save gets `<pid>.<n>.tmp`
+    // (the same scheme as `session_env`).
+    let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{sequence}.tmp", std::process::id()));
     let mut file = fs::File::create(&temp)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
@@ -572,6 +580,20 @@ mod tests {
     #[test]
     fn state_path_is_under_the_flamewm_state_dir() {
         assert!(state_path().ends_with("flamewm/removable-mounts"));
+    }
+
+    #[test]
+    fn save_succeeds_while_the_shared_legacy_temp_name_is_taken() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-removable-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("removable-mounts");
+        // Another writer's temporary file stands in for a directory at the old shared name, which
+        // makes the old `File::create` fail deterministically.
+        fs::create_dir_all(path.with_extension("tmp")).expect("occupy the legacy temp name");
+        save(&path, &["abc-123".to_owned()]).expect("save beside a busy temp name");
+        assert_eq!(load(&path), vec!["abc-123".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
