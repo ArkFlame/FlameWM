@@ -358,11 +358,7 @@ pub(crate) fn sync_menu(
                     set_wheel_slot_labels(popup_document, mode, path.as_deref())?;
                     popup_document.text_ref("convert-wheel-hub-text", mode.label())?;
                     popup_document.position("desktop-convert-wheel", 0.0, 0.0)?;
-                    popup_document.size(
-                        "desktop-convert-wheel",
-                        logical as f32,
-                        logical as f32,
-                    )?;
+                    popup_document.size("desktop-convert-wheel", logical as f32, logical as f32)?;
                     // Same Surfaces palette/transparency/blur as Start and other menus;
                     // force a round mask because this control is a radial wheel.
                     projection::project_menu_surface(

@@ -1815,7 +1815,12 @@ impl ShellLoop {
         };
         let wanted = flamewm_api::Rect::new(x, y, w.max(1), h.max(1));
         let placed = output_bounds.map_or(wanted, |bounds| wanted.clamp_inside(bounds));
-        let geometry = (placed.x, placed.y, placed.width as u32, placed.height as u32);
+        let geometry = (
+            placed.x,
+            placed.y,
+            placed.width as u32,
+            placed.height as u32,
+        );
         let menu = match self.dock_menu {
             Some(menu) => {
                 let _ = runtime.move_resize(menu, geometry.0, geometry.1, geometry.2, geometry.3);

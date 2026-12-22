@@ -187,7 +187,10 @@ pub(crate) fn wheel_bounds(state: &DesktopState) -> Option<Rect> {
         .as_ref()
         .filter(|menu| menu.kind == MenuKind::ConvertWheel)?;
     let grid = grid_for_output(state, &menu.output);
-    let size = scale_menu_px(convert_wheel::WHEEL_SIZE as i32, grid.visual_scale_percent());
+    let size = scale_menu_px(
+        convert_wheel::WHEEL_SIZE as i32,
+        grid.visual_scale_percent(),
+    );
     Some(clamp_menu_anchor(
         grid.work_area,
         Rect::new(menu.anchor.x, menu.anchor.y, size, size),
@@ -198,10 +201,9 @@ pub(crate) fn wheel_bounds(state: &DesktopState) -> Option<Rect> {
 /// Maps a device-px point into the logical wheel space the sector and hub tests use. The popup
 /// document is scaled by the output percent, so the offset is divided by that same factor.
 pub(crate) fn wheel_local(state: &DesktopState, bounds: Rect, x: f32, y: f32) -> (f32, f32) {
-    let percent = state
-        .menu
-        .as_ref()
-        .map_or(100, |menu| grid_for_output(state, &menu.output).visual_scale_percent());
+    let percent = state.menu.as_ref().map_or(100, |menu| {
+        grid_for_output(state, &menu.output).visual_scale_percent()
+    });
     let scale = f32::from(percent) / 100.0;
     ((x - bounds.x as f32) / scale, (y - bounds.y as f32) / scale)
 }
