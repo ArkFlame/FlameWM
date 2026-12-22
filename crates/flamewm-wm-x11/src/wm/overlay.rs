@@ -166,7 +166,8 @@ impl<C: Connection> Wm<'_, C> {
             }
             return Err(error);
         }
-        self.linger.remove(client);
+        // Same teardown as every other hold end: the damage watch and frozen anchor go with it (#203).
+        self.release_linger(client, "new transition");
         self.overlays.insert(
             client,
             TransitionOverlay {
