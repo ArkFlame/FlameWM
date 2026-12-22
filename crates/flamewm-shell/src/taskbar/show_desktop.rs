@@ -5,7 +5,8 @@ use flamewm_api::WindowRef;
 use flamewm_control_core::ControlRequest;
 
 /// Requests for one strip click, plus the new saved set. Visible windows are minimized and
-/// remembered; with none visible, the remembered windows that are still minimized are restored.
+/// remembered together with earlier hides that are still minimized; with none visible, the
+/// remembered windows that are still minimized are restored.
 #[must_use]
 pub fn plan(
     windows: &[WindowSnapshot],
@@ -16,21 +17,32 @@ pub fn plan(
         .filter(|window| window.is_visible())
         .map(|window| window.reference)
         .collect();
-    if !visible.is_empty() {
-        let requests = visible
-            .iter()
-            .copied()
-            .map(ControlRequest::MinimizeWindow)
+    if visible.is_empty() {
+        let requests = saved_minimized(windows, saved)
+            .into_iter()
+            .map(ControlRequest::RestoreWindow)
             .collect();
-        return (requests, visible);
+        return (requests, Vec::new());
     }
-    let requests = windows
+    let requests = visible
+        .iter()
+        .copied()
+        .map(ControlRequest::MinimizeWindow)
+        .collect();
+    // Earlier hides that are still minimized stay in the set: otherwise a later hide would
+    // forget them and the next restore would leave them minimized.
+    let mut hidden = saved_minimized(windows, saved);
+    hidden.extend(visible);
+    (requests, hidden)
+}
+
+fn saved_minimized(windows: &[WindowSnapshot], saved: &[WindowRef]) -> Vec<WindowRef> {
+    windows
         .iter()
         .filter(|window| window.state == WindowState::Minimized)
         .filter(|window| saved.iter().any(|s| s.id == window.reference.id))
-        .map(|window| ControlRequest::RestoreWindow(window.reference))
-        .collect();
-    (requests, Vec::new())
+        .map(|window| window.reference)
+        .collect()
 }
 
 #[cfg(test)]
@@ -75,5 +87,46 @@ mod tests {
             vec![ControlRequest::RestoreWindow(WindowRef::new(1, 1))]
         );
         assert_eq!(saved.len(), 0);
+    }
+
+    #[test]
+    fn second_hide_keeps_windows_the_first_hide_put_away() {
+        let windows = vec![
+            window(1, WindowState::Normal),
+            window(2, WindowState::Normal),
+        ];
+        let (_, saved) = plan(&windows, &[]);
+        // A is restored by hand, B is still minimized from the first hide, C opens.
+        let windows = vec![
+            window(1, WindowState::Normal),
+            window(2, WindowState::Minimized),
+            window(3, WindowState::Normal),
+        ];
+        let (requests, saved) = plan(&windows, &saved);
+        assert_eq!(
+            requests,
+            vec![
+                ControlRequest::MinimizeWindow(WindowRef::new(1, 1)),
+                ControlRequest::MinimizeWindow(WindowRef::new(3, 1)),
+            ]
+        );
+        assert!(saved.contains(&WindowRef::new(2, 1)));
+        assert_eq!(saved.len(), 3);
+        // Everything is minimized now; one more click restores all three.
+        let windows = vec![
+            window(1, WindowState::Minimized),
+            window(2, WindowState::Minimized),
+            window(3, WindowState::Minimized),
+        ];
+        let (requests, saved) = plan(&windows, &saved);
+        assert_eq!(
+            requests,
+            vec![
+                ControlRequest::RestoreWindow(WindowRef::new(1, 1)),
+                ControlRequest::RestoreWindow(WindowRef::new(2, 1)),
+                ControlRequest::RestoreWindow(WindowRef::new(3, 1)),
+            ]
+        );
+        assert!(saved.is_empty());
     }
 }
