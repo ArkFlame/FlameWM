@@ -331,8 +331,8 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// `_NET_WM_MOVERESIZE` cancel from the client that owns the live session. Ends the session
-    /// through the reducer's Cancel, which undoes an activated move and releases the grab, the
-    /// same as KWin's `NET::MoveResizeCancel` (`events.cpp`, `finishInteractiveMoveResize(true)`).
+    /// through the reducer's Cancel, which undoes an activated move and releases the grab. Matches
+    /// `KWin`'s `NET::MoveResizeCancel` (`events.cpp`, `finishInteractiveMoveResize(true)`).
     /// Needs no held button: the client may cancel after its own release.
     pub(super) fn cancel_client_moveresize(&mut self, client: Window) -> Result<(), ReplyError> {
         if self.session_client() != Some(client) {
