@@ -2176,6 +2176,14 @@ impl State {
     /// Removes an X11 window from every list it may sit in and refocuses if it was focused.
     fn forget_x11(&mut self, window: &X11Surface) {
         let wid = window.window_id();
+        // Per-XID caches are dropped for every removal, including a window destroyed before it
+        // mapped: such a window is still `New` and the lifecycle guard below returns early for it.
+        // Each removal is idempotent, so a duplicate unmap/destroy is harmless here.
+        if let Some(props) = self.props.as_ref() {
+            props.forget_configure(wid);
+            props.forget_fullscreen(wid);
+            props.forget_gtk_extents(wid);
+        }
         // Unmap and destroy are both delivered for one XID. Only the first one changes state;
         // the second must not restack or repaint again. An unknown/before-map unmap is ignored.
         if self
@@ -2189,9 +2197,6 @@ impl State {
         // focused) and reverted to PointerRoot. Clear the latch before any refocus, managed or not.
         if let Some(props) = self.props.as_ref() {
             props.forget_focus();
-            props.forget_configure(wid);
-            props.forget_fullscreen(wid);
-            props.forget_gtk_extents(wid);
         }
         // A popup grab rooted on this window can never be dismissed by a key once the window is gone:
         // end the chain now, as `toplevel_destroyed` does for a native root.
