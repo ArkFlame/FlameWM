@@ -426,6 +426,11 @@ esac; }
 flamewm_logind_present() {
     [[ -d /run/systemd/seats || -d /run/elogind ]]
 }
+# Without login1 the native backend takes the seat from seatd through libseat (logind.rs open_seat).
+# Same socket as probe.rs seatd_socket: SEATD_SOCK when set, else /run/seatd.sock.
+flamewm_seatd_present() {
+    [[ -e "${SEATD_SOCK:-/run/seatd.sock}" ]]
+}
 
 # The nested stage needs a parent display named by the environment (winit connects to it). Presence
 # of the variable is the gate: a stale value fails fast in the stage itself, an absent one never starts it.
@@ -731,10 +736,10 @@ chain_supervisor_stages() {
     done
     for stage in drm nested; do
         CHAIN_STAGE_MS=""
-        # The drm stage takes its seat and devices from logind. Without systemd-logind or elogind
-        # (sysvinit/runit, bare startx, SLiM without pam_elogind) it can only fail after its
-        # ready timeout, so record the skip and go straight to the next stage.
-        if [[ "$stage" == drm ]] && ! flamewm_logind_present; then
+        # The drm stage takes its seat and devices from logind, or from seatd when login1 is absent.
+        # Without systemd-logind, elogind or a seatd socket (sysvinit/runit, bare startx, SLiM without
+        # pam_elogind) it can only fail after its ready timeout, so record the skip and go to the next stage.
+        if [[ "$stage" == drm ]] && ! flamewm_logind_present && ! flamewm_seatd_present; then
             chain_record drm skip no_logind_seat 0 "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
             continue
         fi

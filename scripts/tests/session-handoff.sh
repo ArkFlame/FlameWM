@@ -200,13 +200,13 @@ has "cause=session_exit"; check "R08 HUP during recovery: session_exit reached" 
 (( ELAPSED_MS < 15000 )); check "R08 HUP: ended promptly (${ELAPSED_MS} ms)" $?
 
 # ---- R09 a requested logout is not a crash: no recovery dialog --------------------------------
-if [[ -d /run/systemd/seats || -d /run/elogind ]]; then
+if [[ -d /run/systemd/seats || -d /run/elogind || -e "${SEATD_SOCK:-/run/seatd.sock}" ]]; then
     run_chain r09 enter 60 STUB_MODE=logout-marker
     has "cause=intentional_logout"; check "R09 logout marker: chain records an intentional logout" $?
     ! has "stage=recovery status=start"; check "R09 logout marker: no recovery dialog" $?
     ! compgen -G "$CASE/runtime/flamewm-logout-*" >/dev/null; check "R09 logout marker: marker consumed" $?
 else
-    printf 'note R09: no systemd-logind/elogind runtime on this host, drm stage would skip\n'
+    printf 'note R09: no systemd-logind, elogind or seatd socket on this host, drm stage would skip\n'
 fi
 
 # ---- R10 the finalizer ends the graphical logind session, bounded ------------------------------

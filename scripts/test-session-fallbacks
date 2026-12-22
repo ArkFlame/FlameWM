@@ -162,10 +162,12 @@ record_has() { # file stage status [cause-regex]
     grep -aEq "$re" "$file"
 }
 
-# The drm stage is skipped (status=skip cause=no_logind_seat) on hosts without systemd-logind or elogind
-# runtime state; with it, the drm stage runs and must fail. Expectations follow the host, never a guess.
+# The drm stage is skipped (status=skip cause=no_logind_seat) on hosts without systemd-logind, elogind or
+# a seatd socket; with one of them, the drm stage runs and must fail. Expectations follow the host, never a guess.
+# CASE_SEATD_SOCK is the seatd socket the wrapper sees in the current case (host default unless the case sets it).
+CASE_SEATD_SOCK="${SEATD_SOCK:-/run/seatd.sock}"
 drm_expected_status() {
-    if [[ -d /run/systemd/seats || -d /run/elogind ]]; then printf 'fail'; else printf 'skip'; fi
+    if [[ -d /run/systemd/seats || -d /run/elogind || -e "$CASE_SEATD_SOCK" ]]; then printf 'fail'; else printf 'skip'; fi
 }
 drm_expected_cause() { # cause-regex to use when drm actually runs
     if [[ "$(drm_expected_status)" == skip ]]; then printf 'no_logind_seat'; else printf '%s' "$1"; fi
@@ -189,6 +191,8 @@ run_case() { # case-name
     [[ -e /.local ]] && LOCAL_PRE=1
     CHAIN_LOG="$CASE_DIR/home/.cache/flamewm/session-chain.log"
     [[ "$CASE_NAME" == unwritable-log-dir ]] && CHAIN_LOG="$CASE_DIR/blocked/cache/flamewm/session-chain.log"
+    CASE_SEATD_SOCK="${SEATD_SOCK:-/run/seatd.sock}"
+    [[ "$CASE_NAME" == seatd-socket ]] && CASE_SEATD_SOCK="$CASE_DIR/seatd.sock"
     (
         # Inherited FlameWM overrides must not decide which fault is exercised.
         unset FLAMEWM_SESSION_FALLBACK FLAMEWM_SESSION_ATTEMPT FLAMEWM_WAYLAND_BACKEND \
@@ -238,6 +242,12 @@ run_case() { # case-name
             readonly-home)
                 # Read-only HOME: the log dir cannot be created, so records must still reach stderr.
                 chmod 0555 "$CASE_DIR/home"
+                ;;
+            seatd-socket)
+                # A seatd socket on a host without login1: the drm stage must run (seat via libseat), not skip.
+                # A plain file stands in for the socket: the wrapper and the probe test existence only.
+                export SEATD_SOCK="$CASE_SEATD_SOCK"
+                : >"$SEATD_SOCK"
                 ;;
             nested-no-parent)
                 # Display-manager start with no parent display: the nested stage must skip, not launch.
@@ -334,7 +344,7 @@ for wrapper in flamewm-session-wrapper flamewm-wayland-session; do
     fi
 done
 
-for case_name in missing-runtime-dir drm-fail nested-fail unwritable-log-dir crash-loop empty-home readonly-home no-cache-home nested-no-parent; do
+for case_name in missing-runtime-dir drm-fail seatd-socket nested-fail unwritable-log-dir crash-loop empty-home readonly-home no-cache-home nested-no-parent; do
     run_case "$case_name"
     truth="$CHAIN_LOG"
     if [[ "$case_name" == unwritable-log-dir || "$case_name" == readonly-home || "$case_name" == no-cache-home ]]; then
@@ -355,6 +365,10 @@ for case_name in missing-runtime-dir drm-fail nested-fail unwritable-log-dir cra
         drm-fail)
             check_true "drm cause names the capability gate (or no_logind_seat skip)" \
                 record_has "$truth" drm "$(drm_expected_status)" "$(drm_expected_cause 'capability_gate(\+[a-z_]+)*')"
+            ;;
+        seatd-socket)
+            check_true "seatd socket alone runs the drm stage (no no_logind_seat skip)" \
+                record_has "$truth" drm fail 'capability_gate(\+[a-z_]+)*'
             ;;
         nested-no-parent)
             check_true "nested skip record present with no parent display" \

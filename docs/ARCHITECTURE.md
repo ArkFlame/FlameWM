@@ -109,8 +109,10 @@ a separate compositor, not a second mode of `flamewm-wm-x11`:
   does not depend on Smithay; `handlers.rs` maps xdg-shell, server-side decorations, layer-shell and
   seat events onto it.
 - Seat access is a systemd-logind client implemented in `logind.rs` over the system bus
-  (`TakeControl`/`TakeDevice`, `PauseDevice`/`ResumeDevice`); there is no libseat or seatd. DRM/KMS
-  and libinput live in `drm.rs` behind the crate feature `drm`, which relaxes the crate-level
+  (`TakeControl`/`TakeDevice`, `PauseDevice`/`ResumeDevice`). When login1 is unavailable,
+  `logind/seatd.rs` takes the seat through libseat (seatd, socket `SEATD_SOCK` or `/run/seatd.sock`);
+  `FLAMEWM_SEAT=logind|seatd` forces one backend. DRM/KMS and libinput live in `drm.rs` behind the
+  crate feature `drm` (which also links libseat), and that feature relaxes the crate-level
   `unsafe_code = deny` only for the local smithay/EGL and D-Bus fd transfers.
 - The shell, desktop, settings, launcher and screenshot processes remain the X11 clients running on
   the compositor's XWayland display (`xwayland.rs`). They are not Wayland-native, the compositor's

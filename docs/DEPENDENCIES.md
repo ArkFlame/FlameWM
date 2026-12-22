@@ -125,7 +125,7 @@ depending on the transitional binary. The repeatable native-APT matrix
 - **Xvfb (xvfb)**: used only by `crates/*/tests`. Not runtime.
 - **pw-cli (pipewire-bin), tesseract (tesseract-ocr)**: used only by
   `crates/flamewm-x11-canary` (test harness). Not runtime.
-- **libseat**: linked (NEEDED) by the `drm` build, so it is listed in the table. Seat access tries systemd-logind over D-Bus first, and uses seatd through libseat only when login1 does not answer.
+- **libseat**: linked (NEEDED) by the `drm` build, so it is listed in the table. Seat access tries systemd-logind over D-Bus first, and uses seatd through libseat only when login1 does not answer. The session chain runs the drm stage on that path when a seatd socket exists (`SEATD_SOCK`, default `/run/seatd.sock`).
 - **kwallet-pam and KWallet packages**: a display-manager PAM concern, not a FlameWM binary
   requirement.
 - **Essential or base utilities**: bash, coreutils, util-linux (lsblk, setsid, renice),

@@ -305,7 +305,7 @@ The session ships; the X11 session remains the supported default. Implementation
 - [x] `crates/flamewm-wm-wayland` compositor crate (Smithay 0.7), binary `flamewm-wayland`.
 - [x] Nested winit developer backend (`--backend=nested`).
 - [x] Native DRM/KMS backend behind the crate feature `drm` (GBM + EGL/GLES, `DrmCompositor`).
-- [x] systemd-logind seat session over D-Bus (`TakeControl`/`TakeDevice`, `PauseDeviceComplete` after quiescing, `ResumeDevice` fd handling); no libseat, no seatd.
+- [x] systemd-logind seat session over D-Bus (`TakeControl`/`TakeDevice`, `PauseDeviceComplete` after quiescing, `ResumeDevice` fd handling), with a libseat/seatd fallback when login1 is unavailable (`logind/seatd.rs`).
 - [x] libinput input, Ctrl+Alt+Fn VT switch/resume, XWayland spawn and X11 WM integration.
 - [x] Dirty-driven frame scheduling with no idle paint timer.
 - [x] Session wrapper, `FlameWM (Wayland)` session entry, packaging runtime set and build gates.
