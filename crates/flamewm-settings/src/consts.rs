@@ -21,6 +21,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "usage-opencode-go-on",
     "usage-opendesign-on",
     "workspace-osd-on",
+    "workspace-wrap-on",
     "reduce-transparency-on",
     "anim-global-on",
     "a11y-high-contrast-on",
@@ -294,6 +295,7 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "workspace-osd-off",
         false,
     ),
+    ("workspaceWrap", "workspace-wrap-on", "workspace-wrap-off", true),
     (
         "autoLocationEnabled",
         "weather-auto-location-on",

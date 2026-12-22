@@ -55,6 +55,7 @@ fn taskbar_visibility_twins_show_exactly_one_side_for_missing_default_and_explic
             "taskbar-workspaces-off",
             true,
         ),
+        ("workspaceWrap", "workspace-wrap-on", "workspace-wrap-off", true),
         (
             "weatherEnabled",
             "weather-enabled-on",
@@ -174,6 +175,7 @@ fn taskbar_and_screensaver_action_ids_parse_to_typed_writes_and_reject_off_list_
         ("settings.toggle.taskbarBatteryOnlyWhenRelevant", true),
         ("settings.toggle.taskbarShowClock", true),
         ("settings.toggle.taskbarShowWorkspaces", true),
+        ("settings.toggle.workspaceWrap", true),
         ("settings.toggle.taskbarShowUnknown", false),
         ("settings.toggle.snapPreviewEnabled", true),
         ("settings.toggle.focusFollowsMouse", true),
