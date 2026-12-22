@@ -324,6 +324,18 @@ fn other_group_opener_is_not_consumed_and_latch_survives() {
 }
 
 #[test]
+fn held_opener_release_after_outside_press_is_still_the_same_click() {
+    let now = Instant::now();
+    let mut latch = latch_for("start", now);
+    assert!(latch_consumes_opener(
+        &mut latch,
+        "start.toggle",
+        now + Duration::from_millis(600)
+    ));
+    assert_eq!(latch, None);
+}
+
+#[test]
 fn latch_expires_so_a_later_genuine_click_reopens() {
     let now = Instant::now();
     let inside = now

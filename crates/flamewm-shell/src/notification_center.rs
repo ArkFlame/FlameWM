@@ -29,8 +29,8 @@ pub const OUTSIDE_RELEASE_ACTION: &str = "surface.outside.release";
 
 /// Window in which the opener release that follows an outside-press close is the same click. The
 /// window is stamped at the press (the outside release is observed on the raw press), so it must
-/// outlast a deliberate hold of the bell: a 300 ms hold otherwise reopened the centre it just closed.
-/// Still short enough that a later, separate bell click is not swallowed.
+/// outlast a deliberate hold of the bell: a 300 ms hold otherwise reopened the centre it just
+/// closed. Trade-off: a bell click within this window after an outside close is swallowed too.
 pub const CLOSE_LATCH_TTL: Duration = Duration::from_secs(1);
 
 /// True when a secondary-button release on a notification card dismisses it instead of invoking

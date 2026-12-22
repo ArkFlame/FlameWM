@@ -40,8 +40,10 @@ pub(crate) fn outside_release_decision(
 }
 
 /// Window in which the opener release that follows an outside-press dismissal
-/// is still treated as the same click.
-pub(crate) const DISMISS_LATCH_TTL: Duration = Duration::from_millis(300);
+/// is still treated as the same click. Stamped at the press (the outside release
+/// is observed on the raw press), so it must outlast a deliberate hold of the
+/// opener. Trade-off as for `CLOSE_LATCH_TTL`: a quick re-click is swallowed too.
+pub(crate) const DISMISS_LATCH_TTL: Duration = Duration::from_secs(1);
 
 /// Popup group closed by the latest outside-press dismissal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
