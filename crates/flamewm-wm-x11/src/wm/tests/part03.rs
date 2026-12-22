@@ -98,7 +98,7 @@ fn workspace_switch_publishes_before_reporting_a_focus_error() {
     let src = WM_SOURCE;
     assert!(src.contains("let focus = match target_focus {"));
     assert!(src.contains(
-        "self.publish_active()?;\n        }\n        visibility.map(|_| ())?;\n        focus\n"
+        "self.publish_active()?;\n            workspace_counters().shell_publish.increment();\n        }\n        visibility.map(|_| ())?;\n        focus\n"
     ));
     assert!(!src.contains(
         "            self.focus(window)?;\n        }\n        if workspace_switch_touches_windows"
