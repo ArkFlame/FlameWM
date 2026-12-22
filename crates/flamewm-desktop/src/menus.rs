@@ -211,7 +211,12 @@ pub(crate) fn sync_menu(
             // the desktop window (kept below them) cannot do. Same desktop-px rect as before, so
             // `menu_rects` and outside-press dismissal are unchanged.
             let parts = blank_menu_parts(rows.len());
-            let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
+            let (logical, placed) = scaled_menu_geometry(
+                menu_bounds,
+                menu_anchor,
+                &parts,
+                menu_grid.visual_scale_percent(),
+            );
             let settings = &state.settings;
             let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let backdrop = popup_backdrop(settings);
@@ -238,8 +243,8 @@ pub(crate) fn sync_menu(
                     popup_document.position("desktop-menu", 0.0, 0.0)?;
                     popup_document.size(
                         "desktop-menu",
-                        placed.width as f32,
-                        placed.height as f32,
+                        logical.width as f32,
+                        logical.height as f32,
                     )?;
                     projection::project_menu_surface(popup_document, "desktop-menu", settings)?;
                     popup_document.visible("desktop-menu", true)
@@ -263,7 +268,13 @@ pub(crate) fn sync_menu(
             // applications; the desktop window cannot do that. Same rect rules as before.
             let plan = {
                 let _project = context_open_project_point().start();
-                plan_entry_menu(menu_bounds, menu_anchor, is_trash, convertible)
+                plan_entry_menu(
+                    menu_bounds,
+                    menu_anchor,
+                    is_trash,
+                    convertible,
+                    menu_grid.visual_scale_percent(),
+                )
             };
             let rows = &plan.rows;
             let placed = plan.rect;
@@ -293,8 +304,8 @@ pub(crate) fn sync_menu(
                     popup_document.position("desktop-entry-menu", 0.0, 0.0)?;
                     popup_document.size(
                         "desktop-entry-menu",
-                        placed.width as f32,
-                        placed.height as f32,
+                        plan.logical.width as f32,
+                        plan.logical.height as f32,
                     )?;
                     projection::project_menu_surface(
                         popup_document,
@@ -386,7 +397,12 @@ pub(crate) fn sync_menu(
                 return Ok(());
             }
             let parts = blank_menu_parts(rows);
-            let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
+            let (logical, placed) = scaled_menu_geometry(
+                menu_bounds,
+                menu_anchor,
+                &parts,
+                menu_grid.visual_scale_percent(),
+            );
             let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
@@ -408,8 +424,8 @@ pub(crate) fn sync_menu(
                     popup_document.position("widget-menu", 0.0, 0.0)?;
                     popup_document.size(
                         "widget-menu",
-                        placed.width as f32,
-                        placed.height as f32,
+                        logical.width as f32,
+                        logical.height as f32,
                     )?;
                     projection::project_menu_surface(popup_document, "widget-menu", settings)?;
                     popup_document.visible("widget-menu", true)
@@ -430,7 +446,12 @@ pub(crate) fn sync_menu(
                 let _project = context_open_project_point().start();
                 sticky_menu_parts()
             };
-            let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
+            let (logical, placed) = scaled_menu_geometry(
+                menu_bounds,
+                menu_anchor,
+                &parts,
+                menu_grid.visual_scale_percent(),
+            );
             let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
@@ -452,8 +473,8 @@ pub(crate) fn sync_menu(
                     popup_document.position("sticky-menu", 0.0, 0.0)?;
                     popup_document.size(
                         "sticky-menu",
-                        placed.width as f32,
-                        placed.height as f32,
+                        logical.width as f32,
+                        logical.height as f32,
                     )?;
                     projection::project_menu_surface(popup_document, "sticky-menu", settings)?;
                     popup_document.visible("sticky-menu", true)
@@ -466,12 +487,34 @@ pub(crate) fn sync_menu(
     Ok(())
 }
 
+/// The document uses logical pixels while the native window and work area use
+/// device pixels. Scale the outer size before clamping the window to the work area.
+fn scaled_menu_geometry(
+    work_area: Rect,
+    anchor: Point,
+    parts: &[flamewm_ui_core::context_menu::MenuPart],
+    percent: u16,
+) -> (flamewm_api::Size, Rect) {
+    let logical = context_menu_size(parts, flamewm_ui_core::context_menu::MIN_ROW_WIDTH);
+    let scale = |value: i32| {
+        ((i64::from(value) * i64::from(percent) + 50) / 100).clamp(0, i64::from(i32::MAX)) as i32
+    };
+    let physical = (scale(logical.width), scale(logical.height));
+    let placed = clamp_menu_anchor(
+        work_area,
+        Rect::new(anchor.x, anchor.y, physical.0, physical.1),
+        physical,
+    );
+    (logical, placed)
+}
+
 /// What one entry-menu open shows, computed without a window: the rows (`entry_context_menu`)
 /// and the desktop-px rect, clamped into the output's work area by the shared menu rule.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EntryMenuPlan {
     pub(crate) rows: Vec<EntryMenuAction>,
     pub(crate) rect: Rect,
+    pub(crate) logical: flamewm_api::Size,
 }
 
 pub(crate) fn plan_entry_menu(
@@ -479,10 +522,16 @@ pub(crate) fn plan_entry_menu(
     anchor: Point,
     is_trash: bool,
     convertible: bool,
+    percent: u16,
 ) -> EntryMenuPlan {
     let rows = entry_context_menu(is_trash, convertible);
-    let rect = parts_menu_rect(work_area, anchor, &entry_menu_parts(rows.len()));
-    EntryMenuPlan { rows, rect }
+    let (logical, rect) =
+        scaled_menu_geometry(work_area, anchor, &entry_menu_parts(rows.len()), percent);
+    EntryMenuPlan {
+        rows,
+        rect,
+        logical,
+    }
 }
 
 /// Prefer the next grid cell horizontally; never obscure a real desktop item.

@@ -32,7 +32,7 @@ fn routed_action(action: EntryMenuAction) -> &'static str {
 
 #[test]
 fn entry_menu_rows_follow_file_convertibility_and_trash() {
-    let file = plan_entry_menu(work_area(), Point::new(300, 300), false, true);
+    let file = plan_entry_menu(work_area(), Point::new(300, 300), false, true, 100);
     assert_eq!(
         file.rows,
         [
@@ -43,7 +43,7 @@ fn entry_menu_rows_follow_file_convertibility_and_trash() {
             EntryMenuAction::Delete,
         ]
     );
-    let plain = plan_entry_menu(work_area(), Point::new(300, 300), false, false);
+    let plain = plan_entry_menu(work_area(), Point::new(300, 300), false, false, 100);
     assert_eq!(
         plain.rows,
         [
@@ -53,7 +53,7 @@ fn entry_menu_rows_follow_file_convertibility_and_trash() {
             EntryMenuAction::Delete,
         ]
     );
-    let trash = plan_entry_menu(work_area(), Point::new(300, 300), true, false);
+    let trash = plan_entry_menu(work_area(), Point::new(300, 300), true, false, 100);
     assert_eq!(trash.rows, [EntryMenuAction::EmptyTrash]);
 }
 
@@ -61,15 +61,34 @@ fn entry_menu_rows_follow_file_convertibility_and_trash() {
 fn entry_menu_opens_at_anchor_and_clamps_inside_the_output() {
     let area = work_area();
     // Inside the output: the menu opens at the pointer.
-    let inside = plan_entry_menu(area, Point::new(300, 200), false, false).rect;
+    let inside = plan_entry_menu(area, Point::new(300, 200), false, false, 100).rect;
     assert_eq!((inside.x, inside.y), (300, 200));
     // Near the bottom-right corner: the rect is pulled back so it stays fully on the output.
-    let corner = plan_entry_menu(area, Point::new(1915, 1075), true, true).rect;
+    let corner = plan_entry_menu(area, Point::new(1915, 1075), true, true, 100).rect;
     assert!(corner.x >= area.x && corner.right() <= area.right());
     assert!(corner.y >= area.y && corner.bottom() <= area.bottom());
     // Past the output on the left and top: clamped to the origin edge.
-    let outside = plan_entry_menu(area, Point::new(-40, -40), false, false).rect;
+    let outside = plan_entry_menu(area, Point::new(-40, -40), false, false, 100).rect;
     assert!(outside.x >= area.x && outside.y >= area.y);
+}
+
+#[test]
+fn entry_menu_window_scales_with_its_logical_rows() {
+    let area = work_area();
+    let anchor = Point::new(area.right() - 1, area.bottom() - 1);
+    let base = plan_entry_menu(area, anchor, false, true, 100);
+    for (percent, width, height) in [
+        (100, 205, 165),
+        (125, 256, 206),
+        (150, 308, 248),
+        (200, 410, 330),
+    ] {
+        let plan = plan_entry_menu(area, anchor, false, true, percent);
+        assert_eq!(plan.logical, base.logical);
+        assert_eq!((plan.rect.width, plan.rect.height), (width, height));
+        assert_eq!(plan.rect.right(), area.right());
+        assert_eq!(plan.rect.bottom(), area.bottom());
+    }
 }
 
 #[test]
@@ -132,7 +151,7 @@ fn entry_menu_popup_document_has_the_entry_root_and_rows() {
 
 #[test]
 fn outside_press_dismisses_the_entry_menu_and_inside_press_keeps_it() {
-    let plan = plan_entry_menu(work_area(), Point::new(300, 200), false, true);
+    let plan = plan_entry_menu(work_area(), Point::new(300, 200), false, true, 100);
     let mut rects = vec![plan.rect];
     let mut pending = None;
     let mut menu = Some(MenuState {
