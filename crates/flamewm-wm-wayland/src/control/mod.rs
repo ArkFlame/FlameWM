@@ -56,6 +56,7 @@ use crate::model::{Mode as WindowMode, WindowId};
 use crate::state::State;
 
 mod apply;
+mod displays;
 mod media;
 mod mirror;
 mod ports;
@@ -67,6 +68,7 @@ mod switcher;
 #[cfg(test)]
 mod tests;
 use self::apply::*;
+use self::displays::*;
 use self::media::*;
 use self::mirror::*;
 use self::session::*;
@@ -80,22 +82,17 @@ use self::switcher::*;
 /// Output name the compositor advertises to the shell; the nested compositor has one output.
 const OUTPUT_NAME: &str = "wayland-0";
 
-/// One live output in the compositor layout. The primary is always first and carries `primary`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MirrorOutput {
-    pub id: OutputId,
-    pub primary: bool,
-    /// Logical layout geometry; the primary keeps its output-local size, as the single-output path always did.
-    pub geometry: Rect,
-    pub work_area: Rect,
-}
-
 /// Compositor facts the engine reads. Refreshed by `Service::sync` before each D-Bus turn.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Mirror {
     pub windows: Vec<WindowSnapshot>,
-    /// Every live output, primary first. Never empty once built by `build_mirror`.
-    pub outputs: Vec<MirrorOutput>,
+    /// Connected outputs in layout order, with IDs derived from their live scale slots. The
+    /// nested backend reports its single output here.
+    pub outputs: Vec<OutputSnapshot>,
+    /// Work area of each output in `outputs`, index-aligned by output id.
+    pub work_areas: Vec<(OutputId, Rect)>,
+    /// Advances exactly when `outputs` changes; the platform announces the new topology on it.
+    pub display_revision: u64,
     pub workspace_count: usize,
     pub active_workspace: usize,
     /// Revision of the workspace topology/active pair, advanced by the control service.
@@ -106,18 +103,6 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// The primary output, which the shell treats as the default placement target.
-    #[must_use]
-    pub fn primary(&self) -> Option<&MirrorOutput> {
-        self.outputs.iter().find(|output| output.primary)
-    }
-
-    /// The live output with `id`, if the mirror holds it.
-    #[must_use]
-    pub fn output(&self, id: &OutputId) -> Option<&MirrorOutput> {
-        self.outputs.iter().find(|output| &output.id == id)
-    }
-
     /// Managed-window count per workspace, as the shared pager occupancy contract expects.
     #[must_use]
     pub fn workspace_occupancy(&self) -> Vec<usize> {
@@ -229,6 +214,10 @@ pub struct Service {
     /// is redacted by the lock, so the lock is part of the key. `None` until the first publish; left
     /// behind when a failed send restores the old cache, so the next turn compares and retries.
     published_panels_key: std::cell::Cell<Option<(u64, bool)>>,
+    /// Last engine display revision refreshed into the platform host.
+    display_engine_revision: std::cell::Cell<Option<u64>>,
+    /// Platform display revision last successfully announced.
+    published_display_revision: std::cell::Cell<Option<u64>>,
     /// `PlatformHost::settings_generation` the settings-derived chrome was last applied for. `None`
     /// until the first sync, so the first sync applies everything.
     settings_sync_key: std::cell::Cell<Option<u64>>,

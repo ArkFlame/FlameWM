@@ -84,61 +84,6 @@ pub(super) enum MirrorScope {
     Structural,
 }
 
-/// Shell-facing id of connector `name`. The primary keeps the id the shell has always seen, so its
-/// saved settings keys and single-output callers are unchanged; secondaries use their connector name.
-fn output_key<'a>(state: &'a State, name: &'a str) -> &'a str {
-    if name == state.primary_name {
-        OUTPUT_NAME
-    } else {
-        name
-    }
-}
-
-/// Every live output connector name, the primary first. Layout rows are index-aligned with these
-/// names; the primary is added even when a producer left it out of the row (debug/virtual seeds).
-fn output_names(state: &State) -> impl Iterator<Item = &str> + '_ {
-    std::iter::once(state.primary_name.as_str()).chain(
-        state
-            .layout_outputs
-            .iter()
-            .map(String::as_str)
-            .filter(move |name| *name != state.primary_name),
-    )
-}
-
-/// Logical geometry of output `name`. The primary stays output-local, as the single-output path reported it.
-fn output_geometry(state: &State, name: &str) -> crate::model::Rect {
-    if name == state.primary_name {
-        state.output_rect()
-    } else {
-        state.output_rect_on(name)
-    }
-}
-
-/// True when the mirror's output list still matches the live layout, without building it.
-fn outputs_match(prev: &Mirror, state: &State) -> bool {
-    let mut live = output_names(state);
-    prev.outputs.iter().all(|entry| {
-        live.next().is_some_and(|name| {
-            entry.id.as_str() == output_key(state, name)
-                && entry.primary == (name == state.primary_name)
-                && entry.geometry == to_api_rect(output_geometry(state, name))
-                && entry.work_area == to_api_rect(state.work_area_on(name))
-        })
-    }) && live.next().is_none()
-}
-
-fn mirror_outputs(state: &State) -> Vec<MirrorOutput> {
-    output_names(state)
-        .map(|name| MirrorOutput {
-            id: OutputId::new(output_key(state, name)),
-            primary: name == state.primary_name,
-            geometry: to_api_rect(output_geometry(state, name)),
-            work_area: to_api_rect(state.work_area_on(name)),
-        })
-        .collect()
-}
-
 /// Compares the live state against `prev` without building or cloning a snapshot. `false` only
 /// means a rebuild is needed; it never means the mirror changed.
 pub(super) fn mirror_matches(
@@ -149,7 +94,8 @@ pub(super) fn mirror_matches(
 ) -> bool {
     let full = scope == MirrorScope::Full;
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
-    let scalars = outputs_match(prev, state)
+    let scalars = displays_match(&prev.outputs, state)
+        && work_areas_match(state, &prev.outputs, &prev.work_areas)
         && prev.workspace_count == state.model.workspace_count()
         && prev.active_workspace == state.model.current_workspace()
         && prev.session_locked == state.session_locked
@@ -158,6 +104,7 @@ pub(super) fn mirror_matches(
         return false;
     }
     let focused = state.focused;
+    let fallback = WaylandDesktop::output_id();
     let managed = state.model.managed();
     managed.len() == prev.windows.len()
         && managed
@@ -165,11 +112,12 @@ pub(super) fn mirror_matches(
             .zip(prev.windows.iter())
             .all(|(window, snap)| {
                 snap.reference.id == window.id
+                    && output_for_name(&prev.outputs, state.window_output_name(window.id))
+                        .unwrap_or(&fallback)
+                        == &snap.output
                     && snap.state == window_state_of(window.minimized, window.mode)
                     && snap.focused == (focused == Some(window.id))
                     && snap.workspace.index == window.workspace as i32
-                    && snap.output.as_str()
-                        == output_key(state, state.window_output_name(window.id))
                     && toplevel_metadata_matches(
                         state,
                         x11,
@@ -252,6 +200,8 @@ pub(super) const fn mirror_plan(full: bool, presenting: bool, structural: bool) 
 /// or the visible workspace moves; deriving it here would make the value depend on the observation
 /// point instead of the change.
 pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
+    let outputs = display_outputs(state);
+    let work_areas = display_work_areas(state, &outputs);
     let focused = state.focused;
     let x11 = x11_index(state);
     let windows = state
@@ -277,7 +227,9 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
                     index: window.workspace as i32,
                     revision: 1,
                 },
-                output: OutputId::new(output_key(state, state.window_output_name(window.id))),
+                output: output_for_name(&outputs, state.window_output_name(window.id))
+                    .cloned()
+                    .unwrap_or_else(WaylandDesktop::output_id),
                 state_generation: 1,
                 unresponsive: false,
                 skip_taskbar: false,
@@ -288,7 +240,9 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     Mirror {
         windows,
-        outputs: mirror_outputs(state),
+        outputs,
+        work_areas,
+        display_revision: 1,
         workspace_count: state.model.workspace_count(),
         active_workspace: state.model.current_workspace(),
         workspace_revision,
@@ -323,6 +277,14 @@ impl Service {
         // Compare the two workspace fields the revision tracks without cloning every window
         // snapshot, and patch the revision into the one built mirror instead of building twice.
         let mut next = build_mirror(state, self.workspace_revision.get());
+        {
+            let previous = self.mirror.borrow();
+            next.display_revision = if previous.outputs == next.outputs {
+                previous.display_revision
+            } else {
+                previous.display_revision.wrapping_add(1).max(1)
+            };
+        }
         let workspace_moved = {
             let previous = self.mirror.borrow();
             previous.workspace_count != next.workspace_count

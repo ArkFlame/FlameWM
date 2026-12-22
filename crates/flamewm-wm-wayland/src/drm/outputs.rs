@@ -1417,8 +1417,12 @@ pub(super) fn push_layout_row(
 /// its current origin. `on_motion` clamps the pointer to this union.
 pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let before = presentation_scale::scale_snapshot(state);
-    let handles: Vec<smithay::output::Output> =
-        d.surfaces.iter().map(|out| out.output.clone()).collect();
+    let handles: Vec<smithay::output::Output> = d
+        .surfaces
+        .iter()
+        .filter(|out| out.output.current_mode().is_some())
+        .map(|out| out.output.clone())
+        .collect();
     // One name per driven output: the removal filter compares every old output against them, and
     // `Output::name` builds a fresh `String` each call.
     let handle_names: Vec<String> = handles.iter().map(smithay::output::Output::name).collect();
@@ -1444,6 +1448,7 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let mut layout_outputs: Vec<String> = Vec::with_capacity(d.surfaces.len());
     let mut output_scales: Vec<(String, f64)> = Vec::with_capacity(d.surfaces.len());
     let mut pointer_layout: Vec<crate::model::Rect> = Vec::with_capacity(d.surfaces.len());
+    let mut output_scale_slots = Vec::with_capacity(d.surfaces.len());
     for out in &d.surfaces {
         let name = out.output.name();
         let scale = out.output.current_scale().fractional_scale();
@@ -1455,11 +1460,16 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
             let origin = out.output.current_location();
             crate::model::Rect::new(origin.x, origin.y, w, h)
         });
-        output_scales.push((name.clone(), scale));
+        if rect.is_some() {
+            output_scales.push((name.clone(), scale));
+            output_scale_slots.push(out.scale_slot);
+        }
         push_layout_row(&mut layout_outputs, &mut pointer_layout, name, rect);
     }
     state.layout_outputs = layout_outputs;
     state.output_scales = output_scales;
+    state.output_scale_slots = output_scale_slots;
+    state.drm_layout_initialized = true;
     state.pointer_layout = pointer_layout;
     state.bump_stamp_generation();
     // An output that went away takes its surface entries with it; they fall back to the primary.
@@ -1470,6 +1480,48 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     // enter/leave they get matches the output they now sit on.
     state.refresh_window_outputs();
     presentation_scale::notify_scale_change(state, &before);
+}
+
+/// True when a driven output's live scale differs from the scale its layout rows were built at. A
+/// shell scale change edits the outputs in place, which leaves those rows stale until they rebuild.
+pub(super) fn layout_scales_stale(d: &Drm, state: &State) -> bool {
+    d.surfaces.iter().any(|out| {
+        let name = out.output.name();
+        let live = out.output.current_scale().fractional_scale();
+        state
+            .output_scales
+            .iter()
+            .any(|(known, scale)| *known == name && (*scale - live).abs() > f64::EPSILON)
+    })
+}
+
+/// Re-places the driven outputs after a live scale change, then rebuilds the layout they feed.
+/// The primary stays at the origin and every other output follows it in a row at its new logical
+/// width, the same row [`build_output`] places each new connector into. Windows keep their output
+/// because the layout rows are rebuilt by the same path a mode change takes.
+pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
+    let primary = state.primary_name.clone();
+    let mut ordered = Vec::with_capacity(d.surfaces.len());
+    ordered.extend(d.surfaces.iter().filter(|out| out.output.name() == primary));
+    ordered.extend(d.surfaces.iter().filter(|out| out.output.name() != primary));
+    let mut next_x = 0;
+    for out in ordered {
+        let Some(mode) = out.output.current_mode() else {
+            continue;
+        };
+        let scale = out.output.current_scale().fractional_scale();
+        let (width, _) =
+            crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
+        let origin = (next_x, 0);
+        out.output
+            .change_current_state(None, None, None, Some(origin.into()));
+        next_x += width;
+    }
+    sync_pointer_layout(d, state);
+    state.resize_lock_surfaces();
+    state.mark_layer_layout_dirty();
+    state.reflow_if_work_area_changed();
+    state.request_full_redraw();
 }
 
 /// Scanout formats for the primary plane, in the order [`build_output`] tries them.

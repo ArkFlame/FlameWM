@@ -2779,6 +2779,11 @@ impl Drm {
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
         outputs::commit_power(self, state);
+        // A live shell scale change edits the outputs in place; re-place them and rebuild the layout
+        // before this paint reads the pointer rows, output rects or the scale table.
+        if outputs::layout_scales_stale(self, state) {
+            outputs::reflow_after_scale_change(self, state);
+        }
         // Not an early return when every output is asleep: the paint still has to run `flush_pending_configure`
         // (client configures are not held by a dark output), consumes `take_scene_dirty` and `take_redraw`, applies
         // pending motion and answers owed dumps. Skipping the scene build here would lose those flags, so the

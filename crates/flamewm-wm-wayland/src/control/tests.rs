@@ -475,6 +475,27 @@ fn mirror_occupancy_counts_windows_per_workspace() {
     assert_eq!(mirror.workspace_occupancy(), vec![0, 2, 0]);
 }
 
+/// Test fixture: a live output with the fields the display snapshot reads.
+fn output_snapshot(
+    id: &OutputId,
+    connector: &str,
+    primary: bool,
+    geometry: Rect,
+) -> OutputSnapshot {
+    OutputSnapshot {
+        id: id.clone(),
+        connector: connector.to_owned(),
+        edid_identity: String::new(),
+        connected: true,
+        primary,
+        geometry,
+        current_mode: ModeId(1),
+        modes: Vec::new(),
+        shell_scale_percent: 100,
+        rotation: flamewm_api::display::Rotation::Normal,
+    }
+}
+
 /// A second monitor is listed beside the primary, and a window on it gets that monitor's work area
 /// rather than the primary's.
 #[test]
@@ -485,7 +506,7 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
     use flamewm_api::window::WindowState;
 
     let primary = OutputId::new("wayland-0");
-    let side = OutputId::new("VGA-1");
+    let side = OutputId::new("wayland-2");
     let window = WindowSnapshot {
         reference: WindowRef::new(7, 1),
         title: String::new(),
@@ -506,18 +527,12 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
         mirror: Rc::new(RefCell::new(Mirror {
             windows: vec![window],
             outputs: vec![
-                MirrorOutput {
-                    id: primary.clone(),
-                    primary: true,
-                    geometry: Rect::new(0, 0, 1600, 900),
-                    work_area: Rect::new(0, 0, 1600, 870),
-                },
-                MirrorOutput {
-                    id: side.clone(),
-                    primary: false,
-                    geometry: Rect::new(1600, 0, 1360, 768),
-                    work_area: Rect::new(1600, 0, 1360, 740),
-                },
+                output_snapshot(&primary, "eDP-1", true, Rect::new(0, 0, 1600, 900)),
+                output_snapshot(&side, "VGA-1", false, Rect::new(1600, 0, 1360, 768)),
+            ],
+            work_areas: vec![
+                (primary.clone(), Rect::new(0, 0, 1600, 870)),
+                (side.clone(), Rect::new(1600, 0, 1360, 740)),
             ],
             ..Mirror::default()
         })),
@@ -529,6 +544,7 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
     assert_eq!(display.outputs.len(), 2, "both live outputs are reported");
     assert!(display.outputs[0].primary && !display.outputs[1].primary);
     assert_eq!(display.outputs[1].connector, "VGA-1");
+    assert_eq!(display.outputs[1].id, side);
     assert_eq!(display.outputs[1].geometry, Rect::new(1600, 0, 1360, 768));
     assert_eq!(
         desktop

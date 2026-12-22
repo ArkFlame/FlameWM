@@ -693,6 +693,10 @@ pub struct State {
     /// Handles of the DRM outputs, kept in step with `layout_outputs`. Layer surfaces map on, and
     /// enter/leave is sent for, the handle of the output they sit on; empty means the primary alone.
     pub output_handles: Vec<Output>,
+    /// DRM scale slots, indexed alongside `output_handles` and `layout_outputs`.
+    pub output_scale_slots: Vec<usize>,
+    /// Distinguishes a DRM session with no connected outputs from a nested session.
+    pub drm_layout_initialized: bool,
     /// Output each surface sits on (toplevels, popups, layer surfaces); absent means the primary output.
     pub surface_outputs:
         crate::output_layout::SurfaceOutputs<smithay::reexports::wayland_server::backend::ObjectId>,
@@ -1015,6 +1019,8 @@ impl State {
             pointer_layout: Vec::new(),
             layout_outputs: Vec::new(),
             output_handles: Vec::new(),
+            output_scale_slots: Vec::new(),
+            drm_layout_initialized: false,
             surface_outputs: Default::default(),
             output_scales: Vec::new(),
             debug_outputs: Default::default(),

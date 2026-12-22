@@ -258,6 +258,8 @@ impl Service {
             published_windows_generation: std::cell::Cell::new(None),
             published_workspaces_generation: std::cell::Cell::new(None),
             published_panels_key: std::cell::Cell::new(None),
+            display_engine_revision: std::cell::Cell::new(None),
+            published_display_revision: std::cell::Cell::new(None),
             clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
             settings_sync_key: std::cell::Cell::new(None),
@@ -271,8 +273,7 @@ impl Service {
     /// settings revision alone, so the settings file's mtime is the change signal. The stat is
     /// bounded to one per 250 ms, so a saved scale still lands within that window while pointer
     /// motion (many dispatches per second) no longer pays one stat per turn. Called from
-    /// `after_dispatch`, so the next loop turn (any input event or bus wake) applies it. Only the
-    /// nested output is driven here (the DRM path sets scale at build time).
+    /// `after_dispatch`, so the next loop turn (any input event or bus wake) applies it.
     pub(super) fn sync_output_scale(&self, state: &mut State) {
         // Bound the settings stat: `after_dispatch` runs on every loop turn, and pointer motion is
         // many turns per second. A saved scale still applies within this window, while an idle or
@@ -292,6 +293,9 @@ impl Service {
             .and_then(|meta| meta.modified())
             .ok();
         let last = self.scale_stamp.get();
+        if stamp != last {
+            Self::apply_secondary_scales(state, &path);
+        }
         let applied = (state.output_scale() * 100.0).round() as u16;
         let Some(percent) = output_scale_to_apply(stamp, last, applied, || {
             shell_scales_at(&path).get(super::OUTPUT_NAME).copied()
@@ -319,6 +323,40 @@ impl Service {
         eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
         crate::presentation_scale::notify_scale_change(state, &before);
         state.request_redraw();
+    }
+
+    /// Applies saved scales to the secondary outputs. Each one is keyed by its scale slot, the key
+    /// the platform writes it under, so a saved change lands on the output it was made for. The
+    /// primary is handled by `sync_output_scale`. A changed scale reflows the DRM layout on the next
+    /// paint (`drm::outputs::layout_scales_stale`).
+    fn apply_secondary_scales(state: &mut State, path: &std::path::Path) {
+        let scales = shell_scales_at(path);
+        let before = crate::presentation_scale::scale_snapshot(state);
+        let mut changed = false;
+        for (handle, slot) in state.output_handles.iter().zip(&state.output_scale_slots) {
+            if handle.name() == state.primary_name {
+                continue;
+            }
+            let Some(saved) = scales.get(&format!("wayland-{slot}")) else {
+                continue;
+            };
+            let percent = (*saved).clamp(100, 200);
+            let applied = (handle.current_scale().fractional_scale() * 100.0).round() as u16;
+            if percent != applied {
+                handle.change_current_state(
+                    None,
+                    None,
+                    Some(crate::presentation_scale::output_scale(percent)),
+                    None,
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            state.bump_stamp_generation();
+            crate::presentation_scale::notify_scale_change(state, &before);
+            state.request_redraw();
+        }
     }
 
     pub(super) fn now_ms(&self) -> u64 {

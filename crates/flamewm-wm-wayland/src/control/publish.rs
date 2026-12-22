@@ -114,7 +114,7 @@ impl Service {
         // to refresh the window cache and emit on its own, so one turn could do that work three
         // times. A moved window or workspace list needs the refresh; anything else only needs the
         // cheap key check (a Panels.SetEdge/SetSize/Pin moves that snapshot alone).
-        let mut panels_moved = false;
+        let mut panels_moved = self.publish_displays();
         if self.published_windows_generation.get() != Some(generation)
             && let Some(sent) = self.publish_windows()
         {
@@ -129,6 +129,49 @@ impl Service {
         } else {
             self.publish_panels_if_moved();
         }
+    }
+
+    /// Refresh the platform topology when the compositor changes it, then announce the
+    /// authoritative platform snapshot and reconcile panels before publishing them.
+    fn publish_displays(&self) -> bool {
+        let engine_revision = self.mirror.borrow().display_revision;
+        let mut host = self.host.borrow_mut();
+        if self.display_engine_revision.get() != Some(engine_revision) {
+            if let Err(error) = host.display_snapshot() {
+                eprintln!("flamewm-wayland: display refresh failed: {error}");
+                self.publish_pending.set(true);
+                return false;
+            }
+            self.display_engine_revision.set(Some(engine_revision));
+        }
+        let revision = host.displays_revision();
+        if self.published_display_revision.get() == Some(revision) {
+            return false;
+        }
+        let Some(snapshot) = host.cached_display_snapshot() else {
+            self.publish_pending.set(true);
+            return false;
+        };
+        let panels_moved = match host.resync_panels_for_displays(&snapshot) {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!("flamewm-wayland: display panel resync failed: {error}");
+                self.publish_pending.set(true);
+                return false;
+            }
+        };
+        drop(host);
+        match self
+            .server
+            .emit_signal_owned(ControlSignal::DisplaysSnapshotChanged { snapshot })
+        {
+            Ok(()) => self.published_display_revision.set(Some(revision)),
+            Err(error) => {
+                eprintln!("flamewm-wayland: display signal failed: {error}");
+                self.publish_pending.set(true);
+            }
+        }
+        panels_moved
     }
 
     /// Re-emits `ResourceStatus` when the runner stored a new verdict. `after_dispatch` runs on every
