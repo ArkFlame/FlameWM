@@ -97,8 +97,7 @@ where
         armed: true,
     };
     let spool = spool_path_for(&partial);
-    let (totals, _spool_guard) =
-        count_and_spool(inputs, &spool, &[out, &partial, &spool], cancel)?;
+    let (totals, _spool_guard) = count_and_spool(inputs, &spool, &[out, &partial, &spool], cancel)?;
     let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let mut summary = Summary {
         skipped: totals.skipped,
