@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::capabilities::Capabilities;
@@ -20,6 +21,17 @@ use flamewm_api::{
 };
 
 use crate::panel::TaskbarFrame;
+
+/// Session log that receives the settings notice. When no state directory is usable it falls back
+/// to the per-user `/tmp` log that every other binary uses; a fixed `/tmp` name would be shared by
+/// all accounts on the machine.
+fn settings_notice_log(uid: u32, xdg_state_home: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
+    flamewm_session_core::diagnostics::session_log_path(
+        xdg_state_home,
+        home,
+        &flamewm_session_core::diagnostics::fallback_log_path(uid),
+    )
+}
 
 /// The desktop selection rubber band a compositor draws for the desktop: logical rect in the
 /// desktop window's own coordinates. The band is a ring only (same as the snap preview); it has
@@ -116,14 +128,13 @@ impl<E: EnginePorts> PlatformHost<E> {
         // server, not a client this crate can call), so the failure-record API is the sink.
         if let Some(notice) = loaded.notice {
             use flamewm_session_core::diagnostics::{
-                BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
+                BlastRadius, FailureCode, FailureRecord, append_record,
             };
-            let fallback = std::path::PathBuf::from("/tmp/flamewm-session.log");
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-            let log = session_log_path(
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let log = settings_notice_log(
+                rustix::process::getuid().as_raw(),
                 std::env::var_os("XDG_STATE_HOME").as_deref(),
                 home.as_deref(),
-                &fallback,
             );
             let record = FailureRecord::new(
                 "settings",

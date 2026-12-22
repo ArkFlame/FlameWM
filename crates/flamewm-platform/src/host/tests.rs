@@ -757,3 +757,24 @@ fn start_falls_back_to_defaults_for_malformed_settings_value() {
     started.expect("malformed settings must not abort host start");
     assert_eq!(cached_scale(&host), Some(100));
 }
+
+#[test]
+fn settings_notice_falls_back_to_the_per_user_log() {
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    let no_home: Option<&Path> = None;
+    assert_eq!(
+        super::settings_notice_log(1234, None, no_home),
+        PathBuf::from("/tmp/flamewm-session-1234.log")
+    );
+    assert_eq!(
+        super::settings_notice_log(1234, Some(OsStr::new("")), no_home),
+        PathBuf::from("/tmp/flamewm-session-1234.log")
+    );
+    let home = Path::new("/home/alice");
+    assert_eq!(
+        super::settings_notice_log(1234, None, Some(home)),
+        PathBuf::from("/home/alice/.local/state/flamewm/session.log")
+    );
+}
