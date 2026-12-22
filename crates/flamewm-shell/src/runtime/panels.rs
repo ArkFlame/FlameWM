@@ -652,7 +652,7 @@ impl ShellSurfaces {
 
     /// Resolve a surface-local pointer position (`ActionEvent` x/y from the
     /// panel surface) to root coordinates via the retained panel device
-    /// rect. Falls back to the snapshot geometry only when no retained
+    /// rect. Falls back to the native panel window origin only when no retained
     /// layout exists (pre-map).
     #[must_use]
     pub fn root_pointer(&self, runtime: &SurfaceRuntime, x: f32, y: f32) -> flamewm_api::Point {

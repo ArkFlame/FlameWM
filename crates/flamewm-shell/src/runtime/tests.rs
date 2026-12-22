@@ -1296,7 +1296,6 @@ fn task_context_menu_uses_clicked_output_and_device_coordinates() {
         (&contexts[0], 1.0, 1300, 22),
         (&contexts[1], 1.5, 80, 33),
         (&contexts[1], 1.5, 1540, 33),
-        (&contexts[1], 1.5, 80, 33),
     ] {
         let window = placement.panel.window;
         let pointer = panels::root_pointer_from_panel(
