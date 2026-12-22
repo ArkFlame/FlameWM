@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use flamewm_integrations_linux::bluetooth_agent::{Decision, PromptKind};
-use flamewm_shell::bluetooth_dialog::{PairingState, Shown, button_activation};
+use flamewm_shell::bluetooth_dialog::{button_activation, PairingState, Shown};
 use flamewm_shell::projection;
 use flamewm_ui_x11::{SurfaceRuntime, UiBackendError};
 
