@@ -6,6 +6,8 @@ pub(super) type ControlSlot = Rc<RefCell<Option<Rc<ControlServer>>>>;
 
 pub(super) const BUS_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const BUS_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// A connect attempt that holds the reactor this long points at a hung bus, not a refused one.
+pub(super) const SLOW_CONNECT_ATTEMPT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Capped exponential backoff for reconnecting an optional session-bus link.
 pub(super) struct BusRetry {
@@ -36,6 +38,16 @@ impl BusRetry {
     pub(super) fn failed(&mut self, now: Instant) {
         self.next_at = now + self.delay;
         self.delay = (self.delay * 2).min(BUS_RETRY_MAX);
+    }
+
+    /// [`Self::failed`] for an attempt that blocked the reactor for `elapsed`. A slow attempt means the
+    /// daemon is alive but unresponsive, and every retry stalls the WM again, so it waits the full cap
+    /// instead of doubling toward it.
+    pub(super) fn failed_after(&mut self, now: Instant, elapsed: std::time::Duration) {
+        if elapsed >= SLOW_CONNECT_ATTEMPT {
+            self.delay = BUS_RETRY_MAX;
+        }
+        self.failed(now);
     }
 }
 
@@ -82,7 +94,7 @@ pub(super) fn connect_control_session(
             Some(server)
         }
         Err(error) => {
-            retry.failed(now);
+            retry.failed_after(now, now.elapsed());
             eprintln!(
                 "flamewm: control D-Bus unavailable, windows and keys stay active, retrying: {error}"
             );

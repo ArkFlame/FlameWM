@@ -95,8 +95,9 @@ pub struct BusPump {
 }
 
 impl BusPump {
-    /// Connection establishment may block briefly, matching libdbus semantics. Steady-state I/O is
-    /// nonblocking and externally driven.
+    /// Connection establishment has no caller-side bound. libdbus waits for an unresponsive daemon with
+    /// its own default timeout (about 25 s), so a reconnect on the reactor thread can stall that long.
+    /// Steady-state I/O is nonblocking and externally driven.
     pub fn connect(kind: BusKind) -> FlameResult<Self> {
         let mut channel = Channel::get_private(kind.native()).map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
