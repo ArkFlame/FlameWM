@@ -126,6 +126,9 @@ pub struct App {
     pub safety: MemberSafety,
     /// Whether the unit is excluded from control.
     pub excluded: bool,
+    /// Whether the user listed the app in game-mode exclusions. Only this flag keeps its
+    /// fullscreen window out of the WM verdict; control exclusion (`excluded`) does not.
+    pub game_mode_excluded: bool,
     /// Whether fullscreen boost is disabled for this app.
     pub fullscreen_opt_out: bool,
     /// Complete window inventory for this app.
@@ -315,11 +318,11 @@ fn classify(snapshot: &WindowResourceSnapshot) -> ResourcePlan {
     if snapshot.seat_active != Fact::Yes || snapshot.locked != Fact::No {
         return plan;
     }
-    // An app listed in gameModeExclusions (`excluded`) is never game mode, so it cannot drive the verdict.
+    // An app listed in gameModeExclusions is never game mode, so it cannot drive the verdict.
     plan.fullscreen_active = snapshot
         .apps
         .iter()
-        .filter(|app| !app.excluded)
+        .filter(|app| !app.game_mode_excluded)
         .flat_map(|app| &app.windows)
         .any(|window| true_fullscreen(window, outputs));
     if !snapshot.enabled {
@@ -532,11 +535,23 @@ mod tests {
         }
     }
 
-    fn app(excluded: bool) -> App {
+    fn app(game_mode_excluded: bool) -> App {
         App {
             unit: None,
             safety: MemberSafety::Eligible,
-            excluded,
+            excluded: false,
+            game_mode_excluded,
+            fullscreen_opt_out: false,
+            windows: vec![fullscreen_window()],
+        }
+    }
+
+    fn protected_app() -> App {
+        App {
+            unit: None,
+            safety: MemberSafety::Untouchable,
+            excluded: true,
+            game_mode_excluded: false,
             fullscreen_opt_out: false,
             windows: vec![fullscreen_window()],
         }
@@ -564,5 +579,13 @@ mod tests {
         assert!(!classify(&snapshot(vec![app(true)])).fullscreen_active);
         // A non-excluded fullscreen app keeps the verdict set beside an excluded one.
         assert!(classify(&snapshot(vec![app(true), app(false)])).fullscreen_active);
+    }
+
+    #[test]
+    fn control_protected_fullscreen_app_still_drives_the_wm_verdict() {
+        // A protected id is vetoed from control but is not a user game-mode exclusion (#307).
+        let plan = classify(&snapshot(vec![protected_app()]));
+        assert!(plan.fullscreen_active);
+        assert!(plan.units.is_empty());
     }
 }

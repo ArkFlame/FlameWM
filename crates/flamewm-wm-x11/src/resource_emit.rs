@@ -8,7 +8,7 @@ use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, Rect, SessionId, UnitId, WindowResourceSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
-use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope};
+use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope, user_listed};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
@@ -161,6 +161,7 @@ impl ResourceEmitter {
                     unit: app.unit.as_ref(),
                     safety: classify_scope(app.unit.as_ref(), excluded),
                     excluded,
+                    game_mode_excluded: user_listed(&app.app_id, &self.exclusions),
                     fullscreen_opt_out: app.fullscreen_opt_out,
                     pid: app.pid,
                     windows: &app.windows,

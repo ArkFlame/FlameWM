@@ -59,6 +59,8 @@ pub struct AppView<'a> {
     pub safety: MemberSafety,
     /// Whether the unit is excluded from control.
     pub excluded: bool,
+    /// Whether the user listed the app in game-mode exclusions.
+    pub game_mode_excluded: bool,
     /// Whether fullscreen boost is disabled for this app.
     pub fullscreen_opt_out: bool,
     /// `XRes` PID entry for the app's client window, when cached.
@@ -122,6 +124,7 @@ struct AppKey {
     unit: Option<UnitId>,
     safety: MemberSafety,
     excluded: bool,
+    game_mode_excluded: bool,
     fullscreen_opt_out: bool,
     /// Raw `XRes` entry, so a PID or validation change re-emits even when the unit is unchanged.
     pid: Option<XresPid>,
@@ -220,6 +223,7 @@ fn app_key(view: &AppView<'_>, cache_bounded: bool) -> AppKey {
         unit: trusted_unit(view, cache_bounded),
         safety: view.safety,
         excluded: view.excluded,
+        game_mode_excluded: view.game_mode_excluded,
         fullscreen_opt_out: view.fullscreen_opt_out,
         pid: view.pid,
         windows: view.windows.iter().map(window_key).collect(),
@@ -287,6 +291,7 @@ impl Content {
                     unit: app.unit.clone(),
                     safety: app.safety,
                     excluded: app.excluded,
+                    game_mode_excluded: app.game_mode_excluded,
                     fullscreen_opt_out: app.fullscreen_opt_out,
                     windows: app
                         .windows
