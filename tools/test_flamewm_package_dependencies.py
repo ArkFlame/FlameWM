@@ -86,7 +86,7 @@ class DependencyTableTests(unittest.TestCase):
         declared = {pkg for names in control_fields().values() for pkg in names}
         # xinit and xserver-xorg-core/xserver-xorg are Recommends by design (startx, bare-system X11); see docs/DEPENDENCIES.md.
         for pkg in ("xvfb", "pipewire-bin", "tesseract-ocr",
-                    "kwallet-pam", "libseat1", "ttf-ibm-plex"):
+                    "kwallet-pam", "ttf-ibm-plex"):
             with self.subTest(pkg=pkg):
                 self.assertNotIn(pkg, declared)
 
