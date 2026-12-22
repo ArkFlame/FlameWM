@@ -103,9 +103,8 @@ pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> Flame
     let program = argv
         .first()
         .ok_or_else(|| FlameError::invalid("empty application argv"))?;
-    let mut command = Command::new(program);
+    let mut command = browser_launch_command(program, argv, None)?;
     configure_kde_theme(&mut command, program, None);
-    configure_browser_secret(&mut command, program, argv)?;
     command.args(&argv[1..]).args(&options.extra_args).args(
         options
             .uris
@@ -138,9 +137,8 @@ pub(super) fn launch_argv_for_app(
     let program = argv
         .first()
         .ok_or_else(|| FlameError::invalid("empty application argv"))?;
-    let mut command = Command::new(program);
+    let mut command = browser_launch_command(program, argv, Some(&app.id))?;
     configure_kde_theme(&mut command, program, Some(&app.id));
-    configure_browser_secret(&mut command, program, argv)?;
     command.args(&argv[1..]);
     // Same rule as `launch_command`: honor `Path=` when present; an invalid
     // directory surfaces as the spawn error rather than being silently ignored.
@@ -187,7 +185,7 @@ pub(super) fn is_dolphin_application(program: &str, app_id: Option<&DesktopAppId
 
 /// Preserve the command intent working directory while reporting desktop utility launches.
 pub fn launch_command(program: &str, args: &[String], cwd: Option<&Path>) -> FlameResult<()> {
-    let mut command = Command::new(program);
+    let mut command = browser_launch_command(program, args, None)?;
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);

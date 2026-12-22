@@ -54,8 +54,7 @@ use flamewm_session_core::diagnostics::{
 use flamewm_session_core::{
     ChildExit, Keyring, ProcessPlan, ProcessSupervisorPolicy, SessionRole, SupervisorDecision,
     build_launch_plan, default_paths_from_home, gnome_keyring_installed,
-    installed_kwallet_generations, parse_gnome_keyring_environment, resolve_kwallet_version,
-    select_keyring,
+    installed_kwallet_generations, parse_gnome_keyring_environment, select_keyring,
 };
 use rustix::process::{
     Pid, Signal, getppid, getuid, kill_process, set_parent_process_death_signal,

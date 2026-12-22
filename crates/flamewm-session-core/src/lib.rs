@@ -416,6 +416,77 @@ pub fn build_launch_plan_with_cursor_library_path(
     }
 }
 
+/// Desktop IDs whose Chromium-based browser launches may need the Plasma
+/// wallet context. Keep catalog launches and session overlays in agreement.
+pub const CHROMIUM_DESKTOP_IDS: &[&str] = &[
+    "brave-browser.desktop",
+    "brave-browser-stable.desktop",
+    "com.brave.Browser.desktop",
+    "chromium.desktop",
+    "chromium-browser.desktop",
+    "org.chromium.Chromium.desktop",
+    "google-chrome.desktop",
+    "google-chrome-stable.desktop",
+    "com.google.Chrome.desktop",
+    "vivaldi-stable.desktop",
+    "microsoft-edge.desktop",
+    "opera.desktop",
+];
+
+/// Resolve a browser backend only from explicit selection or a KDE session
+/// identity. Installed daemons alone do not establish a profile's key.
+#[must_use]
+pub fn resolve_browser_kwallet_version(
+    environment: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    match environment
+        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
+        .map(String::as_str)
+    {
+        Some("kwallet5") => return Some("5"),
+        Some("kwallet6") => return Some("6"),
+        Some(_) => return None,
+        None => {}
+    }
+    if environment
+        .get("XDG_CURRENT_DESKTOP")
+        .is_some_and(|desktop| desktop.split(':').any(|part| part == "KDE"))
+    {
+        return match environment.get("KDE_SESSION_VERSION").map(String::as_str) {
+            Some("5") => Some("5"),
+            Some("6") => Some("6"),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[cfg(test)]
+mod browser_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn browser_wallet_requires_explicit_or_kde_session_provenance() {
+        let mut env = BTreeMap::from([
+            ("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned()),
+            ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
+        ]);
+        assert_eq!(resolve_browser_kwallet_version(&env), None);
+        env.insert("XDG_CURRENT_DESKTOP".to_owned(), "KDE".to_owned());
+        assert_eq!(resolve_browser_kwallet_version(&env), Some("6"));
+        env.insert(
+            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
+            "kwallet5".to_owned(),
+        );
+        assert_eq!(resolve_browser_kwallet_version(&env), Some("5"));
+        env.insert(
+            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
+            "gnome-libsecret".to_owned(),
+        );
+        assert_eq!(resolve_browser_kwallet_version(&env), None);
+    }
+}
+
 /// Select a KDE-generation hint without inspecting browser profiles or wallet secrets.
 /// Explicit provenance wins. If both daemon generations exist, availability
 /// alone is ambiguous and cannot determine the browser's previous backend.
