@@ -854,8 +854,9 @@ mod tests {
         };
         use flamewm_api::window::{WindowSnapshot, WindowState};
         use flamewm_api::{DesktopAppId, OutputId, Rect, TaskEntryId, WindowRef, WorkspaceRef};
-        let _guard = icon_test_lock().lock();
+        // Lock order: taskbar_scale::test_lock before icon_test_lock (see icon_test_lock docs).
         let _scale = crate::taskbar_scale::test_lock();
+        let _guard = icon_test_lock().lock();
         let window = |id: u64, unresponsive: bool| WindowSnapshot {
             reference: WindowRef::new(id, 1),
             title: String::new(),
@@ -1160,8 +1161,9 @@ mod tests {
 
     #[test]
     fn task_projection_reuses_rows_for_reorder_and_skips_unchanged_content() {
-        let _guard = icon_test_lock().lock();
+        // Lock order: taskbar_scale::test_lock before icon_test_lock (see icon_test_lock docs).
         let _scale = crate::taskbar_scale::test_lock();
+        let _guard = icon_test_lock().lock();
         let mut snapshot = ShellSnapshot::default();
         snapshot.panels.tasks = ["editor", "browser", "terminal"]
             .into_iter()

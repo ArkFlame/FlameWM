@@ -340,6 +340,9 @@ pub fn test_record_binding(target: IconTarget, name: &str, w: u32, h: u32, gener
     record_binding(target, name, w, h, generation, None);
 }
 
+/// Serialises tests that touch the process-wide icon bindings and caches. Lock order: a test
+/// that also takes `taskbar_scale::test_lock` must take that one first; the reverse order is an
+/// AB/BA deadlock between two concurrently running tests.
 #[cfg(test)]
 pub(crate) fn icon_test_lock() -> &'static std::sync::Mutex<()> {
     static M: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
