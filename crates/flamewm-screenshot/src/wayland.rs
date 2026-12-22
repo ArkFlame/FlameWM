@@ -1024,8 +1024,15 @@ impl Dispatch<WlOutput, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let is_first = state.outputs.first().is_some_and(|first| first.id == proxy.id());
-        let Some(output) = state.outputs.iter_mut().find(|output| output.id == proxy.id()) else {
+        let is_first = state
+            .outputs
+            .first()
+            .is_some_and(|first| first.id == proxy.id());
+        let Some(output) = state
+            .outputs
+            .iter_mut()
+            .find(|output| output.id == proxy.id())
+        else {
             return;
         };
         match event {
