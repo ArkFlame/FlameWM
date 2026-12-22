@@ -260,13 +260,19 @@ fn parse_compound(input: &str) -> Result<ParsedCompound, String> {
             }
             ':' => {
                 class_like = class_like.saturating_add(1);
-                state = match value {
+                let next = match value {
                     "hover" => PseudoState::Hover,
                     "active" => PseudoState::Active,
                     "focus" | "focus-visible" => PseudoState::Focus,
                     "root" => PseudoState::Root,
                     _ => return Err(format!("unsupported pseudo-class ':{value}'")),
                 };
+                if state != PseudoState::Base && state != next {
+                    return Err(format!(
+                        "selector '{input}' mixes unsupported pseudo states"
+                    ));
+                }
+                state = next;
             }
             _ => return Err(format!("invalid selector '{input}'")),
         }

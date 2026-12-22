@@ -157,3 +157,19 @@ fn hostile_selector_growth_is_bounded() {
     }
     assert!(parse_stylesheet(&css).is_err());
 }
+
+#[test]
+fn stacked_pseudo_states_in_one_compound_are_rejected() {
+    for bad in [
+        "button:hover:active { width: 1px; }",
+        "button:focus:hover { width: 1px; }",
+        ":root:hover { width: 1px; }",
+    ] {
+        assert!(parse_stylesheet(bad).is_err(), "{bad} must be rejected");
+    }
+    // A repeated state (including the focus-visible alias) is still one state.
+    let rules = parse_stylesheet("button:focus:focus-visible { width: 1px; }").unwrap();
+    assert_eq!(rules[0].selector.state, PseudoState::Focus);
+    let rules = parse_stylesheet("button:hover:hover { width: 1px; }").unwrap();
+    assert_eq!(rules[0].selector.state, PseudoState::Hover);
+}
