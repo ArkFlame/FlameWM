@@ -512,18 +512,19 @@ pub fn configure(
         let brave = flamewm_session_core::is_brave_desktop_id(id);
         let destination = data_dir.join("applications").join(id);
         if let Err(error) = remove_owned_brave_override(&destination) {
-            eprintln!("flamewm-session: old Brave overlay {id} cleanup unavailable: {error}");
+            eprintln!("flamewm-session: {id} overlay kept; FlameWM overlay skipped: {error}");
             continue;
         }
-        if !(brave && opted_out)
-            && let Some(contents) = data_dirs
-                .iter()
-                .filter(|dir| *dir != &data_dir)
-                .map(|dir| dir.join("applications").join(id))
-                .find_map(|path| flamewm_api::safe_config::read_text(&path).ok())
+        if let Some(contents) = data_dirs
+            .iter()
+            .filter(|dir| *dir != &data_dir)
+            .map(|dir| dir.join("applications").join(id))
+            .find_map(|path| flamewm_api::safe_config::read_text(&path).ok())
             && contents.contains("[Desktop Entry]")
         {
-            let generated = browser_desktop_entry(&contents, brave.then_some(wallet));
+            // Opted-out Brave gets no unqualified guard; explicit wallet flags stay guarded.
+            let version = (brave && !opted_out).then_some(wallet);
+            let generated = browser_desktop_entry(&contents, version);
             if generated.contains("Exec=flamewm-browser-guard ")
                 && let Err(error) = atomic_owned_file(&destination, &generated)
             {
@@ -638,15 +639,22 @@ mod tests {
 
     #[test]
     fn non_brave_entries_only_guard_explicit_wallet_choices() {
-        let desktop = "[Desktop Entry]\nExec=chromium %U\n[Desktop Action private]\nExec=chromium --incognito\n";
+        let desktop = "[Desktop Entry]\n\
+            Exec=chromium %U\n\
+            [Desktop Action private]\n\
+            Exec=chromium --incognito\n";
         let generated = browser_desktop_entry(desktop, None);
         assert!(!generated.contains("flamewm-browser-guard"));
         assert!(generated.contains("Exec=chromium %U"));
         assert!(generated.contains("Exec=chromium --incognito"));
 
-        let desktop = "Exec=chromium --password-store=kwallet6 %U\nExec=chromium --password-store=basic %U\nExec=chromium %U\n";
+        let desktop = "Exec=chromium --password-store=kwallet6 %U\n\
+            Exec=chromium --password-store=basic %U\n\
+            Exec=chromium %U\n";
         let generated = browser_desktop_entry(desktop, None);
-        assert!(generated.contains("Exec=flamewm-browser-guard 6 --preserve-desktop -- chromium --password-store=kwallet6 %U"));
+        assert!(generated.contains(
+            "Exec=flamewm-browser-guard 6 --preserve-desktop -- chromium --password-store=kwallet6 %U"
+        ));
         assert!(generated.contains("Exec=chromium --password-store=basic %U"));
         assert!(generated.contains("Exec=chromium %U"));
     }
