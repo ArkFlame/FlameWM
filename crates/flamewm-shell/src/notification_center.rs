@@ -852,7 +852,10 @@ mod tests {
         assert!(projected.contains(&visible("nc-empty", false)));
         assert!(!projected.iter().any(|node| matches!(
             node,
-            Node::Text { id: "nc-group-1-count", .. }
+            Node::Text {
+                id: "nc-group-1-count",
+                ..
+            }
         )));
         assert!(projected.contains(&text("nc-group-1-mute", "Mute")));
         assert!(projected.contains(&text("nc-group-1-more", "+1 more")));
@@ -1078,13 +1081,25 @@ mod keyboard_tests {
                 Node::Meter { id, value } => document.visible(id, value.is_some()).unwrap(),
             }
         }
-        let mute = document.layout_box_by_id("nc-group-1-mute", VIEWPORT).unwrap();
-        let dismiss = document.layout_box_by_id("nc-item-1-1-dismiss", VIEWPORT).unwrap();
-        assert!(dismiss.0 >= mute.0 + mute.2, "mute {mute:?}, dismiss {dismiss:?}");
-        assert!((dismiss.1 - mute.1).abs() < 2.0, "mute {mute:?}, dismiss {dismiss:?}");
+        let mute = document
+            .layout_box_by_id("nc-group-1-mute", VIEWPORT)
+            .unwrap();
+        let dismiss = document
+            .layout_box_by_id("nc-item-1-1-dismiss", VIEWPORT)
+            .unwrap();
+        assert!(
+            dismiss.0 >= mute.0 + mute.2,
+            "mute {mute:?}, dismiss {dismiss:?}"
+        );
+        assert!(
+            (dismiss.1 - mute.1).abs() < 2.0,
+            "mute {mute:?}, dismiss {dismiss:?}"
+        );
         if let Some(path) = std::env::var_os("FLAMEWM_NOTIFICATION_SHOT") {
             let frame = flamewm_ui_x11::test_support::paint_popup_software(
-                document, VIEWPORT, [30, 33, 35, 255],
+                document,
+                VIEWPORT,
+                [30, 33, 35, 255],
             );
             std::fs::write(path, frame).unwrap();
         }
