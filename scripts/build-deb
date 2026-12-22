@@ -111,14 +111,29 @@ DEB="$DIST/flamewm_${VERSION}_${ARCH}.deb"
 LINUX_TAR="$DIST/flamewm-$VERSION-linux-$HOST_MACHINE.tar.gz"
 DEB_LANE_ARTIFACTS=("$DEB" "$DIST/flamewm-$VERSION-source.tar.gz" "$LINUX_TAR" "$DIST/flamewm-$VERSION" "$DIST/SHA256SUMS")
 
-on_error() {
+# Cleanup runs on every exit that does not reach the FLAMEWM-DEB-READY line. It is an EXIT
+# trap because fail() exits without raising ERR, so the payload gates would otherwise
+# leave an installable .deb behind. ERR only records the line for the diagnostic.
+DONE=0
+FAILED_LINE=0
+on_error() { FAILED_LINE="$1"; }
+on_exit() {
     local status=$?
-    printf 'FLAMEWM-DEB-ERROR: build/package/verification failed (exit %s, line %s).\n' "$status" "$1" >&2
-    printf 'FLAMEWM-DEB-ERROR: do not install an older .deb; correct the failure and rerun ./scripts/build-deb.\n' >&2
-    rm -rf "${DEB_LANE_ARTIFACTS[@]}"
+    if (( DONE == 0 )); then
+        if (( status != 0 )); then
+            if (( FAILED_LINE != 0 )); then
+                printf 'FLAMEWM-DEB-ERROR: build/package/verification failed (exit %s, near line %s).\n' "$status" "$FAILED_LINE" >&2
+            else
+                printf 'FLAMEWM-DEB-ERROR: build/package/verification failed (exit %s).\n' "$status" >&2
+            fi
+            printf 'FLAMEWM-DEB-ERROR: do not install an older .deb; correct the failure and rerun ./scripts/build-deb.\n' >&2
+        fi
+        rm -rf "${DEB_LANE_ARTIFACTS[@]}"
+    fi
     exit "$status"
 }
 trap 'on_error "$LINENO"' ERR
+trap on_exit EXIT
 
 rm -rf "${DEB_LANE_ARTIFACTS[@]}"
 mkdir -p "$DIST"
@@ -207,4 +222,5 @@ done
 
 printf '\nFLAMEWM-DEB-READY: %s\n' "$DEB"
 printf 'FLAMEWM-DEB-READY: Architecture=%s, checksums=verified, X11 session=present, terminal=present\n' "$ARCH"
+DONE=1
 printf 'To install: sudo apt install "%s"\n' "$DEB"

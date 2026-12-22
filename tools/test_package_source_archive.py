@@ -140,9 +140,21 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(before, sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*")))
 
     def test_check_mode_skips_executables_of_an_absent_optional_tree(self):
-        self.manifest.write_text(self.manifest.read_text() + ".vendor/reference/\n@exec .vendor/reference/run\n")
+        self.manifest.write_text(self.manifest.read_text() + "optional-tree/\n@exec optional-tree/run\n")
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_mode_rejects_vendor_reference_tree(self):
+        self.manifest.write_text(self.manifest.read_text() + ".vendor/reference/\n")
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".vendor/ is read-only reference, not release content", result.stderr)
+
+    def test_check_mode_rejects_vendor_executable_registration(self):
+        self.manifest.write_text(self.manifest.read_text() + "@exec .vendor/reference/run\n")
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".vendor/ is read-only reference, not release content", result.stderr)
 
     def test_check_mode_still_rejects_missing_executable_of_a_present_tree(self):
         self.manifest.write_text(self.manifest.read_text() + "@exec crates/missing.sh\n")
@@ -251,6 +263,14 @@ class TerminalPayloadPackageContractTests(unittest.TestCase):
         for required in ("./usr/bin/flamewm-terminal", "./usr/share/applications/flamewm-terminal.desktop"):
             self.assertIn(f"'{required}'", text, f"build-deb does not assert {required}")
         self.assertIn('fail "native Terminal payload missing from package: $required"', text)
+
+    def test_build_deb_cleans_artifacts_on_every_failed_exit(self):
+        # Static contract only: the payload gates exit through fail(), which does not raise ERR,
+        # so cleanup must be an EXIT trap disarmed after the READY line. Behaviour needs a real build.
+        text = self.BUILD_DEB.read_text(encoding="utf-8")
+        self.assertIn("trap on_exit EXIT", text)
+        self.assertLess(text.index("DONE=1"), text.index("To install: sudo apt install"))
+        self.assertLess(text.index("FLAMEWM-DEB-READY: Architecture="), text.index("DONE=1"))
 
 
 if __name__ == "__main__":

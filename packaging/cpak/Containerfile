@@ -1,9 +1,11 @@
 FROM docker.io/library/archlinux:base-devel AS build
 RUN pacman -Syu --noconfirm --needed \
       rust git pkgconf python \
-      dbus fontconfig libglvnd libinput libpulse libx11 libxcomposite libxcursor \
-      libxext libxft libxi libxkbcommon libxrender mesa pam systemd-libs xorg-xwayland \
+      dbus fontconfig libdrm libglvnd libinput libpulse libx11 libxcomposite libxcursor \
+      libxext libxft libxi libxkbcommon libxrender mesa pam seatd systemd-libs wayland xorg-xwayland \
     && pacman -Scc --noconfirm
+# seatd provides libseat.pc for libseat-sys; wayland provides wayland-server.pc for the
+# DRM build (the same pkg-config set scripts/build-deb preflights).
 WORKDIR /src
 COPY . .
 ENV CARGO_TARGET_DIR=/src/.target \
@@ -14,10 +16,20 @@ RUN ./scripts/package --stage /payload \
 
 FROM docker.io/library/archlinux:base
 RUN pacman -Syu --noconfirm --needed \
-      bash coreutils dbus fontconfig ttf-dejavu libglvnd libpulse libx11 libxcomposite \
-      libxcursor libxext libxft libxi libxkbcommon libxrender python \
+      bash coreutils dbus fontconfig ttf-dejavu libdrm libglvnd libinput libpulse libx11 libxcomposite \
+      libxcursor libxext libxft libxi libxkbcommon libxrender mesa python seatd systemd-libs \
     && pacman -Scc --noconfirm
 COPY --from=build /payload/ /
+# Missing-library gate on the shipped binaries, mirroring the ldd check in .github/workflows/arch.yml.
+RUN set -eu; \
+    for binary in /usr/bin/flamefetch /usr/bin/flamewm-terminal; do \
+      test -x "$binary"; \
+      if ldd "$binary" | grep -q 'not found'; then \
+        ldd "$binary" >&2; \
+        echo "FLAMEWM-CPAK-ERROR: unresolved shared libraries in $binary" >&2; \
+        exit 1; \
+      fi; \
+    done
 LABEL org.opencontainers.image.title="FlameWM Terminal" \
       org.opencontainers.image.source="https://github.com/ArkFlame/FlameWM" \
       org.opencontainers.image.licenses="LGPL-2.0-only AND MIT AND LGPL-3.0-or-later AND GPL-3.0-only"

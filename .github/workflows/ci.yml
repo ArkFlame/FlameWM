@@ -26,8 +26,11 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
+          # --all-features enables flamewm-wm-wayland/drm, whose libseat-sys build script needs libseat.pc.
+          # Keep this list in step with scripts/install-deps-ubuntu.sh and packaging/debian/builder.Dockerfile.
           sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libpulse-dev \
-            libx11-dev libxi-dev libxft-dev libxkbcommon-dev libinput-dev libgbm-dev libdrm-dev libudev-dev libwayland-dev
+            libx11-dev libxi-dev libxft-dev libxkbcommon-dev libinput-dev libseat-dev libsystemd-dev \
+            libgbm-dev libdrm-dev libudev-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: nightly
