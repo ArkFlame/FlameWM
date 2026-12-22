@@ -121,6 +121,8 @@ fn network_secret_edits_and_errors_request_reprojection() {
 /// fixed-height flex row. The text column must be able to shrink below its
 /// longest word, and names must ellipsize on one line; otherwise a long SSID or
 /// device name pushes Connect/Forget out of the popup and wraps into the row below.
+/// The renderer only shrinks flex items whose main-axis overflow is not `visible`,
+/// so `min-width:0` alone is not enough: the text column also needs `overflow:hidden`.
 #[test]
 fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
     for (sheet, html) in [
@@ -132,7 +134,7 @@ fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
     ] {
         let text_rule = css_rule(html, ".network-text");
         assert!(
-            text_rule.contains("min-width:0"),
+            text_rule.contains("min-width:0") && text_rule.contains("overflow:hidden"),
             "{sheet}: row text column must be shrinkable: {text_rule}"
         );
         for selector in [".network-name", ".network-status"] {
