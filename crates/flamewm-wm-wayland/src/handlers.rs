@@ -2200,8 +2200,8 @@ impl State {
 
     /// Constraint target for `surface`'s popup, in the coordinate space the returned geometry uses:
     /// the parent surface's window geometry, in parent local units. `None` when the parent is neither
-    /// a mapped managed window nor a mapped layer surface, in which case the unconstrained rectangle
-    /// is the only safe answer.
+    /// a mapped managed window, a mapped layer surface, nor a popup on one of those, in which case the
+    /// unconstrained rectangle is the only safe answer.
     fn popup_target(
         &self,
         surface: &PopupSurface,
@@ -2210,9 +2210,29 @@ impl State {
         if let Some(target) = self.layer_popup_target(&parent) {
             return Some(target);
         }
-        let (id, origin) = self.surface_origin_and_window(&parent)?;
+        let Some((id, origin)) = self.surface_origin_and_window(&parent) else {
+            return self.nested_layer_popup_target(surface, &parent);
+        };
         let stretch = self.window_stretch(id).unwrap_or((1.0, 1.0));
         Some(popup_target_bounds(self.work_area_of(id), origin, stretch))
+    }
+
+    /// Constraint target for a submenu: a popup whose parent is itself a popup hanging from a
+    /// layer-shell surface. The layer target is stated in the root layer surface's coordinates, so it
+    /// is shifted into the parent popup's window-geometry space, where the submenu's geometry is
+    /// stated. `None` when the popup tree has no layer-shell root.
+    fn nested_layer_popup_target(
+        &self,
+        surface: &PopupSurface,
+        parent: &WlSurface,
+    ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+        let root = find_popup_root_surface(&PopupKind::Xdg(surface.clone())).ok()?;
+        let layer = self.layer_popup_target(&root)?;
+        let (_, offset) = PopupManager::popups_for_surface(&root)
+            .find(|(popup, _)| popup.wl_surface() == parent)?;
+        let (gx, gy) = xdg_window_geometry_offset(parent);
+        let parent_origin = (offset.x.saturating_add(gx), offset.y.saturating_add(gy)).into();
+        Some(nested_popup_target_bounds(layer, parent_origin))
     }
 
     /// Constraint target for a popup whose parent is a layer-shell surface (panel, dock or tray menu):
@@ -2352,6 +2372,22 @@ fn layer_popup_target_bounds(
     smithay::utils::Rectangle::new(
         (at.x.saturating_neg(), at.y.saturating_neg()).into(),
         (output.0.max(0), output.1.max(0)).into(),
+    )
+}
+
+/// `layer`, a constraint target in the root layer surface's coordinates, re-expressed in the local
+/// space of a nested popup whose window-geometry origin is `parent_origin` in those same coordinates.
+fn nested_popup_target_bounds(
+    layer: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    parent_origin: smithay::utils::Point<i32, smithay::utils::Logical>,
+) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    smithay::utils::Rectangle::new(
+        (
+            layer.loc.x.saturating_sub(parent_origin.x),
+            layer.loc.y.saturating_sub(parent_origin.y),
+        )
+            .into(),
+        layer.size,
     )
 }
 
@@ -2744,7 +2780,9 @@ mod tests {
         );
     }
 
-    use super::{layer_popup_target_bounds, popup_geometry, popup_target_bounds};
+    use super::{
+        layer_popup_target_bounds, nested_popup_target_bounds, popup_geometry, popup_target_bounds,
+    };
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
         Anchor, ConstraintAdjustment, Gravity,
     };
@@ -2783,6 +2821,19 @@ mod tests {
         assert_eq!(
             target,
             Rectangle::new((0, -1040).into(), (1920, 1080).into())
+        );
+    }
+
+    #[test]
+    fn nested_popup_target_shifts_the_layer_output_into_the_parent_popup() {
+        // Output target (0, -1040) in the panel's space; a submenu whose parent popup has its
+        // window-geometry origin at (200, 300) in that space sees the output corner 200px left
+        // and 1340px above its own origin.
+        let layer = layer_popup_target_bounds((1920, 1080), (0, 1040).into());
+        let target = nested_popup_target_bounds(layer, (200, 300).into());
+        assert_eq!(
+            target,
+            Rectangle::new((-200, -1340).into(), (1920, 1080).into())
         );
     }
 
