@@ -95,6 +95,7 @@ impl ApplicationSettings {
     /// Higher-priority desktop files mask lower-priority files, including Hidden entries.
     pub fn startup_entries(&self) -> io::Result<Vec<StartupEntry>> {
         let mut entries = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         for root in &self.config_dirs {
             let dir = root.join("autostart");
             let files = match fs::read_dir(dir) {
@@ -107,11 +108,16 @@ impl ApplicationSettings {
                 let Some(id) = file.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if !valid_desktop_id(&id) || entries.contains_key(&id) {
+                if !valid_desktop_id(&id) || seen.contains(&id) {
                     continue;
                 }
-                // One dangling symlink, directory named *.desktop or non-UTF-8 file must not
-                // hide every other autostart entry.
+                // Same gate as the session launcher: a dangling link or a directory named *.desktop
+                // does not mask a lower-priority entry. Any regular file does, even an unreadable
+                // one, because the launcher never falls back to the lower file either.
+                if !file.path().metadata().is_ok_and(|meta| meta.is_file()) {
+                    continue;
+                }
+                seen.insert(id.clone());
                 let Ok(text) = read_capped(&file.path()) else {
                     continue;
                 };
@@ -1394,6 +1400,51 @@ mod tests {
             .map(|entry| entry.id)
             .collect();
         assert_eq!(ids, vec!["good.desktop".to_owned()]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_user_entry_masks_the_system_entry_like_the_session_launcher() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-autostart-mask-{}-{unique}",
+            std::process::id()
+        ));
+        let user = root.join("user");
+        let system = root.join("system");
+        fs::create_dir_all(user.join("autostart")).unwrap();
+        fs::create_dir_all(system.join("autostart")).unwrap();
+        fs::write(user.join("autostart/shared.desktop"), [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(
+            system.join("autostart/shared.desktop"),
+            "[Desktop Entry]\nExec=shared\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            user.join("autostart/missing-target"),
+            user.join("autostart/gone.desktop"),
+        )
+        .unwrap();
+        fs::write(
+            system.join("autostart/gone.desktop"),
+            "[Desktop Entry]\nExec=gone\n",
+        )
+        .unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![user, system],
+            data_dirs: Vec::new(),
+            desktops: Vec::new(),
+        };
+        let ids: Vec<String> = settings
+            .startup_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, vec!["gone.desktop".to_owned()]);
         fs::remove_dir_all(&root).unwrap();
     }
 
