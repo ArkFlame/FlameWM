@@ -168,6 +168,10 @@ struct WatcherState {
     dirty: BTreeMap<ItemKey, Refresh>,
     /// Items whose `GetNameOwner` was refused by a full pending table. Retried on each drain, bounded by the registry.
     owner_retry: BTreeSet<ItemKey>,
+    /// Items whose last property read failed or was unreadable. Such an item never received a
+    /// full snapshot, so a partial refresh (a `NewStatus` that only covers `Status`) cannot fill
+    /// it in: the next signal for it is refreshed in full instead.
+    needs_full: BTreeSet<ItemKey>,
     /// Single byte-bounded owner of decoded ARGB. Item snapshots keep only keys.
     icons: IconCache,
 }
@@ -405,6 +409,7 @@ impl WatcherState {
                 // Lazy walk: entries outside `refresh` are stepped over undecoded, so a title or
                 // tooltip refresh never materialises the item's IconPixmap bytes.
                 if let Some(mut props) = props_from_reply(message, refresh) {
+                    self.needs_full.remove(&key);
                     let theme_root = match props.remove("IconThemePath") {
                         Some(PropValue::Str(root)) => root,
                         _ => String::new(),
@@ -447,6 +452,8 @@ impl WatcherState {
                     // pruning here drops the replaced icons while keeping every key any item
                     // still references.
                     self.prune_icons();
+                } else {
+                    self.needs_full.insert(key);
                 }
             }
             Some(Pending::Owner(key)) => {
@@ -485,7 +492,11 @@ impl WatcherState {
             }
             Some(Pending::AboutToShow(key, menu_path)) => self.fetch_layout(pump, key, &menu_path),
             Some(Pending::Owner(key)) => self.forget_item(pump, &key),
-            Some(Pending::Props(..)) | None => {}
+            // The last good props stay, but the item is refreshed in full on its next signal.
+            Some(Pending::Props(key, _)) => {
+                self.needs_full.insert(key);
+            }
+            None => {}
         }
     }
 
@@ -524,6 +535,7 @@ impl WatcherState {
         self.iconless_reported
             .retain(|key| registry.get(key).is_some());
         self.owner_retry.retain(|key| registry.get(key).is_some());
+        self.needs_full.retain(|key| registry.get(key).is_some());
         self.prune_icons();
     }
 
@@ -590,6 +602,11 @@ impl WatcherState {
 
     /// Queues a signal-driven refresh. Repeated signals for one item union their refreshes.
     fn mark_dirty(&mut self, key: ItemKey, refresh: Refresh) {
+        let refresh = if self.needs_full.contains(&key) {
+            Refresh::EVERYTHING
+        } else {
+            refresh
+        };
         self.dirty
             .entry(key)
             .and_modify(|held| *held = held.union(refresh))
@@ -1393,6 +1410,21 @@ mod prop_refresh_tests {
         let merged = Refresh::for_member("NewStatus").merge(&cached, fresh);
         assert_eq!(merged.status, crate::item::Status::NeedsAttention);
         assert_eq!(merged.title, "Keep");
+    }
+
+    #[test]
+    fn partial_signal_on_item_without_full_snapshot_refreshes_everything() {
+        let key = parse_registration("org.example.Tray-42-1", Some(":1.9")).unwrap();
+        let mut state = WatcherState::default();
+        state.mark_dirty(key.clone(), Refresh::for_member("NewStatus"));
+        assert_eq!(
+            state.dirty.get(&key),
+            Some(&Refresh::for_member("NewStatus"))
+        );
+        state.dirty.clear();
+        state.needs_full.insert(key.clone());
+        state.mark_dirty(key.clone(), Refresh::for_member("NewStatus"));
+        assert_eq!(state.dirty.get(&key), Some(&Refresh::EVERYTHING));
     }
 
     #[test]
