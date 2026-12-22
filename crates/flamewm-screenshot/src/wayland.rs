@@ -20,6 +20,10 @@ use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::{self, Format, WlShm};
 use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::{
+    self, ZxdgOutputManagerV1,
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
     self, ZwlrScreencopyFrameV1,
 };
@@ -124,13 +128,16 @@ fn xrgb_to_rgba(src: &[u8], width: u32, height: u32, y_invert: bool) -> Option<V
 /// What the compositor has reported about one bound `wl_output`, filled in by its events.
 struct OutputState {
     id: ObjectId,
-    /// Position in the logical layout, from `wl_output.geometry`.
+    /// Logical position: `wl_output.geometry`, then `zxdg_output_v1.logical_position` when sent.
     x: i32,
     y: i32,
     /// Physical size of the current mode, from `wl_output.mode`; `(0, 0)` until reported.
     mode: (u32, u32),
-    /// Integer scale from `wl_output.scale`; 1 until reported.
+    /// Integer scale from `wl_output.scale`; 1 until reported. A fractional scale rounds up here,
+    /// so it does not give the logical size: that comes from `logical`.
     scale: u32,
+    /// Logical size from `zxdg_output_v1.logical_size`; `None` without an xdg-output manager.
+    logical: Option<(u32, u32)>,
 }
 
 impl OutputState {
@@ -141,6 +148,7 @@ impl OutputState {
             y: 0,
             mode: (0, 0),
             scale: 1,
+            logical: None,
         }
     }
 }
@@ -283,7 +291,8 @@ impl Screencopy {
             return Ok(None);
         };
         let mut client = Client::connected();
-        let outputs = bind_outputs(&globals, &qh, &mut client);
+        let xdg = bind_optional::<ZxdgOutputManagerV1>(&globals, &qh, 1..=3)?;
+        let outputs = bind_outputs(&globals, &qh, &mut client, xdg.as_ref());
         if outputs.is_empty() {
             return Ok(None);
         }
@@ -320,13 +329,16 @@ impl Screencopy {
             .outputs
             .iter()
             .map(|state| {
-                let (w, h) = state.mode;
+                let (w, h) = state.logical.unwrap_or_else(|| {
+                    let (w, h) = state.mode;
+                    (w / state.scale, h / state.scale)
+                });
                 Output {
                     rect: Rect {
                         x: state.x,
                         y: state.y,
-                        w: w / state.scale,
-                        h: h / state.scale,
+                        w,
+                        h,
                     },
                     scale: state.scale,
                 }
@@ -601,11 +613,13 @@ pub fn probe_output(
 }
 
 /// Binds every advertised `wl_output`, in registry order. `GlobalList::bind` takes only the first
-/// one, which left every other monitor out of the capture.
+/// one, which left every other monitor out of the capture. With an xdg-output manager, each output
+/// also asks for its logical geometry, tagged with its index in `client.outputs`.
 fn bind_outputs(
     globals: &GlobalList,
     qh: &QueueHandle<Client>,
     client: &mut Client,
+    xdg: Option<&ZxdgOutputManagerV1>,
 ) -> Vec<WlOutput> {
     let advertised: Vec<(u32, u32)> = globals.contents().with_list(|list| {
         list.iter()
@@ -618,6 +632,10 @@ fn bind_outputs(
         .map(|(name, version)| {
             // Version 4 is the newest `wl_output` this crate generates bindings for.
             let output: WlOutput = globals.registry().bind(name, version.min(4), qh, ());
+            if let Some(xdg) = xdg {
+                // The proxy is not kept: its events still reach `Client` through the index.
+                let _ = xdg.get_xdg_output(&output, qh, client.outputs.len());
+            }
             client.outputs.push(OutputState::new(output.id()));
             output
         })
@@ -956,6 +974,47 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for Client {
     }
 }
 
+impl Dispatch<ZxdgOutputManagerV1, ()> for Client {
+    fn event(
+        _: &mut Self,
+        _: &ZxdgOutputManagerV1,
+        _: zxdg_output_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+/// The user data is the index of the output in `Client::outputs`.
+impl Dispatch<ZxdgOutputV1, usize> for Client {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(output) = state.outputs.get_mut(*index) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                output.x = x;
+                output.y = y;
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                output.logical = Some((
+                    u32::try_from(width).unwrap_or(0),
+                    u32::try_from(height).unwrap_or(0),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<WlOutput, ()> for Client {
     fn event(
         state: &mut Self,
@@ -976,11 +1035,11 @@ impl Dispatch<WlOutput, ()> for Client {
             }
             // Only the current mode counts; advertised non-current modes are ignored.
             wl_output::Event::Mode {
-                flags,
+                flags: WEnum::Value(flags),
                 width,
                 height,
                 refresh,
-            } if matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current)) => {
+            } if flags.contains(wl_output::Mode::Current) => {
                 output.mode = (
                     u32::try_from(width).unwrap_or(0),
                     u32::try_from(height).unwrap_or(0),

@@ -9,8 +9,9 @@ use crate::region::scale_rect;
 use std::cmp::Reverse;
 use std::time::Instant;
 
-/// One advertised output. `rect` is its logical position and size in root space; `scale` is the
-/// integer `wl_output` scale, so its frames are `rect.w * scale` by `rect.h * scale` pixels.
+/// One advertised output. `rect` is its logical position and size in root space. `scale` is the
+/// integer `wl_output` scale, which rounds a fractional scale up: it picks the canvas density only,
+/// and the real frame size always comes from the capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Output {
     pub rect: Rect,
@@ -204,6 +205,17 @@ mod tests {
         assert_eq!(root_to_px(scaled, window), rect(160, 20, 200, 100));
     }
 
+    /// A 1.5x output reports 2560x1440 pixels over a 1707x960 logical size: the window maps by the
+    /// logical size, not by the rounded-up integer scale.
+    #[test]
+    fn window_on_a_fractionally_scaled_output_maps_by_its_logical_size() {
+        let grid = Grid {
+            rect: rect(0, 0, 1707, 960),
+            px: (2560, 1440),
+        };
+        assert_eq!(root_to_px(grid, rect(1000, 0, 100, 50)), rect(1500, 0, 150, 75));
+    }
+
     #[test]
     fn overlap_picks_the_output_holding_most_of_the_rect_and_none_when_apart() {
         let outputs = [output(0, 0, 100, 100, 1), output(100, 0, 100, 100, 1)];
@@ -220,9 +232,10 @@ mod tests {
         assert_eq!(canvas.rect, rect(-1920, 0, 2880, 1080));
         assert_eq!(canvas.px, (5760, 2160));
         assert_eq!(root_to_px(canvas, outputs[0].rect), rect(0, 0, 3840, 2160));
-        assert_eq!(root_to_px(canvas, outputs[1].rect), rect(3840, 0, 1920, 2160));
+        // The 960x540 output at 2x is 1920x1080 pixels, at the canvas origin's offset.
+        assert_eq!(root_to_px(canvas, outputs[1].rect), rect(3840, 0, 1920, 1080));
         // Canvas pixels map back to root units covering the same area.
-        assert_eq!(px_to_root(canvas, rect(3840, 0, 1920, 2160)), rect(0, 0, 960, 1080));
+        assert_eq!(px_to_root(canvas, rect(3840, 0, 1920, 1080)), rect(0, 0, 960, 540));
     }
 
     #[test]

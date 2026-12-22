@@ -22,6 +22,8 @@ png = "=0.18.1"
 # Native Wayland full-output capture through zwlr-screencopy (see src/wayland.rs).
 wayland-client.workspace = true
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
+# Logical output geometry through xdg-output, which is what fractional scales need (see src/wayland.rs).
+wayland-protocols = { workspace = true, features = ["client", "unstable"] }
 
 [lints]
 workspace = true

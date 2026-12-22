@@ -684,21 +684,11 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     if let Some(duration) = o.record {
         drop(full_image);
-        // libx264 with yuv420p needs even sides; only the MP4 arm of encoder_args uses it. Trim one
-        // trailing row or column before the name and the frame source, so both agree on the size.
         // No --output means the default MP4 name, so an absent output counts as MP4.
         let mp4 = o
             .output
             .as_deref()
             .is_none_or(|p| p.extension().and_then(|s| s.to_str()) == Some("mp4"));
-        let rect = if mp4 {
-            region::even_sides(rect).ok_or("recording region is too small for MP4")?
-        } else {
-            rect
-        };
-        let path = o
-            .output
-            .map_or_else(|| default_output("mp4", &o.name_template, o.mode, rect), Ok)?;
         // One probe fixes the output geometry for the whole recording. Only an absent screencopy
         // protocol falls back to the X11 root; a refused or failed screencopy (for example a locked
         // session) aborts before any frame is written, because the root would expose hidden windows.
@@ -720,6 +710,17 @@ fn run(args: &[String]) -> Result<(), String> {
         let rect = probe
             .as_ref()
             .map_or(root, |probe| outputs::root_to_px(probe.grid, root));
+        // libx264 with yuv420p needs even sides; only the MP4 arm of encoder_args uses it. The trim
+        // runs after the mapping above: a mixed-scale desktop can map an even region onto an
+        // odd-sized output. It comes before the name and the frame source, so both agree on size.
+        let rect = if mp4 {
+            region::even_sides(rect).ok_or("recording region is too small for MP4")?
+        } else {
+            rect
+        };
+        let path = o
+            .output
+            .map_or_else(|| default_output("mp4", &o.name_template, o.mode, rect), Ok)?;
         let make_source = record::frames(rect, probe)?;
         let stats = record_video(
             rect,
