@@ -2142,10 +2142,10 @@ mod grab_detach_tests {
 
     #[test]
     fn threshold_motion_on_either_axis_detaches() {
-        assert!(grab_detach_due((100.0, 100.0), (109.0, 100.0)));
-        assert!(grab_detach_due((100.0, 100.0), (91.0, 100.0)));
-        assert!(grab_detach_due((100.0, 100.0), (100.0, 109.0)));
-        assert!(grab_detach_due((100.0, 100.0), (100.0, 91.0)));
+        assert!(grab_detach_due((100.0, 100.0), (104.0, 100.0)));
+        assert!(grab_detach_due((100.0, 100.0), (96.0, 100.0)));
+        assert!(grab_detach_due((100.0, 100.0), (100.0, 104.0)));
+        assert!(grab_detach_due((100.0, 100.0), (100.0, 96.0)));
     }
 }
 

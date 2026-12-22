@@ -364,7 +364,7 @@ fn title_second_click_beyond_slop_does_not_toggle() {
 #[test]
 fn title_second_click_that_drifted_past_the_drag_threshold_still_toggles() {
     let (s1, _) = title_click(&floating_state(), 150, 120, 1000);
-    // 5 px is inside both the double-click slop and the move-activation threshold.
+    // 5 px is past MOVE_ACTIVATION_THRESHOLD_PX but inside the double-click slop.
     let (s2, _) = title_click(&s1, 155, 121, 1200);
     assert_eq!(s2.placement.mode, PlacementMode::Maximized);
 }
