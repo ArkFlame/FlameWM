@@ -1397,7 +1397,11 @@ impl ExplorerApp {
                 if self.rubber.take().is_some() {
                     self.model.tab_mut().band_cancel();
                 }
-                self.model.close_tab();
+                if !self.model.close_tab() {
+                    // Ctrl+W on the last tab closes the window instead of leaving an empty tab.
+                    self.close_requested = true;
+                    return;
+                }
                 self.clear_search(); // search hits belong to the tab that ran it
                 self.scan();
             }

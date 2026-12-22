@@ -7,8 +7,9 @@ use flamewm_api::shortcuts::{
     ACTION_MOVE_WINDOW_RIGHT, ACTION_MOVE_WINDOW_UP, ACTION_SCREENSHOT_FULL,
     ACTION_SCREENSHOT_REGION, ACTION_SCREENSHOT_WINDOW, ACTION_SESSION_LOCK, ACTION_SHOW_DESKTOP,
     ACTION_SHOW_DESKTOP_CTRL_ALT, ACTION_TILE_DOWN, ACTION_TILE_LEFT, ACTION_TILE_RIGHT,
-    ACTION_TILE_UP, ACTION_TOGGLE_START_MENU, ACTION_WINDOW_CLOSE, ACTION_WINDOW_CYCLE_NEXT,
-    ACTION_WINDOW_CYCLE_PREV, ACTION_WINDOW_FLOAT, ACTION_WINDOW_FULLSCREEN,
+    ACTION_TILE_UP, ACTION_TOGGLE_START_MENU, ACTION_WINDOW_CLOSE,
+    ACTION_WINDOW_CLOSE_CTRL_Q, ACTION_WINDOW_CYCLE_NEXT, ACTION_WINDOW_CYCLE_PREV,
+    ACTION_WINDOW_FLOAT, ACTION_WINDOW_FULLSCREEN,
     ACTION_WINDOW_MAXIMIZE, ACTION_WINDOW_MINIMIZE, ACTION_WINDOW_RESIZE_GROW,
     ACTION_WINDOW_RESIZE_SHRINK, ACTION_WINDOW_SWITCH, ACTION_WINDOW_SWITCH_PREV,
     ACTION_WORKSPACE_ACTIVATE, ACTION_WORKSPACE_DOWN, ACTION_WORKSPACE_LEFT, ACTION_WORKSPACE_MOVE,
@@ -62,7 +63,7 @@ pub const ACTION_FOCUS_PREV_MONITOR: &str = "FocusPrevMonitor";
 pub const ACTION_MOVE_WINDOW_NEXT_MONITOR: &str = "MoveWindowNextMonitor";
 pub const ACTION_MOVE_WINDOW_PREV_MONITOR: &str = "MoveWindowPrevMonitor";
 
-pub const ACTIONS: [&str; 82] = [
+pub const ACTIONS: [&str; 83] = [
     ACTION_TOGGLE_START_MENU,
     ACTION_LAUNCHER,
     ACTION_CLIPBOARD_HISTORY,
@@ -111,6 +112,7 @@ pub const ACTIONS: [&str; 82] = [
     ACTION_FOCUS_NEXT_MONITOR,
     ACTION_FOCUS_PREV_MONITOR,
     ACTION_WINDOW_CLOSE,
+    ACTION_WINDOW_CLOSE_CTRL_Q,
     ACTION_WINDOW_MINIMIZE,
     ACTION_WINDOW_MAXIMIZE,
     ACTION_WINDOW_FULLSCREEN,
@@ -340,6 +342,10 @@ impl Default for ShortcutRegistry {
             (
                 ACTION_WINDOW_CLOSE.to_owned(),
                 KeyBinding::assigned("Super+Q"),
+            ),
+            (
+                ACTION_WINDOW_CLOSE_CTRL_Q.to_owned(),
+                KeyBinding::assigned("Ctrl+Q"),
             ),
             (
                 ACTION_WINDOW_FULLSCREEN.to_owned(),
@@ -734,7 +740,7 @@ mod tests {
 
     #[test]
     fn launcher_is_a_registered_action_with_super_space_default() {
-        assert_eq!(ACTIONS.len(), 82);
+        assert_eq!(ACTIONS.len(), 83);
         assert!(ACTIONS.contains(&ACTION_LAUNCHER));
         assert_eq!(
             ShortcutRegistry::default().binding(ACTION_WINDOW_SWITCH_PREV),
@@ -814,6 +820,43 @@ mod tests {
         assert_eq!(
             effective.binding(ACTION_WINDOW_CLOSE),
             Some(&KeyBinding::assigned("Ctrl+Super+Q"))
+        );
+    }
+
+    #[test]
+    fn ctrl_q_is_a_second_configurable_window_close_action() {
+        let registry = ShortcutRegistry::default();
+        assert_eq!(
+            registry.binding(ACTION_WINDOW_CLOSE),
+            Some(&KeyBinding::assigned("Super+Q"))
+        );
+        assert_eq!(
+            registry.binding(ACTION_WINDOW_CLOSE_CTRL_Q),
+            Some(&KeyBinding::assigned("Ctrl+Q"))
+        );
+        assert!(ACTIONS.contains(&ACTION_WINDOW_CLOSE_CTRL_Q));
+        assert_eq!(
+            registry.conflict_for(ACTION_WINDOW_CLOSE, "Ctrl+Q"),
+            Some(ACTION_WINDOW_CLOSE_CTRL_Q.to_owned())
+        );
+        assert!(
+            !registry.bindings().values().any(|binding| binding
+                .0
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("Ctrl+W"))),
+            "Ctrl+W stays owned by the focused app"
+        );
+    }
+
+    #[test]
+    fn config_without_ctrl_q_close_loads_the_default_ctrl_q_binding() {
+        // A settings file written before WindowCloseCtrlQ existed has no entry for it.
+        let persisted = BTreeMap::from([(ACTION_WINDOW_CLOSE.to_owned(), "Super+Q".to_owned())]);
+        let effective = crate::services::shortcuts::effective_registry(&persisted, false)
+            .expect("legacy config is valid");
+        assert_eq!(
+            effective.binding(ACTION_WINDOW_CLOSE_CTRL_Q),
+            Some(&KeyBinding::assigned("Ctrl+Q"))
         );
     }
 

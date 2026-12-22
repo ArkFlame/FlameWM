@@ -137,3 +137,20 @@ fn multi_selection_does_not_open_preview() {
     app.key_inner(&key_press("space", Some(" "), &[]));
     assert!(!app.model.preview.open);
 }
+
+#[test]
+fn ctrl_w_on_the_last_tab_requests_window_close() {
+    let mut app = app_with_entries();
+    app.key_inner(&key_press("w", None, &["ctrl"]));
+    assert_eq!(app.model.tabs.len(), 1);
+    assert!(app.close_requested);
+}
+
+#[test]
+fn ctrl_w_closes_a_tab_while_another_remains() {
+    let mut app = app_with_entries();
+    app.model.new_tab();
+    app.key_inner(&key_press("w", None, &["ctrl"]));
+    assert_eq!(app.model.tabs.len(), 1);
+    assert!(!app.close_requested);
+}

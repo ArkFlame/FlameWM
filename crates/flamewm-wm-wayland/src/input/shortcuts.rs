@@ -84,7 +84,7 @@ impl State {
             return;
         }
         match action {
-            ACTION_WINDOW_CLOSE => {
+            ACTION_WINDOW_CLOSE | ACTION_WINDOW_CLOSE_CTRL_Q => {
                 if let Some(id) = self.focused {
                     self.close_window(id);
                 }

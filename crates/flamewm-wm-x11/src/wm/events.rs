@@ -254,7 +254,9 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         };
         match action.as_str() {
-            ACTION_WINDOW_CLOSE => self.on_active(Self::request_close)?,
+            ACTION_WINDOW_CLOSE | ACTION_WINDOW_CLOSE_CTRL_Q => {
+                self.on_active(Self::request_close)?;
+            }
             ACTION_WINDOW_MINIMIZE => self.on_active(Self::minimize)?,
             ACTION_WINDOW_MAXIMIZE => self.on_active(Self::toggle_maximize)?,
             // Arrow shortcuts follow the product two-row grid: left/right stay inside the

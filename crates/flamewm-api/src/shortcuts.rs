@@ -9,6 +9,8 @@ pub const ACTION_WORKSPACE_RIGHT: &str = "WorkspaceRight";
 pub const ACTION_WORKSPACE_UP: &str = "WorkspaceUp";
 pub const ACTION_WORKSPACE_DOWN: &str = "WorkspaceDown";
 pub const ACTION_WINDOW_CLOSE: &str = "WindowClose";
+/// Additional close-window chord, `Ctrl+Q`; `WindowClose` keeps `Super+Q` as its own action.
+pub const ACTION_WINDOW_CLOSE_CTRL_Q: &str = "WindowCloseCtrlQ";
 pub const ACTION_WINDOW_MINIMIZE: &str = "WindowMinimize";
 pub const ACTION_WINDOW_MAXIMIZE: &str = "WindowMaximize";
 pub const ACTION_WINDOW_SWITCH: &str = "WindowSwitch";
