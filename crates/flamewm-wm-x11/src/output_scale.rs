@@ -121,7 +121,12 @@ mod tests {
 
     #[test]
     fn scan_region_fits_the_logical_framebuffer_for_every_supported_scale() {
-        for (width, height) in [(1920_u16, 1080_u16), (1366, 768), (2560, 1440), (3840, 2160)] {
+        for (width, height) in [
+            (1920_u16, 1080_u16),
+            (1366, 768),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
             for percent in (105_u16..=200).step_by(5) {
                 let plan = plan_scale(percent, width, height).unwrap();
                 assert!(
