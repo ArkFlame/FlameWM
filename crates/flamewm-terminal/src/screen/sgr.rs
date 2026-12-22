@@ -25,11 +25,19 @@ pub(super) fn extended_color(
         return match group[1] {
             5 => (group.get(2).copied().map(indexed), 0),
             2 if group.len() >= 6 => (
-                Some(Color::Rgb(channel(group[3]), channel(group[4]), channel(group[5]))),
+                Some(Color::Rgb(
+                    channel(group[3]),
+                    channel(group[4]),
+                    channel(group[5]),
+                )),
                 0,
             ),
             2 if group.len() >= 5 => (
-                Some(Color::Rgb(channel(group[2]), channel(group[3]), channel(group[4]))),
+                Some(Color::Rgb(
+                    channel(group[2]),
+                    channel(group[3]),
+                    channel(group[4]),
+                )),
                 0,
             ),
             _ => (None, 0),
@@ -45,7 +53,11 @@ pub(super) fn extended_color(
     match params.get(index + 1).and_then(|g| g.first()).copied() {
         Some(5) => (Some(indexed(first(2))), 2),
         Some(2) => (
-            Some(Color::Rgb(channel(first(2)), channel(first(3)), channel(first(4)))),
+            Some(Color::Rgb(
+                channel(first(2)),
+                channel(first(3)),
+                channel(first(4)),
+            )),
             4,
         ),
         _ => (None, 0),
