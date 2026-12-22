@@ -1265,7 +1265,10 @@ fn register_downloads(
     let move_ping = reactor
         .register_ping(|| {})
         .map_err(|error| format!("register downloads move wake: {error}"))?;
-    state_cell.borrow_mut().downloads.attach_move_ping(move_ping);
+    state_cell
+        .borrow_mut()
+        .downloads
+        .attach_move_ping(move_ping);
     if let Some(source) = downloads_source {
         let downloads_queue = state_cell.borrow().downloads.queue();
         reactor

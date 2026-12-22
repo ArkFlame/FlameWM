@@ -496,7 +496,7 @@ struct CopyWalk {
 }
 
 /// Carries over what a cross-device move would otherwise lose: every extended attribute (ACLs, file
-/// capabilities, SELinux labels, user attributes) and the owner. A refusal is an error, so the move
+/// capabilities, `SELinux` labels, user attributes) and the owner. A refusal is an error, so the move
 /// keeps its source. Never follows a symlink.
 fn keep_metadata(from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
     copy_xattrs(from, to).map_err(|error| io::Error::new(error.kind(), format!(
@@ -1732,7 +1732,7 @@ mod tests {
         let undone = apply_group(&group, true, &mut no_trash);
         assert!(undone.error.is_none(), "{undone:?}");
         assert_eq!(undone.done.len(), 3);
-        assert!(undone.rest.is_empty());
+        assert_eq!(undone.rest.len(), 0);
         assert!(sources.iter().all(|path| path.exists()));
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 
