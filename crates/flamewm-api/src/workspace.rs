@@ -206,11 +206,11 @@ pub fn grid_neighbor(index: usize, count: usize, direction: GridDirection) -> Op
 
 /// Neighbour of `index` in `direction` when the grid wraps at its edges.
 ///
-/// Left/right search the current row from its opposite edge and take the first occupied cell.
-/// A row with no other workspace (the single column of two or three workspaces) instead wraps
-/// through the other occupied cells of the column, so two workspaces alternate with left/right.
-/// Up/down wrap through the other row of the same column. The result is never `index` itself;
-/// `None` only when no other workspace can be reached in that direction.
+/// Left/right step to the adjacent occupied cell of the row and wrap to its far occupied cell at
+/// the row edge. A row with no other workspace (a pair, or the lone lower cell of three) instead
+/// wraps through the other occupied cells of the column, so two workspaces alternate with
+/// left/right. Up/down wrap through the other row of the same column. The result is never `index`
+/// itself; `None` only when no other workspace can be reached in that direction.
 #[must_use]
 pub fn grid_neighbor_wrapping(
     index: usize,
