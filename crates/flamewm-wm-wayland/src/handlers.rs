@@ -2190,16 +2190,35 @@ impl State {
     }
 
     /// Constraint target for `surface`'s popup, in the coordinate space the returned geometry uses:
-    /// the parent surface's window geometry, in parent local units. `None` when the parent is not a
-    /// mapped managed window, in which case the unconstrained rectangle is the only safe answer.
+    /// the parent surface's window geometry, in parent local units. `None` when the parent is neither
+    /// a mapped managed window nor a mapped layer surface, in which case the unconstrained rectangle
+    /// is the only safe answer.
     fn popup_target(
         &self,
         surface: &PopupSurface,
     ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
         let parent = surface.get_parent_surface()?;
+        if let Some(target) = self.layer_popup_target(&parent) {
+            return Some(target);
+        }
         let (id, origin) = self.surface_origin_and_window(&parent)?;
         let stretch = self.window_stretch(id).unwrap_or((1.0, 1.0));
         Some(popup_target_bounds(self.work_area_of(id), origin, stretch))
+    }
+
+    /// Constraint target for a popup whose parent is a layer-shell surface (panel, dock or tray menu):
+    /// the whole output, in the layer surface's own coordinates. `None` when `parent` is not a mapped
+    /// layer surface.
+    fn layer_popup_target(
+        &self,
+        parent: &WlSurface,
+    ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+        let output = self.output_handle_of(parent);
+        let map = layer_map_for_output(&output);
+        let layer = map.layer_for_surface(parent, WindowSurfaceType::TOPLEVEL)?;
+        let at = map.layer_geometry(layer)?.loc;
+        let size = self.output_rect_of_handle(&output);
+        Some(layer_popup_target_bounds((size.w, size.h), at))
     }
 
     /// Layout-logical window-geometry origin of `surface` and the window whose work area bounds it.
@@ -2308,6 +2327,19 @@ fn popup_target_bounds(
             bottom.saturating_sub(top).max(0),
         )
             .into(),
+    )
+}
+
+/// The whole output `output` (width, height) as a constraint target for a popup whose layer-shell
+/// parent sits at `at` in output coordinates. The parent's local origin is `at`, so the output's
+/// top-left corner is `-at`.
+fn layer_popup_target_bounds(
+    output: (i32, i32),
+    at: smithay::utils::Point<i32, smithay::utils::Logical>,
+) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    smithay::utils::Rectangle::new(
+        (at.x.saturating_neg(), at.y.saturating_neg()).into(),
+        (output.0.max(0), output.1.max(0)).into(),
     )
 }
 
@@ -2695,7 +2727,7 @@ mod tests {
         );
     }
 
-    use super::{popup_geometry, popup_target_bounds};
+    use super::{layer_popup_target_bounds, popup_geometry, popup_target_bounds};
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
         Anchor, ConstraintAdjustment, Gravity,
     };
@@ -2724,6 +2756,16 @@ mod tests {
         assert_eq!(
             target,
             Rectangle::new((-100, -60).into(), (1920, 1080).into())
+        );
+    }
+
+    #[test]
+    fn layer_popup_target_is_the_output_in_layer_coordinates() {
+        // A bottom panel 40px tall on a 1920x1080 output: its origin is (0, 1040).
+        let target = layer_popup_target_bounds((1920, 1080), (0, 1040).into());
+        assert_eq!(
+            target,
+            Rectangle::new((0, -1040).into(), (1920, 1080).into())
         );
     }
 
