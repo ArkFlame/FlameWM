@@ -333,22 +333,60 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RenameFailure> {
 /// No-replace move for filesystems without `RENAME_NOREPLACE`. A hard link is the atomic primitive:
 /// `linkat` fails with `EEXIST` when the target exists, so nothing is replaced. The source name is
 /// unlinked only after the link exists; if that unlink fails, the new name is removed and the file
-/// stays where it was.
+/// stays where it was. Filesystems without hard links (FAT, SMB, some FUSE) take the exclusive copy.
 fn move_by_link(from: &Path, to: &Path) -> Result<(), RenameFailure> {
     use rustix::fs::{AtFlags, CWD, linkat};
     use rustix::io::Errno;
-    if let Err(error) = linkat(CWD, from, CWD, to, AtFlags::empty()) {
-        let code = error.raw_os_error();
-        return Err(if code == Some(Errno::EXIST.raw_os_error()) {
-            RenameFailure::Exists
-        } else if code == Some(Errno::XDEV.raw_os_error()) {
-            RenameFailure::CrossDevice
-        } else {
-            RenameFailure::Failed(error)
-        });
+    match linkat(CWD, from, CWD, to, AtFlags::empty()) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => return Err(RenameFailure::Exists),
+        Err(Errno::XDEV) => return Err(RenameFailure::CrossDevice),
+        Err(Errno::PERM | Errno::NOTSUP | Errno::NOSYS) => return move_by_exclusive_copy(from, to),
+        Err(other) => {
+            return Err(RenameFailure::Failed(io::Error::from_raw_os_error(
+                other.raw_os_error(),
+            )));
+        }
     }
     fs::remove_file(from).map_err(|error| {
         // `to` is a second name for the same inode, so removing it leaves the source data intact.
+        let _ = fs::remove_file(to);
+        RenameFailure::Failed(error)
+    })
+}
+
+/// No-replace move without hard links: `to` is created exclusively (an existing name is never
+/// truncated), filled and synced, and only then is `from` unlinked. A failure removes the `to` this
+/// call created, so the source stays where it was.
+fn move_by_exclusive_copy(from: &Path, to: &Path) -> Result<(), RenameFailure> {
+    // Only plain files: following a symlink would turn the link into a copy of its target.
+    let meta = fs::symlink_metadata(from).map_err(RenameFailure::Failed)?;
+    if !meta.file_type().is_file() {
+        return Err(RenameFailure::Failed(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "move source is not a regular file",
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    let mut source = File::open(from).map_err(RenameFailure::Failed)?;
+    let mut dest = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(to)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(RenameFailure::Exists);
+        }
+        Err(error) => return Err(RenameFailure::Failed(error)),
+    };
+    let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
+    if let Err(error) = copied {
+        let _ = fs::remove_file(to);
+        return Err(RenameFailure::Failed(error));
+    }
+    fs::remove_file(from).map_err(|error| {
         let _ = fs::remove_file(to);
         RenameFailure::Failed(error)
     })
@@ -486,6 +524,15 @@ mod tests {
         assert!(move_by_link(&from, &free).is_ok());
         assert!(!from.exists());
         assert_eq!(fs::read(&free).unwrap(), b"incoming");
+
+        let second = root.join("second.bin");
+        let copied = root.join("copied.bin");
+        fs::write(&second, b"second").unwrap();
+        assert!(matches!(move_by_exclusive_copy(&second, &free), Err(RenameFailure::Exists)));
+        assert_eq!(fs::read(&free).unwrap(), b"incoming");
+        assert!(move_by_exclusive_copy(&second, &copied).is_ok());
+        assert!(!second.exists());
+        assert_eq!(fs::read(&copied).unwrap(), b"second");
         fs::remove_dir_all(&root).unwrap();
     }
 
