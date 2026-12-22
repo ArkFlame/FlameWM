@@ -405,6 +405,9 @@ fn staging_path(to: &Path) -> PathBuf {
 }
 
 fn remove_entry(path: &Path) -> io::Result<()> {
+    if removal_fails() {
+        return Err(io::Error::other("injected removal failure"));
+    }
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
 }
@@ -651,12 +654,41 @@ fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &Cancell
     result
 }
 
+/// An item that reached its destination. `warning` is set when a cleanup after the publish failed, and
+/// names the source-side path that was left behind; the item still counts as moved.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    pub warning: Option<String>,
+}
+
+/// Test seams, per thread: `FORCE_CROSS_DEVICE` takes the copy-then-remove path on one filesystem,
+/// `FAIL_REMOVE` makes every entry removal fail. Absent from release builds.
+#[cfg(test)]
+thread_local! {
+    static FORCE_CROSS_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn forced_cross_device() -> bool { FORCE_CROSS_DEVICE.with(std::cell::Cell::get) }
+#[cfg(not(test))]
+fn forced_cross_device() -> bool { false }
+
+#[cfg(test)]
+fn removal_fails() -> bool { FAIL_REMOVE.with(std::cell::Cell::get) }
+#[cfg(not(test))]
+fn removal_fails() -> bool { false }
+
 /// Same-filesystem rename is atomic. Cross-device moves copy, verify the copy
-/// against the source manifest, and only then delete the source.
+/// against the source manifest, and only then delete the source. An `Err` means the item is
+/// where it was; an `Ok` means it is at `to`, even when `Moved::warning` is set.
 pub fn move_publish(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
-    sink: &mut impl TransferSink) -> io::Result<()> {
+    sink: &mut impl TransferSink) -> io::Result<Moved> {
+    if forced_cross_device() {
+        return cross_device_move(from, to, replace, cancel, sink);
+    }
     match rename_into(from, to, replace) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(Moved::default()),
         Err(error) if error.raw_os_error() == Some(Errno::XDEV.raw_os_error()) => {
             cross_device_move(from, to, replace, cancel, sink)
         }
@@ -668,8 +700,9 @@ pub fn move_publish(from: &Path, to: &Path, replace: bool, cancel: &Cancellation
 /// Otherwise: copy under a staging name, verify counts, park the source under a hidden name beside
 /// it (the point of no return for the source), publish the verified copy, then delete the parked
 /// original. A failure or cancellation before the publish restores the source and discards the copy.
+/// Once the copy is published, every later failure keeps it at `to` and is reported as a warning.
 pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
-    sink: &mut impl TransferSink) -> io::Result<()> {
+    sink: &mut impl TransferSink) -> io::Result<Moved> {
     reject_into_self(from, to)?;
     let refused = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
     if let Some(parent) = to.parent() {
@@ -710,18 +743,24 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         Ok(after) => after == before,
         Err(_) => cancel.is_cancelled(),
     };
-    if let Err(error) = flushed {
-        return Err(io::Error::other(format!(
+    // The copy is at `to` from here on, so these are warnings: returning `Err` would hide the move from
+    // the journal and the cut clipboard while the destination already holds it.
+    let kept = match (flushed, unchanged) {
+        (Err(error), _) => Some(format!(
             "moved to {}, but it could not be flushed to disk ({error}); the original is kept at {}",
-            to.display(), parked.display())));
-    }
-    if !unchanged {
-        return Err(io::Error::other(format!(
+            to.display(), parked.display())),
+        (Ok(()), false) => Some(format!(
             "moved to {}, but the original changed or could not be re-checked; it is kept at {}",
-            to.display(), parked.display())));
+            to.display(), parked.display())),
+        (Ok(()), true) => None,
+    };
+    if let Some(warning) = kept {
+        return Ok(Moved { warning: Some(warning) });
     }
-    remove_entry(&parked).map_err(|error| io::Error::other(format!(
-        "moved to {}, but the original could not be removed: {error}", to.display())))
+    let warning = remove_entry(&parked).err().map(|error| format!(
+        "moved to {}, but the original could not be removed; it is kept at {}: {error}",
+        to.display(), parked.display()));
+    Ok(Moved { warning })
 }
 
 /// Order-independent fingerprint of every entry under `root` (path, size, mtime, inode, ctime, without following
@@ -979,7 +1018,7 @@ fn merge_entry(source: &Path, into: &Path, mode: MergeMode,
     }
     sink.entry(source);
     if move_it {
-        move_publish(source, &dest, replace, cancel, sink)?;
+        report.warnings.extend(move_publish(source, &dest, replace, cancel, sink)?.warning);
     } else {
         copy_publish(source, &dest, replace, cancel, sink)?;
     }
@@ -1018,7 +1057,8 @@ fn merge_directory(from: &Path, to: &Path, mode: MergeMode,
     Ok(())
 }
 
-enum Step { Done(Option<Undo>), Skipped, Merged(BatchReport) }
+/// `Done` carries the journal entry and any cleanup warning of a moved item.
+enum Step { Done(Option<Undo>, Option<String>), Skipped, Merged(BatchReport) }
 
 fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Conflict,
     cancel: &CancellationToken, sink: &mut impl TransferSink) -> io::Result<Step> {
@@ -1065,11 +1105,12 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot overwrite source"));
     }
     sink.entry(source);
-    if move_it {
-        move_publish(source, &dest, replace, cancel, sink)?;
+    let warning = if move_it {
+        move_publish(source, &dest, replace, cancel, sink)?.warning
     } else {
         copy_publish(source, &dest, replace, cancel, sink)?;
-    }
+        None
+    };
     // A Replace destroyed the entry that was at `dest`, so reversing this step would only empty the
     // destination; a replaced transfer is not journaled.
     let undo = (!replace).then(|| {
@@ -1080,7 +1121,7 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
             Undo::Copied { from: source.to_path_buf(), to: dest, id }
         }
     });
-    Ok(Step::Done(undo))
+    Ok(Step::Done(undo, warning))
 }
 
 /// Transfers every source, continuing past per-item errors. A cancelled batch
@@ -1095,9 +1136,10 @@ pub fn transfer_batch_with(sources: &[PathBuf], directory: &Path, move_it: bool,
             break;
         }
         match transfer_one(source, directory, move_it, conflict, cancel, sink) {
-            Ok(Step::Done(undo)) => {
+            Ok(Step::Done(undo, warning)) => {
                 outcome.completed += 1;
                 outcome.undo.extend(undo);
+                outcome.warnings.extend(warning);
                 sink.item_done();
             }
             Ok(Step::Skipped) => {
@@ -1677,6 +1719,38 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"source");
         assert_eq!(fs::read(&dest).unwrap(), b"existing");
         assert_eq!(leftover_staging(scratch.path()), 0);
+    }
+
+    #[test]
+    fn move_whose_parked_removal_fails_is_journaled_and_names_the_parked_path() {
+        let scratch = Scratch::new("xdev-warn");
+        let src_dir = scratch.path().join("src");
+        let dest_dir = scratch.path().join("dest");
+        let src = src_dir.join("tree");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir(&dest_dir).unwrap();
+        fs::write(src.join("sub/f"), b"kept").unwrap();
+
+        FORCE_CROSS_DEVICE.with(|flag| flag.set(true));
+        FAIL_REMOVE.with(|flag| flag.set(true));
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest_dir, true, Conflict::KeepBoth,
+            &CancellationToken::new(), &mut |_| {});
+        FORCE_CROSS_DEVICE.with(|flag| flag.set(false));
+        FAIL_REMOVE.with(|flag| flag.set(false));
+
+        let to = dest_dir.join("tree");
+        let parked = fs::read_dir(&src_dir).unwrap().filter_map(Result::ok).map(|entry| entry.path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".flamewm-part-"))
+            .expect("the original is parked beside the source");
+        assert_eq!(outcome.completed, 1, "{outcome:?}");
+        assert!(outcome.unmoved.is_empty(), "a published move must leave the cut clipboard: {outcome:?}");
+        assert_eq!(outcome.undo, vec![Undo::Moved { from: src.clone(), to: to.clone(), id: FileId::of(&to) }]);
+        assert_eq!(outcome.warnings.len(), 1, "{outcome:?}");
+        assert!(outcome.warnings[0].contains(&parked.display().to_string()), "{outcome:?}");
+        assert!(outcome.message("Moved").contains(&parked.display().to_string()));
+        assert_eq!(fs::read(to.join("sub/f")).unwrap(), b"kept");
+        assert_eq!(fs::read(parked.join("sub/f")).unwrap(), b"kept");
+        assert!(!src.exists());
     }
 
     #[test]

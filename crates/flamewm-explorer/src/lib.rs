@@ -1297,6 +1297,8 @@ pub struct BatchReport {
     pub skipped: usize,
     pub cancelled: bool,
     pub undo: Vec<jobs::Undo>,
+    /// Items that were moved, with a cleanup that failed afterwards (the path left behind is named).
+    pub warnings: Vec<String>,
     /// First failed source whose error was a permission refusal (drives the Permission denied popup).
     pub first_access_denied: Option<(PathBuf, std::io::ErrorKind)>,
 }
@@ -1322,10 +1324,12 @@ impl BatchReport {
         self.skipped+=other.skipped;
         self.cancelled|=other.cancelled;
         self.undo.extend(other.undo);
+        self.warnings.extend(other.warnings);
     }
     #[must_use] pub fn message(&self, verb:&str)->String {
         let mut text=self.summary(verb);
         if self.skipped>0 {text.push_str(&format!(", {} skipped",self.skipped));}
+        if !self.warnings.is_empty() {text.push_str(&format!(". {}",self.warnings.join("; ")));}
         if self.cancelled {text=format!("Cancelled: {text}");}
         text
     }
@@ -1379,7 +1383,7 @@ pub fn transfer_drop_batch(sources:&[PathBuf], directory:&Path, force_copy:bool,
 /// Move owned by `jobs`: no-replace rename, verified cross-device copy fallback.
 pub fn move_entry(from: &Path, to: &Path, cancel: &jobs::CancellationToken,
     sink: &mut impl jobs::TransferSink) -> io::Result<()> {
-    jobs::move_publish(from, to, false, cancel, sink)
+    jobs::move_publish(from, to, false, cancel, sink).map(drop)
 }
 #[must_use] pub fn display_location(path:&Path, home:&Path)->String {
     if let Some(url)=remote::url_of(path) {return remote::display_text(&url);}
