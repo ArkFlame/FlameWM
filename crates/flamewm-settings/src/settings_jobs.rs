@@ -135,6 +135,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                 }
                 Ok(SettingsWorkerEvent::Lost(message)) => {
+                    // The optimistic values went with the worker: project the authoritative ones.
+                    changed = true;
                     self.lose_settings_worker(
                         &format!("settings control unavailable: {message}"),
                         &mut errors,
@@ -143,6 +145,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    changed = true;
                     self.lose_settings_worker(
                         "settings control worker stopped; the last change may not have applied",
                         &mut errors,

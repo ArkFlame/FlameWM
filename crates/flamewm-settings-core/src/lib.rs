@@ -946,6 +946,10 @@ impl<T: ControlTransport> SettingsClient<T> {
         if let Some(displays) = state.displays {
             self.reconcile_selected_output(&displays);
             self.displays = Some(displays);
+            // A worker sets its pending transaction only by reading displays (the read takes it from
+            // the WM snapshot), so its value is authoritative only once it has read them. A fresh
+            // worker has read none and must not clear the transaction the UI still holds.
+            self.ui.pending_display_transaction = state.pending_display_transaction;
         }
         if state.shortcuts.is_some() {
             self.shortcuts = state.shortcuts;
@@ -953,7 +957,6 @@ impl<T: ControlTransport> SettingsClient<T> {
         if state.panels.is_some() {
             self.panels = state.panels;
         }
-        self.ui.pending_display_transaction = state.pending_display_transaction;
         self.ui.hotkey_capture_lease = state.hotkey_capture_lease;
         self.ui.hotkey_capture = state.hotkey_capture;
     }

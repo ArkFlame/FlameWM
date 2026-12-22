@@ -522,7 +522,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         key: &'static str,
         value: SettingValue,
     ) -> Result<bool, String> {
-        let Some(writer) = self.drag_writer.as_ref() else {
+        // A discrete write still queued on the control worker lands first: this sample follows it on
+        // the worker's queue instead of racing it on the writer's own connection.
+        let writer = self
+            .drag_writer
+            .as_ref()
+            .filter(|_| self.queued_settings.is_empty());
+        let Some(writer) = writer else {
             self.submit_job(
                 SettingsJob::SetSetting {
                     key: key.to_owned(),
@@ -1080,11 +1086,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let (job_changed, job_errors) = self.poll_settings_jobs();
         completion_errors.extend(job_errors);
         if !self.obscured {
-            if jobs_changed || fonts_changed || drag_changed || job_changed {
+            if job_changed {
+                // A job reply can move the display pages, the shortcuts or the cursor theme. `settle`
+                // projects them, as the reactive reads did before they moved to the worker, and
+                // records the projected cache.
+                if let Err(error) = self.settle(document) {
+                    completion_errors.push(error);
+                }
+            } else if jobs_changed || fonts_changed || drag_changed {
                 match self.sync(document) {
                     Ok(()) => {
-                        if drag_changed || job_changed {
-                            // A drag acknowledgement or job reply adopts a snapshot outside `settle`.
+                        if drag_changed {
+                            // A drag acknowledgement adopts a snapshot outside `settle`.
                             self.note_settled();
                         }
                     }
