@@ -1309,6 +1309,9 @@ mod discovery_cache_tests {
             names(&ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover")),
             ["First"]
         );
+        // Pin the last validation an hour ahead: the window holds no matter how long the
+        // parallel-load run stalls between the calls below.
+        hold_file_windows();
         // An in-place update is deferred inside the file revalidation window.
         write_entry(&root, "Other");
         let file = std::fs::OpenOptions::new()
@@ -1317,7 +1320,7 @@ mod discovery_cache_tests {
             .expect("open desktop file");
         file.set_modified(original_mtime).expect("pin old mtime");
         let pinned = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
-        assert_eq!(reads(), 1, "unchanged stamps reuse the cached catalog");
+        assert_eq!(reads(), 1, "an edit inside the revalidation window must not re-stat");
         assert_eq!(names(&pinned), ["First"]);
         file.set_modified(SystemTime::now() + Duration::from_secs(5))
             .expect("new mtime");

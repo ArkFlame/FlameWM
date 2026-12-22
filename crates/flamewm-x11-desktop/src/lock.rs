@@ -759,12 +759,34 @@ mod lock_start_tests {
         )
     }
 
+    /// Writes an executable `sh` script and proves it is exec-ready before returning. Exec of a
+    /// just-written script races with a fork in a parallel test thread that still holds the write
+    /// fd and fails with `ETXTBSY` (26). A successful exec shows no such fork remains, and the
+    /// write fd is closed, so no later fork can hold it: the caller's own spawn cannot hit it.
+    fn write_executable_script(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write fake lock");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake lock");
+        for _ in 0..100 {
+            match spawn_lock_process(path, &[]) {
+                Ok(mut probe) => {
+                    let _ = probe.kill();
+                    let _ = probe.wait();
+                    return;
+                }
+                Err(error) if error.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("probe {}: {error}", path.display()),
+            }
+        }
+        panic!("{} stayed ETXTBSY", path.display());
+    }
+
     /// Fake lock binary that stays alive until killed.
     fn long_running_lock(dir: &Path) -> PathBuf {
         let program = dir.join(LOCK_SCREEN_BINARY);
-        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fake lock");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake lock");
+        write_executable_script(&program, "#!/bin/sh\nexec sleep 30\n");
         program
     }
 
@@ -818,9 +840,7 @@ mod lock_start_tests {
     fn clean_unlock_clears_state_only_after_successful_exit() {
         let dir = temp_dir("lock-state-lifecycle");
         let program = dir.join(LOCK_SCREEN_BINARY);
-        std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write fake lock");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake lock");
+        write_executable_script(&program, "#!/bin/sh\nexit 0\n");
         let (lock_state, writes) = recording_writer();
         let supervisor_state = std::sync::Arc::clone(&lock_state);
         let active = isolated_flag();
