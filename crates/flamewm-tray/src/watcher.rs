@@ -116,7 +116,11 @@ impl Refresh {
             return projected(name);
         }
         match name {
-            "IconName" | "IconPixmap" | "IconThemePath" => self.0 & Self::ICON.0 != 0,
+            "IconName"
+            | "IconPixmap"
+            | "AttentionIconName"
+            | "AttentionIconPixmap"
+            | "IconThemePath" => self.0 & Self::ICON.0 != 0,
             "ToolTip" => self.0 & Self::TOOLTIP.0 != 0,
             "Title" => self.0 & Self::TITLE.0 != 0,
             "Status" => self.0 & Self::STATUS.0 != 0,
@@ -133,6 +137,8 @@ impl Refresh {
         if self.0 & Self::ICON.0 != 0 {
             merged.icon_name = fresh.icon_name;
             merged.icon_pixmaps = fresh.icon_pixmaps;
+            merged.attention_icon_name = fresh.attention_icon_name;
+            merged.attention_icon_pixmaps = fresh.attention_icon_pixmaps;
         }
         if self.0 & Self::TOOLTIP.0 != 0 {
             merged.tooltip_title = fresh.tooltip_title;
@@ -418,20 +424,20 @@ impl WatcherState {
                     // reduces it to keys, so item clones cannot grow icon RAM. Each key is
                     // computed once and the buffer is moved into the cache, not hashed and
                     // cloned a second time by the snapshot projection below.
-                    let icon_pixmaps = match props.remove("IconPixmap") {
-                        Some(PropValue::Pixmaps(pixmaps)) => pixmaps
-                            .into_iter()
-                            .map(|pixmap| self.icons.admit_owned(pixmap))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
+                    let icon_pixmaps = self.admit_pixmaps(props.remove("IconPixmap"));
+                    let attention_icon_pixmaps =
+                        self.admit_pixmaps(props.remove("AttentionIconPixmap"));
                     let mut fresh = crate::item::ItemProps::from_owned_props(props);
                     fresh.icon_pixmaps = icon_pixmaps;
+                    fresh.attention_icon_pixmaps = attention_icon_pixmaps;
                     // An icon found under the item's own theme directory is handed to the shell as
                     // an absolute path, which the icon resolver loads directly; otherwise the name
                     // stays a theme name and the standard theme answers it.
                     if let Some(path) = themed_icon_file(&theme_root, &fresh.icon_name) {
                         fresh.icon_name = path;
+                    }
+                    if let Some(path) = themed_icon_file(&theme_root, &fresh.attention_icon_name) {
+                        fresh.attention_icon_name = path;
                     }
                     // Non-icon refreshes never decode IconPixmap, so the cached keys survive.
                     let item = match self.registry.get(&key) {
@@ -595,9 +601,26 @@ impl WatcherState {
         let live: BTreeSet<IconCacheKey> = self
             .registry
             .items()
-            .flat_map(|(_, item)| item.props.icon_pixmaps.iter().copied())
+            .flat_map(|(_, item)| {
+                item.props
+                    .icon_pixmaps
+                    .iter()
+                    .chain(&item.props.attention_icon_pixmaps)
+                    .copied()
+            })
             .collect();
         self.icons.retain_keys(&live);
+    }
+
+    /// Admits one decoded `IconPixmap`-family property into the bounded cache and returns its keys.
+    fn admit_pixmaps(&mut self, value: Option<PropValue>) -> Vec<IconCacheKey> {
+        match value {
+            Some(PropValue::Pixmaps(pixmaps)) => pixmaps
+                .into_iter()
+                .map(|pixmap| self.icons.admit_owned(pixmap))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// An item without a full snapshot only ever gets a full refresh, whichever path asks for one.
@@ -980,7 +1003,7 @@ fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<Stri
         let name = entry.get::<&str>();
         entry.next();
         if let Some(name) = name.filter(|name| refresh.covers(name)) {
-            if name == "IconPixmap" {
+            if matches!(name, "IconPixmap" | "AttentionIconPixmap") {
                 // Walked on the wire: the pixel bytes are validated then borrowed, never
                 // materialised as one `MessageItem` per byte.
                 // A wrong-shaped value clears the icon, as the decoded path did.
@@ -1014,11 +1037,13 @@ fn projected(name: &str) -> bool {
         "Id" | "Title"
             | "Status"
             | "IconName"
+            | "AttentionIconName"
             | "IconThemePath"
             | "Menu"
             | "ItemIsMenu"
             | "ToolTip"
             | "IconPixmap"
+            | "AttentionIconPixmap"
     )
 }
 
@@ -1031,7 +1056,9 @@ fn prop_value(name: &str, item: &MessageItem) -> PropValue {
             }
             _ => String::new(),
         }),
-        ("IconPixmap", MessageItem::Array(array)) => PropValue::Pixmaps(pixmaps(array)),
+        ("IconPixmap" | "AttentionIconPixmap", MessageItem::Array(array)) => {
+            PropValue::Pixmaps(pixmaps(array))
+        }
         ("Title", MessageItem::Str(value)) => {
             PropValue::Str(truncate_on_boundary(value, MAX_ITEM_TEXT_BYTES).to_owned())
         }
@@ -1424,6 +1451,27 @@ mod prop_refresh_tests {
         let merged = Refresh::for_member("NewStatus").merge(&cached, fresh);
         assert_eq!(merged.status, crate::item::Status::NeedsAttention);
         assert_eq!(merged.title, "Keep");
+    }
+
+    #[test]
+    fn attention_icon_signal_refreshes_only_attention_fields() {
+        let refresh = Refresh::for_member("NewAttentionIcon");
+        assert!(refresh.covers("AttentionIconName") && refresh.covers("AttentionIconPixmap"));
+        assert!(!refresh.covers("Status") && !refresh.covers("Title"));
+        assert!(projected("AttentionIconName") && projected("AttentionIconPixmap"));
+        let cached = ItemProps {
+            status: crate::item::Status::NeedsAttention,
+            icon_name: "idle".into(),
+            ..ItemProps::default()
+        };
+        let fresh = ItemProps {
+            attention_icon_name: "message-new".into(),
+            status: crate::item::Status::Active,
+            ..ItemProps::default()
+        };
+        let merged = refresh.merge(&cached, fresh);
+        assert_eq!(merged.attention_icon_name, "message-new");
+        assert_eq!(merged.status, crate::item::Status::NeedsAttention);
     }
 
     #[test]

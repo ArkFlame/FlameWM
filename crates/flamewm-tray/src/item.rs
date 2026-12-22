@@ -174,12 +174,32 @@ pub struct ItemProps {
     pub title: String,
     pub status: Status,
     pub icon_name: String,
+    /// `AttentionIconName`, shown in place of `icon_name` while the item needs attention.
+    pub attention_icon_name: String,
     pub tooltip_title: String,
     pub menu_path: Option<String>,
     pub item_is_menu: bool,
     /// Stable, byte-bounded-cache keys for the item's decoded icons. The ARGB bytes
     /// themselves live in the shared [`crate::IconCache`], not in this snapshot.
     pub icon_pixmaps: Vec<IconCacheKey>,
+    /// Cache keys for `AttentionIconPixmap`, shown in place of `icon_pixmaps` while the item
+    /// needs attention.
+    pub attention_icon_pixmaps: Vec<IconCacheKey>,
+}
+
+impl ItemProps {
+    /// The icon the item shows now: its attention icon while `NeedsAttention` and it supplies one,
+    /// otherwise the normal icon. Callers paint this pair and never read the fields directly.
+    #[must_use]
+    pub fn shown_icon(&self) -> (&str, &[IconCacheKey]) {
+        let attention =
+            !self.attention_icon_name.is_empty() || !self.attention_icon_pixmaps.is_empty();
+        if self.status == Status::NeedsAttention && attention {
+            (&self.attention_icon_name, &self.attention_icon_pixmaps)
+        } else {
+            (&self.icon_name, &self.icon_pixmaps)
+        }
+    }
 }
 
 fn take_text(props: &mut BTreeMap<String, PropValue>, key: &str) -> String {
@@ -198,6 +218,14 @@ fn theme_icon_name(name: String) -> String {
         String::new()
     } else {
         name
+    }
+}
+
+/// Cache keys for a decoded `a(iiay)` property; an absent or wrong-shaped value has none.
+fn pixmap_keys(value: Option<PropValue>) -> Vec<IconCacheKey> {
+    match value {
+        Some(PropValue::Pixmaps(pixmaps)) => pixmaps.iter().map(IconCacheKey::for_pixmap).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -227,21 +255,19 @@ impl ItemProps {
         };
         // Keep only the stable content keys: the cache owns the bounded ARGB bytes, so
         // cloning an item snapshot cannot grow icon RAM without limit.
-        let icon_pixmaps = match props.remove("IconPixmap") {
-            Some(PropValue::Pixmaps(pixmaps)) => {
-                pixmaps.iter().map(IconCacheKey::for_pixmap).collect()
-            }
-            _ => Vec::new(),
-        };
+        let icon_pixmaps = pixmap_keys(props.remove("IconPixmap"));
+        let attention_icon_pixmaps = pixmap_keys(props.remove("AttentionIconPixmap"));
         Self {
             id: take_text(&mut props, "Id"),
             title: take_text(&mut props, "Title"),
             status,
             icon_name: theme_icon_name(take_text(&mut props, "IconName")),
+            attention_icon_name: theme_icon_name(take_text(&mut props, "AttentionIconName")),
             tooltip_title,
             menu_path,
             item_is_menu,
             icon_pixmaps,
+            attention_icon_pixmaps,
         }
     }
 }
@@ -372,5 +398,50 @@ mod tests {
         assert_eq!(parsed.menu_path, None);
         assert_eq!(parsed.status, Status::Active);
         assert_eq!(parsed.title, "");
+    }
+
+    #[test]
+    fn shown_icon_switches_to_attention_only_while_it_needs_attention() {
+        let key = IconCacheKey {
+            width: 16,
+            height: 16,
+            fingerprint: 3,
+        };
+        let mut item = ItemProps {
+            icon_name: "mail-unread".into(),
+            icon_pixmaps: vec![key],
+            attention_icon_name: "mail-unread-urgent".into(),
+            attention_icon_pixmaps: vec![IconCacheKey {
+                fingerprint: 4,
+                ..key
+            }],
+            ..ItemProps::default()
+        };
+        assert_eq!(item.shown_icon(), ("mail-unread", &[key][..]));
+        item.status = Status::NeedsAttention;
+        assert_eq!(item.shown_icon().0, "mail-unread-urgent");
+        assert_eq!(item.shown_icon().1, &item.attention_icon_pixmaps[..]);
+        // An item that needs attention but supplies no attention icon keeps its normal one.
+        item.attention_icon_name.clear();
+        item.attention_icon_pixmaps.clear();
+        assert_eq!(item.shown_icon(), ("mail-unread", &[key][..]));
+    }
+
+    #[test]
+    fn attention_icon_name_is_read_and_path_like_names_dropped() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "AttentionIconName".to_owned(),
+            PropValue::Str("chat-message-new".into()),
+        );
+        assert_eq!(
+            ItemProps::from_props(&props).attention_icon_name,
+            "chat-message-new"
+        );
+        props.insert(
+            "AttentionIconName".to_owned(),
+            PropValue::Str("/tmp/evil.png".into()),
+        );
+        assert_eq!(ItemProps::from_props(&props).attention_icon_name, "");
     }
 }

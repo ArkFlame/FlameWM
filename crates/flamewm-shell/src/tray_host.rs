@@ -15,7 +15,7 @@ use flamewm_api::Point;
 use flamewm_dbus_reactor::BusWatch;
 use flamewm_tray::{
     parse_layout, plan_overflow, top_level_rows, IconCacheKey, IconPixmap, ItemAction, ItemKey,
-    ItemProps, LayoutReply, TrayMenuRow, TrayWatcher,
+    ItemProps, LayoutReply, Status, TrayMenuRow, TrayWatcher,
 };
 use flamewm_ui_x11::{
     ActionPhase, PointerButton, RuntimeImage, SurfaceEvent, SurfaceHandle, SurfaceRuntime,
@@ -193,12 +193,22 @@ pub const fn tray_menu_due(game_mode_active: bool) -> bool {
     !game_mode_active
 }
 
+/// The items the tray shows. A `Passive` item asks the host to hide it (StatusNotifierItem spec),
+/// so it gets no slot; it returns once its status changes, which `projection_visible_changed`
+/// sees as a changed entry.
+fn visible_entries(entries: Vec<(ItemKey, ItemProps)>) -> Vec<(ItemKey, ItemProps)> {
+    entries
+        .into_iter()
+        .filter(|(_, props)| props.status != Status::Passive)
+        .collect()
+}
+
 /// True when two item snapshots differ in a field `TrayHost::project_into` paints. The
-/// projection reads only item order/count, `icon_name` and `icon_pixmaps` (plus the per-panel
-/// scale); `title`, `tooltip_title`, `status`, `menu_path` and `item_is_menu` feed the popup and
-/// hit-testing but write no tray node. Keeping those out of the dirty decision stops hover
-/// tooltip churn from re-projecting every panel. Extend this if `project_into` starts reading
-/// another field.
+/// projection reads only item order/count, the shown icon (`ItemProps::shown_icon`, which depends
+/// on `status`) and the per-panel scale; `title`, `tooltip_title`, `menu_path` and `item_is_menu`
+/// feed the popup and hit-testing but write no tray node. Keeping those out of the dirty decision
+/// stops hover tooltip churn from re-projecting every panel. Extend this if `project_into` starts
+/// reading another field.
 fn projection_visible_changed(old: &[(ItemKey, ItemProps)], new: &[(ItemKey, ItemProps)]) -> bool {
     old.len() != new.len()
         || old
@@ -206,8 +216,11 @@ fn projection_visible_changed(old: &[(ItemKey, ItemProps)], new: &[(ItemKey, Ite
             .zip(new)
             .any(|((old_key, old_props), (new_key, new_props))| {
                 old_key != new_key
+                    || old_props.status != new_props.status
                     || old_props.icon_name != new_props.icon_name
                     || old_props.icon_pixmaps != new_props.icon_pixmaps
+                    || old_props.attention_icon_name != new_props.attention_icon_name
+                    || old_props.attention_icon_pixmaps != new_props.attention_icon_pixmaps
             })
 }
 
@@ -383,9 +396,9 @@ impl TrayHost {
         let revision = self.watcher.revision();
         if self.revision != Some(revision) {
             self.revision = Some(revision);
-            let entries = self.watcher.entries();
+            let entries = visible_entries(self.watcher.entries());
             // The watcher revision moves on any registry change, but the panel only paints the
-            // projection inputs. A tooltip/title/status/menu-path-only change (the common hover
+            // projection inputs. A tooltip/title/menu-path-only change (the common hover
             // traffic while crossing the tray) still updates the snapshot for hit-testing and
             // menu routing, yet must not force a full re-projection of every panel.
             if entries != self.entries {
@@ -784,7 +797,8 @@ impl TrayHost {
                 document.visible(&slot_id, true)?;
                 project_tray_button(document, &slot_id, true)?;
             }
-            if let Some(key) = best_pixmap(&props.icon_pixmaps, edge) {
+            let (icon_name, icon_pixmaps) = props.shown_icon();
+            if let Some(key) = best_pixmap(icon_pixmaps, edge) {
                 if let Some(pixmap) = self.watcher.cached_pixmap(key) {
                     // The node already shows this exact pixmap: nothing to convert or write.
                     if paint.slots[slot] != Some(SlotPaint::Pixmap(*key)) {
@@ -798,10 +812,10 @@ impl TrayHost {
                 // named icon (or the fallback glyph), never to a fresh buffer copy.
                 slot_images[slot] = None;
             }
-            let name = if props.icon_name.is_empty() {
+            let name = if icon_name.is_empty() {
                 FALLBACK_ICON
             } else {
-                props.icon_name.as_str()
+                icon_name
             };
             // A slot that already shows this cached raster for the same name, edge and loader
             // generation is not repainted: the node holds that exact image. A theme change bumps
@@ -994,6 +1008,57 @@ mod tests {
         assert_eq!(menu_row_target(&kind, "tray.sni.1"), None, "other prefix");
         let other = crate::ContextMenuKind::Taskbar;
         assert_eq!(menu_row_target(&other, "tray.menu.0"), None, "other menu");
+    }
+
+    #[test]
+    fn attention_status_flip_reprojects_and_passive_is_not_visible() {
+        let key = ItemKey::new(":1.9", "/StatusNotifierItem").expect("key");
+        let idle = ItemProps {
+            icon_name: "chat".into(),
+            ..ItemProps::default()
+        };
+        let attention = ItemProps {
+            status: Status::NeedsAttention,
+            ..idle.clone()
+        };
+        assert!(projection_visible_changed(
+            &[(key.clone(), idle.clone())],
+            &[(key.clone(), attention)]
+        ));
+        assert!(!projection_visible_changed(
+            &[(key.clone(), idle.clone())],
+            &[(key.clone(), idle.clone())]
+        ));
+        // The hover-only fields (title, tooltip, menu) stay out of the projection decision.
+        let retitled = ItemProps {
+            title: "Other".into(),
+            ..idle.clone()
+        };
+        assert!(!projection_visible_changed(
+            &[(key.clone(), idle)],
+            &[(key, retitled)]
+        ));
+    }
+
+    #[test]
+    fn passive_items_get_no_slot_but_attention_items_do() {
+        let item = |id: &str, status: Status| {
+            (
+                ItemKey::new(":1.9", "/StatusNotifierItem").expect("key"),
+                ItemProps {
+                    id: id.into(),
+                    status,
+                    ..ItemProps::default()
+                },
+            )
+        };
+        let shown = visible_entries(vec![
+            item("idle", Status::Passive),
+            item("chat", Status::NeedsAttention),
+            item("app", Status::Active),
+        ]);
+        let ids: Vec<&str> = shown.iter().map(|(_, props)| props.id.as_str()).collect();
+        assert_eq!(ids, ["chat", "app"]);
     }
 
     #[test]
