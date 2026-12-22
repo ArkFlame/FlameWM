@@ -47,7 +47,6 @@ pub(crate) fn monotonic_ms() -> u64 {
     u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Cached thumbnail: `(w, h, pixels)`.
 /// A cached preview. `hash` is `pixel_hash` of `pixels`, computed once when the capture is stored,
 /// so every switcher signal reuses it instead of rehashing the buffer.
 #[derive(Debug)]
@@ -147,6 +146,10 @@ pub(crate) struct ThumbProvider {
     /// recapture waits for `RECAPTURE_MIN_MS`, so a repeating repaint cannot capture every turn.
     /// A clean capture clears the mark and exempts the first following damage.
     last_capture_stale: HashSet<u32>,
+    /// Replacements held back by `RECAPTURE_MIN_MS`, with the key to capture and the time (ms) it
+    /// becomes due. `pump` queues them when due, so the final paint of a burst is captured even when
+    /// no further DAMAGE event arrives. At most one entry per window.
+    deferred: HashMap<u32, (ThumbKey, u64)>,
     /// Windows whose cached thumbnail was captured right after a successful arm, with the capture
     /// time (ms). Reused without a capture only while younger than `CLEAN_TTL_MS` and not stale.
     clean: HashMap<u32, u64>,
@@ -193,16 +196,24 @@ impl ThumbProvider {
             .last_attempt
             .get(&window)
             .is_some_and(|&at| now_ms.saturating_sub(at) < RECAPTURE_MIN_MS);
-        let recapture = !hidden
-            && (!fresh || !exact || self.stale.contains(&window))
-            && (!throttled || !self.last_capture_stale.contains(&window));
-        if recapture {
+        let wanted = !hidden && (!fresh || !exact || self.stale.contains(&window));
+        let held = throttled && self.last_capture_stale.contains(&window);
+        if wanted && !held {
+            self.deferred.remove(&window);
             self.pending.retain(|k| k.window != window);
             self.pending.push_back(key);
+        } else if wanted {
+            // Held back by the throttle: `pump` queues this key once the interval has elapsed, so
+            // the loop wakes for it without another DAMAGE event.
+            let due = self
+                .last_attempt
+                .get(&window)
+                .map_or(now_ms, |&at| at.saturating_add(RECAPTURE_MIN_MS));
+            self.deferred.insert(window, (key, due));
+        } else {
+            self.deferred.remove(&window);
         }
-        let Some(cached_key) = cached_key else {
-            return None;
-        };
+        let cached_key = cached_key?;
         self.cache.get(cached_key)
     }
 
@@ -227,6 +238,7 @@ impl ThumbProvider {
     /// cached frames stay (LRU-bounded).
     pub(crate) fn end_session(&mut self) {
         self.pending.clear();
+        self.deferred.clear();
         self.hidden.clear();
     }
 
@@ -234,6 +246,7 @@ impl ThumbProvider {
     pub(crate) fn forget(&mut self, window: u32) {
         self.cache.remove_window(window);
         self.pending.retain(|k| k.window != window);
+        self.deferred.remove(&window);
         self.stale.remove(&window);
         self.last_attempt.remove(&window);
         self.last_capture_stale.remove(&window);
@@ -249,6 +262,20 @@ impl ThumbProvider {
             self.clean.remove(&window);
             self.stale.insert(window);
             self.pending.retain(|k| k.window != window);
+            // Nothing else requests a replacement while no paint arrives, so the new size is held
+            // back like any other replacement and queued when its interval elapses.
+            if !self.hidden.contains(&window) {
+                let due = self
+                    .last_attempt
+                    .get(&window)
+                    .map_or(0, |&at| at.saturating_add(RECAPTURE_MIN_MS));
+                let key = ThumbKey {
+                    window,
+                    src_w,
+                    src_h,
+                };
+                self.deferred.insert(window, (key, due));
+            }
         }
     }
 
@@ -262,6 +289,20 @@ impl ThumbProvider {
         self.last_attempt.clear();
         self.last_capture_stale.clear();
         self.pending.clear();
+        self.deferred.clear();
+    }
+
+    /// Queues the held-back replacements whose interval has elapsed. Each window has at most one.
+    fn promote_due(&mut self, now_ms: u64) {
+        let pending = &mut self.pending;
+        self.deferred.retain(|&window, &mut (key, due)| {
+            if due > now_ms {
+                return true;
+            }
+            pending.retain(|k| k.window != window);
+            pending.push_back(key);
+            false
+        });
     }
 
     /// Refreshes the root lock flag at most once per `LOCK_TTL_MS`. `force` is for the
@@ -294,8 +335,13 @@ impl ThumbProvider {
     ) -> usize {
         let mut stored = 0;
         if self.observe_lock(source, false) {
+            // Queued captures wait for the unlock; the UI requests them again afterwards. Clearing
+            // `deferred` too keeps the loop from waking on a due time nothing will ever promote.
+            self.pending.clear();
+            self.deferred.clear();
             return 0;
         }
+        self.promote_due(source.now_ms());
         while let Some(&key) = self.pending.front() {
             if !source
                 .state(key.window)
@@ -390,6 +436,14 @@ impl ThumbProvider {
 
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Milliseconds until the earliest held-back replacement is due; `None` when none is held.
+    pub(crate) fn next_due_in(&self, now_ms: u64) -> Option<u64> {
+        self.deferred
+            .values()
+            .map(|&(_, due)| due.saturating_sub(now_ms))
+            .min()
     }
 }
 
@@ -1035,5 +1089,33 @@ mod tests {
             p.request(key(1), s.now_ms).is_none(),
             "pre-lock pixels are never served, stale or not"
         );
+    }
+
+    #[test]
+    fn throttled_final_paint_is_captured_without_another_damage() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        turn(&mut p, &mut s, &mut b); // clean capture at t=0
+
+        // The first repaint is captured at once; that capture is not clean.
+        p.damage(1);
+        s.now_ms = 1;
+        assert!(p.request(key(1), 1).is_some());
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+
+        // A second repaint inside the interval keeps the last frame and is held back, not dropped.
+        s.now_ms = 2;
+        p.damage(1);
+        assert!(p.request(key(1), 2).is_some());
+        assert_eq!(p.pending_len(), 0, "held back by the throttle");
+        assert_eq!(p.next_due_in(2), Some(RECAPTURE_MIN_MS - 1));
+
+        // No further DAMAGE arrives. The loop wakes when due and captures the final paint.
+        s.now_ms = 1 + RECAPTURE_MIN_MS;
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert_eq!(s.captures, vec![1, 1, 1]);
+        assert_eq!(p.next_due_in(s.now_ms), None);
     }
 }

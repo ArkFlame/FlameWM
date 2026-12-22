@@ -842,9 +842,18 @@ impl<C: Connection> Wm<'_, C> {
         stored
     }
 
-    /// True while an open switcher still has captures queued (the loop must not sleep).
-    pub(crate) fn switcher_thumbs_pending(&self) -> bool {
-        self.switcher.is_open() && self.switcher_thumbs.pending_len() > 0
+    /// How long the loop may sleep for an open switcher's thumbnails: 1 ms while captures are
+    /// queued, otherwise until the earliest throttled replacement is due. `None` when idle.
+    pub(crate) fn switcher_thumbs_wait(&self) -> Option<std::time::Duration> {
+        if !self.switcher.is_open() {
+            return None;
+        }
+        if self.switcher_thumbs.pending_len() > 0 {
+            return Some(std::time::Duration::from_millis(1));
+        }
+        self.switcher_thumbs
+            .next_due_in(monotonic_ms())
+            .map(|ms| std::time::Duration::from_millis(ms.max(1)))
     }
 
     /// Dispatches one key press while the switcher is open. Shared by both key feeds.

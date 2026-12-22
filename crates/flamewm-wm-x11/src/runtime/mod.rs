@@ -832,9 +832,8 @@ fn run_session(
             if let Some(delay) = wm.ping_wait_timeout(std::time::Instant::now()) {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
-            // Queued switcher captures run on the next turn, not on the next input event.
-            if wm.switcher_thumbs_pending() {
-                let delay = std::time::Duration::from_millis(1);
+            // Queued switcher captures run next turn; a throttled replacement wakes at its due time.
+            if let Some(delay) = wm.switcher_thumbs_wait() {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             drop(host_guard);
