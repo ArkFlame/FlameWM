@@ -54,6 +54,16 @@ pub(crate) struct PendingJob {
 }
 
 impl<T: ControlTransport> SettingsApplication<T> {
+    /// A capture cancelled before its begin's reply lands must not re-arm key handling then, so
+    /// every queued begin loses its arming follow.
+    pub(crate) fn disarm_pending_hotkey_arms(&mut self) {
+        for pending in &mut self.pending_jobs {
+            if matches!(pending.follow, JobFollow::ArmHotkey) {
+                pending.follow = JobFollow::None;
+            }
+        }
+    }
+
     /// Starts the control worker for a live window. Fixture runs keep every write on the UI-side
     /// client.
     pub(crate) fn start_settings_worker(&mut self) {
@@ -407,5 +417,60 @@ mod keep_display_tests {
             state: display_state(None),
         });
         assert!(error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod hotkey_arm_tests {
+    use flamewm_settings_core::SettingsClient;
+
+    use super::*;
+    use crate::control::SettingsReply;
+    use crate::test_transport::ScriptedTransport;
+
+    #[test]
+    fn a_begin_reply_landing_after_a_focus_loss_cancel_leaves_the_recorder_disarmed() {
+        let mut app = SettingsApplication::new(ScriptedTransport::default());
+        // The begin is queued with its arming follow; focus is lost, so the cancel queues behind it.
+        app.pending_jobs.push_back(PendingJob {
+            seq: 1,
+            follow: JobFollow::ArmHotkey,
+        });
+        app.disarm_pending_hotkey_arms();
+        app.pending_jobs.push_back(PendingJob {
+            seq: 2,
+            follow: JobFollow::None,
+        });
+        let idle = || SettingsClient::new(ScriptedTransport::default()).state();
+        let (_, error) = app.adopt_finished_job(SettingsReply {
+            seq: 1,
+            result: Ok(()),
+            state: idle(),
+        });
+        assert!(error.is_none());
+        assert!(!app.hotkey_armed, "a late begin reply must not re-arm a cancelled capture");
+        let (_, error) = app.adopt_finished_job(SettingsReply {
+            seq: 2,
+            result: Ok(()),
+            state: idle(),
+        });
+        assert!(error.is_none());
+        assert!(!app.hotkey_armed);
+    }
+
+    #[test]
+    fn a_begin_still_queued_arms_when_no_focus_loss_cancelled_it() {
+        let mut app = SettingsApplication::new(ScriptedTransport::default());
+        app.pending_jobs.push_back(PendingJob {
+            seq: 1,
+            follow: JobFollow::ArmHotkey,
+        });
+        let (_, error) = app.adopt_finished_job(SettingsReply {
+            seq: 1,
+            result: Ok(()),
+            state: SettingsClient::new(ScriptedTransport::default()).state(),
+        });
+        assert!(error.is_none());
+        assert!(app.hotkey_armed);
     }
 }

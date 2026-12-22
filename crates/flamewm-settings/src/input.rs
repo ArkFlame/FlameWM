@@ -77,6 +77,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if !self.hotkey_capture_open() {
             return Ok(());
         }
+        self.disarm_pending_hotkey_arms();
         self.submit_job(SettingsJob::CancelHotkeyCapture, JobFollow::None)?;
         self.hotkey_armed = false;
         self.settle(document)
