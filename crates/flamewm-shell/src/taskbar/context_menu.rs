@@ -119,10 +119,13 @@ pub fn workspace_action(
         return None;
     }
     match row {
-        WORKSPACE_ROW_ACTIVATE => Some(ContextAction::ActivateWorkspace {
-            index,
-            expected_revision: snapshot.revision,
-        }),
+        // Matches `workspace_menu`'s `enabled` rule: the active workspace's Activate row is disabled.
+        WORKSPACE_ROW_ACTIVATE => (index != snapshot.active_index).then_some(
+            ContextAction::ActivateWorkspace {
+                index,
+                expected_revision: snapshot.revision,
+            },
+        ),
         WORKSPACE_ROW_INSERT_AFTER => Some(ContextAction::InsertWorkspaceAfter {
             index,
             expected_revision: snapshot.revision,
@@ -351,6 +354,23 @@ mod taskbar_menu_tests {
             };
             row_for(TASK_MENU_HTML, &format!("context-workspace-{id}"));
         }
+    }
+
+    #[test]
+    fn workspace_activate_is_refused_on_the_active_workspace_only() {
+        let snapshot = WorkspaceSnapshot {
+            revision: 1,
+            count: 2,
+            active_index: 0,
+            last_index: None,
+            occupancy: Vec::new(),
+            names: vec!["1".to_owned(), "2".to_owned()],
+        };
+        assert!(workspace_action(&snapshot, 0, WORKSPACE_ROW_ACTIVATE).is_none());
+        assert!(matches!(
+            workspace_action(&snapshot, 1, WORKSPACE_ROW_ACTIVATE),
+            Some(ContextAction::ActivateWorkspace { index: 1, .. })
+        ));
     }
 
     #[test]

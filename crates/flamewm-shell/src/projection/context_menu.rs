@@ -4,6 +4,9 @@ use super::*;
 
 use crate::taskbar::context_menu::TASK_OVERFLOW_MENU_ROWS;
 
+/// Fade of a disabled menu row; the same 0.4 the dock uses for its off-bar slots.
+const DISABLED_ROW_OPACITY: f32 = 0.4;
+
 pub fn project_context_menu(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
@@ -65,12 +68,21 @@ pub fn project_context_menu(
                 let actions = crate::taskbar::context_menu::workspace_menu(workspaces, *index)
                     .into_iter()
                     .filter_map(|(entry, _)| match entry {
-                        flamewm_ui_core::MenuEntry::Action { id, .. } => Some(id),
+                        flamewm_ui_core::MenuEntry::Action { id, enabled, .. } => {
+                            Some((id, enabled))
+                        }
                         _ => None,
                     });
-                for (row, mut id) in actions.enumerate() {
+                for (row, (mut id, enabled)) in actions.enumerate() {
                     id.insert_str(0, "context-workspace-");
                     document.visible(&id, true)?;
+                    // A disabled row (the active workspace's Activate) is dimmed and marked; its action is refused.
+                    document.opacity(&id, if enabled { 1.0 } else { DISABLED_ROW_OPACITY })?;
+                    document.attribute(
+                        &id,
+                        "aria-disabled",
+                        if enabled { "false" } else { "true" },
+                    )?;
                     mark_menu_row(document, &id, overflow_highlight == Some(row))?;
                 }
             }
@@ -200,8 +212,64 @@ pub(super) fn mark_menu_row(
 
 #[cfg(test)]
 mod tests {
+    use super::{project_context_menu, DISABLED_ROW_OPACITY};
+    use crate::runtime::{ContextMenuKind, ContextMenuState, ShellSnapshot};
+    use crate::test_recorder::{NullDocument, Recording};
+    use flamewm_api::settings::SettingsSnapshot;
+    use flamewm_api::workspace::WorkspaceSnapshot;
+
     const TASK_MENU_HTML: &str = include_str!("../../../../ui/shell/task-menu.html");
     const SHELL_CSS: &str = include_str!("../../../../ui/shell/flamewm.css");
+
+    #[test]
+    fn active_workspace_activate_row_is_dimmed_and_marked_disabled() {
+        let snapshot = ShellSnapshot {
+            workspaces: Some(WorkspaceSnapshot {
+                revision: 1,
+                count: 2,
+                active_index: 0,
+                last_index: None,
+                occupancy: Vec::new(),
+                names: vec!["1".to_owned(), "2".to_owned()],
+            }),
+            ..ShellSnapshot::default()
+        };
+        let state = ContextMenuState {
+            kind: ContextMenuKind::Workspace { index: 0 },
+            revision: 1,
+            output: None,
+            interaction: None,
+            anchor: None,
+        };
+        let mut inner = NullDocument;
+        let mut document = Recording::new(&mut inner);
+        project_context_menu(
+            &mut document,
+            &snapshot,
+            &SettingsSnapshot::new(1),
+            Some(&state),
+            &[],
+            None,
+        )
+        .unwrap();
+        let recorded = &document.recorded;
+        assert_eq!(
+            recorded.opacities.get("context-workspace-activate"),
+            Some(&DISABLED_ROW_OPACITY)
+        );
+        assert_eq!(
+            recorded.attribute("context-workspace-activate", "aria-disabled"),
+            Some("true")
+        );
+        assert_eq!(
+            recorded.opacities.get("context-workspace-insert-after"),
+            Some(&1.0)
+        );
+        assert_eq!(
+            recorded.attribute("context-workspace-insert-after", "aria-disabled"),
+            Some("false")
+        );
+    }
 
     #[test]
     fn favorite_context_icons_use_the_yellow_symbolic_foreground() {
