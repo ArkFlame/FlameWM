@@ -1315,7 +1315,7 @@ pub(crate) fn tray_state(
     }
 }
 
-/// Bundled Breeze glyph for one core network icon role, as (document source
+/// Bundled glyph for one core network icon role, as (document source
 /// name, embedded SVG bytes). The `Wifi*` tiers come from
 /// `wifi_icon(strength_percent)` in flamewm-shell-core; the disabled/offline
 /// roles and the wired glyph win there over strength.
@@ -1326,6 +1326,8 @@ pub(crate) fn tray_state(
 /// `currentColor` glyphs) but at the tray icon's display size, so a tier swap
 /// paints a raster sized for the rect it lands in instead of the SVG's
 /// natural size resampled at paint time.
+/// The partial-strength glyphs layer the active Breeze paths over a dim full
+/// signal so inactive arcs remain visible after symbolic foreground tinting.
 #[must_use]
 fn wifi_tray_asset(icon: flamewm_ui_core::IconRole) -> (&'static str, &'static [u8]) {
     use flamewm_ui_core::IconRole;
@@ -1335,20 +1337,20 @@ fn wifi_tray_asset(icon: flamewm_ui_core::IconRole) -> (&'static str, &'static [
             include_bytes!("../../../../assets/web/breeze/network-wireless-signal-excellent.svg"),
         ),
         IconRole::Wifi75 => (
-            "assets/breeze/network-wireless-signal-good.svg",
-            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-good.svg"),
+            "assets/flamewm/network-wireless-signal-good.svg",
+            include_bytes!("../../../../assets/web/flamewm/network-wireless-signal-good.svg"),
         ),
         IconRole::Wifi50 => (
-            "assets/breeze/network-wireless-signal-fair.svg",
-            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-fair.svg"),
+            "assets/flamewm/network-wireless-signal-fair.svg",
+            include_bytes!("../../../../assets/web/flamewm/network-wireless-signal-fair.svg"),
         ),
         IconRole::Wifi25 => (
-            "assets/breeze/network-wireless-signal-weak.svg",
-            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-weak.svg"),
+            "assets/flamewm/network-wireless-signal-weak.svg",
+            include_bytes!("../../../../assets/web/flamewm/network-wireless-signal-weak.svg"),
         ),
         IconRole::Wifi0 => (
-            "assets/breeze/network-wireless-signal-none.svg",
-            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-none.svg"),
+            "assets/flamewm/network-wireless-signal-none.svg",
+            include_bytes!("../../../../assets/web/flamewm/network-wireless-signal-none.svg"),
         ),
         IconRole::NetworkOffline => (
             "assets/breeze/network-wireless-disconnected.svg",
@@ -1916,6 +1918,8 @@ pub fn brightness_step_action(
 mod record_tests;
 #[cfg(test)]
 mod template_tests;
+#[cfg(test)]
+mod wifi_tray_tests;
 
 #[cfg(test)]
 mod task_overflow_tests {
