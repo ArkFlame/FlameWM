@@ -128,15 +128,20 @@ impl DesktopModel {
 
         // Stored cells are reserved before any unstored entry is placed, so a
         // new entry never takes the cell of a stored entry that sorts after it.
+        // `in_grid` holds the stored cells already inside the grid. An entry stored past the
+        // grid edge (or a shrunken grid) is clamped onto the edge, and takes that cell only when
+        // no in-grid entry holds it, so name order never displaces an in-grid entry.
         let mut reserved = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
+        let mut in_grid = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
         for entry in &entries {
             if let Some(position) = self.positions.get(&entry.path()) {
                 let output = migrated_output(&position.output, default_output);
                 if let Some(grid) = grids.get(&output) {
-                    reserved
-                        .entry(output)
-                        .or_default()
-                        .insert(grid.clamp_cell(position.cell));
+                    let cell = grid.clamp_cell(position.cell);
+                    if cell == position.cell {
+                        in_grid.entry(output.clone()).or_default().insert(cell);
+                    }
+                    reserved.entry(output).or_default().insert(cell);
                 }
             }
         }
@@ -155,8 +160,12 @@ impl DesktopModel {
                 position.output = migrated_output(&position.output, default_output);
                 if let Some(grid) = grids.get(&position.output) {
                     let wanted = grid.clamp_cell(position.cell);
+                    let held_in_grid = wanted != position.cell
+                        && in_grid
+                            .get(&position.output)
+                            .is_some_and(|cells| cells.contains(&wanted));
                     let output_assigned = assigned.entry(position.output.clone()).or_default();
-                    position.cell = if output_assigned.insert(wanted) {
+                    position.cell = if !held_in_grid && output_assigned.insert(wanted) {
                         wanted
                     } else {
                         let used = occupied.entry(position.output.clone()).or_default();
@@ -432,6 +441,48 @@ mod tests {
         cells.sort();
         cells.dedup();
         assert_eq!(cells.len(), 3, "overflow entry must not share a cell");
+    }
+
+    #[test]
+    fn rescan_clamped_entry_never_displaces_an_in_grid_entry() {
+        let root = unique_test_root("flamewm-model-clamp-yields");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // "alpha" sorts first but is stored past the 2-column grid edge; it clamps to (1,0),
+        // which "zed" holds in-grid. zed must keep its cell and alpha takes the free (0,0).
+        fs::write(root.join("alpha"), b"").unwrap();
+        fs::write(root.join("zed"), b"").unwrap();
+        let grid = GridConfig::compute(flamewm_api::Rect::new(0, 0, 192, 96), 100);
+        assert_eq!((grid.columns, grid.rows), (2, 1));
+        let output = OutputId::new("default");
+        let mut model = DesktopModel::default();
+        model.set_position(
+            root.join("alpha"),
+            StoredPosition {
+                output: output.clone(),
+                cell: Cell::new(2, 0),
+            },
+        );
+        model.set_position(
+            root.join("zed"),
+            StoredPosition {
+                output: output.clone(),
+                cell: Cell::new(1, 0),
+            },
+        );
+        model.rescan(&root, &output, grid).unwrap();
+        let cell_of = |name: &str| {
+            model
+                .items()
+                .find(|item| item.display_name == name)
+                .map(|item| item.cell)
+                .unwrap()
+        };
+        let zed_cell = cell_of("zed");
+        let alpha_cell = cell_of("alpha");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(zed_cell, Cell::new(1, 0));
+        assert_eq!(alpha_cell, Cell::new(0, 0));
     }
 
     #[test]
