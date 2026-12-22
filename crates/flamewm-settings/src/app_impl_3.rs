@@ -673,7 +673,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "a11y-reduced-motion-off",
             ),
             ("stickyKeys", "a11y-sticky-keys-on", "a11y-sticky-keys-off"),
-            ("slowKeys", "a11y-slow-keys-on", "a11y-slow-keys-off"),
             (
                 "shakeToLocate",
                 "a11y-shake-locate-on",

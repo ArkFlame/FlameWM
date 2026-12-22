@@ -120,7 +120,6 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "a11y-sticky-keys-off",
         false,
     ),
-    ("slowKeys", "a11y-slow-keys-on", "a11y-slow-keys-off", false),
     (
         "shakeToLocate",
         "a11y-shake-locate-on",
