@@ -25,6 +25,16 @@ fn shim(dir: &Path) -> PathBuf {
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A parallel test can fork while our write fd is open, which makes exec fail with
+    // ETXTBSY (26) for a moment: prove the shim is runnable before handing it out.
+    for _ in 0..100 {
+        match std::process::Command::new(&path).arg("true").status() {
+            Err(error) if error.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
     path
 }
 
