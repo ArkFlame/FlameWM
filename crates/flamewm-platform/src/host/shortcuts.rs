@@ -61,15 +61,6 @@ impl<E: EnginePorts> PlatformHost<E> {
         Err(error)
     }
 
-    pub fn apply_shortcuts(
-        &mut self,
-        bindings: &std::collections::BTreeMap<String, KeyBinding>,
-        expected_revision: u64,
-    ) -> FlameResult<()> {
-        self.shortcuts
-            .apply(&mut self.engine, bindings, expected_revision)
-    }
-
     /// Suspends every shortcut grab for a Settings capture lease. See `ShortcutService::begin_capture`.
     pub fn begin_hotkey_capture(
         &mut self,

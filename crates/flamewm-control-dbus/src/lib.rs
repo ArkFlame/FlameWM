@@ -414,7 +414,6 @@ fn publishes_shortcuts_changed(request: &ControlRequest) -> bool {
         ControlRequest::SetShortcut { .. }
             | ControlRequest::ClearShortcut { .. }
             | ControlRequest::ResetShortcut { .. }
-            | ControlRequest::ApplyShortcuts { .. }
     )
 }
 
@@ -1905,10 +1904,6 @@ mod tests {
             },
             ControlRequest::ResetShortcut {
                 action: "window.close".to_owned(),
-                expected_revision: 8,
-            },
-            ControlRequest::ApplyShortcuts {
-                bindings: std::collections::BTreeMap::new(),
                 expected_revision: 8,
             },
         ];

@@ -45,7 +45,6 @@ impl MutationLane {
             ControlRequest::SetShortcut { .. }
             | ControlRequest::ClearShortcut { .. }
             | ControlRequest::ResetShortcut { .. }
-            | ControlRequest::ApplyShortcuts { .. }
             | ControlRequest::BeginHotkeyCapture { .. }
             | ControlRequest::EndHotkeyCapture { .. } => Self::Shortcuts,
             ControlRequest::SetPanelEdge { .. }

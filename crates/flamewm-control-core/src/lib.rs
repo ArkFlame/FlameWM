@@ -5,7 +5,6 @@
 //! uses the external-reactor `dbus` adapter so `FlameWM` retains one desktop event loop.
 
 use core::fmt;
-use std::collections::BTreeMap;
 
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::display::{DisplaySnapshot, OutputPlacement, Rotation, TopologyChange};
@@ -15,7 +14,7 @@ use flamewm_api::resource_status::ResourceStatus;
 use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::settings::{SettingsSnapshot, SettingsTransaction};
 use flamewm_api::shell_bootstrap::ShellBootstrapSnapshot;
-use flamewm_api::shortcuts::{KeyBinding, ShortcutSnapshot};
+use flamewm_api::shortcuts::ShortcutSnapshot;
 use flamewm_api::system::{SystemAction, SystemSnapshot};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::WorkspaceSnapshot;
@@ -169,10 +168,6 @@ pub enum ControlRequest {
     },
     ResetShortcut {
         action: String,
-        expected_revision: u64,
-    },
-    ApplyShortcuts {
-        bindings: BTreeMap<String, KeyBinding>,
         expected_revision: u64,
     },
     /// Suspends every WM shortcut grab so Settings receives raw keys (bare Super included).
@@ -495,10 +490,6 @@ impl Dispatcher {
                 action,
                 expected_revision,
             } => unit(host.reset_shortcut(&action, expected_revision))?,
-            ControlRequest::ApplyShortcuts {
-                bindings,
-                expected_revision,
-            } => unit(host.apply_shortcuts(&bindings, expected_revision))?,
             ControlRequest::BeginHotkeyCapture {
                 action,
                 expected_revision,

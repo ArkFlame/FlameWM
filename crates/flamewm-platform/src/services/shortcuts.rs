@@ -131,17 +131,6 @@ impl ShortcutService {
         })
     }
 
-    pub fn apply<P: ShortcutPort>(
-        &mut self,
-        port: &mut P,
-        bindings: &BTreeMap<String, KeyBinding>,
-        expected_revision: u64,
-    ) -> FlameResult<()> {
-        self.mutate(port, expected_revision, |registry| {
-            registry.replace_all(bindings)
-        })
-    }
-
     /// Refuses during capture or on a stale revision, applies `edit` to a candidate copy, then commits it.
     fn mutate<P: ShortcutPort>(
         &mut self,
@@ -162,7 +151,7 @@ impl ShortcutService {
         Ok(())
     }
 
-    /// Startup grab of the effective set through the same prepare/commit port path as `apply`.
+    /// Startup grab of the effective set through the same prepare/commit port path as `mutate`.
     /// No equality short-circuit: the registry starts at defaults, so the first grab must reach the port
     /// even when the effective set equals the defaults.
     pub fn commit_startup<P: ShortcutPort>(

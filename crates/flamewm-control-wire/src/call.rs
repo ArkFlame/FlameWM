@@ -538,9 +538,6 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
         ControlRequest::SessionAction(action) => {
             WireCall::new(IFACE_SESSION, session_method(*action), Vec::new())
         }
-        ControlRequest::ApplyShortcuts { .. } => {
-            return Err(invalid("ApplyShortcuts has no D-Bus method"));
-        }
     };
     Ok(call)
 }
