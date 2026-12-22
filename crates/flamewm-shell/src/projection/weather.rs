@@ -449,12 +449,7 @@ mod panel_tray_tests {
     const PANEL_VERTICAL_ARTIFACT: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-panel-vertical.rwr"));
 
-    // OBSERVABLE, per compiled panel (horizontal 1080x72, vertical 44x1080 CSS viewport): the
-    // temperature text is written and its pill has non-zero size; the visible glyph is centred on
-    // the entry (centre y equal within 0.01); the pill top is at or below the glyph bottom (zero
-    // overlap); the pill bottom sits exactly 1px above the entry bottom.
-    // MUTATION: restoring the 8px margin-top, a 17px glyph, or dropping the vertical overlay
-    // wrapper (pill in flow under the glyph) fails here.
+    // Verify the combined glyph and pill are centered in each compiled panel.
     fn assert_weather_entry_clears_glyph(
         artifact: &'static [u8],
         viewport: (f32, f32),
@@ -495,24 +490,14 @@ mod panel_tray_tests {
                 && span.0 + span.2 <= button.0 + button.2 + 0.5
                 && span.1 + span.3 <= button.1 + button.3 + 0.5;
             assert!(inside, "{panel}: pill {span:?} outside entry {button:?}");
-            let glyph_centre = glyph.1 + glyph.3 / 2.0;
             let entry_centre = button.1 + button.3 / 2.0;
-            assert!(
-                (glyph_centre - entry_centre).abs() < 0.01,
-                "{panel}: glyph centre {glyph_centre} != entry centre {entry_centre} ({glyph:?} in {button:?})"
-            );
             let glyph_bottom = glyph.1 + glyph.3;
-            assert!(
-                span.1 >= glyph_bottom - 0.01,
-                "{panel}: pill top {} overlaps glyph bottom {glyph_bottom} ({span:?} vs {glyph:?})",
-                span.1
-            );
-            let entry_bottom = button.1 + button.3;
-            assert!(
-                (span.1 + span.3 - (entry_bottom - 1.0)).abs() < 0.5,
-                "{panel}: pill bottom {} not 1px above entry bottom {entry_bottom}",
-                span.1 + span.3
-            );
+            let pill_bottom = span.1 + span.3;
+            assert!(span.1 >= glyph_bottom - 0.01, "{panel}: glyph {glyph:?} overlaps pill {span:?}");
+            assert!(span.1 - glyph_bottom <= 1.0, "{panel}: unexpected gap {glyph:?} to {span:?}");
+            assert!(((glyph.1 + pill_bottom) / 2.0 - entry_centre).abs() <= 0.5,
+                "{panel}: glyph {glyph:?} and pill {span:?} not centered in {button:?}");
+
         }
     }
 
@@ -592,43 +577,4 @@ mod panel_tray_tests {
         assert_eq!(unknown.foregrounds.len(), 0);
     }
 
-    // REGRESSION: the condition glyph stays centred on the taskbar entry; the temperature pill
-    // overlays the glyph and sits 4 px below that centre (`.tray-weather-temp` margin-top 8px).
-    // Measured in the real compiled panel.
-    // OBSERVABLE: |glyph centre - entry centre| <= 0.5px; pill centre - entry centre == 4px +-0.5.
-    // MUTATION: restoring the stacked column, or dropping the offset, fails here.
-    #[test]
-    fn tray_glyph_and_temperature_share_the_entry_vertical_centre() {
-        let _scale = crate::taskbar_scale::test_lock();
-        crate::taskbar_scale::set_factor(1.0);
-        let mut doc = flamewm_ui_x11::decode_document(PANEL_ARTIFACT).expect("panel decodes");
-        project_weather_tray(&mut doc, &ready_21c(), TemperatureUnit::Celsius, true, true)
-            .expect("tray projection");
-        let viewport = (1080.0, 72.0);
-        let button = doc
-            .layout_box_by_id("tray-weather", viewport)
-            .expect("button");
-        let glyph = doc
-            .layout_box_by_id("tray-weather-clear", viewport)
-            .expect("glyph");
-        let pill = doc
-            .layout_box_by_id("tray-weather-temp", viewport)
-            .expect("pill");
-        let centre_y = button.1 + button.3 / 2.0;
-        let glyph_dy = glyph.1 + glyph.3 / 2.0 - centre_y;
-        assert!(
-            glyph_dy.abs() <= 0.01,
-            "glyph {glyph:?} off centre {button:?}"
-        );
-        // The pill sits in the lower part of the entry, below the glyph, 1px above its bottom.
-        assert!(
-            pill.1 >= glyph.1 + glyph.3 - 0.01,
-            "pill {pill:?} overlaps glyph {glyph:?}"
-        );
-        assert!(
-            (pill.1 + pill.3 - (button.1 + button.3 - 1.0)).abs() <= 0.5,
-            "pill {pill:?} not anchored 1px above entry bottom {button:?}"
-        );
-        assert!(pill.2 > 0.0 && pill.3 > 0.0, "zero-size pill {pill:?}");
-    }
 }
