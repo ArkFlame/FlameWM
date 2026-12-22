@@ -85,6 +85,20 @@ fn an_out_of_range_palette_index_clamps_to_the_last_entry() {
 }
 
 #[test]
+fn an_out_of_range_rgb_component_clamps_instead_of_wrapping() {
+    let mut screen = Screen::new(10, 1, 0);
+    // `as u8` wrapped 256 to 0 and 300 to 44; every RGB form clamps each component to 255 like the palette index.
+    feed(
+        &mut screen,
+        b"\x1b[38;2;256;0;0mA\x1b[0m\x1b[38:2::300:0:0mB\x1b[0m\x1b[48;2;0;300;256mC",
+    );
+    let row = screen.line(0);
+    assert_eq!(row[0].fg, Color::Rgb(255, 0, 0));
+    assert_eq!(row[1].fg, Color::Rgb(255, 0, 0));
+    assert_eq!(row[2].bg, Color::Rgb(0, 255, 255));
+}
+
+#[test]
 fn underline_colour_operands_are_consumed_not_applied_as_sgr() {
     let mut screen = Screen::new(10, 2, 10);
     // Semicolon-form operands (2, 0, 255, 0) must not set dim or reset the pen; colon form is one group.
