@@ -965,6 +965,11 @@ fn parse_metadata(item: &MessageItem, changes: &mut PropertyChanges) -> FlameRes
 }
 
 fn artists(item: &MessageItem) -> FlameResult<String> {
+    // Some players send a single artist as a plain string. The C reference (`updateString`) and the
+    // Lingmo MPRIS applet accept it, so it is shown instead of rejecting the whole player.
+    if let MessageItem::Str(artist) = item {
+        return Ok(clip_text(artist));
+    }
     let MessageItem::Array(values) = item else {
         return Err(FlameError::invalid("MPRIS artist metadata is not an array"));
     };
@@ -1298,5 +1303,17 @@ mod tests {
         apply_changes(&mut info, changes);
         assert_eq!(info.track_title, "New title");
         assert_eq!(info.artist, "");
+    }
+
+    #[test]
+    fn plain_string_artist_is_kept_instead_of_rejecting_the_metadata() {
+        let metadata = MessageItem::new_dict(vec![(
+            MessageItem::Str("xesam:artist".to_owned()),
+            MessageItem::Variant(Box::new(MessageItem::Str("Solo artist".to_owned()))),
+        )])
+        .expect("valid metadata dict");
+        let mut changes = PropertyChanges::default();
+        parse_metadata(&metadata, &mut changes).expect("string artist parses");
+        assert_eq!(changes.artist.as_deref(), Some("Solo artist"));
     }
 }
