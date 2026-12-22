@@ -380,13 +380,7 @@ impl Dispatcher {
                 // below mutates the desktop before the response is built, so reuse it instead
                 // of sweeping every window property a second time.
                 let windows = host.cached_windows().to_vec();
-                let windows_revision = windows
-                    .iter()
-                    .map(|window| window.state_generation)
-                    .max()
-                    .unwrap_or(0);
                 ControlResponse::ShellBootstrap(ShellBootstrapSnapshot {
-                    windows_revision,
                     windows,
                     workspaces: host.workspace_snapshot()?,
                     panels: host.panels_snapshot(),

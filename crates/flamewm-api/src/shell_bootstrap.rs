@@ -9,7 +9,6 @@ use crate::workspace::WorkspaceSnapshot;
 /// Consistent shell startup projection returned by one control request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellBootstrapSnapshot {
-    pub windows_revision: u64,
     pub windows: Vec<WindowSnapshot>,
     pub workspaces: WorkspaceSnapshot,
     pub panels: PanelsSnapshot,

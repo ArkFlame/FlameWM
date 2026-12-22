@@ -385,7 +385,6 @@ fn shell_bootstrap_round_trips_aggregate_snapshots() {
     use flamewm_api::workspace::WorkspaceSnapshot;
     let call = WireCall::new(IFACE_ROOT, "GetShellBootstrap", Vec::new());
     let source = ShellBootstrapSnapshot {
-        windows_revision: 9,
         windows: vec![window_fixture()],
         workspaces: WorkspaceSnapshot {
             revision: 3,

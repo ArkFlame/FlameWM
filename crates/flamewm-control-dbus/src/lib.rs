@@ -1703,7 +1703,6 @@ mod tests {
             Vec::new(),
         );
         let source = ShellBootstrapSnapshot {
-            windows_revision: 1,
             windows: Vec::new(),
             workspaces: WorkspaceSnapshot {
                 revision: 2,

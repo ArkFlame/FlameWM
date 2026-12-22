@@ -120,7 +120,6 @@ pub(crate) fn shell_bootstrap_snapshot(
     dict: &WireDict,
 ) -> Result<ShellBootstrapSnapshot, ControlError> {
     Ok(ShellBootstrapSnapshot {
-        windows_revision: dict_u64(dict, "windowsRevision")?,
         windows: required_array(dict_value(dict, "windows")?, "windows")?
             .iter()
             .map(window_snapshot)

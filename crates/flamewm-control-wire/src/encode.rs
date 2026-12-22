@@ -96,7 +96,6 @@ pub fn workspace_dict(snapshot: &WorkspaceSnapshot) -> WireDict {
 #[must_use]
 pub fn shell_bootstrap_dict(snapshot: &ShellBootstrapSnapshot) -> WireDict {
     dict_of([
-        ("windowsRevision", WireValue::U64(snapshot.windows_revision)),
         (
             "windows",
             WireValue::Array(snapshot.windows.iter().map(window_wire_value).collect()),
