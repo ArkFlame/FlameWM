@@ -346,6 +346,74 @@ pub fn desktop_id_for_path(path: &Path) -> DesktopAppId {
     )
 }
 
+#[must_use]
+pub fn desktop_file_is_trusted(path: &Path) -> bool {
+    desktop_file_is_trusted_in(path, crate::app_catalog::cached_application_dirs())
+}
+
+fn desktop_file_is_trusted_in(path: &Path, application_dirs: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(target) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(metadata) = fs::metadata(&target) else {
+        return false;
+    };
+    metadata.is_file()
+        && (metadata.uid() == 0
+            || metadata.mode() & 0o111 != 0
+            || application_dirs
+                .iter()
+                .filter_map(|dir| fs::canonicalize(dir).ok())
+                .any(|dir| target.starts_with(dir)))
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_executable_or_installed_launchers_are_trusted() {
+        let root =
+            std::env::temp_dir().join(format!("flamewm-launcher-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (desktop, apps) = (root.join("Desktop"), root.join("applications"));
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+        let dirs = [apps.clone()];
+        let write = |path: &Path, mode: u32| {
+            fs::write(
+                path,
+                "[Desktop Entry]\nType=Application\nName=A\nExec=true\n",
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        let marked = desktop.join("marked.desktop");
+        write(&marked, 0o755);
+        assert!(desktop_file_is_trusted_in(&marked, &dirs));
+
+        let installed = apps.join("installed.desktop");
+        write(&installed, 0o644);
+        let link = desktop.join("link.desktop");
+        std::os::unix::fs::symlink(&installed, &link).unwrap();
+        assert!(desktop_file_is_trusted_in(&link, &dirs));
+
+        let download = desktop.join("download.desktop");
+        write(&download, 0o644);
+        if std::os::unix::fs::MetadataExt::uid(&fs::metadata(&download).unwrap()) != 0 {
+            assert!(!desktop_file_is_trusted_in(&download, &dirs));
+        }
+        assert!(!desktop_file_is_trusted_in(
+            &desktop.join("missing.desktop"),
+            &dirs
+        ));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// Splits a desktop file into its `[Section]` maps. Repeated headers merge; keys before the first header are ignored.
 pub(super) fn desktop_sections(
     text: &str,
