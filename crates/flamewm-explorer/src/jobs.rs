@@ -680,8 +680,9 @@ fn removal_fails() -> bool { FAIL_REMOVE.with(std::cell::Cell::get) }
 fn removal_fails() -> bool { false }
 
 /// Same-filesystem rename is atomic. Cross-device moves copy, verify the copy
-/// against the source manifest, and only then delete the source. An `Err` means the item is
-/// where it was; an `Ok` means it is at `to`, even when `Moved::warning` is set.
+/// against the source manifest, and only then delete the source. An `Err` means the item is still at
+/// `from`, except when restoring it after a failed publish also failed: the error then names the path
+/// where the original was kept. An `Ok` means it is at `to`, even when `Moved::warning` is set.
 pub fn move_publish(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<Moved> {
     if forced_cross_device() {
