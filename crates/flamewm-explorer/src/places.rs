@@ -2,13 +2,13 @@
 //! removable devices from mountinfo + sysfs, and `UDisks2` mount/unmount/eject via `udisksctl`.
 pub use flamewm_integrations_linux::removable_mounts::udisks_action;
 use flamewm_integrations_linux::removable_mounts::{
-    self, by_uuid_dir, is_removable_in, mounted_block_devices, unescape_mount, uuid_blocks,
-    valid_device_path,
+    self, by_uuid_dir, is_removable_in, mounted_block_devices, run_bounded, unescape_mount,
+    uuid_blocks, valid_device_path,
 };
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 mod bookmarks;
 pub use bookmarks::*;
@@ -624,31 +624,46 @@ fn unmounted_filesystem(node: &Json, disk_removable: bool) -> Option<BlockDevice
     })
 }
 
-/// Runs `lsblk` and returns unmounted filesystems. A missing or failing lsblk yields no devices.
-/// The extended column set is retried with the legacy set when an older lsblk rejects PARTTYPE.
-#[must_use]
-pub fn unmounted_devices() -> Vec<BlockDevice> {
-    // Dev-only hook: a saved `lsblk -J` sample stands in for hardware, so screenshots need no real device.
-    if let Some(path) = std::env::var_os("FLAMEWM_EXPLORER_FAKE_DEVICES") {
-        return fs::read_to_string(path)
-            .map(|text| parse_lsblk(&text))
-            .unwrap_or_default();
-    }
-    lsblk_output(LSBLK_COLUMNS)
-        .or_else(|| lsblk_output(LSBLK_COLUMNS_LEGACY))
-        .map(|text| parse_lsblk(&text))
-        .unwrap_or_default()
+/// Bound on one `lsblk` run. `lsblk -J` probes every partition's superblock, so a stalled device
+/// can block it; the explorer's shared aux lanes must not stay held by it.
+const LSBLK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why one `lsblk` run gave no listing.
+enum LsblkFailure {
+    /// lsblk ran and exited non-zero: an older lsblk may reject the column set.
+    Rejected,
+    /// lsblk could not start, or it did not finish within [`LSBLK_TIMEOUT`].
+    Unavailable,
 }
 
-fn lsblk_output(columns: &str) -> Option<String> {
-    let output = Command::new("lsblk")
-        .args(lsblk_args(columns))
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+/// Runs `lsblk` and returns unmounted filesystems. `None` means lsblk gave no answer (missing,
+/// hung or failing), so the caller keeps its last list. The extended column set is retried with
+/// the legacy set only when lsblk exits non-zero: a hung device would stall a second wait too.
+#[must_use]
+pub fn unmounted_devices() -> Option<Vec<BlockDevice>> {
+    // Dev-only hook: a saved `lsblk -J` sample stands in for hardware, so screenshots need no real device.
+    if let Some(path) = std::env::var_os("FLAMEWM_EXPLORER_FAKE_DEVICES") {
+        return Some(
+            fs::read_to_string(path)
+                .map(|text| parse_lsblk(&text))
+                .unwrap_or_default(),
+        );
+    }
+    let text = match lsblk_output(LSBLK_COLUMNS) {
+        Ok(text) => Some(text),
+        Err(LsblkFailure::Rejected) => lsblk_output(LSBLK_COLUMNS_LEGACY).ok(),
+        Err(LsblkFailure::Unavailable) => None,
+    };
+    text.map(|text| parse_lsblk(&text))
+}
+
+fn lsblk_output(columns: &str) -> Result<String, LsblkFailure> {
+    let output = run_bounded("lsblk", &lsblk_args(columns), LSBLK_TIMEOUT)
+        .map_err(|_| LsblkFailure::Unavailable)?;
+    if !output.status.success() {
+        return Err(LsblkFailure::Rejected);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Name of the drive holding `block_name`: the parent disk of a partition, or the device itself.

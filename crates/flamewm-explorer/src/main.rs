@@ -600,8 +600,8 @@ enum WorkerResult {
         entry: Entry,
         content: Preview,
     },
-    /// Unmounted filesystems from lsblk.
-    Devices(Vec<bookmarks::BlockDevice>),
+    /// Unmounted filesystems from lsblk; `None` when lsblk gave no answer, so the list is kept.
+    Devices(Option<Vec<bookmarks::BlockDevice>>),
     /// Free/total bytes of the filesystem behind `path`, sampled on a worker; `None` when statvfs failed.
     Space {
         path: PathBuf,

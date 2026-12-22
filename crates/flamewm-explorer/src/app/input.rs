@@ -2082,7 +2082,8 @@ impl ExplorerApp {
                 self.reload_places_async();
                 self.refresh_devices();
             }
-            WorkerResult::Devices(devices) => {
+            WorkerResult::Devices(None) => {}
+            WorkerResult::Devices(Some(devices)) => {
                 if self.unmounted != devices {
                     self.unmounted = devices;
                     self.reload_places_async();
