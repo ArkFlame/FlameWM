@@ -184,7 +184,9 @@ pub enum ResizeCorner {
 pub fn snap_client_size(mut w: u32, mut h: u32, hints: &ClientSizeHints) -> (u32, u32) {
     w = w.max(1);
     h = h.max(1);
-    let base = hints.base.unwrap_or((0, 0));
+    // Without PBaseSize the increment grid starts at the minimum size
+    // (icewm wmclient.cc, dwm updatesizehints), not at the origin.
+    let base = hints.base.or(hints.min).unwrap_or((0, 0));
     if let Some(min) = hints.min {
         w = w.max(min.0.max(1));
         h = h.max(min.1.max(1));
@@ -353,6 +355,37 @@ mod tests {
         assert_eq!(snap_client_size(150, 150, &hints), (148, 148));
         assert_eq!(snap_client_size(100, 100, &hints), (100, 100));
         assert_eq!(snap_client_size(10, 10, &hints), (100, 100));
+    }
+
+    #[test]
+    fn increment_grid_defaults_base_to_min_without_base_size() {
+        let mut values = blank();
+        flags(&mut values, HINT_P_MIN_SIZE | HINT_P_RESIZE_INC);
+        values[5] = 105;
+        values[6] = 105;
+        values[9] = 10;
+        values[10] = 10;
+        let hints = ClientSizeHints::parse(&values);
+        assert_eq!(hints.base, None);
+        // Grid is 105 + 10k: 110 is not a valid size, 115 is.
+        assert_eq!(snap_client_size(110, 110, &hints), (105, 105));
+        assert_eq!(snap_client_size(120, 120, &hints), (115, 115));
+        assert_eq!(snap_client_size(113, 113, &hints), (105, 105));
+    }
+
+    #[test]
+    fn explicit_base_size_wins_over_min() {
+        let mut values = blank();
+        flags(&mut values, HINT_P_MIN_SIZE | HINT_P_BASE_SIZE | HINT_P_RESIZE_INC);
+        values[5] = 105;
+        values[6] = 105;
+        values[9] = 10;
+        values[10] = 10;
+        values[15] = 100;
+        values[16] = 100;
+        let hints = ClientSizeHints::parse(&values);
+        assert_eq!(hints.base, Some((100, 100)));
+        assert_eq!(snap_client_size(110, 110, &hints), (110, 110));
     }
 
     #[test]
