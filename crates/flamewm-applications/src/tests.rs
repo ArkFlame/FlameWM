@@ -356,6 +356,19 @@ fn expand_exec_guards_dash_leading_paths_but_not_uris() {
 }
 
 #[test]
+fn expand_exec_keeps_quoted_empty_argument_and_drops_empty_field_codes() {
+    let options = ApplicationLaunchOptions::default();
+    assert_eq!(
+        expand_exec(r#"env "" cmd"#, &app_with_icon(""), &options).unwrap(),
+        vec!["env", "", "cmd"]
+    );
+    assert_eq!(
+        expand_exec("prog %f '' %d", &app_with_icon(""), &options).unwrap(),
+        vec!["prog", ""]
+    );
+}
+
+#[test]
 fn expand_exec_standalone_codes_without_uris_and_percent_literal() {
     let options = ApplicationLaunchOptions::default();
     // Empty icon: %i contributes nothing; %F and %u contribute nothing without uris.

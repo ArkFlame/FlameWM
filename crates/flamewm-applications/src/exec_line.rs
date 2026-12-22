@@ -143,7 +143,9 @@ pub(super) fn expand_exec_tokens(
                 None => return Err(FlameError::invalid("trailing Exec field marker")),
             }
         }
-        if !output.is_empty() {
+        // A quoted empty argument (`""`) is kept. A token whose field codes expanded to nothing
+        // (`%f` without files, `%d`) is dropped, because only such a token contains a `%`.
+        if !output.is_empty() || !token.contains('%') {
             argv.push(output);
         }
     }
