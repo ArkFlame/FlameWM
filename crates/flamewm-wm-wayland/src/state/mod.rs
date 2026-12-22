@@ -891,7 +891,9 @@ impl State {
         let locked_outputs = Vec::new();
         let xdg_shell = XdgShellState::new::<State>(&display);
         let _xdg_decoration = XdgDecorationState::new::<State>(&display);
-        let layer_shell = WlrLayerShellState::new::<State>(&display);
+        let layer_shell = WlrLayerShellState::new_with_filter::<State, _>(&display, |client| {
+            crate::compat::global_visible(client, "zwlr_layer_shell_v1")
+        });
         let shm = ShmState::new::<State>(&display, vec![]);
         let _outputs = OutputManagerState::new_with_xdg_output::<State>(&display);
         let mut seat_state = SeatState::new();
