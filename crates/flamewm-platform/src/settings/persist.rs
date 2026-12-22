@@ -3,10 +3,10 @@
 //! File IO only: the key tables and validation rules stay with `ProductSettings`. Every write goes
 //! through the existing atomic writer (unique sibling temp, fsync, rename, fsync parent), so a
 //! crash or a competing writer can never leave a partial settings file. A failed write never
-//! propagates: the in-memory settings remain authoritative and the user gets one error-line notice.
+//! propagates: the in-memory settings remain authoritative and the outcome carries the notice.
+//! Printing is the caller's job, so the settings writer can report each distinct failure once.
 
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ use super::{ConfigStore, ProductSettings};
 /// Mode the atomic writer gives every settings file (`mode(0o600)` in `storage.rs`).
 const SETTINGS_FILE_MODE: u32 = 0o600;
 
-/// Outcome of a persistence attempt. `Degraded` carries the single notice already emitted.
+/// Outcome of a persistence attempt. `Degraded` carries the notice for the caller to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PersistOutcome {
     Durable,
@@ -71,13 +71,6 @@ pub(crate) fn degraded_notice(path: &Path, reason: &str) -> String {
     )
 }
 
-/// Emit exactly one error-line notice and return it for callers/tests that need the text.
-fn report(notice: String) -> PersistOutcome {
-    // Best-effort: `eprintln!` panics on a closed stderr, which would kill the settings writer.
-    let _ = writeln!(std::io::stderr(), "{notice}");
-    PersistOutcome::Degraded(notice)
-}
-
 /// True when `path` already holds exactly `text` with the owned mode. A missing, unreadable,
 /// symlinked, non-regular, wrong-length or wrong-mode file never matches, so the write repairs it.
 pub(crate) fn already_persisted(path: &Path, text: &str) -> bool {
@@ -96,20 +89,20 @@ pub(crate) fn already_persisted(path: &Path, text: &str) -> bool {
 /// Persist `snapshot` atomically, degrading to in-memory settings on any failure.
 ///
 /// Validation, an empty path and an unwritable config directory (including a read-only home) all
-/// return [`PersistOutcome::Degraded`] after one notice; nothing is returned as an error that could
+/// return [`PersistOutcome::Degraded`] with the notice; nothing is returned as an error that could
 /// abort a settings transaction or shutdown. Concurrent writers are serialized by the atomic
 /// rename: the last completed write wins and readers only ever see a whole file.
 pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> PersistOutcome {
     if let Err(error) = snapshot.validate() {
-        return report(degraded_notice(path, &error.message));
+        return PersistOutcome::Degraded(degraded_notice(path, &error.message));
     }
     if !is_writable_target(path) {
-        return report(degraded_notice(path, "no file path"));
+        return PersistOutcome::Degraded(degraded_notice(path, "no file path"));
     }
     let text = ConfigStore::serialize(snapshot);
     // The reader quarantines anything above the limit, so refuse to write such a file at all.
     if text.len() as u64 > flamewm_api::safe_config::MAX_CONFIG_BYTES {
-        return report(degraded_notice(
+        return PersistOutcome::Degraded(degraded_notice(
             path,
             "settings exceed the config size limit",
         ));
@@ -120,7 +113,7 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
     }
     match crate::storage::write_atomic_text(path, &text) {
         Ok(()) => PersistOutcome::Durable,
-        Err(error) => report(degraded_notice(path, &error.to_string())),
+        Err(error) => PersistOutcome::Degraded(degraded_notice(path, &error.to_string())),
     }
 }
 

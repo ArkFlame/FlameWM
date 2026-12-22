@@ -4,6 +4,33 @@ use super::*;
 /// hostile or corrupt name cannot push the whole file past the config size limit.
 pub(crate) const MAX_OUTPUT_ID_BYTES: usize = 64;
 
+// Enum-shaped settings values this build accepts. `validate` rejects anything else, and the
+// clamped parse resets an unknown value to its default (`reset_unknown`) instead of letting the
+// rejection quarantine the whole file.
+const TASKBAR_MATERIAL_MODES: &[&str] = &["blur-only", "inherit", "custom-tint"];
+const COLOUR_FILTERS: &[&str] = &[
+    "none",
+    "grayscale",
+    "invert",
+    "protanopia",
+    "deuteranopia",
+    "tritanopia",
+];
+const ZOOM_FOLLOW_MODES: &[&str] = &["proportional", "centred", "push"];
+const RENDER_ACCELERATIONS: &[&str] = &["cpu", "gpu"];
+const RENDER_BACKENDS: &[&str] = &["auto", "cpu", "opengl", "vulkan"];
+const DECORATIONS: &[&str] = &["rounded", "squared"];
+const TITLEBAR_BUTTON_STYLES: &[&str] = &["circle", "square"];
+
+/// Replaces an unrecognised enum-shaped value with `default`. Returns true when it changed.
+fn reset_unknown(value: &mut String, allowed: &[&str], default: &str) -> bool {
+    if allowed.contains(&value.as_str()) {
+        return false;
+    }
+    default.clone_into(value);
+    true
+}
+
 impl ProductSettings {
     /// Clamps every numeric range checked by validate into its accepted bounds.
     /// Used only when re-parsing live text for a write-back: a newer-version snapshot can carry
@@ -137,10 +164,46 @@ impl ProductSettings {
                 flamewm_api::settings::WIDGET_OPACITY_MAX_PERCENT,
             )
         );
-        if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
-            "default".clone_into(&mut self.appearance_style);
-            changed = true;
-        }
+        // Enum-shaped values: an unknown one (a newer build's choice, a hand edit) becomes the
+        // default for that key only, so `validate` passes and the other settings survive.
+        let defaults = default_settings();
+        changed |= reset_unknown(
+            &mut self.appearance_style,
+            flamewm_api::settings::APPEARANCE_STYLES,
+            &defaults.appearance_style,
+        );
+        changed |= reset_unknown(
+            &mut self.keyboard_layout,
+            flamewm_api::settings::KEYBOARD_LAYOUTS,
+            &defaults.keyboard_layout,
+        );
+        changed |= reset_unknown(
+            &mut self.taskbar_material_mode,
+            TASKBAR_MATERIAL_MODES,
+            &defaults.taskbar_material_mode,
+        );
+        changed |= reset_unknown(&mut self.colour_filter, COLOUR_FILTERS, &defaults.colour_filter);
+        changed |= reset_unknown(
+            &mut self.zoom_follow_mode,
+            ZOOM_FOLLOW_MODES,
+            &defaults.zoom_follow_mode,
+        );
+        changed |= reset_unknown(
+            &mut self.render_acceleration,
+            RENDER_ACCELERATIONS,
+            &defaults.render_acceleration,
+        );
+        changed |= reset_unknown(
+            &mut self.render_backend,
+            RENDER_BACKENDS,
+            &defaults.render_backend,
+        );
+        changed |= reset_unknown(&mut self.decoration, DECORATIONS, &defaults.decoration);
+        changed |= reset_unknown(
+            &mut self.titlebar_button_style,
+            TITLEBAR_BUTTON_STYLES,
+            &defaults.titlebar_button_style,
+        );
         clamp!(animation_speed, self.animation_speed.clamp(25, 200));
         clamp!(
             lock_background_blur_percent,
@@ -207,10 +270,7 @@ impl ProductSettings {
         if self.glass_blur_px > 54 {
             return invalid("glassBlurPx must be 0..54");
         }
-        if !matches!(
-            self.taskbar_material_mode.as_str(),
-            "blur-only" | "inherit" | "custom-tint"
-        ) {
+        if !TASKBAR_MATERIAL_MODES.contains(&self.taskbar_material_mode.as_str()) {
             return invalid("taskbarMaterialMode must be blur-only, inherit or custom-tint");
         }
         if self.taskbar_opacity_percent > 75 {
@@ -301,18 +361,12 @@ impl ProductSettings {
         if !(100..=200).contains(&self.text_scale_percent) {
             return invalid("textScalePercent must be 100..200");
         }
-        if !matches!(
-            self.colour_filter.as_str(),
-            "none" | "grayscale" | "invert" | "protanopia" | "deuteranopia" | "tritanopia"
-        ) {
+        if !COLOUR_FILTERS.contains(&self.colour_filter.as_str()) {
             return invalid(
                 "colourFilter must be none, grayscale, invert, protanopia, deuteranopia or tritanopia",
             );
         }
-        if !matches!(
-            self.zoom_follow_mode.as_str(),
-            "proportional" | "centred" | "push"
-        ) {
+        if !ZOOM_FOLLOW_MODES.contains(&self.zoom_follow_mode.as_str()) {
             return invalid("zoomFollowMode must be proportional, centred or push");
         }
         if !matches!(self.cursor_size, 24 | 32 | 48 | 64) {
@@ -341,19 +395,16 @@ impl ProductSettings {
         if self.accent_opacity > 100 {
             return invalid("accentOpacity must be 0..100");
         }
-        if !matches!(self.render_acceleration.as_str(), "cpu" | "gpu") {
+        if !RENDER_ACCELERATIONS.contains(&self.render_acceleration.as_str()) {
             return invalid("renderAcceleration must be cpu or gpu");
         }
-        if !matches!(
-            self.render_backend.as_str(),
-            "auto" | "cpu" | "opengl" | "vulkan"
-        ) {
+        if !RENDER_BACKENDS.contains(&self.render_backend.as_str()) {
             return invalid("renderBackend must be auto, cpu, opengl or vulkan");
         }
-        if !matches!(self.decoration.as_str(), "rounded" | "squared") {
+        if !DECORATIONS.contains(&self.decoration.as_str()) {
             return invalid("decoration must be rounded or squared");
         }
-        if !matches!(self.titlebar_button_style.as_str(), "circle" | "square") {
+        if !TITLEBAR_BUTTON_STYLES.contains(&self.titlebar_button_style.as_str()) {
             return invalid("titlebarButtonStyle must be circle or square");
         }
         if self.cursor_theme.len() > 64

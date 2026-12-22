@@ -4,7 +4,9 @@
 //! that text reaches disk. A burst of `schedule` calls (a slider drag) collapses into one atomic
 //! write of the newest text, issued once the burst has been quiet for [`SETTINGS_IDLE_DEBOUNCE`]
 //! or has run for [`SETTINGS_MAX_DEFER`]. The writer thread blocks on its channel while nothing is
-//! pending, so an idle compositor arms no timer and wakes for nothing.
+//! pending, so an idle compositor arms no timer and wakes for nothing. A write that keeps failing
+//! retries on a capped exponential backoff (see [`WRITE_RETRY_MAX_DELAY`]) and reports each
+//! distinct failure once, plus one line when it recovers.
 //!
 //! Every write goes through this one thread in submission order, so a synchronous `write_now`
 //! always supersedes any older pending text and a stale debounced write can never land last.
@@ -34,8 +36,25 @@ pub enum PersistPayload {
     Text(String),
 }
 
-/// Pause before a failed debounced write is retried.
+/// Pause before the first retry of a failed debounced write. Each further consecutive failure
+/// doubles it, up to [`WRITE_RETRY_MAX_DELAY`].
 const WRITE_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Longest pause between retries while a write keeps failing (read-only home, full disk).
+const WRITE_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
+
+/// Pause before retry number `failures` (1 for the first failure in a row).
+fn retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    WRITE_RETRY_DELAY
+        .saturating_mul(1 << doublings)
+        .min(WRITE_RETRY_MAX_DELAY)
+}
+
+/// Writes one line to stderr. Best-effort: `eprintln!` would panic on a closed stderr and kill
+/// the writer thread.
+fn report_line(line: &str) {
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+}
 
 type Sink = Box<dyn FnMut(PersistPayload) -> FlameResult<()> + Send>;
 
@@ -66,6 +85,9 @@ impl SettingsWriter {
     /// Starts a writer that persists to `path` with the production debounce windows.
     #[must_use]
     pub fn spawn(path: std::path::PathBuf) -> Self {
+        // Notice of the last failure printed. A write that keeps failing is retried on a timer, so
+        // the sink prints each distinct failure once instead of once per attempt.
+        let mut reported: Option<String> = None;
         Self::with_sink(
             SETTINGS_IDLE_DEBOUNCE,
             SETTINGS_MAX_DEFER,
@@ -77,18 +99,22 @@ impl SettingsWriter {
                         .unwrap_or_default(),
                 };
                 if clamped {
-                    // Best-effort: `eprintln!` would panic on a closed stderr and kill this thread.
-                    let _ = std::io::Write::write_fmt(
-                        &mut std::io::stderr(),
-                        format_args!(
-                            "flamewm: out-of-range settings values clamped to supported ranges; unknown keys preserved\n"
-                        ),
+                    report_line(
+                        "flamewm: out-of-range settings values clamped to supported ranges; unknown keys preserved",
                     );
                 }
                 match crate::settings::persist_settings(&path, &snapshot) {
-                    crate::settings::PersistOutcome::Durable => Ok(()),
-                    // `persist_settings` already emitted this notice exactly once.
+                    crate::settings::PersistOutcome::Durable => {
+                        if reported.take().is_some() {
+                            report_line("flamewm: settings saved again; the earlier write failure is cleared");
+                        }
+                        Ok(())
+                    }
                     crate::settings::PersistOutcome::Degraded(notice) => {
+                        if reported.as_deref() != Some(notice.as_str()) {
+                            report_line(&notice);
+                            reported = Some(notice.clone());
+                        }
                         Err(FlameError::new(ErrorCode::IoFailure, notice))
                     }
                 }
@@ -203,6 +229,8 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
     let mut last_scheduled = first_pending;
     // Background failure not yet reported to a caller; surfaced by the next flush or write.
     let mut background_error: Option<String> = None;
+    // Consecutive failed background attempts; sets the pause before the next retry.
+    let mut failures: u32 = 0;
 
     loop {
         let command = if pending.is_some() {
@@ -211,16 +239,21 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(payload) = pending.take() {
-                        let retry = payload.clone();
-                        if let Err(error) = sink(payload) {
-                            background_error = Some(error.message);
-                            // Keep the unsaved state and try again after a pause (disk full,
-                            // read-only home): dropping it would leave the file stale until the
-                            // next edit. A newer `Schedule` replaces it and writes promptly.
-                            let later = Instant::now() + WRITE_RETRY_DELAY;
-                            first_pending = later;
-                            last_scheduled = later;
-                            pending = Some(retry);
+                        match sink(payload.clone()) {
+                            Ok(()) => failures = 0,
+                            Err(error) => {
+                                background_error = Some(error.message);
+                                failures = failures.saturating_add(1);
+                                // Keep the unsaved state and try again after a pause (disk full,
+                                // read-only home): dropping it would leave the file stale until the
+                                // next edit. The pause doubles with each failure, so a write that
+                                // keeps failing wakes less and less often. A newer `Schedule`
+                                // replaces it and writes promptly.
+                                let later = Instant::now() + retry_delay(failures);
+                                first_pending = later;
+                                last_scheduled = later;
+                                pending = Some(payload);
+                            }
                         }
                     }
                     continue;
@@ -270,6 +303,9 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
             Command::WriteNow(payload, reply) => {
                 pending = None;
                 let result = sink(payload);
+                if result.is_ok() {
+                    failures = 0;
+                }
                 background_error = None;
                 let _ = reply.send(result);
             }
@@ -278,6 +314,9 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
                     Some(payload) => sink(payload),
                     None => Ok(()),
                 };
+                if result.is_ok() {
+                    failures = 0;
+                }
                 let result = match (result, background_error.take()) {
                     (Err(error), _) => Err(error),
                     (Ok(()), Some(message)) => Err(FlameError::new(ErrorCode::IoFailure, message)),

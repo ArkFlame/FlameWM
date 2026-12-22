@@ -86,7 +86,15 @@ impl ConfigStore {
                 continue;
             }
             match key {
-                "revision" => snapshot.revision = parse(value, "revision")?,
+                // A malformed revision keeps the current one on the clamped path, like any other
+                // value-level error; load bumps it past the defaults' revision as usual.
+                "revision" => match parse(value, "revision") {
+                    Ok(revision) => snapshot.revision = revision,
+                    Err(error) if !clamp_ranges => return Err(error),
+                    Err(_) => {
+                        eprintln!("flamewm: setting revision has an unsupported value; ignoring it");
+                    }
+                },
                 // Legacy titlebar button styles: read only, never kept as unknown keys.
                 "titlebarMinimizeStyle" | "titlebarMaximizeStyle" | "titlebarCloseStyle" => {
                     legacy_square_flags.push(legacy_button_style_is_square(value)?);
