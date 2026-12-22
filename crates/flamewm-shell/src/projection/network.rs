@@ -540,7 +540,7 @@ pub fn bluetooth_row_action(
 
 /// Primary device for the compatibility route: connected first, then paired. Unpaired,
 /// unconnected scan results are never a target: trusting one would pre-authorise a device
-/// the user never paired, and the row action (`bluetooth_row_action`) only ever targets paired rows.
+/// the user never paired. The row action (`bluetooth_row_action`) only targets paired rows.
 fn bluetooth_primary_device(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Option<&flamewm_api::system::BluetoothDevice> {
