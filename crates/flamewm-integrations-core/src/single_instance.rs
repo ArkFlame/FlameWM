@@ -82,21 +82,28 @@ fn live_owner(path: &Path, proc_root: &Path, comm: &str, me: u32) -> Option<i32>
 /// Creates the pid file exclusively. `Owned` is returned only when this call created it. A create
 /// that loses to a live owner defers to that owner (`Toggled`), so two launches never open two windows.
 fn record_owner(path: &Path, me: u32, proc_root: &Path, comm: &str) -> Claim {
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let create = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    };
+    let mut created = create();
+    if created
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
     {
+        if live_owner(path, proc_root, comm, me).is_some() {
+            return Claim::Toggled;
+        }
+        // A stale file with no live owner (written by a launch that took no lock): replace it once.
+        created = fs::remove_file(path).and_then(|()| create());
+    }
+    match created {
         Ok(mut file) => {
             use std::io::Write as _;
             let _ = file.write_all(format!("{me}\n").as_bytes());
             Claim::Owned
-        }
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && live_owner(path, proc_root, comm, me).is_some() =>
-        {
-            Claim::Toggled
         }
         // The slot cannot be recorded (unwritable runtime dir, or a stale file this launch cannot
         // replace). Fail open and keep the window: exiting silently would be worse than a second window.
@@ -175,6 +182,21 @@ mod tests {
         let me = winner.wrapping_add(1);
         assert_eq!(record_owner(&slot, me, &proc_root, "winner"), Claim::Toggled);
         assert_eq!(fs::read_to_string(&slot).unwrap(), format!("{winner}\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_over_a_stale_file_replaces_it_and_claims() {
+        let dir =
+            std::env::temp_dir().join(format!("single-instance-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let slot = dir.join("slot");
+        // A dead pid (no proc entry): the existing file is stale, so this launch must record itself.
+        fs::write(&slot, format!("{}\n", i32::MAX)).unwrap();
+        let me = std::process::id();
+        assert_eq!(record_owner(&slot, me, &dir.join("no-proc"), "winner"), Claim::Owned);
+        assert_eq!(fs::read_to_string(&slot).unwrap(), format!("{me}\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
