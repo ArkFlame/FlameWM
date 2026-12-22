@@ -14,9 +14,6 @@ use std::path::{Path, PathBuf};
 use crate::paths::xdg_dir;
 use crate::shell::single_quote;
 
-/// Caches, thumbnails and other data that other tools may read.
-pub const SHARED_DIR_MODE: u32 = 0o755;
-
 /// Whether an entry belongs to the current account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ownership {
