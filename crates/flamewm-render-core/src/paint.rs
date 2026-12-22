@@ -365,11 +365,11 @@ fn apply_opacity(mut color: Color, opacity: f32) -> Color {
     color
 }
 
-/// Root background corner radius for the current interaction state. Top-level
-/// rounded popup/menu/dropdown surfaces derive their X Shape bounding mask
-/// from this radius plus the surface content bounds.
+/// Visual surface corner radius for the current interaction state. Top-level
+/// popup masks and backdrops use the same projected surface radius. An HTML
+/// body can be transparent while its child supplies the visible panel.
 pub fn root_corner_radius(document: &RuntimeDocument, interaction: InteractionState) -> f32 {
-    let root = document.document.root;
+    let root = document.surface_root_index();
     if document.document.nodes.get(root as usize).is_none() {
         return 0.0;
     }
@@ -510,6 +510,30 @@ mod node_backdrop_tests {
             })
             .collect();
         assert_eq!(radii, vec![12.0]);
+    }
+
+    #[test]
+    fn native_surface_radius_uses_the_projected_panel_inside_the_body() {
+        let mut body = node("body", 0.0, None, Some(1), None);
+        std::sync::Arc::make_mut(&mut body.style).background =
+            ColorValue::Literal(Color::TRANSPARENT);
+        let mut document = RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![body, node("menu", 12.0, Some(0), None, None)],
+        })
+        .expect("fixture validates");
+        let interaction = InteractionState::default();
+        assert_eq!(root_corner_radius(&document, interaction), 0.0);
+        document.set_surface_root("menu").expect("surface");
+        assert_eq!(root_corner_radius(&document, interaction), 12.0);
+        document.set_border_radius("menu", 24.0).expect("radius");
+        assert_eq!(root_corner_radius(&document, interaction), 24.0);
+        document.set_border_radius("menu", 0.0).expect("square");
+        assert_eq!(root_corner_radius(&document, interaction), 0.0);
+        assert!(document.set_surface_root("missing").is_err());
     }
 
     #[test]

@@ -23,6 +23,23 @@ fn set_slot<T: PartialEq>(slot: &mut T, value: T) -> bool {
 }
 
 impl RuntimeDocument {
+    /// Select the visual surface whose radius defines the native window shape.
+    /// HTML documents often have a transparent body around the visible panel.
+    pub fn set_surface_root(&mut self, id: &str) -> Result<(), String> {
+        let index = self.require_node(id)?;
+        if self.surface_root != Some(index) {
+            self.surface_root = Some(index);
+            self.touch_paint();
+        }
+        Ok(())
+    }
+
+    /// The projected surface node, or the document root for unprojected surfaces.
+    #[must_use]
+    pub fn surface_root_index(&self) -> u32 {
+        self.surface_root.unwrap_or(self.document.root)
+    }
+
     fn override_entry(&mut self, id: &str) -> Result<&mut RuntimeStyleOverride, String> {
         let index = self.require_node(id)?;
         Ok(self.style_overrides.entry(index).or_default())

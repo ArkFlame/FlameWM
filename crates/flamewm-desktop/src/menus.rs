@@ -28,19 +28,16 @@ pub(crate) fn hide_other_popup_roots(
     popup_document: &mut impl UiDocumentAccess,
     keep: &str,
 ) -> Result<(), String> {
+    // Native shaping must follow the visible panel, whose radius can differ from the
+    // transparent document body. This also switches away from the circular wheel.
+    popup_document.surface_root(keep)?;
     for root in POPUP_MENU_ROOTS {
         if root != keep {
             popup_document.visible(root, false)?;
         }
     }
-    // The popup window is shaped to its root's corner radius (`popup_backdrop_radius_px`). Only the
-    // wheel rounds it; every other menu keeps the window rectangular.
-    popup_document.corner_radius(POPUP_ROOT_ID, 0.0)?;
     Ok(())
 }
-
-/// Body of the menu popup document. Its corner radius shapes the popup window and its backdrop.
-const POPUP_ROOT_ID: &str = "desktop-menu-popup";
 
 /// Roots of the menus hosted by the menu popup window (`ui/desktop/menu-popup.html`).
 const POPUP_MENU_ROOTS: [&str; 5] = [
@@ -356,8 +353,6 @@ pub(crate) fn sync_menu(
                         settings,
                     )?;
                     popup_document.corner_radius("desktop-convert-wheel", 164.0)?;
-                    // Round the window itself so its backdrop is masked to the circle.
-                    popup_document.corner_radius(POPUP_ROOT_ID, 164.0)?;
                     popup_document.background("convert-wheel-hub", UiColor { a: 64, ..accent })?;
                     for id in convert_wheel::SLOT_IDS {
                         popup_document.foreground(
