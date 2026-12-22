@@ -405,15 +405,33 @@ pub(crate) mod json {
                 'r' => '\r',
                 't' => '\t',
                 'u' => {
-                    let mut code = 0u32;
-                    for _ in 0..4 {
-                        let digit = self.bump().and_then(|h| h.to_digit(16));
-                        code = code * 16 + digit.ok_or_else(malformed)?;
+                    let high = self.hex4()?;
+                    if (0xD800..=0xDBFF).contains(&high) {
+                        // RFC 8259 section 7: characters past U+FFFF arrive as a surrogate pair.
+                        if !(self.eat(b'\\') && self.eat(b'u')) {
+                            return Err(malformed());
+                        }
+                        let low = self.hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(malformed());
+                        }
+                        char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+                            .ok_or_else(malformed)?
+                    } else {
+                        char::from_u32(high).ok_or_else(malformed)?
                     }
-                    char::from_u32(code).ok_or_else(malformed)?
                 }
                 _ => return Err(malformed()),
             })
+        }
+
+        fn hex4(&mut self) -> Result<u32, WeatherError> {
+            let mut code = 0u32;
+            for _ in 0..4 {
+                let digit = self.bump().and_then(|h| h.to_digit(16));
+                code = code * 16 + digit.ok_or_else(malformed)?;
+            }
+            Ok(code)
         }
 
         fn digits(&mut self) -> Result<(), WeatherError> {
@@ -595,6 +613,17 @@ mod tests {
         assert_eq!(
             parse_search(r#"{"results":[{"name":"X","latitude":99.0,"longitude":1.0}]}"#),
             Err(WeatherError::Parse("invalid location"))
+        );
+    }
+
+    #[test]
+    fn json_surrogate_pairs_decode_to_astral_characters() {
+        let body =
+            r#"{"results":[{"name":"\uD83C\uDF0B Volcano","latitude":1.0,"longitude":2.0}]}"#;
+        assert_eq!(parse_search(body).unwrap()[0].name, "\u{1F30B} Volcano");
+        assert_eq!(
+            json::parse(r#""\uD83C""#),
+            Err(WeatherError::Parse("malformed json"))
         );
     }
 
