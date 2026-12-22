@@ -23,9 +23,10 @@ KWallet flags are checked where the launcher can recognize them. An explicit
 `basic`, `none`, and `gnome-libsecret` opt out of the automatic KWallet
 selection. Use the browser's own flags to select an existing non-KWallet store.
 
-When no explicit or inherited KDE generation is known, the helper pauses the
-launch and reports how to select the existing backend. A running KWallet cannot
-establish which key encrypted a particular profile. Set
+When no explicit Brave generation is selected, the helper pauses the launch
+and reports how to select the existing backend. KDE session identity, the
+greeter's environment, and a running KWallet cannot establish which key
+encrypted a particular profile. Set
 `FLAMEWM_BRAVE_PASSWORD_STORE=kwallet5` or `kwallet6` in the session environment
 only if that is the profile's existing backend, or use the browser's original
 `--password-store` flag in its desktop entry. Generic, malformed, or repeated
