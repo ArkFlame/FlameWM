@@ -539,6 +539,25 @@ fn snap_uses_the_zone_output_not_the_frame_output() {
 }
 
 #[test]
+fn snapped_zone_output_is_the_maximize_target_and_unmaximize_returns_to_the_snap() {
+    // Snapped on output B (x 1920..3840); the maximize toggle must use B, not the frame's A.
+    let output_b = RootRect::new(1920, 0, 1920, 1080);
+    let (snapped, _) = reduce(
+        &floating_state(),
+        FrameEvent::Snap {
+            target: SnapTarget::Left,
+            work_area: output_b,
+        },
+    );
+    let (maximized, _) = reduce(&snapped, FrameEvent::ToggleMax);
+    assert_eq!(maximized.placement.mode, PlacementMode::Maximized);
+    assert_eq!(maximized.placement.current, output_b);
+    let (restored, _) = reduce(&maximized, FrameEvent::ToggleMax);
+    assert_eq!(restored.placement.mode, PlacementMode::Snapped(SnapTarget::Left));
+    assert_eq!(restored.placement.current, RootRect::new(1920, 0, 960, 1080));
+}
+
+#[test]
 fn window_margin_insets_snapped_and_maximized_frames() {
     let s0 = floating_state().with_window_margin(2);
     let (snapped, _) = reduce(

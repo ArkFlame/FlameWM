@@ -279,10 +279,7 @@ impl<C: Connection> Wm<'_, C> {
                     ReleaseAction::Maximize => self.toggle_maximize(client_id)?,
                     ReleaseAction::Snap(target) => {
                         let work_area = to_root_rect(zone_work);
-                        self.reduce_and_execute(
-                            client_id,
-                            FrameEvent::Snap { target, work_area },
-                        )?;
+                        self.reduce_and_execute(client_id, FrameEvent::Snap { target, work_area })?;
                         self.mark_windows();
                         self.publish_window_state(client_id)?;
                     }
