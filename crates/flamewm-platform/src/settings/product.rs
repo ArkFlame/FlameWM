@@ -224,7 +224,8 @@ pub struct ProductSettings {
     pub text_scale_percent: u16,
     /// `stickyKeys`: modifier keys latch for one keystroke instead of being held. Default off.
     pub sticky_keys: bool,
-    /// `slowKeys`: keys must be held briefly before they register. Default off.
+    /// `slowKeys`: persisted for compatibility only. No input path reads it and the settings UI
+    /// offers no toggle, so it has no effect until a hold-delay filter exists. Default off.
     pub slow_keys: bool,
     /// `shakeToLocate`: a fast left-right pointer shake enlarges the cursor for a moment. Default off.
     pub shake_to_locate: bool,
