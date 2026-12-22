@@ -6,7 +6,12 @@ repo=$(dirname "$(git -C "$(dirname "$(realpath "$0")")" rev-parse --path-format
 dir="$repo-wt/$1"
 exec 9>"$repo/.git/kab-wt.lock"
 flock 9
-git -C "$repo" worktree add -q --no-checkout -B "kab/$1" "$dir" origin/main
+# -B would silently reset an existing kab/NAME branch and orphan its unlanded commits: refuse instead.
+if git -C "$repo" rev-parse -q --verify "refs/heads/kab/$1" >/dev/null; then
+    echo "kab-wt: branch kab/$1 already exists; delete it with git branch -D kab/$1 to recreate" >&2
+    exit 1
+fi
+git -C "$repo" worktree add -q --no-checkout -b "kab/$1" "$dir" origin/main
 git -C "$dir" sparse-checkout set --no-cone '/*' '!/assets/themes/' '!/docs/fusion/' '!/docs/perf-loop/'
 git -C "$dir" checkout -q
 echo "$dir"
