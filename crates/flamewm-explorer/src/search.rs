@@ -296,19 +296,22 @@ fn walk(
                                     break;
                                 }
                                 // Traversal stays keyed to the non-following type, but the row should
-                                // look like what it opens: the lister shows a link to a folder as a
-                                // folder (`Entry::directory` uses `path.is_dir()` for symlinks).
-                                let target_is_dir = file_type.is_symlink()
-                                    && fs::metadata(&path).is_ok_and(|target| target.is_dir());
-                                let hit_directory = directory || target_is_dir;
+                                // look like what it opens, as the lister's rows do: size, time and
+                                // folder-ness come from the target of a link (a dangling one keeps its own).
+                                let target = if file_type.is_symlink() {
+                                    fs::metadata(&path).ok()
+                                } else {
+                                    None
+                                };
+                                let facts = target.as_ref().unwrap_or(&meta);
                                 batch.push(SearchHit {
                                     parent: dir.clone(),
                                     path: path.clone(),
                                     name: name.into_owned(),
-                                    directory: hit_directory,
+                                    directory: directory || facts.is_dir(),
                                     symlink: file_type.is_symlink(),
-                                    size: meta.len(),
-                                    modified: meta.modified().ok(),
+                                    size: facts.len(),
+                                    modified: facts.modified().ok(),
                                 });
                                 if batch.len() >= BATCH {
                                     sink(std::mem::take(&mut batch));

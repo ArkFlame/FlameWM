@@ -197,9 +197,10 @@ pub(crate) fn list_with_cap(dir: &Path, show_hidden: bool, cap: usize, mut emit:
     Ok(ListOutcome { completed, truncated })
 }
 
-/// Fills the facts of one pending row with a single `symlink_metadata` stat: size, modified time,
-/// symlink flag and target folder-ness, and the lock state of a folder the user cannot enter.
-/// A row that cannot be stat'ed keeps its readdir type; a folder is then marked locked.
+/// Fills the facts of one pending row: size, modified time, symlink flag and folder-ness, and the lock
+/// state of a folder the user cannot enter. A symlink row shows what it opens (size, time, folder-ness of
+/// the target, as KIO's `KFileItem` does); a dangling link keeps its own facts. A row that cannot be
+/// stat'ed keeps its readdir type; a folder is then marked locked.
 pub fn fill_entry_facts(entry: &mut Entry, my_uid: u32) {
     use std::os::unix::fs::MetadataExt;
     entry.facts_pending = false;
@@ -209,9 +210,12 @@ pub fn fill_entry_facts(entry: &mut Entry, my_uid: u32) {
     };
     let symlink = meta.file_type().is_symlink();
     entry.symlink = symlink;
-    entry.size = meta.len();
-    entry.modified = meta.modified().ok();
-    entry.directory = if symlink { probe::is_dir(&entry.path) } else { meta.is_dir() };
+    // One bounded target stat, the same cost as the folder check it replaces.
+    let target = if symlink { probe::metadata(&entry.path).ok() } else { None };
+    let facts = target.as_ref().unwrap_or(&meta);
+    entry.size = facts.len();
+    entry.modified = facts.modified().ok();
+    entry.directory = facts.is_dir();
     entry.locked = entry.directory && !symlink && access::blocks_user(meta.mode(), meta.uid(), my_uid);
 }
 

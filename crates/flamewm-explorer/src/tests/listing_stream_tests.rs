@@ -369,3 +369,20 @@ fn sort_listing_uses_the_window_order_for_every_column() {
         "folders first, then oldest first"
     );
 }
+
+#[test]
+fn a_symlink_row_shows_the_size_of_its_target() {
+    let scratch = Scratch::new("link-facts");
+    let target = scratch.path().join("payload.bin");
+    fs::write(&target, vec![0_u8; 1234]).unwrap();
+    std::os::unix::fs::symlink(&target, scratch.path().join("payload-link")).unwrap();
+    let rows = list_directory(scratch.path(), false, SortBy::Name).unwrap();
+    let link = rows
+        .iter()
+        .find(|entry| entry.name == "payload-link")
+        .expect("the link is listed");
+    assert!(link.symlink);
+    assert!(!link.directory);
+    // A link's own length is the length of its target path, not the 1234 bytes it opens.
+    assert_eq!(link.size, 1234);
+}
