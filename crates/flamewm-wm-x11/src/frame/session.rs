@@ -304,13 +304,19 @@ mod tests {
             Some(FrameControl::Close)
         );
         // Released on another button, the title bar, or the client: no action.
-        assert_eq!(press.fires_on(FrameRegion::Control(FrameControl::Minimize)), None);
+        assert_eq!(
+            press.fires_on(FrameRegion::Control(FrameControl::Minimize)),
+            None
+        );
         assert_eq!(press.fires_on(FrameRegion::TitleDrag), None);
         assert_eq!(press.fires_on(FrameRegion::Client), None);
         // A disarmed press never fires, even back over its own control.
         let mut left = press;
         left.leave();
-        assert_eq!(left.fires_on(FrameRegion::Control(FrameControl::Close)), None);
+        assert_eq!(
+            left.fires_on(FrameRegion::Control(FrameControl::Close)),
+            None
+        );
     }
 
     #[test]
