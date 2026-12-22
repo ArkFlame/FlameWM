@@ -2188,11 +2188,20 @@ mod marquee_owner_tests {
         assert!(!owner.is_owned_by(":1.7"), "no marquee, nothing to flush");
         owner.record_begin(":1.7");
         assert!(owner.is_owned_by(":1.7"));
-        assert!(!owner.is_owned_by(":1.9"), "a stranger's stale rect is dropped");
+        assert!(
+            !owner.is_owned_by(":1.9"),
+            "a stranger's stale rect is dropped"
+        );
         owner.record_begin(":1.9");
-        assert!(!owner.is_owned_by(":1.7"), "a takeover makes the old rect stale");
+        assert!(
+            !owner.is_owned_by(":1.7"),
+            "a takeover makes the old rect stale"
+        );
         owner.record_end();
-        assert!(!owner.is_owned_by(":1.9"), "an ended marquee flushes nothing");
+        assert!(
+            !owner.is_owned_by(":1.9"),
+            "an ended marquee flushes nothing"
+        );
     }
 
     #[test]
