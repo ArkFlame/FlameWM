@@ -605,11 +605,19 @@ impl State {
                 let is_super =
                     raw_code.is_some_and(is_super_keysym) || is_super_keysym(modified_code);
                 let sticky_role = sticky_keys::role(raw_code);
-                if key_state == KeyState::Pressed {
-                    // A modifier press arms or locks its sticky latch before any early return below.
-                    if matches!(sticky_role, sticky_keys::StickyRole::Modifier(_)) {
-                        state.sticky_press(sticky_role, mods);
+                // Read before any early return below, as on X11: a modifier press arms or locks its
+                // latch, and every other press takes an armed latch even when no shortcut runs.
+                let latched = match (key_state, sticky_role) {
+                    (KeyState::Pressed, sticky_keys::StickyRole::Other) => {
+                        state.sticky_press(sticky_role, mods)
                     }
+                    (KeyState::Pressed, sticky_keys::StickyRole::Modifier(_)) => {
+                        state.sticky_press(sticky_role, mods);
+                        0
+                    }
+                    _ => 0,
+                };
+                if key_state == KeyState::Pressed {
                     // A fresh press (not a repeat of a held key) means the earlier release was lost:
                     // drop the stale swallow so this press and its release run normally.
                     clear_stale_swallow(&mut state.swallowed_keys, keycode.raw(), held_before);
@@ -700,11 +708,6 @@ impl State {
                         raw_name
                     };
                     // A latched modifier steers this shortcut lookup only; clients get the key as typed.
-                    let latched = if sticky_role == sticky_keys::StickyRole::Other {
-                        state.sticky_press(sticky_role, mods)
-                    } else {
-                        0
-                    };
                     let mods = sticky_keys::with_latched(mods_of(mods), latched);
                     let found = name_candidates(raw_name, modified)
                         .find_map(|name| shortcuts.action_for(mods, name))

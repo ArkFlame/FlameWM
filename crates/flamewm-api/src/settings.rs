@@ -268,8 +268,9 @@ fn minutes_setting(snapshot: &SettingsSnapshot, key: &str, max: u16) -> u16 {
     u16::try_from(minutes).unwrap_or(0)
 }
 
-/// Nominal `cursorSize` in pixels: 24 when absent, ill-typed or not a positive integer. Both
-/// sessions read it for shake-to-locate, which restores this size after an enlarge.
+/// Nominal `cursorSize` in pixels: 24 when absent, ill-typed or not a positive integer. X11 reads
+/// it for shake-to-locate, which restores this size after an enlarge. Wayland restores the size its
+/// compositor cursors were built at instead.
 #[must_use]
 pub fn cursor_size_px(snapshot: &SettingsSnapshot) -> u32 {
     const DEFAULT_CURSOR_SIZE_PX: u32 = 24;

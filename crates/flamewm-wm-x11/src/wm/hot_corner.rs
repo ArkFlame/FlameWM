@@ -1,4 +1,4 @@
-//! `hotCorner.*` dispatch. Pointer position feeds the pure dwell state from `flamewm-shell-core`.
+//! `hotCorner.*` dispatch. Pointer position feeds the pure dwell state from `flamewm-window-core`.
 //! The pointer is sampled on `XInput2` raw motion selected on the root, because core pointer motion
 //! is not delivered to the root while a client window covers the corner. The timers are the pending
 //! dwell deadline and a trailing sample that rate-limits `QueryPointer` to one per 20 ms; the
@@ -139,7 +139,11 @@ impl<C: Connection> Wm<'_, C> {
         let corner = if reply.same_screen {
             let fallback = self.work_area();
             let (output, _) = self.snap_zones_at(reply.root_x, reply.root_y, fallback);
-            corner_at(i32::from(reply.root_x), i32::from(reply.root_y), output)
+            corner_at(
+                i32::from(reply.root_x),
+                i32::from(reply.root_y),
+                to_core_rect(output),
+            )
         } else {
             None
         };

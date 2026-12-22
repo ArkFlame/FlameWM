@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot, setting_bool};
 use flamewm_platform::settings::HotCornerAction;
-use flamewm_window_core::hot_corner::{Corner, corner_index, hot_corners_from_snapshot};
 use flamewm_window_core::dock_reserve::{ReserveEdge, dock_reserve_from_snapshot};
+use flamewm_window_core::hot_corner::{Corner, corner_index, hot_corners_from_snapshot};
 
 const DEFAULT_SNAP_PREVIEW_ENABLED: bool = true;
 const DEFAULT_FOCUS_FOLLOWS_MOUSE: bool = false;
