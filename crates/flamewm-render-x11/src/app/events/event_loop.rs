@@ -1300,12 +1300,12 @@ pub(crate) fn hover_owner_tracks_position(action: &str) -> bool {
         || action.starts_with("start.app.")
         || matches!(
             action,
-            "start-session-lock"
-                | "start-session-logout"
-                | "start-session-suspend"
-                | "start-session-hibernate"
-                | "start-session-reboot"
-                | "start-session-shutdown"
+            "session.lock"
+                | "session.logout"
+                | "session.suspend"
+                | "session.hibernate"
+                | "session.reboot"
+                | "session.shutdown"
         );
     !position_independent && HOVER_OWNERS_TRACK_POSITION
 }
@@ -1372,6 +1372,20 @@ mod crossing_hover_tests {
         assert!(!hover_dispatch_needed(false, false));
         // Current wiring keeps per-motion dispatch until owners declare they are position-insensitive.
         assert!(HOVER_OWNERS_TRACK_POSITION);
+    }
+
+    #[test]
+    fn session_rows_dedupe_hover_by_identity() {
+        for action in [
+            "session.lock",
+            "session.logout",
+            "session.suspend",
+            "session.hibernate",
+            "session.reboot",
+            "session.shutdown",
+        ] {
+            assert!(!hover_owner_tracks_position(action), "{action}");
+        }
     }
 
     #[test]
