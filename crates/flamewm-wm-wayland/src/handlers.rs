@@ -49,7 +49,9 @@ use smithay::wayland::security_context::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::state::ClientState;
-use flamewm_wm_wayland::protocols::security_context::{ClientKind, SandboxInfo};
+use flamewm_wm_wayland::protocols::security_context::{
+    ClientKind, SECURITY_CONTEXT_MANAGER_INTERFACE, SandboxInfo,
+};
 use flamewm_wm_wayland::protocols::tearing::{TearingCachedState, TearingHint, hint_from_wire};
 
 /// `zwlr-output-power-management-unstable-v1`: clients turn outputs off and on.
@@ -2153,9 +2155,7 @@ impl Dispatch<WpTearingControlV1, WlSurface> for State {
 /// listener socket. The global is hidden from clients that already arrived through one.
 pub(crate) fn init_security_context(display: &DisplayHandle) -> SecurityContextState {
     SecurityContextState::new::<State, _>(display, |client| {
-        client
-            .get_data::<ClientState>()
-            .is_none_or(|data| matches!(data.kind, ClientKind::Unsandboxed))
+        crate::compat::global_visible(client, SECURITY_CONTEXT_MANAGER_INTERFACE)
     })
 }
 
