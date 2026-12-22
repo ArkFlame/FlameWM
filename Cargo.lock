@@ -768,6 +768,7 @@ dependencies = [
 name = "flamewm-clipboard"
 version = "0.2.58"
 dependencies = [
+ "flamewm-api",
  "rustix 1.1.6",
  "x11rb 0.14.0",
 ]

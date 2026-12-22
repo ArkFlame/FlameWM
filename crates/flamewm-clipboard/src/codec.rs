@@ -4,6 +4,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use flamewm_api::uri::{percent_decode_bytes, percent_encode_path};
+
 use crate::FileOp;
 
 pub const URI_LIST: &str = "text/uri-list";
@@ -11,21 +13,11 @@ pub const GNOME_FILES: &str = "x-special/gnome-copied-files";
 pub const KDE_CUT: &str = "application/x-kde-cutselection";
 pub const TEXT_PLAIN: &str = "text/plain";
 
-const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
-
 /// Appends the `file://` URI for `path` to `uri`. Every byte outside the unreserved set is
 /// percent-encoded, so spaces, `#`, `%`, newlines and UTF-8 bytes all survive.
 fn push_file_uri(uri: &mut String, path: &Path) {
     uri.push_str("file://");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            uri.push('%');
-            uri.push(char::from(UPPER_HEX[usize::from(byte >> 4)]));
-            uri.push(char::from(UPPER_HEX[usize::from(byte & 0x0f)]));
-        }
-    }
+    uri.push_str(&percent_encode_path(path.as_os_str().as_bytes()));
 }
 
 /// `file://` URI for an absolute path. Every byte outside the unreserved set is
@@ -46,31 +38,11 @@ pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
     if !host.is_empty() && host != "localhost" {
         return None;
     }
-    let bytes = percent_decode(&rest.as_bytes()[slash..])?;
+    let bytes = percent_decode_bytes(&rest.as_bytes()[slash..])?;
     if bytes.contains(&0) {
         return None;
     }
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
-}
-
-fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%' {
-            let hex = input.get(i + 1..i + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            let digits = std::str::from_utf8(hex).ok()?;
-            out.push(u8::from_str_radix(digits, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(input[i]);
-            i += 1;
-        }
-    }
-    Some(out)
 }
 
 /// `text/uri-list` per RFC 2483: CRLF-terminated URIs.
