@@ -6,9 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 description = "Dependency-free precompiled system-UI runtime core for FlameWM Render"
 
-[lints]
-workspace = true
-
+# No `[lints] workspace = true`: the workspace forbids `unsafe_code`, and text_layout.rs keeps one
+# documented `unsafe` (the scoped measure hook's lifetime erasure). Inheriting would fail the Arch build.
 [lib]
 path = "src/lib.rs"
 
