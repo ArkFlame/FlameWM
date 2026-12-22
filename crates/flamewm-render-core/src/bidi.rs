@@ -9,8 +9,11 @@
 //! Neutral characters (spaces, punctuation, combining marks) take the direction of the strong text
 //! on both sides, or the paragraph direction at the edges (UAX #9 N2).
 //!
+//! Arabic letters are first replaced by their contextual presentation forms (isolated, initial,
+//! medial, final), one character for one character, so caret indices keep their meaning.
+//!
 //! Not handled here: explicit embedding, override and isolate controls, bracket mirroring, and
-//! Arabic joining into contextual letter forms. Those stay open in issue #377.
+//! lam-alef ligatures. Those stay open in issue #377.
 
 use std::borrow::Cow;
 
@@ -54,6 +57,119 @@ fn class_of(character: char) -> Class {
     }
 }
 
+/// Joining type of a character in Arabic-script text (ArabicShaping.txt). Dual-joining (D) and
+/// right-joining (R) letters take contextual forms; tatweel (C) and ZWJ join without a form of their
+/// own; transparent marks (T) are skipped; any other character breaks the joining context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    Dual,
+    Right,
+    Causing,
+    Transparent,
+    Break,
+}
+
+/// Joining type and presentation forms `[isolated, final, initial, medial]` of an Arabic letter.
+/// A right-joining letter never joins forward, so its initial and medial slots repeat the final
+/// form and are never selected.
+fn arabic_letter(character: char) -> Option<(Joining, [char; 4])> {
+    use Joining::{Dual as D, Right as R};
+    Some(match character {
+        '\u{0622}' => (R, ['\u{FE81}', '\u{FE82}', '\u{FE82}', '\u{FE82}']),
+        '\u{0623}' => (R, ['\u{FE83}', '\u{FE84}', '\u{FE84}', '\u{FE84}']),
+        '\u{0624}' => (R, ['\u{FE85}', '\u{FE86}', '\u{FE86}', '\u{FE86}']),
+        '\u{0625}' => (R, ['\u{FE87}', '\u{FE88}', '\u{FE88}', '\u{FE88}']),
+        '\u{0626}' => (D, ['\u{FE89}', '\u{FE8A}', '\u{FE8B}', '\u{FE8C}']),
+        '\u{0627}' => (R, ['\u{FE8D}', '\u{FE8E}', '\u{FE8E}', '\u{FE8E}']),
+        '\u{0628}' => (D, ['\u{FE8F}', '\u{FE90}', '\u{FE91}', '\u{FE92}']),
+        '\u{0629}' => (R, ['\u{FE93}', '\u{FE94}', '\u{FE94}', '\u{FE94}']),
+        '\u{062A}' => (D, ['\u{FE95}', '\u{FE96}', '\u{FE97}', '\u{FE98}']),
+        '\u{062B}' => (D, ['\u{FE99}', '\u{FE9A}', '\u{FE9B}', '\u{FE9C}']),
+        '\u{062C}' => (D, ['\u{FE9D}', '\u{FE9E}', '\u{FE9F}', '\u{FEA0}']),
+        '\u{062D}' => (D, ['\u{FEA1}', '\u{FEA2}', '\u{FEA3}', '\u{FEA4}']),
+        '\u{062E}' => (D, ['\u{FEA5}', '\u{FEA6}', '\u{FEA7}', '\u{FEA8}']),
+        '\u{062F}' => (R, ['\u{FEA9}', '\u{FEAA}', '\u{FEAA}', '\u{FEAA}']),
+        '\u{0630}' => (R, ['\u{FEAB}', '\u{FEAC}', '\u{FEAC}', '\u{FEAC}']),
+        '\u{0631}' => (R, ['\u{FEAD}', '\u{FEAE}', '\u{FEAE}', '\u{FEAE}']),
+        '\u{0632}' => (R, ['\u{FEAF}', '\u{FEB0}', '\u{FEB0}', '\u{FEB0}']),
+        '\u{0633}' => (D, ['\u{FEB1}', '\u{FEB2}', '\u{FEB3}', '\u{FEB4}']),
+        '\u{0634}' => (D, ['\u{FEB5}', '\u{FEB6}', '\u{FEB7}', '\u{FEB8}']),
+        '\u{0635}' => (D, ['\u{FEB9}', '\u{FEBA}', '\u{FEBB}', '\u{FEBC}']),
+        '\u{0636}' => (D, ['\u{FEBD}', '\u{FEBE}', '\u{FEBF}', '\u{FEC0}']),
+        '\u{0637}' => (D, ['\u{FEC1}', '\u{FEC2}', '\u{FEC3}', '\u{FEC4}']),
+        '\u{0638}' => (D, ['\u{FEC5}', '\u{FEC6}', '\u{FEC7}', '\u{FEC8}']),
+        '\u{0639}' => (D, ['\u{FEC9}', '\u{FECA}', '\u{FECB}', '\u{FECC}']),
+        '\u{063A}' => (D, ['\u{FECD}', '\u{FECE}', '\u{FECF}', '\u{FED0}']),
+        '\u{0641}' => (D, ['\u{FED1}', '\u{FED2}', '\u{FED3}', '\u{FED4}']),
+        '\u{0642}' => (D, ['\u{FED5}', '\u{FED6}', '\u{FED7}', '\u{FED8}']),
+        '\u{0643}' => (D, ['\u{FED9}', '\u{FEDA}', '\u{FEDB}', '\u{FEDC}']),
+        '\u{0644}' => (D, ['\u{FEDD}', '\u{FEDE}', '\u{FEDF}', '\u{FEE0}']),
+        '\u{0645}' => (D, ['\u{FEE1}', '\u{FEE2}', '\u{FEE3}', '\u{FEE4}']),
+        '\u{0646}' => (D, ['\u{FEE5}', '\u{FEE6}', '\u{FEE7}', '\u{FEE8}']),
+        '\u{0647}' => (D, ['\u{FEE9}', '\u{FEEA}', '\u{FEEB}', '\u{FEEC}']),
+        '\u{0648}' => (R, ['\u{FEED}', '\u{FEEE}', '\u{FEEE}', '\u{FEEE}']),
+        // ArabicShaping marks alef maksura as D, but its presentation set has only isolated and
+        // final forms, so it is treated as right-joining.
+        '\u{0649}' => (R, ['\u{FEEF}', '\u{FEF0}', '\u{FEF0}', '\u{FEF0}']),
+        '\u{064A}' => (D, ['\u{FEF1}', '\u{FEF2}', '\u{FEF3}', '\u{FEF4}']),
+        _ => return None,
+    })
+}
+
+fn joining_of(character: char) -> Joining {
+    match character {
+        '\u{0640}' | '\u{200D}' => Joining::Causing,
+        '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}' => Joining::Transparent,
+        _ => arabic_letter(character).map_or(Joining::Break, |(joining, _)| joining),
+    }
+}
+
+/// Whether a character joins to the character after it.
+fn connects_after(joining: Joining) -> bool {
+    matches!(joining, Joining::Dual | Joining::Causing)
+}
+
+/// Whether a character joins to the character before it.
+fn connects_before(joining: Joining) -> bool {
+    matches!(joining, Joining::Dual | Joining::Right | Joining::Causing)
+}
+
+/// Replaces each Arabic letter with the contextual form its neighbours call for (Arabic shaping
+/// joining rules, transparent marks skipped). Lam-alef ligatures are not formed.
+fn join_arabic(characters: &mut [char]) {
+    let joins: Vec<Joining> = characters.iter().map(|&c| joining_of(c)).collect();
+    // Positions of the characters that take part in joining: transparent marks are skipped.
+    let spine: Vec<usize> = (0..characters.len())
+        .filter(|&index| joins[index] != Joining::Transparent)
+        .collect();
+    for (position, &index) in spine.iter().enumerate() {
+        let Some((joining, forms)) = arabic_letter(characters[index]) else {
+            continue;
+        };
+        let joins_before = position
+            .checked_sub(1)
+            .is_some_and(|previous| connects_after(joins[spine[previous]]));
+        let joins_after = joining == Joining::Dual
+            && spine
+                .get(position + 1)
+                .is_some_and(|&next| connects_before(joins[next]));
+        // Index order matches the form order: isolated, final, initial, medial.
+        characters[index] = forms[usize::from(joins_before) + 2 * usize::from(joins_after)];
+    }
+}
+
+/// Returns `text` with its Arabic letters in their contextual forms. Measuring and drawing both use
+/// this string, so advances match the glyphs drawn. Borrows the input when it has no Arabic letters.
+#[must_use]
+pub(crate) fn joined(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || !text.chars().any(|character| arabic_letter(character).is_some()) {
+        return Cow::Borrowed(text);
+    }
+    let mut characters: Vec<char> = text.chars().collect();
+    join_arabic(&mut characters);
+    Cow::Owned(characters.into_iter().collect())
+}
+
 /// Returns `text` in visual, left-to-right drawing order. Borrows the input when its order does not
 /// change, which is every line without right-to-left letters.
 #[must_use]
@@ -65,7 +181,8 @@ pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(text);
     }
-    let characters: Vec<char> = text.chars().collect();
+    let joined_text = joined(text);
+    let mut characters: Vec<char> = joined_text.chars().collect();
     let mut classes: Vec<Class> = characters
         .iter()
         .map(|&character| class_of(character))
@@ -162,8 +279,30 @@ pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::visual_order;
+    use super::{joined, visual_order};
     use std::borrow::Cow;
+
+    #[test]
+    fn arabic_letters_take_isolated_initial_medial_and_final_forms() {
+        // A lone letter is isolated; a dual-joining pair is initial then final.
+        assert_eq!(joined("ب"), "\u{FE8F}");
+        assert_eq!(joined("بب"), "\u{FE91}\u{FE90}");
+        // Alef is right-joining: it never joins to the letter after it.
+        assert_eq!(joined("اب"), "\u{FE8D}\u{FE8F}");
+        assert_eq!(joined("بار"), "\u{FE91}\u{FE8E}\u{FEAD}");
+    }
+
+    #[test]
+    fn spaces_break_joining_and_transparent_marks_do_not() {
+        assert_eq!(joined("ب ب"), "\u{FE8F} \u{FE8F}");
+        assert_eq!(joined("ب\u{064E}ب"), "\u{FE91}\u{064E}\u{FE90}");
+    }
+
+    #[test]
+    fn joined_arabic_is_drawn_in_visual_order() {
+        // The joined letters form a right-to-left run, so the whole word is reversed.
+        assert_eq!(visual_order("بار"), "\u{FEAD}\u{FE8E}\u{FE91}");
+    }
 
     #[test]
     fn left_to_right_text_is_borrowed_unchanged() {

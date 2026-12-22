@@ -1340,16 +1340,18 @@ impl TextStyle {
     /// Advance width in device pixels.
     #[must_use]
     pub fn advance_width(&self, text: &str) -> Option<f32> {
-        with_run(self, |run| match run.shape(text) {
+        let text = bidi::joined(text);
+        with_run(self, |run| match run.shape(&text) {
             Some(shaped) => shaped.origins.last().copied().unwrap_or_default(),
-            None => walk_origins(text, run, |_, _| {}),
+            None => walk_origins(&text, run, |_, _| {}),
         })
     }
 
     fn shared_carets(&self, text: &str) -> Option<Arc<Vec<f32>>> {
-        with_run(self, |run| match run.shape(text) {
+        let text = bidi::joined(text);
+        with_run(self, |run| match run.shape(&text) {
             Some(shaped) => Arc::clone(&shaped.origins),
-            None => Arc::new(shape_origins(text, run)),
+            None => Arc::new(shape_origins(&text, run)),
         })
     }
 
