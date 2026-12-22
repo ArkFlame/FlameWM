@@ -2,6 +2,7 @@
 //! toplevels in step with the pure `model::WindowModel`.
 
 pub(crate) mod build_budget;
+pub(crate) mod component_reload;
 mod focus;
 mod frame_pacing;
 // No animation consumer yet (docs/fusion/hunks/spring-motion.md); drop this once one lands.
@@ -866,6 +867,7 @@ pub struct State {
     pub props: Option<Props>,
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
+    pub(crate) component_owner: Option<component_reload::ComponentOwner>,
     /// Children started by the compositor; reaped by `reap_children` when one exits (its pidfd wakes
     /// the loop), so they never linger as zombies.
     pub children: RefCell<Vec<Child>>,
@@ -1105,6 +1107,7 @@ impl State {
                         .collect()
                 })
                 .unwrap_or_default(),
+            component_owner: None,
             children: RefCell::new(Vec::new()),
             control: None,
             #[cfg(feature = "drm")]

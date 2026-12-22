@@ -169,6 +169,28 @@ fn run_resource_recover(session_token: u64) -> i32 {
 fn main() {
     // Strict dispatch runs before any side effect: no panic hook, no log, no session env.
     let argv: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if argv.len() == 1
+        && let Some(operation) = match argv[0].to_str() {
+            Some("--check-reload-components") => {
+                Some(flamewm_session_core::component_reload::Operation::Check)
+            }
+            Some("--reload-components") => {
+                Some(flamewm_session_core::component_reload::Operation::Reload)
+            }
+            _ => None,
+        }
+    {
+        let result = env::var("DISPLAY")
+            .map_err(|_| "DISPLAY is not set".to_owned())
+            .and_then(|display| {
+                flamewm_session_core::component_reload::request(&display, operation)
+            });
+        if let Err(error) = result {
+            eprintln!("flamewm-session: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(code) = early_mode_dispatch(&argv) {
         std::process::exit(code);
     }
@@ -586,7 +608,22 @@ fn execute() -> Result<(), String> {
         // The desktop owns its own frames; the layout watcher only reacts to RandR and lid
         // transitions with the saved layout, so the WM's panels and work areas follow it.
         display_watch::spawn();
-        supervise(&mut running, parent, &role_plans, &stop_requested)
+        let control = env::var("DISPLAY").ok().and_then(|display| {
+            match flamewm_session_core::component_reload::ControlServer::start(&display) {
+                Ok(control) => Some(control),
+                Err(error) => {
+                    session_diagnostics::log("component reload", &error);
+                    None
+                }
+            }
+        });
+        supervise(
+            &mut running,
+            parent,
+            &role_plans,
+            &stop_requested,
+            control.as_ref().map(|(_, requests)| requests),
+        )
     })();
     let cleanup = stop_all(&mut running);
     let activation_restore_result =

@@ -119,6 +119,13 @@ pub(super) fn role_label(role: SessionRole) -> &'static str {
 }
 
 pub(super) fn spawn(plan: ProcessPlan) -> Result<Running, String> {
+    spawn_with_readiness(plan, None)
+}
+
+fn spawn_with_readiness(
+    plan: ProcessPlan,
+    readiness: Option<&flamewm_session_core::component_reload::Readiness>,
+) -> Result<Running, String> {
     let mut command = Command::new(&plan.program);
     let (stdout, stderr) = session_diagnostics::child_stdio();
     command
@@ -155,6 +162,11 @@ pub(super) fn spawn(plan: ProcessPlan) -> Result<Running, String> {
     }) {
         command.env(key, value);
     }
+    // Never forward a readiness endpoint from a parent component.
+    command.env_remove("FLAMEWM_COMPONENT_READY_SOCKET");
+    if let Some(readiness) = readiness {
+        readiness.configure(&mut command);
+    }
     let child = command.spawn().map_err(|error| {
         format!(
             "spawn {:?} at {}: {error}",
@@ -167,6 +179,70 @@ pub(super) fn spawn(plan: ProcessPlan) -> Result<Running, String> {
         child,
         supervisor: ProcessSupervisorPolicy::default(),
     })
+}
+
+fn check_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<(), String> {
+    if children.len() != 3
+        || plans.len() != 3
+        || children[1].plan.role != SessionRole::Desktop
+        || children[2].plan.role != SessionRole::Shell
+        || plans[1].role != SessionRole::Desktop
+        || plans[2].role != SessionRole::Shell
+    {
+        return Err("the session does not own both desktop and shell".into());
+    }
+    for plan in &plans[1..] {
+        if !session_diagnostics::is_runnable(&plan.program) {
+            return Err(format!("{} is not executable", plan.program.display()));
+        }
+    }
+    for child in &mut children[1..] {
+        if child
+            .child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err(format!(
+                "{} is no longer running",
+                role_label(child.plan.role)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reload_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<(), String> {
+    check_components(children, plans)?;
+    // Allocate all acknowledgements before stopping anything.
+    let ready = [
+        flamewm_session_core::component_reload::Readiness::new()?,
+        flamewm_session_core::component_reload::Readiness::new()?,
+    ];
+    for index in [2, 1] {
+        stop_role(&mut children[index])?;
+        // If spawn fails, normal supervision can still recover the stopped slot.
+        children[index].supervisor = ProcessSupervisorPolicy::default();
+    }
+    let mut errors = Vec::new();
+    for index in [1, 2] {
+        match spawn_with_readiness(plans[index].clone(), Some(&ready[index - 1])) {
+            Ok(child) => {
+                children[index] = child;
+                if let Err(error) =
+                    ready[index - 1].wait(&children[index].child, Duration::from_secs(20))
+                {
+                    errors.push(format!("{}: {error}", role_label(plans[index].role)));
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 pub(super) fn clean_wm_exit(index: usize, status: ExitStatus) -> bool {
@@ -204,9 +280,22 @@ pub(super) fn supervise(
     parent: rustix::process::Pid,
     role_plans: &[ProcessPlan],
     stop_requested: &AtomicBool,
+    reload_requests: Option<
+        &std::sync::mpsc::Receiver<flamewm_session_core::component_reload::Request>,
+    >,
 ) -> Result<(), String> {
     loop {
         check_parent(parent, stop_requested)?;
+        if let Some(requests) = reload_requests {
+            while let Ok(request) = requests.try_recv() {
+                use flamewm_session_core::component_reload::Operation;
+                let result = match request.operation {
+                    Operation::Check => check_components(children, role_plans),
+                    Operation::Reload => reload_components(children, role_plans),
+                };
+                let _ = request.reply.send(result);
+            }
+        }
         let exits = scan_exits(children.len(), |index| {
             children[index]
                 .child

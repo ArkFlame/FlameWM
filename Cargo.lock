@@ -1096,6 +1096,7 @@ name = "flamewm-session-core"
 version = "0.2.58"
 dependencies = [
  "flamewm-api",
+ "rustix 1.1.6",
 ]
 
 [[package]]

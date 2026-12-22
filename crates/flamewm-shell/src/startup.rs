@@ -840,7 +840,14 @@ pub(super) fn execute() -> Result<(), String> {
         },
         {
             let tick_profile = Arc::clone(&profile_due);
+            let mut readiness_reported = false;
             move |runtime| {
+                if !readiness_reported {
+                    readiness_reported = true;
+                    if let Err(error) = flamewm_session_core::component_reload::report_ready() {
+                        eprintln!("flamewm-shell: component readiness: {error}");
+                    }
+                }
                 if tick_profile.swap(false, Ordering::Acquire) {
                     let _ = flamewm_profiler::report_window();
                 }

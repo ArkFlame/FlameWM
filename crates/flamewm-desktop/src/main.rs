@@ -603,7 +603,14 @@ pub fn main() -> Result<(), String> {
             let panels_flag = std::rc::Rc::clone(&panels_dirty);
             let reactor_watch = std::rc::Rc::clone(&press_watch);
             let popup_dispatcher = workspace_mutations.clone();
+            let mut readiness_reported = false;
             move |document| {
+                if !readiness_reported {
+                    readiness_reported = true;
+                    if let Err(error) = flamewm_session_core::component_reload::report_ready() {
+                        eprintln!("desktop: component readiness: {error}");
+                    }
+                }
                 if !widgets::is_obscured(&flush_cell.borrow()) && panels_flag.replace(false) {
                     let mut state = flush_cell.borrow_mut();
                     // A RandR change arrives as a coalesced display/panel signal on the reactor.

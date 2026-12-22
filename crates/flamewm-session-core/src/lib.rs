@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use flamewm_api::settings::AppearanceMode;
 
 pub mod appearance;
+pub mod component_reload;
 pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;
