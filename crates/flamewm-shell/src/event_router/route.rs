@@ -1037,8 +1037,9 @@ impl ShellLoop {
 }
 
 /// Enter opens the rail's flyout only when Start is not searching. A whitespace-only query is
-/// not a search (`start_view` and `open_start_flyout` treat it as blank), so Enter must not fall
-/// through to `launch_start_slot`, which trims the query and would launch the first hidden app.
+/// not a search (`start_view` and `open_start_flyout` treat it as blank), so Enter takes the same
+/// flyout path as an empty query. Falling through to `launch_start_slot` was a silent no-op here:
+/// the All rail projects no app rows, so no app launches.
 /// Precedent: `.vendor/vela-main/settings/qml/Main.qml` trims the search text before filtering.
 pub(super) fn start_enter_opens_flyout(
     category: flamewm_shell::start::StartCategory,

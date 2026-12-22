@@ -449,31 +449,11 @@ fn enter_on_a_blank_start_search_opens_the_flyout_instead_of_launching() {
     use super::route::start_enter_opens_flyout;
     use flamewm_shell::start::StartCategory;
     use flamewm_shell_core::start_menu::StartView;
-    assert!(start_enter_opens_flyout(
-        StartCategory::All,
-        "",
-        StartView::Categories
-    ));
-    assert!(start_enter_opens_flyout(
-        StartCategory::All,
-        " \t",
-        StartView::Categories
-    ));
-    assert!(!start_enter_opens_flyout(
-        StartCategory::All,
-        " f",
-        StartView::Categories
-    ));
-    assert!(!start_enter_opens_flyout(
-        StartCategory::Games,
-        "",
-        StartView::Categories
-    ));
-    assert!(!start_enter_opens_flyout(
-        StartCategory::All,
-        "",
-        StartView::AllPrograms
-    ));
+    assert!(start_enter_opens_flyout(StartCategory::All, "", StartView::Categories));
+    assert!(start_enter_opens_flyout(StartCategory::All, " \t", StartView::Categories));
+    assert!(!start_enter_opens_flyout(StartCategory::All, " f", StartView::Categories));
+    assert!(!start_enter_opens_flyout(StartCategory::Games, "", StartView::Categories));
+    assert!(!start_enter_opens_flyout(StartCategory::All, "", StartView::AllPrograms));
 }
 
 #[test]
