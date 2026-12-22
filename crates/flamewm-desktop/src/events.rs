@@ -558,21 +558,27 @@ pub(crate) fn open_item_inner(
             let spawned = std::thread::Builder::new()
                 .name("flamewm-desktop-open".to_owned())
                 .spawn(move || {
-                    let _ = flamewm_session_core::diagnostics::guard("desktop-open", move || {
-                        // Same process-wide in-flight owner as the other launch paths, keyed by
-                        // the canonical desktop id and this entry's path, so a duplicate
-                        // activation of the same entry is coalesced while a different entry
-                        // stays independent.
-                        let launched = flamewm_applications::shared_application_catalog()
-                            .launch_coalesced_target(&id, &target, || {
-                                entry.launch(&ApplicationLaunchOptions::default())
-                            })
-                            .unwrap_or(Ok(()));
-                        if let Err(error) = launched {
-                            report_action_failure("open item", format!("{error:?}"));
-                            spawn_failure_counter().increment();
-                        }
-                    });
+                    // A panic must be counted like a failed spawn, not dropped with the record.
+                    let outcome = flamewm_session_core::diagnostics::guard(
+                        "desktop-open",
+                        move || {
+                            // Same process-wide in-flight owner as the other launch paths, keyed by
+                            // the canonical desktop id and this entry's path, so a duplicate
+                            // activation of the same entry is coalesced while a different entry
+                            // stays independent.
+                            flamewm_applications::shared_application_catalog()
+                                .launch_coalesced_target(&id, &target, || {
+                                    entry.launch(&ApplicationLaunchOptions::default())
+                                })
+                                .unwrap_or(Ok(()))
+                                .map_err(|error| format!("{error:?}"))
+                        },
+                    )
+                    .unwrap_or_else(|record| Err(format!("panicked: {}", record.cause)));
+                    if let Err(error) = outcome {
+                        report_action_failure("open item", error);
+                        spawn_failure_counter().increment();
+                    }
                 });
             if let Err(error) = spawned {
                 return Err(format!("start open item: {error}"));
