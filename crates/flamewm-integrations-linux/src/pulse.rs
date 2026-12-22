@@ -28,6 +28,11 @@ const RETRY_TIMER_SEED: Duration = Duration::from_secs(86_400);
 /// Subscription bursts share one pass: every event that arrives inside this window is answered by
 /// the same pass, so a burst of N events costs one pass, not N.
 const COALESCE_WINDOW: Duration = Duration::from_millis(20);
+/// Longest wait before the owed pass is retried while passes keep failing. The wait doubles from the
+/// coalesce window after each failed pass, so a server that keeps failing is polled every 5 s, not 50 Hz.
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Doublings before the backoff reaches `RETRY_BACKOFF_MAX` (20 ms * 2^8 > 5 s).
+const RETRY_BACKOFF_DOUBLINGS: u32 = 8;
 /// Longest stream label kept from the server, in chars; longer text is cut at this count.
 const STREAM_TEXT_MAX_CHARS: usize = 128;
 
@@ -85,6 +90,8 @@ struct Dirty {
     busy: bool,
     /// Lists of the last full enumeration. `None` until one completes and after every reset.
     cache: Option<ListCache>,
+    /// Passes that failed in a row. Sets the retry wait of the owed full pass.
+    failures: u32,
 }
 
 impl Dirty {
@@ -543,6 +550,7 @@ fn reset_connection(hub: &Hub) {
     dirty.streams.clear();
     dirty.busy = false;
     dirty.cache = None;
+    dirty.failures = 0;
 }
 
 /// Queues a full enumeration and arms the coalescer.
@@ -585,11 +593,29 @@ fn arm(hub: &Hub) {
         }
         dirty.armed = true;
     }
+    restart_coalesce(hub, COALESCE_WINDOW);
+}
+
+/// Schedules the coalesced pass after `delay`, replacing any wait already pending. Only the failed-pass
+/// retry uses it, so a retry that waits longer than an armed event pass wins over that event.
+fn arm_with_delay(hub: &Hub, delay: Duration) {
+    lock(&hub.dirty).armed = true;
+    restart_coalesce(hub, delay);
+}
+
+fn restart_coalesce(hub: &Hub, delay: Duration) {
     if let Some(coalesce) = hub.coalesce.upgrade()
         && let Some(timer) = coalesce.borrow_mut().as_mut()
     {
-        timer.restart_rt(MonotonicTs::now() + COALESCE_WINDOW);
+        timer.restart_rt(MonotonicTs::now() + delay);
     }
+}
+
+/// Wait before the owed full pass after `failures` failed passes in a row: the coalesce window after
+/// the first, doubling after each further failure, capped at `RETRY_BACKOFF_MAX`.
+fn retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(RETRY_BACKOFF_DOUBLINGS);
+    (COALESCE_WINDOW * (1_u32 << doublings)).min(RETRY_BACKOFF_MAX)
 }
 
 /// What one coalesced pass does: a full enumeration, or per-object queries against the cache.
@@ -642,7 +668,7 @@ fn flush(hub: &Hub) {
 /// Ends the in-flight pass. A pass whose epoch is stale changes nothing. `cache` is the list state
 /// to keep; `None` means the pass failed, so the next pass must enumerate in full again.
 fn end_pass(hub: &Hub, epoch: u64, cache: Option<ListCache>) {
-    let rearm = {
+    let (rearm, failures) = {
         let mut dirty = lock(&hub.dirty);
         if dirty.epoch != epoch {
             return;
@@ -650,13 +676,18 @@ fn end_pass(hub: &Hub, epoch: u64, cache: Option<ListCache>) {
         dirty.busy = false;
         if let Some(cache) = cache {
             dirty.cache = Some(cache);
+            dirty.failures = 0;
         } else {
             dirty.cache = None;
             dirty.full = true;
+            dirty.failures = dirty.failures.saturating_add(1);
         }
-        dirty.has_work()
+        (dirty.has_work(), dirty.failures)
     };
-    if rearm {
+    if failures > 0 {
+        // Retry after the backoff even when an event already armed the coalescer at the window.
+        arm_with_delay(hub, retry_delay(failures));
+    } else if rearm {
         arm(hub);
     }
 }
@@ -1338,6 +1369,17 @@ mod tests {
         upsert(&mut list, 7, None, |stream: &AudioStreamSnapshot| stream.id);
         let ids: Vec<u32> = list.iter().map(|stream| stream.id).collect();
         assert_eq!(ids, vec![1, 9]);
+    }
+
+    #[test]
+    fn failed_pass_retry_doubles_from_the_window_and_caps() {
+        assert_eq!(retry_delay(0), COALESCE_WINDOW);
+        assert_eq!(retry_delay(1), COALESCE_WINDOW);
+        assert_eq!(retry_delay(2), COALESCE_WINDOW * 2);
+        assert_eq!(retry_delay(3), COALESCE_WINDOW * 4);
+        assert_eq!(retry_delay(8), Duration::from_millis(2_560));
+        assert_eq!(retry_delay(9), RETRY_BACKOFF_MAX);
+        assert_eq!(retry_delay(u32::MAX), RETRY_BACKOFF_MAX);
     }
 
     #[test]
