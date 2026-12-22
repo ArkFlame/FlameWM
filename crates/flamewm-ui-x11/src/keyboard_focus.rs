@@ -193,6 +193,7 @@ fn is_keyboard_text(event: &UiControllerEvent) -> bool {
 /// into `InteractionState::focus`. `None` means focus consumed the key (Tab traversal). Enter and
 /// Space on a focused node return the synthesized press of its `data-action`. Any other event is
 /// returned unchanged for the window's handler.
+#[cfg(any(test, feature = "test-support"))]
 fn route_focus(
     document: &mut flamewm_render_core::RuntimeDocument,
     event: UiControllerEvent,
