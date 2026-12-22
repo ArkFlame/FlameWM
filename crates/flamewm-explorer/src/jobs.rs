@@ -550,16 +550,20 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
             from_child.pop();
             to_child.pop();
         }
-        // A cross-device move deletes the source right after, so its directory entries must be
-        // durable before that: a power loss must not leave entries that exist on neither side.
-        // Best effort, like the parent sync in `publish`.
-        let _ = File::open(to).and_then(|dir| {
-            if keep { dir.sync_all()?; }
-            // Children are written, so the directory mtime is final; restore the source one.
-            meta.modified().and_then(|modified| dir.set_modified(modified))
-        });
+        // Children are written, so the directory mtime is final: restore the source one (best effort).
+        // A cross-device move deletes the source right after, so this directory is flushed last, once its
+        // owner, attributes and mode are set. The handle is opened while the mode still allows reading it.
+        let dir = File::open(to);
+        if let Ok(dir) = &dir {
+            let _ = meta.modified().and_then(|modified| dir.set_modified(modified));
+        }
         if keep { keep_metadata(from, to, &meta)?; }
-        return fs::set_permissions(to, meta.permissions());
+        fs::set_permissions(to, meta.permissions())?;
+        return match dir {
+            Ok(dir) if keep => dir.sync_all(),
+            Err(error) if keep => Err(error),
+            _ => Ok(()),
+        };
     }
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "not a regular file"));
@@ -585,23 +589,27 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
     if let Ok(modified) = meta.modified() {
         let _ = output.set_modified(modified);
     }
-    if keep {
-        output.sync_all()?;
-        keep_metadata(from, to, &meta)?;
-    }
-    drop(output);
+    // A cross-device move flushes last, once owner, attributes and mode are set, so the flush covers them.
+    if keep { keep_metadata(from, to, &meta)?; }
+    fs::set_permissions(to, meta.permissions())?;
+    if keep { output.sync_all()?; }
     walk.totals.bytes += written;
-    fs::set_permissions(to, meta.permissions())
+    Ok(())
 }
 
 /// Atomically publish a staging entry. `replace=false` uses renameat2(NOREPLACE)
 /// so a path created after the existence check is never overwritten.
-fn publish(staging: &Path, to: &Path, replace: bool, kind: CopyKind) -> io::Result<()> {
-    rename_into(staging, to, replace)?;
-    if let (CopyKind::MoveSource, Some(parent)) = (kind, to.parent()) {
-        let _ = File::open(parent).and_then(|dir| dir.sync_all());
-    }
-    Ok(())
+fn publish(staging: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    rename_into(staging, to, replace)
+}
+
+/// Flushes the directory entries of `path`'s parent, so a rename or create in it survives a power loss.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(parent)?.sync_all()
 }
 
 /// Copy `from` to `to` through a unique same-directory staging entry.
@@ -635,7 +643,7 @@ fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &Cancell
     let staging = staging_path(to);
     register_staging(&staging);
     let result = copy_tree(from, &staging, cancel, sink, CopyKind::Plain)
-        .and_then(|totals| publish(&staging, to, replace, CopyKind::Plain).map(|()| totals));
+        .and_then(|totals| publish(&staging, to, replace).map(|()| totals));
     forget_staging(&staging);
     if result.is_err() {
         let _ = remove_entry(&staging);
@@ -675,7 +683,7 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         .and_then(|before| rename_into(from, &parked, false).map(|()| before).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", from.display()))
         }))
-        .and_then(|before| publish(&staging, to, replace, CopyKind::MoveSource).map(|()| before).map_err(|error| {
+        .and_then(|before| publish(&staging, to, replace).map(|()| before).map_err(|error| {
             match rename_into(&parked, from, false) {
                 Ok(()) => error,
                 Err(restore) => io::Error::new(error.kind(), format!(
@@ -690,6 +698,10 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
             return Err(error);
         }
     };
+    // The published copy's entry and the park must reach the disk before the original is deleted; a
+    // power loss must not leave the source gone while the copy is not durable. A failed flush keeps the
+    // original, like a changed source does below.
+    let flushed = sync_parent(to).and_then(|()| sync_parent(from));
     // A process that held the source open can still have written to it between the verification and
     // the park. The copy is already published, so keep the parked original instead of deleting it.
     // A re-walk that fails counts as a change (keeping is the safe side); one cut short by a
@@ -698,6 +710,11 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         Ok(after) => after == before,
         Err(_) => cancel.is_cancelled(),
     };
+    if let Err(error) = flushed {
+        return Err(io::Error::other(format!(
+            "moved to {}, but it could not be flushed to disk ({error}); the original is kept at {}",
+            to.display(), parked.display())));
+    }
     if !unchanged {
         return Err(io::Error::other(format!(
             "moved to {}, but the original changed or could not be re-checked; it is kept at {}",
