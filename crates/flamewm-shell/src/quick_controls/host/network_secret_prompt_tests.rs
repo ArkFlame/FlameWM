@@ -126,7 +126,10 @@ fn network_secret_edits_and_errors_request_reprojection() {
 #[test]
 fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
     for (sheet, html) in [
-        ("network", include_str!("../../../../../ui/shell/network.html")),
+        (
+            "network",
+            include_str!("../../../../../ui/shell/network.html"),
+        ),
         (
             "bluetooth-popup",
             include_str!("../../../../../ui/shell/bluetooth-popup.html"),
