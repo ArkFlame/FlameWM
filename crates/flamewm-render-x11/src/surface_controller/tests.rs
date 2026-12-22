@@ -1176,3 +1176,11 @@ fn own_root_child_map_or_unmap_does_not_mark_root_changed() {
     let root_changed = is_foreign_root_child_change(ROOT_CHILD_MAP_NOTIFY, true);
     assert!(!recompose_needed(Some(&key), &key, root_changed, true));
 }
+
+#[test]
+fn own_root_configure_reaches_popup_scene_but_map_events_do_not() {
+    // Our own raise or lower is a root ConfigureNotify: the popup scene must see it to restack.
+    assert!(is_inert_own_root_child_change(ROOT_CHILD_MAP_NOTIFY));
+    assert!(is_inert_own_root_child_change(ROOT_CHILD_UNMAP_NOTIFY));
+    assert!(!is_inert_own_root_child_change(ROOT_CHILD_CONFIGURE_NOTIFY));
+}

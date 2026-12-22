@@ -94,9 +94,9 @@ impl SurfaceController {
             return false;
         }
         let root = self.root_window();
-        // Our own map/configure events cannot change the windows behind the popup.
+        // Our own map, unmap and destroy cannot change the windows behind the popup; configure can.
         let own_root_change = unsafe { event.xany.window == root }
-            && is_foreign_root_child_change(unsafe { event.type_ }, false)
+            && is_inert_own_root_child_change(unsafe { event.type_ })
             && self.windows.contains_key(&unsafe { event.xmap.window });
         if own_root_change {
             return false;

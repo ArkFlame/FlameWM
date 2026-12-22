@@ -203,6 +203,12 @@ fn is_foreign_root_child_change(kind: std::os::raw::c_int, is_own: bool) -> bool
         )
 }
 
+/// Whether a root-window event about our own child changes nothing behind a popup backdrop. Our own
+/// configure is not inert: a raise or lower of our top-level restacks what the backdrop blurs.
+fn is_inert_own_root_child_change(kind: std::os::raw::c_int) -> bool {
+    matches!(kind, ROOT_CHILD_MAP_NOTIFY | ROOT_CHILD_UNMAP_NOTIFY | ROOT_CHILD_DESTROY_NOTIFY)
+}
+
 /// Last wallpaper-layout read: `(x, y, width, height)` per output.
 type WallpaperOutputs = Vec<(i32, i32, u32, u32)>;
 
