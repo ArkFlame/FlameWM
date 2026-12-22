@@ -409,11 +409,14 @@ pub fn icon_slot_for(titlebar_height: u16) -> u16 {
         .min(u32::from(u16::MAX)) as u16
 }
 
-/// Title baseline (Xft device pixels) for the configured titlebar height.
+/// Title baseline (Xft device pixels) for the configured titlebar height: the logical 11 px
+/// descent scaled with the titlebar, never above 11 px. The single formula for the live scene.
 #[must_use]
-#[cfg(test)]
 pub fn title_baseline(titlebar_height: u16) -> f32 {
-    f32::from(titlebar_height.saturating_sub(11).max(11))
+    let logical_h = u32::from(WINDOW_CHROME.metrics.titlebar);
+    let descent = (11 * u32::from(titlebar_height) + logical_h / 2) / logical_h;
+    let descent = u16::try_from(descent).unwrap_or(u16::MAX);
+    (f32::from(titlebar_height) - f32::from(descent)).max(11.0)
 }
 
 /// Live control blit plan: one cached glyph raster per visible control,

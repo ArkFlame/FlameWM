@@ -687,6 +687,9 @@ fn icon_slot_and_baseline_follow_titlebar_height() {
     assert_eq!(icon_slot_for(31), recipe::icon_slot_edge());
     assert_eq!(title_baseline(31), 20.0);
     assert_eq!(title_baseline(10), 11.0);
+    // Scaled descent: 11 * 40 / 31 rounds to 14, so 40 - 14 = 26; 11 * 62 / 31 = 22, 62 - 22 = 40.
+    assert_eq!(title_baseline(40), 26.0);
+    assert_eq!(title_baseline(62), 40.0);
 }
 
 #[test]

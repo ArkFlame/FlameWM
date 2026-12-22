@@ -145,8 +145,7 @@ pub fn plan_scene_with_titlebar(
         icon: None,
         icon_dest: Some(crate::chrome::icon_dest_rect(titlebar_height)),
         icon_edge: crate::chrome::icon_slot_for(titlebar_height),
-        baseline: (f32::from(titlebar_height) - f32::from(u16::try_from(scaled(11)).unwrap_or(11)))
-            .max(11.0),
+        baseline: crate::chrome::title_baseline(titlebar_height),
         hover,
         pressed,
         active,
