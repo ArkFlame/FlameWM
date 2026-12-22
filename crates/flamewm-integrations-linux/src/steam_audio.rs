@@ -231,6 +231,9 @@ mod tests {
             Some("Firefox"),
             "/usr/lib/firefox/firefox"
         )));
-        assert!(!needs_identity(&stream(Some("Spotify"), "/usr/bin/spotify")));
+        assert!(!needs_identity(&stream(
+            Some("Spotify"),
+            "/usr/bin/spotify"
+        )));
     }
 }
