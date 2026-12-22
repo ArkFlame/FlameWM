@@ -58,11 +58,18 @@ fn class_of(character: char) -> Class {
 /// change, which is every line without right-to-left letters.
 #[must_use]
 pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
-    if text.is_ascii() || !text.chars().any(|character| in_rtl_block(u32::from(character))) {
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|character| in_rtl_block(u32::from(character)))
+    {
         return Cow::Borrowed(text);
     }
     let characters: Vec<char> = text.chars().collect();
-    let mut classes: Vec<Class> = characters.iter().map(|&character| class_of(character)).collect();
+    let mut classes: Vec<Class> = characters
+        .iter()
+        .map(|&character| class_of(character))
+        .collect();
     if !classes.contains(&Class::Rtl) {
         return Cow::Borrowed(text);
     }
@@ -106,7 +113,9 @@ pub(crate) fn visual_order(text: &str) -> Cow<'_, str> {
         while index < classes.len() && classes[index] == Class::Neutral {
             index += 1;
         }
-        let left = start.checked_sub(1).and_then(|previous| direction_of(classes[previous]));
+        let left = start
+            .checked_sub(1)
+            .and_then(|previous| direction_of(classes[previous]));
         let right = classes.get(index).copied().and_then(direction_of);
         let rtl = match (left, right) {
             (Some(before), Some(after)) if before == after => before,
@@ -158,7 +167,10 @@ mod tests {
 
     #[test]
     fn left_to_right_text_is_borrowed_unchanged() {
-        assert!(matches!(visual_order("plain ASCII"), Cow::Borrowed("plain ASCII")));
+        assert!(matches!(
+            visual_order("plain ASCII"),
+            Cow::Borrowed("plain ASCII")
+        ));
         assert!(matches!(visual_order("café 北京"), Cow::Borrowed(_)));
     }
 
