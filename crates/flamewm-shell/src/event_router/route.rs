@@ -539,11 +539,11 @@ impl ShellLoop {
                         self.apply_controls(runtime)?;
                         return Ok(());
                     }
-                    if self.start_category == flamewm_shell::start::StartCategory::All
-                        && self.start_query.is_empty()
-                        && self.start_model.view
-                            == flamewm_shell_core::start_menu::StartView::Categories
-                    {
+                    if start_enter_opens_flyout(
+                        self.start_category,
+                        &self.start_query,
+                        self.start_model.view,
+                    ) {
                         self.open_start_flyout(runtime)?;
                     } else {
                         self.launch_start_slot(
@@ -1034,6 +1034,20 @@ impl ShellLoop {
         }
         Ok(())
     }
+}
+
+/// Enter opens the rail's flyout only when Start is not searching. A whitespace-only query is
+/// not a search (`start_view` and `open_start_flyout` treat it as blank), so Enter must not fall
+/// through to `launch_start_slot`, which trims the query and would launch the first hidden app.
+/// Precedent: `.vendor/vela-main/settings/qml/Main.qml` trims the search text before filtering.
+pub(super) fn start_enter_opens_flyout(
+    category: flamewm_shell::start::StartCategory,
+    query: &str,
+    view: flamewm_shell_core::start_menu::StartView,
+) -> bool {
+    category == flamewm_shell::start::StartCategory::All
+        && query.trim().is_empty()
+        && view == flamewm_shell_core::start_menu::StartView::Categories
 }
 
 /// Escape with a non-empty Start query clears the query and keeps Start open (Start branch below);
