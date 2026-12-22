@@ -607,7 +607,7 @@ fn parse_launcher(path: &Path, stamp: LauncherStamp) -> LauncherMeta {
         };
     };
     let display = flamewm_applications::desktop_entry_display_name(&text);
-    match DesktopEntry::from_text(path, &text) {
+    match DesktopEntry::from_launcher_text(path, &text) {
         Ok(Some(entry)) => LauncherMeta {
             icon: entry.icon().to_owned(),
             name: display.unwrap_or_else(|| entry.name().to_owned()),

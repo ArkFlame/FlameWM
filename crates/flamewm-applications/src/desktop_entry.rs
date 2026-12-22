@@ -166,6 +166,13 @@ impl DesktopEntry {
         parse_desktop_entry(path, id, false)
     }
 
+    /// Read an explicitly placed launcher. Menu visibility hints do not prohibit
+    /// opening a shortcut the user selected. Hidden entries and unavailable
+    /// TryExec programs remain ineligible.
+    pub fn from_launcher_file_with_id(path: &Path, id: DesktopAppId) -> FlameResult<Option<Self>> {
+        parse_desktop_entry(path, id, true)
+    }
+
     /// Parses already-read `.desktop` text as [`DesktopEntry::from_file`] would parse that file.
     /// `path` supplies the id and working-directory context; nothing is read from disk.
     pub fn from_text(path: &Path, text: &str) -> FlameResult<Option<Self>> {
@@ -177,6 +184,19 @@ impl DesktopEntry {
             return Ok(None);
         };
         Ok(parsed.entry(false)?.cloned())
+    }
+
+    /// Parse an explicitly placed launcher with the same rules as
+    /// [`Self::from_launcher_file_with_id`], without a second file read.
+    pub fn from_launcher_text(path: &Path, text: &str) -> FlameResult<Option<Self>> {
+        if path.file_name().is_none() {
+            return Err(FlameError::invalid("desktop entry path has no file name"));
+        }
+        let Some(parsed) = parse_parsed_desktop_entry(path, desktop_id_for_path(path), text)?
+        else {
+            return Ok(None);
+        };
+        Ok(parsed.entry(true)?.cloned())
     }
 
     #[must_use]
@@ -1377,5 +1397,43 @@ mod environment_filter_tests {
         let values = visibility(&[("NoDisplay", "true"), ("TryExec", "missing")]);
         assert!(desktop_environment_matches_current(None, &values));
         assert!(desktop_environment_matches_current(Some("KDE"), &values));
+    }
+}
+
+#[cfg(test)]
+mod explicit_launcher_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_shortcuts_ignore_menu_visibility_but_keep_launch_checks() {
+        let path = std::env::temp_dir().join(format!(
+            "flamewm-explicit-launcher-{}.desktop",
+            std::process::id()
+        ));
+        let text = "[Desktop Entry]\nType=Application\nName=Example\nIcon=example\nExec=true\nNoDisplay=true\nOnlyShowIn=KDE;\n";
+        std::fs::write(&path, text).unwrap();
+        assert!(DesktopEntry::from_text(&path, text).unwrap().is_none());
+        let entry = DesktopEntry::from_launcher_text(&path, text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.icon(), "example");
+        let from_file = DesktopEntry::from_launcher_file_with_id(&path, desktop_id_for_path(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry, from_file);
+        std::fs::remove_file(&path).unwrap();
+
+        for extra in [
+            "Hidden=true\n",
+            "TryExec=/nonexistent/flamewm-test-program\n",
+        ] {
+            let rejected =
+                format!("[Desktop Entry]\nType=Application\nName=Example\nExec=true\n{extra}");
+            assert!(
+                DesktopEntry::from_launcher_text(&path, &rejected)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
