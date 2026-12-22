@@ -317,7 +317,10 @@ mod typed_reader_tests {
     #[test]
     fn game_mode_exclusions_match_listed_apps_case_insensitively() {
         let mut snapshot = SettingsSnapshot::new(1);
-        assert!(!game_mode_excluded(&snapshot, "org.example.Game"), "no list exempts nothing");
+        assert!(
+            !game_mode_excluded(&snapshot, "org.example.Game"),
+            "no list exempts nothing"
+        );
         snapshot.values.insert(
             "gameModeExclusions".into(),
             SettingValue::Text(" org.example.Game , ,dosbox ".into()),
@@ -325,10 +328,21 @@ mod typed_reader_tests {
         assert!(game_mode_excluded(&snapshot, "org.example.Game"));
         assert!(game_mode_excluded(&snapshot, "ORG.EXAMPLE.GAME"));
         assert!(game_mode_excluded(&snapshot, "dosbox"));
-        assert!(!game_mode_excluded(&snapshot, "org.example"), "whole ids only");
-        assert!(!game_mode_excluded(&snapshot, ""), "a window without an app id is never listed");
-        snapshot.values.insert("gameModeExclusions".into(), SettingValue::Text("  ".into()));
-        assert!(!game_mode_excluded(&snapshot, "dosbox"), "blank list exempts nothing");
+        assert!(
+            !game_mode_excluded(&snapshot, "org.example"),
+            "whole ids only"
+        );
+        assert!(
+            !game_mode_excluded(&snapshot, ""),
+            "a window without an app id is never listed"
+        );
+        snapshot
+            .values
+            .insert("gameModeExclusions".into(), SettingValue::Text("  ".into()));
+        assert!(
+            !game_mode_excluded(&snapshot, "dosbox"),
+            "blank list exempts nothing"
+        );
     }
 
     #[test]

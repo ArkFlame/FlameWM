@@ -391,7 +391,10 @@ mod tests {
         let reused = History::pack_in(&short, &mut free);
         match &reused {
             History::Uniform { text, .. } => {
-                assert!(text.capacity() > text.len(), "the pooled buffer was reused, spare capacity and all");
+                assert!(
+                    text.capacity() > text.len(),
+                    "the pooled buffer was reused, spare capacity and all"
+                );
                 assert_eq!(reused.charged_bytes(), packed_cost(text.capacity(), 1));
             }
             other => panic!("expected uniform, got {other:?}"),

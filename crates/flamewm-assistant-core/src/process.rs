@@ -99,7 +99,9 @@ impl ProcessRunner for SystemRunner {
         }
         // A stuck stderr keeps whatever it has read so far.
         drained(&stderr_done);
-        let message = String::from_utf8_lossy(&take_kept(&stderr)).trim().to_owned();
+        let message = String::from_utf8_lossy(&take_kept(&stderr))
+            .trim()
+            .to_owned();
         let detail = if message.is_empty() {
             String::new()
         } else {

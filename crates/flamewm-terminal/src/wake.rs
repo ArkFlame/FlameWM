@@ -504,7 +504,10 @@ mod tests {
     fn a_window_that_never_resets_releases_the_frame_at_its_deadline() {
         let (mut app, tx, rx, _peer, id) = app_with_tab();
         tx.send(output(id, b"\x1b[?2026hstuck")).unwrap();
-        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| Ok(())).unwrap();
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| {
+            Ok(())
+        })
+        .unwrap();
         let deadline = app
             .pane(id)
             .expect("pane")
@@ -513,7 +516,10 @@ mod tests {
             .sync_deadline()
             .expect("window open");
         assert!(app.presentation_held(deadline - Duration::from_millis(1)));
-        assert!(!app.presentation_held(deadline), "the deadline ends the hold");
+        assert!(
+            !app.presentation_held(deadline),
+            "the deadline ends the hold"
+        );
     }
 
     #[test]

@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, Message, MessageItemArray, MessageItemDict, Signature};
+use flamewm_dbus_reactor::{
+    BusKind, BusPump, Message, MessageItemArray, MessageItemDict, Signature,
+};
 
 const NOTIFY_NAME: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
@@ -152,7 +154,11 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         spawn_launch(
             || Err(FlameError::unavailable("wallet locked")),
-            move |reason| sender.send(reason.to_owned()).expect("test receiver is alive"),
+            move |reason| {
+                sender
+                    .send(reason.to_owned())
+                    .expect("test receiver is alive")
+            },
         )
         .expect("worker starts");
         let reason = receiver

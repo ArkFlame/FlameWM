@@ -466,7 +466,10 @@ mod hotkey_arm_tests {
             state: idle(),
         });
         assert!(error.is_none());
-        assert!(!app.hotkey_armed, "a late begin reply must not re-arm a cancelled capture");
+        assert!(
+            !app.hotkey_armed,
+            "a late begin reply must not re-arm a cancelled capture"
+        );
         let (_, error) = app.adopt_finished_job(SettingsReply {
             seq: 2,
             result: Ok(()),

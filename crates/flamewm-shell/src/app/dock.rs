@@ -9,8 +9,8 @@ use flamewm_shell::dock::{self, DockSettings};
 use flamewm_shell::icon_loader::IconTarget;
 use flamewm_shell_core::autohide::{AutoHide, PointerSurface};
 use flamewm_shell_core::dock::{
-    drag_off_removes, hover_scaled_rect, move_pinned, slot_at, Edge, HOVER_SCALE,
-    OVERFLOW_SLOT_ID, TRASH_SLOT_ID,
+    drag_off_removes, hover_scaled_rect, move_pinned, slot_at, Edge, HOVER_SCALE, OVERFLOW_SLOT_ID,
+    TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
 use flamewm_ui_x11::{ActionPhase, DockEdge, SurfaceEvent};
@@ -1962,12 +1962,20 @@ mod strut_thickness_tests {
         // Dock reserve 58 px above a 44 px taskbar on the same edge: the strut must reach 102 px,
         // or the WM's per-edge max keeps the work area at 58 px and windows run under the Dock.
         assert_eq!(dock_strut_thickness(58, 44), 102);
-        assert_eq!(dock_strut_thickness(58, 0), 58, "no taskbar on the edge adds nothing");
+        assert_eq!(
+            dock_strut_thickness(58, 0),
+            58,
+            "no taskbar on the edge adds nothing"
+        );
     }
 
     #[test]
     fn unreserved_or_auto_hidden_dock_publishes_no_strut() {
-        assert_eq!(dock_strut_thickness(0, 44), 0, "a taskbar band is not a Dock reserve");
+        assert_eq!(
+            dock_strut_thickness(0, 44),
+            0,
+            "a taskbar band is not a Dock reserve"
+        );
         assert_eq!(dock_strut_thickness(0, 0), 0);
     }
 

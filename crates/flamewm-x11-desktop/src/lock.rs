@@ -644,10 +644,19 @@ mod lock_resolution_tests {
         let noexec_path = std::env::join_paths([&client_only, &not_executable]).expect("join");
         let client = LockProgram::Screen(client_only.join(LOCK_SCREEN_BINARY));
 
-        assert!(!lock_action_available_with(&LockProgram::Loginctl, Some(&bare_path)));
+        assert!(!lock_action_available_with(
+            &LockProgram::Loginctl,
+            Some(&bare_path)
+        ));
         assert!(!lock_action_available_with(&LockProgram::Loginctl, None));
-        assert!(!lock_action_available_with(&LockProgram::Loginctl, Some(&noexec_path)));
-        assert!(lock_action_available_with(&LockProgram::Loginctl, Some(&loginctl_path)));
+        assert!(!lock_action_available_with(
+            &LockProgram::Loginctl,
+            Some(&noexec_path)
+        ));
+        assert!(lock_action_available_with(
+            &LockProgram::Loginctl,
+            Some(&loginctl_path)
+        ));
         assert!(lock_action_available_with(&client, Some(&bare_path)));
         assert!(lock_action_available_with(&client, None));
     }

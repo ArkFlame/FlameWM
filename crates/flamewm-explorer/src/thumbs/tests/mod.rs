@@ -137,8 +137,20 @@ const WIDE_JPEG: &[u8] =
 
 /// APP1 segment with an EXIF block whose IFD0 holds only the Orientation tag.
 fn exif_app1(orientation: u16, big_endian: bool) -> Vec<u8> {
-    let u16_bytes = |v: u16| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
-    let u32_bytes = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let u16_bytes = |v: u16| {
+        if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
+    let u32_bytes = |v: u32| {
+        if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
     let mut payload = b"Exif\0\0".to_vec();
     payload.extend_from_slice(if big_endian { b"MM" } else { b"II" });
     payload.extend_from_slice(&u16_bytes(42));
@@ -202,7 +214,10 @@ fn truncated_exif_never_panics_and_yields_only_upright_or_the_tag() {
     assert_eq!(jpeg_exif_orientation(&jpeg), 6);
     for len in 0..jpeg.len() {
         let orientation = jpeg_exif_orientation(&jpeg[..len]);
-        assert!(orientation == 1 || orientation == 6, "len {len}: {orientation}");
+        assert!(
+            orientation == 1 || orientation == 6,
+            "len {len}: {orientation}"
+        );
     }
 }
 
@@ -215,7 +230,10 @@ fn corrupted_exif_bytes_never_panic_or_leave_the_orientation_range() {
             let mut corrupted = jpeg.clone();
             corrupted[at] = value;
             let orientation = jpeg_exif_orientation(&corrupted);
-            assert!((1..=8).contains(&orientation), "byte {at}={value:#x}: {orientation}");
+            assert!(
+                (1..=8).contains(&orientation),
+                "byte {at}={value:#x}: {orientation}"
+            );
         }
     }
 }
@@ -241,8 +259,14 @@ fn orientation_maps_pixels_to_their_upright_positions() {
     assert_eq!(apply_orientation(row(), 4), red_image(2, 1, &[1, 2]));
     // A 2x2 square: 180 degrees reverses it, transpose (5) swaps the off-diagonal pixels.
     let square = || red_image(2, 2, &[1, 2, 3, 4]);
-    assert_eq!(apply_orientation(square(), 3), red_image(2, 2, &[4, 3, 2, 1]));
-    assert_eq!(apply_orientation(square(), 5), red_image(2, 2, &[1, 3, 2, 4]));
+    assert_eq!(
+        apply_orientation(square(), 3),
+        red_image(2, 2, &[4, 3, 2, 1])
+    );
+    assert_eq!(
+        apply_orientation(square(), 5),
+        red_image(2, 2, &[1, 3, 2, 4])
+    );
     // Upright (1) and values outside 1-8 leave the image as it was.
     assert_eq!(apply_orientation(row(), 1), row());
     assert_eq!(apply_orientation(row(), 9), row());

@@ -194,7 +194,8 @@ impl Screen {
     /// at or before `now` no longer holds; the caller decides, so the window is a pure function of its start.
     #[must_use]
     pub fn sync_deadline(&self) -> Option<Instant> {
-        self.sync_since.and_then(|since| since.checked_add(SYNC_OUTPUT_TIMEOUT))
+        self.sync_since
+            .and_then(|since| since.checked_add(SYNC_OUTPUT_TIMEOUT))
     }
 
     #[must_use]

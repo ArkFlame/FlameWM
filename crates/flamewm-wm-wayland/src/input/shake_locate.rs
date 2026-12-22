@@ -58,7 +58,10 @@ impl State {
         }
         let now = self.shake.now_ms();
         if self.shake.machine.feed_motion(time_ms, dx, now) == ShakeEvent::Enlarged {
-            let nominal = *self.shake.restore_size.get_or_insert_with(|| self.cursors.size());
+            let nominal = *self
+                .shake
+                .restore_size
+                .get_or_insert_with(|| self.cursors.size());
             self.cursors.set_size(enlarged_cursor_size(nominal));
             self.request_cursor_paint();
         }

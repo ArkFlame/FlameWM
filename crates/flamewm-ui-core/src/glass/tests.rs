@@ -798,8 +798,16 @@ mod fast_path_tests {
         // Touch 0 so 1 becomes the coldest entry.
         assert_eq!(lru_get(&mut table, &0), Some(0));
         lru_insert(&mut table, 4, 4, 40);
-        assert_eq!(lru_get(&mut table, &1), None, "coldest key 1 must be evicted");
-        assert_eq!(lru_get(&mut table, &0), Some(0), "touched key 0 must survive");
+        assert_eq!(
+            lru_get(&mut table, &1),
+            None,
+            "coldest key 1 must be evicted"
+        );
+        assert_eq!(
+            lru_get(&mut table, &0),
+            Some(0),
+            "touched key 0 must survive"
+        );
         assert_eq!(table.len(), 4);
     }
 }

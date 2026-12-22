@@ -120,12 +120,12 @@ pub fn workspace_action(
     }
     match row {
         // Matches `workspace_menu`'s `enabled` rule: the active workspace's Activate row is disabled.
-        WORKSPACE_ROW_ACTIVATE => (index != snapshot.active_index).then_some(
-            ContextAction::ActivateWorkspace {
+        WORKSPACE_ROW_ACTIVATE => {
+            (index != snapshot.active_index).then_some(ContextAction::ActivateWorkspace {
                 index,
                 expected_revision: snapshot.revision,
-            },
-        ),
+            })
+        }
         WORKSPACE_ROW_INSERT_AFTER => Some(ContextAction::InsertWorkspaceAfter {
             index,
             expected_revision: snapshot.revision,

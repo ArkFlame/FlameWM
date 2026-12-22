@@ -270,5 +270,8 @@ fn cancelled_extract_keeps_the_entries_it_finished() {
     let err = extract(&archive, &dest, &[], &cancel, &mut sink).unwrap_err();
     assert!(matches!(err, ArchiveError::Cancelled), "got {err}");
     assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"done");
-    assert!(!dest.join("b.bin").exists(), "the unfinished entry is absent");
+    assert!(
+        !dest.join("b.bin").exists(),
+        "the unfinished entry is absent"
+    );
 }

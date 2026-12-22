@@ -732,12 +732,8 @@ mod idempotent_mutation_tests {
                 family: Some(crate::glyphs::FamilyId::unchecked("Fixture Sans")),
             },
         );
-        let layout = crate::layout::LayoutEngine::compute(
-            &doc,
-            800.0,
-            600.0,
-            InteractionState::default(),
-        );
+        let layout =
+            crate::layout::LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default());
         let shadow_families: Vec<_> =
             crate::paint::build_paint_commands(&doc, &layout, InteractionState::default())
                 .into_iter()

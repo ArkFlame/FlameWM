@@ -16,7 +16,9 @@ fn hit_entry(name: &str) -> Entry {
 
 /// The first `count` hits, named `hit-00`, `hit-01`, ...
 fn hits(count: usize) -> Vec<Entry> {
-    (0..count).map(|i| hit_entry(&format!("hit-{i:02}"))).collect()
+    (0..count)
+        .map(|i| hit_entry(&format!("hit-{i:02}")))
+        .collect()
 }
 
 fn hit_path(index: usize) -> PathBuf {
@@ -81,13 +83,19 @@ fn select_all_invert_and_range_act_on_the_shown_hits_only() {
     tab.invert_selection_filtered();
     assert_eq!(tab.selected_paths.len(), 4);
     assert!(!tab.selected_paths.contains(&hit_path(1)));
-    assert!(tab.selected_paths.iter().all(|path| path.starts_with("/tmp/root/sub")));
+    assert!(
+        tab.selected_paths
+            .iter()
+            .all(|path| path.starts_with("/tmp/root/sub"))
+    );
 
     tab.select_one(hit_path(1));
     tab.select_range_to(hit_path(3));
     assert_eq!(
         tab.selected_paths,
-        [hit_path(1), hit_path(2), hit_path(3)].into_iter().collect::<HashSet<_>>()
+        [hit_path(1), hit_path(2), hit_path(3)]
+            .into_iter()
+            .collect::<HashSet<_>>()
     );
 }
 
@@ -95,16 +103,22 @@ fn select_all_invert_and_range_act_on_the_shown_hits_only() {
 fn row_lookups_and_typeahead_follow_the_shown_hits() {
     let mut tab = folder_tab();
     tab.set_search_rows(Some(hits(5)));
-    assert_eq!(tab.visible_nth(0).map(|entry| entry.name.as_str()), Some("hit-00"));
+    assert_eq!(
+        tab.visible_nth(0).map(|entry| entry.name.as_str()),
+        Some("hit-00")
+    );
     assert!(tab.visible_nth(5).is_none());
     assert_eq!(tab.visible_index_of(&hit_path(3)), Some(3));
     assert_eq!(tab.visible_index_of(Path::new("/tmp/root/f0")), None);
     // The match must land on a shown hit, never on a folder row hidden by the results.
-    let matched = tab.typeahead_match("hit-04", 0).and_then(|index| tab.visible_nth(index));
+    let matched = tab
+        .typeahead_match("hit-04", 0)
+        .and_then(|index| tab.visible_nth(index));
     assert_eq!(matched.map(|entry| entry.name.as_str()), Some("hit-04"));
     assert_eq!(tab.typeahead_match("f0", 0), None);
     assert_eq!(
-        tab.entry_for_path(&hit_path(2)).map(|entry| entry.name.as_str()),
+        tab.entry_for_path(&hit_path(2))
+            .map(|entry| entry.name.as_str()),
         Some("hit-02")
     );
     assert!(tab.entry_for_path(Path::new("/tmp/root/f0")).is_none());
@@ -120,7 +134,9 @@ fn rubber_band_selects_hits_in_the_results_window() {
     tab.band_release(Some((1, 2)), rows);
     assert_eq!(
         tab.selected_paths,
-        [hit_path(1), hit_path(2)].into_iter().collect::<HashSet<_>>()
+        [hit_path(1), hit_path(2)]
+            .into_iter()
+            .collect::<HashSet<_>>()
     );
     assert_eq!(tab.selected, Some(hit_path(1)));
 }
@@ -151,7 +167,10 @@ fn selection_keeps_only_rows_the_pane_still_shows() {
     tab.select_one(hit_path(1));
     tab.toggle_selection(hit_path(2));
     tab.edit_search_rows(|rows| rows.retain(|entry| entry.name != "hit-02"));
-    assert_eq!(tab.selected_paths, [hit_path(1)].into_iter().collect::<HashSet<_>>());
+    assert_eq!(
+        tab.selected_paths,
+        [hit_path(1)].into_iter().collect::<HashSet<_>>()
+    );
     assert_eq!(tab.selected, Some(hit_path(1)));
 }
 

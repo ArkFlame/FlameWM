@@ -692,8 +692,11 @@ impl FamilyId {
         }
         let resolved = preferred_font_file(family).map(|_| Arc::from(family));
         // Evicting the coldest entries (not clearing) keeps hot families from re-running `fc-match`.
-        FAMILY_RESOLVE_CACHE
-            .with(|cache| cache.borrow_mut().insert(family.to_owned(), resolved.clone()));
+        FAMILY_RESOLVE_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(family.to_owned(), resolved.clone())
+        });
         resolved.map(Self)
     }
 

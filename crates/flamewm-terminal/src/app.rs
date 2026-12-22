@@ -426,7 +426,10 @@ impl App {
             return false;
         };
         // A timer that fires at or before the deadline wakes the loop in time; the wake re-checks and re-arms then.
-        if self.sync_timer_at.is_some_and(|at| at > now && at <= deadline) {
+        if self
+            .sync_timer_at
+            .is_some_and(|at| at > now && at <= deadline)
+        {
             return true;
         }
         let wait = deadline.saturating_duration_since(now);

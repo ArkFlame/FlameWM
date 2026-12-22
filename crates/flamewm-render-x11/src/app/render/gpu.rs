@@ -289,9 +289,10 @@ impl X11App {
             } => {
                 let (x, y, size) = (*x * scale, *y * scale, *size * scale);
                 let radius = (*blur_radius * scale).clamp(0.0, 8.0);
-                let shadow_family = family
-                    .as_ref()
-                    .map_or(document.ui_font_family(), flamewm_render_core::glyphs::FamilyId::name);
+                let shadow_family = family.as_ref().map_or(
+                    document.ui_font_family(),
+                    flamewm_render_core::glyphs::FamilyId::name,
+                );
                 let mut scratch = SHADOW_SCRATCH.take();
                 let placed = self.text_shadow_image(
                     &mut scratch,

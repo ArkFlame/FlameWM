@@ -98,8 +98,6 @@ pub use network::{
     vpn_toggle_action,
 };
 pub(crate) use panel::pager_active_fill;
-#[cfg(test)]
-pub(crate) use panel::{panel_globals_test_lock, project_panel};
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
@@ -110,6 +108,8 @@ pub use panel::{
     BATTERY_PROGRESS_HEIGHT,
 };
 pub use panel::{dock_status_width, project_dock_status, DockStatusCache};
+#[cfg(test)]
+pub(crate) use panel::{panel_globals_test_lock, project_panel};
 pub(crate) use panel::{
     panel_usage_fits, project_element_backgrounds, project_pager, project_pager_visibility,
     project_task_line, project_task_overflow, project_task_progress, project_task_slots_extent,

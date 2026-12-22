@@ -7,7 +7,7 @@ use flamewm_api::ports::{
     ApplicationPort, DisplayPort, InputPort, SessionPort, ShortcutPort, WindowPort, WorkspacePort,
 };
 use flamewm_api::settings::{SettingValue, SettingsChange, SettingsTransaction};
-use flamewm_api::shortcuts::{ACTION_TOGGLE_START_MENU, ACTION_WINDOW_CLOSE};
+use flamewm_api::shortcuts::{ACTION_TOGGLE_START_MENU, ACTION_WINDOW_CLOSE, KeyBinding};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::{WorkspacePlan, WorkspaceSnapshot};
 

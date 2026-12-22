@@ -790,6 +790,7 @@ fn request_audio_lists(pass: &FullPass, default_sink_name: String, default_sourc
         endpoints: Vec::new(),
         streams: Vec::new(),
         pending: 3,
+        failed: false,
     }));
     request_sink_list(&introspector, Arc::clone(&state), pass.clone());
     request_source_list(&introspector, Arc::clone(&state), pass.clone());

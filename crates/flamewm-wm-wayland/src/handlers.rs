@@ -2528,7 +2528,10 @@ mod tests {
         );
         assert!(tty_frame_callback_only(frame.1, false));
         assert!(!tty_frame_callback_only(frame.1, true));
-        assert!(!tty_frame_callback_only(InvalidationReason::BufferOrDamage, false));
+        assert!(!tty_frame_callback_only(
+            InvalidationReason::BufferOrDamage,
+            false
+        ));
         assert!(commit_needs_invalidation(frame.0, frame.1, true));
         let content = (
             InvalidationKind::SurfaceLocalPixels,

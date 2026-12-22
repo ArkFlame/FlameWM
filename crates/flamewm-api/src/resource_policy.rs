@@ -514,7 +514,12 @@ mod tests {
     use super::*;
 
     fn full_bounds() -> Option<Rect> {
-        Some(Rect { x: 0, y: 0, width: 1920, height: 1080 })
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        })
     }
 
     fn fullscreen_window() -> Window {

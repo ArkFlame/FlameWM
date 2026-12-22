@@ -363,5 +363,9 @@ fn sort_listing_uses_the_window_order_for_every_column() {
     let mut modified = rows;
     sort_listing(&mut modified, SortBy::Modified);
     let names: Vec<&str> = modified.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["dir", "a", "c", "b"], "folders first, then oldest first");
+    assert_eq!(
+        names,
+        ["dir", "a", "c", "b"],
+        "folders first, then oldest first"
+    );
 }

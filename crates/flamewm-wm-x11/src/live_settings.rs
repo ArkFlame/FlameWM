@@ -143,9 +143,9 @@ pub(crate) fn snap_target_in_output(
 
 /// Action configured for `corner`.
 pub(crate) fn hot_corner_action(corner: Corner) -> HotCornerAction {
-    HOT_CORNERS
-        .lock()
-        .map_or(HotCornerAction::None, |actions| actions[corner_index(corner)])
+    HOT_CORNERS.lock().map_or(HotCornerAction::None, |actions| {
+        actions[corner_index(corner)]
+    })
 }
 
 /// True when any corner has an action, so the WM must receive root pointer motion.

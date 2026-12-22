@@ -1107,7 +1107,10 @@ mod tests {
         let layout = layout_for(&dock_settings_with_pins(stored, true), &[], MAX_SLOTS);
         assert_eq!(layout.entries.len(), MAX_SLOTS);
         assert_eq!(layout.entries[MAX_SLOTS - 2].app_id, OVERFLOW_SLOT_ID);
-        assert_eq!(layout.entries[MAX_SLOTS - 3].app_id, format!("app{}", MAX_SLOTS - 3));
+        assert_eq!(
+            layout.entries[MAX_SLOTS - 3].app_id,
+            format!("app{}", MAX_SLOTS - 3)
+        );
         assert_eq!(layout.entries.last().unwrap().app_id, TRASH_SLOT_ID);
         assert_eq!(layout.overflow, 30 - (MAX_SLOTS - 2));
         assert_eq!(layout.trash_separator_after, Some(MAX_SLOTS - 2));

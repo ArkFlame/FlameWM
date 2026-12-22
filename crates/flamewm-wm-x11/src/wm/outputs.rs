@@ -23,8 +23,12 @@ pub(super) fn strut_work_area(
     let bottom = strut[3].min(screen.height.saturating_sub(top + 1));
     with_dock_reserve(
         Rect::new(
-            screen.x.saturating_add(i32::try_from(left).unwrap_or(i32::MAX)),
-            screen.y.saturating_add(i32::try_from(top).unwrap_or(i32::MAX)),
+            screen
+                .x
+                .saturating_add(i32::try_from(left).unwrap_or(i32::MAX)),
+            screen
+                .y
+                .saturating_add(i32::try_from(top).unwrap_or(i32::MAX)),
             screen.width.saturating_sub(left + right).max(1),
             screen.height.saturating_sub(top + bottom).max(1),
         ),

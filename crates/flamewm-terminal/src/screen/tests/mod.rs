@@ -152,7 +152,10 @@ fn wide_pairs_intact(line: &Line) -> bool {
     line.iter().enumerate().all(|(col, cell)| {
         let lead = cell.attrs & attr::WIDE != 0;
         let spacer = cell.attrs & attr::SPACER != 0;
-        (!lead || line.get(col + 1).is_some_and(|next| next.attrs & attr::SPACER != 0))
+        (!lead
+            || line
+                .get(col + 1)
+                .is_some_and(|next| next.attrs & attr::SPACER != 0))
             && (!spacer || (col > 0 && line[col - 1].attrs & attr::WIDE != 0))
     })
 }

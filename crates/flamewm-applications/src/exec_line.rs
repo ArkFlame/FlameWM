@@ -126,9 +126,12 @@ pub(super) fn expand_exec_tokens(
                             "list Exec field code must be standalone",
                         ));
                     }
-                    argv.extend(options.uris.iter().map(|uri| {
-                        guard_uri_arg(&field_value(code, uri)).into_owned()
-                    }));
+                    argv.extend(
+                        options
+                            .uris
+                            .iter()
+                            .map(|uri| guard_uri_arg(&field_value(code, uri)).into_owned()),
+                    );
                 }
                 // Deprecated by the XDG Desktop Entry spec: must be ignored (removed).
                 Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}

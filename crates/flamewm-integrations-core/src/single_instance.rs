@@ -167,8 +167,7 @@ mod tests {
 
     #[test]
     fn lost_create_race_defers_to_live_owner() {
-        let dir =
-            std::env::temp_dir().join(format!("single-instance-race-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("single-instance-race-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // The winner is this test process: live, and its fake `comm` matches. Nothing is signalled,
         // because the lost-race path never stops the owner.
@@ -180,7 +179,10 @@ mod tests {
         fs::write(&slot, format!("{winner}\n")).unwrap();
         // `me` is a different launch than the winner; the create then fails with EEXIST.
         let me = winner.wrapping_add(1);
-        assert_eq!(record_owner(&slot, me, &proc_root, "winner"), Claim::Toggled);
+        assert_eq!(
+            record_owner(&slot, me, &proc_root, "winner"),
+            Claim::Toggled
+        );
         assert_eq!(fs::read_to_string(&slot).unwrap(), format!("{winner}\n"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -195,7 +197,10 @@ mod tests {
         // A dead pid (no proc entry): the existing file is stale, so this launch must record itself.
         fs::write(&slot, format!("{}\n", i32::MAX)).unwrap();
         let me = std::process::id();
-        assert_eq!(record_owner(&slot, me, &dir.join("no-proc"), "winner"), Claim::Owned);
+        assert_eq!(
+            record_owner(&slot, me, &dir.join("no-proc"), "winner"),
+            Claim::Owned
+        );
         assert_eq!(fs::read_to_string(&slot).unwrap(), format!("{me}\n"));
         let _ = fs::remove_dir_all(&dir);
     }

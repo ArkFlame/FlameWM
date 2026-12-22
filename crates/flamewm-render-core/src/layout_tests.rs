@@ -606,8 +606,14 @@ fn clamp_length_lets_min_win_over_max_like_css() {
     assert_eq!(clamp_length(500.0, px(80.0), px(40.0), 200.0), 80.0);
     assert_eq!(clamp_length(10.0, px(80.0), px(40.0), 200.0), 80.0);
     // Percent bounds resolve against the available size.
-    assert_eq!(clamp_length(150.0, Length::Auto, Length::Percent(0.5), 200.0), 100.0);
-    assert_eq!(clamp_length(150.0, Length::Percent(0.8), Length::Percent(0.5), 200.0), 160.0);
+    assert_eq!(
+        clamp_length(150.0, Length::Auto, Length::Percent(0.5), 200.0),
+        100.0
+    );
+    assert_eq!(
+        clamp_length(150.0, Length::Percent(0.8), Length::Percent(0.5), 200.0),
+        160.0
+    );
 }
 
 /// An absolute element with no children (a caret-like marker) beside a text box. Repeated

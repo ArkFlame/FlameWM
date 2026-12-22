@@ -216,7 +216,9 @@ where
         submission,
         answer_timeout,
         conversation_limit,
-        settle: Rc::new(RefCell::new(Box::new(settle) as Box<dyn FnMut(&str, AuthOutcome)>)),
+        settle: Rc::new(RefCell::new(
+            Box::new(settle) as Box<dyn FnMut(&str, AuthOutcome)>
+        )),
     };
     // One owner for the helper's lifecycle: kill handle, stale-kill guard and cookie. It is the
     // active conversation from here, so a cancel reaches it even while a socket connect waits.

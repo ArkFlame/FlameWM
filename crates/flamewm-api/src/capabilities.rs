@@ -129,7 +129,10 @@ mod tests {
     fn xembed_tray_is_not_advertised_without_an_xembed_host() {
         // No XEmbed (_NET_SYSTEM_TRAY) host exists; the tray is StatusNotifier-only.
         assert!(!Capabilities::current().has("engine.xembed-tray"));
-        assert_eq!(CURRENT_CAPABILITIES.len(), Capabilities::current().items().len());
+        assert_eq!(
+            CURRENT_CAPABILITIES.len(),
+            Capabilities::current().items().len()
+        );
     }
 
     #[test]

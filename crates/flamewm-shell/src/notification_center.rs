@@ -794,7 +794,10 @@ mod tests {
 
         // A deliberate hold of the bell: the release lands well after the press that closed it.
         let mut held = Some(now);
-        assert!(latch_consumes_open(&mut held, now + Duration::from_millis(600)));
+        assert!(latch_consumes_open(
+            &mut held,
+            now + Duration::from_millis(600)
+        ));
 
         let mut stale = Some(now);
         assert!(!latch_consumes_open(

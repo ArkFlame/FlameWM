@@ -301,9 +301,8 @@ mod tests {
         let entry = "[Desktop Entry]\nType=Application\nName=Tool\nExec=tool\n";
         let path = settings.config_dirs[0].join("autostart/tool.desktop");
         // Over the config cap, so `startup_entries` cannot list it, yet the file exists.
-        let oversized = "x".repeat(
-            usize::try_from(flamewm_api::safe_config::MAX_CONFIG_BYTES).unwrap() + 1,
-        );
+        let oversized =
+            "x".repeat(usize::try_from(flamewm_api::safe_config::MAX_CONFIG_BYTES).unwrap() + 1);
         fs::write(&path, &oversized).unwrap();
         let error = settings.add_startup("tool.desktop", entry).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);

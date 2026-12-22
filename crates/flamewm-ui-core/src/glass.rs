@@ -317,7 +317,9 @@ thread_local! {
 /// Looks `key` up in a table kept least recently used first. A hit moves its entry to the back, so
 /// the front is always the entry a later insert evicts.
 fn lru_get<K: PartialEq, V: Copy>(entries: &mut Vec<(K, V)>, key: &K) -> Option<V> {
-    let index = entries.iter().rposition(|(candidate, _)| candidate == key)?;
+    let index = entries
+        .iter()
+        .rposition(|(candidate, _)| candidate == key)?;
     let value = entries[index].1;
     if index + 1 != entries.len() {
         let entry = entries.remove(index);
@@ -463,7 +465,12 @@ fn regular(appearance: Appearance) -> (u32, u16, u16) {
     // Evict only the least recently used material so the others stay warm; a reset made the next
     // frame re-run the scrim binary searches for every appearance.
     REGULAR_CACHE.with(|cache| {
-        lru_insert(&mut cache.borrow_mut(), REGULAR_CACHE_CAP, appearance, resolved);
+        lru_insert(
+            &mut cache.borrow_mut(),
+            REGULAR_CACHE_CAP,
+            appearance,
+            resolved,
+        );
     });
     resolved
 }

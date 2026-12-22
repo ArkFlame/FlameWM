@@ -1611,9 +1611,18 @@ mod tests {
 
     #[test]
     fn cancelled_extract_text_follows_the_format() {
-        assert_eq!(cancelled_extract_text(Path::new("a.zip")), CANCELLED_EXTRACT);
-        assert_eq!(cancelled_extract_text(Path::new("a.tar")), CANCELLED_EXTRACT);
-        assert_eq!(cancelled_extract_text(Path::new("a.7z")), CANCELLED_EXTRACT_7Z);
+        assert_eq!(
+            cancelled_extract_text(Path::new("a.zip")),
+            CANCELLED_EXTRACT
+        );
+        assert_eq!(
+            cancelled_extract_text(Path::new("a.tar")),
+            CANCELLED_EXTRACT
+        );
+        assert_eq!(
+            cancelled_extract_text(Path::new("a.7z")),
+            CANCELLED_EXTRACT_7Z
+        );
     }
 
     /// Encrypted zip: no password opens the prompt, a wrong one reopens it, the right one extracts.

@@ -464,7 +464,10 @@ mod tests {
         // Regression: `&nbsp;` indentation in ui/index.html was shown literally, and decoding
         // before collapsing folded the leading no-break spaces away.
         let parsed = parse_html("<div>&nbsp;&nbsp;a &mdash; &copy;&bogus;</div>").unwrap();
-        assert_eq!(text_nodes(&parsed), ["\u{a0}\u{a0}a \u{2014} \u{a9}&bogus;"]);
+        assert_eq!(
+            text_nodes(&parsed),
+            ["\u{a0}\u{a0}a \u{2014} \u{a9}&bogus;"]
+        );
     }
 
     #[test]

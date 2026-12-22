@@ -73,9 +73,10 @@ fn weather_refresh_stepper_moves_by_five_minutes_clamped_to_one_through_sixty() 
     ] {
         let (requests, mut transport) = recording_transport();
         let mut before = SettingsSnapshot::new(1);
-        before
-            .values
-            .insert("weatherRefreshMinutes".to_owned(), SettingValue::Integer(start));
+        before.values.insert(
+            "weatherRefreshMinutes".to_owned(),
+            SettingValue::Integer(start),
+        );
         let mut after = SettingsSnapshot::new(2);
         after.values.insert(
             "weatherRefreshMinutes".to_owned(),

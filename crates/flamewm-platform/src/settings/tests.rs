@@ -1462,7 +1462,10 @@ fn weather_refresh_minutes_is_bounded_to_one_through_sixty() {
         "revision=2\nweatherRefreshMinutes=0\n",
         "revision=2\nweatherRefreshMinutes=61\n",
     ] {
-        assert!(load(text).is_err(), "{text} must be rejected by strict load");
+        assert!(
+            load(text).is_err(),
+            "{text} must be rejected by strict load"
+        );
     }
     assert!(load("revision=2\nweatherRefreshMinutes=1\n").is_ok());
     assert!(load("revision=2\nweatherRefreshMinutes=60\n").is_ok());

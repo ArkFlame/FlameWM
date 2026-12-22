@@ -1041,8 +1041,14 @@ mod tests {
 
     #[test]
     fn pointer_is_blended_only_for_x11_root_pixels() {
-        assert!(draws_pointer(true, false), "X11 root capture keeps the pointer");
-        assert!(!draws_pointer(true, true), "screencopy pixels are output-local");
+        assert!(
+            draws_pointer(true, false),
+            "X11 root capture keeps the pointer"
+        );
+        assert!(
+            !draws_pointer(true, true),
+            "screencopy pixels are output-local"
+        );
         assert!(!draws_pointer(false, false), "no --cursor, no pointer");
         assert!(!draws_pointer(false, true));
     }

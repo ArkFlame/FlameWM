@@ -323,8 +323,10 @@ mod tests {
 
     #[test]
     fn user_entry_masks_system_entry_of_the_same_name() {
-        let base =
-            std::env::temp_dir().join(format!("flamewm-autostart-precedence-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "flamewm-autostart-precedence-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&base);
         let (system, user) = (base.join("system"), base.join("user"));
         fs::create_dir_all(&system).expect("create system fixture");
@@ -386,10 +388,8 @@ mod tests {
 
     #[test]
     fn deprecated_field_codes_are_removed_not_invalid() {
-        let entry = parse_entry(
-            "[Desktop Entry]\nExec=app %D %N --m=%m %d %n %v\nName=Hello\n",
-        )
-        .unwrap();
+        let entry =
+            parse_entry("[Desktop Entry]\nExec=app %D %N --m=%m %d %n %v\nName=Hello\n").unwrap();
         assert_eq!(
             command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
             ["app", "--m="]

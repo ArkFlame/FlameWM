@@ -95,7 +95,10 @@ mod tests {
             role(Some(KEYSYM_CONTROL_L)),
             StickyRole::Modifier(Modifier::Ctrl)
         );
-        assert_eq!(role(Some(KEYSYM_ALT_R)), StickyRole::Modifier(Modifier::Alt));
+        assert_eq!(
+            role(Some(KEYSYM_ALT_R)),
+            StickyRole::Modifier(Modifier::Alt)
+        );
         assert_eq!(
             role(Some(KEYSYM_SUPER_L)),
             StickyRole::Modifier(Modifier::Super)

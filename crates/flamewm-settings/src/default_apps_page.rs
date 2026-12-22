@@ -427,8 +427,14 @@ mod tests {
     fn failed_defaults_read_is_unavailable_not_not_set() {
         let unavailable = vec!["Unavailable".to_owned(); GROUPS.len()];
         let not_set = vec!["Not set".to_owned(); GROUPS.len()];
-        assert_eq!(labels_from(Ok(BTreeMap::new()), Ok(BTreeMap::new())), not_set);
-        assert_eq!(labels_from(Err(io::Error::other("index")), Ok(BTreeMap::new())), unavailable);
+        assert_eq!(
+            labels_from(Ok(BTreeMap::new()), Ok(BTreeMap::new())),
+            not_set
+        );
+        assert_eq!(
+            labels_from(Err(io::Error::other("index")), Ok(BTreeMap::new())),
+            unavailable
+        );
         assert_eq!(
             labels_from(Ok(BTreeMap::new()), Err(io::Error::other("defaults"))),
             unavailable

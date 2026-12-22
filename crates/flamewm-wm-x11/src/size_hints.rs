@@ -376,7 +376,10 @@ mod tests {
     #[test]
     fn explicit_base_size_wins_over_min() {
         let mut values = blank();
-        flags(&mut values, HINT_P_MIN_SIZE | HINT_P_BASE_SIZE | HINT_P_RESIZE_INC);
+        flags(
+            &mut values,
+            HINT_P_MIN_SIZE | HINT_P_BASE_SIZE | HINT_P_RESIZE_INC,
+        );
         values[5] = 105;
         values[6] = 105;
         values[9] = 10;

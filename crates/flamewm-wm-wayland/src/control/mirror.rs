@@ -304,17 +304,17 @@ impl Service {
         let Some(delay) = flamewm_api::blue_light::refresh_delay(config, local_clock()) else {
             return;
         };
-        let inserted = state.loop_handle.insert_source(
-            Timer::from_duration(delay),
-            |_, (), state| {
-                if let Some(service) = state.control.clone() {
-                    service.blue_light_wake.set(None);
-                    service.sync_chrome_settings(state);
-                    service.arm_blue_light_wake(state);
-                }
-                TimeoutAction::Drop
-            },
-        );
+        let inserted =
+            state
+                .loop_handle
+                .insert_source(Timer::from_duration(delay), |_, (), state| {
+                    if let Some(service) = state.control.clone() {
+                        service.blue_light_wake.set(None);
+                        service.sync_chrome_settings(state);
+                        service.arm_blue_light_wake(state);
+                    }
+                    TimeoutAction::Drop
+                });
         match inserted {
             Ok(token) => self.blue_light_wake.set(Some(token)),
             Err(error) => eprintln!("flamewm-wayland: blue light wake could not be armed: {error}"),

@@ -4,6 +4,7 @@ mod directory_open;
 pub mod launch_feedback;
 mod opener;
 pub mod terminal;
+pub use background_launch::run_launch_in_background;
 use browser_secrets::*;
 pub use directory_open::{
     DirectoryHandler, DirectorySpawner, decide_directory_handler, open_directory, open_properties,
@@ -14,7 +15,6 @@ use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};
 use flamewm_session_core::{installed_kwallet_generations, resolve_kwallet_version};
 #[cfg(test)]
 use opener::*;
-pub use background_launch::run_launch_in_background;
 pub use opener::{open_target, preferred_file_opener};
 use std::collections::BTreeMap;
 use std::fs;
@@ -106,7 +106,10 @@ mod desktop_label_metadata_tests {
             desktop_entry_display_name("[Desktop Entry]\nName=A\\\\B\n").as_deref(),
             Some("A\\B")
         );
-        assert_eq!(desktop_entry_display_name("[Desktop Entry]\nName=\\s\n"), None);
+        assert_eq!(
+            desktop_entry_display_name("[Desktop Entry]\nName=\\s\n"),
+            None
+        );
     }
 }
 

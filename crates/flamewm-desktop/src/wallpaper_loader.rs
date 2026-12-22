@@ -157,12 +157,20 @@ pub struct LoaderClosed;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PollOutcome {
     Idle,
-    Applied { generation: u64 },
-    Failed { generation: u64 },
-    Stale { generation: u64 },
+    Applied {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+    },
+    Stale {
+        generation: u64,
+    },
     /// A repeat of the presented layout whose file is unchanged: the worker found the identity of the
     /// frame on screen and decoded nothing. The presentation and its generation stay as they are.
-    Unchanged { generation: u64 },
+    Unchanged {
+        generation: u64,
+    },
 }
 
 /// One bounded off-turn wallpaper worker. The shared pending slot is a latest-request mailbox;
@@ -1081,8 +1089,14 @@ mod tests {
         let body = &tail[..tail
             .find("/// Shows a flat solid fill")
             .expect("request_layout ends before request_solid")];
-        assert!(!body.contains("metadata"), "request_layout must not stat the path");
-        assert!(!body.contains("std::fs"), "request_layout must not touch std::fs");
+        assert!(
+            !body.contains("metadata"),
+            "request_layout must not stat the path"
+        );
+        assert!(
+            !body.contains("std::fs"),
+            "request_layout must not touch std::fs"
+        );
     }
 
     #[test]

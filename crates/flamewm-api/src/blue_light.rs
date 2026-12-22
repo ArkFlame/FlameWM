@@ -512,7 +512,10 @@ mod tests {
             schedule: false,
             ..BlueLightConfig::default()
         };
-        assert_eq!(resolve_at(config, LocalClock::at_minutes(0)), BlueLightState::default());
+        assert_eq!(
+            resolve_at(config, LocalClock::at_minutes(0)),
+            BlueLightState::default()
+        );
         assert!(!resolve_at(config, LocalClock::at_minutes(0)).is_active());
     }
 
@@ -544,9 +547,15 @@ mod tests {
             end_minutes: 6 * 60,
             ..BlueLightConfig::default()
         };
-        assert_eq!(resolve_at(config, LocalClock::at_minutes(23 * 60)).intensity, 70);
+        assert_eq!(
+            resolve_at(config, LocalClock::at_minutes(23 * 60)).intensity,
+            70
+        );
         assert!(resolve_at(config, LocalClock::at_minutes(23 * 60)).scheduled_inside);
-        assert_eq!(resolve_at(config, LocalClock::at_minutes(12 * 60)).intensity, 0);
+        assert_eq!(
+            resolve_at(config, LocalClock::at_minutes(12 * 60)).intensity,
+            0
+        );
         assert!(!resolve_at(config, LocalClock::at_minutes(12 * 60)).scheduled_inside);
     }
 
@@ -581,7 +590,11 @@ mod tests {
             end_minutes: 9 * 60,
             ..scheduled()
         };
-        assert_eq!(refresh_delay(empty, noon), None, "an empty window never flips");
+        assert_eq!(
+            refresh_delay(empty, noon),
+            None,
+            "an empty window never flips"
+        );
     }
 
     /// The delay lands on the boundary and never exceeds the one-hour cap.
@@ -589,11 +602,20 @@ mod tests {
     fn the_armed_delay_lands_on_a_boundary_within_the_cap() {
         let at = LocalClock::at_minutes;
         // 21:00 with a 22:00 start: one hour, exactly the cap.
-        assert_eq!(refresh_delay(scheduled(), at(21 * 60)), Some(Duration::from_secs(3_600)));
+        assert_eq!(
+            refresh_delay(scheduled(), at(21 * 60)),
+            Some(Duration::from_secs(3_600))
+        );
         // 05:59 with a 06:00 end: one minute.
-        assert_eq!(refresh_delay(scheduled(), at(5 * 60 + 59)), Some(Duration::from_secs(60)));
+        assert_eq!(
+            refresh_delay(scheduled(), at(5 * 60 + 59)),
+            Some(Duration::from_secs(60))
+        );
         // 12:00: the 22:00 start is ten hours away, so the cap applies.
-        assert_eq!(refresh_delay(scheduled(), at(12 * 60)), Some(Duration::from_secs(3_600)));
+        assert_eq!(
+            refresh_delay(scheduled(), at(12 * 60)),
+            Some(Duration::from_secs(3_600))
+        );
     }
 
     #[test]
@@ -643,10 +665,7 @@ mod tests {
             format_minutes(end)
         );
         assert_ne!((start, end), (22 * 60, 6 * 60));
-        assert_eq!(
-            resolve_at(sunset_config(Some(BERLIN)), clock).intensity,
-            70
-        );
+        assert_eq!(resolve_at(sunset_config(Some(BERLIN)), clock).intensity, 70);
         let noon = LocalClock {
             minutes: 12 * 60,
             ..clock

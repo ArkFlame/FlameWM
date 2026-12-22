@@ -719,7 +719,7 @@ fn guarded_open_target(uri: &str) -> Option<String> {
 impl SessionPort for X11Desktop {
     fn session_capabilities(&self) -> SessionCapabilities {
         SessionCapabilities {
-            lock: Path::new("/usr/bin/loginctl").exists(),
+            lock: flamewm_x11_desktop::lock_action_available(),
             logout: flamewm_x11_desktop::session_logout_supported(),
             suspend: flamewm_api::session::power_command(flamewm_api::session::PowerVerb::Suspend)
                 .is_some(),
@@ -810,7 +810,10 @@ pub(crate) fn refresh_shortcut_keycodes<C: Connection>(conn: &C, root: Window) {
     let table = match read_keyboard_table(conn) {
         Ok(table) => table,
         Err(error) => {
-            eprintln!("flamewm: keymap changed; shortcuts not refreshed: {}", error.message);
+            eprintln!(
+                "flamewm: keymap changed; shortcuts not refreshed: {}",
+                error.message
+            );
             return;
         }
     };
@@ -819,14 +822,20 @@ pub(crate) fn refresh_shortcut_keycodes<C: Connection>(conn: &C, root: Window) {
         Ok(true) => {}
         Ok(false) => return,
         Err(error) => {
-            eprintln!("flamewm: keymap changed; shortcuts not refreshed: {}", error.message);
+            eprintln!(
+                "flamewm: keymap changed; shortcuts not refreshed: {}",
+                error.message
+            );
             return;
         }
     }
     let mut backend = XGrabBackend::new(conn, root);
     if let Err(error) = grabs.commit(&mut backend) {
         grabs.rollback(&mut backend);
-        eprintln!("flamewm: keymap changed; shortcut refresh failed: {}", error.message);
+        eprintln!(
+            "flamewm: keymap changed; shortcut refresh failed: {}",
+            error.message
+        );
     }
 }
 
