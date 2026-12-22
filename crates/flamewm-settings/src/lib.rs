@@ -159,6 +159,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     render_probe_worker: probe_worker::ProbeWorker<String>,
     /// Planned arrangement sent to the WM; persisted only when its transaction is kept.
     pending_arrangement: Option<display_layout::Arrangement>,
+    /// Output rotated in the pending transaction; the WM snapshot does not report rotation.
+    pending_rotation: Option<(flamewm_api::OutputId, flamewm_api::display::Rotation)>,
     /// Pointer drag on a canvas node, between press and release.
     canvas_drag: Option<display_canvas::CanvasDrag>,
     /// Live hint for the canvas status line while dragging.

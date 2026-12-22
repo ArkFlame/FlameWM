@@ -398,14 +398,10 @@ impl PowerProvider {
         }
     }
 
-    /// Applies the `Get` reply: a bool, wrapped in the usual `Variant`. Any other shape leaves the
-    /// state unknown.
+    /// Applies the `Get` reply. Any other shape leaves the state unknown.
     fn apply_lid(&mut self, item: Option<&MessageItem>) {
-        let Some(item) = item else {
-            return;
-        };
-        if let MessageItem::Bool(closed) = unwrap_variant(item) {
-            self.lid_closed = Some(*closed);
+        if let Some(closed) = lid_from_reply(item) {
+            self.lid_closed = Some(closed);
         }
     }
 
@@ -736,6 +732,29 @@ fn parse_message(message: &dbus::Message) -> Option<Event> {
     is_device.then_some(Event::Changed { items })
 }
 
+/// The bool inside a `Get("LidIsClosed")` reply, which arrives wrapped in a `Variant`. Any other
+/// shape, or no item, is `None`: the lid is not known to be shut.
+fn lid_from_reply(item: Option<&MessageItem>) -> Option<bool> {
+    match unwrap_variant(item?) {
+        MessageItem::Bool(closed) => Some(*closed),
+        _ => None,
+    }
+}
+
+/// One synchronous `LidIsClosed` read for the login path, which restores monitors before the
+/// window manager and its reactor exist. Same reader and decoding as [`PowerProvider`]. `None` when
+/// the system bus or `UPower` does not answer within `timeout`.
+#[must_use]
+pub fn read_lid_closed_once(timeout: std::time::Duration) -> Option<bool> {
+    let pump = BusPump::connect(BusKind::System).ok()?;
+    let message = Message::new_method_call(UPOWER_SERVICE, UPOWER_ROOT, PROPERTIES_INTERFACE, GET)
+        .ok()?
+        .append1(UPOWER_INTERFACE.to_owned())
+        .append1(LID_IS_CLOSED.to_owned());
+    let reply = pump.send_with_reply(message, timeout).ok()?;
+    lid_from_reply(reply.get_items().first())
+}
+
 fn unwrap_variant(item: &MessageItem) -> &MessageItem {
     match item {
         MessageItem::Variant(value) => unwrap_variant(value),
@@ -860,6 +879,16 @@ mod tests {
         assert_eq!(snapshot.percent, 87);
         assert_eq!(snapshot.state, PowerState::Full);
         assert!(snapshot.present);
+    }
+
+    #[test]
+    fn lid_reply_decodes_only_a_bool_inside_the_variant() {
+        let closed = MessageItem::Variant(Box::new(MessageItem::Bool(true)));
+        assert_eq!(lid_from_reply(Some(&closed)), Some(true));
+        let open = MessageItem::Variant(Box::new(MessageItem::Bool(false)));
+        assert_eq!(lid_from_reply(Some(&open)), Some(false));
+        assert_eq!(lid_from_reply(Some(&MessageItem::UInt32(1))), None);
+        assert_eq!(lid_from_reply(None), None);
     }
 
     #[test]

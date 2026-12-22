@@ -435,6 +435,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.client
             .set_display_arrangement(display_layout::placements(&layout), monotonic_now_ms())
             .map_err(control_error)?;
+        self.pending_rotation = None;
         self.pending_arrangement = Some(layout);
         Ok(())
     }
@@ -448,6 +449,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .id
             .clone();
         self.pending_arrangement = None;
+        self.pending_rotation = None;
         self.display_canvas = None;
         self.client
             .set_primary_display(output, monotonic_now_ms())
@@ -467,14 +469,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.pending_arrangement = None;
         self.display_canvas = None;
         self.client
-            .set_display_rotation(output, rotation, monotonic_now_ms())
-            .map(|_| ())
-            .map_err(control_error)
+            .set_display_rotation(output.clone(), rotation, monotonic_now_ms())
+            .map_err(control_error)?;
+        self.pending_rotation = Some((output, rotation));
+        Ok(())
     }
 
     pub(crate) fn begin_display_mode(&mut self, mode: ModeId) -> Result<(), String> {
         let now_ms = monotonic_now_ms();
         self.pending_arrangement = None;
+        self.pending_rotation = None;
         self.display_canvas = None;
         self.client
             .begin_display_mode(mode, now_ms)
