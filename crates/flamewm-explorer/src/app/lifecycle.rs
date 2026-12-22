@@ -3,20 +3,15 @@ use super::scroll::spawn_hidden_grace;
 use flamewm_explorer::{places, places_quick};
 
 impl ExplorerApp {
-    /// Applies the snapshot's `iconTheme`. The generation advances only when the
-    /// effective theme name changes, so unrelated settings never purge caches or
+    /// Applies the snapshot's icon theme, resolved from `iconTheme` and `appearance` exactly as the
+    /// shell and desktop do, so a dark appearance loads the dark Breeze set. The generation advances
+    /// only when the effective theme name changes, so unrelated settings never purge caches or
     /// rebuild the mime worker's icon index; an open chooser is purged immediately.
     pub(crate) fn apply_icon_theme(&mut self, snapshot: &SettingsSnapshot) -> bool {
-        let theme = snapshot
-            .values
-            .get("iconTheme")
-            .and_then(|value| match value {
-                flamewm_api::settings::SettingValue::Text(name) => {
-                    let name = name.trim();
-                    (!name.is_empty()).then(|| name.to_owned())
-                }
-                _ => None,
-            });
+        let theme = Some(flamewm_integrations_linux::icons::resolve_icon_theme(
+            flamewm_api::settings::text_value(snapshot, "iconTheme").unwrap_or_default(),
+            flamewm_api::settings::text_value(snapshot, "appearance").unwrap_or_default(),
+        ));
         if theme == self.icon_theme {
             return false;
         }
