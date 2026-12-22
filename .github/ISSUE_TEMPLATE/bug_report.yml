@@ -2,6 +2,9 @@ name: Bug report
 description: Something in FlameWM behaves wrongly or crashes.
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: Share what you can. Only the first box is required.
   - type: textarea
     id: what
     attributes:
@@ -9,33 +12,22 @@ body:
       description: What you did, what you expected, and what you saw instead.
     validations:
       required: true
-  - type: dropdown
-    id: session
-    attributes:
-      label: Session
-      options:
-        - X11
-        - Wayland
-        - Xephyr or nested development session
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: FlameWM version or commit
-      placeholder: 0.1.2, or the output of git rev-parse --short HEAD
-    validations:
-      required: true
-  - type: input
-    id: system
-    attributes:
-      label: Distribution, GPU driver and monitor layout
-      placeholder: Arch Linux, amdgpu, two 1920x1080 screens
   - type: textarea
-    id: logs
+    id: proof
     attributes:
-      label: Logs and screenshots
+      label: Proof
       description: >-
-        Session logs, for example ~/.cache/flamewm/wayland-session.log or the display manager's
-        session log. A screenshot or short recording helps with visual bugs.
-      render: text
+        Screenshot, recording or logs (for example ~/.cache/flamewm/wayland-session.log).
+        Remove passwords and personal data first.
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Version or commit, X11 or Wayland, distribution, GPU, monitors. Whatever you know.
+  - type: textarea
+    id: ai
+    attributes:
+      label: AI assistance
+      description: >-
+        If an AI model found or wrote this, name the model and say which tests or commands were
+        actually run, and which claims come from reading code only.

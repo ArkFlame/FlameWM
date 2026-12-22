@@ -13,4 +13,9 @@ body:
     id: proposal
     attributes:
       label: Proposed change
-      description: How it could work. Mention the crate or screen if you know it.
+      description: How it could work. Screenshots or examples from other desktops help.
+  - type: textarea
+    id: ai
+    attributes:
+      label: AI assistance
+      description: If an AI model helped write this, name the model.

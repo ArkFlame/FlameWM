@@ -18,6 +18,17 @@ For visible changes, also run the headless visual checks. They need Xorg with `x
 python3 -I tools/flamewm_visual_tests.py --bin-dir .target/release --out .target/visual
 ```
 
+## Reporting issues
+
+A rough report is welcome. These help most:
+
+- **What happened:** what you did, what you expected, what you saw.
+- **Proof:** a screenshot, recording or log. Remove passwords and personal data.
+- **Details:** version, X11 or Wayland, distribution, GPU, monitors.
+- **AI use:** if a model found or wrote the report, name it and say what was actually run and what comes only from reading code.
+
+Report security problems privately, as described in [`SECURITY.md`](SECURITY.md).
+
 ## Where to start
 
 Issues labelled `good first issue` are small and self-contained. If none are open, these are good first changes:
