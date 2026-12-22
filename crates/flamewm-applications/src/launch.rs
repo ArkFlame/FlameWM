@@ -103,7 +103,16 @@ pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> Flame
     let program = argv
         .first()
         .ok_or_else(|| FlameError::invalid("empty application argv"))?;
-    let mut command = browser_launch_command(program, argv, None)?;
+    // Include the caller's extra flags in the policy decision, in their actual order.
+    let mut browser_argv = argv.to_vec();
+    browser_argv.extend(options.extra_args.iter().cloned());
+    browser_argv.extend(
+        options
+            .uris
+            .iter()
+            .map(|uri| guard_uri_arg(uri).into_owned()),
+    );
+    let mut command = browser_launch_command(program, &browser_argv, None)?;
     configure_kde_theme(&mut command, program, None);
     command.args(&argv[1..]).args(&options.extra_args).args(
         options
@@ -225,7 +234,10 @@ pub(super) fn is_dolphin_application(program: &str, app_id: Option<&DesktopAppId
 
 /// Preserve the command intent working directory while reporting desktop utility launches.
 pub fn launch_command(program: &str, args: &[String], cwd: Option<&Path>) -> FlameResult<()> {
-    let mut command = browser_launch_command(program, args, None)?;
+    let mut browser_argv = Vec::with_capacity(args.len() + 1);
+    browser_argv.push(program.to_owned());
+    browser_argv.extend_from_slice(args);
+    let mut command = browser_launch_command(program, &browser_argv, None)?;
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);

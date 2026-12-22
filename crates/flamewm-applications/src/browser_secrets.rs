@@ -1,17 +1,9 @@
 use super::*;
 
-/// A user-supplied Chromium secret-storage flag always wins over `FlameWM`'s policy.
-pub(super) fn explicit_password_store(args: &[String]) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if let Some(value) = arg.strip_prefix("--password-store=") {
-            return Some(value.to_owned());
-        }
-        if arg == "--password-store" {
-            return iter.next().cloned();
-        }
-    }
-    None
+pub(super) fn explicit_password_store(
+    args: &[String],
+) -> flamewm_session_core::BrowserPasswordStore {
+    flamewm_session_core::browser_password_store(args.iter().skip(1).map(String::as_str))
 }
 
 pub(super) const WALLET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -121,15 +113,13 @@ pub(super) fn browser_secret_version(
     if !brave && !helium {
         return Ok(None);
     }
-    if let Some(explicit) = explicit_password_store(args) {
-        return Ok(match explicit.as_str() {
-            "kwallet6" => Some("6"),
-            "kwallet5" => Some("5"),
-            "kwallet" => auto_wallet_version()?,
-            // A user who chose basic, libsecret or none keeps that choice.
-            "basic" | "gnome-libsecret" | "none" => None,
-            _ => None,
-        });
+    use flamewm_session_core::BrowserPasswordStore as Store;
+    match explicit_password_store(args) {
+        Store::KWallet5 => return Ok(Some("5")),
+        Store::KWallet6 => return Ok(Some("6")),
+        Store::Other => return Ok(None),
+        Store::Ambiguous => return Ok(Some("unknown")),
+        Store::Unspecified => {}
     }
     if helium {
         // Helium's portal/OSCrypt path is not assumed to be KWallet. Only an
@@ -152,7 +142,7 @@ fn check_kwallet_with(
     if !matches!(version, "5" | "6") {
         return Err(FlameError::new(
             ErrorCode::Unavailable,
-            "Browser wallet backend is unknown. Set FLAMEWM_BRAVE_PASSWORD_STORE to the existing backend (kwallet5 or kwallet6), or configure the browser desktop entry with its original --password-store.",
+            "Browser wallet backend is unknown. Configure a single --password-store=kwallet5 or --password-store=kwallet6 matching the existing profile, or set FLAMEWM_BRAVE_PASSWORD_STORE when no switch is present.",
         ));
     }
     check(version).map_err(|error| {
@@ -202,7 +192,8 @@ pub(super) fn browser_launch_command(
             || arg.starts_with("XDG_SESSION_DESKTOP=")
             || arg.starts_with("KDE_SESSION_VERSION=")
     });
-    if explicit_desktop && explicit_password_store(args).is_none() {
+    use flamewm_session_core::BrowserPasswordStore as Store;
+    if explicit_desktop && explicit_password_store(args) == Store::Unspecified {
         return Ok(Command::new(program));
     }
     let detected_program = if chromium_entry {
@@ -218,17 +209,15 @@ pub(super) fn browser_launch_command(
     let explicitly_opted_out = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE")
         .is_ok_and(|value| matches!(value.as_str(), "basic" | "none" | "gnome-libsecret"));
     if version.is_none()
-        && (explicit
-            .as_deref()
-            .is_some_and(|value| !value.starts_with("kwallet"))
-            || (explicitly_opted_out && explicit.is_none())
-            || (is_helium_program(detected_program) && explicit.is_none()))
+        && (explicit == Store::Other
+            || (explicitly_opted_out && explicit == Store::Unspecified)
+            || (is_helium_program(detected_program) && explicit == Store::Unspecified))
     {
         return Ok(Command::new(program));
     }
     let mut command = Command::new("flamewm-browser-guard");
     command.arg(version.unwrap_or("unknown"));
-    if explicit.as_deref().is_some_and(|value| value != "kwallet") || explicit_desktop {
+    if explicit != Store::Unspecified || explicit_desktop {
         command.arg("--preserve-desktop");
     }
     command.arg("--").arg(program);

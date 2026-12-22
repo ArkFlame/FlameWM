@@ -182,16 +182,20 @@ mod browser_secret_tests {
     }
 
     #[test]
-    fn password_store_flag_is_parsed_in_both_forms() {
+    fn password_store_flags_follow_chromium_switch_syntax() {
+        use flamewm_session_core::BrowserPasswordStore as Store;
         assert_eq!(
             explicit_password_store(&args(&["brave", "--password-store=kwallet6"])),
-            Some("kwallet6".to_owned())
+            Store::KWallet6
         );
         assert_eq!(
             explicit_password_store(&args(&["brave", "--password-store", "kwallet5"])),
-            Some("kwallet5".to_owned())
+            Store::Ambiguous
         );
-        assert_eq!(explicit_password_store(&args(&["brave"])), None);
+        assert_eq!(
+            explicit_password_store(&args(&["brave"])),
+            Store::Unspecified
+        );
     }
 
     #[test]
@@ -217,5 +221,20 @@ mod browser_secret_tests {
             .unwrap(),
             None
         );
+        for flags in [
+            vec!["brave", "--password-store=kwallet"],
+            vec!["brave", "--password-store", "kwallet6"],
+            vec![
+                "brave",
+                "--password-store=kwallet5",
+                "--password-store=kwallet6",
+            ],
+            vec!["brave", "--password-store=unknown"],
+        ] {
+            assert_eq!(
+                browser_secret_version("brave-browser", &args(&flags)).unwrap(),
+                Some("unknown")
+            );
+        }
     }
 }

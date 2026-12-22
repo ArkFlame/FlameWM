@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use flamewm_api::settings::AppearanceMode;
 
 pub mod appearance;
+mod browser_switch;
 pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;
+pub use browser_switch::{BrowserPasswordStore, browser_password_store};
 pub use appearance::{
     AppearancePlan, AppearanceProbe, Toolkit, ToolkitStatus, gtk3_theme_name,
     kde_platform_theme_installed, materialize_owned_files, owned_appearance_root, plan_appearance,
