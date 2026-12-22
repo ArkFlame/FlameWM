@@ -565,7 +565,10 @@ fn layout_styled_uncached(
                 push_measured(&mut lines, &collapsed, size, weight);
             }
         } else if break_anywhere {
-            push_chunks(&mut lines, &collapsed, size, avail_width, weight);
+            let tail = push_chunks(&mut lines, &collapsed, size, avail_width, weight);
+            if !tail.is_empty() {
+                push_measured(&mut lines, tail, size, weight);
+            }
         } else {
             // Greedy word fill; overlong or degenerate-avail tokens char-split.
             // Sized once for the whole paragraph: a line never grows past its source text.
@@ -589,7 +592,12 @@ fn layout_styled_uncached(
                 let word_w = text_width(word, size, weight);
                 if !avail_ok || !fits(word_w, avail_width) {
                     flush(&mut current, &mut current_w, &mut lines);
-                    push_chunks(&mut lines, word, size, avail_width, weight);
+                    // The unfinished last piece stays open so the next word can still join it.
+                    let tail = push_chunks(&mut lines, word, size, avail_width, weight);
+                    if !tail.is_empty() {
+                        current.push_str(tail);
+                        current_w = text_width(tail, size, weight);
+                    }
                     continue;
                 }
                 if current.is_empty() {
@@ -680,15 +688,17 @@ fn push_measured(lines: &mut Vec<TextLine>, text: &str, font_size: f32, weight: 
 }
 
 /// Greedy char-level chunks by measured caret position; a degenerate avail yields one char per
-/// chunk. Chunks are pushed straight into `lines`: no intermediate `Vec<String>`, and one
-/// byte-offset table slices the source instead of collecting a `Vec<char>` per token.
-fn push_chunks(
+/// chunk. Full chunks are pushed straight into `lines`: no intermediate `Vec<String>`, and one
+/// byte-offset table slices the source instead of collecting a `Vec<char>` per token. The last
+/// piece is returned unpushed (empty when none), so a caller that keeps filling the line can
+/// append following words to it; a caller that ends the line pushes it itself.
+fn push_chunks<'a>(
     lines: &mut Vec<TextLine>,
-    text: &str,
+    text: &'a str,
     font_size: f32,
     avail_width: f32,
     weight: u16,
-) {
+) -> &'a str {
     // Without a backend measure the caret model and the line measure are the same render-core
     // shaping, so one set of caret positions decides every split. A backend measure (Xft) rounds each
     // whole-string call and need not agree with that model by a fraction of a pixel: a
@@ -725,11 +735,10 @@ fn push_chunks(
             start_byte = end_byte;
         }
     }
-    // `start_byte` is the first byte of char `start`; a non-empty tail exists exactly when it
-    // has not reached the end of the run.
-    if start_byte < text.len() {
-        push_measured(lines, &text[start_byte..], font_size, weight);
-    }
+    // `start_byte` is the first byte of char `start`; the tail is empty exactly when it has
+    // reached the end of the run. Its last char passed the fit test (or stood alone as one wide
+    // char), so the tail fits on its own.
+    &text[start_byte..]
 }
 
 /// Collapses ASCII whitespace runs to one space and trims paragraph edges. Borrows the input
@@ -796,6 +805,18 @@ mod tests {
                 .iter()
                 .all(|&w| w <= 5.0 * 10.0 * 0.58 + 0.01)
         );
+    }
+
+    #[test]
+    fn char_split_tail_keeps_following_word_on_its_line() {
+        // One px per char at 7px: "abcdefghi" splits into "abcdefg" and "hi". "jk" still fits
+        // beside "hi" (5px of 7px), so it must join that line instead of starting a third one.
+        let fake = |text: &str, _: f32, _: u16| text.chars().count() as f32;
+        let layout = with_measure(&fake, || {
+            layout_text("abcdefghi jk", 10.0, 7.0, TextWrap::Wrap, false)
+        });
+        assert_eq!(texts(&layout), vec!["abcdefg", "hi jk"]);
+        assert!(widths(&layout).iter().all(|&w| fits(w, 7.0)));
     }
 
     #[test]
