@@ -17,7 +17,8 @@ ARG CARGO_BUILD_JOBS=
 RUN if [ -z "${CARGO_BUILD_JOBS:-}" ]; then unset CARGO_BUILD_JOBS; fi \
     && cargo build --locked --release --workspace --features flamewm-wm-wayland/drm
 RUN ./scripts/package --stage /payload \
-    && python3 -I tools/cpak_package.py prune /payload
+    && python3 -I tools/cpak_package.py prune /payload \
+    && find /payload/usr/bin /payload/usr/lib/flamewm -type f 2>/dev/null | sed 's#^/payload##' > /flamewm-files
 
 FROM docker.io/library/archlinux:base@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
 RUN pacman -Syu --noconfirm --needed \
@@ -25,21 +26,25 @@ RUN pacman -Syu --noconfirm --needed \
       libxcursor libxext libxft libxi libxkbcommon libxrender mesa pam pambase python seatd systemd-libs wayland \
     && pacman -Scc --noconfirm
 COPY --from=build /payload/ /
-# Missing-library gate, mirroring the ldd check in .github/workflows/arch.yml: every ELF file under
-# /usr/bin and /usr/lib/flamewm must resolve its shared libraries, and the two named binaries must exist.
+COPY --from=build /flamewm-files /tmp/flamewm-files
+# Missing-library gate, mirroring the ldd check in .github/workflows/arch.yml (which scopes to the
+# package's own files via pacman -Qlq): every ELF file FlameWM ships in /usr/bin and /usr/lib/flamewm
+# must resolve its shared libraries, and the two named binaries must exist. The list is the payload
+# recorded in the build stage; the base image's unrelated system binaries are not FlameWM's to gate.
 RUN set -eu; \
     test -x /usr/bin/flamefetch; \
     test -x /usr/bin/flamewm-terminal; \
     elf="$(printf '\177ELF')"; \
     failed=0; \
-    for binary in $(find /usr/bin /usr/lib/flamewm -type f 2>/dev/null); do \
+    while read -r binary; do \
       [ "$(head -c 4 "$binary")" = "$elf" ] || continue; \
       if ldd "$binary" 2>/dev/null | grep -q 'not found'; then \
         ldd "$binary" >&2; \
         echo "FLAMEWM-CPAK-ERROR: unresolved shared libraries in $binary" >&2; \
         failed=1; \
       fi; \
-    done; \
+    done < /tmp/flamewm-files; \
+    rm -f /tmp/flamewm-files; \
     exit "$failed"
 LABEL org.opencontainers.image.title="FlameWM Terminal" \
       org.opencontainers.image.source="https://github.com/ArkFlame/FlameWM" \
