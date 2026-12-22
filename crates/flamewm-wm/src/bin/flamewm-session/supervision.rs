@@ -224,6 +224,16 @@ fn check_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<(
     Ok(())
 }
 
+/// A failed stop must leave the slot eligible for normal supervision too.
+pub(super) fn stop_for_reload(
+    child: &mut Running,
+    stop: impl FnOnce(&mut Running) -> Result<(), String>,
+) -> Result<(), String> {
+    let result = stop(child);
+    child.supervisor = ProcessSupervisorPolicy::default();
+    result
+}
+
 fn reload_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<(), String> {
     check_components(children, plans)?;
     // Allocate all acknowledgements before stopping anything.
@@ -231,12 +241,17 @@ fn reload_components(children: &mut [Running], plans: &[ProcessPlan]) -> Result<
         flamewm_session_core::component_reload::Readiness::new()?,
         flamewm_session_core::component_reload::Readiness::new()?,
     ];
-    for index in [2, 1] {
-        stop_role(&mut children[index])?;
-        // If spawn fails, normal supervision can still recover the stopped slot.
-        children[index].supervisor = ProcessSupervisorPolicy::default();
-    }
     let mut errors = Vec::new();
+    for index in [2, 1] {
+        if let Err(error) = stop_for_reload(&mut children[index], stop_role) {
+            errors.push(error);
+        }
+    }
+    // Successful stops are recovered by the normal supervisor if another
+    // stop failed. Never spawn replacements while an old child may be alive.
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     for index in [1, 2] {
         match spawn_with_readiness(plans[index].clone(), Some(&ready[index - 1])) {
             Ok(child) => {

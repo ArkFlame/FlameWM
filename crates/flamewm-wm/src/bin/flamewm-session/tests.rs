@@ -507,6 +507,21 @@ fn failed_respawn_fallback_keeps_its_spent_budget_and_never_restarts_the_origina
 }
 
 #[test]
+fn failed_reload_stop_does_not_disable_supervision() {
+    let mut child = running_test_child("/bin/true", &[]);
+    child.child.wait().unwrap();
+    let result = stop_for_reload(&mut child, |child| {
+        child.supervisor.request_stop();
+        Err("injected stop failure".into())
+    });
+    assert!(result.is_err());
+    assert!(matches!(
+        child.supervisor.child_exited(ChildExit::Success),
+        SupervisorDecision::RestartAfter(_)
+    ));
+}
+
+#[test]
 fn startup_grace_reports_an_exit_inside_the_window_as_a_supervised_exit() {
     let parent = getppid().expect("test process has a parent");
     let mut running = running_test_child("/bin/false", &[]);
