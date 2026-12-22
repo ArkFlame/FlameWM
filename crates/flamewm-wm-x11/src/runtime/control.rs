@@ -40,6 +40,19 @@ impl BusRetry {
         self.delay = (self.delay * 2).min(BUS_RETRY_MAX);
     }
 
+    /// A live link was lost. One lost within `BUS_RETRY_MIN` of connecting is flapping and keeps
+    /// backing off, so the delay grows across connect/drop cycles. A link that stayed up is
+    /// rebuilt at once with the minimum delay.
+    pub(super) fn lost(&mut self, now: Instant) {
+        if let Some(at) = self.connected_at.take() {
+            if now.saturating_duration_since(at) < BUS_RETRY_MIN {
+                self.failed(now);
+            } else {
+                self.reset(now);
+            }
+        }
+    }
+
     /// [`Self::failed`] for an attempt that started at `started` and blocked the reactor for
     /// `elapsed`. A slow attempt means the daemon is alive but unresponsive, and every retry stalls
     /// the WM again, so it waits the full cap instead of doubling toward it. The wait runs from the
@@ -78,7 +91,8 @@ pub(super) fn connect_control_session(
     let now = Instant::now();
     match ControlServer::connect_session_within(CONTROL_NAME_TIMEOUT) {
         Ok(server) => {
-            retry.reset(now);
+            // The delay is not reset here: a link that drops again inside BUS_RETRY_MIN must keep
+            // backing off. `BusRetry::lost` resets it once a link has stayed up.
             retry.connected_at = Some(now);
             let server = match status {
                 Some(publisher) => {
@@ -266,17 +280,9 @@ pub(super) fn refresh_control(
             // The callback may already have removed it when the bus closed; a stale token is ignored.
             let _ = reactor.borrow_mut().remove(registration.token);
         }
-        // A link lost within BUS_RETRY_MIN of connecting is flapping: back off like a failed connect
-        // instead of rebuilding it on the very next turn, which would loop connect/drop per turn.
+        // A link lost within BUS_RETRY_MIN of connecting is flapping and backs off (see `lost`).
         let now = Instant::now();
-        if link
-            .retry
-            .connected_at
-            .take()
-            .is_some_and(|at| now.saturating_duration_since(at) < BUS_RETRY_MIN)
-        {
-            link.retry.failed(now);
-        }
+        link.retry.lost(now);
         if !link.retry.due(now) {
             return Ok(());
         }

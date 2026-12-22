@@ -45,6 +45,37 @@ fn fast_failed_connect_keeps_doubling() {
 }
 
 #[test]
+fn flapping_link_keeps_doubling_across_connects() {
+    let start = Instant::now();
+    let mut retry = BusRetry::new();
+    // Connect, then lose the link inside BUS_RETRY_MIN: the delay doubles to 2 s.
+    retry.connected_at = Some(start);
+    retry.lost(start);
+    assert_eq!(retry.delay, BUS_RETRY_MIN * 2);
+    assert!(!retry.due(start));
+    // Reconnect when due, then lose it again inside the window: the doubling persists to 4 s.
+    let up = start + BUS_RETRY_MIN * 2;
+    assert!(retry.due(up));
+    retry.connected_at = Some(up);
+    retry.lost(up + std::time::Duration::from_millis(100));
+    assert_eq!(retry.delay, BUS_RETRY_MIN * 4);
+}
+
+#[test]
+fn stable_link_loss_resets_to_immediate_reconnect() {
+    let start = Instant::now();
+    let mut retry = BusRetry::new();
+    retry.failed(start);
+    retry.failed(start);
+    retry.connected_at = Some(start);
+    let lost_at = start + BUS_RETRY_MIN * 5;
+    retry.lost(lost_at);
+    assert_eq!(retry.delay, BUS_RETRY_MIN);
+    assert!(retry.due(lost_at));
+    assert!(retry.connected_at.is_none());
+}
+
+#[test]
 fn reset_after_connect_is_immediately_due_at_minimum_delay() {
     let start = Instant::now();
     let mut retry = BusRetry::new();
