@@ -305,7 +305,8 @@ fn wait_bounded(
 }
 
 /// Runs `program args` and waits at most `timeout`. On timeout the child is killed and the waiter
-/// thread reaps it. Both pipes are drained on their own threads, so a chatty child cannot block on a full pipe.
+/// thread reaps it. Both pipes are drained on their own threads, so a chatty child cannot block on
+/// a full pipe.
 pub fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
     let mut child = Command::new(program)
         .args(args)
@@ -632,12 +633,13 @@ mod tests {
     fn bounded_run_reports_a_missing_program() {
         let error = run_bounded("/nonexistent/flamewm-test-binary", &[], UDISKS_TIMEOUT)
             .expect_err("missing program");
-        assert!(error.contains("unavailable"), "{error}");
+        assert!(error.starts_with("/nonexistent/flamewm-test-binary unavailable"), "{error}");
     }
 
     #[test]
     fn wait_bounded_returns_at_the_bound_when_the_child_is_never_reaped() {
-        // The sender stays alive and silent: a waiter stuck on a child in D state that ignores SIGKILL.
+        // The sender stays alive and silent: a waiter stuck on a child in D state that ignores
+        // SIGKILL.
         let (sender, receiver) = mpsc::channel::<io::Result<std::process::ExitStatus>>();
         let mut killed = false;
         let started = Instant::now();
