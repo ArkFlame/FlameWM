@@ -1021,7 +1021,7 @@ mod audio_template_tests {
                 !overlaps(value, label),
                 "slot {n}: value label {value:?} intersects name label {label:?}"
             );
-            if n <= 2 && std::ptr::eq(document, &devices) {
+            if n <= 2 && std::ptr::eq(document, &raw const devices) {
                 let selector = layout_rect(document, &format!("audio-slot-{n}-default"));
                 assert!(value.0 + value.2 <= selector.0);
                 assert!(inside(selector, group));
