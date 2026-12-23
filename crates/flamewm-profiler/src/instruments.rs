@@ -207,10 +207,7 @@ pub fn record_phase(label: &'static str, elapsed_ns: u64) {
         return;
     }
     if let Some(i) = phase_slot(label) {
-        PHASES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)[i]
-            .record(elapsed_ns);
+        PHASES.lock().unwrap_or_else(PoisonError::into_inner)[i].record(elapsed_ns);
     }
 }
 

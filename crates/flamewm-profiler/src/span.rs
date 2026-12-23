@@ -237,7 +237,9 @@ impl Snapshot {
 pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
     let mut out = Vec::new();
     for (i, slot) in SLOTS.iter().enumerate() {
-        let Some(label) = crate::read_label(&slot.label) else { continue };
+        let Some(label) = crate::read_label(&slot.label) else {
+            continue;
+        };
         let calls = slot.calls.swap(0, Ordering::Relaxed);
         if calls == 0 {
             // Drain any stray partial state without emitting a row.
@@ -647,7 +649,10 @@ mod overflow_tests {
         let label_of = |i: usize| *slots[i].label.read().unwrap();
         assert_eq!(label_of(OVERFLOW_SLOT), None);
         assert_eq!(resolve_in(&slots, "t_overflow_dropped"), OVERFLOW_SLOT);
-        assert_eq!(resolve_in(&slots, "t_overflow_dropped_again"), OVERFLOW_SLOT);
+        assert_eq!(
+            resolve_in(&slots, "t_overflow_dropped_again"),
+            OVERFLOW_SLOT
+        );
         assert_eq!(label_of(OVERFLOW_SLOT), Some(OVERFLOW_LABEL));
         assert_eq!(label_of(OVERFLOW_SLOT - 1), Some("t_overflow_fill_126"));
         assert_eq!(resolve_in(&slots, "t_overflow_fill_0"), 0);
