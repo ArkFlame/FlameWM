@@ -5,7 +5,7 @@
 //! are computed only at report time over the retained ring; `count` and `max`
 //! cover every interval in the window.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use crate::{enabled, nearest_rank, now_mono_ns};
 
@@ -90,7 +90,7 @@ pub fn record_present() {
     let now = now_mono_ns();
     STATE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .record(now);
 }
 
@@ -98,7 +98,7 @@ pub fn record_present() {
 pub(crate) fn take_present_interval() -> Option<IntervalSummary> {
     STATE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .take_summary()
 }
 

@@ -1,7 +1,7 @@
 //! Memory gauges and `/proc/self/smaps` parser.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 const MAX_GAUGES: usize = 32;
 
@@ -57,12 +57,12 @@ fn gauge_slot(label: &'static str) -> usize {
 
 fn resolve_gauge_slot(label: &'static str) -> usize {
     for (i, slot) in GAUGES.iter().enumerate() {
-        if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
+        if crate::read_label(&slot.label) == Some(label) {
             return i;
         }
     }
     for (i, slot) in GAUGES.iter().enumerate() {
-        let mut guard = slot.label.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.label.write().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(label);
             return i;
@@ -81,6 +81,7 @@ pub struct MemoryGauge {
 
 impl MemoryGauge {
     /// Bind a gauge to a static label.
+    #[must_use]
     pub fn new(label: &'static str) -> Self {
         Self {
             idx: gauge_slot(label),
@@ -99,11 +100,13 @@ impl MemoryGauge {
     }
 
     /// Read the current value.
+    #[must_use]
     pub fn current(&self) -> u64 {
         GAUGES[self.idx].current.load(Ordering::Relaxed)
     }
 
     /// Read the peak value.
+    #[must_use]
     pub fn peak(&self) -> u64 {
         GAUGES[self.idx].peak.load(Ordering::Relaxed)
     }
@@ -111,8 +114,8 @@ impl MemoryGauge {
 
 pub(crate) fn gauge_snapshot() -> Vec<(&'static str, u64, u64)> {
     let mut out = Vec::new();
-    for slot in GAUGES.iter() {
-        if let Some(label) = slot.label.read().map(|g| *g).unwrap_or(None) {
+    for slot in &GAUGES {
+        if let Some(label) = crate::read_label(&slot.label) {
             let cur = slot.current.load(Ordering::Relaxed);
             let peak = slot.peak.load(Ordering::Relaxed);
             if cur > 0 || peak > 0 {
@@ -135,6 +138,7 @@ pub struct SmapsSummary {
 }
 
 /// Parse smaps-format text, summing Pss/Rss/Swap lines (values in kB).
+#[must_use]
 pub fn parse_smaps_text(text: &str) -> SmapsSummary {
     let mut out = SmapsSummary::default();
     for line in text.lines() {

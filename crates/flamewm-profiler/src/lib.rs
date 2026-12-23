@@ -5,24 +5,30 @@
 //! and [`MemoryGauge`]. Steady-state span paths perform no allocation, spawn
 //! no thread, and accept only `&'static str` labels.
 
-mod memory;
-mod point;
+mod instruments;
+mod memory_stats;
 mod present_interval;
 mod process;
 mod report;
 mod span;
 mod stats;
 
-pub use memory::{MemoryGauge, SmapsSummary, parse_smaps_text};
-pub(crate) use point::take_phase_summaries;
-pub use point::{CounterPoint, ProfilePoint, SpanGuard, record_phase, start};
+pub(crate) use instruments::take_phase_summaries;
+pub use instruments::{CounterPoint, ProfilePoint, SpanGuard, record_phase, start};
+pub use memory_stats::{MemoryGauge, SmapsSummary, parse_smaps_text};
 pub use present_interval::record_present;
 pub use process::{cpu_percent, process_pss_kb, smaps_rollup_kb, vmrss_fallback_kb};
 pub use report::report_window;
 pub use span::record_elapsed;
 pub use stats::{SpanAgg, by_highest_count, by_highest_total, by_slowest_single};
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+/// Label claimed by a registry slot. A poisoned lock still yields the label: slots only ever
+/// move from empty to claimed, so the stored value is valid after a panic elsewhere.
+pub(crate) fn read_label(label: &RwLock<Option<&'static str>>) -> Option<&'static str> {
+    *label.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub(crate) fn clock_ns(id: rustix::time::ClockId) -> u64 {
     let ts = rustix::time::clock_gettime(id);
@@ -37,7 +43,7 @@ pub(crate) fn now_mono_ns() -> u64 {
     clock_ns(rustix::time::ClockId::Monotonic)
 }
 
-/// Milliseconds since the UNIX epoch (CLOCK_REALTIME). A report is rendered when its
+/// Milliseconds since the UNIX epoch (`CLOCK_REALTIME`). A report is rendered when its
 /// window closes, so this is the window's END instant, matching the compositor tick
 /// convention where `epoch_ms=` stamps the end of a one-second window.
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -94,6 +100,7 @@ pub(crate) fn config() -> &'static Config {
 }
 
 /// Returns true when `FLAMEWM_PROFILE=1` is set.
+#[must_use]
 pub fn enabled() -> bool {
     config().enabled
 }

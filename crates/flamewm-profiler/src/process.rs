@@ -1,10 +1,11 @@
 //! Process memory readers backed by `/proc/self/smaps` plus process CPU.
 
-use crate::memory::{SmapsSummary, parse_smaps_text};
+use crate::memory_stats::{SmapsSummary, parse_smaps_text};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// PSS/RSS/swap rollup. Reads the kernel's `smaps_rollup` (one aggregated block) and only walks the
 /// per-mapping `smaps` file on kernels that lack it, since a full walk costs far more CPU and memory.
+#[must_use]
 pub fn smaps_rollup_kb() -> Option<SmapsSummary> {
     let text = std::fs::read_to_string("/proc/self/smaps_rollup")
         .or_else(|_| std::fs::read_to_string("/proc/self/smaps"))
@@ -13,11 +14,13 @@ pub fn smaps_rollup_kb() -> Option<SmapsSummary> {
 }
 
 /// Return current process PSS in KiB, if readable.
+#[must_use]
 pub fn process_pss_kb() -> Option<u64> {
     smaps_rollup_kb().map(|s| s.pss_kb)
 }
 
 /// VmRSS fallback (KiB) from `/proc/self/status` when smaps is unreadable.
+#[must_use]
 pub fn vmrss_fallback_kb() -> Option<u64> {
     parse_status_vmrss(&std::fs::read_to_string("/proc/self/status").ok()?)
 }
@@ -40,6 +43,7 @@ fn now_process_cpu_ns() -> u64 {
 }
 
 /// One-core CPU percent: `cpu_delta / window * 100`. 100% = one core.
+#[must_use]
 pub fn cpu_percent(cpu_delta_ns: u64, window_ns: u64) -> f64 {
     if window_ns == 0 {
         return 0.0;

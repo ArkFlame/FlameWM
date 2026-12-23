@@ -1,8 +1,7 @@
 //! Public span guards, points, counters, and memory gauges.
 
-use std::sync::Mutex;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use crate::span as registry;
 use crate::{enabled, nearest_rank, now_cpu_ns, now_mono_ns};
@@ -70,8 +69,7 @@ impl Drop for SpanGuard {
             // Pop and attribute in one thread-local borrow instead of two.
             let (child_wall, child_cpu) =
                 registry::pop_and_attribute(wall_inclusive, cpu_inclusive)
-                    .map(|(_, _, _, cw, cc)| (cw, cc))
-                    .unwrap_or((0, 0));
+                    .map_or((0, 0), |(_, _, _, cw, cc)| (cw, cc));
             let wall_self = wall_inclusive.saturating_sub(child_wall);
             let cpu_self = cpu_inclusive.saturating_sub(child_cpu);
             registry::record(self.idx, wall_inclusive, wall_self, cpu_inclusive, cpu_self);
@@ -88,6 +86,7 @@ impl Drop for SpanGuard {
 }
 
 /// Start a timed span under a static label.
+#[must_use]
 pub fn start(label: &'static str) -> SpanGuard {
     SpanGuard::begin(label)
 }
@@ -102,6 +101,7 @@ pub struct ProfilePoint {
 
 impl ProfilePoint {
     /// Create a point bound to a static label.
+    #[must_use]
     pub fn new(label: &'static str) -> Self {
         Self {
             idx: if enabled() {
@@ -113,6 +113,7 @@ impl ProfilePoint {
     }
 
     /// Start one timed occurrence.
+    #[must_use]
     pub fn start(&self) -> SpanGuard {
         if !enabled() {
             return SpanGuard::inert();
@@ -208,7 +209,7 @@ pub fn record_phase(label: &'static str, elapsed_ns: u64) {
     if let Some(i) = phase_slot(label) {
         PHASES
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())[i]
+            .unwrap_or_else(PoisonError::into_inner)[i]
             .record(elapsed_ns);
     }
 }
@@ -220,7 +221,7 @@ pub(crate) fn take_phase_summaries() -> Vec<PhaseSummary> {
     }
     PHASES
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .iter_mut()
         .enumerate()
         .filter(|(_, state)| state.count > 0)
@@ -284,12 +285,12 @@ fn counter_slot(label: &'static str) -> usize {
 
 fn resolve_counter_slot(label: &'static str) -> usize {
     for (i, slot) in COUNTERS.iter().enumerate() {
-        if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
+        if crate::read_label(&slot.label) == Some(label) {
             return i;
         }
     }
     for (i, slot) in COUNTERS.iter().enumerate() {
-        let mut guard = slot.label.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.label.write().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(label);
             return i;
@@ -308,6 +309,7 @@ pub struct CounterPoint {
 
 impl CounterPoint {
     /// Bind a counter to a static label.
+    #[must_use]
     pub fn new(label: &'static str) -> Self {
         Self {
             idx: counter_slot(label),
@@ -327,8 +329,8 @@ impl CounterPoint {
 
 pub(crate) fn counter_snapshot_and_reset() -> Vec<(&'static str, u64)> {
     let mut out = Vec::new();
-    for slot in COUNTERS.iter() {
-        if let Some(label) = slot.label.read().map(|g| *g).unwrap_or(None) {
+    for slot in &COUNTERS {
+        if let Some(label) = crate::read_label(&slot.label) {
             let v = slot.value.swap(0, Ordering::Relaxed);
             if v > 0 {
                 out.push((label, v));
@@ -340,7 +342,7 @@ pub(crate) fn counter_snapshot_and_reset() -> Vec<(&'static str, u64)> {
 
 #[cfg(test)]
 pub(crate) fn counter_reset_for_test() {
-    for slot in COUNTERS.iter() {
+    for slot in &COUNTERS {
         slot.value.store(0, Ordering::Relaxed);
     }
 }
@@ -401,10 +403,10 @@ mod tests {
 
     #[test]
     fn concurrent_same_label_registration_shares_counter() {
-        let _guard = crate::span::TEST_LOCK.lock().unwrap();
-        counter_reset_for_test();
         const THREADS: usize = 8;
         const INCREMENTS: usize = 100;
+        let _guard = crate::span::TEST_LOCK.lock().unwrap();
+        counter_reset_for_test();
         std::thread::scope(|scope| {
             for _ in 0..THREADS {
                 scope.spawn(|| {
@@ -504,9 +506,10 @@ mod tests {
 
     #[test]
     fn counters_hold_beyond_64_labels() {
+        const N: usize = 70;
+        const _: () = assert!(N > 64);
         let _guard = crate::span::TEST_LOCK.lock().unwrap();
         counter_reset_for_test();
-        const N: usize = 70;
         for i in 0..N {
             CounterPoint::new(cap_ctr_label(i)).increment();
         }
@@ -515,7 +518,7 @@ mod tests {
         assert!(rows.len() >= N, "rows={}", rows.len());
         for i in 0..N {
             let label = cap_ctr_label(i);
-            assert!(rows.iter().any(|(l, _)| *l == label), "{}", label);
+            assert!(rows.iter().any(|(l, _)| *l == label), "{label}");
         }
         // Labels 65..N (past the old 64 cap) stay distinct.
         assert!(rows.iter().any(|(l, _)| *l == "t_cap_ctr_64"));

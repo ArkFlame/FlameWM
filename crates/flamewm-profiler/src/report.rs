@@ -4,9 +4,10 @@
 //! `FLAMEWM_PROFILE_DIR` (`<process>.profile.log`). No per-span I/O, no
 //! reporter thread, no dynamic labels.
 
-use crate::memory::gauge_snapshot;
+use crate::memory_stats::gauge_snapshot;
 use crate::process::{process_delta, smaps_rollup_kb, vmrss_fallback_kb};
 use crate::stats::{SpanAgg, by_highest_count, by_highest_total, by_slowest_single};
+use std::ffi::OsStr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::OnceLock;
 
@@ -28,14 +29,14 @@ fn fmt_ms(ns: u64) -> String {
 }
 
 fn process_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
     if let Some(name) = PROCESS_OVERRIDE.get() {
         return name;
     }
-    static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            .and_then(|p| p.file_stem().and_then(OsStr::to_str).map(str::to_owned))
             .unwrap_or_else(|| "flamewm".to_owned())
     })
     .as_str()
@@ -59,10 +60,6 @@ pub(crate) fn profile_filename(process: &str) -> String {
     format!("{clean}.profile.log")
 }
 
-/// Render one window: snapshot-and-reset spans/counters, retain memory
-/// peaks, prepend process CPU/memory header, append to
-/// `$FLAMEWM_PROFILE_DIR/<process>.profile.log` when set.
-/// Returns empty string when disabled or no samples exist.
 /// Effective row count for every report section. The configured value now takes
 /// effect up to a bounded ceiling (the counter registry has 128 slots); the
 /// default of 8 and the previous 1-row floor are unchanged.
@@ -80,6 +77,11 @@ fn render_counters(counters: &[(&'static str, u64)], top: usize) -> String {
     out
 }
 
+/// Render one window: snapshot-and-reset spans/counters, retain memory
+/// peaks, prepend process CPU/memory header, append to
+/// `$FLAMEWM_PROFILE_DIR/<process>.profile.log` when set.
+/// Returns empty string when disabled or no samples exist.
+#[must_use]
 pub fn report_window() -> String {
     if !crate::enabled() {
         return String::new();
@@ -126,7 +128,7 @@ pub fn report_window() -> String {
         out.push_str(&format!(" status rss={rss}kB (smaps unreadable)\n"));
     }
 
-    let slowest = by_slowest_single(spans_into(&spans));
+    let slowest = by_slowest_single(spans.clone());
     out.push_str("SLOWEST_SINGLE:\n");
     for row in slowest.iter().take(top) {
         out.push_str(&format!(
@@ -142,7 +144,7 @@ pub fn report_window() -> String {
         ));
     }
 
-    let highest = by_highest_total(spans_into(&spans));
+    let highest = by_highest_total(spans.clone());
     out.push_str("HIGHEST_TOTAL:\n");
     for row in highest.iter().take(top) {
         out.push_str(&format!(
@@ -187,7 +189,7 @@ pub fn report_window() -> String {
         fmt_ms(wait_ns)
     ));
 
-    let frequent = by_highest_count(spans_into(&spans));
+    let frequent = by_highest_count(spans.clone());
     out.push_str("HIGHEST_CALL_COUNT:\n");
     for row in frequent.iter().take(top) {
         out.push_str(&format!(
@@ -235,31 +237,10 @@ pub fn report_window() -> String {
         out.push_str(&format!(" {label} current={cur}B peak={peak}B\n"));
     }
 
-    out.push_str(&format!(
-        "INTERVAL_SECS={} TOP={}\n",
-        crate::config().interval_secs,
-        top
-    ));
+    out.push_str(&format!("INTERVAL_SECS={interval} TOP={top}\n"));
 
     append_to_profile_dir(&out);
     out
-}
-
-fn spans_into(rows: &[SpanAgg]) -> Vec<SpanAgg> {
-    rows.iter()
-        .map(|r| SpanAgg {
-            label: r.label,
-            calls: r.calls,
-            total_wall: r.total_wall,
-            self_wall: r.self_wall,
-            max_wall: r.max_wall,
-            p95_wall: r.p95_wall,
-            total_cpu: r.total_cpu,
-            self_cpu: r.self_cpu,
-            max_cpu: r.max_cpu,
-            over_16ms: r.over_16ms,
-        })
-        .collect()
 }
 
 /// Largest per-process profile log. Reports append every interval, so a long session would otherwise
@@ -302,14 +283,11 @@ fn truncate_profile_log_once(name: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(file) = std::fs::OpenOptions::new()
+    let _ = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
-        .open(&path)
-    {
-        drop(file);
-    }
+        .open(path);
 }
 
 #[cfg(test)]
@@ -328,7 +306,7 @@ mod tests {
         // The file now holds 16 bytes, which is at the cap: the next report is dropped, not written.
         assert!(!append_capped(&path, "NEVER", 16).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789abcdef");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

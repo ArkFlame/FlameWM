@@ -3,6 +3,7 @@
 use crate::span::Snapshot;
 
 /// One aggregated span row (one report window).
+#[derive(Clone)]
 pub struct SpanAgg {
     pub label: &'static str,
     pub calls: u64,
@@ -43,6 +44,7 @@ fn tie_label(a: &SpanAgg, b: &SpanAgg) -> std::cmp::Ordering {
 }
 
 /// Snapshot-and-reset span aggregates with deterministic tie-breaks.
+#[must_use]
 pub fn span_aggs_reset() -> Vec<SpanAgg> {
     crate::span::snapshot_and_reset()
         .iter()
@@ -52,12 +54,14 @@ pub fn span_aggs_reset() -> Vec<SpanAgg> {
 
 /// Slowest single (wall max desc, tie: label asc) — slow wall ranks above
 /// low-CPU work on purpose: wall is what the user feels.
+#[must_use]
 pub fn by_slowest_single(mut rows: Vec<SpanAgg>) -> Vec<SpanAgg> {
     rows.sort_by(|a, b| b.max_wall.cmp(&a.max_wall).then_with(|| tie_label(a, b)));
     rows
 }
 
 /// Highest total wall desc, tie: label asc.
+#[must_use]
 pub fn by_highest_total(mut rows: Vec<SpanAgg>) -> Vec<SpanAgg> {
     rows.sort_by(|a, b| {
         b.total_wall
@@ -68,14 +72,16 @@ pub fn by_highest_total(mut rows: Vec<SpanAgg>) -> Vec<SpanAgg> {
 }
 
 /// Highest call count desc, tie: label asc.
+#[must_use]
 pub fn by_highest_count(mut rows: Vec<SpanAgg>) -> Vec<SpanAgg> {
     rows.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| tie_label(a, b)));
     rows
 }
 
 /// Collect counter aggregates (snapshot-and-reset) sorted by value desc.
+#[must_use]
 pub fn counter_aggs_reset() -> Vec<(&'static str, u64)> {
-    let mut rows = crate::point::counter_snapshot_and_reset();
+    let mut rows = crate::instruments::counter_snapshot_and_reset();
     rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     rows
 }
@@ -115,7 +121,7 @@ mod tests {
     fn windows_reset_after_drain() {
         let _guard = crate::span::TEST_LOCK.lock().unwrap();
         span::reset_for_test();
-        crate::point::counter_reset_for_test();
+        crate::instruments::counter_reset_for_test();
         span::fake_complete("t_wd", 7, 7);
         crate::CounterPoint::new("t_wd_c").increment();
         assert!(!span_aggs_reset().is_empty());

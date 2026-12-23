@@ -3,8 +3,8 @@
 //! Fixed-size static registry keyed by `&'static str` labels. Steady-state
 //! `start`/`stop` performs no allocation and spawns no thread.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 pub(crate) const MAX_SPANS: usize = 128;
 /// Reserved bucket for labels that arrive after the registry is full. Never claimed by a real label.
@@ -117,12 +117,12 @@ fn resolve_slot(label: &'static str) -> usize {
 fn resolve_in(slots: &[SpanSlot], label: &'static str) -> usize {
     let claimable = &slots[..OVERFLOW_SLOT];
     for (i, slot) in claimable.iter().enumerate() {
-        if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
+        if crate::read_label(&slot.label) == Some(label) {
             return i;
         }
     }
     for (i, slot) in claimable.iter().enumerate() {
-        let mut guard = slot.label.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.label.write().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(label);
             return i;
@@ -134,7 +134,7 @@ fn resolve_in(slots: &[SpanSlot], label: &'static str) -> usize {
     let mut guard = slots[OVERFLOW_SLOT]
         .label
         .write()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(OVERFLOW_LABEL);
     }
@@ -189,7 +189,7 @@ pub fn record_elapsed(label: &'static str, elapsed: std::time::Duration) {
     if !crate::enabled() {
         return;
     }
-    let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     let idx = slot_for(label);
     record(idx, ns, ns, 0, 0);
 }
@@ -237,8 +237,7 @@ impl Snapshot {
 pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
     let mut out = Vec::new();
     for (i, slot) in SLOTS.iter().enumerate() {
-        let label = slot.label.read().map(|g| *g).unwrap_or(None);
-        let Some(label) = label else { continue };
+        let Some(label) = crate::read_label(&slot.label) else { continue };
         let calls = slot.calls.swap(0, Ordering::Relaxed);
         if calls == 0 {
             // Drain any stray partial state without emitting a row.
@@ -249,7 +248,7 @@ pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
             slot.self_cpu.store(0, Ordering::Relaxed);
             slot.max_cpu.store(0, Ordering::Relaxed);
             slot.over_16ms.store(0, Ordering::Relaxed);
-            for b in slot.hist.iter() {
+            for b in &slot.hist {
                 b.store(0, Ordering::Relaxed);
             }
             continue;
@@ -280,8 +279,7 @@ pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
 pub(crate) fn peek() -> Vec<Snapshot> {
     let mut out = Vec::new();
     for (i, slot) in SLOTS.iter().enumerate() {
-        let label = slot.label.read().map(|g| *g).unwrap_or(None);
-        if let Some(label) = label {
+        if let Some(label) = crate::read_label(&slot.label) {
             let calls = slot.calls.load(Ordering::Relaxed);
             if calls == 0 {
                 continue;
@@ -610,10 +608,11 @@ mod tests {
 
     #[test]
     fn registry_holds_beyond_64_labels() {
+        const N: usize = 70;
+        const _: () = assert!(N > 64);
         let _guard = crate::span::TEST_LOCK.lock().unwrap();
         reset_for_test();
-        crate::point::counter_reset_for_test();
-        const N: usize = 70;
+        crate::instruments::counter_reset_for_test();
         for i in 0..N {
             fake_complete(cap_span_label(i), 1, 1);
         }
@@ -622,18 +621,13 @@ mod tests {
         let rows = peek();
         for i in 0..N {
             let label = cap_span_label(i);
-            assert!(rows.iter().any(|r| r.label == label), "{}", label);
+            assert!(rows.iter().any(|r| r.label == label), "{label}");
         }
         // Labels 65..N (past the old 64 cap) resolve to distinct slots.
-        let mut idxs = [0usize; N];
-        for (i, idx) in idxs.iter_mut().enumerate() {
-            *idx = slot_for(cap_span_label(i));
-        }
-        let mut sorted = idxs.to_vec();
+        let mut sorted: Vec<usize> = (0..N).map(|i| slot_for(cap_span_label(i))).collect();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), N);
-        const { assert!(N > 64) };
         reset_for_test();
     }
 }
@@ -653,10 +647,7 @@ mod overflow_tests {
         let label_of = |i: usize| *slots[i].label.read().unwrap();
         assert_eq!(label_of(OVERFLOW_SLOT), None);
         assert_eq!(resolve_in(&slots, "t_overflow_dropped"), OVERFLOW_SLOT);
-        assert_eq!(
-            resolve_in(&slots, "t_overflow_dropped_again"),
-            OVERFLOW_SLOT
-        );
+        assert_eq!(resolve_in(&slots, "t_overflow_dropped_again"), OVERFLOW_SLOT);
         assert_eq!(label_of(OVERFLOW_SLOT), Some(OVERFLOW_LABEL));
         assert_eq!(label_of(OVERFLOW_SLOT - 1), Some("t_overflow_fill_126"));
         assert_eq!(resolve_in(&slots, "t_overflow_fill_0"), 0);
