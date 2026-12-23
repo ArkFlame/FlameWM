@@ -233,7 +233,7 @@ impl Snapshot {
 }
 
 /// Snapshot-and-reset: atomically swap counters to zero, retain label
-/// registrations. Memory peaks are owned by `memory.rs` and untouched.
+/// registrations. Memory peaks are owned by `memory_stats.rs` and untouched.
 pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
     let mut out = Vec::new();
     for (i, slot) in SLOTS.iter().enumerate() {

@@ -19,7 +19,7 @@ pub fn process_pss_kb() -> Option<u64> {
     smaps_rollup_kb().map(|s| s.pss_kb)
 }
 
-/// VmRSS fallback (KiB) from `/proc/self/status` when smaps is unreadable.
+/// `VmRSS` fallback (KiB) from `/proc/self/status` when smaps is unreadable.
 #[must_use]
 pub fn vmrss_fallback_kb() -> Option<u64> {
     parse_status_vmrss(&std::fs::read_to_string("/proc/self/status").ok()?)
@@ -54,7 +54,7 @@ pub fn cpu_percent(cpu_delta_ns: u64, window_ns: u64) -> f64 {
 static LAST_PROC_CPU: AtomicU64 = AtomicU64::new(0);
 static LAST_PROC_WALL: AtomicU64 = AtomicU64::new(0);
 
-/// Interval process-CPU delta: (cpu_delta_ns, wall_delta_ns, one-core pct).
+/// Interval process-CPU delta: (`cpu_delta_ns`, `wall_delta_ns`, one-core pct).
 /// First call anchors the baseline and reports a zero delta.
 pub(crate) fn process_delta(window_fallback_ns: u64) -> (u64, u64, f64) {
     let cpu = now_process_cpu_ns();

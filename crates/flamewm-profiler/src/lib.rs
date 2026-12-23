@@ -1,4 +1,4 @@
-//! FlameWM profiler: static-label CPU/span/counter/memory aggregation.
+//! `FlameWM` profiler: static-label CPU/span/counter/memory aggregation.
 //!
 //! Frozen seams (R01-R06): no product instrumentation lives here. Product
 //! crates opt in later through [`start`], [`ProfilePoint`], [`CounterPoint`],

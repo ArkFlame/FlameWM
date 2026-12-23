@@ -6,7 +6,7 @@
 
 use crate::memory_stats::gauge_snapshot;
 use crate::process::{process_delta, smaps_rollup_kb, vmrss_fallback_kb};
-use crate::stats::{SpanAgg, by_highest_count, by_highest_total, by_slowest_single};
+use crate::stats::{by_highest_count, by_highest_total, by_slowest_single};
 use std::ffi::OsStr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::OnceLock;
@@ -189,7 +189,7 @@ pub fn report_window() -> String {
         fmt_ms(wait_ns)
     ));
 
-    let frequent = by_highest_count(spans.clone());
+    let frequent = by_highest_count(spans);
     out.push_str("HIGHEST_CALL_COUNT:\n");
     for row in frequent.iter().take(top) {
         out.push_str(&format!(
