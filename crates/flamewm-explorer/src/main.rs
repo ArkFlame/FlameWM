@@ -814,6 +814,7 @@ enum Pending {
 enum Dialog {
     Properties {
         props: properties::Properties,
+        page: properties::PropertiesPage,
         size: Option<u64>,
         /// Generation of the size walk started for this dialog; a `SizeReady`
         /// carrying any other generation belongs to a previous walk for the

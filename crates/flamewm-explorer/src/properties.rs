@@ -13,6 +13,8 @@ use crate::scan_gate::ScanGate;
 pub struct Properties {
     pub path: PathBuf,
     pub size: u64,
+    /// Allocated blocks in bytes, as reported by the filesystem.
+    pub allocated: u64,
     pub uid: u32,
     pub gid: u32,
     /// Permission bits only (`0o7777` mask).
@@ -29,6 +31,33 @@ pub struct Properties {
     pub link_target: Option<PathBuf>,
     /// Parsed `.desktop` fields when the path is a regular `.desktop` file.
     pub desktop: Option<DesktopFileDetails>,
+    pub storage: Option<StorageInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageInfo {
+    pub mount: Option<PathBuf>,
+    pub filesystem: Option<String>,
+    pub free: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PropertiesPage {
+    #[default]
+    General,
+    Permissions,
+    Details,
+}
+
+impl PropertiesPage {
+    pub fn cycle(self, reverse: bool) -> Self {
+        match (self, reverse) {
+            (Self::General, false) | (Self::Details, true) => Self::Permissions,
+            (Self::Permissions, false) | (Self::General, true) => Self::Details,
+            (Self::Details, false) | (Self::Permissions, true) => Self::General,
+        }
+    }
 }
 
 impl Properties {
@@ -41,6 +70,46 @@ impl Properties {
         }
         self
     }
+
+    /// Runs on the metadata worker because statvfs and path resolution can block.
+    #[must_use]
+    pub fn with_storage(mut self) -> Self {
+        let path = if self.link_target.is_some() {
+            self.path.parent().unwrap_or(&self.path)
+        } else {
+            &self.path
+        };
+        if let Some((free, total)) = crate::view::fs_space(path) {
+            let mount = fs::canonicalize(path).ok().and_then(|path| {
+                let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
+                mount_for_path(&path, &mounts)
+            });
+            self.storage = Some(StorageInfo {
+                mount: mount.as_ref().map(|(path, _)| path.clone()),
+                filesystem: mount.map(|(_, kind)| kind),
+                free,
+                total,
+            });
+        }
+        self
+    }
+}
+
+/// Find the most specific mount containing a canonical path. Kernel mountinfo
+/// escapes spaces and backslashes in mount points.
+fn mount_for_path(path: &Path, mountinfo: &str) -> Option<(PathBuf, String)> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let mount = before.split_whitespace().nth(4)?;
+            let mount = PathBuf::from(
+                flamewm_integrations_linux::removable_mounts::unescape_mount(mount),
+            );
+            let kind = after.split_whitespace().next()?.to_owned();
+            path.starts_with(&mount).then_some((mount, kind))
+        })
+        .max_by_key(|(mount, _)| mount.components().count())
 }
 
 /// Reads metadata without following symlinks, so a link describes itself.
@@ -60,6 +129,7 @@ pub fn read(path: &Path) -> io::Result<Properties> {
         desktop,
         path: path.to_path_buf(),
         size: meta.len(),
+        allocated: meta.blocks().saturating_mul(512),
         uid: meta.uid(),
         gid: meta.gid(),
         mode: meta.mode() & 0o7777,
@@ -69,6 +139,7 @@ pub fn read(path: &Path) -> io::Result<Properties> {
         accessed: meta.accessed().ok(),
         entries: None,
         link_target,
+        storage: None,
     })
 }
 
@@ -242,6 +313,29 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_lookup_uses_the_deepest_component_and_decodes_escapes() {
+        let mounts = "1 0 0:1 / / rw - ext4 /dev/root rw\n\
+                      2 1 0:2 / /media/My\\040Disk rw - ext4 /dev/sdb1 rw\n\
+                      3 2 0:3 / /media/My\\040Disk/sub rw - tmpfs tmpfs rw";
+        assert_eq!(
+            mount_for_path(Path::new("/media/My Disk/sub/file"), mounts),
+            Some((PathBuf::from("/media/My Disk/sub"), "tmpfs".into()))
+        );
+        assert_eq!(
+            mount_for_path(Path::new("/media/My Diskette"), mounts),
+            Some((PathBuf::from("/"), "ext4".into()))
+        );
+    }
+
+    #[test]
+    fn properties_pages_cycle_in_both_directions() {
+        let page = PropertiesPage::General;
+        assert_eq!(page.cycle(false), PropertiesPage::Permissions);
+        assert_eq!(page.cycle(true), PropertiesPage::Details);
+        assert_eq!(page.cycle(false).cycle(false).cycle(false), page);
+    }
 
     #[test]
     fn mode_string_matches_ls_layout() {

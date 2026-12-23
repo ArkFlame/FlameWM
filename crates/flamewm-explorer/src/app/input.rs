@@ -510,6 +510,18 @@ impl ExplorerApp {
         }
         // Dialogs are modal: only their own buttons and the progress Cancel react.
         if self.dialog.is_some() {
+            if e.phase == UiActionPhase::Release && e.inside && e.button == 1 {
+                let page = match action {
+                    "explorer.properties.general" => Some(properties::PropertiesPage::General),
+                    "explorer.properties.permissions" => Some(properties::PropertiesPage::Permissions),
+                    "explorer.properties.details" => Some(properties::PropertiesPage::Details),
+                    _ => None,
+                };
+                if let Some(page) = page {
+                    self.set_properties_page(page);
+                    return;
+                }
+            }
             if let Some(slot) = action.strip_prefix("explorer.dialog.")
                 && e.phase == UiActionPhase::Release
                 && e.inside
@@ -1275,6 +1287,11 @@ impl ExplorerApp {
                 .as_ref()
                 .map_or([None; 4], |dialog| Self::dialog_model(dialog).2);
             match name {
+                "tab" | "iso_left_tab" if ctrl => {
+                    if let Some(Dialog::Properties { page, .. }) = self.dialog.as_ref() {
+                        self.set_properties_page(page.cycle(shift || name == "iso_left_tab"));
+                    }
+                }
                 "escape" => {
                     self.cancel_pending_host_key_probe();
                     self.dialog_action("cancel");
@@ -1465,6 +1482,13 @@ impl ExplorerApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn set_properties_page(&mut self, next: properties::PropertiesPage) {
+        if let Some(Dialog::Properties { page, .. }) = self.dialog.as_mut() {
+            *page = next;
+            self.dialog_focus = 0;
         }
     }
 

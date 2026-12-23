@@ -656,6 +656,7 @@ impl ExplorerApp {
         self.context = None;
         self.dialog = Some(Dialog::Properties {
             props,
+            page: properties::PropertiesPage::General,
             size,
             size_generation,
             cancel,
@@ -678,6 +679,7 @@ impl ExplorerApp {
                     // The child count is not re-read on the UI thread; keep the one already shown.
                     *props = properties::Properties {
                         entries: props.entries,
+                        storage: props.storage.clone(),
                         ..fresh
                     };
                 }
@@ -694,5 +696,6 @@ impl ExplorerApp {
 fn read_for_dialog(path: &Path) -> Result<properties::Properties, String> {
     properties::read(path)
         .map(properties::Properties::with_child_count)
+        .map(properties::Properties::with_storage)
         .map_err(|e| e.to_string())
 }

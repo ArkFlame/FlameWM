@@ -1834,7 +1834,7 @@ impl ExplorerApp {
         dialog: &Dialog,
     ) -> (String, Vec<String>, [Option<&'static str>; 4]) {
         match dialog {
-            Dialog::Properties { props, size, .. } => {
+            Dialog::Properties { props, size, page, .. } => {
                 // Same order as the common file dialogs: type and location, size and contents, then the
                 // timestamps, permissions and owner.
                 let kind = if props.is_dir {
@@ -1899,10 +1899,62 @@ impl ExplorerApp {
                 if let Some(desktop) = &props.desktop {
                     lines.extend(properties::desktop_lines(desktop));
                 }
+                let buttons = match page {
+                    properties::PropertiesPage::General => {
+                        lines.retain(|line| {
+                            !line.starts_with("Permissions:") && !line.starts_with("Owner:")
+                        });
+                        if !props.is_dir {
+                            lines.insert(
+                                3.min(lines.len()),
+                                format!(
+                                    "Size on disk: {} ({} bytes)",
+                                    flamewm_api::format::human_size(props.allocated),
+                                    props.allocated
+                                ),
+                            );
+                        }
+                        // Application-specific fields belong to Details.
+                        if let Some(desktop) = &props.desktop {
+                            let count = properties::desktop_lines(desktop).len();
+                            lines.truncate(lines.len().saturating_sub(count));
+                        }
+                        [None, None, None, Some("Close")]
+                    }
+                    properties::PropertiesPage::Permissions => {
+                        lines = vec![
+                            format!("Owner: uid {}", props.uid),
+                            format!("Group: gid {}", props.gid),
+                            format!("Permissions: {} ({:04o})", properties::mode_string(props.mode), props.mode),
+                            format!("Owner access: {}", properties::mode_string(props.mode)[0..3].to_owned()),
+                            format!("Group access: {}", properties::mode_string(props.mode)[3..6].to_owned()),
+                            format!("Other access: {}", properties::mode_string(props.mode)[6..9].to_owned()),
+                        ];
+                        [Some("Edit Permissions"), None, None, Some("Close")]
+                    }
+                    properties::PropertiesPage::Details => {
+                        lines.clear();
+                        if let Some(storage) = &props.storage {
+                            lines.push(format!("Filesystem: {}", storage.filesystem.as_deref().unwrap_or("Unknown")));
+                            lines.push(format!("Mount point: {}", storage.mount.as_ref().map_or_else(|| "Unknown".into(), |p| display_home(p))));
+                            lines.push(format!("Free space: {}", flamewm_api::format::human_size(storage.free)));
+                            lines.push(format!("Capacity: {}", flamewm_api::format::human_size(storage.total)));
+                        } else {
+                            lines.push("Filesystem: unavailable".into());
+                        }
+                        if let Some(target) = &props.link_target {
+                            lines.push(format!("Link target: {}", display_home(target)));
+                        }
+                        if let Some(desktop) = &props.desktop {
+                            lines.extend(properties::desktop_lines(desktop));
+                        }
+                        [None, None, None, Some("Close")]
+                    }
+                };
                 (
                     "Properties".into(),
                     lines,
-                    [Some("Edit Permissions"), None, None, Some("Close")],
+                    buttons,
                 )
             }
             Dialog::Conflicts {
@@ -2030,9 +2082,23 @@ impl ExplorerApp {
             doc.visible("properties-folder-icon", props.is_dir)?;
             doc.visible("properties-file-icon", !props.is_dir)?;
         }
+        doc.visible("properties-tabs", properties.is_some())?;
+        if let Dialog::Properties { page, .. } = dialog {
+            for (id, active) in [
+                ("properties-tab-general", *page == properties::PropertiesPage::General),
+                ("properties-tab-permissions", *page == properties::PropertiesPage::Permissions),
+                ("properties-tab-details", *page == properties::PropertiesPage::Details),
+            ] {
+                if active {
+                    doc.background(id, self.theme.selection_fill())?;
+                } else {
+                    doc.background_clear(id)?;
+                }
+            }
+        }
         // Reserve room for the title, optional item heading, and actions.
         let shown = lines.len().min(DIALOG_LINE_SLOTS);
-        let chrome_h = if properties.is_some() { 176.0 } else { 104.0 };
+        let chrome_h = if properties.is_some() { 216.0 } else { 104.0 };
         let desired_body_h = 24.0 * shown as f32;
         let dialog_h = (chrome_h + desired_body_h).min((self.window.1 - 16.0).max(96.0));
         // The body scrolls independently, keeping the actions reachable on small

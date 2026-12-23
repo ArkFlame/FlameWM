@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Capture Explorer's menus and Properties pages on a private Xvfb display.
+# Usage: scripts/check-explorer-properties-visual /absolute/path/to/flamewm-explorer [NEW_OUTPUT_DIR]
+# Requires Xvfb, xdotool, dbus-run-session, ImageMagick import and timeout.
+set -euo pipefail
+
+if [[ "${1:-}" == --inside ]]; then
+    root=$2
+    binary=$3
+    "$binary" "$root/fixture" >"$root/explorer.log" 2>&1 &
+    app=$!
+    trap 'kill "$app" 2>/dev/null || true; wait "$app" 2>/dev/null || true' EXIT
+    window=$(timeout 20 xdotool search --sync --onlyvisible --name 'FlameWM Explorer' | head -n 1)
+    [[ -n "$window" ]] || { echo 'Explorer window did not appear' >&2; exit 1; }
+    xdotool windowfocus "$window"
+    sleep 1
+    import -window root "$root/01-list.png"
+    xdotool mousemove --window "$window" 360 90 click 3
+    sleep 1
+    import -window root "$root/02-item-menu.png"
+    xdotool key Escape
+    xdotool mousemove --window "$window" 360 160 click 3
+    sleep 1
+    import -window root "$root/03-background-menu.png"
+    xdotool key Escape
+    xdotool mousemove --window "$window" 360 90 click 1
+    xdotool key alt+Return
+    sleep 1
+    kill -0 "$app" 2>/dev/null || { cat "$root/explorer.log" >&2; exit 1; }
+    import -window root "$root/04-general.png"
+    xdotool key ctrl+Tab
+    sleep 1
+    import -window root "$root/05-permissions.png"
+    xdotool key ctrl+Tab
+    sleep 1
+    import -window root "$root/06-details.png"
+    echo "Captured Explorer window $window in $root"
+    exit 0
+fi
+
+[[ $# -ge 1 && $# -le 2 ]] || { echo "Usage: $0 EXPLORER_BINARY [NEW_OUTPUT_DIR]" >&2; exit 2; }
+for tool in Xvfb xdotool dbus-run-session import timeout; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }
+done
+binary=$(realpath "$1")
+[[ -x "$binary" ]] || { echo "Not executable: $binary" >&2; exit 2; }
+if [[ $# == 2 ]]; then
+    mkdir -- "$2"
+    root=$(realpath "$2")
+else
+    root=$(mktemp -d)
+fi
+self=$(realpath "${BASH_SOURCE[0]}")
+mkdir "$root"/{home,runtime,config,data,cache,fixture}
+chmod 700 "$root/runtime"
+mkdir "$root/fixture/Example folder"
+printf 'Explorer visual fixture\n' >"$root/fixture/example.txt"
+printf 'Nested fixture\n' >"$root/fixture/Example folder/example.txt"
+mkfifo "$root/display-fifo"
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset -ac \
+    3>"$root/display-fifo" >"$root/xvfb.log" 2>&1 &
+xvfb=$!
+trap 'kill "$xvfb" 2>/dev/null || true; wait "$xvfb" 2>/dev/null || true' EXIT
+IFS= read -r display <"$root/display-fifo"
+rm "$root/display-fifo"
+env -i PATH=/usr/bin:/bin HOME="$root/home" DISPLAY=":$display" \
+    XDG_RUNTIME_DIR="$root/runtime" XDG_CONFIG_HOME="$root/config" \
+    XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache" \
+    DBUS_SYSTEM_BUS_ADDRESS="unix:path=$root/no-system-bus" \
+    PULSE_SERVER="unix:$root/no-pulse" \
+    dbus-run-session -- "$self" --inside "$root" "$binary"
