@@ -1742,13 +1742,15 @@ mod discovery_cache_tests {
         })
         .expect("built-in Settings remains launchable");
         assert_eq!(argv, vec!["flamewm-settings".to_owned()]);
-        assert!(with_application_entry_in(
-            &shared,
-            &dirs,
-            &DesktopAppId::new("missing.desktop"),
-            |_| Ok(())
-        )
-        .is_err());
+        assert!(
+            with_application_entry_in(
+                &shared,
+                &dirs,
+                &DesktopAppId::new("missing.desktop"),
+                |_| Ok(())
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
