@@ -7,7 +7,7 @@ use flamewm_api::safe_config::{load_or_default, quarantine_before_save};
 use flamewm_api::workspace::{
     MAX_WORKSPACES, WORKSPACE_COUNT_KEY, WorkspacePlan, WorkspaceSnapshot,
 };
-use flamewm_api::{ErrorCode, FlameError, FlameResult};
+use flamewm_api::{ErrorCode, FlameError, FlameResult, WindowRef};
 
 use crate::storage::write_atomic_text;
 use crate::workspace::WorkspacePlanner;
@@ -183,7 +183,6 @@ fn require_revision(snapshot: &WorkspaceSnapshot, expected: u64) -> FlameResult<
 mod tests {
     use std::path::PathBuf;
 
-    use flamewm_api::WindowRef;
     use flamewm_api::workspace::{WorkspacePlan, WorkspaceSnapshot};
 
     use super::*;

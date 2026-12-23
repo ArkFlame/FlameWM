@@ -778,7 +778,7 @@ impl<C: Connection> Wm<'_, C> {
 
 /// Target frame rect for a managed client after the output layout changes.
 /// Floating windows keep a quarter visible on the outputs (may overflow the work area);
-/// Snapped and Maximized keep work-area semantics; Fullscreen fills its output's work area (no margin).
+/// Snapped and Maximized keep work-area semantics; Fullscreen fills its output's full geometry (no margin).
 fn rehome_outer(
     mode: PlacementMode,
     outer: Rect,
