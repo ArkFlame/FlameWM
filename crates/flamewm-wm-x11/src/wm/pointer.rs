@@ -251,6 +251,11 @@ impl<C: Connection> Wm<'_, C> {
         let Some(client_id) = session.or_else(|| self.client_for(source)) else {
             return Ok(());
         };
+        let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
+        // The pointer is grabbed on the frame while an interaction capture window sits above it,
+        // so X can report no child (or a stale child) on release. Resolve the pressed control
+        // from root coordinates against the frame's current geometry instead.
+        let released_on = self.frame_pointer_region(client_id, pointer);
         // Snapshot the release origin BEFORE the reducer runs: the release
         // reducer always idles the session, so post-reducer reads cannot tell
         // Move from resize/control-terminal origins.
@@ -268,10 +273,9 @@ impl<C: Connection> Wm<'_, C> {
             .is_some_and(|session| matches!(session.session, InteractionSession::Resize(_)));
         let (was_control, control) =
             match self.sessions.get(&client_id).map(|session| session.session) {
-                Some(InteractionSession::ControlPress(session)) => (
-                    true,
-                    session.fires_on(pointer_hit_region(self.registry.lookup_by_xid(source))),
-                ),
+                Some(InteractionSession::ControlPress(session)) => {
+                    (true, session.fires_on(released_on))
+                }
                 _ => (false, None),
             };
         if matches!(control, Some(FrameControl::MaximizeRestore)) {
@@ -287,7 +291,6 @@ impl<C: Connection> Wm<'_, C> {
             // it with no action. Enter and Leave never reach the reducer during a press.
             self.reduce_and_execute(client_id, FrameEvent::Leave)?;
         }
-        let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
         let mode_before = self.clients.get(&client_id).map(|s| s.placement.mode);
         // A layout zone wins over the free move: end the drag without moving the frame to the
         // pointer first, then apply only the layout.
@@ -618,6 +621,16 @@ impl<C: Connection> Wm<'_, C> {
                 Some(*client)
             }
         })
+    }
+
+    /// Frame region under a root pointer for `client`'s current geometry and chrome.
+    pub(super) fn frame_pointer_region(&self, client: Window, pointer: RootPoint) -> FrameRegion {
+        let Some(state) = self.clients.get(&client) else {
+            return FrameRegion::Client;
+        };
+        let outer = RootRect::from_legacy(state.outer);
+        let titlebar_h = self.extents_for(client).titlebar_h;
+        crate::frame::input::frame_region_at(outer, titlebar_h, pointer)
     }
 
     pub(super) fn idle_hover(

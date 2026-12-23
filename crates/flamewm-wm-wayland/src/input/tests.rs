@@ -430,6 +430,26 @@ fn decoration_pixels_never_route_to_the_desktop() {
 }
 
 #[test]
+fn titlebar_action_fires_only_on_release_over_the_same_control() {
+    let id = 7u64;
+    let close = Hit::Button(id, Button::Close);
+    assert_eq!(
+        titlebar_release_action(Some(close), Some(close)),
+        Some((id, Button::Close))
+    );
+    assert_eq!(
+        titlebar_release_action(Some(close), Some(Hit::Button(id, Button::Minimize))),
+        None
+    );
+    assert_eq!(
+        titlebar_release_action(Some(close), Some(Hit::Titlebar(id))),
+        None
+    );
+    assert_eq!(titlebar_release_action(Some(close), None), None);
+    assert_eq!(titlebar_release_action(None, Some(close)), None);
+}
+
+#[test]
 fn chord_lookup_tries_the_unshifted_symbol_then_the_level_symbol() {
     // Plain `d`: both names agree.
     assert_eq!(
