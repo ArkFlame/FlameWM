@@ -227,6 +227,8 @@ pub struct GeometryOverride {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RuntimeStyleOverride {
     pub background: Option<ColorValue>,
+    /// Background used while the pointer is over this node.
+    pub hover_background: Option<ColorValue>,
     pub color: Option<ColorValue>,
     pub border_color: Option<ColorValue>,
     pub border_radius: Option<f32>,
@@ -246,6 +248,7 @@ impl RuntimeStyleOverride {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.background.is_none()
+            && self.hover_background.is_none()
             && self.color.is_none()
             && self.border_color.is_none()
             && self.border_radius.is_none()

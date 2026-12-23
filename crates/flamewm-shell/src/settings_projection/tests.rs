@@ -48,6 +48,9 @@ impl UiDocumentAccess for RecordingDoc {
     fn background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
         UiDocumentAccess::background(&mut self.0, id, color)
     }
+    fn hover_background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        UiDocumentAccess::hover_background(&mut self.0, id, color)
+    }
     fn border(&mut self, id: &str, color: UiColor) -> Result<(), String> {
         UiDocumentAccess::border(&mut self.0, id, color)
     }
@@ -1317,6 +1320,16 @@ fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
         doc.backgrounds["workspace-2"],
         doc.backgrounds["workspace-1"]
     );
+    for id in ["workspace-1", "workspace-2", "workspace-3"] {
+        let base = doc.backgrounds[id];
+        let hover = doc.hover_backgrounds[id];
+        assert!(hover.r >= base.r && hover.g >= base.g && hover.b >= base.b);
+        assert!(hover != base, "{id} must lighten on hover");
+    }
+    assert_ne!(
+        doc.hover_backgrounds["workspace-1"],
+        doc.hover_backgrounds["workspace-3"]
+    );
 }
 
 #[test]
@@ -1347,7 +1360,11 @@ fn workspace_pager_cells_keep_borderless_selection_and_rounded_hover() {
         .find(|(selector, _)| *selector == ".workspace-button:hover")
         .map(|(_, body)| *body)
         .expect("workspace hover");
-    assert!(hover.contains("border-radius:var(--r-sm)"));
+    assert_eq!(
+        border_radius_px(hover),
+        Some(5.0),
+        "hover retains the cell radius"
+    );
     assert!(hover.contains("background:var(--entry-hover)"));
 }
 

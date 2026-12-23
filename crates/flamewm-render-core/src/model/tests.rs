@@ -340,6 +340,38 @@ mod ui_scale_tests {
     }
 
     #[test]
+    fn hover_background_keeps_the_normal_fill_and_is_node_scoped() {
+        let mut document = clickable_document();
+        let button = document.node_by_id("button").expect("button node");
+        let normal = Color::rgb(20, 30, 40);
+        let hover = Color::rgb(40, 50, 60);
+        document
+            .set_background_color("button", normal)
+            .expect("normal");
+        document
+            .set_hover_background_color("button", hover)
+            .expect("hover");
+        let style = |interaction| {
+            document.resolve_color(document.runtime_style(button, interaction).background)
+        };
+        assert_eq!(style(InteractionState::default()), normal);
+        assert_eq!(
+            style(InteractionState {
+                hover: Some(button),
+                ..Default::default()
+            }),
+            hover
+        );
+        assert_eq!(
+            style(InteractionState {
+                hover: Some(button + 1),
+                ..Default::default()
+            }),
+            normal
+        );
+    }
+
+    #[test]
     fn color_override_mutation_invalidates_paint_and_applies_to_runtime_style() {
         let mut document = clickable_document();
         let button = document.node_by_id("button").expect("button node");

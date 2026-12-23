@@ -248,6 +248,10 @@ pub trait UiDocumentAccess {
         None
     }
     fn background(&mut self, id: &str, color: UiColor) -> Result<(), String>;
+    /// Set a node's hover fill while retaining its projected normal fill.
+    fn hover_background(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+        Ok(())
+    }
     fn border(&mut self, id: &str, color: UiColor) -> Result<(), String>;
     /// Select the visible surface node used for native window shaping.
     fn surface_root(&mut self, _id: &str) -> Result<(), String> {
@@ -424,6 +428,10 @@ impl UiDocument {
         self.document.set_background_color(id, color.into())
     }
 
+    pub fn hover_background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        self.document.set_hover_background_color(id, color.into())
+    }
+
     pub fn border(&mut self, id: &str, color: UiColor) -> Result<(), String> {
         self.document.set_border_color(id, color.into())
     }
@@ -573,6 +581,10 @@ macro_rules! document_access_methods {
 
         fn background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
             self.document.set_background_color(id, color.into())
+        }
+
+        fn hover_background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+            self.document.set_hover_background_color(id, color.into())
         }
 
         fn border(&mut self, id: &str, color: UiColor) -> Result<(), String> {
