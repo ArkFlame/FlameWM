@@ -1,4 +1,5 @@
 mod background_launch;
+mod browser_profile;
 mod browser_secrets;
 mod directory_open;
 pub mod launch_feedback;

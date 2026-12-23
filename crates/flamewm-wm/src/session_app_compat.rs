@@ -501,14 +501,21 @@ pub fn configure(
     )?;
 
     // Regenerate only from original XDG sources, never our own previous copy.
-    // A wallet-generation hint is not proof of the user's original encryption
-    // backend. Existing browser flags remain authoritative over auto-detection.
-    let wallet = flamewm_session_core::resolve_browser_kwallet_version(&first.environment)
-        .unwrap_or("unknown");
-    let opted_out = first
+    // Automatic mode changes the browser identity only for a known saved
+    // KWallet backend. Existing browser flags remain authoritative.
+    let explicit_store = first
         .environment
         .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .is_some_and(|value| matches!(value.as_str(), "basic" | "none" | "gnome-libsecret"));
+        .map(String::as_str)
+        .and_then(|value| match value {
+            "kwallet5" => Some("5"),
+            "kwallet6" => Some("6"),
+            "basic" | "none" | "gnome-libsecret" => Some(value),
+            _ => None,
+        });
+    let wallet = explicit_store
+        .or_else(|| flamewm_session_core::resolve_browser_kwallet_version(&first.environment))
+        .unwrap_or("auto");
     for id in CHROMIUM_DESKTOP_IDS {
         let brave = flamewm_session_core::is_brave_desktop_id(id);
         let destination = data_dir.join("applications").join(id);
@@ -523,8 +530,9 @@ pub fn configure(
             .find_map(|path| flamewm_api::safe_config::read_text(&path).ok())
             && contents.contains("[Desktop Entry]")
         {
-            // Opted-out Brave gets no unqualified guard; explicit wallet flags stay guarded.
-            let version = (brave && !opted_out).then_some(wallet);
+            // Explicit stores and automatic selection both preserve desktop
+            // entries' own password-store flags.
+            let version = brave.then_some(wallet);
             let generated = browser_desktop_entry(&contents, version);
             if generated.contains("Exec=flamewm-browser-guard ")
                 && let Err(error) = atomic_owned_file(&destination, &generated)
@@ -859,6 +867,10 @@ mod tests {
             wrapped.contains(
                 "Exec=flamewm-browser-guard 5 -- \"/opt/browser wrapper\" --incognito %U"
             )
+        );
+        assert!(
+            brave_desktop_entry("Exec=brave %U\n", "auto")
+                .contains("Exec=flamewm-browser-guard auto -- brave %U")
         );
         assert!(
             brave_desktop_entry("Exec=brave %U\n", "unknown")

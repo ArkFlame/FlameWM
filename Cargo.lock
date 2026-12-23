@@ -687,6 +687,8 @@ dependencies = [
  "flamewm-api",
  "flamewm-dbus-reactor",
  "flamewm-session-core",
+ "serde",
+ "serde_json",
  "x11rb 0.14.0",
 ]
 

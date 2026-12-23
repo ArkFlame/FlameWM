@@ -7,93 +7,6 @@ pub(super) fn explicit_password_store(
     flamewm_session_core::browser_password_store(args.iter().skip(1).map(String::as_str))
 }
 
-pub(super) const WALLET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-pub(super) const WALLET_WAIT_ATTEMPTS: usize = 3;
-pub(super) const WALLET_WAIT_STEP: Duration = Duration::from_millis(250);
-
-/// Resolve a well-known name without activating it. Subsequent calls target
-/// its unique owner so a disappearing service cannot be auto-started.
-fn wallet_owner(bus: &flamewm_dbus_reactor::BusPump, name: &str) -> Result<Option<String>, String> {
-    use flamewm_dbus_reactor::Message;
-    let call = Message::new_method_call(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "GetNameOwner",
-    )
-    .map_err(|error| format!("D-Bus owner request invalid: {error}"))?
-    .append1(name.to_owned());
-    match bus.call(call, WALLET_PROBE_TIMEOUT) {
-        Ok(reply) => reply
-            .read1::<String>()
-            .map(Some)
-            .map_err(|error| format!("D-Bus owner reply invalid: {error}")),
-        Err(error) if error.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => Ok(None),
-        Err(error) => Err(format!("D-Bus owner lookup failed: {error}")),
-    }
-}
-
-/// Ask only an already-running daemon whether the existing wallet is open.
-/// No wallet is opened and no secret material is read.
-pub(super) fn wallet_ready(version: &str) -> Result<&'static str, String> {
-    use flamewm_dbus_reactor::{BusKind, BusPump, Message};
-    let bus = BusPump::connect(BusKind::Session)
-        .map_err(|error| format!("session bus unavailable: {error}"))?;
-    let (selected, service) = match version {
-        "5" => ("5", "org.kde.kwalletd5"),
-        "6" => ("6", "org.kde.kwalletd6"),
-        _ => return Err("browser wallet backend is unknown".to_owned()),
-    };
-    let owner =
-        wallet_owner(&bus, service)?.ok_or_else(|| format!("KWallet {selected} is not running"))?;
-    let path = if selected == "6" {
-        "/modules/kwalletd6"
-    } else {
-        "/modules/kwalletd5"
-    };
-    // Chromium asks KWallet for the network wallet. Query its name only.
-    let name_call = Message::new_method_call(&owner, path, "org.kde.KWallet", "networkWallet")
-        .map_err(|error| format!("KWallet call invalid: {error}"))?;
-    let wallet: String = bus
-        .send_with_reply(name_call, WALLET_PROBE_TIMEOUT)
-        .map_err(|error| format!("KWallet is not reachable: {error}"))?
-        .read1()
-        .map_err(|error| format!("KWallet wallet name invalid: {error}"))?;
-    if wallet.is_empty() {
-        return Err("KWallet has no network wallet configured".to_owned());
-    }
-    let call = Message::new_method_call(&owner, path, "org.kde.KWallet", "isOpen")
-        .map_err(|error| format!("KWallet call invalid: {error}"))?
-        .append1(wallet.as_str());
-    let reply = bus
-        .send_with_reply(call, WALLET_PROBE_TIMEOUT)
-        .map_err(|error| format!("KWallet is not reachable: {error}"))?;
-    let open: bool = reply
-        .read1()
-        .map_err(|error| format!("KWallet reply invalid: {error}"))?;
-    if !open {
-        return Err(format!("KWallet {selected} is locked; unlock it and retry"));
-    }
-    Ok(selected)
-}
-
-/// PAM unlocks asynchronously at login. Wait briefly for the same wallet to
-/// become open, then fail closed instead of letting Chromium fall back to a
-/// different password store.
-pub(super) fn wait_for_wallet(version: &str) -> Result<&'static str, String> {
-    let mut last = String::new();
-    for attempt in 0..WALLET_WAIT_ATTEMPTS {
-        match wallet_ready(version) {
-            Ok(selected) => return Ok(selected),
-            Err(error) => last = error,
-        }
-        if attempt + 1 < WALLET_WAIT_ATTEMPTS {
-            std::thread::sleep(WALLET_WAIT_STEP);
-        }
-    }
-    Err(last)
-}
-
 pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
     // `std::env::vars` panics on a non-UTF-8 entry; the launch path must not die on one.
     let env: BTreeMap<String, String> = std::env::vars_os()
@@ -103,8 +16,9 @@ pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
 }
 
 /// The secret-storage policy for FlameWM-owned browser launches.
-/// Brave gets the existing `KWallet` generation; Helium is left untouched unless
-/// its original backend is explicitly opted in. Explicit user flags always win.
+/// Brave's recorded backend is resolved by the guard process; Helium is left
+/// untouched unless its original backend is explicitly opted in. Explicit user
+/// flags always win.
 pub(super) fn browser_secret_version(
     program: &str,
     args: &[String],
@@ -132,48 +46,102 @@ pub(super) fn browser_secret_version(
             },
         );
     }
-    auto_wallet_version()
+    if let Ok(value) = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE") {
+        match value.as_str() {
+            "kwallet5" => return Ok(Some("5")),
+            "kwallet6" => return Ok(Some("6")),
+            "basic" => return Ok(Some("basic")),
+            "none" => return Ok(Some("none")),
+            "gnome-libsecret" => return Ok(Some("gnome-libsecret")),
+            _ => {}
+        }
+    }
+    let selected = auto_wallet_version()?;
+    if selected.is_some() {
+        return Ok(selected);
+    }
+    // Let Chromium select its saved backend and perform KDE's normal D-Bus
+    // activation and unlock prompt. A running daemon is not required yet.
+    Ok(Some("auto"))
 }
 
-fn check_kwallet_with(
-    version: &str,
-    check: impl FnOnce(&str) -> Result<&'static str, String>,
-) -> FlameResult<&'static str> {
-    if !matches!(version, "5" | "6") {
+/// Leave an existing non-KWallet or unidentified profile's desktop identity
+/// untouched. Chromium owns activation and any unlock prompt.
+pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
+    if version != "auto" {
+        return check_kwallet_guard(version);
+    }
+    // Explicit switches remain authoritative even for older generated overlays.
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>();
+    if let Some(args) = args {
+        use flamewm_session_core::{BrowserPasswordStore as Store, browser_password_store};
+        match browser_password_store(args.iter().copied()) {
+            Store::KWallet5 | Store::KWallet6 | Store::Other => return Ok(()),
+            Store::Ambiguous => return check_kwallet_guard("unknown"),
+            Store::Unspecified => {}
+        }
+    }
+    use crate::browser_profile::SavedBackend;
+    let saved = crate::browser_profile::saved_backend(command);
+    let (generation, installed) = match saved {
+        SavedBackend::KWallet5 => ("5", flamewm_session_core::installed_kwallet_generations().0),
+        SavedBackend::KWallet6 => ("6", flamewm_session_core::installed_kwallet_generations().1),
+        SavedBackend::Other => {
+            // Keep the recorded libsecret backend authoritative even if the
+            // ambient desktop would otherwise choose KWallet as a fallback.
+            if command.get_args().any(|arg| arg == "--") {
+                return Err(FlameError::new(
+                    ErrorCode::Unavailable,
+                    "Cannot safely select the recorded browser backend after an argument separator. Set its original --password-store explicitly.",
+                ));
+            }
+            command.arg("--password-store=gnome-libsecret");
+            return Ok(());
+        }
+        SavedBackend::NewProfile => return Ok(()),
+        SavedBackend::Unknown => {
+            return Err(FlameError::new(
+                ErrorCode::Unavailable,
+                "The existing browser profile's encryption backend could not be identified. Select its original --password-store explicitly or set FLAMEWM_BRAVE_PASSWORD_STORE to the verified existing backend.",
+            ));
+        }
+    };
+    if !installed {
         return Err(FlameError::new(
             ErrorCode::Unavailable,
-            "Browser wallet backend is unknown. Configure a single --password-store=kwallet5 or --password-store=kwallet6 matching the existing profile, or set FLAMEWM_BRAVE_PASSWORD_STORE when no switch is present.",
+            format!(
+                "This profile identifies KWallet {generation}, which was not found. Restore that wallet service before launching."
+            ),
         ));
     }
-    check(version).map_err(|error| {
-        FlameError::new(
-            ErrorCode::Unavailable,
-            format!(
-                "browser launch paused to protect the existing profile: {error}. \
-                 Unlock the existing KWallet wallet, then launch it again."
-            ),
-        )
-    })
-}
-
-/// Prepare a child process for a guarded, KDE-compatible browser launch.
-/// No wallet is opened or read. Refuse the launch if readiness is unknown.
-pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
-    let selected = check_kwallet_with(version, wait_for_wallet)?;
     command
         .env("XDG_CURRENT_DESKTOP", "KDE")
         .env("XDG_SESSION_DESKTOP", "KDE")
-        .env("KDE_SESSION_VERSION", selected);
+        .env("KDE_SESSION_VERSION", generation);
     Ok(())
 }
 
-/// Check a selected wallet without changing an explicitly chosen desktop.
+/// Validate the requested generation without preventing the browser from
+/// activating KWallet or displaying its normal unlock prompt.
 pub fn check_kwallet_guard(version: &str) -> FlameResult<()> {
-    check_kwallet_with(version, wait_for_wallet).map(|_| ())
+    if matches!(
+        version,
+        "5" | "6" | "auto" | "basic" | "none" | "gnome-libsecret"
+    ) {
+        Ok(())
+    } else {
+        Err(FlameError::new(
+            ErrorCode::Unavailable,
+            "Browser wallet backend is ambiguous. Select the existing backend with a single --password-store switch.",
+        ))
+    }
 }
 
-/// Build a command which performs the wallet wait in a separate process.
-/// WM and shell event loops must never wait on a D-Bus wallet probe.
+/// Build the guard command in a separate process so profile inspection never
+/// blocks the window manager.
 pub(super) fn browser_launch_command(
     program: &str,
     args: &[String],
@@ -267,26 +235,6 @@ mod tests {
         let argv = vec!["brave-browser".to_owned()];
         let command = browser_launch_command("brave-browser", &argv, Some(&id)).unwrap();
         assert_eq!(command.get_program(), "flamewm-browser-guard");
-    }
-
-    #[test]
-    fn guard_rejects_unavailable_wallet_and_invalid_generations() {
-        let error = check_kwallet_with("6", |version| {
-            assert_eq!(version, "6");
-            Err("wallet locked".to_owned())
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("wallet locked"));
-        assert!(check_kwallet_with("7", |_| panic!("invalid generation probed")).is_err());
-        assert_eq!(check_kwallet_with("5", |_| Ok("5")).unwrap(), "5");
-    }
-
-    #[test]
-    fn unknown_backend_never_probes_or_guesses() {
-        let error =
-            check_kwallet_with("unknown", |_| panic!("unknown backend probed")).unwrap_err();
-        assert!(error.to_string().contains("FLAMEWM_BRAVE_PASSWORD_STORE"));
-        assert!(check_kwallet_with("auto", |_| panic!("automatic backend probed")).is_err());
     }
 
     #[test]
