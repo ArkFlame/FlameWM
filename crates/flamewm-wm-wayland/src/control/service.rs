@@ -293,12 +293,14 @@ impl Service {
             .and_then(|meta| meta.modified())
             .ok();
         let last = self.scale_stamp.get();
-        if stamp != last {
-            Self::apply_secondary_scales(state, &path);
+        // Parsed once per change: the secondaries and the primary are saved in the same file.
+        let scales = (stamp != last).then(|| shell_scales_at(&path));
+        if let Some(scales) = &scales {
+            Self::apply_secondary_scales(state, scales);
         }
         let applied = (state.output_scale() * 100.0).round() as u16;
         let Some(percent) = output_scale_to_apply(stamp, last, applied, || {
-            shell_scales_at(&path).get(super::OUTPUT_NAME).copied()
+            scales.as_ref()?.get(super::OUTPUT_NAME).copied()
         }) else {
             self.scale_stamp.set(stamp);
             return;
@@ -329,15 +331,14 @@ impl Service {
     /// the platform writes it under, so a saved change lands on the output it was made for. The
     /// primary is handled by `sync_output_scale`. A changed scale reflows the DRM layout on the next
     /// paint (`drm::outputs::layout_scales_stale`).
-    fn apply_secondary_scales(state: &mut State, path: &std::path::Path) {
-        let scales = shell_scales_at(path);
+    fn apply_secondary_scales(state: &mut State, scales: &BTreeMap<String, u16>) {
         let before = crate::presentation_scale::scale_snapshot(state);
         let mut changed = false;
         for (handle, slot) in state.output_handles.iter().zip(&state.output_scale_slots) {
             if handle.name() == state.primary_name {
                 continue;
             }
-            let Some(saved) = scales.get(&format!("wayland-{slot}")) else {
+            let Some(saved) = scales.get(super::displays::slot_id(*slot).as_str()) else {
                 continue;
             };
             let percent = (*saved).clamp(100, 200);

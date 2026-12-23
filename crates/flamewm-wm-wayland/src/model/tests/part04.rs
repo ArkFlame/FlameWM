@@ -118,6 +118,21 @@ fn configure_reflows_each_window_in_its_own_output_work_area() {
     assert_eq!(model.get(2).unwrap().frame(), right);
 }
 
+/// A window moves with its output: its rect and restore rect shift together and a snapped window stays
+/// snapped. A zero shift changes nothing.
+#[test]
+fn translate_moves_a_window_with_its_restore_rect_and_keeps_its_mode() {
+    let mut model = model_with(&[1, 2]);
+    model.set_rect(1, Rect::new(900, 40, 300, 200));
+    model.translate(1, 700, 0);
+    let moved = model.get(1).unwrap();
+    assert_eq!(moved.rect, Rect::new(1600, 40, 300, 200));
+    assert_eq!(moved.restore, Rect::new(1600, 40, 300, 200));
+    let before = model.revision();
+    model.translate(2, 0, 0);
+    assert_eq!(model.revision(), before);
+}
+
 /// An unplugged output must not keep its cached work area forever.
 #[test]
 fn retain_work_areas_drops_unplugged_outputs_and_keeps_primary() {

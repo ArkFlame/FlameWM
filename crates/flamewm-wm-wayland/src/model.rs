@@ -1058,6 +1058,30 @@ impl WindowModel {
         self.bump_revision();
     }
 
+    /// Moves a managed window by `(dx, dy)` together with its restore rects, keeping its mode. Used
+    /// when the output a window sits on moves under it, so the window stays on that output.
+    pub fn translate(&mut self, id: WindowId, dx: i32, dy: i32) {
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        let shift = |rect: Rect| {
+            Rect::new(rect.x.saturating_add(dx), rect.y.saturating_add(dy), rect.w, rect.h)
+        };
+        let Some(window) = self.get_mut(id) else {
+            return;
+        };
+        window.rect = shift(window.rect);
+        window.restore = shift(window.restore);
+        window.maximize_restore_rect = shift(window.maximize_restore_rect);
+        window.snap_frame = flamewm_api::Rect::new(
+            window.snap_frame.x.saturating_add(dx),
+            window.snap_frame.y.saturating_add(dy),
+            window.snap_frame.width,
+            window.snap_frame.height,
+        );
+        self.bump_revision();
+    }
+
     /// Puts a floating window back at the rect and restore rect it had when a cancelled pointer
     /// grab began, undoing a live move that may already have committed a snap.
     pub fn restore_grab_start(&mut self, id: WindowId, rect: Rect, restore: Rect) {

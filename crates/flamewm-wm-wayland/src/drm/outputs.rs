@@ -1497,13 +1497,26 @@ pub(super) fn layout_scales_stale(d: &Drm, state: &State) -> bool {
 
 /// Re-places the driven outputs after a live scale change, then rebuilds the layout they feed.
 /// The primary stays at the origin and every other output follows it in a row at its new logical
-/// width, the same row [`build_output`] places each new connector into. Windows keep their output
-/// because the layout rows are rebuilt by the same path a mode change takes.
+/// width, the same row [`build_output`] places each new connector into. A window moves with the
+/// output it sits on, so it keeps its output and its offset from that output's origin.
 pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
+    // Each window's output and that output's origin before the move. The window then shifts by
+    // the delta of its output's origin, so it stays on the same output.
+    let placed: Vec<(crate::model::WindowId, String, (i32, i32))> = state
+        .model
+        .managed()
+        .iter()
+        .map(|window| {
+            let name = state.window_output_name(window.id).to_owned();
+            let origin = state.output_rect_on(&name);
+            (window.id, name, (origin.x, origin.y))
+        })
+        .collect();
     let primary = state.primary_name.clone();
     let mut ordered = Vec::with_capacity(d.surfaces.len());
     ordered.extend(d.surfaces.iter().filter(|out| out.output.name() == primary));
     ordered.extend(d.surfaces.iter().filter(|out| out.output.name() != primary));
+    let mut origins: Vec<(String, (i32, i32))> = Vec::with_capacity(ordered.len());
     let mut next_x = 0;
     for out in ordered {
         let Some(mode) = out.output.current_mode() else {
@@ -1515,7 +1528,13 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
         let origin = (next_x, 0);
         out.output
             .change_current_state(None, None, None, Some(origin.into()));
+        origins.push((out.output.name(), origin));
         next_x += width;
+    }
+    for (id, name, old) in placed {
+        if let Some((_, new)) = origins.iter().find(|(known, _)| *known == name) {
+            state.model.translate(id, new.0 - old.0, new.1 - old.1);
+        }
     }
     sync_pointer_layout(d, state);
     state.resize_lock_surfaces();

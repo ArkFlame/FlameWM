@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn slot_id(slot: usize) -> OutputId {
+pub(super) fn slot_id(slot: usize) -> OutputId {
     OutputId::new(format!("wayland-{slot}"))
 }
 
@@ -227,7 +227,10 @@ mod tests {
             scale_keys_for_output(&outputs, &OutputId::new("wayland-2")),
             vec!["wayland-2"]
         );
-        assert!(scale_keys_for_output(&outputs, &OutputId::new("wayland-3")).is_empty());
+        assert_eq!(
+            scale_keys_for_output(&outputs, &OutputId::new("wayland-3")),
+            Vec::<String>::new()
+        );
         assert_eq!(
             output_at_point(&outputs, (25, 10)).unwrap().id.as_str(),
             "wayland-2"
@@ -237,24 +240,11 @@ mod tests {
             "wayland-0"
         );
         let scales = BTreeMap::from([("wayland-0".to_owned(), 150), ("wayland-2".to_owned(), 125)]);
-        for output in &outputs {
-            let keys = scale_keys_for_output(&outputs, &output.id);
-            let slot = output
-                .id
-                .as_str()
-                .strip_prefix("wayland-")
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert_eq!(keys[0], slot_id(slot).as_str());
-            assert_eq!(
-                crate::output_layout::output_scale_percent(&scales, slot),
-                match slot {
-                    0 => 150,
-                    2 => 125,
-                    _ => 150,
-                },
-            );
+        // Slot 1 has no saved key, so it takes the primary's scale (`output_scale_percent`).
+        for (slot, percent) in [(2, 125), (0, 150), (1, 150)] {
+            let id = slot_id(slot);
+            assert_eq!(scale_keys_for_output(&outputs, &id), vec![id.as_str().to_owned()]);
+            assert_eq!(crate::output_layout::output_scale_percent(&scales, slot), percent);
         }
     }
 
