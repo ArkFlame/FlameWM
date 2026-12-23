@@ -911,9 +911,18 @@ fn task_dropped_on_pager_cell_moves_its_window_to_that_workspace() {
         })
     );
     // The active workspace, a cell past the count and a non-pager action are no-ops.
-    assert_eq!(runtime.task_workspace_drop_request(&source, "workspace.1"), None);
-    assert_eq!(runtime.task_workspace_drop_request(&source, "workspace-18"), None);
-    assert_eq!(runtime.task_workspace_drop_request(&source, "task.slot.1"), None);
+    assert_eq!(
+        runtime.task_workspace_drop_request(&source, "workspace.1"),
+        None
+    );
+    assert_eq!(
+        runtime.task_workspace_drop_request(&source, "workspace-18"),
+        None
+    );
+    assert_eq!(
+        runtime.task_workspace_drop_request(&source, "task.slot.1"),
+        None
+    );
 }
 
 #[test]

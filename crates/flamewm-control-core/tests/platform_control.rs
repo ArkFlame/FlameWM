@@ -425,12 +425,10 @@ fn control_move_window_to_workspace_checks_window_generation_and_workspace_revis
     let mut host = PlatformHost::new(FakeDesktop::new(), settings_path("move-window"));
     let dispatcher = Dispatcher::new();
     let window = WindowRef::new(42, 3);
-    let move_request = |window, index, expected_revision| {
-        ControlRequest::MoveWindowToWorkspace {
-            window,
-            index,
-            expected_revision,
-        }
+    let move_request = |window, index, expected_revision| ControlRequest::MoveWindowToWorkspace {
+        window,
+        index,
+        expected_revision,
     };
 
     assert_eq!(

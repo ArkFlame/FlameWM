@@ -210,10 +210,7 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
         )
         | (
             IFACE_WINDOWS,
-            "ActivateWindow"
-            | "MinimizeWindow"
-            | "RestoreWindow"
-            | "CloseWindow"
+            "ActivateWindow" | "MinimizeWindow" | "RestoreWindow" | "CloseWindow"
             | "MoveToWorkspace",
         )
         | (IFACE_APPLICATIONS, "LaunchApplication") => {

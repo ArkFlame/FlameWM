@@ -263,9 +263,13 @@ mod tests {
         let window = WindowRef::new(9, 1);
         service.move_window(&mut port, window, 2, 0).expect("move");
         assert_eq!(port.moved, vec![(window, 2)]);
-        let stale = service.move_window(&mut port, window, 1, 4).expect_err("stale");
+        let stale = service
+            .move_window(&mut port, window, 1, 4)
+            .expect_err("stale");
         assert_eq!(stale.code, ErrorCode::StaleRevision);
-        let outside = service.move_window(&mut port, window, 3, 0).expect_err("range");
+        let outside = service
+            .move_window(&mut port, window, 3, 0)
+            .expect_err("range");
         assert_eq!(outside.code, ErrorCode::InvalidArgument);
         assert_eq!(port.moved, vec![(window, 2)]);
     }
