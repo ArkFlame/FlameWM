@@ -42,6 +42,12 @@ pub fn take_session_logout_request() -> bool {
     SESSION_LOGOUT_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
+/// A request may arrive during a reactor turn before its next blocking wait.
+#[must_use]
+pub fn session_logout_requested() -> bool {
+    SESSION_LOGOUT_REQUESTED.load(Ordering::Acquire)
+}
+
 pub(super) fn supervisor_pid_matches(
     value: Option<&OsStr>,
     parent: Option<rustix::process::Pid>,
@@ -72,7 +78,7 @@ mod session_logout_tests {
 
     use super::{
         record_logout_marker, request_session_logout, session_logout_owner_matches,
-        take_session_logout_request,
+        session_logout_requested, take_session_logout_request,
     };
 
     #[test]
@@ -103,9 +109,13 @@ mod session_logout_tests {
     #[test]
     fn repeated_logout_requests_collapse_to_one_clean_exit_intent() {
         let _ = take_session_logout_request();
+        assert!(!session_logout_requested());
         request_session_logout();
         request_session_logout();
+        assert!(session_logout_requested());
+        assert!(session_logout_requested());
         assert!(take_session_logout_request());
+        assert!(!session_logout_requested());
         assert!(!take_session_logout_request());
     }
 

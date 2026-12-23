@@ -317,6 +317,9 @@ pub(super) fn register_control(
                 drop_control_link(&slot, error);
                 return FdAction::Remove;
             }
+            if flamewm_x11_desktop::session_logout_requested() {
+                server.flush_before_logout();
+            }
             if !server.is_connected() {
                 drop_control_link(&slot, "connection closed");
                 return FdAction::Remove;

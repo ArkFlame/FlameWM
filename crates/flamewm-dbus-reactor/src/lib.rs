@@ -226,6 +226,21 @@ impl BusPump {
             .map_err(|()| FlameError::unavailable("D-Bus connection read/write failed"))
     }
 
+    /// Drive queued replies to the socket before a service shuts down. The
+    /// deadline bounds the delay if the bus is stalled or disconnected.
+    pub fn flush_outgoing(&self, timeout: Duration) -> FlameResult<bool> {
+        let deadline = Instant::now() + timeout;
+        self.wait_ready(Duration::ZERO)?;
+        while self.watch().events.contains(FdEvents::WRITABLE) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            self.wait_ready(remaining)?;
+        }
+        Ok(true)
+    }
+
     /// Dispatch incoming method calls for one exported object path on this connection. Other
     /// messages remain available to the general handler, so one pump owns both client and server I/O.
     pub fn on_ready_with_object_path(
