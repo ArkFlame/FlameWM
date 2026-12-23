@@ -576,5 +576,5 @@ fn network_open_projects_unavailable_backend_without_refusal() {
     )
     .expect("unavailable network projects");
     crate::projection::project_network_status(&mut document, None)
-        .expect("network status projects");
+        .expect("empty network status projects");
 }

@@ -78,6 +78,13 @@ impl ConnectAttempts {
             .map(|attempt| attempt.access_point.as_str())
     }
 
+    pub(super) fn saved_profile(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .filter(|attempt| !attempt.created)
+            .and_then(|attempt| attempt.profile.as_deref())
+    }
+
     /// The add reply names the profile this attempt created.
     pub(super) fn on_profile_created(&mut self, id: u64, profile: String) -> AttemptEffect {
         let Some(attempt) = self.current.as_mut().filter(|attempt| attempt.id == id) else {
@@ -347,17 +354,47 @@ fn secret_agent_error(message: &Message, name: &str, text: &str) -> FlameResult<
     })
 }
 
-fn parse_get_secrets_args(items: &[MessageItem]) -> FlameResult<(String, Vec<String>)> {
+fn parse_get_secrets_args(items: &[MessageItem]) -> FlameResult<(String, String, Vec<String>)> {
     if items.len() != 5 || !matches!(items[0], MessageItem::Dict(_)) {
         return Err(FlameError::invalid(
             "NetworkManager SecretAgent GetSecrets arguments are invalid",
         ));
     }
-    let _ = item_object_path(&items[1], "NetworkManager SecretAgent connection path")?;
+    let profile = item_object_path(&items[1], "NetworkManager SecretAgent connection path")?;
     let setting_name = item_string(&items[2], "NetworkManager SecretAgent setting name")?;
     let hints = item_strings(&items[3], "NetworkManager SecretAgent hints")?;
     let _ = item_u32(&items[4], "NetworkManager SecretAgent flags")?;
-    Ok((setting_name, hints))
+    Ok((profile, setting_name, hints))
+}
+
+fn parse_cancel_secrets_args(items: &[MessageItem]) -> FlameResult<(String, String)> {
+    let [profile, setting] = items else {
+        return Err(FlameError::invalid(
+            "NetworkManager SecretAgent cancellation arguments",
+        ));
+    };
+    Ok((
+        item_object_path(profile, "NetworkManager SecretAgent connection path")?,
+        item_string(setting, "NetworkManager SecretAgent setting name")?,
+    ))
+}
+
+/// `NetworkManager` may omit hints when requesting all secrets for a setting.
+/// Only a known PSK/SAE profile can safely infer the `psk` key in that case.
+pub(super) fn matches_wifi_psk_request(
+    expected_profile: Option<&str>,
+    requested_profile: &str,
+    security: Option<NetworkSecurity>,
+    setting: &str,
+    hint: &str,
+) -> bool {
+    expected_profile == Some(requested_profile)
+        && matches!(
+            security,
+            Some(NetworkSecurity::WpaPsk | NetworkSecurity::Sae)
+        )
+        && setting == "802-11-wireless-security"
+        && (hint.is_empty() || hint == "psk")
 }
 
 pub(super) fn parse_secret_agent_call(message: &Message) -> FlameResult<SecretAgentCall> {
@@ -375,29 +412,35 @@ pub(super) fn parse_secret_agent_call(message: &Message) -> FlameResult<SecretAg
     }
     match message.member().map(|value| value.to_string()).as_deref() {
         Some(GET_SECRETS) => {
-            let Ok((setting_name, hints)) = parse_get_secrets_args(&message.get_items()) else {
+            let Ok((profile, setting_name, hints)) = parse_get_secrets_args(&message.get_items())
+            else {
                 return secret_agent_error(
                     message,
                     INVALID_ARGS,
                     "NetworkManager SecretAgent GetSecrets arguments are invalid",
                 );
             };
-            // An empty key means NetworkManager sent no hints; apply rejects that request.
+            // An empty key means NetworkManager sent no hints. The handler
+            // resolves it only for a matching supported Wi-Fi profile.
             Ok(SecretAgentCall::GetSecrets {
+                profile,
                 setting_name,
                 secret_key: hints.into_iter().next().unwrap_or_default(),
                 reply: (!message.get_no_reply()).then(|| message.method_return()),
             })
         }
         Some(CANCEL_GET_SECRETS) => {
-            if !message.get_items().is_empty() {
+            let Ok((profile, setting_name)) = parse_cancel_secrets_args(&message.get_items())
+            else {
                 return secret_agent_error(
                     message,
                     INVALID_ARGS,
                     "NetworkManager SecretAgent CancelGetSecrets arguments are invalid",
                 );
-            }
+            };
             Ok(SecretAgentCall::CancelGetSecrets {
+                profile,
+                setting_name,
                 reply: (!message.get_no_reply()).then(|| message.method_return()),
             })
         }
@@ -933,9 +976,20 @@ impl NetworkManagerProvider {
                     }
                     return Ok(());
                 }
-                PendingRequest::Action
-                | PendingRequest::ForgetProfile { .. }
-                | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
+                PendingRequest::ForgetProfile { .. } => {
+                    eprintln!("flamewm: NetworkManager could not forget the Wi-Fi profile");
+                    return Ok(());
+                }
+                PendingRequest::ForgetDeactivate { generation } => {
+                    eprintln!(
+                        "flamewm: NetworkManager could not disconnect the forgotten Wi-Fi profile"
+                    );
+                    if generation == self.controller.generation() {
+                        self.queue_devices(generation)?;
+                    }
+                    return Ok(());
+                }
+                PendingRequest::Action | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
                 PendingRequest::ReadAutoconnect { .. } => return Ok(()),
                 PendingRequest::SetWifiEnabled { target, generation } => {
                     // A failed older request must not clear the marker of a newer toggle in flight.
@@ -1022,7 +1076,7 @@ impl NetworkManagerProvider {
                 let found =
                     vpn::active_uuid_from_items(&items, "network manager active uuid reply")?;
                 if found == uuid {
-                    let message = vpn::deactivate_vpn_message(&path)?;
+                    let message = vpn::deactivate_connection_message(&path)?;
                     self.queue(message, PendingRequest::VpnAction)
                 } else {
                     self.probe_vpn_active(uuid, remaining)
@@ -1032,9 +1086,14 @@ impl NetworkManagerProvider {
             | PendingRequest::Action
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent { .. } => Ok(()),
-            PendingRequest::ForgetProfile { generation } => {
+            PendingRequest::ForgetProfile {
+                generation,
+                profile,
+                active,
+            } => self.finish_wifi_forget(generation, &profile, active),
+            PendingRequest::ForgetDeactivate { generation } => {
                 if generation == self.controller.generation() {
-                    self.queue_profiles(generation)?;
+                    self.queue_devices(generation)?;
                 }
                 Ok(())
             }
@@ -1451,10 +1510,34 @@ impl NetworkManagerProvider {
     pub(super) fn apply_secret_agent_call(&mut self, call: SecretAgentCall) -> FlameResult<()> {
         match call {
             SecretAgentCall::GetSecrets {
+                profile,
                 setting_name,
                 secret_key,
                 reply,
             } => {
+                // A secret is scoped to the exact saved profile and supported
+                // setting. NetworkManager can request other credentials while
+                // a Wi-Fi activation is in progress.
+                let access_point_path = self.saved_secret_access_point();
+                let expected_profile =
+                    self.attempts
+                        .saved_profile()
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            access_point_path
+                                .as_deref()
+                                .and_then(|ap| self.profile_for_access_point(ap).ok())
+                        });
+                let security = self.wireless_profiles.get(&profile).map(|p| p.security);
+                if !matches_wifi_psk_request(
+                    expected_profile.as_deref(),
+                    &profile,
+                    security,
+                    &setting_name,
+                    &secret_key,
+                ) {
+                    return self.send_user_canceled(reply);
+                }
                 // Preserve the retry reason when NetworkManager asks for the same
                 // credential again after a rejected attempt.
                 let previous_retry = self
@@ -1470,13 +1553,7 @@ impl NetworkManagerProvider {
                         "flamewm-integrations-linux: NetworkManager previous secret request cancel failed: {error}"
                     );
                 }
-                if secret_key.is_empty() {
-                    eprintln!(
-                        "flamewm-integrations-linux: NetworkManager secret request for {setting_name} had no secret hints; cancelled"
-                    );
-                    return self.send_user_canceled(reply);
-                }
-                let Some(access_point_path) = self.saved_secret_access_point() else {
+                let Some(access_point_path) = access_point_path else {
                     eprintln!(
                         "flamewm-integrations-linux: NetworkManager secret request for {setting_name} has no saved access point; cancelled"
                     );
@@ -1501,16 +1578,25 @@ impl NetworkManagerProvider {
                 };
                 self.secret_context = Some(SecretContext {
                     request_id: request.request_id,
+                    profile,
                     sent_at: Instant::now(),
                     setting_name,
-                    secret_key,
+                    secret_key: "psk".to_owned(),
                     reply,
                 });
                 Ok(())
             }
-            SecretAgentCall::CancelGetSecrets { reply } => {
-                self.clear_saved_prompt();
-                self.cancel_secret_context()?;
+            SecretAgentCall::CancelGetSecrets {
+                profile,
+                setting_name,
+                reply,
+            } => {
+                if self.secret_context.as_ref().is_some_and(|context| {
+                    context.profile == profile && context.setting_name == setting_name
+                }) {
+                    self.clear_saved_prompt();
+                    self.cancel_secret_context()?;
+                }
                 if let Some(reply) = reply {
                     self.pump.send(reply)?;
                 }

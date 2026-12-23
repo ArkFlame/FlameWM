@@ -3,22 +3,24 @@ use super::*;
 
 pub(super) enum SecretAgentCall {
     GetSecrets {
+        profile: String,
         setting_name: String,
         secret_key: String,
         reply: Option<Message>,
     },
     CancelGetSecrets {
+        profile: String,
+        setting_name: String,
         reply: Option<Message>,
     },
     /// A reply owed to `NetworkManager` that changes no secret state: an empty return for
     /// SaveSecrets/DeleteSecrets (the agent stores nothing), or `UnknownMethod` for other members.
-    SendReply {
-        reply: Option<Message>,
-    },
+    SendReply { reply: Option<Message> },
 }
 
 pub(super) struct SecretContext {
     pub(super) request_id: u64,
+    pub(super) profile: String,
     pub(super) sent_at: Instant,
     pub(super) setting_name: String,
     pub(super) secret_key: String,
@@ -201,10 +203,14 @@ impl NetworkManagerProvider {
                 generation,
             } => {
                 self.check_wifi_profile_action(generation, &profile_path)?;
-                self.check_wifi_profile_inactive(&profile_path)?;
+                let active = self.wifi_active_for_forget(&profile_path)?;
                 self.queue(
                     profile_call(&profile_path, DELETE)?,
-                    PendingRequest::ForgetProfile { generation },
+                    PendingRequest::ForgetProfile {
+                        generation,
+                        profile: profile_path,
+                        active,
+                    },
                 )
             }
             SystemAction::SetWifiProfileAutoconnect {
@@ -455,6 +461,17 @@ impl NetworkManagerProvider {
         device: String,
         access_point: String,
     ) -> FlameResult<()> {
+        // Record the selected profile before NetworkManager can request its
+        // secret. The active-device properties may still describe the prior
+        // connection when GetSecrets arrives.
+        if let Some(current) = self
+            .attempts
+            .current
+            .as_mut()
+            .filter(|a| a.id == attempt && !a.created)
+        {
+            current.profile = Some(profile.clone());
+        }
         let message = root_call(ACTIVATE_CONNECTION)?.append3(
             object_path(profile)?,
             object_path(device)?,
@@ -845,13 +862,19 @@ impl NetworkManagerProvider {
                 "NetworkManager access point was not found",
             )
         })?;
-        self.profile_for(&properties.ssid_bytes, properties.security)
+        self.profile_for_row(access_point, properties)
             .map(str::to_owned)
             .ok_or_else(|| {
-                FlameError::new(
-                    ErrorCode::NotFound,
-                    "saved NetworkManager connection profile was not found",
-                )
+                if self.profile_for(&properties.ssid_bytes, properties.security).is_some() {
+                    FlameError::unavailable(
+                        "saved Wi-Fi profile is ambiguous or its active identity is still being identified",
+                    )
+                } else {
+                    FlameError::new(
+                        ErrorCode::NotFound,
+                        "saved NetworkManager connection profile was not found",
+                    )
+                }
             })
     }
 }

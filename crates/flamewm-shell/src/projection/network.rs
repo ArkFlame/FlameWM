@@ -2,18 +2,6 @@ use std::borrow::Cow;
 
 use super::*;
 
-pub fn project_network_secret(
-    document: &mut impl UiDocumentAccess,
-    secret: &str,
-) -> Result<(), String> {
-    // The caller already passes the masked run of `*`; borrow it instead of allocating a second
-    // copy. Any other input is still masked to one `*` per character, so the secret never leaks.
-    if secret.bytes().all(|byte| byte == b'*') {
-        return document.text_ref("network-secret-value", secret);
-    }
-    document.text("network-secret-value", "*".repeat(secret.chars().count()))
-}
-
 /// The truthful connection sentence for the popup subtitle. The template carries no fixed prefix,
 /// so every state reads as a full phrase ("Connected to X", "Not connected", ...). Static phrases
 /// are borrowed so an unchanged subtitle costs no allocation.
@@ -416,25 +404,20 @@ fn project_wifi_forget(
     profile: Option<&str>,
     confirmation: Option<&(String, u64)>,
     generation: u64,
-    active: bool,
+    connected: bool,
 ) -> Result<(), String> {
     document.visible(id, profile.is_some())?;
     let confirming = profile.is_some_and(|path| {
         confirmation.is_some_and(|(selected, revision)| selected == path && *revision == generation)
     });
     document.text_ref(id, if confirming { "Confirm" } else { "Forget" })?;
-    document.attribute(id, "disabled", if active { "true" } else { "false" })?;
-    document.attribute(
-        id,
-        "title",
-        if active {
-            "Disconnect first"
-        } else if confirming {
-            "Confirm forgetting this network"
-        } else {
-            "Forget saved network"
-        },
-    )
+    let title = match (connected, confirming) {
+        (true, true) => "Confirm forgetting and disconnecting this network",
+        (true, false) => "Forget and disconnect this network",
+        (false, true) => "Confirm forgetting this network",
+        (false, false) => "Forget saved network",
+    };
+    document.attribute(id, "title", title)
 }
 
 /// Names for the Bluetooth row status: alias when present, address otherwise.
