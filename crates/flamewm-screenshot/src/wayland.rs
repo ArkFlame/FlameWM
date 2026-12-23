@@ -9,6 +9,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -272,6 +273,27 @@ impl Drop for Screencopy {
     }
 }
 
+/// True when `WAYLAND_DISPLAY` names a socket that is not there (`WAYLAND_SOCKET` is not a name).
+fn wayland_socket_missing_from_env() -> bool {
+    let Some(name) = std::env::var_os("WAYLAND_DISPLAY") else {
+        return false;
+    };
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    wayland_socket_missing(Path::new(&name), runtime_dir.as_deref().map(Path::new))
+}
+
+/// A relative socket name lives in the runtime directory; without one only an absolute name can
+/// exist.
+fn wayland_socket_missing(name: &Path, runtime_dir: Option<&Path>) -> bool {
+    let path = match runtime_dir {
+        // `join` keeps an absolute `name` as it is.
+        Some(dir) => dir.join(name),
+        None if name.is_absolute() => name.to_path_buf(),
+        None => return true,
+    };
+    !path.exists()
+}
+
 impl Screencopy {
     /// Connects once, binds the screencopy manager and every output once, and learns their layout.
     ///
@@ -283,7 +305,17 @@ impl Screencopy {
         {
             return Ok(None);
         }
-        let conn = Connection::connect_to_env().map_err(|e| format!("wayland connection: {e}"))?;
+        let conn = match Connection::connect_to_env() {
+            Ok(conn) => conn,
+            // An X11 session can inherit a WAYLAND_DISPLAY whose socket no compositor serves. Nothing
+            // is hidden behind a compositor that is not running, so the X11 path takes the capture.
+            // A socket that exists but refuses the connection stays an error.
+            Err(_) if wayland_socket_missing_from_env() => {
+                eprintln!("flamewm-screenshot: WAYLAND_DISPLAY has no socket; capturing on X11");
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("wayland connection: {e}")),
+        };
         let (globals, mut queue) =
             registry_queue_init::<Client>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
         let qh = queue.handle();
@@ -1211,6 +1243,20 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_wayland_display_has_no_socket_to_connect_to() {
+        let dir = std::env::temp_dir().join(format!("flamewm-shot-wl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("runtime dir");
+        let runtime = Some(dir.as_path());
+        assert!(wayland_socket_missing(Path::new("wayland-0"), runtime));
+        std::fs::write(dir.join("wayland-0"), b"").expect("socket stand-in");
+        assert!(!wayland_socket_missing(Path::new("wayland-0"), runtime));
+        assert!(!wayland_socket_missing(&dir.join("wayland-0"), None));
+        assert!(wayland_socket_missing(Path::new("wayland-0"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn frame_layout_is_bounded_before_allocating_shared_memory() {

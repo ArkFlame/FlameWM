@@ -245,35 +245,59 @@ fn try_keyboard_grab<C: Connection>(conn: &C, win: u32) -> Result<bool> {
         == GrabStatus::SUCCESS)
 }
 
-/// A Print shortcut can launch us before the triggering key is released, leaving the keyboard
-/// grabbed by the previous owner. Wake on X traffic (a key release is the useful signal), retry
-/// on a slow tick, and stop at the deadline. Every event drained here is replayed to the modal
+fn try_pointer_grab<C: Connection>(conn: &C, win: u32) -> Result<bool> {
+    Ok(conn
+        .grab_pointer(
+            false,
+            win,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            win,
+            x11rb::NONE,
+            CURRENT_TIME,
+        )
+        .map_err(err)?
+        .reply()
+        .map_err(err)?
+        .status
+        == GrabStatus::SUCCESS)
+}
+
+/// A grab can lose a race with the client that launched us: a menu still holds the pointer, or a
+/// Print key is still down under the previous owner. Retry `try_grab` on a slow tick, wake early on
+/// `released` X traffic, and stop at the deadline. Every event drained here is replayed to the modal
 /// loop so Escape, right-click, and the overlay's expose-driven state are never lost.
-fn wait_for_keyboard_grab<C: Connection + EventFd>(conn: &C, win: u32) -> Result<VecDeque<Event>> {
-    if try_keyboard_grab(conn, win)? {
+fn wait_for_grab<C: Connection + EventFd>(
+    conn: &C,
+    what: &str,
+    try_grab: impl Fn(&C) -> Result<bool>,
+    released: fn(&Event) -> bool,
+) -> Result<VecDeque<Event>> {
+    if try_grab(conn)? {
         return Ok(VecDeque::new());
     }
     let deadline = Instant::now() + GRAB_WAIT;
     let mut tick = Instant::now() + GRAB_TICK;
     let mut pending = VecDeque::new();
     loop {
-        let mut released = false;
+        let mut wake = false;
         while let Some(event) = conn.poll_for_event().map_err(err)? {
-            released |= key_release(&event);
+            wake |= released(&event);
             pending.push_back(event);
         }
-        if released && try_keyboard_grab(conn, win)? {
+        if wake && try_grab(conn)? {
             return Ok(pending);
         }
         let now = Instant::now();
         if now >= tick {
-            if try_keyboard_grab(conn, win)? {
+            if try_grab(conn)? {
                 return Ok(pending);
             }
             tick = now + GRAB_TICK;
         }
         let Some(budget) = grab_wait_budget(deadline, tick, Instant::now()) else {
-            return Err("cannot select region: X11 keyboard grab unavailable".into());
+            return Err(format!("cannot select region: {what} grab unavailable"));
         };
         let timeout = Timespec::try_from(budget).map_err(err)?;
         match conn.wait_readable(timeout) {
@@ -396,27 +420,20 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
             screen,
             pending: VecDeque::new(),
         };
-        let pointer = conn
-            .grab_pointer(
-                false,
-                win,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                win,
-                x11rb::NONE,
-                CURRENT_TIME,
-            )
-            .map_err(err)?
-            .reply()
-            .map_err(err)?;
-        if pointer.status != GrabStatus::SUCCESS {
-            return Err(format!(
-                "cannot select region: pointer grab {:?}",
-                pointer.status
-            ));
-        }
-        let pending = wait_for_keyboard_grab(conn, win)?;
+        // Pointer first, then keyboard: each wait replays what it drained, in arrival order.
+        // Only the pointer wait has no X signal from other clients, so it relies on its retry tick.
+        let mut pending = wait_for_grab(
+            conn,
+            "X11 pointer",
+            |c| try_pointer_grab(c, win),
+            |_: &Event| false,
+        )?;
+        pending.extend(wait_for_grab(
+            conn,
+            "X11 keyboard",
+            |c| try_keyboard_grab(c, win),
+            key_release,
+        )?);
         overlay.pending = pending;
         Ok(overlay)
     }
