@@ -270,12 +270,13 @@ impl NotificationHost {
                 },
             )
             .map_err(|error| format!("create notification surface: {error:?}"))?;
-        runtime
-            .apply_output_scale(
-                surface,
-                flamewm_shell::runtime::panel_ui_scale(placement.scale_percent),
-            )
-            .map_err(|error| format!("scale notification surface: {error:?}"))?;
+        if let Err(error) = runtime.apply_output_scale(
+            surface,
+            flamewm_shell::runtime::panel_ui_scale(placement.scale_percent),
+        ) {
+            let _ = runtime.destroy(surface);
+            return Err(format!("scale notification surface: {error:?}"));
+        }
         // Spawn the named-icon loader here so its wake fd can be registered with the reactor
         // alongside the other fd sources. It stays idle until a toast asks for an icon.
         let icons = IconLoader::spawn(icon_root.clone(), String::new());
@@ -696,12 +697,13 @@ impl NotificationHost {
                 },
             )
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
-        runtime
-            .apply_output_scale(
-                center,
-                flamewm_shell::runtime::panel_ui_scale(self.placement.scale_percent),
-            )
-            .map_err(|error| format!("scale notification center: {error:?}"))?;
+        if let Err(error) = runtime.apply_output_scale(
+            center,
+            flamewm_shell::runtime::panel_ui_scale(self.placement.scale_percent),
+        ) {
+            let _ = runtime.destroy(center);
+            return Err(format!("scale notification center: {error:?}"));
+        }
         let defaults;
         let settings = if let Some(settings) = &self.settings_projected {
             settings
