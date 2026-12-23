@@ -51,6 +51,7 @@ pub enum PropertiesPage {
 }
 
 impl PropertiesPage {
+    #[must_use]
     pub fn cycle(self, reverse: bool) -> Self {
         match (self, reverse) {
             (Self::General, false) | (Self::Details, true) => Self::Permissions,
