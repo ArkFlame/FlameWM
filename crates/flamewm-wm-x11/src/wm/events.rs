@@ -1832,7 +1832,7 @@ mod net_wm_state_tests {
 
     #[test]
     fn none_atom_zero_is_ignored() {
-        assert_eq!(plan_net_wm_state([0, 0], &KNOWN), vec![]);
+        assert!(plan_net_wm_state([0, 0], &KNOWN).is_empty());
         assert_eq!(
             plan_net_wm_state([0, 104], &KNOWN),
             vec![StateStep::Fullscreen]
