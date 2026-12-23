@@ -96,6 +96,23 @@ impl StartCategory {
 /// including the `settings | system -> System` row and the `Utilities` default.
 #[must_use]
 pub fn presentation_key(raw_category: &str) -> Option<StartBucket> {
+    known_presentation_key(raw_category).or_else(|| {
+        // Some installed service launchers provide only a vendor category.
+        // Match complete tokens to avoid guessing from unrelated names.
+        let raw = raw_category.trim();
+        [
+            ("KDE-Services", StartBucket::System),
+            ("Android-Tools", StartBucket::System),
+            ("Dropbox-Tools", StartBucket::Internet),
+            ("SSH-Tools", StartBucket::Internet),
+        ]
+        .iter()
+        .find(|(key, _)| raw.eq_ignore_ascii_case(key))
+        .map(|(_, bucket)| *bucket)
+    })
+}
+
+fn known_presentation_key(raw_category: &str) -> Option<StartBucket> {
     let raw = raw_category.trim();
     // Whole-token match first: multiword keys such as `AudioVideo` are one value.
     key_for_token(raw).or_else(|| {
@@ -222,7 +239,15 @@ pub fn bucket_for_application(application: &DesktopApplication) -> StartBucket {
     application
         .categories
         .iter()
-        .find_map(|value| presentation_key(value))
+        .find_map(|value| known_presentation_key(value))
+        // Vendor-only categories are a fallback when no standard or recognized
+        // category was supplied by the desktop entry.
+        .or_else(|| {
+            application
+                .categories
+                .iter()
+                .find_map(|value| presentation_key(value))
+        })
         .unwrap_or(StartBucket::Utilities)
 }
 
@@ -1056,18 +1081,27 @@ mod tests {
             presentation_key("X-KDE-Utilities-File"),
             Some(StartBucket::Utilities)
         );
-        // A vendor token with no known word keeps the documented Utilities default.
-        for raw in [
-            "KDE-Services",
-            "Dropbox-Tools",
-            "Android-Tools",
-            "SSH-Tools",
+        for (raw, bucket) in [
+            ("KDE-Services", StartBucket::System),
+            ("Dropbox-Tools", StartBucket::Internet),
+            ("Android-Tools", StartBucket::System),
+            ("SSH-Tools", StartBucket::Internet),
         ] {
-            assert_eq!(presentation_key(raw), None, "{raw}");
+            assert_eq!(presentation_key(raw), Some(bucket), "{raw}");
         }
+        assert_eq!(presentation_key("Unknown-Tools"), None);
         let mut app = application("Service");
         app.categories = vec!["Multimedia-Tools".to_owned()];
         assert_eq!(bucket_for_application(&app), StartBucket::Multimedia);
+    }
+
+    #[test]
+    fn standard_category_takes_precedence_over_vendor_fallback() {
+        let mut app = application("Service");
+        app.categories = vec!["KDE-Services".to_owned(), "Development".to_owned()];
+        assert_eq!(bucket_for_application(&app), StartBucket::Development);
+        app.categories = vec!["KDE-Services".to_owned()];
+        assert_eq!(bucket_for_application(&app), StartBucket::System);
     }
 
     fn named(id: &str, name: &str, categories: &[&str]) -> DesktopApplication {
