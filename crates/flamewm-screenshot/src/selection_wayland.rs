@@ -79,7 +79,7 @@ struct Buffer {
 struct Picker {
     outputs: Vec<Output>,
     pointer_output: Option<usize>,
-    pointer: (i32, i32),
+    pointer_position: (i32, i32),
     selection: SelectionState,
     done: Option<Option<Rect>>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -380,8 +380,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
                     .iter()
                     .position(|o| o.surface.as_ref().is_some_and(|s| s.id() == surface.id()));
                 if let Some(index) = state.pointer_output {
-                    state.pointer = state.outputs[index].point(surface_x, surface_y);
-                    state.input(SelectionEvent::Motion(state.pointer));
+                    state.pointer_position = state.outputs[index].point(surface_x, surface_y);
+                    state.input(SelectionEvent::Motion(state.pointer_position));
                 }
             }
             wl_pointer::Event::Leave { .. } => state.pointer_output = None,
@@ -391,8 +391,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
                 ..
             } => {
                 if let Some(index) = state.pointer_output {
-                    state.pointer = state.outputs[index].point(surface_x, surface_y);
-                    state.input(SelectionEvent::Motion(state.pointer));
+                    state.pointer_position = state.outputs[index].point(surface_x, surface_y);
+                    state.input(SelectionEvent::Motion(state.pointer_position));
                 }
             }
             wl_pointer::Event::Button {
@@ -400,13 +400,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } if state.pointer_output.is_some() => {
-                state.input(SelectionEvent::Press(state.pointer))
+                state.input(SelectionEvent::Press(state.pointer_position))
             }
             wl_pointer::Event::Button {
                 button: 0x110,
                 state: WEnum::Value(wl_pointer::ButtonState::Released),
                 ..
-            } => state.input(SelectionEvent::Release(state.pointer)),
+            } => state.input(SelectionEvent::Release(state.pointer_position)),
             wl_pointer::Event::Button {
                 button: 0x111,
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
