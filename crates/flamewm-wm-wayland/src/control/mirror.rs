@@ -509,6 +509,7 @@ impl Service {
         if state
             .desktop_marquee
             .set_accent(flamewm_api::settings::accent_rgb(&snapshot))
+            && state.desktop_marquee.is_visible()
         {
             state.request_redraw();
         }
