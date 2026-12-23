@@ -231,7 +231,7 @@ impl BusPump {
     pub fn flush_outgoing(&self, timeout: Duration) -> FlameResult<bool> {
         let deadline = Instant::now() + timeout;
         self.wait_ready(Duration::ZERO)?;
-        while self.watch().events.contains(FdEvents::WRITABLE) {
+        while self.channel.has_messages_to_send() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(false);

@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbus::strings::ErrorName;
 use flamewm_api::ports::FdEvents;
@@ -192,6 +192,101 @@ fn echo_call(text: &str) -> Message {
     Message::new_method_call(ECHO_NAME, ECHO_PATH, ECHO_NAME, "Echo")
         .expect("valid call")
         .append1(text)
+}
+
+#[test]
+fn queued_reply_reaches_client_before_server_disconnects() {
+    let daemon = Daemon::start();
+    let (server, client) = echo_pair(&daemon);
+    let serial = client.send(echo_call("logout")).expect("queue call");
+    client
+        .flush_outgoing(Duration::from_secs(1))
+        .expect("flush call");
+
+    let mut handled = false;
+    for _ in 0..ROUNDS {
+        if poll_pumps(&[&server])[0] {
+            server
+                .on_ready(|message| {
+                    if member_is(message, "Echo") {
+                        handled = true;
+                    }
+                    echo(message)
+                })
+                .expect("dispatch call");
+        }
+        if handled {
+            break;
+        }
+    }
+    assert!(handled, "server received the call");
+    assert!(
+        server.watch().events.contains(FdEvents::WRITABLE),
+        "libdbus enables write interest for the queued reply"
+    );
+    assert!(
+        server
+            .flush_outgoing(Duration::from_secs(1))
+            .expect("flush reply")
+    );
+    drop(server);
+
+    let mut reply = None;
+    for _ in 0..ROUNDS {
+        if poll_pumps(&[&client])[0] {
+            client
+                .on_ready(|message| {
+                    if message.get_reply_serial() == Some(serial) {
+                        reply = Some(message.read1::<String>().expect("reply payload"));
+                    }
+                    MessageDisposition::Handled
+                })
+                .expect("dispatch reply");
+        }
+        if reply.is_some() {
+            break;
+        }
+    }
+    assert_eq!(reply.as_deref(), Some("logout"));
+}
+
+#[test]
+fn outgoing_flush_is_bounded_when_private_bus_is_stalled() {
+    let daemon = Daemon::start();
+    let pump = BusPump::connect_address(&daemon.address).expect("client connects");
+    let pid = daemon.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .expect("stop private daemon")
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("daemon status");
+        if status
+            .lines()
+            .any(|line| line.starts_with("State:") && line.contains("T (stopped)"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        std::thread::yield_now();
+    }
+    // Larger than the Unix socket buffer, so the stopped daemon cannot accept it all.
+    let call = Message::new_method_call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "NoSuchMethod")
+        .expect("valid call")
+        .append1(vec![0_u8; 8 * 1024 * 1024]);
+    pump.send(call).expect("queue large call");
+    let started = Instant::now();
+    assert!(
+        !pump
+            .flush_outgoing(Duration::from_millis(40))
+            .expect("bus remains connected")
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "flush exceeded its bound");
+    // Daemon::drop kills and reaps this private process, including while stopped.
 }
 
 fn request_name(pump: &BusPump, name: &str, flags: u32) -> u32 {
