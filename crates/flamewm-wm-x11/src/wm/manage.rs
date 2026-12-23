@@ -256,7 +256,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Root children from bottom to top. A caller shares one cache across its docks, so the
     /// tree is queried at most once per restack.
-    fn root_stack<'a>(
+    pub(super) fn root_stack<'a>(
         &self,
         cache: &'a std::cell::OnceCell<Option<Vec<Window>>>,
     ) -> Option<&'a [Window]> {
