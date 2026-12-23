@@ -11,6 +11,7 @@ use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bidi;
 use crate::hash::FastMap;
@@ -1355,10 +1356,26 @@ pub fn selection_span(text: &str, size: f32, start: usize, end: usize) -> Option
 
 /// Char index whose caret boundary is nearest to `x` (run-relative px), clamped to the run.
 ///
-/// Inverse of [`caret_positions`]: `char_index_at(t, s, caret_positions(t, s)[k])` is `k`.
+/// Only grapheme boundaries are returned. Multiple character boundaries inside a grapheme
+/// can share a position with its end.
 #[must_use]
 pub fn char_index_at(text: &str, size: f32, x: f32) -> Option<usize> {
     TextStyle::new(size, 1.0, None)?.char_index_at(text, x)
+}
+
+fn nearest_grapheme_caret(text: &str, carets: &[f32], x: f32) -> usize {
+    let mut best = 0;
+    let mut best_distance = (carets[0] - x).abs();
+    let mut boundary = 0;
+    for grapheme in text.graphemes(true) {
+        boundary += grapheme.chars().count();
+        let distance = (carets[boundary] - x).abs();
+        if distance < best_distance {
+            best = boundary;
+            best_distance = distance;
+        }
+    }
+    best
 }
 
 impl TextStyle {
@@ -1398,16 +1415,7 @@ impl TextStyle {
     #[must_use]
     pub fn char_index_at(&self, text: &str, x: f32) -> Option<usize> {
         let carets = self.shared_carets(text)?;
-        let mut best = 0;
-        let mut best_distance = f32::INFINITY;
-        for (index, &pen) in carets.iter().enumerate() {
-            let distance = (pen - x).abs();
-            if distance < best_distance {
-                best = index;
-                best_distance = distance;
-            }
-        }
-        Some(best)
+        Some(nearest_grapheme_caret(text, &carets, x))
     }
 }
 
@@ -1538,6 +1546,24 @@ fn compose_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_testing_never_returns_a_boundary_inside_a_grapheme() {
+        // The cluster's internal caret shares its end position.
+        assert_eq!(
+            nearest_grapheme_caret("e\u{301}x", &[0.0, 4.0, 4.0, 8.0], 4.0),
+            2
+        );
+        assert_eq!(
+            nearest_grapheme_caret("ש\u{5b8}ב", &[8.0, 4.0, 4.0, 0.0], 4.0),
+            2
+        );
+        assert_eq!(nearest_grapheme_caret("", &[0.0], 10.0), 0);
+        assert_eq!(
+            nearest_grapheme_caret("abc", &[0.0, 4.0, 8.0, 12.0], 7.0),
+            2
+        );
+    }
 
     #[test]
     fn mask_limits_admit_ui_sizes_and_refuse_oversized_masks() {
