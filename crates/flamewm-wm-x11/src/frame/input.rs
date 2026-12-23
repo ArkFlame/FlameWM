@@ -10,16 +10,58 @@
 
 use std::collections::HashMap;
 
+use super::coords::{RootPoint, RootRect};
+use super::layout::{
+    controls_width_for_titlebar, layout_frame_children, resize_thickness_for_titlebar,
+};
 use super::model::{FrameControl, FrameRegion};
-use super::resources::FrameEventTarget;
+use super::resources::{CONTROL_ORDER, FrameEventTarget, RESIZE_ORDER};
+
+/// Region under a root point against a frame's current outer rect and effective chrome.
+///
+/// Mirrors the native input-child layout, including the resize children stacked above the
+/// controls, so a click resolves to the same target regardless of which child X reports.
+/// `titlebar_h` is the effective titlebar band (0 for client-side decorations, hidden
+/// titlebars and fullscreen).
+#[must_use]
+pub fn frame_region_at(outer: RootRect, titlebar_h: i32, point: RootPoint) -> FrameRegion {
+    let w = outer.w.max(0);
+    let h = outer.h.max(0);
+    let x = point.x.saturating_sub(outer.x);
+    let y = point.y.saturating_sub(outer.y);
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return FrameRegion::Client;
+    }
+    let layout = layout_frame_children(
+        w,
+        h,
+        titlebar_h,
+        controls_width_for_titlebar(titlebar_h),
+        resize_thickness_for_titlebar(titlebar_h),
+    );
+    let hits = |rect: crate::frame::coords::FrameRect| {
+        x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
+    };
+    for (rect, edges) in layout.resize_rects().into_iter().zip(RESIZE_ORDER) {
+        if hits(rect) {
+            return FrameRegion::Resize(edges);
+        }
+    }
+    if hits(layout.title_drag) {
+        return FrameRegion::TitleDrag;
+    }
+    for (rect, control) in layout.controls.into_iter().zip(CONTROL_ORDER) {
+        if hits(rect) {
+            return FrameRegion::Control(control);
+        }
+    }
+    FrameRegion::Client
+}
 
 /// Title-button hit target from skin `control_button_geometries`.
 /// Hit rects derive from skin geometry; glyph pixels never affect them.
 #[must_use]
 pub fn frame_control_at(frame_width: u32, titlebar_height: u16, x: i16) -> Option<FrameControl> {
-    use super::layout::{
-        controls_width_for_titlebar, layout_frame_children, resize_thickness_for_titlebar,
-    };
     let width = i32::try_from(frame_width).unwrap_or(i32::MAX);
     let titlebar_h = i32::from(titlebar_height);
     let rects = layout_frame_children(
@@ -182,6 +224,49 @@ mod tests {
             target_for_xid(&registry, client, 9999).region,
             FrameRegion::Client
         );
+    }
+
+    #[test]
+    fn root_point_hits_controls_and_titlebar_against_current_geometry() {
+        let outer = RootRect::new(100, 100, W, H);
+        let at = |x: i32, y: i32| RootPoint::new(100 + x, 100 + y);
+        for (control, x) in [
+            (FrameControl::Minimize, 300),
+            (FrameControl::MaximizeRestore, 340),
+            (FrameControl::Close, 380),
+        ] {
+            assert_eq!(
+                frame_region_at(outer, 31, at(x, 20)),
+                FrameRegion::Control(control)
+            );
+        }
+        assert_eq!(frame_region_at(outer, 31, at(100, 20)), FrameRegion::TitleDrag);
+        // The corner grip stacks above the control column and owns its square.
+        assert_eq!(
+            frame_region_at(outer, 31, at(392, 8)),
+            FrameRegion::Resize(ResizeEdges::top_right())
+        );
+        assert_eq!(frame_region_at(outer, 31, at(200, 100)), FrameRegion::Client);
+        // Outside the frame cancels.
+        assert_eq!(
+            frame_region_at(outer, 31, RootPoint::new(99, 99)),
+            FrameRegion::Client
+        );
+        // A hidden titlebar (client-side decoration or fullscreen) has no control band.
+        assert_eq!(frame_region_at(outer, 0, at(380, 20)), FrameRegion::Client);
+    }
+
+    #[test]
+    fn control_release_fires_only_on_the_same_geometric_control() {
+        use crate::frame::session::ControlPressSession;
+        let outer = RootRect::new(100, 100, W, H);
+        let press = ControlPressSession::new(7, FrameControl::Close, 100);
+        let close = frame_region_at(outer, 31, RootPoint::new(100 + 380, 100 + 20));
+        let minimize = frame_region_at(outer, 31, RootPoint::new(100 + 300, 100 + 20));
+        let outside = frame_region_at(outer, 31, RootPoint::new(0, 0));
+        assert_eq!(press.fires_on(close), Some(FrameControl::Close));
+        assert_eq!(press.fires_on(minimize), None);
+        assert_eq!(press.fires_on(outside), None);
     }
 
     #[test]

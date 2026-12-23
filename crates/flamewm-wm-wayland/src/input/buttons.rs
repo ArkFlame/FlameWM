@@ -25,6 +25,23 @@ pub(super) const DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
 /// above the drag threshold keeps real titlebar drags working.
 pub(super) const DOUBLE_CLICK_SLOP_PX: f64 = 8.0;
 
+/// Action a titlebar press fires on release: only when the pressed control is still under the
+/// pointer. Releasing elsewhere cancels it.
+#[must_use]
+pub(super) fn titlebar_release_action(
+    pressed: Option<Hit>,
+    released_on: Option<Hit>,
+) -> Option<(WindowId, Button)> {
+    match (pressed, released_on) {
+        (Some(Hit::Button(id, button)), Some(Hit::Button(on_id, on_button)))
+            if id == on_id && button == on_button =>
+        {
+            Some((id, button))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a release stays inside the double-click movement slop from its press point (or the
 /// previous click), so it counts as a click rather than a drag.
 pub(super) fn within_double_click_slop(previous: (f64, f64), pointer: (f64, f64)) -> bool {
@@ -120,6 +137,19 @@ impl State {
         // A client-initiated grab forwarded the press, so its release is delivered below.
         let ends_grab = !pressed && self.grab.is_some_and(|grab| !grab.client_owned());
         let mut consumed = ends_grab;
+        // Titlebar buttons act on release of the primary button that pressed them, and only
+        // over the same control; a release elsewhere cancels. Other buttons leave it held.
+        let released_button = if !pressed && button == BTN_LEFT {
+            self.pressed_hit.take()
+        } else {
+            None
+        };
+        if matches!(released_button, Some(Hit::Button(..))) {
+            consumed = true;
+        }
+        if let Some((id, action)) = titlebar_release_action(released_button, managed_hit) {
+            self.run_titlebar_button(id, action);
+        }
 
         if !pressed {
             // A Super grab of a fullscreen window that never passed the drag threshold moves nothing:
@@ -273,15 +303,11 @@ impl State {
             }
         }
 
-        if !pressed {
-            self.pressed_hit = None;
-        }
         if pressed && !consumed && button == BTN_LEFT {
             match managed_hit {
                 Some(Hit::Button(id, action)) => {
                     self.pressed_hit = Some(Hit::Button(id, action));
                     self.set_focus(Some(id));
-                    self.run_titlebar_button(id, action);
                     consumed = true;
                 }
                 Some(Hit::Titlebar(id)) => {
