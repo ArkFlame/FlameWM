@@ -28,9 +28,24 @@ pub const ACTION_WINDOW_TRUE_FULLSCREEN: &str = "WindowTrueFullscreen";
 pub fn screenshot_args(action: &str) -> Option<&'static [&'static str]> {
     match action {
         ACTION_SCREENSHOT_FULL => Some(&["--full", "--copy"]),
-        ACTION_SCREENSHOT_REGION => Some(&["--region", "--annotate", "--copy"]),
+        ACTION_SCREENSHOT_REGION => Some(&["--region", "--copy"]),
         ACTION_SCREENSHOT_WINDOW => Some(&["--active", "--copy"]),
         _ => None,
+    }
+}
+
+/// Move the former pair of saved screenshot defaults to the new defaults.
+/// Any partial or customized pair remains exactly as the user configured it.
+pub fn migrate_legacy_screenshot_hotkeys(persisted: &mut BTreeMap<String, String>) {
+    let legacy_pair = persisted
+        .get(ACTION_SCREENSHOT_FULL)
+        .is_some_and(|key| normalized_eq(key, "Print"))
+        && persisted
+            .get(ACTION_SCREENSHOT_REGION)
+            .is_some_and(|key| normalized_eq(key, "Shift+Print"));
+    if legacy_pair {
+        persisted.insert(ACTION_SCREENSHOT_FULL.to_owned(), "Shift+Print".to_owned());
+        persisted.insert(ACTION_SCREENSHOT_REGION.to_owned(), "Print".to_owned());
     }
 }
 
@@ -384,11 +399,11 @@ impl Default for ShortcutRegistry {
             ),
             (
                 ACTION_SCREENSHOT_FULL.to_owned(),
-                KeyBinding::assigned("Print"),
+                KeyBinding::assigned("Shift+Print"),
             ),
             (
                 ACTION_SCREENSHOT_REGION.to_owned(),
-                KeyBinding::assigned("Shift+Print"),
+                KeyBinding::assigned("Print"),
             ),
             (
                 ACTION_SCREENSHOT_WINDOW.to_owned(),
@@ -860,6 +875,60 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_migration_changes_only_the_complete_legacy_pair() {
+        let mut legacy = BTreeMap::from([
+            (ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned()),
+            (
+                ACTION_SCREENSHOT_REGION.to_owned(),
+                "Shift+Print".to_owned(),
+            ),
+            (ACTION_WINDOW_CLOSE.to_owned(), "Super+Q".to_owned()),
+        ]);
+        migrate_legacy_screenshot_hotkeys(&mut legacy);
+        assert_eq!(legacy[ACTION_SCREENSHOT_FULL], "Shift+Print");
+        assert_eq!(legacy[ACTION_SCREENSHOT_REGION], "Print");
+        assert_eq!(legacy[ACTION_WINDOW_CLOSE], "Super+Q");
+        let migrated = legacy.clone();
+        migrate_legacy_screenshot_hotkeys(&mut legacy);
+        assert_eq!(legacy, migrated);
+
+        let mut spaced = BTreeMap::from([
+            (ACTION_SCREENSHOT_FULL.to_owned(), " print ".to_owned()),
+            (
+                ACTION_SCREENSHOT_REGION.to_owned(),
+                "Shift + Print".to_owned(),
+            ),
+        ]);
+        migrate_legacy_screenshot_hotkeys(&mut spaced);
+        assert_eq!(spaced[ACTION_SCREENSHOT_FULL], "Shift+Print");
+        assert_eq!(spaced[ACTION_SCREENSHOT_REGION], "Print");
+
+        for region in [None, Some("Super+Print")] {
+            let mut custom =
+                BTreeMap::from([(ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned())]);
+            if let Some(region) = region {
+                custom.insert(ACTION_SCREENSHOT_REGION.to_owned(), region.to_owned());
+            }
+            let original = custom.clone();
+            migrate_legacy_screenshot_hotkeys(&mut custom);
+            assert_eq!(custom, original);
+        }
+
+        for full in ["Ctrl+Print", "Shift+Print"] {
+            let mut custom = BTreeMap::from([
+                (ACTION_SCREENSHOT_FULL.to_owned(), full.to_owned()),
+                (
+                    ACTION_SCREENSHOT_REGION.to_owned(),
+                    "Shift+Print".to_owned(),
+                ),
+            ]);
+            let original = custom.clone();
+            migrate_legacy_screenshot_hotkeys(&mut custom);
+            assert_eq!(custom, original);
+        }
+    }
+
+    #[test]
     fn screenshot_actions_map_to_the_screenshot_binary_arguments() {
         assert_eq!(
             screenshot_args(ACTION_SCREENSHOT_FULL),
@@ -867,7 +936,7 @@ mod tests {
         );
         assert_eq!(
             screenshot_args(ACTION_SCREENSHOT_REGION),
-            Some(&["--region", "--annotate", "--copy"][..])
+            Some(&["--region", "--copy"][..])
         );
         assert_eq!(
             screenshot_args(ACTION_SCREENSHOT_WINDOW),
@@ -880,8 +949,8 @@ mod tests {
     fn screenshot_shortcuts_are_three_independent_configurable_actions() {
         let mut registry = ShortcutRegistry::default();
         for (action, binding) in [
-            (ACTION_SCREENSHOT_FULL, "Print"),
-            (ACTION_SCREENSHOT_REGION, "Shift+Print"),
+            (ACTION_SCREENSHOT_FULL, "Shift+Print"),
+            (ACTION_SCREENSHOT_REGION, "Print"),
             (ACTION_SCREENSHOT_WINDOW, "Ctrl+Print"),
         ] {
             assert_eq!(
@@ -891,8 +960,8 @@ mod tests {
             assert!(ACTIONS.contains(&action));
         }
         assert_eq!(
-            registry.conflict_for(ACTION_SCREENSHOT_REGION, "Print"),
-            Some(ACTION_SCREENSHOT_FULL.to_owned())
+            registry.conflict_for(ACTION_SCREENSHOT_FULL, "Print"),
+            Some(ACTION_SCREENSHOT_REGION.to_owned())
         );
         registry.clear(ACTION_SCREENSHOT_REGION).unwrap();
         assert_eq!(
@@ -902,7 +971,7 @@ mod tests {
         registry.reset_one(ACTION_SCREENSHOT_REGION).unwrap();
         assert_eq!(
             registry.binding(ACTION_SCREENSHOT_REGION),
-            Some(&KeyBinding::assigned("Shift+Print"))
+            Some(&KeyBinding::assigned("Print"))
         );
     }
 

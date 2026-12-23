@@ -17,6 +17,7 @@ pub fn effective_registry(
 ) -> FlameResult<ShortcutRegistry> {
     let mut persisted = persisted.clone();
     crate::shortcuts::migrate_legacy_focus_hotkeys(&mut persisted);
+    crate::shortcuts::migrate_legacy_screenshot_hotkeys(&mut persisted);
     let mut desired = ShortcutRegistry::default().bindings().clone();
     for (action, binding) in &persisted {
         desired.insert(action.clone(), KeyBinding::assigned(binding.clone()));

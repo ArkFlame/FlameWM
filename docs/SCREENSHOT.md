@@ -36,8 +36,8 @@ locked pure-Rust PNG encoder (`png 0.18.1`).
 
 | Shortcut | Command |
 | --- | --- |
-| `Print` | `flamewm-screenshot --full --copy` |
-| `Shift+Print` | `flamewm-screenshot --region --annotate --copy` |
+| `Print` | `flamewm-screenshot --region --copy` |
+| `Shift+Print` | `flamewm-screenshot --full --copy` |
 | `Ctrl+Print` | `flamewm-screenshot --active --copy` |
 
 The annotation editor uses `P` freehand, `L` line, `R` rectangle,
