@@ -11,7 +11,7 @@ use super::panel::PanelGeometryKey;
 use super::*;
 use crate::projection::{TrayState, TASK_LINE_IDLE};
 
-/// Icon lookup name for one task slot. Wayland app IDs and XWayland classes
+/// Icon lookup name for one task slot. Wayland app IDs and `XWayland` classes
 /// may differ from desktop IDs in case or the `.desktop` suffix.
 fn task_icon_name(
     resolved: &mut Vec<ResolvedTaskIcon>,
