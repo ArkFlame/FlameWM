@@ -16,8 +16,8 @@ pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
 }
 
 /// The secret-storage policy for FlameWM-owned browser launches.
-/// Brave gets the existing `KWallet` generation; Helium is left untouched unless
-/// its original backend is explicitly opted in. Explicit user flags always win.
+/// Brave requires an explicit choice for existing profiles. Helium is left
+/// untouched unless opted in. Explicit user flags always win.
 pub(super) fn browser_secret_version(
     program: &str,
     args: &[String],
@@ -59,8 +59,8 @@ pub(super) fn browser_secret_version(
     if selected.is_some() {
         return Ok(selected);
     }
-    // Let Chromium select its saved backend and perform KDE's normal D-Bus
-    // activation and unlock prompt. A running daemon is not required yet.
+    // The guard checks whether the profile is new. Chromium handles service
+    // activation and any unlock prompt after launch.
     Ok(Some("auto"))
 }
 

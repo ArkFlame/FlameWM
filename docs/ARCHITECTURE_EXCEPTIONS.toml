@@ -178,7 +178,7 @@ remove_by = "0.3.0"
 [[exception]]
 path = "crates/flamewm-applications/src/browser_profile.rs"
 capability = "j11-g08-prefixed-env"
-reason = "Chromium defines CHROME_USER_DATA_DIR as a profile location override. The guard must honor it before examining nonsecret backend metadata."
+reason = "Chromium defines CHROME_USER_DATA_DIR as a profile location override. The guard must honor it when checking whether a profile directory exists."
 canonical_target = "crates/flamewm-applications/src/browser_profile.rs"
 remove_by = "0.3.0"
 
