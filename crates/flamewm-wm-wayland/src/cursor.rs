@@ -810,6 +810,9 @@ mod tests {
     #[test]
     fn prewarm_caches_every_shape_once_even_with_no_theme() {
         let mut cursors = Cursors {
+            theme_name: "flamewm-no-such-theme".to_owned(),
+            requested_theme: None,
+            generation: 0,
             themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
             size: DEFAULT_SIZE,
             named: HashMap::new(),
@@ -868,6 +871,9 @@ mod tests {
     #[test]
     fn a_missing_theme_still_yields_a_cursor() {
         let mut cursors = Cursors {
+            theme_name: "flamewm-no-such-theme".to_owned(),
+            requested_theme: None,
+            generation: 0,
             themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
             size: DEFAULT_SIZE,
             named: HashMap::new(),
