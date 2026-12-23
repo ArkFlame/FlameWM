@@ -64,6 +64,12 @@
       <arg name="windowId" type="t" direction="in"/>
       <arg name="generation" type="t" direction="in"/>
     </method>
+    <method name="MoveToWorkspace">
+      <arg name="windowId" type="t" direction="in"/>
+      <arg name="generation" type="t" direction="in"/>
+      <arg name="index" type="u" direction="in"/>
+      <arg name="expectedRevision" type="t" direction="in"/>
+    </method>
   </interface>
 
   <!-- Applications -->

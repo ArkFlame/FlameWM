@@ -96,6 +96,18 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
                 }
             })
         }
+        (IFACE_WINDOWS, "MoveToWorkspace") => {
+            expect_arity(call, 4)?;
+            Ok(ControlRequest::MoveWindowToWorkspace {
+                window: WindowRef::new(
+                    required_u64(&call.args[0], "windowId")?,
+                    required_u64(&call.args[1], "generation")?,
+                ),
+                index: usize::try_from(required_u32(&call.args[2], "index")?)
+                    .map_err(|_| invalid("index does not fit usize"))?,
+                expected_revision: required_u64(&call.args[3], "expectedRevision")?,
+            })
+        }
         (IFACE_DISPLAYS, "GetSnapshot") => nullary(call, ControlRequest::GetDisplays),
         (IFACE_DISPLAYS, "BeginModeChange") => {
             expect_arity(call, 3)?;
@@ -360,6 +372,20 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
             index,
             expected_revision,
         } => workspace_call("Remove", *index, *expected_revision),
+        ControlRequest::MoveWindowToWorkspace {
+            window,
+            index,
+            expected_revision,
+        } => WireCall::new(
+            IFACE_WINDOWS,
+            "MoveToWorkspace",
+            vec![
+                WireValue::U64(window.id),
+                WireValue::U64(window.generation),
+                WireValue::U32(u32_saturating(*index)),
+                WireValue::U64(*expected_revision),
+            ],
+        ),
         ControlRequest::GetDisplays => nullary_call(IFACE_DISPLAYS, "GetSnapshot"),
         ControlRequest::BeginDisplayMode {
             output,

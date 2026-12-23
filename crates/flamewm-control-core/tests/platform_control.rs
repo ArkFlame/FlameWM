@@ -27,6 +27,7 @@ struct FakeDesktop {
     previous_mode: Option<ModeId>,
     window: WindowSnapshot,
     closed_windows: Vec<WindowRef>,
+    moved_windows: Vec<(WindowRef, usize)>,
 }
 
 impl FakeDesktop {
@@ -93,6 +94,7 @@ impl FakeDesktop {
                 attention: false,
             },
             closed_windows: Vec::new(),
+            moved_windows: Vec::new(),
         }
     }
 
@@ -157,7 +159,8 @@ impl WorkspacePort for FakeDesktop {
         self.workspaces.revision += 1;
         Ok(())
     }
-    fn move_window_to_workspace(&mut self, _window: WindowRef, _target: usize) -> FlameResult<()> {
+    fn move_window_to_workspace(&mut self, window: WindowRef, target: usize) -> FlameResult<()> {
+        self.moved_windows.push((window, target));
         Ok(())
     }
     fn switch_workspace_with_window(
@@ -415,6 +418,42 @@ fn control_close_window_dispatches_canonical_service_and_rejects_stale_reference
         .expect_err("stale window generation");
     assert_eq!(error.code, flamewm_api::ErrorCode::StaleRevision);
     assert_eq!(host.engine().closed_windows, vec![window]);
+}
+
+#[test]
+fn control_move_window_to_workspace_checks_window_generation_and_workspace_revision() {
+    let mut host = PlatformHost::new(FakeDesktop::new(), settings_path("move-window"));
+    let dispatcher = Dispatcher::new();
+    let window = WindowRef::new(42, 3);
+    let move_request = |window, index, expected_revision| {
+        ControlRequest::MoveWindowToWorkspace {
+            window,
+            index,
+            expected_revision,
+        }
+    };
+
+    assert_eq!(
+        dispatcher
+            .dispatch(&mut host, move_request(window, 1, 1), None)
+            .expect("move succeeds"),
+        ControlResponse::Unit
+    );
+    assert_eq!(host.engine().moved_windows, vec![(window, 1)]);
+
+    let stale_window = dispatcher
+        .dispatch(&mut host, move_request(WindowRef::new(42, 2), 1, 1), None)
+        .expect_err("stale window generation");
+    assert_eq!(stale_window.code, flamewm_api::ErrorCode::StaleRevision);
+    let stale_revision = dispatcher
+        .dispatch(&mut host, move_request(window, 1, 9), None)
+        .expect_err("stale workspace revision");
+    assert_eq!(stale_revision.code, flamewm_api::ErrorCode::StaleRevision);
+    let outside = dispatcher
+        .dispatch(&mut host, move_request(window, 2, 1), None)
+        .expect_err("index past the count");
+    assert_eq!(outside.code, flamewm_api::ErrorCode::InvalidArgument);
+    assert_eq!(host.engine().moved_windows, vec![(window, 1)]);
 }
 
 #[test]

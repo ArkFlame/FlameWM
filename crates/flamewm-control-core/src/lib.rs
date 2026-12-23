@@ -121,6 +121,13 @@ pub enum ControlRequest {
         index: usize,
         expected_revision: u64,
     },
+    /// Moves one managed window onto workspace `index` without switching to it. The window
+    /// reference is generation-checked; `expected_revision` fences the workspace topology.
+    MoveWindowToWorkspace {
+        window: WindowRef,
+        index: usize,
+        expected_revision: u64,
+    },
     GetDisplays,
     BeginDisplayMode {
         output: OutputId,
@@ -420,6 +427,11 @@ impl Dispatcher {
                 index,
                 expected_revision,
             } => unit(host.remove_workspace(index, expected_revision))?,
+            ControlRequest::MoveWindowToWorkspace {
+                window,
+                index,
+                expected_revision,
+            } => unit(host.move_window_to_workspace(window, index, expected_revision))?,
             ControlRequest::GetDisplays => ControlResponse::Displays(host.display_snapshot()?),
             ControlRequest::BeginDisplayMode {
                 output,

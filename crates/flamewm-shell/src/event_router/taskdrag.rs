@@ -188,6 +188,20 @@ impl ShellLoop {
                         );
                     }
                 }
+                // A drag released over a pager cell moves its window to that workspace instead of
+                // reordering the strip.
+                let pager_drop = if drag.is_dragging() && event.action.inside {
+                    self.task_press_target.as_ref().and_then(|(_, target)| {
+                        self.shell.task_workspace_drop_request(target, action)
+                    })
+                } else {
+                    None
+                };
+                if let Some(request) = pager_drop {
+                    self.task_press_target = None;
+                    self.submit(request);
+                    return true;
+                }
                 // A short press releases as a click before the count is read, so only a real
                 // drag reads it, fresh: a stale count would clamp the drop to a moved slot.
                 let count = if drag.is_dragging() {

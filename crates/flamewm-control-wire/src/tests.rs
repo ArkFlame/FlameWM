@@ -478,6 +478,11 @@ fn window_control_requests_round_trip_through_wire_mapping() {
         ControlRequest::MinimizeWindow(WindowRef::new(7, 3)),
         ControlRequest::RestoreWindow(WindowRef::new(7, 3)),
         ControlRequest::CloseWindow(WindowRef::new(7, 3)),
+        ControlRequest::MoveWindowToWorkspace {
+            window: WindowRef::new(7, 3),
+            index: 2,
+            expected_revision: 5,
+        },
     ] {
         let call = assert_request_round_trip(&request);
         assert_reply_round_trip(&call, &ControlResponse::Unit);

@@ -450,6 +450,18 @@ impl<E: EnginePorts> PlatformHost<E> {
             .remove(&mut self.engine, index, expected_revision)
     }
 
+    pub fn move_window_to_workspace(
+        &mut self,
+        window: WindowRef,
+        index: usize,
+        expected_revision: u64,
+    ) -> FlameResult<()> {
+        // Reject a stale window generation before the workspace engine sees it, as close does.
+        self.windows.get(&self.engine, window)?;
+        self.workspaces
+            .move_window(&mut self.engine, window, index, expected_revision)
+    }
+
     pub fn showing_desktop(&self) -> FlameResult<bool> {
         self.windows.showing_desktop(&self.engine)
     }

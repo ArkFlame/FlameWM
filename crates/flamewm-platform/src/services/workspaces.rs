@@ -87,13 +87,23 @@ impl WorkspaceService {
     ) -> FlameResult<()> {
         let snapshot = self.snapshot(port)?;
         require_revision(&snapshot, expected_revision)?;
-        if index >= snapshot.count {
-            return Err(FlameError::new(
-                ErrorCode::InvalidArgument,
-                "workspace index is invalid",
-            ));
-        }
+        require_index(&snapshot, index)?;
         port.activate_workspace(index, expected_revision)
+    }
+
+    /// Moves `window` to workspace `index` without switching to it, fenced on the workspace
+    /// revision like `activate`. The caller checks the window reference first.
+    pub fn move_window<P: WorkspacePort>(
+        &self,
+        port: &mut P,
+        window: WindowRef,
+        index: usize,
+        expected_revision: u64,
+    ) -> FlameResult<()> {
+        let snapshot = self.snapshot(port)?;
+        require_revision(&snapshot, expected_revision)?;
+        require_index(&snapshot, index)?;
+        port.move_window_to_workspace(window, index)
     }
 
     pub fn insert_after<P: WorkspacePort>(
@@ -147,6 +157,17 @@ impl WorkspaceService {
     }
 }
 
+fn require_index(snapshot: &WorkspaceSnapshot, index: usize) -> FlameResult<()> {
+    if index < snapshot.count {
+        Ok(())
+    } else {
+        Err(FlameError::new(
+            ErrorCode::InvalidArgument,
+            "workspace index is invalid",
+        ))
+    }
+}
+
 fn require_revision(snapshot: &WorkspaceSnapshot, expected: u64) -> FlameResult<()> {
     if snapshot.revision == expected {
         Ok(())
@@ -171,6 +192,7 @@ mod tests {
     struct FakePort {
         snapshot: Option<WorkspaceSnapshot>,
         applied: Vec<WorkspacePlan>,
+        moved: Vec<(WindowRef, usize)>,
         fail_apply: bool,
     }
 
@@ -190,7 +212,12 @@ mod tests {
         fn activate_workspace(&mut self, _: usize, _: u64) -> FlameResult<()> {
             Ok(())
         }
-        fn move_window_to_workspace(&mut self, _: WindowRef, _: usize) -> FlameResult<()> {
+        fn move_window_to_workspace(
+            &mut self,
+            window: WindowRef,
+            target: usize,
+        ) -> FlameResult<()> {
+            self.moved.push((window, target));
             Ok(())
         }
         fn switch_workspace_with_window(
@@ -227,6 +254,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn move_window_checks_workspace_revision_and_index_before_the_port() {
+        let service = WorkspaceService::new(PathBuf::new());
+        let mut port = FakePort::with_count(3);
+        let window = WindowRef::new(9, 1);
+        service.move_window(&mut port, window, 2, 0).expect("move");
+        assert_eq!(port.moved, vec![(window, 2)]);
+        let stale = service.move_window(&mut port, window, 1, 4).expect_err("stale");
+        assert_eq!(stale.code, ErrorCode::StaleRevision);
+        let outside = service.move_window(&mut port, window, 3, 0).expect_err("range");
+        assert_eq!(outside.code, ErrorCode::InvalidArgument);
+        assert_eq!(port.moved, vec![(window, 2)]);
     }
 
     #[test]

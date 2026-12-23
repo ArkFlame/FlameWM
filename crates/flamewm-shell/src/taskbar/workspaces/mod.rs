@@ -16,6 +16,15 @@ pub fn project(snapshot: Option<&WorkspaceSnapshot>) -> Vec<WorkspaceView> {
     core_project(snapshot)
 }
 
+/// Pager cell number named by a pager action (`workspace-{k}` or `workspace.{k}`).
+#[must_use]
+pub fn cell_from_action(action: &str) -> Option<usize> {
+    action
+        .strip_prefix("workspace-")
+        .or_else(|| action.strip_prefix("workspace."))
+        .and_then(|value| value.parse::<usize>().ok())
+}
+
 #[must_use]
 pub fn intent_for_click(
     snapshot: Option<&WorkspaceSnapshot>,

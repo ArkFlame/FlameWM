@@ -88,6 +88,27 @@ impl ShellRuntime {
         })
     }
 
+    /// Moves the window of a press-captured task onto the workspace whose pager cell `action`
+    /// names. The active workspace, an empty cell, a stale target and a target without a live
+    /// window yield no request.
+    #[must_use]
+    pub fn task_workspace_drop_request(
+        &self,
+        source: &TaskSlotTarget,
+        action: &str,
+    ) -> Option<ControlRequest> {
+        let window = source.window?;
+        self.current_task_for_target(source)?;
+        let snapshot = self.snapshot.workspaces.as_ref()?;
+        let cell = crate::taskbar::workspaces::cell_from_action(action)?;
+        let index = crate::taskbar::workspaces::cell_index(cell, snapshot.count)?;
+        (index != snapshot.active_index).then_some(ControlRequest::MoveWindowToWorkspace {
+            window,
+            index,
+            expected_revision: snapshot.revision,
+        })
+    }
+
     /// Output of the panel whose task slots are shown; `None` on a single-panel desktop.
     pub(super) fn shown_panel_output(&self) -> Option<&flamewm_api::OutputId> {
         self.selected_panel_output.as_ref().filter(|selected| {

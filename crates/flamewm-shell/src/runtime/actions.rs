@@ -7,10 +7,7 @@ impl ShellRuntime {
     /// missing snapshot) is a no-op instead of a nearby workspace.
     #[must_use]
     pub fn control_request_for_action(&self, action: &str) -> Option<ControlRequest> {
-        let cell = action
-            .strip_prefix("workspace-")
-            .or_else(|| action.strip_prefix("workspace."))
-            .and_then(|value| value.parse::<usize>().ok())?;
+        let cell = crate::taskbar::workspaces::cell_from_action(action)?;
         let snapshot = self.snapshot.workspaces.as_ref()?;
         let index = crate::taskbar::workspaces::cell_index(cell, snapshot.count)?;
         crate::taskbar::workspaces::control_request_for_click(Some(snapshot), index)

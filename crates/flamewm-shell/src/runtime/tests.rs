@@ -894,6 +894,29 @@ fn task_reorder_uses_captured_identity_and_current_output_slots() {
 }
 
 #[test]
+fn task_dropped_on_pager_cell_moves_its_window_to_that_workspace() {
+    let mut snapshot = task_slot_snapshot(&["A", "A"]);
+    snapshot.workspaces = Some(workspace_snapshot(6, 0));
+    let runtime = ShellRuntime::new(snapshot);
+    let source = runtime
+        .task_target_for_slot_on_output(0, &flamewm_api::OutputId::new("A"))
+        .unwrap();
+    // Cell 2 is workspace index 3 (the pager layout of the six-workspace test above).
+    assert_eq!(
+        runtime.task_workspace_drop_request(&source, "workspace.2"),
+        Some(ControlRequest::MoveWindowToWorkspace {
+            window: flamewm_api::WindowRef::new(1, 1),
+            index: 3,
+            expected_revision: 1,
+        })
+    );
+    // The active workspace, a cell past the count and a non-pager action are no-ops.
+    assert_eq!(runtime.task_workspace_drop_request(&source, "workspace.1"), None);
+    assert_eq!(runtime.task_workspace_drop_request(&source, "workspace-18"), None);
+    assert_eq!(runtime.task_workspace_drop_request(&source, "task.slot.1"), None);
+}
+
+#[test]
 fn popup_openers_capture_explicit_output_across_selection_changes() {
     let mut runtime = ShellRuntime::new(task_slot_snapshot(&["A", "B"]));
     let previous_selection = flamewm_api::OutputId::new("A");

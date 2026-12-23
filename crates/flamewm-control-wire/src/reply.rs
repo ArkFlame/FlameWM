@@ -208,7 +208,14 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             "Lock" | "LockPreview" | "Logout" | "Suspend" | "Hibernate" | "Reboot" | "Shutdown"
             | "ScreensaverPreview",
         )
-        | (IFACE_WINDOWS, "ActivateWindow" | "MinimizeWindow" | "RestoreWindow" | "CloseWindow")
+        | (
+            IFACE_WINDOWS,
+            "ActivateWindow"
+            | "MinimizeWindow"
+            | "RestoreWindow"
+            | "CloseWindow"
+            | "MoveToWorkspace",
+        )
         | (IFACE_APPLICATIONS, "LaunchApplication") => {
             expect_reply_arity(reply, 0)?;
             Ok(ControlResponse::Unit)
