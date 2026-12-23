@@ -754,11 +754,8 @@ fn hide_all(
 ) -> Result<(), UiBackendError> {
     let mut first_error = None;
     for &surface in surfaces {
-        if let Err(error) = runtime.hide(surface)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
+        let result = runtime.hide(surface);
+        first_error = first_error.or(result.err());
     }
     match first_error {
         Some(error) => Err(error),

@@ -98,15 +98,11 @@ pub struct DockLayout {
 /// running apps are omitted entirely when `show_running` is false.
 #[must_use]
 pub fn merge_dock(pinned: &[String], running: &[String], show_running: bool) -> DockLayout {
-    let known: Vec<&str> = pinned
-        .iter()
-        .chain(running)
-        .map(String::as_str)
-        .collect();
+    let known: Vec<&str> = pinned.iter().chain(running).map(String::as_str).collect();
     let matches = |existing: &[DockEntry], id: &str| {
-        existing.iter().any(|entry| {
-            flamewm_api::app_identity::same_identity_among(id, &entry.app_id, &known)
-        })
+        existing
+            .iter()
+            .any(|entry| flamewm_api::app_identity::same_identity_among(id, &entry.app_id, &known))
     };
     let mut entries: Vec<DockEntry> = Vec::with_capacity(pinned.len() + running.len());
     for id in pinned {
@@ -116,11 +112,9 @@ pub fn merge_dock(pinned: &[String], running: &[String], show_running: bool) -> 
         entries.push(DockEntry {
             app_id: id.clone(),
             pinned: true,
-            running: running
-                .iter()
-                .any(|running_id| {
-                    flamewm_api::app_identity::same_identity_among(id, running_id, &known)
-                }),
+            running: running.iter().any(|running_id| {
+                flamewm_api::app_identity::same_identity_among(id, running_id, &known)
+            }),
         });
     }
     let pinned_count = entries.len();

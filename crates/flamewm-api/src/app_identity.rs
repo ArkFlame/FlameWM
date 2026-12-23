@@ -139,8 +139,7 @@ pub fn same_identity_among(left: &str, right: &str, known: &[&str]) -> bool {
             continue;
         };
         if candidate != bare
-            && (reverse_dns_last(&candidate) == Some(bare)
-                || snap_alias(&candidate) == Some(bare))
+            && (reverse_dns_last(&candidate) == Some(bare) || snap_alias(&candidate) == Some(bare))
             && !matches.contains(&candidate)
         {
             matches.push(candidate);

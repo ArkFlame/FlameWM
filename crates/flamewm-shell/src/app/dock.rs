@@ -871,7 +871,9 @@ impl ShellLoop {
                         .icons
                         .get(index)
                         .copied()
-                        .map_or(fallback_icon_px, |rect| dock::snapped_icon_edge(rect, scale));
+                        .map_or(fallback_icon_px, |rect| {
+                            dock::snapped_icon_edge(rect, scale)
+                        });
                     let mut loader = icon_loader.as_mut();
                     async_projection::schedule_visible(
                         document,

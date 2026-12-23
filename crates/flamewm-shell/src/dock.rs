@@ -1032,7 +1032,12 @@ mod tests {
 
     #[test]
     fn dock_click_matches_desktop_id_aliases_and_launches_hidden_windows() {
-        let windows = [click_window(1, "Firefox.desktop", WindowState::Normal, false)];
+        let windows = [click_window(
+            1,
+            "Firefox.desktop",
+            WindowState::Normal,
+            false,
+        )];
         assert_eq!(
             click_request("firefox", &windows, None),
             ControlRequest::ActivateWindow(WindowRef::new(1, 1))

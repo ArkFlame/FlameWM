@@ -95,10 +95,13 @@ mod stacking_tests {
         let children = [1, 50, 20, 60, 10];
         assert_eq!(shadows_above_bottom(&children, &[50, 60], 20), vec![60]);
         // Shadows already beneath the bottom frame need no work.
-        assert!(shadows_above_bottom(&[1, 50, 60, 10], &[50, 60], 10).is_empty());
+        assert_eq!(
+            shadows_above_bottom(&[1, 50, 60, 10], &[50, 60], 10).len(),
+            0
+        );
         // A shadow not yet in the tree or a missing bottom is left alone.
-        assert!(shadows_above_bottom(&[1, 10], &[50], 10).is_empty());
-        assert!(shadows_above_bottom(&[1, 50], &[50], 10).is_empty());
+        assert_eq!(shadows_above_bottom(&[1, 10], &[50], 10).len(), 0);
+        assert_eq!(shadows_above_bottom(&[1, 50], &[50], 10).len(), 0);
     }
 
     #[test]
@@ -291,7 +294,9 @@ fn content_refresh(
     }
     match last {
         Some(at) if now.saturating_duration_since(at) < CONTENT_MIN_INTERVAL => {
-            ContentRefresh::WaitFor(CONTENT_MIN_INTERVAL - now.saturating_duration_since(at))
+            ContentRefresh::WaitFor(
+                CONTENT_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(at)),
+            )
         }
         _ => ContentRefresh::Refresh,
     }
@@ -388,14 +393,14 @@ impl ShadowScene {
         }
         std::mem::swap(&mut self.dragging, &mut self.next_dragging);
         self.next_dragging.clear();
-        if let Some(geometry) = geometry {
-            if self.geometry != Some(geometry) {
-                // The very first idle turn only seeds the baseline.
-                if self.geometry.is_some() {
-                    bump = true;
-                }
-                self.geometry = Some(geometry);
+        if let Some(geometry) = geometry
+            && self.geometry != Some(geometry)
+        {
+            // The very first idle turn only seeds the baseline.
+            if self.geometry.is_some() {
+                bump = true;
             }
+            self.geometry = Some(geometry);
         }
         if bump {
             self.generation = self.generation.wrapping_add(1);
@@ -460,7 +465,7 @@ mod scratch_equivalence_tests {
         let start = scene.advance(11, 22, None);
         assert_eq!(start, g0, "beginning a gesture is not a settled redraw");
         assert_eq!(scene.dragging, vec![5, 15]);
-        assert!(scene.next_dragging.is_empty());
+        assert_eq!(scene.next_dragging.len(), 0);
         let capacity = scene.next_dragging.capacity();
 
         scene.next_dragging.extend([5, 15]);
@@ -471,8 +476,8 @@ mod scratch_equivalence_tests {
         assert_eq!(partial, start.wrapping_add(1));
         let settled = scene.advance(11, 22, Some(33));
         assert_eq!(settled, partial.wrapping_add(1));
-        assert!(scene.dragging.is_empty());
-        assert!(scene.next_dragging.is_empty());
+        assert_eq!(scene.dragging.len(), 0);
+        assert_eq!(scene.next_dragging.len(), 0);
         assert!(scene.next_dragging.capacity() >= capacity);
         assert_eq!(scene.advance(11, 22, Some(33)), settled);
         assert_eq!(scene.advance(11, 23, Some(33)), settled.wrapping_add(1));
@@ -507,7 +512,12 @@ mod content_refresh_tests {
             ContentRefresh::WaitFor(MS(23))
         );
         assert_eq!(
-            content_refresh(true, true, Some(t), t + CONTENT_MIN_INTERVAL - MS(1)),
+            content_refresh(
+                true,
+                true,
+                Some(t),
+                t + CONTENT_MIN_INTERVAL.saturating_sub(MS(1))
+            ),
             ContentRefresh::WaitFor(MS(1))
         );
         assert_eq!(
@@ -987,6 +997,7 @@ impl<C: Connection> Wm<'_, C> {
     /// Shades one shadow from a read of the desktop backbuffer. The read never touches the root,
     /// so no window (and no other shadow) is unmapped or read back: a shadow is only ever
     /// repainted in place, and only when the desktop pixels under its ring actually changed.
+    #[allow(clippy::too_many_arguments)]
     fn refresh_shadow(
         &self,
         outer: Rect,

@@ -679,9 +679,7 @@ impl X11App {
                             self.mark_input_repaint();
                         }
                         if !self.input_backlog() {
-                            unsafe {
-                                self.settle_input_burst(document, on_action, &mut buffers)?
-                            };
+                            unsafe { self.settle_input_burst(document, on_action, &mut buffers)? };
                             if self.single_event {
                                 return Ok(());
                             }
@@ -1092,17 +1090,16 @@ impl X11App {
                         } else {
                             if let Some(index) = hit {
                                 let now = button.time as u64;
-                                let name: &str =
-                                    &document.compiled().nodes[index as usize].action;
+                                let name: &str = &document.compiled().nodes[index as usize].action;
                                 let is_title_move =
                                     name.starts_with("window.") && name.ends_with(".move");
                                 let double_title = is_title_move
-                                    && self
-                                        .last_title_press
-                                        .is_some_and(|(last_index, last_time)| {
+                                    && self.last_title_press.is_some_and(
+                                        |(last_index, last_time)| {
                                             last_index == index
                                                 && now.saturating_sub(last_time) <= 350
-                                        });
+                                        },
+                                    );
                                 if double_title {
                                     let maximize = name
                                         .strip_prefix("window.")

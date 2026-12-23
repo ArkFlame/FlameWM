@@ -757,7 +757,7 @@ mod tests {
     // keys the status-indicator menu disables (ui/settings.html).
     // Re-pinned 1_049_398 -> 1_031_497 for #83-#86: the Settings rows that had no runtime effect were removed.
     /// Re-pinned for the screenshot shortcut labels and description in Settings.
-    /// Re-pinned 1_049_092 / 0xd26e_ba1b_8954_e5bc -> 1_052_024 / 0x9bbe_1631_925d_d397
+    /// Re-pinned `1_049_092` / `0xd26e_ba1b_8954_e5bc` -> `1_052_024` / `0x9bbe_1631_925d_d397`
     /// for the restored Window shadows toggle row (#454).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {

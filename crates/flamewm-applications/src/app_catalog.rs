@@ -258,12 +258,7 @@ impl ApplicationCatalog {
         .map(flamewm_api::app_identity::normalize_token_cow);
         // Priorities: StartupWMClass, then exact desktop-id form, then an unambiguous
         // Snap/reverse-DNS alias, then Exec basename; all exact, case-insensitive.
-        for index_map in [
-            &self.by_wm_class,
-            &self.by_id,
-            &self.by_stem,
-            &self.by_exec,
-        ] {
+        for index_map in [&self.by_wm_class, &self.by_id, &self.by_stem, &self.by_exec] {
             for needle in candidates.iter().flatten() {
                 match index_map.get(&**needle) {
                     Some(MatchIndex::Unique(index)) => return self.applications.get(*index),

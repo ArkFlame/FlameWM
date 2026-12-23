@@ -210,7 +210,11 @@ fn scrollbar_axis_hit(
     } else {
         ScrollbarPart::Track
     };
-    Some(ScrollbarHit { node: index, axis, part })
+    Some(ScrollbarHit {
+        node: index,
+        axis,
+        part,
+    })
 }
 
 /// Topmost overlay scrollbar under the logical point `(x, y)`. A scrollbar is overlay chrome, so a
@@ -241,9 +245,7 @@ pub(crate) fn scrollbar_hit(
             continue;
         }
         for axis in [ScrollbarAxis::Vertical, ScrollbarAxis::Horizontal] {
-            if let Some(hit) =
-                scrollbar_axis_hit(layout, document, index, &style, axis, x, y)
-            {
+            if let Some(hit) = scrollbar_axis_hit(layout, document, index, &style, axis, x, y) {
                 let blocked_above = blocker.is_some_and(|blocked| {
                     !is_descendant_or_self(nodes, blocked, index)
                         && !is_descendant_or_self(nodes, index, blocked)

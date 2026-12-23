@@ -16,6 +16,7 @@ pub const OFFSET: i32 = 0;
 /// How far the shadow extends beyond every edge of the frame.
 pub const SPREAD: i32 = 14;
 /// Fixed corner radius of the cast square.
+#[cfg(test)]
 pub const RADIUS: u32 = 6;
 /// Peak darkening (0..=1) at the frame edge for a focused frame. Soft: quadratic falloff to 0.
 pub const PEAK_FOCUSED: f32 = 0.20;
@@ -97,16 +98,9 @@ pub fn shadow_rect(frame: Rect) -> Rect {
     }
 }
 
-/// Opaque desktop colour (BGRX, Z_PIXMAP 24-bit) a shadow snapshot starts from. Any region the
+/// Opaque desktop colour (BGRX, `Z_PIXMAP` 24-bit) a shadow snapshot starts from. Any region the
 /// desktop read does not cover keeps this colour instead of 0x000000, so it never shows black.
 pub const SNAPSHOT_BASE_BGRX: [u8; 4] = [0x20, 0x1e, 0x1b, 0x00];
-
-/// Local `(x, y, w, h)` of the desktop read for a shadow snapshot of `area`: the whole shadow rect.
-/// A cast-only read leaves the frame's rounded-corner notches (inside the frame rect) unfilled.
-#[must_use]
-pub fn snapshot_read_rect(area: Rect) -> (i32, i32, i32, i32) {
-    (0, 0, area.width.max(1) as i32, area.height.max(1) as i32)
-}
 
 /// Local `(x, y, w, h)` desktop reads that cover the ring of `area` around a frame whose rounded
 /// outline is `frame` (corner radius `radius`): the four bands outside the frame rect plus the four
@@ -187,11 +181,6 @@ fn shadow_spans_iter(rect: Rect, radius: u32) -> impl Iterator<Item = (u32, u32,
     })
 }
 
-#[must_use]
-pub fn shadow_spans(rect: Rect) -> Vec<(u32, u32, u32)> {
-    shadow_spans_iter(rect, RADIUS).collect()
-}
-
 /// Shape rectangles of the ring of `area`: the silhouette rows of the shadow minus the frame's
 /// rounded interior (`frame` in root space, `radius` its corner radius). The frame covers that
 /// interior, so the shadow window never holds pixels under the window. Runs that repeat on the
@@ -204,11 +193,13 @@ pub fn rounded_shadow_mask_rectangles(
 ) -> Vec<(u32, u32, u32, u32)> {
     let mut rectangles: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut push = |start: u32, row: u32, width: u32| {
-        if let Some(last) = rectangles.last_mut() {
-            if last.0 == start && last.2 == width && last.1 + last.3 == row {
-                last.3 += 1;
-                return;
-            }
+        if let Some(last) = rectangles.last_mut()
+            && last.0 == start
+            && last.2 == width
+            && last.1 + last.3 == row
+        {
+            last.3 += 1;
+            return;
         }
         rectangles.push((start, row, width, 1));
     };
@@ -373,6 +364,7 @@ pub fn shade_visible_shadow_rounded(frame: Rect, focused: bool, radius: u32, pix
 
 /// Darken the snapshot pixels (BGRX rows of `shadow_rect(frame)`) in place, with the full
 /// frame shader. Alpha is highest at the frame's edge and falls off outward on all four sides.
+#[cfg(test)]
 pub fn shade_shadow(frame: Rect, focused: bool, pixels: &mut [u8]) {
     let area = shadow_rect(frame);
     let (w, h) = (area.width as i32, area.height as i32);
@@ -422,12 +414,6 @@ mod tests {
             generation,
             placed: rect,
         }
-    }
-
-    fn overlaps(a: Rect, b: Rect) -> bool {
-        let (ax2, ay2) = (a.x + a.width as i32, a.y + a.height as i32);
-        let (bx2, by2) = (b.x + b.width as i32, b.y + b.height as i32);
-        a.x < bx2 && b.x < ax2 && a.y < by2 && b.y < ay2
     }
 
     /// Shaded BGRX pixel of the visible silhouette at root point `(x, y)` (`255` = untouched).
@@ -853,11 +839,6 @@ mod tests {
 #[cfg(test)]
 mod rounded_shadow_corner_tests {
     use super::*;
-    fn contains(rects: &[(u32, u32, u32, u32)], x: u32, y: u32) -> bool {
-        rects
-            .iter()
-            .any(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
-    }
     #[test]
     fn cast_corner_follows_the_frame_radius() {
         let rect = Rect {
@@ -875,10 +856,6 @@ mod rounded_shadow_corner_tests {
             area(24) < area(RADIUS),
             "a 24px frame rounds its cast more than the legacy 6px"
         );
-        assert_eq!(
-            shadow_spans(rect),
-            shadow_spans_iter(rect, RADIUS).collect::<Vec<_>>()
-        );
     }
 }
 
@@ -887,28 +864,10 @@ mod snapshot_base_tests {
     use super::*;
 
     #[test]
-    fn desktop_read_covers_the_rounded_corner_notches() {
-        // Regression: a read limited to the right/bottom cast left the top-right notch (inside the
-        // frame rect) on the base colour, which shaded to a flat #151719 sliver.
-        let frame = Rect {
-            x: 90,
-            y: 59,
-            width: 484,
-            height: 347,
-        };
-        let area = shadow_rect(frame);
-        let (x, y, w, h) = snapshot_read_rect(area);
-        // A notch pixel inside the frame rect and inside the shadow rect (rows start at frame.y + OFFSET).
-        let notch = (frame.right() - 2 - area.x, frame.y + 8 - area.y);
-        assert!(notch.0 >= x && notch.0 < x + w && notch.1 >= y && notch.1 < y + h);
-        assert_eq!((x, y, w, h), (0, 0, area.width as i32, area.height as i32));
-    }
-
-    #[test]
     fn uncovered_snapshot_pixels_are_never_black() {
         let pixels = snapshot_base(7, 5);
         assert_eq!(pixels.len(), 7 * 5 * 4);
-        for px in pixels.chunks_exact(4) {
+        for px in pixels.as_chunks::<4>().0 {
             assert_ne!(
                 &px[..3],
                 &[0, 0, 0],
