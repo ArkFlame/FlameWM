@@ -2099,7 +2099,8 @@ impl ExplorerApp {
         // Reserve room for the title, optional item heading, and actions.
         let shown = lines.len().min(DIALOG_LINE_SLOTS);
         let chrome_h = if properties.is_some() { 216.0 } else { 104.0 };
-        let desired_body_h = 24.0 * shown as f32;
+        // Allow wrapped paths a second line before enabling the body scrollbar.
+        let desired_body_h = 24.0 * shown as f32 + if shown > 0 { 32.0 } else { 0.0 };
         let dialog_h = (chrome_h + desired_body_h).min((self.window.1 - 16.0).max(96.0));
         // The body scrolls independently, keeping the actions reachable on small
         // windows and for long .desktop metadata values.
