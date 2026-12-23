@@ -599,8 +599,11 @@ impl<C: Connection> Wm<'_, C> {
             };
             let live = u16::from(pointer.mask);
             if !raw_switch_modifiers_match(state, live, sticky) {
-                // A lost release must not turn ordinary Tab into Alt+Tab on
-                // every later press. Resync the raw feed to the server.
+                // A lost release must not turn ordinary Tab into Alt+Tab on every later press, so
+                // resync the raw feed to the server. Trade-off: a release that lands after this
+                // press but before the pointer query also reads as a mismatch and drops that one
+                // switch. XI raw records carry no modifier state, so the server mask is the only
+                // source. The show-desktop check above accepts the same trade-off.
                 raw.modifiers.seed(live);
                 return Ok(());
             }
@@ -721,31 +724,15 @@ mod tests {
 
     #[test]
     fn stale_alt_never_turns_plain_tab_into_a_switcher_chord() {
-        assert!(!raw_switch_modifiers_match(MOD_ALT, 0, 0));
-        assert!(!raw_switch_modifiers_match(
-            MOD_ALT | MOD_SHIFT,
-            MOD_SHIFT,
-            0
-        ));
-        assert!(raw_switch_modifiers_match(
-            MOD_ALT,
-            MOD_ALT | MOD_NUM_LOCK,
-            0
-        ));
-        assert!(raw_switch_modifiers_match(
-            MOD_ALT | MOD_SHIFT,
-            MOD_ALT | MOD_SHIFT | 0x100,
-            0
-        ));
-        assert!(
-            raw_switch_modifiers_match(MOD_ALT, 0, MOD_ALT),
-            "sticky Alt is valid"
-        );
-        assert!(
-            raw_switch_modifiers_match(MOD_SUPER, MOD_SUPER, 0),
-            "rebound switch chord"
-        );
-        assert!(!raw_switch_modifiers_match(MOD_SUPER, 0, 0));
+        // Short alias keeps every call on one line under rustfmt's call-width limit.
+        let same = raw_switch_modifiers_match;
+        assert!(!same(MOD_ALT, 0, 0));
+        assert!(!same(MOD_ALT | MOD_SHIFT, MOD_SHIFT, 0));
+        assert!(same(MOD_ALT, MOD_ALT | MOD_NUM_LOCK, 0));
+        assert!(same(MOD_ALT, MOD_ALT | 0x100, 0), "held button");
+        assert!(same(MOD_ALT, 0, MOD_ALT), "sticky Alt is valid");
+        assert!(same(MOD_SUPER, MOD_SUPER, 0), "rebound switch chord");
+        assert!(!same(MOD_SUPER, 0, 0));
     }
 
     #[test]
