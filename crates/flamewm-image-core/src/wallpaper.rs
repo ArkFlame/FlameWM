@@ -366,7 +366,9 @@ fn emit_region(
                 let row = tap_at(&rows, i64::from(y) - origin_y, sh as usize);
                 for (i, column) in column_taps.iter().copied().enumerate() {
                     match (row, column) {
-                        (Some(row), Some(column)) => emit(i, j, &area_pixel(natural, column, row)),
+                        (Some(row), Some(column)) => {
+                            emit(i, j, &crate::scale::area_pixel(natural, column, row))
+                        }
                         _ => emit(i, j, &BACKGROUND),
                     }
                 }
@@ -478,27 +480,6 @@ fn layer(natural: &RgbaImage, width: u32, height: u32, fit: WallpaperFit) -> Opt
 fn tap_at(taps: &TapTable, destination: i64, dst_len: usize) -> Option<(usize, &[f32])> {
     let index = usize::try_from(destination).ok()?;
     (index < dst_len).then(|| taps.tap(index))
-}
-
-/// One output pixel of the area-filtered natural image, accumulated in the same order and
-/// precision as `scale::scale_rgba` with `ScaleFilter::Area`.
-fn area_pixel(natural: &RgbaImage, column: (usize, &[f32]), row: (usize, &[f32])) -> [u8; 4] {
-    let src_w = natural.width as usize;
-    let mut acc = [0f32; 4];
-    // Walk the source index: one row step and one pixel step per tap instead of a multiply.
-    let mut row_base = (row.0 * src_w + column.0) * 4;
-    for row_weight in row.1 {
-        let mut index = row_base;
-        for col_weight in column.1 {
-            let weight = row_weight * col_weight;
-            for (sum, &value) in acc.iter_mut().zip(&natural.pixels[index..index + 4]) {
-                *sum += weight * f32::from(value);
-            }
-            index += 4;
-        }
-        row_base += src_w * 4;
-    }
-    acc.map(|value| value.round().clamp(0.0, 255.0) as u8)
 }
 
 /// Offset that centres an `inner` span within an `outer` span. Negative when `inner` overflows.
