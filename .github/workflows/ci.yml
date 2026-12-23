@@ -37,7 +37,7 @@ jobs:
           # Keep this list in step with scripts/install-deps-ubuntu.sh and packaging/debian/builder.Dockerfile.
           sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libpulse-dev \
             libx11-dev libxi-dev libxft-dev libxkbcommon-dev libinput-dev libseat-dev libsystemd-dev \
-            libgbm-dev libdrm-dev libudev-dev libwayland-dev
+            libgbm-dev libdrm-dev libudev-dev libwayland-dev fonts-ibm-plex
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: nightly
