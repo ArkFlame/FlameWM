@@ -15,6 +15,22 @@ const EDGE_SAMPLES: u32 = 4;
 /// Horizontal run `(start_x, len, coverage)` within one row; coverage in (0, 1].
 type Run = (u32, u32, f32);
 
+/// Snap both edges of a device-space rectangle. Rounding the size separately
+/// from the origin can leave a one-pixel gap between adjacent rows or cells
+/// at fractional scales.
+pub(crate) fn raster_rect(rect: Rect) -> (i32, i32, u32, u32) {
+    let x = rect.x.round();
+    let y = rect.y.round();
+    let right = (rect.x + rect.width).round();
+    let bottom = (rect.y + rect.height).round();
+    (
+        x as i32,
+        y as i32,
+        (right - x).max(0.0) as u32,
+        (bottom - y).max(0.0) as u32,
+    )
+}
+
 thread_local! {
     /// One row's run list, reused by every rounded fill on the display thread instead of
     /// allocating a fresh `Vec` per fill.
@@ -263,8 +279,7 @@ pub(crate) unsafe fn fill_rounded_rect(
     radius: f32,
     color: Color,
 ) -> Result<(), String> {
-    let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
-    let (width, height) = (rect.width.round() as u32, rect.height.round() as u32);
+    let (x, y, width, height) = raster_rect(rect);
     if width == 0 || height == 0 || color.a == 0 {
         return Ok(());
     }
@@ -383,8 +398,7 @@ pub(crate) unsafe fn stroke_rounded_rect_clipped(
     color: Color,
     clip: Option<Rect>,
 ) -> Result<(), String> {
-    let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
-    let (width, height) = (rect.width.round() as u32, rect.height.round() as u32);
+    let (x, y, width, height) = raster_rect(rect);
     if width == 0 || height == 0 || color.a == 0 {
         return Ok(());
     }
@@ -447,6 +461,42 @@ pub(crate) unsafe fn stroke_rounded_rect_clipped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_rows_and_columns_share_the_same_pixel_edge_at_fractional_scales() {
+        for scale in [1.0, 1.1, 1.25, 1.5, 1.75] {
+            for index in 0..100 {
+                let cell = 14.0 * scale;
+                let start = index as f32 * cell;
+                let rect = Rect {
+                    x: start,
+                    y: start,
+                    width: cell,
+                    height: cell,
+                };
+                let next = Rect {
+                    x: (index + 1) as f32 * cell,
+                    y: (index + 1) as f32 * cell,
+                    ..rect
+                };
+                let (x, y, width, height) = raster_rect(rect);
+                let (next_x, next_y, _, _) = raster_rect(next);
+                assert_eq!(x + width as i32, next_x, "column {index}, scale {scale}");
+                assert_eq!(y + height as i32, next_y, "row {index}, scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn raster_rect_preserves_empty_rectangles() {
+        let rect = Rect {
+            x: 2.2,
+            y: 4.2,
+            width: 0.0,
+            height: 0.0,
+        };
+        assert_eq!(raster_rect(rect), (2, 4, 0, 0));
+    }
 
     fn all_runs(width: u32, height: u32, radius: u32) -> Vec<Vec<Run>> {
         (0..height)

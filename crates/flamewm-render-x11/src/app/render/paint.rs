@@ -60,11 +60,14 @@ impl X11App {
                         },
                     };
                     if let Some(part) = picture_clip {
-                        let to_clip = |r: Rect| XRectangle {
-                            x: r.x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                            y: r.y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                            width: r.width.round().max(0.0).min(u16::MAX as f32) as u16,
-                            height: r.height.round().max(0.0).min(u16::MAX as f32) as u16,
+                        let to_clip = |r: Rect| {
+                            let (x, y, width, height) = crate::xrender_aa::raster_rect(r);
+                            XRectangle {
+                                x: x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                                y: y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                                width: width.min(u32::from(u16::MAX)) as u16,
+                                height: height.min(u32::from(u16::MAX)) as u16,
+                            }
                         };
                         // SAFETY: same initialized backbuffer/display contract as `paint`.
                         unsafe { xrender.set_destination_clip(to_clip(part))? };

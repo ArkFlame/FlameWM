@@ -49,10 +49,7 @@ impl X11App {
     }
 
     pub(crate) unsafe fn fill_rounded_rect(&self, rect: Rect, radius: f32) {
-        let x = rect.x.round() as i32;
-        let y = rect.y.round() as i32;
-        let width = rect.width.round().max(0.0) as u32;
-        let height = rect.height.round().max(0.0) as u32;
+        let (x, y, width, height) = crate::xrender_aa::raster_rect(rect);
         if width == 0 || height == 0 {
             return;
         }
@@ -75,10 +72,10 @@ impl X11App {
     }
 
     pub(crate) unsafe fn stroke_rounded_rect(&self, rect: Rect, radius: f32, inset: i32) {
-        let x = rect.x.round() as i32 + inset;
-        let y = rect.y.round() as i32 + inset;
-        let width = (rect.width.round() as i32 - 1 - inset * 2).max(0) as u32;
-        let height = (rect.height.round() as i32 - 1 - inset * 2).max(0) as u32;
+        let (x, y, width, height) = crate::xrender_aa::raster_rect(rect);
+        let (x, y) = (x + inset, y + inset);
+        let width = (width as i32 - 1 - inset * 2).max(0) as u32;
+        let height = (height as i32 - 1 - inset * 2).max(0) as u32;
         if width == 0 || height == 0 {
             return;
         }
