@@ -2510,7 +2510,6 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
         Vec<crate::screencopy::PendingCopy>,
         Vec<crate::screencopy::PendingCopy>,
     ) = mine.into_iter().partition(|copy| copy.overlay_cursor);
-    let flipped = readback_is_flipped(output);
     let width = size.w.max(0) as u32;
     let height = size.h.max(0) as u32;
     for (overlay_cursor, group) in [(true, with_cursor), (false, without_cursor)] {
@@ -2523,7 +2522,7 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
         let mut waiting = Some(group);
         let readback = with_offscreen_pixels(renderer, output, draw, size, |rgba| {
             if let Some(group) = waiting.take() {
-                crate::screencopy::serve(group, width, height, rgba, flipped);
+                crate::screencopy::serve(group, width, height, rgba);
             }
         });
         if let Err(error) = readback {

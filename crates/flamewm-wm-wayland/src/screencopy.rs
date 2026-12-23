@@ -536,7 +536,12 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
 /// Finishes queued copies from one readback. Each live frame gets `ready` on success or `failed`
 /// when its buffer cannot take the pixels; a `copy_with_damage` frame also gets a full-frame
 /// `damage` event between `flags` and `ready`, as in wlroots and jay. Dead frames are skipped.
-pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], flip_rows: bool) {
+///
+/// The rows are kept in readback order, never reversed. The readback is already the output's
+/// transformed image in top-down order, and clients apply the transform the output advertises
+/// (`Flipped180` included). Reversing rows here made clients apply that flip a second time, so
+/// captures came back mirrored vertically.
+pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]) {
     // Dead frames take no pixels, so a readback whose copies all died skips the frame-sized
     // conversion entirely. `retain` filters in place: no second Vec is allocated per readback.
     pending.retain(|copy: &PendingCopy| copy.frame.is_alive());
@@ -545,7 +550,7 @@ pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]
         return;
     }
     XRGB_SCRATCH.with_borrow_mut(|xrgb| {
-        if !xrgb_rows_into(rgba, width, height, flip_rows, xrgb) {
+        if !xrgb_rows_into(rgba, width, height, false, xrgb) {
             fail(live);
             return;
         }
