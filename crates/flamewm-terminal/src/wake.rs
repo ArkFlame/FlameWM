@@ -141,14 +141,7 @@ pub fn drain_and_commit(
     changed: bool,
     commit: impl FnOnce(&mut App) -> Result<(), String>,
 ) -> Result<(), String> {
-    drain_and_commit_within(
-        app,
-        backlog,
-        events,
-        changed,
-        DISPATCH_TIME_BUDGET,
-        commit,
-    )
+    drain_and_commit_within(app, backlog, events, changed, DISPATCH_TIME_BUDGET, commit)
 }
 
 /// `drain_and_commit` with an explicit time budget, so tests can disable the wall-clock cut-off.

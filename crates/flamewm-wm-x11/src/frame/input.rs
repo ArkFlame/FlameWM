@@ -248,20 +248,29 @@ mod tests {
                 FrameRegion::Control(control)
             );
         }
-        assert_eq!(frame_region_at(outer, 0, 31, at(100, 20)), FrameRegion::TitleDrag);
+        assert_eq!(
+            frame_region_at(outer, 0, 31, at(100, 20)),
+            FrameRegion::TitleDrag
+        );
         // The corner grip stacks above the control column and owns its square.
         assert_eq!(
             frame_region_at(outer, 0, 31, at(392, 8)),
             FrameRegion::Resize(ResizeEdges::top_right())
         );
-        assert_eq!(frame_region_at(outer, 0, 31, at(200, 100)), FrameRegion::Client);
+        assert_eq!(
+            frame_region_at(outer, 0, 31, at(200, 100)),
+            FrameRegion::Client
+        );
         // Outside the frame cancels.
         assert_eq!(
             frame_region_at(outer, 0, 31, RootPoint::new(99, 99)),
             FrameRegion::Client
         );
         // A hidden titlebar (client-side decoration or fullscreen) has no control band.
-        assert_eq!(frame_region_at(outer, 0, 0, at(380, 20)), FrameRegion::Client);
+        assert_eq!(
+            frame_region_at(outer, 0, 0, at(380, 20)),
+            FrameRegion::Client
+        );
         // A frame border shifts the child origin by its thickness.
         assert_eq!(
             frame_region_at(outer, 1, 31, at(381, 21)),

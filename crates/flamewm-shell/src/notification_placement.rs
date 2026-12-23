@@ -165,8 +165,7 @@ mod tests {
             place_with_visibility(output, Some((panel, PanelEdge::Bottom, false)), 100).unwrap();
         assert_eq!(bottom.toast, Rect::new(1544, 916, 360, 148));
         assert_eq!(bottom.center, Rect::new(1524, 544, 380, 520));
-        let top =
-            place_with_visibility(output, Some((panel, PanelEdge::Top, false)), 100).unwrap();
+        let top = place_with_visibility(output, Some((panel, PanelEdge::Top, false)), 100).unwrap();
         assert_eq!(top.toast.y, 16);
         assert_eq!(top.center.y, 16);
     }
