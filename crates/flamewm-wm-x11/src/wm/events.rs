@@ -1325,6 +1325,9 @@ impl<C: Connection> Wm<'_, C> {
         &mut self,
         event: ClientMessageEvent,
     ) -> Result<(), ReplyError> {
+        if event.window == self.screen().root && event.type_ == self.atoms.underlay_refresh {
+            return self.refresh_transient_underlay(event);
+        }
         if event.type_ == self.atoms.wm_change_state && self.clients.contains_key(&event.window) {
             let data = event.data.as_data32();
             trace_restore("restore.trace.wm.change_state", || {

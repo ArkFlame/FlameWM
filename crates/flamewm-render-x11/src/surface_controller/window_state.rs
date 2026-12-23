@@ -18,6 +18,52 @@ pub(super) fn unmap_and_reset(display: *mut Display, instance: &mut SurfaceInsta
 }
 
 impl SurfaceController {
+    /// Hide a transient surface and ask FlameWM to refresh the client pixels it covered.
+    /// The request follows the unmap on this connection, so the WM sees the old bounds even
+    /// if the retained surface is moved or shown again before it handles the request.
+    pub fn hide_refreshing_underlay(&mut self, id: SurfaceId) -> Result<(), String> {
+        let (origin, size, shown) = {
+            let instance = self.instance_ref(id)?;
+            (instance.origin, (instance.app.width, instance.app.height), instance.shown)
+        };
+        self.hide_now(id)?;
+        if !shown {
+            return Ok(());
+        }
+        // SAFETY: the controller owns the live display. The atom is optional when FlameWM
+        // is not running, and the 32-bit ClientMessage carries only root-space bounds.
+        unsafe {
+            let name = std::ffi::CString::new(crate::backdrop::UNDERLAY_REFRESH_MESSAGE)
+                .expect("static atom has no NUL");
+            let atom = XInternAtom(self.display, name.as_ptr(), 1);
+            if atom != 0 {
+                let root = XRootWindow(self.display, self.screen);
+                let mut event: XEvent = std::mem::zeroed();
+                event.xclient = XClientMessageEvent {
+                    type_: CLIENT_MESSAGE,
+                    serial: 0,
+                    send_event: 1,
+                    display: self.display,
+                    window: root,
+                    message_type: atom,
+                    format: 32,
+                    data: ClientMessageData {
+                        l: [
+                            origin.0 as _,
+                            origin.1 as _,
+                            size.0 as _,
+                            size.1 as _,
+                            0,
+                        ],
+                    },
+                };
+                crate::xlib_ext::XSendEvent(self.display, root, 0, 1 << 19, &mut event);
+                XFlush(self.display);
+            }
+        }
+        Ok(())
+    }
+
     /// Releases this popup's pointer grab and restores focus. Idempotent.
     pub(super) fn release_grab(&mut self, id: SurfaceId) -> Result<(), String> {
         let display = self.display;
