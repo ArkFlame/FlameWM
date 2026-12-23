@@ -174,7 +174,7 @@ fn session_child_environment_removes_inherited_kde_markers_but_keeps_explicit_ap
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "<unset>|<unset>|<unset>|session"
+        "<unset>|6|<unset>|session"
     );
 
     let mut compatibility = planned;
@@ -186,6 +186,75 @@ fn session_child_environment_removes_inherited_kde_markers_but_keeps_explicit_ap
         compatibility.get("FLAMEWM_TEST_ENV").map(String::as_str),
         Some("session")
     );
+}
+
+#[test]
+fn keyring_identity_reaches_every_child_and_the_activation_environment() {
+    let make_plan = |role| ProcessPlan {
+        role,
+        program: "/bin/true".into(),
+        arguments: Vec::new(),
+        environment: BTreeMap::new(),
+        required: true,
+    };
+    let mut processes = [
+        make_plan(SessionRole::WindowManager),
+        make_plan(SessionRole::Desktop),
+        make_plan(SessionRole::Shell),
+    ];
+    add_keyring_identity(&mut processes, Keyring::KWallet("6"));
+    for process in &processes {
+        assert_eq!(
+            process
+                .environment
+                .get("XDG_CURRENT_DESKTOP")
+                .map(String::as_str),
+            Some("FlameWM:KDE")
+        );
+        assert_eq!(
+            process
+                .environment
+                .get("KDE_SESSION_VERSION")
+                .map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            process
+                .environment
+                .get("KDE_FULL_SESSION")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+    let activation = activation_assignments(&processes[0].environment, &BTreeMap::new());
+    assert!(activation.contains(&"XDG_CURRENT_DESKTOP=FlameWM:KDE".to_owned()));
+    assert!(activation.contains(&"KDE_SESSION_VERSION=6".to_owned()));
+    assert!(activation.contains(&"KDE_FULL_SESSION=true".to_owned()));
+
+    let mut processes = [make_plan(SessionRole::Shell)];
+    add_keyring_identity(&mut processes, Keyring::GnomeKeyring);
+    assert_eq!(
+        processes[0]
+            .environment
+            .get("XDG_CURRENT_DESKTOP")
+            .map(String::as_str),
+        Some("FlameWM:GNOME")
+    );
+    assert!(!processes[0].environment.contains_key("KDE_SESSION_VERSION"));
+    let activation = activation_assignments(&processes[0].environment, &BTreeMap::new());
+    assert!(activation.contains(&"XDG_CURRENT_DESKTOP=FlameWM:GNOME".to_owned()));
+    assert!(!activation.iter().any(|arg| arg.starts_with("KDE_")));
+}
+
+#[test]
+fn activation_never_leaks_inherited_kde_identity_without_the_selected_keyring() {
+    let environment = BTreeMap::from([("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned())]);
+    let inherited = BTreeMap::from([
+        ("KDE_FULL_SESSION".to_owned(), "true".to_owned()),
+        ("KDE_SESSION_VERSION".to_owned(), "5".to_owned()),
+    ]);
+    let activation = activation_assignments(&environment, &inherited);
+    assert!(!activation.iter().any(|arg| arg.starts_with("KDE_")));
 }
 
 #[test]

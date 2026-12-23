@@ -29,6 +29,17 @@ pub(super) fn add_keyring_environment(
     }
 }
 
+/// Give every session child the desktop identity matching the selected secret
+/// store so Chromium-family browsers, Electron and libsecret clients choose the
+/// same backend Plasma/GNOME did, regardless of how they were launched.
+pub(super) fn add_keyring_identity(processes: &mut [ProcessPlan], keyring: Keyring) {
+    let identity = flamewm_session_core::keyring_desktop_identity(keyring);
+    for process in processes {
+        clear_kde_session_identity(&mut process.environment);
+        process.environment.extend(identity.clone());
+    }
+}
+
 /// `KWallet` is unlocked by the PAM handoff above. Without it, start gnome-keyring the way
 /// cosmic-session does so libsecret clients find a Secret Service. Never touches wallets.
 pub(super) fn start_session_keyring(keyring: Keyring) -> BTreeMap<String, String> {
@@ -123,13 +134,25 @@ pub(super) fn activation_assignments(
         "SSH_AUTH_SOCK",
         "SSH_AGENT_PID",
         "WAYLAND_DISPLAY",
+        "KDE_FULL_SESSION",
+        "KDE_SESSION_VERSION",
     ];
+    let kde_identity = environment
+        .get("XDG_CURRENT_DESKTOP")
+        .is_some_and(|desktop| desktop.split(':').any(|part| part == "KDE"));
     KEYS.iter()
         .filter_map(|key| {
-            // WAYLAND_DISPLAY is published only when this session's own children receive it.
-            // An inherited value from an outer compositor is not this session's to publish.
+            // WAYLAND_DISPLAY and KDE identity are published only from this session's own
+            // children: an inherited compositor or Plasma session's values are not ours to
+            // publish (and never as empty strings).
             let value = if *key == "WAYLAND_DISPLAY" {
                 environment.get(*key)
+            } else if matches!(*key, "KDE_FULL_SESSION" | "KDE_SESSION_VERSION") {
+                if kde_identity {
+                    environment.get(*key)
+                } else {
+                    None
+                }
             } else {
                 environment.get(*key).or_else(|| inherited.get(*key))
             };
@@ -153,7 +176,9 @@ pub(super) fn apply_session_environment(
 ) {
     command.envs(environment);
     for key in KDE_SESSION_IDENTITY {
-        command.env_remove(key);
+        if !environment.contains_key(key) {
+            command.env_remove(key);
+        }
     }
 }
 

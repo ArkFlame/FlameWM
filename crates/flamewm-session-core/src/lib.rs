@@ -438,7 +438,7 @@ pub const CHROMIUM_DESKTOP_IDS: &[&str] = &[
     "opera.desktop",
 ];
 
-/// Only Brave profiles are covered by `FLAMEWM_BRAVE_PASSWORD_STORE`.
+/// Only Brave profiles are covered by the legacy Brave-only override.
 #[must_use]
 pub fn is_brave_desktop_id(id: &str) -> bool {
     matches!(
@@ -447,16 +447,21 @@ pub fn is_brave_desktop_id(id: &str) -> bool {
     )
 }
 
-/// Resolve Brave's backend only from an explicit selection. Session identity
-/// and installed daemons do not establish a profile's encryption key.
+/// Resolve an explicitly selected browser backend. Session identity and
+/// installed daemons do not establish a profile's encryption key.
+fn browser_store_override(environment: &BTreeMap<String, String>) -> Option<&str> {
+    environment
+        .get("FLAMEWM_BROWSER_PASSWORD_STORE")
+        .or_else(|| environment.get("FLAMEWM_BRAVE_PASSWORD_STORE"))
+        .map(String::as_str)
+}
+
+/// Resolve KWallet's generation only from an explicit selection.
 #[must_use]
 pub fn resolve_browser_kwallet_version(
     environment: &BTreeMap<String, String>,
 ) -> Option<&'static str> {
-    match environment
-        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .map(String::as_str)
-    {
+    match browser_store_override(environment) {
         Some("kwallet5") => Some("5"),
         Some("kwallet6") => Some("6"),
         _ => None,
@@ -511,10 +516,7 @@ pub fn resolve_kwallet_version(
     installed5: bool,
     installed6: bool,
 ) -> Option<&'static str> {
-    match existing_env
-        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .map(String::as_str)
-    {
+    match browser_store_override(existing_env) {
         Some("kwallet5") => return Some("5"),
         Some("kwallet6") => return Some("6"),
         Some("gnome-libsecret" | "basic" | "none") => return None,
@@ -669,10 +671,7 @@ pub fn select_keyring(
     installed6: bool,
     gnome_keyring: bool,
 ) -> Keyring {
-    let preset = existing_env
-        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .map(String::as_str);
-    if matches!(preset, Some("basic" | "none")) {
+    if matches!(browser_store_override(existing_env), Some("basic" | "none")) {
         return Keyring::Absent;
     }
     if let Some(version) = resolve_kwallet_version(existing_env, installed5, installed6) {
@@ -683,6 +682,32 @@ pub fn select_keyring(
     } else {
         Keyring::Absent
     }
+}
+
+/// Session-wide desktop identity for every secret-store client.
+///
+/// Chromium (`base::nix::GetDesktopEnvironment` and the Freedesktop/Secret
+/// Service key providers) and Electron pick their encryption backend from
+/// `XDG_CURRENT_DESKTOP` plus `KDE_SESSION_VERSION`; an unknown desktop falls
+/// back to a different backend than Plasma/GNOME used. Advertise the selected
+/// keyring's desktop as a secondary token while keeping FlameWM primary, so
+/// all browsers, Electron apps and libsecret clients agree with the profile's
+/// original backend, including launches that bypass FlameWM's own launcher.
+#[must_use]
+pub fn keyring_desktop_identity(keyring: Keyring) -> BTreeMap<String, String> {
+    let mut identity = BTreeMap::new();
+    match keyring {
+        Keyring::KWallet(version) => {
+            identity.insert("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM:KDE".to_owned());
+            identity.insert("KDE_FULL_SESSION".to_owned(), "true".to_owned());
+            identity.insert("KDE_SESSION_VERSION".to_owned(), version.to_owned());
+        }
+        Keyring::GnomeKeyring => {
+            identity.insert("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM:GNOME".to_owned());
+        }
+        Keyring::Absent => {}
+    }
+    identity
 }
 
 #[must_use]
@@ -721,17 +746,26 @@ fn flame_environment(
             .unwrap_or_else(|| paths.config_dir().display().to_string()),
     );
     environment.insert("FLAMEWM_DESKTOP".to_owned(), "FlameWM".to_owned());
-    // FlameWM is its own desktop. Advertising KDE here causes KDE-only
-    // autostarts (notably KScreen) to compete for RandR ownership when an
-    // application activates KDE services such as Dolphin's Open With dialog.
-    // Desktop-specific KDE MIME defaults and Brave's KWallet backend are
-    // bridged individually by flamewm-session, not through global impersonation.
-    environment.insert("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned());
+    // FlameWM is its own desktop. A session that already established the
+    // selected keyring's identity (`FlameWM:KDE` / `FlameWM:GNOME`) keeps that
+    // secondary token when the WM rebuilds its child plan. An inherited KDE
+    // identity from another desktop or display manager is never copied.
+    let established_identity = non_empty("XDG_CURRENT_DESKTOP").filter(|value| {
+        let mut parts = value.split(':');
+        parts.next() == Some("FlameWM") && parts.any(|part| matches!(part, "KDE" | "GNOME"))
+    });
+    let desktop = established_identity.map_or("FlameWM", String::as_str);
+    environment.insert("XDG_CURRENT_DESKTOP".to_owned(), desktop.to_owned());
     environment.insert("XDG_SESSION_DESKTOP".to_owned(), "flamewm".to_owned());
     // KService reads ${XDG_MENU_PREFIX}applications.menu when building KSycoca.
     environment.insert("XDG_MENU_PREFIX".to_owned(), "flamewm-".to_owned());
-    // KDE wallet-generation metadata is introduced only around the explicit
-    // Brave overlay/PAM handoff, not exported to generic clients.
+    if established_identity.is_some() && desktop.split(':').any(|part| part == "KDE") {
+        for key in ["KDE_FULL_SESSION", "KDE_SESSION_VERSION"] {
+            if let Some(value) = non_empty(key) {
+                environment.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
     environment
 }
 
@@ -1066,6 +1100,38 @@ mod tests {
             select_keyring(&pinned, true, true, true),
             Keyring::KWallet("5")
         );
+        let generic = BTreeMap::from([(
+            "FLAMEWM_BROWSER_PASSWORD_STORE".to_owned(),
+            "gnome-libsecret".to_owned(),
+        )]);
+        assert_eq!(
+            select_keyring(&generic, true, true, true),
+            Keyring::GnomeKeyring
+        );
+    }
+
+    #[test]
+    fn keyring_desktop_identity_selects_the_same_backend_for_every_client() {
+        let kde = keyring_desktop_identity(Keyring::KWallet("6"));
+        assert_eq!(
+            kde.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("FlameWM:KDE")
+        );
+        assert_eq!(
+            kde.get("KDE_SESSION_VERSION").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            kde.get("KDE_FULL_SESSION").map(String::as_str),
+            Some("true")
+        );
+        let gnome = keyring_desktop_identity(Keyring::GnomeKeyring);
+        assert_eq!(
+            gnome.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("FlameWM:GNOME")
+        );
+        assert!(!gnome.contains_key("KDE_SESSION_VERSION"));
+        assert!(keyring_desktop_identity(Keyring::Absent).is_empty());
     }
 
     #[test]
@@ -1138,6 +1204,39 @@ mod tests {
         for key in ["KDE_FULL_SESSION", "KDE_SESSION_VERSION", "KDE_SESSION_UID"] {
             assert!(!session.contains_key(key), "generic session contains {key}");
         }
+    }
+
+    #[test]
+    fn established_keyring_identity_survives_replanning_children() {
+        let paths = default_paths_from_home("/usr/bin", "/home/test");
+        let env = BTreeMap::from([
+            ("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM:KDE".to_owned()),
+            ("KDE_FULL_SESSION".to_owned(), "true".to_owned()),
+            ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
+        ]);
+        let plan = build_launch_plan(&paths, &[], &env);
+        let session = &plan.processes[0].environment;
+        assert_eq!(
+            session.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("FlameWM:KDE")
+        );
+        assert_eq!(
+            session.get("KDE_SESSION_VERSION").map(String::as_str),
+            Some("6")
+        );
+        // A non-leading or foreign KDE identity is still not inherited.
+        let foreign = BTreeMap::from([
+            ("XDG_CURRENT_DESKTOP".to_owned(), "KDE:FlameWM".to_owned()),
+            ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
+        ]);
+        let plan = build_launch_plan(&paths, &[], &foreign);
+        assert_eq!(
+            plan.processes[0]
+                .environment
+                .get("XDG_CURRENT_DESKTOP")
+                .map(String::as_str),
+            Some("FlameWM")
+        );
     }
 
     #[test]

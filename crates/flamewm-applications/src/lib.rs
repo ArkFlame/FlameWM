@@ -1,20 +1,15 @@
 mod background_launch;
-mod browser_profile;
-mod browser_secrets;
 mod directory_open;
 pub mod launch_feedback;
 mod opener;
 pub mod terminal;
 pub use background_launch::run_launch_in_background;
-use browser_secrets::*;
-pub use browser_secrets::{check_kwallet_guard, prepare_kwallet_guard};
 pub use directory_open::{
     DirectoryHandler, DirectorySpawner, decide_directory_handler, open_directory, open_properties,
     route_directory,
 };
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};
-use flamewm_session_core::resolve_browser_kwallet_version;
 #[cfg(test)]
 use opener::*;
 pub use opener::{open_target, preferred_file_opener};
@@ -149,14 +144,6 @@ mod native_mime_open_tests {
     use super::*;
 
     #[test]
-    fn brave_launcher_detection_excludes_unrelated_browsers() {
-        assert!(is_brave_program("/usr/bin/brave-browser-stable"));
-        assert!(is_brave_program("brave-browser"));
-        assert!(!is_brave_program("/usr/bin/chromium"));
-        assert!(!is_brave_program("/opt/not-brave-browser"));
-    }
-
-    #[test]
     fn kde_default_provider_wins_without_overriding_mimeapps() {
         assert_eq!(
             preferred_file_opener(|name| name == "kioclient6").0,
@@ -171,71 +158,5 @@ mod native_mime_open_tests {
             "kde-open6"
         );
         assert_eq!(preferred_file_opener(|_| false).0, "xdg-open");
-    }
-}
-
-#[cfg(test)]
-mod browser_secret_tests {
-    use super::{browser_secret_version, explicit_password_store};
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
-    }
-
-    #[test]
-    fn password_store_flags_follow_chromium_switch_syntax() {
-        use flamewm_session_core::BrowserPasswordStore as Store;
-        assert_eq!(
-            explicit_password_store(&args(&["brave", "--password-store=kwallet6"])),
-            Store::KWallet6
-        );
-        assert_eq!(
-            explicit_password_store(&args(&["brave", "--password-store", "kwallet5"])),
-            Store::Ambiguous
-        );
-        assert_eq!(
-            explicit_password_store(&args(&["brave"])),
-            Store::Unspecified
-        );
-    }
-
-    #[test]
-    fn explicit_backend_is_preserved_and_never_forced() {
-        assert_eq!(
-            browser_secret_version(
-                "brave-browser",
-                &args(&["brave", "--password-store=kwallet6"])
-            )
-            .unwrap(),
-            Some("6")
-        );
-        assert_eq!(
-            browser_secret_version("brave-browser", &args(&["brave", "--password-store=basic"]))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            browser_secret_version(
-                "brave-browser",
-                &args(&["brave", "--password-store=gnome-libsecret"])
-            )
-            .unwrap(),
-            None
-        );
-        for flags in [
-            vec!["brave", "--password-store=kwallet"],
-            vec!["brave", "--password-store", "kwallet6"],
-            vec![
-                "brave",
-                "--password-store=kwallet5",
-                "--password-store=kwallet6",
-            ],
-            vec!["brave", "--password-store=unknown"],
-        ] {
-            assert_eq!(
-                browser_secret_version("brave-browser", &args(&flags)).unwrap(),
-                Some("unknown")
-            );
-        }
     }
 }

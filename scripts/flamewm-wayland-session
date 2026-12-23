@@ -1421,13 +1421,44 @@ trap 'on_signal INT' INT
 trap 'on_signal HUP' HUP
 
 start_ms="$(now_ms)"
-# Prepare the same FlameWM-owned overlays used by the X11 session.
+# Prepare the same FlameWM-owned overlays used by the X11 session and apply the
+# keyring desktop identity selected by the helper (FlameWM:KDE / FlameWM:GNOME)
+# plus any gnome-keyring startup environment. The first two lines remain the
+# XDG_CONFIG_DIRS and XDG_DATA_DIRS paths.
+helper_assignments=()
 SESSION_HELPER="${FLAMEWM_SESSION_BINARY:-$BINDIR/flamewm-session}"
 if [[ -x "$SESSION_HELPER" ]] \
     && compat_dirs="$(run_bounded 5 "$SESSION_HELPER" --prepare-wayland-compat)"; then
     mapfile -t compat_paths <<< "$compat_dirs"
-    if (( ${#compat_paths[@]} == 2 )) && [[ ${compat_paths[0]} == /* && ${compat_paths[1]} == /* ]]; then
+    if (( ${#compat_paths[@]} >= 2 )) && [[ ${compat_paths[0]} == /* && ${compat_paths[1]} == /* ]]; then
         export XDG_CONFIG_DIRS="${compat_paths[0]}" XDG_DATA_DIRS="${compat_paths[1]}"
+        for assignment in "${compat_paths[@]:2}"; do
+            [[ "$assignment" == *=* ]] || continue
+            key="${assignment%%=*}"
+            value="${assignment#*=}"
+            [[ -n "$value" && "$value" != *$'\n'* && "$value" != *$'\r'* ]] || continue
+            case "$key" in
+                XDG_CURRENT_DESKTOP)
+                    case "$value" in
+                        FlameWM|FlameWM:KDE|FlameWM:GNOME)
+                            export XDG_CURRENT_DESKTOP="$value" ;;
+                        *) continue ;;
+                    esac ;;
+                KDE_FULL_SESSION)
+                    [[ "$value" == true ]] || continue
+                    export KDE_FULL_SESSION="$value" ;;
+                KDE_SESSION_VERSION)
+                    case "$value" in 5|6) ;; *) continue ;; esac
+                    export KDE_SESSION_VERSION="$value" ;;
+                GNOME_KEYRING_CONTROL|SSH_AUTH_SOCK)
+                    [[ "$value" == /* ]] || continue
+                    export "$key=$value" ;;
+                GPG_AGENT_INFO|SSH_AGENT_PID)
+                    export "$key=$value" ;;
+                *) continue ;;
+            esac
+            helper_assignments+=("$key")
+        done
         log "Wayland application compatibility prepared"
     else
         log "Wayland application compatibility returned invalid paths"
@@ -1600,14 +1631,18 @@ fi
 # D-Bus activation environment, synced AFTER the Wayland socket and the XWayland DISPLAY exist so an
 # activated client never inherits a greeter's DISPLAY. Snapshot the systemd user-manager values first;
 # it can outlive this login, so restore only the keys this wrapper changes when it exits.
-# KDE_FULL_SESSION / KDE_SESSION_VERSION / KDE_SESSION_UID are deliberately NOT part of the shared
-# activation environment. They are dropped from this session's own environment above, but the D-Bus
-# daemon and the systemd user manager are shared with other sessions (a Plasma login, ksecretd,
-# kwalletd): pushing them as empty strings made them "present but empty", which breaks the presence
-# checks of Chromium, Electron, yt-dlp and the KWallet/Secret Service discovery, and a later restore
-# could not unset them. Leaving them untouched lets other sessions keep their own values.
+# KDE_FULL_SESSION / KDE_SESSION_VERSION are never written as empty strings; they are published only
+# when the selected keyring identity is KDE (and restored compare-and-swap on exit), so a Plasma or
+# ksecretd session sharing the same manager keeps working.
 activation_vars=(XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX)
 activation_keys=(XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX)
+for key in ${helper_assignments[@]+"${helper_assignments[@]}"}; do
+    case " ${activation_vars[*]} " in
+        *" $key "*) continue ;;
+    esac
+    activation_vars+=("$key")
+    activation_keys+=("$key")
+done
 [[ -n "${WAYLAND_DISPLAY:-}" ]] && activation_vars+=(WAYLAND_DISPLAY)
 [[ -n "${DISPLAY:-}" ]] && activation_vars+=(DISPLAY)
 [[ -n "${WAYLAND_DISPLAY:-}" ]] && activation_keys+=(WAYLAND_DISPLAY)
