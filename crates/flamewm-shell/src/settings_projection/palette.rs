@@ -23,6 +23,14 @@ pub(super) fn project_palette_tokens(
         document,
         flamewm_ui_core::glass::overlays_from_settings(snapshot),
     );
+    // The taskbar highlight is a third of the menu overlays, like the Windows 11 taskbar.
+    let overlays = flamewm_ui_core::glass::overlays_from_settings(snapshot);
+    for (name, overlay) in [
+        ("--entry-hover", overlays.hover),
+        ("--entry-pressed", overlays.pressed),
+    ] {
+        let _ = document.color_variable(name, rgb(overlay.color.0, overlay.alpha / 3));
+    }
     let appearance = if flamewm_ui_core::glass::appearance_from_settings(snapshot).light {
         Appearance::Light
     } else {

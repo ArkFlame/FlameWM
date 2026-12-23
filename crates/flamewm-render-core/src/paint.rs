@@ -133,13 +133,27 @@ pub fn build_paint_commands_with_scroll(
             continue;
         }
         if node.kind == NodeKind::Element || node.kind == NodeKind::Image {
+            // A thick transparent border only insets the background (CSS `background-clip:
+            // padding-box`): the node keeps its full hit area while the highlight floats inside.
+            let border_color = document.resolve_color(style.border_color);
+            let inset = if border_color.a == 0 && style.border_width >= 2.0 {
+                style.border_width
+            } else {
+                0.0
+            };
+            let fill = Rect {
+                x: rect.x + inset,
+                y: rect.y + inset,
+                width: (rect.width - 2.0 * inset).max(0.0),
+                height: (rect.height - 2.0 * inset).max(0.0),
+            };
             let background = apply_opacity(document.resolve_color(style.background), style.opacity);
             if background.a != 0 {
                 if let Some(blur_percent) = document.node_backdrop_blur(index as u32)
                     && background.a < 255
                 {
                     commands.push(PaintCommand::NodeBackdrop {
-                        rect,
+                        rect: fill,
                         radius: style.border_radius.max(0.0),
                         blur_percent,
                         opacity: background.a,
@@ -147,7 +161,7 @@ pub fn build_paint_commands_with_scroll(
                     });
                 }
                 commands.push(PaintCommand::FillRect {
-                    rect,
+                    rect: fill,
                     color: background,
                     radius: style.border_radius.max(0.0),
                 });
