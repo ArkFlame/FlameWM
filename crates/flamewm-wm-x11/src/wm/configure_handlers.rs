@@ -192,12 +192,24 @@ impl<C: Connection> Wm<'_, C> {
             };
             let mut aux =
                 desktop_stack_policy(ConfigureWindowAux::from_configure_request(&event), kind);
-            if kind == WindowKind::Dock
-                && event.value_mask.contains(ConfigWindow::STACK_MODE)
-                && let Some(frame) = self.dock_fullscreen_blocker(event.window, self.active)
-            {
-                aux.sibling = Some(frame);
-                aux.stack_mode = Some(StackMode::BELOW);
+            if kind == WindowKind::Dock && self.has_visible_fullscreen() {
+                // A panel can move to a fullscreen output without requesting a restack.
+                // Decide using its requested geometry, before applying the configure.
+                let geometry = self.conn.get_geometry(event.window)?.reply()?;
+                let next = Rect::new(
+                    aux.x.unwrap_or(i32::from(geometry.x)),
+                    aux.y.unwrap_or(i32::from(geometry.y)),
+                    aux.width.unwrap_or(u32::from(geometry.width)),
+                    aux.height.unwrap_or(u32::from(geometry.height)),
+                );
+                if let Some(frame) = self.dock_fullscreen_blocker_at(next, self.active) {
+                    aux.sibling = Some(frame);
+                    aux.stack_mode = Some(StackMode::BELOW);
+                } else if aux.stack_mode.is_none() {
+                    // A panel moved away from fullscreen may still sit below its frame.
+                    aux.sibling = None;
+                    aux.stack_mode = Some(StackMode::ABOVE);
+                }
             }
             self.conn.configure_window(event.window, &aux)?;
             // An unframed dock (the taskbar) may restack itself over a reveal strip, but only a

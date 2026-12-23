@@ -768,8 +768,14 @@ impl<C: Connection> Wm<'_, C> {
                     self.raise_switcher_cards(&tree)?;
                 }
             } else {
-                // Leaving fullscreen restores the taskbar above the restored frame.
-                self.raise_docks_above_normal(client, frame)?;
+                // A client may leave fullscreen in the background. Only treat its
+                // window as raised when it is actually active. Anchor docks to
+                // the active frame so a background exit cannot lower them.
+                let anchor = self
+                    .active
+                    .and_then(|active| self.clients.get(&active))
+                    .map_or(frame, |state| state.frame);
+                self.raise_docks_for_placement(client, anchor, self.active)?;
             }
         }
         self.mark_windows();
