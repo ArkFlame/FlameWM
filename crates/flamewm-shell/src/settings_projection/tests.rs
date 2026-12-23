@@ -1320,11 +1320,11 @@ fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
 }
 
 #[test]
-fn workspace_pager_cells_are_borderless_and_share_one_radius() {
+fn workspace_pager_cells_keep_borderless_selection_and_pill_hover() {
     let css = include_str!("../../../../ui/shell/flamewm.css");
     let rules = css_rules(css);
     for (selector, body) in &rules {
-        if selector.contains("workspace-button") {
+        if selector.contains("workspace-button") && *selector != ".workspace-button:hover" {
             if let Some(radius) = border_radius_px(body) {
                 assert_eq!(radius, 5.0, "pager radius {radius}px in `{selector}`");
             }
@@ -1334,17 +1334,57 @@ fn workspace_pager_cells_are_borderless_and_share_one_radius() {
             );
         }
     }
-    for required in [
-        ".workspace-button",
-        ".workspace-button:hover",
-        ".workspace-button.active",
-    ] {
+    for required in [".workspace-button", ".workspace-button.active"] {
         let body = rules
             .iter()
             .find(|(selector, _)| *selector == required)
             .map(|(_, body)| *body)
             .expect(required);
         assert_eq!(border_radius_px(body), Some(5.0), "{required} radius");
+    }
+    let hover = rules
+        .iter()
+        .find(|(selector, _)| *selector == ".workspace-button:hover")
+        .map(|(_, body)| *body)
+        .expect("workspace hover");
+    assert!(hover.contains("border-radius:var(--r-pill)"));
+    assert!(hover.contains("background:var(--entry-hover)"));
+}
+
+#[test]
+fn taskbar_entries_share_inset_pill_hover_and_pressed_styles() {
+    let rules = css_rules(include_str!("../../../../ui/shell/flamewm.css"));
+    let declaration = |selector: &str| {
+        rules
+            .iter()
+            .find(|(selectors, _)| {
+                selectors
+                    .rsplit("*/")
+                    .next()
+                    .unwrap_or(selectors)
+                    .split(',')
+                    .any(|item| item.trim() == selector)
+            })
+            .map(|(_, body)| *body)
+            .unwrap_or_else(|| panic!("missing {selector}"))
+    };
+    for entry in [
+        "task-button",
+        "task-slot",
+        "tray-button",
+        "clock",
+        "task-overflow",
+    ] {
+        let base = format!(".taskbar .{entry}");
+        assert!(declaration(&base).contains("border:4px solid transparent"));
+        for (state, token) in [("hover", "--entry-hover"), ("active", "--entry-pressed")] {
+            let body = declaration(&format!("{base}:{state}"));
+            assert!(body.contains(token), "{base}:{state} color");
+            assert!(
+                body.contains("border-radius:var(--r-pill)"),
+                "{base}:{state} radius"
+            );
+        }
     }
 }
 
