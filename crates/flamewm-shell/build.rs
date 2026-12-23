@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flamewm_render_compiler::{compile_file, encode, rerun_tree, stage_tree, CompileOptions};
+use flamewm_render_compiler::{CompileOptions, compile_file, encode, rerun_tree, stage_tree};
 
 fn main() {
     let manifest = if let Some(value) = env::var_os("CARGO_MANIFEST_DIR") {
@@ -32,6 +32,7 @@ fn main() {
         "usage.html",
         "audio.html",
         "network.html",
+        "wifi-password.html",
         "calendar.html",
         "osd.html",
         "launch-feedback.html",
@@ -59,6 +60,7 @@ fn main() {
         ("flamewm-usage.rwr", "usage.html"),
         ("flamewm-audio.rwr", "audio.html"),
         ("flamewm-network.rwr", "network.html"),
+        ("flamewm-wifi-password.rwr", "wifi-password.html"),
         ("flamewm-calendar.rwr", "calendar.html"),
         ("flamewm-osd.rwr", "osd.html"),
         ("flamewm-launch-feedback.rwr", "launch-feedback.html"),

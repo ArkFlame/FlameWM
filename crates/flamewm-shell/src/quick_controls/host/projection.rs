@@ -216,35 +216,7 @@ pub(crate) fn project_snapshot(
                         document,
                         snapshot.network_action_error.as_deref(),
                     )?;
-                    crate::projection::project_network_secret(
-                        document,
-                        &"*".repeat(snapshot.network_secret_masked_len),
-                    )?;
-                    document.attribute(
-                        "network-secret-input",
-                        "type",
-                        if snapshot.network_secret_visible {
-                            "text"
-                        } else {
-                            "password"
-                        },
-                    )?;
-                    document.text_ref(
-                        "network-secret-visibility",
-                        if snapshot.network_secret_visible {
-                            "Hide"
-                        } else {
-                            "Show"
-                        },
-                    )?;
-                    document.text_ref(
-                        "network-secret-error",
-                        if snapshot.network_secret_error {
-                            "Could not connect. Check the password and try again."
-                        } else {
-                            ""
-                        },
-                    )
+                    Ok(())
                 }
                 QuickControlKind::Bluetooth => crate::projection::project_bluetooth_popup(
                     document,

@@ -20,7 +20,7 @@ fn clear_bluetooth_start_fence(snapshot: &mut QuickControlSnapshot) {
     snapshot.bluetooth_start_enqueued_at = None;
 }
 
-fn cancel_network_secret(
+pub(super) fn cancel_network_secret(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
 ) {
@@ -194,6 +194,9 @@ pub fn route_helper_event(
     focus_pending: &mut bool,
 ) -> bool {
     sync_network_secret(snapshot);
+    if surfaces.password_identity.is_some() {
+        return route_password_event(event, surfaces, snapshot, dispatcher, reprojection);
+    }
     if surfaces.open != Some(QuickControlKind::Audio) {
         snapshot.audio_focus_slot = None;
         snapshot.audio_key_base = None;
@@ -341,6 +344,19 @@ pub fn route_helper_event(
     if surfaces.open.is_none() {
         return true;
     }
+    if action == "scroll" && surfaces.open == Some(QuickControlKind::Network) {
+        if let Some(dy) = event
+            .action
+            .text
+            .as_deref()
+            .and_then(|text| text.split_once(','))
+            .and_then(|(_, dy)| dy.parse::<f32>().ok())
+        {
+            scroll_network_rows(snapshot, dy);
+            *reprojection = true;
+        }
+        return true;
+    }
     if action == "scroll" && surfaces.open == Some(QuickControlKind::Audio) {
         if let Some(dy) = event
             .action
@@ -484,6 +500,14 @@ pub fn route_helper_event(
                 // labelled network-action dispatch below so a refused enqueue still
                 // yields one visible terminal outcome instead of being dropped.
                 cancel_network_secret(snapshot, dispatcher);
+            }
+            value
+                if value.starts_with("network.row.forget.")
+                    || value == "network.connected.forget" =>
+            {
+                handle_network_row_forget(value, snapshot, dispatcher);
+                *reprojection = true;
+                return true;
             }
             value if value.starts_with("network.saved.forget.") => {
                 let slot = value["network.saved.forget.".len()..]
@@ -634,4 +658,84 @@ fn network_action_label(action: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The password surface owns input until it closes. Key text never enters the
+/// document or logs, and a cancelled identity cannot immediately reopen.
+fn route_password_event(
+    event: &flamewm_ui_x11::SurfaceEvent,
+    surfaces: &mut HelperSurfaces,
+    snapshot: &mut QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+    reprojection: &mut bool,
+) -> bool {
+    let action = event.action.action.as_str();
+    let release = event.action.phase == ActionPhase::Release;
+    let mut cancel = release
+        && (action == OUTSIDE_RELEASE_ACTION
+            || (action != "keyboard.input"
+                && Some(event.surface) == surfaces.password_dialog
+                && !event.action.inside));
+    let mut submit = false;
+    if action == "__flamewm.ui.key" && event.action.phase == ActionPhase::Press {
+        if let Some(payload) = event.action.text.as_deref() {
+            if let Some(next) = flamewm_shell::focus_keys::tab_focus_after(
+                payload,
+                Some(surfaces.password_focus),
+                3,
+            ) {
+                surfaces.password_focus = next;
+                *reprojection = true;
+            }
+        }
+        return true;
+    }
+    if action == "keyboard.input" && release {
+        if let Some(text) = event.action.text.as_deref() {
+            match text {
+                "\u{1b}" => cancel = true,
+                "\r" | "\n" => {
+                    if surfaces.password_focus == 1 {
+                        cancel = true;
+                    } else {
+                        submit = true;
+                    }
+                }
+                "\u{8}" | "\u{7f}" if surfaces.password_focus == 0 => {
+                    snapshot.network_secret.pop();
+                    snapshot.network_secret_masked_len = snapshot.network_secret.chars().count();
+                    *reprojection = true;
+                }
+                " " if surfaces.password_focus == 1 => cancel = true,
+                " " if surfaces.password_focus == 2 => submit = true,
+                text if surfaces.password_focus == 0 && !text.chars().any(char::is_control) => {
+                    snapshot.network_secret.push_str(text);
+                    snapshot.network_secret_masked_len = snapshot.network_secret.chars().count();
+                    snapshot.network_secret_error = false;
+                    *reprojection = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if release && Some(event.surface) == surfaces.password_dialog && event.action.inside {
+        match action {
+            "wifi.password.focus" => {
+                surfaces.password_focus = 0;
+                *reprojection = true;
+            }
+            "wifi.password.cancel" => cancel = true,
+            "wifi.password.submit" => submit = true,
+            _ => {}
+        }
+    }
+    if cancel {
+        surfaces.password_dismissed = surfaces.password_identity;
+        cancel_network_secret(snapshot, dispatcher);
+        *reprojection = true;
+    } else if submit {
+        submit_network_secret(snapshot, dispatcher);
+        *reprojection = true;
+    }
+    true
 }

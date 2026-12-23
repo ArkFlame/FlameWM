@@ -27,3 +27,6 @@ pub(crate) const OUTSIDE_RELEASE_ACTION: &str = "surface.outside.release";
 /// Minimum spacing between audio slider drag writes to the mutation queue. Motion inside the
 /// window keeps only the newest value; release and every close path flush the held value.
 pub(crate) const AUDIO_DRAG_WRITE_INTERVAL: Duration = Duration::from_millis(30);
+
+pub(crate) const WIFI_PASSWORD_ARTIFACT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-wifi-password.rwr"));

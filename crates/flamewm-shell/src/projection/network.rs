@@ -86,6 +86,7 @@ pub fn project_network_status(
     document: &mut impl UiDocumentAccess,
     error: Option<&str>,
 ) -> Result<(), String> {
+    document.visible("network-action-error", error.is_some())?;
     document.text_ref("network-action-error", error.unwrap_or_default())
 }
 
@@ -301,8 +302,23 @@ pub fn project_network_full(
                 && snapshot.system.network.wifi_hardware_enabled,
         )?;
         document.visible("network-disconnect", popover.can_disconnect)?;
-        let secret_masked = network.pending_secret.is_some();
-        document.visible("network-secret", secret_masked)?;
+        let connected_profile = connected
+            .as_ref()
+            .map(|row| row.profile_path.as_str())
+            .filter(|path| !path.is_empty());
+        project_wifi_forget(
+            document,
+            "network-connected-forget",
+            connected_profile,
+            forget_confirmation,
+            network.generation,
+            true,
+        )?;
+        document.visible(
+            "network-forget-note",
+            crate::taskbar::status::network::has_unlisted_saved_profiles(network),
+        )?;
+
         let pending_secret_path = network
             .pending_secret
             .as_ref()
@@ -340,74 +356,19 @@ pub fn project_network_full(
                     status.push_str(&adapter);
                 }
             }
+            let forget_id = format!("{slot_id}-forget");
+            project_wifi_forget(
+                document,
+                &forget_id,
+                row.map(|row| row.profile_path.as_str())
+                    .filter(|path| !path.is_empty()),
+                forget_confirmation,
+                network.generation,
+                false,
+            )?;
             document.visible(&slot_id, row.is_some())?;
             document.text_ref(&name_id, row.map_or("", |row| row.label.as_str()))?;
             document.text_ref(&status_id, &status)?;
-        }
-        let profiles = &network.wifi_profiles;
-        document.visible("network-saved-empty", profiles.is_empty())?;
-        // Same scratch-buffer scheme as the slot rows above: five ids per saved row, rebuilt
-        // in place instead of five `format!` allocations per row per projection.
-        let mut forget_id = String::with_capacity(32);
-        let mut auto_id = String::with_capacity(32);
-        for index in 0..8 {
-            slot_id.clear();
-            let _ = write!(slot_id, "network-saved-row-{}", index + 1);
-            name_id.clear();
-            let _ = write!(name_id, "network-saved-name-{}", index + 1);
-            status_id.clear();
-            let _ = write!(status_id, "network-saved-status-{}", index + 1);
-            forget_id.clear();
-            let _ = write!(forget_id, "network-saved-forget-{}", index + 1);
-            auto_id.clear();
-            let _ = write!(auto_id, "network-saved-autoconnect-{}", index + 1);
-            let row_id = slot_id.as_str();
-            if let Some(profile) = profiles.get(index) {
-                document.visible(row_id, true)?;
-                document.text_ref(&name_id, &profile.id)?;
-                document.text_ref(
-                    &status_id,
-                    if profile.autoconnect {
-                        "Autoconnect on"
-                    } else {
-                        "Autoconnect off"
-                    },
-                )?;
-                document.text_ref(
-                    &forget_id,
-                    if forget_confirmation.is_some_and(|(path, revision)| {
-                        path == &profile.path && *revision == network.generation
-                    }) {
-                        "Confirm"
-                    } else {
-                        "Forget"
-                    },
-                )?;
-                document.attribute(
-                    &forget_id,
-                    "disabled",
-                    if profile.active { "true" } else { "false" },
-                )?;
-                document.attribute(
-                    &forget_id,
-                    "title",
-                    if profile.active {
-                        "Disconnect first"
-                    } else {
-                        "Forget saved network"
-                    },
-                )?;
-                document.attribute(
-                    &auto_id,
-                    "aria-pressed",
-                    if profile.autoconnect { "true" } else { "false" },
-                )?;
-            } else {
-                document.visible(row_id, false)?;
-                document.text_ref(&name_id, "")?;
-                document.text_ref(&status_id, "")?;
-                document.text_ref(&forget_id, "Forget")?;
-            }
         }
     } else {
         // The dedicated connected row above already names the connection; repeating
@@ -434,13 +395,8 @@ pub fn project_network_full(
         document.visible("network-wifi-toggle", false)?;
         document.visible("network-scan", false)?;
         document.visible("network-disconnect", false)?;
-        document.visible("network-secret", false)?;
-        document.visible("network-saved-empty", false)?;
-        for index in 0..8 {
-            slot_id.clear();
-            let _ = write!(slot_id, "network-saved-row-{}", index + 1);
-            document.visible(&slot_id, false)?;
-        }
+        document.visible("network-connected-forget", false)?;
+        document.visible("network-forget-note", false)?;
     }
     // `NetworkView::visible` is the availability matrix: hidden only when Unavailable,
     // or when the dedicated connected row already renders the connection (above).
@@ -450,6 +406,39 @@ pub fn project_network_full(
             && connected.is_none(),
     )?;
     Ok(())
+}
+
+/// Show Forget only for an unambiguous saved profile. The confirmation is
+/// fenced by the profile object path and the NetworkManager generation.
+fn project_wifi_forget(
+    document: &mut impl UiDocumentAccess,
+    id: &str,
+    profile: Option<&str>,
+    confirmation: Option<&(String, u64)>,
+    generation: u64,
+    active: bool,
+) -> Result<(), String> {
+    document.visible(id, profile.is_some())?;
+    let confirming = profile.is_some_and(|path| {
+        confirmation.is_some_and(|(selected, revision)| selected == path && *revision == generation)
+    });
+    document.text_ref(id, if confirming { "Confirm" } else { "Forget" })?;
+    document.attribute(
+        id,
+        "disabled",
+        if active { "true" } else { "false" },
+    )?;
+    document.attribute(
+        id,
+        "title",
+        if active {
+            "Disconnect first"
+        } else if confirming {
+            "Confirm forgetting this network"
+        } else {
+            "Forget saved network"
+        },
+    )
 }
 
 /// Names for the Bluetooth row status: alias when present, address otherwise.
@@ -978,7 +967,7 @@ mod bluetooth_row_tests {
 #[cfg(test)]
 mod network_template_tests {
     use super::*;
-    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, NETWORK_VIEWPORT_HEIGHT};
+    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, network_viewport_height};
     use flamewm_api::system::ServiceAvailability;
 
     const NETWORK_ARTIFACT: &[u8] =
@@ -1001,7 +990,6 @@ mod network_template_tests {
             "network-connected-status".to_owned(),
             "wifi-connected-name".to_owned(),
             "network-filter-value".to_owned(),
-            "network-secret-value".to_owned(),
             "network-action-error".to_owned(),
         ];
         for slot in 1..=8 {
@@ -1034,29 +1022,13 @@ mod network_template_tests {
         &html[start..end]
     }
 
-    // REGRESSION (requirement 1): the dedicated Saved section is gone. The saved
-    // rows are plain rows of the one Wi-Fi list, so the list keeps their space.
-    // MUTATION: re-adding `network-saved-list` or a "Saved" group title flips this.
     #[test]
-    fn wifi_document_has_no_saved_section_and_saved_rows_live_in_the_network_list() {
-        assert!(!NETWORK_HTML.contains("network-saved-list"));
-        assert!(!NETWORK_HTML.contains(">Saved<"));
-        let list = NETWORK_HTML
-            .find("id=\"network-slots\"")
-            .expect("network list");
-        let last_slot = NETWORK_HTML
-            .find("id=\"network-slot-8\"")
-            .expect("last AP row");
-        let first_saved = NETWORK_HTML
-            .find("id=\"network-saved-row-1\"")
-            .expect("first saved row");
-        let error_line = NETWORK_HTML
-            .find("id=\"network-action-error\"")
-            .expect("action error");
-        assert!(
-            list < last_slot && last_slot < first_saved && first_saved < error_line,
-            "saved rows must sit inside the Wi-Fi list, after the AP rows"
-        );
+    fn wifi_document_has_one_list_with_forget_on_each_row() {
+        assert!(!NETWORK_HTML.contains("network-saved-"));
+        assert!(NETWORK_HTML.contains("id=\"network-connected-forget\""));
+        for n in 1..=8 {
+            assert!(NETWORK_HTML.contains(&format!("id=\"network-slot-{n}-forget\"")));
+        }
     }
 
     // REGRESSION (requirements 2, 3, 5, 6): the controls are icon affordances.
@@ -1572,7 +1544,7 @@ mod network_template_tests {
     // MUTATION: a button without a row layout (children stacked below its box) fails.
     #[test]
     fn wifi_switch_geometry_is_inside_button_and_clear_of_connected_row() {
-        const POPUP: (f32, f32) = (461.0, 453.0);
+        const POPUP: (f32, f32) = (461.0, 470.0);
         let mut document = network_document();
         let snapshot = network_snapshot("/ap/1", "LinsaFTW", vec![("/ap/1", "LinsaFTW", 72)]);
         {
@@ -1657,7 +1629,7 @@ mod network_template_tests {
         let (first, last) = flamewm_shell_core::status::visible_window(
             20,
             NETWORK_ROW_PITCH,
-            NETWORK_VIEWPORT_HEIGHT,
+            network_viewport_height(&snapshot.system.network),
             0,
         );
         let shown = last - first;
@@ -1709,6 +1681,7 @@ mod network_template_tests {
             .pending_secret = Some(flamewm_api::system::NetworkSecretRequestSnapshot {
             request_id: 7,
             access_point_path: "/ap/2".to_owned(),
+            authentication_retry: false,
         });
         let mut recorder = NetworkRecorder::new(&mut document);
         project_network(&mut recorder, &snapshot).expect("network projection must succeed");
@@ -1717,7 +1690,7 @@ mod network_template_tests {
             "42% · secured · password required"
         );
         assert_eq!(recorder.texts["network-slot-2-status"], "30% · secured");
-        assert_eq!(recorder.visible.get("network-secret"), Some(&true));
+
     }
 
     // REGRESSION: static connection sentences are borrowed from the binary; only the

@@ -26,14 +26,69 @@ pub const NETWORK_ROW_GAP: u32 = 2;
 /// Effective row pitch. `VirtualListModel::row_height` is a pitch, so the
 /// gap is folded in here rather than modeled separately.
 pub const NETWORK_ROW_PITCH: u32 = NETWORK_ROW_HEIGHT + NETWORK_ROW_GAP;
-/// Scrollable list height from `.network-slots { max-height:180px; overflow-y:auto; }`
-/// in `ui/shell/flamewm.css`. `ui/shell/network.html` keeps the class rule and only
-/// makes the list flex-grow inside the Wi-Fi card, so saved rows share this viewport.
-pub const NETWORK_VIEWPORT_HEIGHT: u32 = 180;
+/// Conservative list height in the Wi-Fi card when a connection is present.
+pub const NETWORK_VIEWPORT_HEIGHT: u32 = 250;
+
+/// True when a saved profile has no visible Forget row: it is out of range, or its
+/// active connection cannot be matched to exactly one profile. The popup states this
+/// limitation instead of silently making those profiles impossible to forget.
+#[must_use]
+pub fn has_unlisted_saved_profiles(network: &NetworkSnapshot) -> bool {
+    let active_count = network
+        .wifi_profiles
+        .iter()
+        .filter(|profile| profile.active)
+        .count();
+    let active_path = network.active_access_point_path.as_str();
+    let active_ap_present = network
+        .access_points
+        .iter()
+        .any(|access_point| access_point.path == active_path);
+    network.wifi_profiles.iter().any(|profile| {
+        let in_scan = network
+            .access_points
+            .iter()
+            .any(|access_point| access_point.profile_path == profile.path);
+        let connected_fallback =
+            profile.active && active_count == 1 && !active_path.is_empty() && !active_ap_present;
+        !in_scan && !connected_fallback
+    })
+}
+
+/// The connected row occupies one row of the card when present; VPN rows and the
+/// out-of-range note consume list space.
+#[must_use]
+pub fn network_viewport_height(network: &NetworkSnapshot) -> u32 {
+    let mut available =
+        NETWORK_VIEWPORT_HEIGHT + if network.active_access_point_path.is_empty() {
+            NETWORK_ROW_PITCH
+        } else {
+            0
+        };
+    // VPN controls precede the Wi-Fi rows in the same list.
+    available = available
+        .saturating_sub((network.vpn_profiles.len().min(4) as u32) * NETWORK_ROW_PITCH);
+    if has_unlisted_saved_profiles(network) {
+        available = available.saturating_sub(NETWORK_ROW_PITCH);
+    }
+    available.max(NETWORK_ROW_PITCH)
+}
+
+/// Count the same filtered rows that the viewport projects.
+#[must_use]
+pub fn filtered_network_count(
+    network: &NetworkSnapshot,
+    query: &flamewm_shell_core::status::NetworkQuery,
+) -> usize {
+    available_access_points(network)
+        .filter(|ap| query.matches(&row_label(ap)))
+        .count()
+}
+
 /// Rows the viewport covers: `ceil(viewport / pitch)`. The ceiling is the
 /// bounded overscan policy shared with `VirtualListModel` (and the audio
 /// popover): the partially visible bottom row is included, then the window is
-/// capped at [`NETWORK_SLOT_COUNT`]. With 180 / 50 this is 4.
+/// capped at [`NETWORK_SLOT_COUNT`]. With 250 / 50 this is 5.
 pub const NETWORK_VISIBLE_ROWS: usize = {
     let rows = NETWORK_VIEWPORT_HEIGHT.div_ceil(NETWORK_ROW_PITCH) as usize;
     if rows < NETWORK_SLOT_COUNT {
@@ -57,6 +112,7 @@ pub struct NetworkRowView {
     pub secured: bool,
     pub security: NetworkSecurity,
     pub known: bool,
+    pub profile_path: String,
     pub connected: bool,
 }
 
@@ -133,6 +189,7 @@ fn visible_row(slot: usize, access_point: &NetworkAccessPointSnapshot) -> Networ
         secured: access_point.secured,
         security: access_point.security,
         known: access_point.known,
+        profile_path: access_point.profile_path.clone(),
         connected: false,
     }
 }
@@ -154,7 +211,7 @@ pub fn project_visible_rows(
         flamewm_ui_core::virtual_list::VirtualListModel {
             row_count,
             row_height: NETWORK_ROW_PITCH,
-            viewport_height: NETWORK_VIEWPORT_HEIGHT,
+            viewport_height: network_viewport_height(network),
             scroll_offset,
         }
         .visible_rows()
@@ -314,7 +371,15 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             strength_percent: network.strength_percent.min(100),
             secured: false,
             security: NetworkSecurity::Unknown,
-            known: false,
+            known: network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1,
+            profile_path: network
+                .wifi_profiles
+                .iter()
+                .find(|profile| profile.active)
+                .filter(|_| {
+                    network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1
+                })
+                .map_or_else(String::new, |profile| profile.path.clone()),
             connected: true,
         },
     };

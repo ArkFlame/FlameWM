@@ -14,6 +14,8 @@ pub(super) struct ConnectAttempt {
     pub(super) activating: bool,
     /// Credentials were rejected before the add reply named the created profile.
     pub(super) auth_failed: bool,
+    /// The device reported a reason consistent with rejected credentials.
+    pub(super) authentication_retry: bool,
 }
 
 /// Follow-up the provider must perform for an attempt signal. The tracker only decides.
@@ -24,10 +26,12 @@ pub(super) enum AttemptEffect {
     RetryNewNetwork {
         access_point: String,
         profile: Option<String>,
+        authentication_retry: bool,
     },
     /// Keep the saved profile and reopen the prompt for its access point.
     RetrySavedNetwork {
         access_point: String,
+        authentication_retry: bool,
     },
 }
 
@@ -48,6 +52,7 @@ impl ConnectAttempts {
             profile: None,
             activating: false,
             auth_failed: false,
+            authentication_retry: false,
         });
         self.next_id
     }
@@ -127,7 +132,12 @@ impl ConnectAttempts {
         };
         match state {
             DEVICE_STATE_DISCONNECTED if !activating => AttemptEffect::None,
-            DEVICE_STATE_FAILED if is_credential_reason(reason) => self.on_credentials_rejected(),
+            DEVICE_STATE_FAILED if is_credential_reason(reason) => {
+                self.on_credentials_rejected(matches!(
+                    reason,
+                    DEVICE_REASON_NO_SECRETS | DEVICE_REASON_SUPPLICANT_DISCONNECT
+                ))
+            }
             DEVICE_STATE_DISCONNECTED | DEVICE_STATE_ACTIVATED | DEVICE_STATE_FAILED => {
                 self.current = None;
                 AttemptEffect::None
@@ -136,12 +146,13 @@ impl ConnectAttempts {
         }
     }
 
-    pub(super) fn on_credentials_rejected(&mut self) -> AttemptEffect {
+    pub(super) fn on_credentials_rejected(&mut self, authentication_retry: bool) -> AttemptEffect {
         let Some(attempt) = self.current.as_mut() else {
             return AttemptEffect::None;
         };
+        attempt.auth_failed = true;
+        attempt.authentication_retry = authentication_retry;
         if attempt.created && attempt.profile.is_none() {
-            attempt.auth_failed = true;
             return AttemptEffect::None;
         }
         self.current
@@ -155,10 +166,12 @@ pub(super) fn retry_effect(attempt: ConnectAttempt) -> AttemptEffect {
         AttemptEffect::RetryNewNetwork {
             access_point: attempt.access_point,
             profile: attempt.profile,
+            authentication_retry: attempt.authentication_retry,
         }
     } else {
         AttemptEffect::RetrySavedNetwork {
             access_point: attempt.access_point,
+            authentication_retry: attempt.authentication_retry,
         }
     }
 }
@@ -943,6 +956,15 @@ impl NetworkManagerProvider {
                     let effect = self.attempts.on_request_failed(attempt);
                     return self.apply_attempt_effect(effect);
                 }
+                PendingRequest::WifiActiveProfile {
+                    generation,
+                    device,
+                    active,
+                    probe,
+                } => {
+                    self.settle_wifi_active_profile(generation, &device, &active, probe, None);
+                    return Ok(());
+                }
                 PendingRequest::Devices { generation }
                 | PendingRequest::DeviceProperties { generation, .. }
                 | PendingRequest::WirelessProperties { generation, .. }
@@ -1150,10 +1172,21 @@ impl NetworkManagerProvider {
                     .retain(|_, properties| live_devices.contains(&properties.device));
                 if (self.wifi_devices.len(), self.access_points.len()) != before {
                     self.publish_access_points();
+                    self.publish_wifi_profiles();
                 }
                 for device in devices {
                     self.queue_device_properties(generation, device)?;
                 }
+                Ok(())
+            }
+            PendingRequest::WifiActiveProfile {
+                generation,
+                device,
+                active,
+                probe,
+            } => {
+                let profile = vpn::active_profile_from_items(&items).ok();
+                self.settle_wifi_active_profile(generation, &device, &active, probe, profile);
                 Ok(())
             }
             PendingRequest::DeviceProperties { generation, device } => {
@@ -1166,14 +1199,24 @@ impl NetworkManagerProvider {
                 }
                 let properties = parse_device_properties(items.first())?;
                 if properties.is_wifi {
-                    let (last_scan, active_access_point, existing_interface) = self
+                    let (
+                        last_scan,
+                        active_access_point,
+                        existing_interface,
+                        active_profile,
+                        active_profile_probe,
+                    ) = self
                         .wifi_devices
                         .get(&device)
                         .map(|wifi| {
+                            let same_active =
+                                wifi.active_connection == properties.active_connection;
                             (
                                 wifi.last_scan,
                                 wifi.active_access_point.clone(),
                                 wifi.interface.clone(),
+                                same_active.then(|| wifi.active_profile.clone()).flatten(),
+                                same_active.then_some(wifi.active_profile_probe).flatten(),
                             )
                         })
                         .unwrap_or_default();
@@ -1189,10 +1232,15 @@ impl NetworkManagerProvider {
                             },
                             active_connection: properties.active_connection,
                             active_access_point,
+                            active_profile,
+                            active_profile_probe,
                             last_scan,
                             state: properties.state,
                         },
                     );
+                    self.queue_wifi_active_profile(generation, &device)?;
+                    self.publish_wifi_profiles();
+                    self.publish_access_points();
                     self.refresh_active_access_point();
                     if self
                         .wifi_devices
@@ -1407,6 +1455,14 @@ impl NetworkManagerProvider {
                 secret_key,
                 reply,
             } => {
+                // Preserve the retry reason when NetworkManager asks for the same
+                // credential again after a rejected attempt.
+                let previous_retry = self
+                    .controller
+                    .snapshot()
+                    .pending_secret
+                    .filter(|request| request.authentication_retry)
+                    .map(|request| request.access_point_path);
                 // A failed cancel of the previous context must not drop this reply: log it and
                 // continue, so the new request is still stored or answered below.
                 if let Err(error) = self.cancel_secret_context() {
@@ -1430,7 +1486,11 @@ impl NetworkManagerProvider {
                         "NetworkManager secret request has no saved access point",
                     ));
                 };
-                let request = match self.controller.request_secret_from_agent(access_point_path) {
+                let retry = previous_retry.as_ref() == Some(&access_point_path);
+                let request = match self
+                    .controller
+                    .request_secret_from_agent_with_retry(access_point_path, retry)
+                {
                     Ok(request) => request,
                     Err(error) => {
                         // NetworkManager waits on this call until its own timeout unless it

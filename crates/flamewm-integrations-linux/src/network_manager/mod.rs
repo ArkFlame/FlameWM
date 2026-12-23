@@ -127,6 +127,13 @@ enum PendingRequest {
         generation: u64,
         device: String,
     },
+    /// Resolve an active connection object to its settings profile object.
+    WifiActiveProfile {
+        generation: u64,
+        device: String,
+        active: String,
+        probe: u64,
+    },
     WirelessProperties {
         generation: u64,
         device: String,
@@ -280,10 +287,19 @@ impl ProfileRefresh {
 struct WifiDevice {
     interface: String,
     active_connection: String,
+    /// Settings.Connection path reported by Connection.Active.Connection.
+    active_profile: Option<String>,
+    active_profile_probe: Option<u64>,
     active_access_point: String,
     last_scan: Option<i64>,
     /// `NMDeviceState`; scans are only requested from `DISCONNECTED` (30) or later.
     state: u32,
+}
+
+impl WifiDevice {
+    fn accepts_active_profile_reply(&self, active: &str, probe: u64) -> bool {
+        self.active_connection == active && self.active_profile_probe == Some(probe)
+    }
 }
 
 /// Event-driven `NetworkManager` provider. Native replies and signals are sole state authority.
@@ -307,6 +323,7 @@ pub struct NetworkManagerProvider {
     wifi_profile_metadata: BTreeMap<String, (String, bool)>,
     profile_refresh: Option<ProfileRefresh>,
     next_profile_refresh: u64,
+    next_active_profile_probe: u64,
     /// Requested `WirelessEnabled` target while its property write is unconfirmed.
     wifi_pending: Option<bool>,
     secret_prompt: Option<SecretPrompt>,
@@ -360,6 +377,7 @@ impl NetworkManagerProvider {
             wifi_profile_metadata: BTreeMap::new(),
             profile_refresh: None,
             next_profile_refresh: 0,
+            next_active_profile_probe: 0,
             wifi_pending: None,
             secret_prompt: None,
             secret_context: None,
@@ -523,6 +541,44 @@ impl NetworkManagerProvider {
         self.publish_status();
     }
 
+    /// Apply only the reply for the current device, active object and probe.
+    fn settle_wifi_active_profile(
+        &mut self,
+        generation: u64,
+        device: &str,
+        active: &str,
+        probe: u64,
+        profile: Option<String>,
+    ) {
+        if generation != self.controller.generation() {
+            return;
+        }
+        let Some(wifi) = self.wifi_devices.get_mut(device) else {
+            return;
+        };
+        if !wifi.accepts_active_profile_reply(active, probe) {
+            return;
+        }
+        wifi.active_profile_probe = None;
+        wifi.active_profile = profile;
+        self.publish_wifi_profiles();
+        self.publish_access_points();
+    }
+
+    /// Deletion is unsafe while an active device's settings path is unresolved.
+    fn check_wifi_profile_inactive(&self, path: &str) -> FlameResult<()> {
+        if self
+            .wifi_devices
+            .values()
+            .any(|device| wifi_profile_may_be_active(device, path))
+        {
+            return Err(FlameError::unavailable(
+                "disconnect the active Wi-Fi connection before forgetting its profile",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_wifi_profiles(&mut self) {
         self.status.snapshot.wifi_profiles = self
             .wifi_profile_metadata
@@ -534,7 +590,7 @@ impl NetworkManagerProvider {
                 active: self
                     .wifi_devices
                     .values()
-                    .any(|device| device.active_connection == *path),
+                    .any(|device| device.active_profile.as_ref() == Some(path)),
             })
             .collect();
         self.status
@@ -671,6 +727,14 @@ impl NetworkManagerProvider {
                 | PendingRequest::AccessPointProperties { generation, .. }
                 | PendingRequest::Profiles { generation, .. } => {
                     degraded |= generation == self.controller.generation();
+                }
+                PendingRequest::WifiActiveProfile {
+                    generation,
+                    device,
+                    active,
+                    probe,
+                } => {
+                    self.settle_wifi_active_profile(generation, &device, &active, probe, None);
                 }
                 PendingRequest::ProfileSettings {
                     generation,
@@ -841,6 +905,10 @@ impl NetworkManagerProvider {
                 known: self
                     .profile_for(&properties.ssid_bytes, properties.security)
                     .is_some(),
+                profile_path: self
+                    .profile_for_row(path, properties)
+                    .unwrap_or_default()
+                    .to_owned(),
             })
             .collect::<Vec<_>>();
         access_points.sort_by(|left, right| {
@@ -872,6 +940,12 @@ impl NetworkManagerProvider {
         self.publish_status();
     }
 
+    /// Resolve a row to its actual active profile, or to the sole compatible saved
+    /// profile. Multiple matching saved profiles must never be deleted by guessing.
+    fn profile_for_row(&self, path: &str, ap: &AccessPointProperties) -> Option<&str> {
+        wifi_profile_for_row(&self.wifi_devices, &self.wireless_profiles, path, ap)
+    }
+
     /// Saved profile path whose SSID bytes and security can authenticate this access point.
     fn profile_for(&self, ssid: &[u8], security: NetworkSecurity) -> Option<&str> {
         self.wireless_profiles.iter().find_map(|(path, profile)| {
@@ -891,6 +965,39 @@ impl NetworkManagerProvider {
         self.wifi_pending = None;
         self.status.snapshot.wifi_pending = None;
     }
+}
+
+/// Select an exact active profile, or a unique compatible saved profile for an
+/// inactive access point. SSID collisions must never select an arbitrary profile.
+fn wifi_profile_for_row<'a>(
+    devices: &BTreeMap<String, WifiDevice>,
+    profiles: &'a BTreeMap<String, WirelessProfile>,
+    path: &str,
+    ap: &AccessPointProperties,
+) -> Option<&'a str> {
+    let matches = |profile: &WirelessProfile| {
+        profile.ssid == ap.ssid_bytes && security_compatible(profile.security, ap.security)
+    };
+    if let Some(device) = devices.get(&ap.device)
+        && device.active_access_point == path
+    {
+        return profiles
+            .get_key_value(device.active_profile.as_deref()?)
+            .filter(|(_, profile)| matches(profile))
+            .map(|(path, _)| path.as_str());
+    }
+    let mut matching = profiles.iter().filter(|(_, profile)| matches(profile));
+    let (path, _) = matching.next()?;
+    matching.next().is_none().then_some(path.as_str())
+}
+
+fn wifi_profile_may_be_active(device: &WifiDevice, path: &str) -> bool {
+    !device.active_connection.is_empty()
+        && device.active_connection != "/"
+        && device
+            .active_profile
+            .as_deref()
+            .is_none_or(|profile| profile == path)
 }
 
 fn object_paths(items: &[MessageItem], context: &str) -> FlameResult<Vec<String>> {

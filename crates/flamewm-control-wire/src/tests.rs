@@ -535,6 +535,7 @@ fn system_fixture() -> SystemSnapshot {
                 secured: true,
                 security: flamewm_api::system::NetworkSecurity::Unknown,
                 known: true,
+                profile_path: "/nm/settings/1".to_owned(),
             }],
             pending_secret: None,
             vpn_profiles: vec![VpnProfileSnapshot {

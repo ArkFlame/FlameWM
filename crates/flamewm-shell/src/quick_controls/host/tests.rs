@@ -11,11 +11,12 @@ pub(super) fn blank_snapshot() -> QuickControlSnapshot {
 fn secret_never_in_logs_or_protocol() {
     // The helper snapshot carries only a masked length, never the
     // secret value; the protocol type carries no secret field.
-    let snapshot = QuickControlSnapshot {
+    let mut snapshot = QuickControlSnapshot {
         audio_tab: AudioTab::Devices,
-        network_secret_masked_len: 8,
+        network_secret_masked_len: 6,
         ..blank_snapshot()
     };
+    snapshot.network_secret.push_str("s3cr3t");
     let debug = format!("{snapshot:?}");
     assert!(
         !debug.contains("s3cr3t"),
@@ -512,10 +513,6 @@ fn red_grab_refusal_rolls_back_the_post_map_open() {
     );
 }
 
-/// Wi-Fi open with `NetworkManager` absent (`ServiceAvailability::Unavailable`) must project
-/// through the real network artifact without a refusal, so the popup maps and shows the
-/// truthful unavailable state. The secret-error node is written on every open (even empty);
-/// it needs a text child in `network.html`, otherwise `document.text` refuses the whole open.
 /// Settings change between two opens: the second stored snapshot drives the shared menu
 /// background colour, alpha and backdrop percents, so the next open uses the new values.
 #[test]
@@ -578,8 +575,6 @@ fn network_open_projects_unavailable_backend_without_refusal() {
         None,
     )
     .expect("unavailable network projects");
-    crate::projection::project_network_secret(&mut document, "").expect("secret prompt projects");
-    document
-        .text("network-secret-error", String::new())
-        .expect("empty secret error projects");
+    crate::projection::project_network_status(&mut document, None)
+        .expect("network status projects");
 }

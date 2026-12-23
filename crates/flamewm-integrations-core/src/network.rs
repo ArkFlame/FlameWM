@@ -22,6 +22,7 @@ pub struct AccessPoint {
     pub secured: bool,
     pub security: NetworkSecurity,
     pub known: bool,
+    pub profile_path: String,
 }
 
 /// True when a saved-profile security can authenticate against an access-point security.
@@ -182,6 +183,7 @@ impl NetworkController {
                 secured: ap.secured,
                 security: ap.security,
                 known: ap.known,
+                profile_path: ap.profile_path.clone(),
             })
             .collect();
         snapshot.pending_secret.clone_from(&self.pending_secret);
@@ -290,6 +292,14 @@ impl NetworkController {
         &mut self,
         access_point_path: String,
     ) -> FlameResult<NetworkSecretRequestSnapshot> {
+        self.request_secret_from_agent_with_retry(access_point_path, false)
+    }
+
+    pub fn request_secret_from_agent_with_retry(
+        &mut self,
+        access_point_path: String,
+        authentication_retry: bool,
+    ) -> FlameResult<NetworkSecretRequestSnapshot> {
         self.ensure_available()?;
         if access_point_path.is_empty()
             || !self
@@ -307,6 +317,7 @@ impl NetworkController {
         let request = NetworkSecretRequestSnapshot {
             request_id: self.next_secret_request_id,
             access_point_path,
+            authentication_retry,
         };
         self.pending_secret = Some(request.clone());
         Ok(request)
@@ -480,6 +491,7 @@ mod tests {
                     secured: true,
                     security: NetworkSecurity::WpaPsk,
                     known: false,
+                    profile_path: String::new(),
                 }],
                 ..NetworkStatus::default()
             },
@@ -496,6 +508,7 @@ mod tests {
             NetworkSecretRequestSnapshot {
                 request_id: 1,
                 access_point_path: "/ap/secure".to_owned(),
+                authentication_retry: false,
             }
         );
     }
@@ -522,6 +535,7 @@ mod tests {
                     secured: true,
                     security: NetworkSecurity::WpaPsk,
                     known: true,
+                    profile_path: String::new(),
                 }],
                 networking_enabled: true,
             },
@@ -558,6 +572,7 @@ mod tests {
                     secured: false,
                     security: NetworkSecurity::Open,
                     known: false,
+                    profile_path: String::new(),
                 }],
                 ..NetworkStatus::default()
             },
@@ -588,6 +603,7 @@ mod tests {
                     secured: true,
                     security: NetworkSecurity::WpaPsk,
                     known: false,
+                    profile_path: String::new(),
                 }],
                 ..NetworkStatus::default()
             },

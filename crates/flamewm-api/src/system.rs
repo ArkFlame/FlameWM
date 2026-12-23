@@ -76,12 +76,16 @@ pub struct NetworkAccessPointSnapshot {
     /// Security identity for compatibility decisions; `secured` stays the display lock.
     pub security: NetworkSecurity,
     pub known: bool,
+    /// Saved profile object path matched by raw SSID and security, empty when unknown.
+    pub profile_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkSecretRequestSnapshot {
     pub request_id: u64,
     pub access_point_path: String,
+    /// NetworkManager requested another credential after an authentication failure.
+    pub authentication_retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
