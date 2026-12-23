@@ -11,6 +11,7 @@ flamewm-api = { path = "../flamewm-api" }
 flamewm-session-core = { path = "../flamewm-session-core" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
 x11rb.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

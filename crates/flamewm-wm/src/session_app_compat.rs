@@ -501,8 +501,8 @@ pub fn configure(
     )?;
 
     // Regenerate only from original XDG sources, never our own previous copy.
-    // In automatic mode Chromium chooses its saved backend under the KDE
-    // identity. Existing browser flags remain authoritative.
+    // Automatic mode changes the browser identity only for a known saved
+    // KWallet backend. Existing browser flags remain authoritative.
     let wallet =
         flamewm_session_core::resolve_browser_kwallet_version(&first.environment).unwrap_or("auto");
     let opted_out = first

@@ -15,7 +15,12 @@ fn fail(message: &str) -> ExitCode {
 
 // Older session overlays used `unknown` for an unqualified Brave command.
 // Preserve refusal for explicit ambiguous switches and desktop overrides.
-fn effective_version(version: &str, preserve_desktop: bool, args: &[std::ffi::OsString]) -> String {
+fn effective_version(
+    version: &str,
+    preserve_desktop: bool,
+    args: &[std::ffi::OsString],
+    opt_in: Option<&str>,
+) -> String {
     use flamewm_session_core::{BrowserPasswordStore, browser_password_store};
     if version == "unknown" && !preserve_desktop {
         let words = args
@@ -27,6 +32,20 @@ fn effective_version(version: &str, preserve_desktop: bool, args: &[std::ffi::Os
         {
             return "auto".to_owned();
         }
+    }
+    if !preserve_desktop && matches!(version, "5" | "6") {
+        // Old generated overlays may contain a generation inferred from installed
+        // packages. Only a current explicit opt-in can force that backend.
+        return if opt_in
+            == Some(if version == "5" {
+                "kwallet5"
+            } else {
+                "kwallet6"
+            }) {
+            version.to_owned()
+        } else {
+            "auto".to_owned()
+        };
     }
     version.to_owned()
 }
@@ -48,8 +67,14 @@ fn main() -> ExitCode {
         return fail("Missing browser command.");
     };
     let args: Vec<_> = args.collect();
-    let version = effective_version(&version, preserve_desktop, &args);
+    let opt_in = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE")
+        .ok()
+        .or_else(|| std::env::var("FLAMEWM_HELIUM_PASSWORD_STORE").ok());
+    let version = effective_version(&version, preserve_desktop, &args, opt_in.as_deref());
     let mut command = Command::new(program);
+    if !preserve_desktop && matches!(version.as_str(), "5" | "6") {
+        command.arg(format!("--password-store=kwallet{version}"));
+    }
     command.args(args);
     let prepared = if preserve_desktop {
         flamewm_applications::check_kwallet_guard(&version)
@@ -70,10 +95,15 @@ mod tests {
 
     #[test]
     fn old_unqualified_overlay_uses_automatic_kde_identity() {
-        assert_eq!(effective_version("unknown", false, &["%U".into()]), "auto");
-        assert_eq!(effective_version("unknown", true, &[]), "unknown");
+        assert_eq!(
+            effective_version("unknown", false, &["%U".into()], None),
+            "auto"
+        );
+        assert_eq!(effective_version("unknown", true, &[], None), "unknown");
         let args = [OsString::from("--password-store=kwallet")];
-        assert_eq!(effective_version("unknown", false, &args), "unknown");
-        assert_eq!(effective_version("6", false, &[]), "6");
+        assert_eq!(effective_version("unknown", false, &args, None), "unknown");
+        assert_eq!(effective_version("6", false, &[], None), "auto");
+        assert_eq!(effective_version("6", false, &[], Some("kwallet6")), "6");
+        assert_eq!(effective_version("6", true, &[], None), "6");
     }
 }
