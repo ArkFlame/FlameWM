@@ -1898,12 +1898,30 @@ mod tests {
     fn notification_template_accepts_the_complete_theme_projection() {
         let document = decode_document(NOTIFICATION_ARTIFACT).expect("notification template");
         let mut runtime = UiTemplate::new(document).into_runtime_document();
-        let mut document = flamewm_ui_x11::UiDocumentView::from_runtime(&mut runtime, None);
-        settings_projection::project(
-            &mut document,
-            &SettingsSnapshot::new(1),
-            settings_projection::SurfaceKind::NotificationToast,
-        )
-        .expect("notification theme projection");
+        let mut settings = SettingsSnapshot::new(1);
+        settings.values.insert(
+            "appearance".to_owned(),
+            flamewm_api::settings::SettingValue::Text("light".to_owned()),
+        );
+        {
+            let mut document = flamewm_ui_x11::UiDocumentView::from_runtime(&mut runtime, None);
+            settings_projection::project(
+                &mut document,
+                &settings,
+                settings_projection::SurfaceKind::NotificationToast,
+            )
+            .expect("notification theme projection");
+        }
+        let palette = flamewm_ui_core::glass::palette_from_settings(&settings);
+        for (id, expected) in [
+            ("notification-app", palette.muted.0),
+            ("notification-body", palette.text.0),
+        ] {
+            let node = runtime.node_by_id(id).expect("notification text node");
+            let color =
+                runtime.resolve_color(runtime.runtime_style(node, Default::default()).color);
+            let rgb = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
+            assert_eq!(rgb, expected, "{id} follows the light palette");
+        }
     }
 }
