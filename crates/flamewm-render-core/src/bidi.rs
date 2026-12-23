@@ -231,14 +231,21 @@ pub(crate) fn visual(text: &str) -> Visual<'_> {
     // Preserve the logical grapheme boundaries before Arabic presentation-form substitution.
     // UAX #9 W1 assigns combining marks the preceding character's direction. Applying that
     // direction to the entire cluster also keeps joiners and variation selectors with their base.
+    // A cluster whose members are strong letters of another direction (a prepend character such
+    // as U+0600 before an Arabic letter) is left character by character.
     let mut clusters = Vec::new();
     let mut start = 0;
     for grapheme in text.graphemes(true) {
         let end = start + grapheme.chars().count();
         if end > start + 1 {
             let class = classes[start];
-            classes[start + 1..end].fill(class);
-            clusters.push(start..end);
+            if classes[start + 1..end]
+                .iter()
+                .all(|&member| member == class || matches!(member, Class::Neutral | Class::Number))
+            {
+                classes[start + 1..end].fill(class);
+                clusters.push(start..end);
+            }
         }
         start = end;
     }
@@ -549,6 +556,13 @@ mod tests {
         assert_eq!(visual_order("بَت"), "\u{FE96}\u{FE91}\u{064E}");
         // A Latin combining mark also remains attached in mixed-direction text.
         assert_eq!(visual_order("e\u{0301} אב"), "e\u{0301} בא");
+    }
+
+    #[test]
+    fn prepend_character_keeps_the_direction_of_the_letter_after_it() {
+        // U+0600 is a prepend character, so it shares a grapheme with the letter after it. The
+        // letter stays right-to-left and sets the paragraph direction.
+        assert_eq!(visual_order("\u{0600}ب"), "\u{FE8F}\u{0600}");
     }
 
     #[test]
