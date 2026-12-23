@@ -9,7 +9,7 @@ use flamewm_shell_core::TaskVisualState;
 
 use super::panel::PanelGeometryKey;
 use super::*;
-use crate::projection::{TrayState, TASK_LINE_IDLE};
+use crate::projection::{TASK_LINE_IDLE, TrayState};
 
 /// Icon lookup name for one task slot. Wayland app IDs and XWayland classes
 /// may differ from desktop IDs in case or the `.desktop` suffix.
@@ -55,10 +55,7 @@ fn task_icon_name(
 
 /// Resolve only a unique normalized desktop ID. Ambiguous IDs must not select
 /// an arbitrary application's icon.
-fn desktop_icon_for_normalized_id(
-    applications: &[DesktopApplication],
-    id: &str,
-) -> Option<String> {
+fn desktop_icon_for_normalized_id(applications: &[DesktopApplication], id: &str) -> Option<String> {
     let id = flamewm_api::app_identity::normalize_token_cow(id)?;
     let mut matches = applications.iter().filter(|application| {
         flamewm_api::app_identity::normalize_token_cow(application.id.as_str())
@@ -1269,15 +1266,21 @@ mod tests {
         applied.layout.loader_generation = Some(7);
         let px = applied.layout.icon_px[0];
         let image = IconRaster::from(sized_test_image("editor", px));
-        assert!(!cache
-            .apply_task_icon_result(&mut doc, 0, "editor", (px, px), 7, image.clone())
-            .unwrap());
-        assert!(!cache
-            .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 6, image.clone())
-            .unwrap());
-        assert!(cache
-            .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 7, image)
-            .unwrap());
+        assert!(
+            !cache
+                .apply_task_icon_result(&mut doc, 0, "editor", (px, px), 7, image.clone())
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 6, image.clone())
+                .unwrap()
+        );
+        assert!(
+            cache
+                .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 7, image)
+                .unwrap()
+        );
         assert_eq!(doc.images.len(), 3);
     }
 
