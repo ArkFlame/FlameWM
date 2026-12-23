@@ -985,10 +985,9 @@ fn forgetting_captures_only_exact_active_profiles_and_rechecks_identity() {
     // An unidentified active object could belong to the profile being deleted.
     assert!(wifi_active_for_forget(&devices, "/settings/1").is_err());
     devices.get_mut("/device/1").unwrap().active_profile = Some("/settings/2".to_owned());
-    assert!(
-        wifi_active_for_forget(&devices, "/settings/1")
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        wifi_active_for_forget(&devices, "/settings/1").unwrap(),
+        [] as [(String, String); 0]
     );
     let active = wifi_active_for_forget(&devices, "/settings/2").unwrap();
     assert_eq!(
