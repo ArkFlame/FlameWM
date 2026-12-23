@@ -3,6 +3,14 @@
 use super::*;
 use x11rb::protocol::xproto::{EXPOSE_EVENT, ExposeEvent};
 
+/// Bound the work requested by a transient surface's client message.
+fn transient_damage(format: u8, data: [u32; 5]) -> Option<Rect> {
+    if format != 32 || data[2] == 0 || data[3] == 0 || data[2] > 4096 || data[3] > 4096 {
+        return None;
+    }
+    Some(Rect::new(data[0] as i32, data[1] as i32, data[2], data[3]))
+}
+
 /// Intersect root-space damage with a client and return the client-local Expose rectangle.
 fn exposed_client_region(client: Rect, damage: Rect) -> Option<(u16, u16, u16, u16)> {
     let left = i64::from(client.x).max(i64::from(damage.x));
@@ -27,15 +35,9 @@ impl<C: Connection> Wm<'_, C> {
         &mut self,
         event: ClientMessageEvent,
     ) -> Result<(), ReplyError> {
-        if event.format != 32 {
+        let Some(damage) = transient_damage(event.format, event.data.as_data32()) else {
             return Ok(());
-        }
-        let data = event.data.as_data32();
-        // Transient surfaces are small. Ignore malformed requests and bound the work they cause.
-        if data[2] == 0 || data[3] == 0 || data[2] > 4096 || data[3] > 4096 {
-            return Ok(());
-        }
-        let damage = Rect::new(data[0] as i32, data[1] as i32, data[2], data[3]);
+        };
         let candidates: Vec<_> = self
             .clients
             .values()
@@ -91,6 +93,25 @@ impl<C: Connection> Wm<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_malformed_or_oversized_transient_messages() {
+        for (format, width, height) in [
+            (8, 1, 1),
+            (16, 1, 1),
+            (32, 0, 1),
+            (32, 1, 0),
+            (32, 4097, 1),
+            (32, 1, 4097),
+            (32, u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(transient_damage(format, [0, 0, width, height, 0]), None);
+        }
+        assert_eq!(
+            transient_damage(32, [(-10_i32) as u32, 20, 4096, 4096, 0]),
+            Some(Rect::new(-10, 20, 4096, 4096)),
+        );
+    }
 
     #[test]
     fn clips_root_damage_to_client_coordinates() {
