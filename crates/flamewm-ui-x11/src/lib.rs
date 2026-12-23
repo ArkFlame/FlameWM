@@ -64,6 +64,10 @@ pub use flamewm_render_x11::{
     ExternalDrawableSession, ExternalDrawableTarget, SurfaceInputMode as RenderSurfaceInputMode,
     SurfaceRole as RenderSurfaceRole,
 };
+
+/// Char index of the caret nearest `x` for `text` at `size` px (software measure, run-relative).
+pub use flamewm_render_core::glyphs::char_index_at as text_char_index_at;
+
 pub use flamewm_ui::{UiAction, UiEvent};
 
 #[derive(Clone, Debug, PartialEq)]

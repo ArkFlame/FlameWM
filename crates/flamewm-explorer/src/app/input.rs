@@ -12,6 +12,17 @@ pub(crate) const CHOOSER_FOCUS_ROWS: usize = 0;
 const CHOOSER_FOCUS_OPEN: usize = 1;
 const CHOOSER_FOCUS_ALWAYS: usize = 2;
 
+/// UI font size of the path and search fields (`ui/explorer/explorer.css`).
+const FIELD_FONT_PX: f32 = 13.0;
+/// Average advance used for a field click only when no font is installed to measure.
+const FALLBACK_CHAR_ADVANCE: f32 = 7.0;
+
+/// Char index of the field caret nearest `local_x` (px from the text origin), measured in drawn order.
+fn field_char_at(text: &str, local_x: f32) -> usize {
+    flamewm_ui_x11::text_char_index_at(text, FIELD_FONT_PX, local_x)
+        .unwrap_or_else(|| ((local_x / FALLBACK_CHAR_ADVANCE).round().max(0.0)) as usize)
+}
+
 /// Visible chooser rows in section order (default, suggested, more), the same
 /// order the list paints. Headers are derived from these groups and never rows.
 fn chooser_visible(chooser: &OpenWithChooser) -> Vec<usize> {
@@ -546,29 +557,31 @@ impl ExplorerApp {
         // back, forward, up, refresh (4x30px tools, 6px gaps), a 1px separator and two 6px gaps, i.e.
         // x=167; the search field is 150px wide, 196px from the window's right edge (10px toolbar
         // padding, 30px menu button, 6px gap). Its text starts 34px in: 1px border, 9px padding, 16px
-        // icon, 8px gap. Char advance uses an average of 7px for the 13px UI font (no text measurer in
-        // this crate), so caret placement is approximate until measured.
+        // icon, 8px gap. The caret index is measured from the field text at its 13px size, in drawn
+        // order, so right-to-left text maps clicks to the right char. A 7px average advance only applies
+        // when no font is installed.
         if matches!(e.phase, UiActionPhase::Release) {
             self.field_drag = false;
         }
         if matches!(self.edit, Some(EditMode::Path | EditMode::Search)) {
             const ADDRESS_TEXT_X: f32 = 167.0 + 34.0;
             const SEARCH_TEXT_FROM_RIGHT: f32 = 196.0 - 34.0;
-            const CHAR_ADVANCE: f32 = 7.0;
             let origin = match self.edit {
                 Some(EditMode::Search) => self.window.0 - SEARCH_TEXT_FROM_RIGHT,
                 _ => ADDRESS_TEXT_X,
             };
-            let at = (((e.x - origin) / CHAR_ADVANCE).round().max(0.0)) as usize;
+            let local_x = e.x - origin;
             let in_field = matches!(
                 (&self.edit, action),
                 (Some(EditMode::Path), "explorer.address") | (Some(EditMode::Search), "explorer.search")
             );
             if matches!(e.phase, UiActionPhase::Motion) && self.field_drag {
+                let at = field_char_at(&self.field.text, local_x);
                 self.field.extend_to(at);
                 return;
             }
             if matches!(e.phase, UiActionPhase::Press) && e.button == 1 && in_field {
+                let at = field_char_at(&self.field.text, local_x);
                 let now = Instant::now();
                 let double = self
                     .field_click
