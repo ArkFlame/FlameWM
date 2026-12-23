@@ -559,8 +559,11 @@ mod tests {
     fn cancel_mid_copy_leaves_no_partial_destination() {
         let dir = Scratch::new("cancel");
         let src = dir.0.join("big");
-        fs::write(&src, vec![7u8; 3 * 256 * 1024]).unwrap();
+        // Three chunks of the largest size `copy_chunk` picks (1 MiB on a rotating disk).
+        let len = 3 * 1024 * 1024;
+        fs::write(&src, vec![7u8; len]).unwrap();
         let dest = dir.0.join("copy");
+        let chunk = crate::jobs::copy_chunk(&src, &dest) as u64;
         let cancel = CancellationToken::new();
         let mut seen = 0_u64;
         let error = copy_publish(&src, &dest, false, &cancel, &mut |n| {
@@ -569,10 +572,10 @@ mod tests {
         })
         .expect_err("cancelled copy must fail");
         assert_eq!(classify(&error), FailureKind::Cancelled);
-        assert_eq!(seen, 256 * 1024, "cancel is checked per chunk");
+        assert_eq!(seen, chunk, "cancel is checked per chunk");
         assert!(!dest.exists());
         assert_eq!(staging_left(&dir.0), 0);
-        assert_eq!(fs::metadata(&src).unwrap().len(), 3 * 256 * 1024);
+        assert_eq!(fs::metadata(&src).unwrap().len(), len as u64);
     }
 
     #[test]

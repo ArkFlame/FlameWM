@@ -463,7 +463,7 @@ fn rotational(dev: u64) -> Option<bool> {
 /// Chunk for a copy from `from` into directory `to`: the larger of the two devices' sizes, so a
 /// spinning destination still gets large writes and a spinning source gets large reads. Falls back
 /// to a fixed 256 KiB when neither device can be identified.
-fn copy_chunk(from: &Path, to: &Path) -> usize {
+pub(crate) fn copy_chunk(from: &Path, to: &Path) -> usize {
     let source = fs::symlink_metadata(from).ok().map(|m| chunk_for_device(m.dev()));
     let target = to
         .parent()
