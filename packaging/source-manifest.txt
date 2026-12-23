@@ -89,6 +89,7 @@ ui/
 @exec tools/test_bench_flamewm_session_memory.py
 @exec tools/flamewm_cpu_workloads.py
 @exec scripts/check
+@exec scripts/check-titlebar-hover-outline
 @exec scripts/cleanup_bloat_v1.sh
 @exec scripts/package-source-archive
 @exec scripts/settings-acceptance
