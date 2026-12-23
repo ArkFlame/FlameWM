@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppIdentityInput {
     pub desktop_id: String,
@@ -38,12 +36,20 @@ pub fn resolve_identity(input: &AppIdentityInput) -> String {
 
 #[must_use]
 pub fn merge_pinned_running(pinned: &[String], running: &[String]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
+    let known: Vec<&str> = pinned.iter().chain(running).map(String::as_str).collect();
+    let mut seen: Vec<&str> = Vec::new();
     pinned
         .iter()
         .chain(running)
-        .map(|value| normalize_identity(value))
-        .filter(|value| seen.insert(value.clone()))
+        .filter_map(|value| {
+            if seen.iter().any(|existing| {
+                flamewm_api::app_identity::same_identity_among(value, existing, &known)
+            }) {
+                return None;
+            }
+            seen.push(value.as_str());
+            Some(normalize_identity(value))
+        })
         .collect()
 }
 

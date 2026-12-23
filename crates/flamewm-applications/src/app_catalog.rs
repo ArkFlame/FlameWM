@@ -26,12 +26,84 @@ impl WindowApplicationIdentity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MatchIndex {
+    Unique(usize),
+    Ambiguous,
+}
+
+fn insert_match(
+    map: &mut std::collections::BTreeMap<String, MatchIndex>,
+    key: String,
+    index: usize,
+) {
+    if key.is_empty() {
+        return;
+    }
+    match map.get(&key) {
+        Some(MatchIndex::Unique(existing)) if *existing == index => {}
+        Some(_) => {
+            map.insert(key, MatchIndex::Ambiguous);
+        }
+        None => {
+            map.insert(key, MatchIndex::Unique(index));
+        }
+    }
+}
+
+/// App tokens carried by the entry's Exec command. Plain programs index their
+/// basename; Flatpak/Snap wrappers index the launched application id instead of the
+/// generic `flatpak`/`snap` binary, which every such app shares.
+fn exec_identity_tokens(argv: &[String], exec: &str) -> Vec<String> {
+    let program = argv
+        .first()
+        .map(String::as_str)
+        .or_else(|| exec.split_whitespace().next());
+    let Some(program) = program else {
+        return Vec::new();
+    };
+    let Some(base) = exec_basename(program) else {
+        return Vec::new();
+    };
+    let base = base.to_ascii_lowercase();
+    let flatpak = base == "flatpak";
+    if !flatpak && base != "snap" {
+        return vec![base];
+    }
+    let mut tokens = Vec::new();
+    let mut after_run = false;
+    for arg in argv.iter().skip(1).map(String::as_str) {
+        if !after_run {
+            if arg == "run" {
+                after_run = true;
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        let Some(token) = flamewm_api::app_identity::normalize_token(arg) else {
+            continue;
+        };
+        // Flatpak app ids are reverse-DNS; Snap names are bare, so the first
+        // non-option argument after `run` is the launched app either way.
+        if flatpak && !token.contains('.') {
+            continue;
+        }
+        tokens.push(token.clone());
+        tokens.extend(flamewm_api::app_identity::identity_aliases(&token));
+        break;
+    }
+    tokens
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApplicationCatalog {
     pub(super) applications: Vec<DesktopEntry>,
-    pub(super) by_wm_class: std::collections::BTreeMap<String, usize>,
-    pub(super) by_stem: std::collections::BTreeMap<String, usize>,
-    pub(super) by_exec: std::collections::BTreeMap<String, usize>,
+    pub(super) by_wm_class: std::collections::BTreeMap<String, MatchIndex>,
+    pub(super) by_id: std::collections::BTreeMap<String, MatchIndex>,
+    pub(super) by_stem: std::collections::BTreeMap<String, MatchIndex>,
+    pub(super) by_exec: std::collections::BTreeMap<String, MatchIndex>,
     /// Lowercased search haystacks, one row per entry, built once in `rebuild_indexes`.
     /// `search` runs on every Start keystroke; rebuilding these per query cost a fresh
     /// `String` per field of every entry each time.
@@ -96,6 +168,7 @@ impl ApplicationCatalog {
         #[cfg(test)]
         SEARCH_INDEX_BUILDS.with(|reads| reads.set(reads.get() + 1));
         self.by_wm_class.clear();
+        self.by_id.clear();
         self.by_stem.clear();
         self.by_exec.clear();
         self.search_fields = self
@@ -115,25 +188,17 @@ impl ApplicationCatalog {
             .collect();
         for (index, entry) in self.applications.iter().enumerate() {
             let wm_class = entry.application.startup_wm_class.trim();
-            if !wm_class.is_empty() {
-                self.by_wm_class
-                    .entry(wm_class.to_ascii_lowercase())
-                    .or_insert(index);
+            if let Some(key) = flamewm_api::app_identity::normalize_token(wm_class) {
+                insert_match(&mut self.by_wm_class, key, index);
             }
-            for stem in id_stems(&entry.id) {
-                self.by_stem
-                    .entry(stem.to_ascii_lowercase())
-                    .or_insert(index);
+            if let Some(id) = flamewm_api::app_identity::normalize_token(entry.id.as_str()) {
+                insert_match(&mut self.by_id, id, index);
             }
-            if let Some(base) = entry
-                .application
-                .argv
-                .first()
-                .and_then(|program| exec_basename(program))
-            {
-                self.by_exec
-                    .entry(base.to_ascii_lowercase())
-                    .or_insert(index);
+            for alias in flamewm_api::app_identity::identity_aliases(entry.id.as_str()) {
+                insert_match(&mut self.by_stem, alias, index);
+            }
+            for token in exec_identity_tokens(&entry.application.argv, &entry.exec) {
+                insert_match(&mut self.by_exec, token, index);
             }
         }
     }
@@ -154,10 +219,28 @@ impl ApplicationCatalog {
     pub fn find(&self, id: &DesktopAppId) -> FlameResult<&DesktopEntry> {
         // Ids are unique (`seen` in from_dirs), so a linear scan over the
         // sorted entries matches the old by_id map without keeping a String per entry.
-        self.applications
+        if let Some(entry) = self
+            .applications
             .iter()
             .find(|entry| entry.id.as_str() == id.as_str())
+        {
+            return Ok(entry);
+        }
+        // Stored pins and window fallback ids can carry a desktop-id alias (no
+        // `.desktop` suffix, different case, Snap id, or a bare reverse-DNS segment).
+        self.find_by_app_token(id.as_str())
             .ok_or_else(|| FlameError::new(ErrorCode::NotFound, "application id not found"))
+    }
+
+    fn find_by_app_token(&self, raw: &str) -> Option<&DesktopEntry> {
+        let token = flamewm_api::app_identity::normalize_token_cow(raw)?;
+        let token: &str = &token;
+        match self.by_id.get(token) {
+            Some(MatchIndex::Unique(index)) => return self.applications.get(*index),
+            Some(MatchIndex::Ambiguous) => return None,
+            None => {}
+        }
+        self.find_by_window_identity(&WindowApplicationIdentity::new(token, token, token))
     }
 
     #[must_use]
@@ -172,21 +255,21 @@ impl ApplicationCatalog {
             identity.wm_class.as_str(),
             identity.executable_basename.as_str(),
         ]
-        .map(|value| {
-            (!value.trim().is_empty()).then(|| {
-                if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                    std::borrow::Cow::Owned(value.to_ascii_lowercase())
-                } else {
-                    std::borrow::Cow::Borrowed(value)
-                }
-            })
-        });
-        // Priorities: StartupWMClass, then desktop-file id stem (e.g. "firefox" from
-        // "org.mozilla.firefox.desktop"), then Exec basename; all exact, case-insensitive.
-        for index_map in [&self.by_wm_class, &self.by_stem, &self.by_exec] {
+        .map(flamewm_api::app_identity::normalize_token_cow);
+        // Priorities: StartupWMClass, then exact desktop-id form, then an unambiguous
+        // Snap/reverse-DNS alias, then Exec basename; all exact, case-insensitive.
+        for index_map in [
+            &self.by_wm_class,
+            &self.by_id,
+            &self.by_stem,
+            &self.by_exec,
+        ] {
             for needle in candidates.iter().flatten() {
-                if let Some(index) = index_map.get(&**needle) {
-                    return self.applications.get(*index);
+                match index_map.get(&**needle) {
+                    Some(MatchIndex::Unique(index)) => return self.applications.get(*index),
+                    // A weak alias shared by two entries must never merge two apps.
+                    Some(MatchIndex::Ambiguous) => return None,
+                    None => {}
                 }
             }
         }
@@ -1207,10 +1290,12 @@ pub fn prepare_application_launch(
             entry.working_dir.clone(),
         ))
     })?;
-    // Same keying as `launch_application_resolved`.
+    // Same keying as `launch_application_resolved`, using the resolved canonical id so
+    // a stored pin alias and the desktop id coalesce as one activation.
+    let canonical = &application.id;
     let permit = match options.uris.as_slice() {
-        [uri] => shared.begin_launch_target(app, LaunchTarget::from_uri(uri)),
-        _ => shared.begin_launch(app),
+        [uri] => shared.begin_launch_target(canonical, LaunchTarget::from_uri(uri)),
+        _ => shared.begin_launch(canonical),
     };
     let Some(permit) = permit else {
         return Ok(None);

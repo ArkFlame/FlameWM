@@ -3,6 +3,7 @@
 //! This crate intentionally contains no X11, D-Bus, `PulseAudio`, toolkit, or async-runtime
 //! dependency. `FlameWM` backends implement the traits in [`ports`].
 
+pub mod app_identity;
 pub mod applications;
 pub mod background;
 pub mod blue_light;
