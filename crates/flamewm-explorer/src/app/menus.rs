@@ -587,14 +587,14 @@ impl ExplorerApp {
         {
             let tx = tx.clone();
             aux_pool().submit(move || {
-                let result = properties::read(&path).map_err(|e| e.to_string());
+                let result = read_for_dialog(&path);
                 if tx.send(WorkerResult::Properties(request, result)).is_ok() {
                     let _ = wake.write_all(&[1]);
                 }
             });
             return;
         }
-        let result = properties::read(&path).map_err(|e| e.to_string());
+        let result = read_for_dialog(&path);
         self.show_properties(result);
     }
 
@@ -662,7 +662,11 @@ impl ExplorerApp {
                 if let Some(Dialog::Properties { props, .. }) = self.dialog.as_mut()
                     && let Ok(fresh) = properties::read(&path)
                 {
-                    *props = fresh;
+                    // The child count is not re-read on the UI thread; keep the one already shown.
+                    *props = properties::Properties {
+                        entries: props.entries,
+                        ..fresh
+                    };
                 }
                 self.model.status = "Permissions changed".into();
                 self.scan();
@@ -670,4 +674,12 @@ impl ExplorerApp {
             Err(error) => self.model.status = format!("Permissions not changed: {error}"),
         }
     }
+}
+
+/// Metadata for the Properties dialog, with a folder's child count. Runs on a worker where possible,
+/// since both the stat and the listing can block on a stale network mount.
+fn read_for_dialog(path: &Path) -> Result<properties::Properties, String> {
+    properties::read(path)
+        .map(properties::Properties::with_child_count)
+        .map_err(|e| e.to_string())
 }

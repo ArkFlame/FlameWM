@@ -19,12 +19,28 @@ pub struct Properties {
     pub mode: u32,
     /// True when the path is a directory (from the same `stat`, no second call needed).
     pub is_dir: bool,
+    pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
+    /// Direct children of a folder, filled by [`Properties::with_child_count`]. `None` for other
+    /// paths, and for a folder that cannot be listed.
+    pub entries: Option<usize>,
     /// Symlink target, not followed. `None` for non-links.
     pub link_target: Option<PathBuf>,
     /// Parsed `.desktop` fields when the path is a regular `.desktop` file.
     pub desktop: Option<DesktopFileDetails>,
+}
+
+impl Properties {
+    /// Counts a folder's direct children. Kept out of [`read`] because a huge folder takes a while to
+    /// list, so only the worker that opens the dialog pays for it.
+    #[must_use]
+    pub fn with_child_count(mut self) -> Self {
+        if self.is_dir {
+            self.entries = fs::read_dir(&self.path).ok().map(Iterator::count);
+        }
+        self
+    }
 }
 
 /// Reads metadata without following symlinks, so a link describes itself.
@@ -48,8 +64,10 @@ pub fn read(path: &Path) -> io::Result<Properties> {
         gid: meta.gid(),
         mode: meta.mode() & 0o7777,
         is_dir: meta.is_dir(),
+        created: meta.created().ok(),
         modified: meta.modified().ok(),
         accessed: meta.accessed().ok(),
+        entries: None,
         link_target,
     })
 }
@@ -171,6 +189,18 @@ fn join_or_dash(items: &[String]) -> String {
     } else {
         items.join("; ")
     }
+}
+
+/// Longest label the detail layout puts in its own column; wider keys stay in the value column.
+const LABEL_CHARS: usize = 20;
+
+/// Splits a `Label: value` detail line into its label and value, for the two-column layout.
+/// Only short labels without a path separator qualify, so a path or a sentence keeps the full width.
+#[must_use]
+pub fn split_label(line: &str) -> Option<(String, String)> {
+    let (label, value) = line.split_once(": ")?;
+    (!label.is_empty() && label.len() <= LABEL_CHARS && !label.contains('/'))
+        .then(|| (label.to_owned(), value.to_owned()))
 }
 
 /// `YYYY-MM-DD HH:MM UTC` for a modification time. Times before the epoch clamp to it.
@@ -341,6 +371,35 @@ mod tests {
         );
         assert!(props.desktop.as_ref().unwrap().no_display);
         assert!(read(&plain).unwrap().desktop.is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn split_label_takes_short_labels_only() {
+        assert_eq!(split_label("Size: 4 KB"), Some(("Size".into(), "4 KB".into())));
+        assert_eq!(
+            split_label("Action New Window: demo --new"),
+            Some(("Action New Window".into(), "demo --new".into()))
+        );
+        // A path or a long sentence with a colon keeps the full width.
+        assert_eq!(split_label("/srv/data: backup"), None);
+        assert_eq!(split_label("Permanently empty the Trash? Note: no undo"), None);
+        assert_eq!(split_label("no separator here"), None);
+    }
+
+    #[test]
+    fn child_count_counts_direct_children_only() {
+        let dir = std::env::temp_dir().join(format!("flame-props-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a"), b"x").unwrap();
+        fs::write(dir.join("sub/b"), b"x").unwrap();
+
+        let folder = read(&dir).unwrap();
+        assert_eq!(folder.entries, None);
+        assert_eq!(folder.with_child_count().entries, Some(2));
+        let file = dir.join("a");
+        assert_eq!(read(&file).unwrap().with_child_count().entries, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

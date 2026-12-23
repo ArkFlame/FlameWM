@@ -142,9 +142,10 @@ struct ChooserIds {
 /// Every template id the projection writes, built once per process. The projection runs on each
 /// input and glide frame, so the roughly one thousand `format!("…-{slot}")` calls it made per frame
 /// were the largest steady-state allocation source in the explorer window.
-/// Body line slots in the shared dialog. Properties of a `.desktop` file need about fifteen
-/// lines; each slot in `explorer.html` (`dialog-line-N`) is shown only while its line has text.
-pub(crate) const DIALOG_LINE_SLOTS: usize = 16;
+/// Body line slots in the shared dialog. A folder's Properties take about ten lines and a `.desktop`
+/// file about twenty; each slot in `explorer.html` (`dialog-line-N`) is shown only while its line has text.
+/// A detail line has a label cell (`dialog-key-N`) and a value cell (`dialog-value-N`).
+pub(crate) const DIALOG_LINE_SLOTS: usize = 24;
 /// Longest body line the dialog shows; longer values end with an ellipsis instead of overflowing.
 const DIALOG_LINE_CHARS: usize = 140;
 /// Longest edge of the Quick Look image, in logical pixels, so the picture fits the panel beside
@@ -176,6 +177,8 @@ struct IdTables {
     crumbs: Vec<String>,
     crumb_seps: Vec<String>,
     dialog_lines: [String; DIALOG_LINE_SLOTS],
+    dialog_keys: [String; DIALOG_LINE_SLOTS],
+    dialog_values: [String; DIALOG_LINE_SLOTS],
     dialog_buttons: [String; 4],
     preview_lines: [String; flamewm_explorer::preview::PREVIEW_LINES],
     chooser: Vec<ChooserIds>,
@@ -236,6 +239,8 @@ impl IdTables {
                 .map(|i| format!("crumb-sep-{i}"))
                 .collect(),
             dialog_lines: std::array::from_fn(|i| format!("dialog-line-{i}")),
+            dialog_keys: std::array::from_fn(|i| format!("dialog-key-{i}")),
+            dialog_values: std::array::from_fn(|i| format!("dialog-value-{i}")),
             dialog_buttons: std::array::from_fn(|i| format!("dialog-b{}", i + 1)),
             preview_lines: std::array::from_fn(|i| format!("preview-line-{i}")),
             chooser: (0..CHOICE_ROWS)
@@ -1829,11 +1834,41 @@ impl ExplorerApp {
     ) -> (String, Vec<String>, [Option<&'static str>; 4]) {
         match dialog {
             Dialog::Properties { props, size, .. } => {
+                // Same order as the common file dialogs: type and location, size and contents, then the
+                // timestamps, permissions and owner.
+                let kind = if props.is_dir {
+                    "Folder"
+                } else if props.link_target.is_some() {
+                    "Link"
+                } else {
+                    "File"
+                };
+                let location = props
+                    .path
+                    .parent()
+                    .map_or_else(|| display_home(&props.path), display_home);
                 let mut lines = vec![
-                    props.path.display().to_string(),
+                    format!("Type: {kind}"),
+                    format!("Location: {location}"),
                     format!(
                         "Size: {}",
                         size.map_or("calculating…".to_owned(), flamewm_api::format::human_size)
+                    ),
+                ];
+                if props.is_dir {
+                    lines.push(match props.entries {
+                        Some(1) => "Contents: 1 item".to_owned(),
+                        Some(count) => format!("Contents: {count} items"),
+                        None => "Contents: unavailable".to_owned(),
+                    });
+                }
+                if let Some(target) = &props.link_target {
+                    lines.push(format!("Link target: {}", display_home(target)));
+                }
+                lines.extend([
+                    format!(
+                        "Created: {}",
+                        props.created.map_or("unknown".to_owned(), properties::format_modified)
                     ),
                     format!(
                         "Modified: {}",
@@ -1841,9 +1876,15 @@ impl ExplorerApp {
                             .modified
                             .map_or("unknown".to_owned(), properties::format_modified)
                     ),
+                    format!(
+                        "Accessed: {}",
+                        props
+                            .accessed
+                            .map_or("unknown".to_owned(), properties::format_modified)
+                    ),
                     format!("Permissions: {}", properties::mode_string(props.mode)),
                     format!("Owner: uid {} · group {}", props.uid, props.gid),
-                ];
+                ]);
                 if let Some(desktop) = &props.desktop {
                     lines.extend(properties::desktop_lines(desktop));
                 }
@@ -1983,14 +2024,27 @@ impl ExplorerApp {
         )?;
         let ids = IdTables::get();
         doc.text("dialog-title", title)?;
+        // Only Properties lines carry a label column; a Confirm or Conflicts sentence keeps full width.
+        let labelled = matches!(dialog, Dialog::Properties { .. });
         let mut lines = lines.into_iter();
-        for id in &ids.dialog_lines {
-            let line = lines.next();
-            doc.visible(id, line.is_some())?;
-            // Hidden slots show nothing, so their text is not rewritten on every projection.
-            if let Some(line) = line {
-                doc.text(id, clip_dialog_line(line))?;
+        for (i, row) in ids.dialog_lines.iter().enumerate() {
+            let Some(line) = lines.next() else {
+                // Hidden slots show nothing, so their text is not rewritten on every projection.
+                doc.visible(row, false)?;
+                continue;
+            };
+            doc.visible(row, true)?;
+            let split = if labelled {
+                properties::split_label(&line)
+            } else {
+                None
+            };
+            let (label, value) = split.map_or((None, line), |(label, value)| (Some(label), value));
+            doc.visible(&ids.dialog_keys[i], label.is_some())?;
+            if let Some(label) = label {
+                doc.text(&ids.dialog_keys[i], label)?;
             }
+            doc.text(&ids.dialog_values[i], clip_dialog_line(value))?;
         }
         for (i, label) in buttons.iter().enumerate() {
             doc.visible(&ids.dialog_buttons[i], label.is_some())?;
