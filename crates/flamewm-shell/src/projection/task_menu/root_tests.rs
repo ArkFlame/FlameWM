@@ -188,6 +188,7 @@ fn task_menu_markup_order_puts_pin_directly_above_close_without_activate() {
     assert_eq!(
         ids,
         [
+            "context-task-move-output",
             "context-task-pin",
             "context-task-unpin",
             "context-task-close"

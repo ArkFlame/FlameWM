@@ -2,9 +2,10 @@
 //! runtime state here. Row identity is the stable row id, never the label.
 
 use flamewm_api::TaskEntryId;
+use flamewm_api::display::OutputSnapshot;
 use flamewm_api::panels::{PanelsSnapshot, TaskEntryKind};
 use flamewm_api::window::WindowSnapshot;
-use flamewm_api::{Point, Rect, Size};
+use flamewm_api::{OutputId, Point, Rect, Size};
 use flamewm_ui_core::MenuEntry;
 use flamewm_ui_core::context_menu::{self, MIN_ROW_WIDTH, MenuMetrics, MenuPart};
 
@@ -12,18 +13,23 @@ use flamewm_ui_core::context_menu::{self, MIN_ROW_WIDTH, MenuMetrics, MenuPart};
 pub const TASK_ROW_CLOSE: &str = "close";
 pub const TASK_ROW_PIN: &str = "pin";
 pub const TASK_ROW_UNPIN: &str = "unpin";
+/// Moves the task's window to the next connected screen, as Plasma's task manager does for the
+/// "Move to Screen" entries. Offered only on a multi-screen desktop while the window runs.
+pub const TASK_ROW_MOVE_OUTPUT: &str = "move-output";
 pub const WORKSPACE_ROW_ACTIVATE: &str = "activate";
 pub const WORKSPACE_ROW_INSERT_AFTER: &str = "insert-after";
 pub const WORKSPACE_ROW_REMOVE: &str = "remove";
 
 /// Rows of the task-entry menu, in visual order. The pin row (Pin or Unpin) sits directly above
 /// Close, which is always last. Clicking the entry itself activates it, so there is no Activate row.
-/// Pinned entries expose Unpin (plus Close while running); unpinned running entries expose Pin and
-/// Close; an unpinned entry without a running window has no menu.
+/// A running entry on a multi-screen desktop leads with the move row. Pinned entries expose Unpin
+/// (plus Close while running); unpinned running entries expose Pin and Close; an unpinned entry
+/// without a running window has no menu.
 #[must_use]
 pub fn task_menu_for_entry(
     snapshot: &PanelsSnapshot,
     windows: &[WindowSnapshot],
+    outputs: &[OutputSnapshot],
     id: &TaskEntryId,
 ) -> Vec<MenuEntry> {
     let Some(entry) = snapshot.tasks.iter().find(|entry| &entry.id == id) else {
@@ -33,25 +39,43 @@ pub fn task_menu_for_entry(
         TaskEntryKind::PinnedSlot { window } => window,
         TaskEntryKind::Window { window } => Some(window),
     };
-    let running =
-        window.is_some_and(|window| windows.iter().any(|snapshot| snapshot.reference == window));
-    if entry.id.is_pinned() {
-        return if running {
-            vec![
-                action(TASK_ROW_UNPIN, "Unpin from taskbar"),
-                action(TASK_ROW_CLOSE, "Close"),
-            ]
-        } else {
+    let live = window
+        .and_then(|window| windows.iter().find(|snapshot| snapshot.reference == window));
+    let Some(live) = live else {
+        return if entry.id.is_pinned() {
             vec![action(TASK_ROW_UNPIN, "Unpin from taskbar")]
+        } else {
+            Vec::new()
         };
+    };
+    let mut menu = Vec::new();
+    if next_output(outputs, Some(&live.output)).is_some() {
+        menu.push(action(TASK_ROW_MOVE_OUTPUT, "Move to next screen"));
     }
-    if !running {
-        return Vec::new();
+    if entry.id.is_pinned() {
+        menu.push(action(TASK_ROW_UNPIN, "Unpin from taskbar"));
+    } else {
+        menu.push(action(TASK_ROW_PIN, "Pin to taskbar"));
     }
-    vec![
-        action(TASK_ROW_PIN, "Pin to taskbar"),
-        action(TASK_ROW_CLOSE, "Close"),
-    ]
+    menu.push(action(TASK_ROW_CLOSE, "Close"));
+    menu
+}
+
+/// The connected output after `current` in snapshot order, wrapping around. An unknown `current`
+/// (or one that is not connected) yields the first connected output. `None` when the only
+/// connected output is `current` itself, or none is connected.
+#[must_use]
+pub fn next_output(outputs: &[OutputSnapshot], current: Option<&OutputId>) -> Option<OutputId> {
+    let connected: Vec<&OutputId> = outputs
+        .iter()
+        .filter(|output| output.connected)
+        .map(|output| &output.id)
+        .collect();
+    let next = match current.and_then(|current| connected.iter().position(|id| *id == current)) {
+        Some(index) => connected[(index + 1) % connected.len()],
+        None => *connected.first()?,
+    };
+    (Some(next) != current).then(|| next.clone())
 }
 
 fn action(id: &str, label: &str) -> MenuEntry {
@@ -162,7 +186,7 @@ mod task_menu_tests {
         let win = WindowRef::new(7, 1);
         let snapshot = panels(vec![window_entry(win)]);
         let entry = TaskEntryId::window(win);
-        let menu = task_menu_for_entry(&snapshot, &[window(7)], &entry);
+        let menu = task_menu_for_entry(&snapshot, &[window(7)], &[], &entry);
         assert_eq!(
             rows(&menu),
             [
@@ -177,7 +201,7 @@ mod task_menu_tests {
         let win = WindowRef::new(7, 1);
         let snapshot = panels(vec![pinned_entry("org.example.term", Some(win))]);
         let entry = TaskEntryId::pinned(&app("org.example.term"));
-        let menu = task_menu_for_entry(&snapshot, &[window(7)], &entry);
+        let menu = task_menu_for_entry(&snapshot, &[window(7)], &[], &entry);
         assert_eq!(
             rows(&menu),
             [
@@ -191,7 +215,7 @@ mod task_menu_tests {
     fn pinned_entry_without_a_running_window_shows_only_unpin() {
         let snapshot = panels(vec![pinned_entry("org.example.term", None)]);
         let entry = TaskEntryId::pinned(&app("org.example.term"));
-        let menu = task_menu_for_entry(&snapshot, &[], &entry);
+        let menu = task_menu_for_entry(&snapshot, &[], &[], &entry);
         assert_eq!(
             rows(&menu),
             [(TASK_ROW_UNPIN.to_owned(), "Unpin from taskbar".to_owned())]
@@ -204,7 +228,7 @@ mod task_menu_tests {
         let snapshot = panels(vec![window_entry(win)]);
         let entry = TaskEntryId::window(win);
         assert_eq!(
-            task_menu_for_entry(&snapshot, &[], &entry),
+            task_menu_for_entry(&snapshot, &[], &[], &entry),
             Vec::<MenuEntry>::new()
         );
     }
@@ -216,11 +240,60 @@ mod task_menu_tests {
         let snapshot = panels(vec![window_entry(first), window_entry(second)]);
         let windows = [window(1), window(2)];
         for win in [first, second] {
-            let menu = task_menu_for_entry(&snapshot, &windows, &TaskEntryId::window(win));
+            let menu = task_menu_for_entry(&snapshot, &windows, &[], &TaskEntryId::window(win));
             let ids: Vec<String> = rows(&menu).into_iter().map(|(id, _)| id).collect();
             assert_eq!(ids, [TASK_ROW_PIN, TASK_ROW_CLOSE]);
             assert!(!ids.iter().any(|id| id == "activate"));
         }
+    }
+
+    fn output(name: &str, connected: bool) -> OutputSnapshot {
+        OutputSnapshot {
+            id: OutputId::new(name),
+            connector: name.to_owned(),
+            edid_identity: String::new(),
+            connected,
+            primary: false,
+            geometry: Rect::default(),
+            current_mode: flamewm_api::ModeId(0),
+            modes: Vec::new(),
+            shell_scale_percent: 100,
+            rotation: flamewm_api::display::Rotation::Normal,
+        }
+    }
+
+    #[test]
+    fn move_row_leads_a_running_task_only_on_a_multi_screen_desktop() {
+        let win = WindowRef::new(7, 1);
+        let snapshot = panels(vec![window_entry(win)]);
+        let entry = TaskEntryId::window(win);
+        let single = [output("out", true), output("B", false)];
+        let multi = [output("out", true), output("B", true)];
+        assert_eq!(
+            rows(&task_menu_for_entry(&snapshot, &[window(7)], &single, &entry)),
+            [
+                (TASK_ROW_PIN.to_owned(), "Pin to taskbar".to_owned()),
+                (TASK_ROW_CLOSE.to_owned(), "Close".to_owned()),
+            ]
+        );
+        let ids: Vec<String> = rows(&task_menu_for_entry(&snapshot, &[window(7)], &multi, &entry))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, [TASK_ROW_MOVE_OUTPUT, TASK_ROW_PIN, TASK_ROW_CLOSE]);
+    }
+
+    #[test]
+    fn next_output_wraps_in_snapshot_order_and_skips_disconnected_outputs() {
+        let outputs = [output("A", true), output("B", false), output("C", true)];
+        let id = |name: &str| Some(OutputId::new(name));
+        assert_eq!(next_output(&outputs, Some(&OutputId::new("A"))), id("C"));
+        assert_eq!(next_output(&outputs, Some(&OutputId::new("C"))), id("A"));
+        // A disconnected or unknown current output starts from the first connected one.
+        assert_eq!(next_output(&outputs, Some(&OutputId::new("B"))), id("A"));
+        assert_eq!(next_output(&outputs, None), id("A"));
+        assert_eq!(next_output(&[output("A", true)], Some(&OutputId::new("A"))), None);
+        assert_eq!(next_output(&[], None), None);
     }
 
     #[test]
@@ -235,7 +308,7 @@ mod task_menu_tests {
             TaskEntryId::window(win),
             TaskEntryId::pinned(&app("org.example.term")),
         ] {
-            let ids: Vec<String> = rows(&task_menu_for_entry(&snapshot, &windows, &id))
+            let ids: Vec<String> = rows(&task_menu_for_entry(&snapshot, &windows, &[], &id))
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();

@@ -84,6 +84,20 @@ impl WindowPort for WaylandDesktop {
         ))
     }
 
+    fn move_window_to_output(&mut self, window: WindowRef, output: &OutputId) -> FlameResult<()> {
+        let snapshot = self.get(window)?;
+        let areas = self.base_work_areas()?;
+        let moved = flamewm_window_core::monitor::move_to_output(
+            snapshot.outer_geometry,
+            snapshot.state == WindowState::Maximized,
+            &areas,
+            &snapshot.output,
+            output,
+        )
+        .ok_or_else(|| FlameError::invalid("output is not connected"))?;
+        self.set_outer_geometry(window, moved)
+    }
+
     /// The work area of the output the window sits on. An unknown window, or one whose output has
     /// left the layout, gets the primary output's area, as the single-output path always did.
     fn work_area(&self, window: WindowRef) -> FlameResult<Rect> {

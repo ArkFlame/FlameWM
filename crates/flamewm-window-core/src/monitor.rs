@@ -4,7 +4,7 @@
 //! The rule follows mango's `tagmon`: keep the window where it sits relative to the monitor it
 //! came from, then make sure it lands fully inside the target work area.
 
-use flamewm_api::Rect;
+use flamewm_api::{OutputId, Rect};
 
 /// Moves `rect` from `source` into `target`, preserving its offset from the work-area origin and
 /// its size, then clamps the result fully inside `target`.
@@ -23,6 +23,29 @@ pub fn relocate_to_work_area(rect: Rect, source: Rect, target: Rect) -> Rect {
         rect.height,
     );
     crate::fit_into(moved, target, 1)
+}
+
+/// Outer geometry for a window moved from output `from` to output `to`, given the per-output work
+/// areas a backend reports. A maximized window fills the target work area; any other window keeps
+/// its place via [`relocate_to_work_area`]. A `from` output that left the layout counts as
+/// degenerate, so the window is only fitted. `None` when `to` is not in `areas`.
+#[must_use]
+pub fn move_to_output(
+    rect: Rect,
+    maximized: bool,
+    areas: &[(OutputId, Rect)],
+    from: &OutputId,
+    to: &OutputId,
+) -> Option<Rect> {
+    let target = areas.iter().find(|(id, _)| id == to)?.1;
+    if maximized {
+        return Some(target);
+    }
+    let source = areas
+        .iter()
+        .find(|(id, _)| id == from)
+        .map_or_else(Rect::default, |(_, area)| *area);
+    Some(relocate_to_work_area(rect, source, target))
 }
 
 /// Connectors that drive the built-in panel: `eDP`, `LVDS`, `DSI` and parallel `DPI`. `RandR` and
@@ -202,6 +225,39 @@ mod tests {
                 area(1000, 0, 500, 400)
             ),
             area(1000, 60, 100, 100)
+        );
+    }
+
+    #[test]
+    fn move_to_output_keeps_place_and_fills_target_when_maximized() {
+        let left = OutputId::new("left");
+        let right = OutputId::new("right");
+        let areas = [
+            (left.clone(), area(0, 0, 1280, 760)),
+            (right.clone(), area(1280, 0, 1280, 720)),
+        ];
+        assert_eq!(
+            move_to_output(area(100, 50, 400, 300), false, &areas, &left, &right),
+            Some(area(1380, 50, 400, 300))
+        );
+        assert_eq!(
+            move_to_output(area(100, 50, 400, 300), true, &areas, &left, &right),
+            Some(area(1280, 0, 1280, 720))
+        );
+    }
+
+    #[test]
+    fn move_to_output_refuses_an_unknown_target_and_fits_an_orphaned_window() {
+        let left = OutputId::new("left");
+        let gone = OutputId::new("gone");
+        let areas = [(left.clone(), area(0, 0, 800, 600))];
+        assert_eq!(
+            move_to_output(area(10, 10, 100, 100), false, &areas, &left, &gone),
+            None
+        );
+        assert_eq!(
+            move_to_output(area(900, 700, 100, 100), false, &areas, &gone, &left),
+            Some(area(700, 500, 100, 100))
         );
     }
 }

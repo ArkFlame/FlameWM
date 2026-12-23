@@ -86,6 +86,18 @@ pub trait WindowPort {
     fn set_outer_geometry(&mut self, window: WindowRef, geometry: Rect) -> FlameResult<()>;
     fn work_area(&self, window: WindowRef) -> FlameResult<Rect>;
     fn output(&self, window: WindowRef) -> FlameResult<OutputId>;
+    /// Moves `window` to the connected output `output`, keeping its place relative to the work
+    /// area it left and fitting it inside the target work area. Maximized windows fill the target.
+    fn move_window_to_output(
+        &mut self,
+        _window: WindowRef,
+        _output: &OutputId,
+    ) -> FlameResult<()> {
+        Err(FlameError::new(
+            ErrorCode::Unsupported,
+            "desktop backend does not expose output moves",
+        ))
+    }
 
     /// Extended EWMH/ICCCM state. Backends that do not expose it yet retain a safe partial default.
     fn feature_snapshot(&self, window: WindowRef) -> FlameResult<WindowFeatureSnapshot> {

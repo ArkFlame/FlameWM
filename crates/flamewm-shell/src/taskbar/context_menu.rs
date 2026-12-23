@@ -6,7 +6,8 @@ use flamewm_ui_core::context_menu::{settings_row, MenuRow, MenuRowKind};
 use flamewm_ui_core::MenuEntry;
 
 pub use flamewm_shell_core::menu_policy::{
-    task_menu_for_entry, TASK_ROW_CLOSE, TASK_ROW_PIN, TASK_ROW_UNPIN, WORKSPACE_ROW_ACTIVATE,
+    task_menu_for_entry, TASK_ROW_CLOSE, TASK_ROW_MOVE_OUTPUT, TASK_ROW_PIN, TASK_ROW_UNPIN,
+    WORKSPACE_ROW_ACTIVATE,
     WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE,
 };
 
@@ -213,11 +214,14 @@ pub fn taskbar_menu() -> Vec<MenuRow> {
 pub fn visible_row_count_for_kind(
     panels: &PanelsSnapshot,
     windows: &[WindowSnapshot],
+    outputs: &[flamewm_api::display::OutputSnapshot],
     workspaces: Option<&WorkspaceSnapshot>,
     kind: &crate::ContextMenuKind,
 ) -> usize {
     match kind {
-        crate::ContextMenuKind::Task(id) => task_menu_for_entry(panels, windows, id).len(),
+        crate::ContextMenuKind::Task(id) => {
+            task_menu_for_entry(panels, windows, outputs, id).len()
+        }
         crate::ContextMenuKind::Workspace { index } => {
             workspaces.map_or(0, |snapshot| workspace_menu(snapshot, *index).len())
         }
@@ -276,9 +280,9 @@ mod taskbar_menu_tests {
             .into_iter()
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
-        // Pin, unpin, close, favorite add/remove, Properties, workspace x3, settings, task manager,
-        // plus the V30 status-indicator rows: Disable icon, Cancel and Ok.
-        assert_eq!(rows.len(), 14);
+        // Move to next screen, pin, unpin, close, favorite add/remove, Properties, workspace x3,
+        // settings, task manager, plus the V30 status-indicator rows: Disable icon, Cancel and Ok.
+        assert_eq!(rows.len(), 15);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
             assert!(
@@ -294,6 +298,10 @@ mod taskbar_menu_tests {
     #[test]
     fn markup_rows_carry_policy_row_ids_and_actions() {
         let expected = [
+            (
+                format!("context-task-{TASK_ROW_MOVE_OUTPUT}"),
+                "task.menu.move-output",
+            ),
             (format!("context-task-{TASK_ROW_PIN}"), "task.menu.pin"),
             (format!("context-task-{TASK_ROW_UNPIN}"), "task.menu.unpin"),
             (format!("context-task-{TASK_ROW_CLOSE}"), "task.menu.close"),

@@ -108,6 +108,16 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
                 expected_revision: required_u64(&call.args[3], "expectedRevision")?,
             })
         }
+        (IFACE_WINDOWS, "MoveToOutput") => {
+            expect_arity(call, 3)?;
+            Ok(ControlRequest::MoveWindowToOutput {
+                window: WindowRef::new(
+                    required_u64(&call.args[0], "windowId")?,
+                    required_u64(&call.args[1], "generation")?,
+                ),
+                output: OutputId::new(required_string(&call.args[2], "outputKey")?),
+            })
+        }
         (IFACE_DISPLAYS, "GetSnapshot") => nullary(call, ControlRequest::GetDisplays),
         (IFACE_DISPLAYS, "BeginModeChange") => {
             expect_arity(call, 3)?;
@@ -384,6 +394,15 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
                 WireValue::U64(window.generation),
                 WireValue::U32(u32_saturating(*index)),
                 WireValue::U64(*expected_revision),
+            ],
+        ),
+        ControlRequest::MoveWindowToOutput { window, output } => WireCall::new(
+            IFACE_WINDOWS,
+            "MoveToOutput",
+            vec![
+                WireValue::U64(window.id),
+                WireValue::U64(window.generation),
+                WireValue::String(output.as_str().to_owned()),
             ],
         ),
         ControlRequest::GetDisplays => nullary_call(IFACE_DISPLAYS, "GetSnapshot"),

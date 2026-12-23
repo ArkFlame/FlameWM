@@ -128,6 +128,12 @@ pub enum ControlRequest {
         index: usize,
         expected_revision: u64,
     },
+    /// Moves one managed window to the connected output `output`, keeping its place in that work
+    /// area. The window reference is generation-checked; the backend rejects unknown outputs.
+    MoveWindowToOutput {
+        window: WindowRef,
+        output: OutputId,
+    },
     GetDisplays,
     BeginDisplayMode {
         output: OutputId,
@@ -432,6 +438,9 @@ impl Dispatcher {
                 index,
                 expected_revision,
             } => unit(host.move_window_to_workspace(window, index, expected_revision))?,
+            ControlRequest::MoveWindowToOutput { window, output } => {
+                unit(host.move_window_to_output(window, &output))?
+            }
             ControlRequest::GetDisplays => ControlResponse::Displays(host.display_snapshot()?),
             ControlRequest::BeginDisplayMode {
                 output,

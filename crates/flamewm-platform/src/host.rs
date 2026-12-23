@@ -462,6 +462,17 @@ impl<E: EnginePorts> PlatformHost<E> {
             .move_window(&mut self.engine, window, index, expected_revision)
     }
 
+    /// Moves a managed window to a connected output; the backend owns the geometry policy.
+    pub fn move_window_to_output(
+        &mut self,
+        window: WindowRef,
+        output: &OutputId,
+    ) -> FlameResult<()> {
+        // Reject a stale window generation before the engine sees it, as close does.
+        self.windows.get(&self.engine, window)?;
+        self.engine.move_window_to_output(window, output)
+    }
+
     pub fn showing_desktop(&self) -> FlameResult<bool> {
         self.windows.showing_desktop(&self.engine)
     }

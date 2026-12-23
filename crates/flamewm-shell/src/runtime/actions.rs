@@ -45,8 +45,11 @@ impl ShellRuntime {
                             expected_revision: self.snapshot.panels.revision,
                         });
                     }
-                    // A running pinned entry also offers Close; anything else is not a row here.
-                    if row != crate::taskbar::context_menu::TASK_ROW_CLOSE {
+                    // A running pinned entry also offers Close and the move row; anything else is
+                    // not a row here.
+                    if row != crate::taskbar::context_menu::TASK_ROW_CLOSE
+                        && row != crate::taskbar::context_menu::TASK_ROW_MOVE_OUTPUT
+                    {
                         return None;
                     }
                 }
@@ -70,6 +73,18 @@ impl ShellRuntime {
                         app: entry.app_id.clone(),
                         expected_revision: self.snapshot.panels.revision,
                     }),
+                    crate::taskbar::context_menu::TASK_ROW_MOVE_OUTPUT => {
+                        let current = self
+                            .snapshot
+                            .windows
+                            .iter()
+                            .find(|snapshot| snapshot.reference == window)?;
+                        flamewm_shell_core::menu_policy::next_output(
+                            &self.snapshot.displays.outputs,
+                            Some(&current.output),
+                        )
+                        .map(|output| ControlRequest::MoveWindowToOutput { window, output })
+                    }
                     _ => None,
                 }
             }

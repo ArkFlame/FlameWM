@@ -29,7 +29,12 @@ pub(crate) fn menu_row_actions(
         }
         ContextMenuKind::Task(id) => action_ids(
             "task.menu.",
-            task_menu_for_entry(&snapshot.panels, &snapshot.windows, id),
+            task_menu_for_entry(
+                &snapshot.panels,
+                &snapshot.windows,
+                &snapshot.displays.outputs,
+                id,
+            ),
         ),
         ContextMenuKind::Workspace { index } => {
             snapshot.workspaces.as_ref().map_or_else(Vec::new, |ws| {

@@ -70,6 +70,11 @@
       <arg name="index" type="u" direction="in"/>
       <arg name="expectedRevision" type="t" direction="in"/>
     </method>
+    <method name="MoveToOutput">
+      <arg name="windowId" type="t" direction="in"/>
+      <arg name="generation" type="t" direction="in"/>
+      <arg name="outputKey" type="s" direction="in"/>
+    </method>
   </interface>
 
   <!-- Applications -->

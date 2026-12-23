@@ -806,6 +806,36 @@ fn running_task_context_menu_pins_and_pinned_menu_unpins() {
 }
 
 #[test]
+fn task_menu_move_row_sends_the_window_to_the_next_screen() {
+    let mut runtime = ShellRuntime::new(task_slot_snapshot(&["A"]));
+    runtime.select_panel_output(flamewm_api::OutputId::new("A"));
+    let target = runtime.task_target_for_slot(0).unwrap();
+    let menu = ContextMenuState {
+        kind: ContextMenuKind::Task(target.id.clone()),
+        revision: 7,
+        output: Some(target.output.clone()),
+        interaction: None,
+        anchor: None,
+    };
+    assert_eq!(
+        runtime.context_menu_request_for_action("task.menu.move-output", Some(&menu)),
+        Some(ControlRequest::MoveWindowToOutput {
+            window: win_ref(1),
+            output: flamewm_api::OutputId::new("B"),
+        })
+    );
+    // A stale menu revision is refused like every other task row.
+    let stale = ContextMenuState {
+        revision: 6,
+        ..menu
+    };
+    assert_eq!(
+        runtime.context_menu_request_for_action("task.menu.move-output", Some(&stale)),
+        None
+    );
+}
+
+#[test]
 fn unbound_task_actions_do_not_fall_back_to_the_first_panel() {
     let runtime = ShellRuntime::new(task_slot_snapshot(&["A", "B"]));
     assert_eq!(runtime.task_target_for_slot(0), None);

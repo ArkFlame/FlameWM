@@ -31,7 +31,8 @@ impl MutationLane {
             ControlRequest::ActivateWindow(_)
             | ControlRequest::MinimizeWindow(_)
             | ControlRequest::RestoreWindow(_)
-            | ControlRequest::CloseWindow(_) => Self::Windows,
+            | ControlRequest::CloseWindow(_)
+            | ControlRequest::MoveWindowToOutput { .. } => Self::Windows,
             ControlRequest::ActivateWorkspace { .. }
             | ControlRequest::InsertWorkspaceAfter { .. }
             | ControlRequest::RemoveWorkspace { .. }

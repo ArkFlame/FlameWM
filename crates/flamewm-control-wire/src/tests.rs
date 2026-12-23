@@ -483,6 +483,10 @@ fn window_control_requests_round_trip_through_wire_mapping() {
             index: 2,
             expected_revision: 5,
         },
+        ControlRequest::MoveWindowToOutput {
+            window: WindowRef::new(7, 3),
+            output: OutputId::new("DP-1"),
+        },
     ] {
         let call = assert_request_round_trip(&request);
         assert_reply_round_trip(&call, &ControlResponse::Unit);

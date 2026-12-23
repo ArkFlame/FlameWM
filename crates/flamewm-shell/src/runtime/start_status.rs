@@ -305,6 +305,7 @@ impl ShellSurfaces {
         let rows = crate::taskbar::context_menu::visible_row_count_for_kind(
             &snapshot.panels,
             &snapshot.windows,
+            &snapshot.displays.outputs,
             snapshot.workspaces.as_ref(),
             &state.kind,
         );

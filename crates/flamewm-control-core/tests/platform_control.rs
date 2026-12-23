@@ -28,6 +28,7 @@ struct FakeDesktop {
     window: WindowSnapshot,
     closed_windows: Vec<WindowRef>,
     moved_windows: Vec<(WindowRef, usize)>,
+    moved_outputs: Vec<(WindowRef, OutputId)>,
 }
 
 impl FakeDesktop {
@@ -95,6 +96,7 @@ impl FakeDesktop {
             },
             closed_windows: Vec::new(),
             moved_windows: Vec::new(),
+            moved_outputs: Vec::new(),
         }
     }
 
@@ -143,6 +145,10 @@ impl WindowPort for FakeDesktop {
     }
     fn output(&self, _window: WindowRef) -> FlameResult<OutputId> {
         Ok(OutputId::new("eDP-1"))
+    }
+    fn move_window_to_output(&mut self, window: WindowRef, output: &OutputId) -> FlameResult<()> {
+        self.moved_outputs.push((window, output.clone()));
+        Ok(())
     }
 }
 
@@ -452,6 +458,34 @@ fn control_move_window_to_workspace_checks_window_generation_and_workspace_revis
         .expect_err("index past the count");
     assert_eq!(outside.code, flamewm_api::ErrorCode::InvalidArgument);
     assert_eq!(host.engine().moved_windows, vec![(window, 1)]);
+}
+
+#[test]
+fn control_move_window_to_output_checks_window_generation_and_forwards_the_output() {
+    let mut host = PlatformHost::new(FakeDesktop::new(), settings_path("move-output"));
+    let dispatcher = Dispatcher::new();
+    let window = WindowRef::new(42, 3);
+    let move_request = |window| ControlRequest::MoveWindowToOutput {
+        window,
+        output: OutputId::new("DP-1"),
+    };
+
+    assert_eq!(
+        dispatcher
+            .dispatch(&mut host, move_request(window), None)
+            .expect("move succeeds"),
+        ControlResponse::Unit
+    );
+    assert_eq!(
+        host.engine().moved_outputs,
+        vec![(window, OutputId::new("DP-1"))]
+    );
+
+    let stale_window = dispatcher
+        .dispatch(&mut host, move_request(WindowRef::new(42, 2)), None)
+        .expect_err("stale window generation");
+    assert_eq!(stale_window.code, flamewm_api::ErrorCode::StaleRevision);
+    assert_eq!(host.engine().moved_outputs.len(), 1);
 }
 
 #[test]

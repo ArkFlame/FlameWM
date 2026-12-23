@@ -506,6 +506,19 @@ impl WindowPort for X11Desktop {
             .map_err(FlameError::io)?;
         self.flush()
     }
+    fn move_window_to_output(&mut self, w: WindowRef, output: &OutputId) -> FlameResult<()> {
+        let snapshot = self.get(w)?;
+        let areas = self.base_work_areas()?;
+        let moved = flamewm_window_core::monitor::move_to_output(
+            snapshot.outer_geometry,
+            snapshot.state == flamewm_api::window::WindowState::Maximized,
+            &areas,
+            &snapshot.output,
+            output,
+        )
+        .ok_or_else(|| FlameError::invalid("output is not connected"))?;
+        self.set_outer_geometry(w, moved)
+    }
     fn work_area(&self, _w: WindowRef) -> FlameResult<Rect> {
         self.root_work_area()
     }

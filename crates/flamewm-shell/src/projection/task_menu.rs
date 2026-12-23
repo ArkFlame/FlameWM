@@ -10,13 +10,17 @@ pub(super) fn project_task_rows(
     id: &flamewm_api::TaskEntryId,
     highlight: Option<usize>,
 ) -> Result<(), String> {
-    let actions =
-        crate::taskbar::context_menu::task_menu_for_entry(&snapshot.panels, &snapshot.windows, id)
-            .into_iter()
-            .filter_map(|entry| match entry {
-                flamewm_ui_core::MenuEntry::Action { id, .. } => Some(id),
-                _ => None,
-            });
+    let actions = crate::taskbar::context_menu::task_menu_for_entry(
+        &snapshot.panels,
+        &snapshot.windows,
+        &snapshot.displays.outputs,
+        id,
+    )
+    .into_iter()
+    .filter_map(|entry| match entry {
+        flamewm_ui_core::MenuEntry::Action { id, .. } => Some(id),
+        _ => None,
+    });
     for (index, mut row) in actions.enumerate() {
         // The entry's own id String is reused for the element id: no second allocation per row.
         row.insert_str(0, "context-task-");

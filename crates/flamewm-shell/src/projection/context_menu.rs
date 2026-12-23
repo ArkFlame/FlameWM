@@ -22,6 +22,7 @@ pub fn project_context_menu(
     document.corner_radius("task-menu", surface.radius as f32)?;
     for id in [
         "context-task-close",
+        "context-task-move-output",
         "context-task-pin",
         "context-task-unpin",
         "context-workspace-activate",
