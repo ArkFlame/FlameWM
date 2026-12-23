@@ -1442,13 +1442,20 @@ impl ShellLoop {
                 self.dock_press_focus = slot.and_then(|n| {
                     let entry = self.dock_entries.get(n.wrapping_sub(1))?;
                     let snapshot = self.shell.snapshot();
+                    let known: Vec<&str> = std::iter::once(entry.app_id.as_str())
+                        .chain(snapshot.windows.iter().map(|w| w.app_id.as_str()))
+                        .collect();
                     let focus = snapshot
                         .windows
                         .iter()
                         .find(|w| {
                             !w.skip_taskbar
                                 && w.focused
-                                && w.app_id.as_str() == entry.app_id.as_str()
+                                && flamewm_api::app_identity::same_identity_among(
+                                    &entry.app_id,
+                                    w.app_id.as_str(),
+                                    &known,
+                                )
                         })
                         .map(|w| w.reference);
                     Some((n, focus))
@@ -1939,12 +1946,21 @@ impl ShellLoop {
                 });
             }
             flamewm_shell_core::dock::DockMenuAction::CloseWindows => {
-                let windows: Vec<flamewm_api::WindowRef> = self
-                    .shell
-                    .snapshot()
+                let snapshot = self.shell.snapshot();
+                let known: Vec<&str> = std::iter::once(entry.app_id.as_str())
+                    .chain(snapshot.windows.iter().map(|w| w.app_id.as_str()))
+                    .collect();
+                let windows: Vec<flamewm_api::WindowRef> = snapshot
                     .windows
                     .iter()
-                    .filter(|w| !w.skip_taskbar && w.app_id.as_str() == entry.app_id)
+                    .filter(|w| {
+                        !w.skip_taskbar
+                            && flamewm_api::app_identity::same_identity_among(
+                                &entry.app_id,
+                                w.app_id.as_str(),
+                                &known,
+                            )
+                    })
                     .map(|w| w.reference)
                     .collect();
                 for window in windows {

@@ -686,6 +686,7 @@ fn identity_catalog() -> ApplicationCatalog {
             entry("myeditor-pro.desktop", "MyEditor Pro", "", "myeditor-pro"),
         ],
         by_wm_class: std::collections::BTreeMap::new(),
+        by_id: std::collections::BTreeMap::new(),
         by_stem: std::collections::BTreeMap::new(),
         by_exec: std::collections::BTreeMap::new(),
         search_fields: Vec::new(),
@@ -859,6 +860,116 @@ fn identity_near_collision_names_stay_exact() {
         catalog
             .find_by_window_identity(&WindowApplicationIdentity::new("", "", ""))
             .is_none()
+    );
+}
+
+#[test]
+fn identity_rejects_ambiguous_reverse_dns_last_segment() {
+    let mut catalog = identity_catalog();
+    for id in ["org.a.foo.desktop", "org.b.foo.desktop"] {
+        catalog.applications.push(DesktopEntry {
+            id: DesktopAppId::new(id),
+            application: DesktopApplication {
+                id: DesktopAppId::new(id),
+                name: "Foo".into(),
+                generic_name: String::new(),
+                comment: String::new(),
+                startup_wm_class: String::new(),
+                argv: vec!["foo".into()],
+                keywords: Vec::new(),
+                icon_name: String::new(),
+                categories: Vec::new(),
+            },
+            path: PathBuf::from(format!("/tmp/{id}")),
+            working_dir: None,
+            exec: "foo".into(),
+            startup_notify: None,
+            terminal: false,
+        });
+    }
+    catalog.rebuild_indexes();
+    assert!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("", "foo", ""))
+            .is_none()
+    );
+    assert_eq!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("", "org.a.foo", ""))
+            .unwrap()
+            .id
+            .as_str(),
+        "org.a.foo.desktop"
+    );
+}
+
+#[test]
+fn identity_matches_snap_and_flatpak_ids_and_resolves_launch_aliases() {
+    let mut catalog = identity_catalog();
+    for (id, argv) in [
+        ("gimp_gimp.desktop", vec!["/usr/bin/snap", "run", "gimp"]),
+        (
+            "org.mozilla.Thunderbird.desktop",
+            vec![
+                "/usr/bin/flatpak",
+                "run",
+                "--branch=stable",
+                "org.mozilla.Thunderbird",
+            ],
+        ),
+    ] {
+        catalog.applications.push(DesktopEntry {
+            id: DesktopAppId::new(id),
+            application: DesktopApplication {
+                id: DesktopAppId::new(id),
+                name: id.into(),
+                generic_name: String::new(),
+                comment: String::new(),
+                startup_wm_class: String::new(),
+                argv: argv.into_iter().map(str::to_owned).collect(),
+                keywords: Vec::new(),
+                icon_name: String::new(),
+                categories: Vec::new(),
+            },
+            path: PathBuf::from(format!("/tmp/{id}")),
+            working_dir: None,
+            exec: String::new(),
+            startup_notify: None,
+            terminal: false,
+        });
+    }
+    catalog.rebuild_indexes();
+    assert_eq!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("gimp", "", ""))
+            .unwrap()
+            .id
+            .as_str(),
+        "gimp_gimp.desktop"
+    );
+    assert_eq!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("", "Thunderbird", ""))
+            .unwrap()
+            .id
+            .as_str(),
+        "org.mozilla.Thunderbird.desktop"
+    );
+    assert_eq!(
+        catalog
+            .find(&DesktopAppId::new("Firefox"))
+            .unwrap()
+            .id
+            .as_str(),
+        "firefox.desktop"
+    );
+    assert_eq!(
+        catalog
+            .find(&DesktopAppId::new("org.mozilla.Thunderbird"))
+            .unwrap()
+            .id
+            .as_str(),
+        "org.mozilla.Thunderbird.desktop"
     );
 }
 

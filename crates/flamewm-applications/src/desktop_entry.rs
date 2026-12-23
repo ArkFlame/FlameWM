@@ -822,20 +822,6 @@ fn build_desktop_entry(
     }))
 }
 
-/// Borrowed stems of a desktop id (`full` and its last dotted component).
-/// Returning slices avoids allocating an owned copy for each stem: callers only
-/// need a lowercased index key, which they allocate once.
-pub(super) fn id_stems(id: &DesktopAppId) -> Vec<&str> {
-    let full = id.as_str().strip_suffix(".desktop").unwrap_or(id.as_str());
-    let mut stems = vec![full];
-    if let Some(last) = full.rsplit('.').next()
-        && last != full
-    {
-        stems.push(last);
-    }
-    stems
-}
-
 /// Basename of an already-tokenized program (the first `argv` element).
 /// Parsing already tokenized `Exec`, so re-tokenizing here would allocate a
 /// second set of token Strings per entry only to discard all but the first.

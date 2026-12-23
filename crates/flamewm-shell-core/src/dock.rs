@@ -98,21 +98,35 @@ pub struct DockLayout {
 /// running apps are omitted entirely when `show_running` is false.
 #[must_use]
 pub fn merge_dock(pinned: &[String], running: &[String], show_running: bool) -> DockLayout {
+    let known: Vec<&str> = pinned
+        .iter()
+        .chain(running)
+        .map(String::as_str)
+        .collect();
+    let matches = |existing: &[DockEntry], id: &str| {
+        existing.iter().any(|entry| {
+            flamewm_api::app_identity::same_identity_among(id, &entry.app_id, &known)
+        })
+    };
     let mut entries: Vec<DockEntry> = Vec::with_capacity(pinned.len() + running.len());
     for id in pinned {
-        if id.is_empty() || entries.iter().any(|e| &e.app_id == id) {
+        if id.is_empty() || matches(&entries, id) {
             continue;
         }
         entries.push(DockEntry {
             app_id: id.clone(),
             pinned: true,
-            running: running.iter().any(|r| r == id),
+            running: running
+                .iter()
+                .any(|running_id| {
+                    flamewm_api::app_identity::same_identity_among(id, running_id, &known)
+                }),
         });
     }
     let pinned_count = entries.len();
     if show_running {
         for id in running {
-            if id.is_empty() || entries.iter().any(|e| &e.app_id == id) {
+            if id.is_empty() || matches(&entries, id) {
                 continue;
             }
             entries.push(DockEntry {
@@ -353,6 +367,31 @@ mod tests {
     fn merge_no_separator_without_both_groups() {
         assert_eq!(merge_dock(&[], &s(&["mail"]), true).separator_after, None);
         assert_eq!(merge_dock(&s(&["term"]), &[], true).separator_after, None);
+    }
+
+    #[test]
+    fn merge_matches_pin_and_running_across_desktop_id_forms() {
+        let layout = merge_dock(
+            &s(&["Firefox.desktop", "org.kde.dolphin"]),
+            &s(&["firefox", "dolphin"]),
+            true,
+        );
+        let ids: Vec<&str> = layout.entries.iter().map(|e| e.app_id.as_str()).collect();
+        assert_eq!(ids, ["Firefox.desktop", "org.kde.dolphin"]);
+        assert!(layout.entries.iter().all(|entry| entry.running));
+        assert_eq!(layout.separator_after, None);
+    }
+
+    #[test]
+    fn merge_never_joins_ambiguous_reverse_dns_last_segments() {
+        let layout = merge_dock(
+            &s(&["foo"]),
+            &s(&["org.a.foo.desktop", "org.b.foo.desktop"]),
+            true,
+        );
+        let ids: Vec<&str> = layout.entries.iter().map(|e| e.app_id.as_str()).collect();
+        assert_eq!(ids, ["foo", "org.a.foo.desktop", "org.b.foo.desktop"]);
+        assert!(!layout.entries[0].running);
     }
 
     #[test]

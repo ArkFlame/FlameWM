@@ -336,10 +336,20 @@ pub fn click_request(
     let mut focused = None;
     let mut minimized = None;
     let mut fallback = None;
-    for window in windows
-        .iter()
-        .filter(|w| !w.skip_taskbar && w.app_id.as_str() == app_id)
-    {
+    let known: Vec<&str> = std::iter::once(app_id)
+        .chain(windows.iter().map(|window| window.app_id.as_str()))
+        .collect();
+    for window in windows.iter().filter(|w| {
+        !w.skip_taskbar
+            // A withdrawn/hidden window has no mapped surface to raise or restore;
+            // treat it like a closed window so the click launches the app again.
+            && w.state != WindowState::Hidden
+            && flamewm_api::app_identity::same_identity_among(
+                app_id,
+                w.app_id.as_str(),
+                &known,
+            )
+    }) {
         if focus_before == Some(window.reference) {
             return minimize_or_restore(window);
         }
@@ -1003,6 +1013,38 @@ mod tests {
             options: ApplicationLaunchOptions::default(),
         };
         assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn dock_click_matches_desktop_id_aliases_and_launches_hidden_windows() {
+        let windows = [click_window(1, "Firefox.desktop", WindowState::Normal, false)];
+        assert_eq!(
+            click_request("firefox", &windows, None),
+            ControlRequest::ActivateWindow(WindowRef::new(1, 1))
+        );
+        let hidden = click_window(2, "app", WindowState::Hidden, false);
+        assert_eq!(
+            click_request("app", &[hidden], None),
+            ControlRequest::LaunchApplication {
+                app: DesktopAppId::new("app"),
+                options: ApplicationLaunchOptions::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn dock_click_never_merges_ambiguous_reverse_dns_aliases() {
+        let windows = [
+            click_window(1, "org.a.foo.desktop", WindowState::Normal, false),
+            click_window(2, "org.b.foo.desktop", WindowState::Normal, false),
+        ];
+        assert_eq!(
+            click_request("foo", &windows, None),
+            ControlRequest::LaunchApplication {
+                app: DesktopAppId::new("foo"),
+                options: ApplicationLaunchOptions::default(),
+            }
+        );
     }
 
     #[test]
