@@ -8,11 +8,11 @@ mkdir -p "$tmp/bin" "$tmp/pkg/DEBIAN" "$tmp/source/scripts" "$tmp/cache"
 cp "$root/scripts/flamewm-update" "$tmp/bin/flamewm-update"
 export PATH="$tmp/bin:$PATH" XDG_CACHE_HOME="$tmp/cache" TEST_LOG="$tmp/calls"
 export TEST_PACKAGE="$tmp/flamewm.deb" TEST_VERSION="$tmp/version"
-printf '0.2.58~dev' > "$TEST_VERSION"
+printf '0.2.59~dev' > "$TEST_VERSION"
 arch="$(dpkg --print-architecture)"
 cat > "$tmp/pkg/DEBIAN/control" <<EOF
 Package: flamewm
-Version: 0.2.58~dev
+Version: 0.2.59~dev
 Architecture: $arch
 Maintainer: Test <test@example.invalid>
 Description: isolated update test
@@ -46,11 +46,11 @@ cat > "$tmp/source/scripts/dev-deb" <<'EOF'
 #!/usr/bin/env bash
 [[ "${TEST_BUILD_FAIL:-0}" == 0 ]] || exit 1
 mkdir -p "$FLAMEWM_DEV_OUTPUT_ROOT/dev-dist"
-cp "$TEST_PACKAGE" "$FLAMEWM_DEV_OUTPUT_ROOT/dev-dist/flamewm_0.2.58~dev_$(dpkg --print-architecture).deb"
+cp "$TEST_PACKAGE" "$FLAMEWM_DEV_OUTPUT_ROOT/dev-dist/flamewm_0.2.59~dev_$(dpkg --print-architecture).deb"
 EOF
 cat > "$tmp/source/scripts/version" <<'EOF'
 #!/usr/bin/env bash
-printf '0.2.58\n'
+printf '0.2.59\n'
 EOF
 touch "$tmp/source/Cargo.toml"
 chmod +x "$tmp/bin/"* "$tmp/source/scripts/"*

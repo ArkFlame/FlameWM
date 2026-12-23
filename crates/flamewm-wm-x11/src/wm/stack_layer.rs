@@ -373,7 +373,10 @@ mod stack_layer_tests {
                 sibling: 1
             }]
         );
-        assert_eq!(layer_moves(&[(1, Some(StackLayer::Below)), (2, None)]).len(), 0);
+        assert_eq!(
+            layer_moves(&[(1, Some(StackLayer::Below)), (2, None)]).len(),
+            0
+        );
     }
 
     #[test]

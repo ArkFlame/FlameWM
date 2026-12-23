@@ -1,3 +1,9 @@
+## 0.2.59 — issue and pull request sweep
+
+- Many fixes from the open issues and pull requests across the window manager, compositor, shell, Explorer, terminal, network and tray.
+- Clipboard: fall back to the abstract X11 socket and accept `text/plain` targets (#424).
+- Lint: clippy clean with all features, including the Wayland crate.
+
 ## 0.2.58 — robustness and quality sweep
 
 - Taskbar indicator: the bar under running apps now uses the CSS sizes (3 px idle, 4 px focused) with fully rounded ends; checked in a live capture (previously 2/3 px bars looked square).
