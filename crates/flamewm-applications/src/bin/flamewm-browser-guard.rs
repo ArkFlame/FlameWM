@@ -63,6 +63,13 @@ fn effective_version(
             "auto".to_owned()
         };
     }
+    if !preserve_desktop && matches!(version, "basic" | "none" | "gnome-libsecret") {
+        return if opt_in == Some(version) {
+            version.to_owned()
+        } else {
+            "auto".to_owned()
+        };
+    }
     version.to_owned()
 }
 
@@ -96,8 +103,16 @@ fn main() -> ExitCode {
                 || arg.starts_with("-password-store=")
         })
     });
-    if !preserve_desktop && !explicit_store && matches!(version.as_str(), "5" | "6") {
-        command.arg(format!("--password-store=kwallet{version}"));
+    if !preserve_desktop && !explicit_store {
+        match version.as_str() {
+            "5" | "6" => {
+                command.arg(format!("--password-store=kwallet{version}"));
+            }
+            "basic" | "none" | "gnome-libsecret" => {
+                command.arg(format!("--password-store={version}"));
+            }
+            _ => {}
+        }
     }
     command.args(args);
     let prepared = if preserve_desktop {

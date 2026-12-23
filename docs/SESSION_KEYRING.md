@@ -15,21 +15,24 @@ corresponding daemon is installed. Chromium can then activate the service
 and show its own unlock prompt. The guard never reads wallet secrets or
 cookie databases.
 
-A recorded non-KWallet backend, an absent or unreadable backend label, an
-unrecognized wrapper or an unknown channel keeps the original desktop
-identity. Older profiles often have no backend label. The launcher cannot
-safely infer their original encryption key from an installed wallet.
-Chromium retains control of its normal backend and fallback behavior.
+A recorded libsecret backend keeps the original desktop identity and selects
+that recorded password store explicitly. A new
+profile whose directory does not exist can start normally. An existing
+profile with an absent or unreadable backend label, an unrecognized wrapper,
+or an unknown channel is paused until the original backend is selected.
+Older profiles often have no backend label. Portal initialization metadata
+does not establish which key encrypted the cookies.
 
 An explicit `--password-store` switch and desktop identity are preserved.
 Ambiguous or repeated switches are refused by the guard. If the existing
 profile's backend is known, use its original switch, such as
 `--password-store=kwallet6`. Alternatively, set
-`FLAMEWM_BRAVE_PASSWORD_STORE=kwallet5` or `kwallet6` to explicitly
-select that backend for unqualified Brave launches. The equivalent
+`FLAMEWM_BRAVE_PASSWORD_STORE=kwallet5`, `kwallet6`, `gnome-libsecret`,
+`basic`, or `none` to explicitly select that store for unqualified Brave
+launches. The equivalent
 `FLAMEWM_HELIUM_PASSWORD_STORE` setting opts Helium in. A selected
-backend must match the existing profile. Explicit `basic`, `none`, and
-`gnome-libsecret` values of the Brave setting opt out of the guard.
+backend must match the existing profile. Selecting a different backend can
+make existing cookies unreadable.
 
 Other Chromium browsers keep their normal behavior unless a desktop command
 explicitly selects KWallet. User-owned desktop entries, terminal launches,

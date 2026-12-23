@@ -12,6 +12,7 @@ pub(crate) enum SavedBackend {
     KWallet5,
     KWallet6,
     Other,
+    NewProfile,
     Unknown,
 }
 
@@ -59,17 +60,35 @@ fn data_dir(
     Some(base.join("BraveSoftware/Brave-Browser"))
 }
 
+#[derive(serde::Deserialize)]
+struct LocalState {
+    os_crypt: Option<OsCrypt>,
+}
+
+#[derive(serde::Deserialize)]
+struct OsCrypt {
+    freedesktop_secret: Option<FreedesktopSecret>,
+}
+
+#[derive(serde::Deserialize)]
+struct FreedesktopSecret {
+    backend: Option<String>,
+}
+
 fn backend_label(bytes: &[u8]) -> SavedBackend {
-    let Ok(state) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    // Unknown fields, including portal tokens and encrypted keys, are ignored.
+    let Ok(state) = serde_json::from_slice::<LocalState>(bytes) else {
         return SavedBackend::Unknown;
     };
     match state
-        .pointer("/os_crypt/freedesktop_secret/backend")
-        .and_then(serde_json::Value::as_str)
+        .os_crypt
+        .and_then(|os_crypt| os_crypt.freedesktop_secret)
+        .and_then(|secret| secret.backend)
+        .as_deref()
     {
         Some("kwallet5") => SavedBackend::KWallet5,
         Some("kwallet6") => SavedBackend::KWallet6,
-        Some("gnome-libsecret" | "kwallet") => SavedBackend::Other,
+        Some("gnome-libsecret") => SavedBackend::Other,
         _ => SavedBackend::Unknown,
     }
 }
@@ -104,6 +123,12 @@ pub(crate) fn saved_backend(command: &Command) -> SavedBackend {
     ) else {
         return SavedBackend::Unknown;
     };
+    // An existing directory without readable metadata may still contain
+    // encrypted profiles. Only a genuinely absent directory is a new profile.
+    if matches!(std::fs::symlink_metadata(&dir), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return SavedBackend::NewProfile;
+    }
     let Ok(file) = flamewm_api::safe_config::open_regular_file(&dir.join("Local State")) else {
         return SavedBackend::Unknown;
     };
@@ -139,6 +164,12 @@ mod tests {
         );
         assert_eq!(backend_label(br#"{"os_crypt":{}}"#), SavedBackend::Unknown);
         assert_eq!(backend_label(b"invalid"), SavedBackend::Unknown);
+        assert_eq!(
+            backend_label(
+                br#"{"os_crypt":{"portal":{"prev_desktop":"KDE","prev_init_success":true}}}"#
+            ),
+            SavedBackend::Unknown
+        );
     }
 
     #[test]
@@ -176,5 +207,34 @@ mod tests {
             data_dir(Path::new("env"), &[], None, None, Some("/home/u")),
             None
         );
+    }
+
+    #[test]
+    fn only_a_missing_profile_is_considered_new() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-browser-profile-test-{}-{}",
+            std::process::id(),
+            flamewm_api::clock::unix_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let profile = root.join("profile");
+        let mut command = Command::new("brave-browser");
+        command.arg(format!("--user-data-dir={}", profile.display()));
+        assert_eq!(saved_backend(&command), SavedBackend::NewProfile);
+        std::fs::create_dir(&profile).unwrap();
+        assert_eq!(saved_backend(&command), SavedBackend::Unknown);
+        std::fs::write(
+            profile.join("Local State"),
+            br#"{"os_crypt":{"portal":{"prev_desktop":"KDE","prev_init_success":true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(saved_backend(&command), SavedBackend::Unknown);
+        std::fs::write(
+            profile.join("Local State"),
+            br#"{"os_crypt":{"freedesktop_secret":{"backend":"kwallet6"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(saved_backend(&command), SavedBackend::KWallet6);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

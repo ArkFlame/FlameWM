@@ -503,12 +503,14 @@ pub fn configure(
     // Regenerate only from original XDG sources, never our own previous copy.
     // Automatic mode changes the browser identity only for a known saved
     // KWallet backend. Existing browser flags remain authoritative.
-    let wallet =
-        flamewm_session_core::resolve_browser_kwallet_version(&first.environment).unwrap_or("auto");
-    let opted_out = first
+    let explicit_store = first
         .environment
         .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .is_some_and(|value| matches!(value.as_str(), "basic" | "none" | "gnome-libsecret"));
+        .map(String::as_str)
+        .filter(|value| matches!(*value, "basic" | "none" | "gnome-libsecret"));
+    let wallet = explicit_store
+        .or_else(|| flamewm_session_core::resolve_browser_kwallet_version(&first.environment))
+        .unwrap_or("auto");
     for id in CHROMIUM_DESKTOP_IDS {
         let brave = flamewm_session_core::is_brave_desktop_id(id);
         let destination = data_dir.join("applications").join(id);
@@ -523,8 +525,9 @@ pub fn configure(
             .find_map(|path| flamewm_api::safe_config::read_text(&path).ok())
             && contents.contains("[Desktop Entry]")
         {
-            // Opted-out Brave gets no unqualified guard; explicit wallet flags stay guarded.
-            let version = (brave && !opted_out).then_some(wallet);
+            // Explicit stores and automatic selection both preserve desktop
+            // entries' own password-store flags.
+            let version = brave.then_some(wallet);
             let generated = browser_desktop_entry(&contents, version);
             if generated.contains("Exec=flamewm-browser-guard ")
                 && let Err(error) = atomic_owned_file(&destination, &generated)
