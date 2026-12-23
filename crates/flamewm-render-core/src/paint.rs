@@ -335,14 +335,8 @@ pub fn emit_scroll_chrome(
     }
     let metrics = LR::scroll_metrics(viewport, content, scroll(index));
     if shows_x {
-        let track = Rect {
-            x: viewport.x,
-            y: viewport.y + viewport.height - 8.0,
-            width: viewport.width,
-            height: 8.0,
-        };
         commands.push(PaintCommand::ScrollbarTrack {
-            rect: track,
+            rect: metrics.track_x(),
             horizontal: true,
         });
         if metrics.thumb_x.width > 0.0 {
@@ -353,14 +347,8 @@ pub fn emit_scroll_chrome(
         }
     }
     if shows_y {
-        let track = Rect {
-            x: viewport.x + viewport.width - 8.0,
-            y: viewport.y,
-            width: 8.0,
-            height: viewport.height,
-        };
         commands.push(PaintCommand::ScrollbarTrack {
-            rect: track,
+            rect: metrics.track_y(),
             horizontal: false,
         });
         if metrics.thumb_y.height > 0.0 {

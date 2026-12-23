@@ -167,6 +167,7 @@ impl X11App {
         F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
     {
         let scale = document.ui_scale();
+        self.scrollbar_drag = None;
         if let Some((drag_index, track_x, track_w, min, max)) = self.range_drag.take() {
             let mut text = std::mem::take(&mut buffers.payload);
             range_drag_text(
@@ -657,6 +658,29 @@ impl X11App {
                         )?;
                         self.mark_input_repaint();
                     }
+                    // Scrollbar thumb drag: track the pointer for the held button, without hover
+                    // dispatch, and clamp the offset from the same track/thumb geometry paint uses.
+                    if let Some(drag) = self.scrollbar_drag {
+                        let scale = document.ui_scale();
+                        let (sx, sy) =
+                            pointer_sample_point(motion.x as f32, motion.y as f32, scale);
+                        let moved = self.layout.as_ref().is_some_and(|layout| {
+                            apply_scrollbar_drag(layout, document, drag, sx, sy)
+                        });
+                        self.pointer_pos = Some((motion.x, motion.y));
+                        if moved {
+                            self.mark_input_repaint();
+                        }
+                        if !self.input_backlog() {
+                            unsafe {
+                                self.settle_input_burst(document, on_action, &mut buffers)?
+                            };
+                            if self.single_event {
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
                     // A duplicate motion at the same coordinates cannot change the hit result:
                     // `pointer_pos` is only ever stored together with a hit test of that position,
                     // and document-driven changes are retested after paint (retest_hover_after_paint).
@@ -1042,101 +1066,125 @@ impl X11App {
                     }
                     let hit = self.hit_test(document, button.x as f32, button.y as f32);
                     if button.button == 1 {
-                        if let Some(index) = hit {
-                            let now = button.time as u64;
-                            let name: &str = &document.compiled().nodes[index as usize].action;
-                            let is_title_move =
-                                name.starts_with("window.") && name.ends_with(".move");
-                            let double_title = is_title_move
-                                && self
-                                    .last_title_press
-                                    .is_some_and(|(last_index, last_time)| {
-                                        last_index == index && now.saturating_sub(last_time) <= 350
-                                    });
-                            if double_title {
-                                let maximize = name
-                                    .strip_prefix("window.")
-                                    .and_then(|rest| rest.strip_suffix(".move"))
-                                    .map(|prefix| format!("{prefix}.maximize"));
-                                self.last_title_press = None;
-                                self.interaction.active = None;
-                                self.pointer_button = None;
-                                if let Some(maximize) = maximize {
-                                    let mut event = action_event(
-                                        document.ui_scale(),
-                                        ActionPhase::Release,
-                                        button.button,
-                                        (button.x, button.y),
-                                        true,
-                                        button.time as u64,
-                                        None,
-                                        button.state,
-                                    );
-                                    fire_static(
-                                        on_action,
-                                        document,
-                                        &mut buffers,
-                                        &maximize,
-                                        &mut event,
-                                    )?;
-                                }
-                                self.mark_input_repaint();
-                                // Only the single-event pump returns per event. Returning from
-                                // the full loop here would end `event_loop` and stop the window
-                                // from processing any further X event after a double title click.
-                                if !self.input_backlog() {
-                                    unsafe {
-                                        self.settle_input_burst(document, on_action, &mut buffers)?
-                                    };
-                                    if self.single_event {
-                                        return Ok(());
+                        let scale = document.ui_scale();
+                        let (sx, sy) =
+                            pointer_sample_point(button.x as f32, button.y as f32, scale);
+                        let scrollbar = self.layout.as_ref().and_then(|layout| {
+                            apply_scrollbar_press(layout, document, self.interaction, sx, sy)
+                        });
+                        if let Some(press) = scrollbar {
+                            self.scrollbar_drag = match press {
+                                ScrollbarPress::Drag(drag) => Some(drag),
+                                ScrollbarPress::Paged => None,
+                            };
+                            self.last_title_press = None;
+                            self.interaction.active = None;
+                            self.pointer_button = Some(button.button);
+                            self.pointer_pos = Some((button.x, button.y));
+                            self.mark_input_repaint();
+                        } else {
+                            if let Some(index) = hit {
+                                let now = button.time as u64;
+                                let name: &str =
+                                    &document.compiled().nodes[index as usize].action;
+                                let is_title_move =
+                                    name.starts_with("window.") && name.ends_with(".move");
+                                let double_title = is_title_move
+                                    && self
+                                        .last_title_press
+                                        .is_some_and(|(last_index, last_time)| {
+                                            last_index == index
+                                                && now.saturating_sub(last_time) <= 350
+                                        });
+                                if double_title {
+                                    let maximize = name
+                                        .strip_prefix("window.")
+                                        .and_then(|rest| rest.strip_suffix(".move"))
+                                        .map(|prefix| format!("{prefix}.maximize"));
+                                    self.last_title_press = None;
+                                    self.interaction.active = None;
+                                    self.pointer_button = None;
+                                    if let Some(maximize) = maximize {
+                                        let mut event = action_event(
+                                            document.ui_scale(),
+                                            ActionPhase::Release,
+                                            button.button,
+                                            (button.x, button.y),
+                                            true,
+                                            button.time as u64,
+                                            None,
+                                            button.state,
+                                        );
+                                        fire_static(
+                                            on_action,
+                                            document,
+                                            &mut buffers,
+                                            &maximize,
+                                            &mut event,
+                                        )?;
                                     }
+                                    self.mark_input_repaint();
+                                    // Only the single-event pump returns per event. Returning from
+                                    // the full loop here would end `event_loop` and stop the window
+                                    // from processing any further X event after a double title click.
+                                    if !self.input_backlog() {
+                                        unsafe {
+                                            self.settle_input_burst(
+                                                document,
+                                                on_action,
+                                                &mut buffers,
+                                            )?
+                                        };
+                                        if self.single_event {
+                                            return Ok(());
+                                        }
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if is_title_move {
-                                self.last_title_press = Some((index, now));
+                                if is_title_move {
+                                    self.last_title_press = Some((index, now));
+                                } else {
+                                    self.last_title_press = None;
+                                }
                             } else {
                                 self.last_title_press = None;
                             }
-                        } else {
-                            self.last_title_press = None;
-                        }
-                        self.interaction.active = hit;
-                        self.pointer_button = Some(button.button);
-                        if let Some(index) = hit {
-                            let mut event = action_event(
-                                document.ui_scale(),
-                                ActionPhase::Press,
-                                button.button,
-                                (button.x, button.y),
-                                true,
-                                button.time as u64,
-                                None,
-                                button.state,
-                            );
-                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
-                        }
-                        // Range drag arm: action names starting with "range." or
-                        // "slider." capture the press as a slider drag; pointer
-                        // geometry comes from the retained layout box.
-                        if let Some(index) = hit {
-                            let press_action: &str =
-                                &document.compiled().nodes[index as usize].action;
-                            if (press_action.starts_with("range.")
-                                || press_action.starts_with("slider."))
-                                && let Some(rect) = self.node_global_rect(document, index)
-                            {
-                                self.range_drag = Some((
-                                    index,
-                                    rect.x / document.ui_scale(),
-                                    rect.width / document.ui_scale(),
-                                    0.0,
-                                    100.0,
-                                ));
+                            self.interaction.active = hit;
+                            self.pointer_button = Some(button.button);
+                            if let Some(index) = hit {
+                                let mut event = action_event(
+                                    document.ui_scale(),
+                                    ActionPhase::Press,
+                                    button.button,
+                                    (button.x, button.y),
+                                    true,
+                                    button.time as u64,
+                                    None,
+                                    button.state,
+                                );
+                                fire_node(on_action, document, &mut buffers, index, &mut event)?;
                             }
+                            // Range drag arm: action names starting with "range." or
+                            // "slider." capture the press as a slider drag; pointer
+                            // geometry comes from the retained layout box.
+                            if let Some(index) = hit {
+                                let press_action: &str =
+                                    &document.compiled().nodes[index as usize].action;
+                                if (press_action.starts_with("range.")
+                                    || press_action.starts_with("slider."))
+                                    && let Some(rect) = self.node_global_rect(document, index)
+                                {
+                                    self.range_drag = Some((
+                                        index,
+                                        rect.x / document.ui_scale(),
+                                        rect.width / document.ui_scale(),
+                                        0.0,
+                                        100.0,
+                                    ));
+                                }
+                            }
+                            self.mark_input_repaint();
                         }
-                        self.mark_input_repaint();
                     }
                 }
                 BUTTON_RELEASE => {

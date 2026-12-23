@@ -379,6 +379,8 @@ pub(crate) struct X11App {
     /// Last clip applied by `apply_clip_stack` (`Some(None)` = cleared); `None` = unknown.
     pub(crate) gc_clip: Option<Option<(i16, i16, u16, u16)>>,
     pub(crate) range_drag: Option<(u32, f32, f32, f32, f32)>,
+    /// Overlay scrollbar thumb drag: node, axis, and press grab inside the thumb.
+    pub(crate) scrollbar_drag: Option<input::ScrollbarDrag>,
     pub(crate) interaction: InteractionState,
     /// Retained layout+paint cache: reuse while the document mark, viewport,
     /// interaction and scroll fingerprint are unchanged. No frame clones.
@@ -969,6 +971,7 @@ impl X11App {
             clip_stack: Vec::new(),
             gc_clip: None,
             range_drag: None,
+            scrollbar_drag: None,
             interaction: InteractionState::default(),
             layout: None,
             cached_paint: None,

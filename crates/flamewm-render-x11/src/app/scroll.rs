@@ -100,12 +100,19 @@ pub(crate) fn translate_scrolled_content(
             layout.contents[slot].y += dy;
         }
         let (mut cdx, mut cdy) = (dx, dy);
-        if is_scroll_container(document, index, interaction) {
+        let style = document.runtime_style_cow(index, interaction);
+        let scrolls_x = matches!(style.overflow_x, Overflow::Auto | Overflow::Scroll);
+        let scrolls_y = matches!(style.overflow_y, Overflow::Auto | Overflow::Scroll);
+        if scrolls_x || scrolls_y {
             let offset = document.scroll_offset(index);
             let m = layout.metrics_for(index, offset);
             let offset = offset.clamped(m.max_x, m.max_y);
-            cdx -= offset.offset_x;
-            cdy -= offset.offset_y;
+            if scrolls_x {
+                cdx -= offset.offset_x;
+            }
+            if scrolls_y {
+                cdy -= offset.offset_y;
+            }
         }
         stack.extend(children(document, index).map(|c| (c, cdx, cdy)));
     }

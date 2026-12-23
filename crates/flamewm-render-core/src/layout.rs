@@ -165,7 +165,8 @@ impl LayoutResult {
     /// ancestor, as paint clips it there (CSS hit testing; `.vendor/creamui-main` intersects each
     /// hit rect with its `effective_clip`). Boxes already carry scroll translation, so an
     /// ancestor's box is its visible viewport.
-    fn inside_clipping_ancestors(
+    #[must_use]
+    pub fn inside_clipping_ancestors(
         &self,
         document: &RuntimeDocument,
         index: u32,
