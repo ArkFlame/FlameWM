@@ -9,7 +9,7 @@ use flamewm_shell_core::TaskVisualState;
 
 use super::panel::PanelGeometryKey;
 use super::*;
-use crate::projection::{TASK_LINE_IDLE, TrayState};
+use crate::projection::{TrayState, TASK_LINE_IDLE};
 
 /// Icon lookup name for one task slot. Wayland app IDs and XWayland classes
 /// may differ from desktop IDs in case or the `.desktop` suffix.
@@ -1266,21 +1266,15 @@ mod tests {
         applied.layout.loader_generation = Some(7);
         let px = applied.layout.icon_px[0];
         let image = IconRaster::from(sized_test_image("editor", px));
-        assert!(
-            !cache
-                .apply_task_icon_result(&mut doc, 0, "editor", (px, px), 7, image.clone())
-                .unwrap()
-        );
-        assert!(
-            !cache
-                .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 6, image.clone())
-                .unwrap()
-        );
-        assert!(
-            cache
-                .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 7, image)
-                .unwrap()
-        );
+        assert!(!cache
+            .apply_task_icon_result(&mut doc, 0, "editor", (px, px), 7, image.clone())
+            .unwrap());
+        assert!(!cache
+            .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 6, image.clone())
+            .unwrap());
+        assert!(cache
+            .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 7, image)
+            .unwrap());
         assert_eq!(doc.images.len(), 3);
     }
 
