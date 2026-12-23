@@ -710,7 +710,7 @@ mod tests {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, Some(r#"<img class="symbolic-icon""#)),
-            (288_618, 17_951_221_344_581_979_294)
+            (304_071, 8_043_837_009_803_740_981)
         );
     }
 
