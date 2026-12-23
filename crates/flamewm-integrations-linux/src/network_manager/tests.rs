@@ -183,10 +183,12 @@ fn secret_agent_parser_preserves_requested_setting_without_secret_data() {
     );
     match parse_secret_agent_call(&message).expect("valid SecretAgent call") {
         SecretAgentCall::GetSecrets {
+            profile,
             setting_name,
             secret_key,
             ..
         } => {
+            assert_eq!(profile, "/org/freedesktop/NetworkManager/Settings/1");
             assert_eq!(setting_name, "802-11-wireless-security");
             assert_eq!(secret_key, "psk");
         }
@@ -667,8 +669,16 @@ fn update_message_targets_saved_profile_with_psk_flags_zero() {
 #[test]
 fn failing_secret_event_does_not_abort_remaining_batch() {
     let events = vec![
-        Incoming::SecretAgent(SecretAgentCall::CancelGetSecrets { reply: None }),
-        Incoming::SecretAgent(SecretAgentCall::CancelGetSecrets { reply: None }),
+        Incoming::SecretAgent(SecretAgentCall::CancelGetSecrets {
+            profile: "/profile/1".to_owned(),
+            setting_name: "802-11-wireless-security".to_owned(),
+            reply: None,
+        }),
+        Incoming::SecretAgent(SecretAgentCall::CancelGetSecrets {
+            profile: "/profile/2".to_owned(),
+            setting_name: "802-11-wireless-security".to_owned(),
+            reply: None,
+        }),
     ];
     let mut applied = 0usize;
     dispatch_incoming(events, |_event| {
@@ -787,6 +797,95 @@ fn secret_agent_cancel_with_args_replies_invalid_args() {
         &[MessageItem::Str("unexpected".to_owned())],
     );
     assert_error_reply(&message, "org.freedesktop.DBus.Error.InvalidArgs");
+}
+
+#[test]
+fn secret_agent_cancel_preserves_profile_and_setting() {
+    let message = secret_agent_call_with(
+        SECRET_AGENT_INTERFACE,
+        CANCEL_GET_SECRETS,
+        &[
+            settings_item(),
+            MessageItem::Str("802-11-wireless-security".to_owned()),
+        ],
+    );
+    match parse_secret_agent_call(&message).expect("valid cancellation") {
+        SecretAgentCall::CancelGetSecrets {
+            profile,
+            setting_name,
+            reply,
+        } => {
+            assert_eq!(profile, "/org/freedesktop/NetworkManager/Settings/1");
+            assert_eq!(setting_name, "802-11-wireless-security");
+            assert!(reply.is_some());
+        }
+        _ => panic!("cancellation parsed as a different call"),
+    }
+}
+
+#[test]
+fn secret_agent_only_accepts_matching_wifi_psk_requests() {
+    let setting = "802-11-wireless-security";
+    assert!(matches_wifi_psk_request(
+        Some("/profile/1"),
+        "/profile/1",
+        Some(NetworkSecurity::WpaPsk),
+        setting,
+        "psk"
+    ));
+    assert!(matches_wifi_psk_request(
+        Some("/profile/1"),
+        "/profile/1",
+        Some(NetworkSecurity::Sae),
+        setting,
+        ""
+    ));
+    assert!(!matches_wifi_psk_request(
+        Some("/profile/1"),
+        "/profile/2",
+        Some(NetworkSecurity::WpaPsk),
+        setting,
+        "psk"
+    ));
+    assert!(!matches_wifi_psk_request(
+        None,
+        "/profile/1",
+        Some(NetworkSecurity::WpaPsk),
+        setting,
+        "psk"
+    ));
+    assert!(!matches_wifi_psk_request(
+        Some("/profile/1"),
+        "/profile/1",
+        Some(NetworkSecurity::WpaEap),
+        setting,
+        "psk"
+    ));
+    assert!(!matches_wifi_psk_request(
+        Some("/profile/1"),
+        "/profile/1",
+        Some(NetworkSecurity::WpaPsk),
+        "802-1x",
+        "psk"
+    ));
+    assert!(!matches_wifi_psk_request(
+        Some("/profile/1"),
+        "/profile/1",
+        Some(NetworkSecurity::WpaPsk),
+        setting,
+        "wep-key0"
+    ));
+}
+
+#[test]
+fn saved_secret_identity_excludes_newly_created_profiles() {
+    let mut attempts = ConnectAttempts::default();
+    let _ = attempts.begin("/ap/1".to_owned(), "/device/1".to_owned(), false);
+    attempts.current.as_mut().unwrap().profile = Some("/settings/1".to_owned());
+    assert_eq!(attempts.saved_profile(), Some("/settings/1"));
+    let id = attempts.begin("/ap/2".to_owned(), "/device/1".to_owned(), true);
+    let _ = attempts.on_profile_created(id, "/settings/2".to_owned());
+    assert_eq!(attempts.saved_profile(), None);
 }
 
 #[test]
