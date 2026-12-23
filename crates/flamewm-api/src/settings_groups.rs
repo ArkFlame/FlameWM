@@ -139,6 +139,9 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
         switch: "windowsCustom",
         members: &[
             ("focusFollowsMouse", B(false)),
+            // OFF BY DEFAULT, AND IT STAYS OFF (owner order, #454). Agents are FORBIDDEN to turn window
+            // shadows on by default, here or anywhere else. Only the owner may change this.
+            ("windowShadows", B(false)),
             ("titlebars", B(true)),
             ("showContentWhileDragging", B(false)),
             ("windowMargin", I(2)),

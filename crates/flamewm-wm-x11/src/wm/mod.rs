@@ -624,6 +624,10 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// `windowMargin` the maximized and placed frames were last laid out for; a change re-homes
     /// every frame so a stale inset (for example 2 px kept after setting 0) is not left behind.
     window_margin_applied: i32,
+    /// Shadow strips per floating frame (`wm/shadow.rs`).
+    frame_shadows: HashMap<Window, shadow::FrameShadow>,
+    /// Root generation and staleness stamps that decide when a strip re-shades.
+    shadow_scene: shadow::ShadowScene,
     /// Clients whose bottom corners were clipped to a rounded frame; used to
     /// restore the unshaped client when the decoration turns square.
     rounded_clients: HashSet<Window>,
@@ -684,6 +688,7 @@ mod rects;
 mod release;
 mod resize_raster;
 mod resource_facts;
+mod shadow;
 mod shake_locate;
 mod show_desktop;
 mod stack_layer;

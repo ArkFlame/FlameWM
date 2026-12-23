@@ -133,6 +133,12 @@ impl<C: Connection> Wm<'_, C> {
             // record from another client's selection must not enter the client drag routing.
             Event::MotionNotify(event) if event.event == self.screen().root => {}
             Event::MotionNotify(event) => self.handle_motion(event)?,
+            Event::PropertyNotify(event)
+                if event.atom == self.atoms.desktop_frame && event.window == self.screen().root =>
+            {
+                self.shadow_scene.desktop_read = false;
+                self.shadow_scene.content_changed = true;
+            }
             Event::PropertyNotify(event) => {
                 // `forget_opacity_verdict` is a no-op when no verdict is cached and the
                 // frame is not unredirected; repeated opacity rewrites skip its lookups.

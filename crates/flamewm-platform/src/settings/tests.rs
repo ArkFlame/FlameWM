@@ -920,6 +920,27 @@ fn window_margin_defaults_to_two_and_rejects_values_past_thirty_two() {
 }
 
 #[test]
+fn window_shadows_default_off_round_trip_and_respect_the_windows_switch() {
+    let defaults = ProductSettings::default();
+    assert!(!defaults.window_shadows);
+    let parsed = load("revision=2\nwindowShadows=true\n").expect("explicitly enabled shadows");
+    assert!(parsed.window_shadows);
+    assert!(parsed.unknown_keys.is_empty());
+    let text = assert_round_trip(&parsed);
+    assert!(text.contains("windowShadows=true\n"));
+    // A non-default member turns its group switch on when the switch was absent.
+    assert!(parsed.windows_custom);
+
+    let hidden = load("revision=2\nwindowShadows=true\nwindowsCustom=false\n")
+        .expect("stored value behind a disabled switch");
+    assert!(hidden.window_shadows, "stored value is kept");
+    assert!(
+        !hidden.effective().window_shadows,
+        "readers see the default while the group switch is off"
+    );
+}
+
+#[test]
 fn floating_margin_defaults_to_four_and_stored_value_is_kept() {
     assert_eq!(
         load("revision=2\n").expect("unset").taskbar_floating_margin,
