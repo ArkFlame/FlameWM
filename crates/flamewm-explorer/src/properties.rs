@@ -376,14 +376,20 @@ mod tests {
 
     #[test]
     fn split_label_takes_short_labels_only() {
-        assert_eq!(split_label("Size: 4 KB"), Some(("Size".into(), "4 KB".into())));
+        assert_eq!(
+            split_label("Size: 4 KB"),
+            Some(("Size".into(), "4 KB".into()))
+        );
         assert_eq!(
             split_label("Action New Window: demo --new"),
             Some(("Action New Window".into(), "demo --new".into()))
         );
         // A path or a long sentence with a colon keeps the full width.
         assert_eq!(split_label("/srv/data: backup"), None);
-        assert_eq!(split_label("Permanently empty the Trash? Note: no undo"), None);
+        assert_eq!(
+            split_label("Permanently empty the Trash? Note: no undo"),
+            None
+        );
         assert_eq!(split_label("no separator here"), None);
     }
 
