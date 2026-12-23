@@ -88,30 +88,21 @@ impl StartCategory {
     }
 }
 
-/// Single category table: raw desktop category value -> presentation bucket.
+/// Raw desktop category value -> presentation bucket.
 ///
-/// The freedesktop main categories plus the "Additional Categories" a menu
+/// Standard and recognized tokens come from `PRESENTATION_KEYS`; vendor-only
+/// launcher tokens come from `VENDOR_KEYS`, consulted only when the table has no
+/// match. The freedesktop main categories plus the "Additional Categories" a menu
 /// presentation must still file somewhere; unlisted values fall to `Utilities`.
 /// Matching the shell projection seam (`application_matches_category`) exactly,
 /// including the `settings | system -> System` row and the `Utilities` default.
 #[must_use]
 pub fn presentation_key(raw_category: &str) -> Option<StartBucket> {
-    known_presentation_key(raw_category).or_else(|| {
-        // Some installed service launchers provide only a vendor category.
-        // Match complete tokens to avoid guessing from unrelated names.
-        let raw = raw_category.trim();
-        [
-            ("KDE-Services", StartBucket::System),
-            ("Android-Tools", StartBucket::System),
-            ("Dropbox-Tools", StartBucket::Internet),
-            ("SSH-Tools", StartBucket::Internet),
-        ]
-        .iter()
-        .find(|(key, _)| raw.eq_ignore_ascii_case(key))
-        .map(|(_, bucket)| *bucket)
-    })
+    known_presentation_key(raw_category)
+        .or_else(|| vendor_presentation_key(raw_category))
 }
 
+/// Recognized standard category (whole token, or a known word inside a vendor token).
 fn known_presentation_key(raw_category: &str) -> Option<StartBucket> {
     let raw = raw_category.trim();
     // Whole-token match first: multiword keys such as `AudioVideo` are one value.
@@ -130,6 +121,25 @@ fn key_for_token(token: &str) -> Option<StartBucket> {
     PRESENTATION_KEYS
         .iter()
         .find(|(key, _)| token.eq_ignore_ascii_case(key))
+        .map(|(_, bucket)| *bucket)
+}
+
+/// Vendor-only launcher categories, matched as whole tokens (case-insensitive).
+/// Installed service launchers may carry nothing else; unrelated vendor names
+/// are deliberately absent so they keep the `Utilities` default.
+const VENDOR_KEYS: &[(&str, StartBucket)] = &[
+    ("KDE-Services", StartBucket::System),
+    ("Android-Tools", StartBucket::System),
+    ("Dropbox-Tools", StartBucket::Internet),
+    ("SSH-Tools", StartBucket::Internet),
+];
+
+/// Case-insensitive whole-token lookup in `VENDOR_KEYS`.
+fn vendor_presentation_key(raw_category: &str) -> Option<StartBucket> {
+    let raw = raw_category.trim();
+    VENDOR_KEYS
+        .iter()
+        .find(|(key, _)| raw.eq_ignore_ascii_case(key))
         .map(|(_, bucket)| *bucket)
 }
 

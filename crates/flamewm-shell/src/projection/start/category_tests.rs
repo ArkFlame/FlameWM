@@ -53,7 +53,12 @@ const ORACLE: &[(&[&str], StartCategory)] = &[
     (&["TerminalEmulator"], StartCategory::System),
     (&["Multimedia-Tools"], StartCategory::Multimedia),
     (&["System-Tools"], StartCategory::System),
-    (&["KDE-Services"], StartCategory::Utilities),
+    (&["KDE-Services"], StartCategory::System),
+    (&["Android-Tools"], StartCategory::System),
+    (&["Dropbox-Tools"], StartCategory::Internet),
+    (&["SSH-Tools"], StartCategory::Internet),
+    (&["Unknown-Tools"], StartCategory::Utilities),
+    (&["KDE-Services", "Development"], StartCategory::Development),
 ];
 
 #[test]
