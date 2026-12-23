@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_profile::SavedBackend;
 use flamewm_session_core::BrowserPasswordStore as Store;
 
 pub(super) fn explicit_password_store(
@@ -83,7 +84,6 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
             Store::Unspecified => {}
         }
     }
-    use crate::browser_profile::SavedBackend;
     let saved = crate::browser_profile::saved_backend(command);
     let (generation, installed) = match saved {
         SavedBackend::KWallet5 => ("5", flamewm_session_core::installed_kwallet_generations().0),
@@ -124,7 +124,7 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
 }
 
 /// Validate the requested generation without preventing the browser from
-/// activating KWallet or displaying its normal unlock prompt.
+/// activating `KWallet` or displaying its normal unlock prompt.
 pub fn check_kwallet_guard(version: &str) -> FlameResult<()> {
     if matches!(
         version,
