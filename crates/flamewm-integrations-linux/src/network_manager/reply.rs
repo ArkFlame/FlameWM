@@ -379,7 +379,7 @@ fn parse_cancel_secrets_args(items: &[MessageItem]) -> FlameResult<(String, Stri
     ))
 }
 
-/// NetworkManager may omit hints when requesting all secrets for a setting.
+/// `NetworkManager` may omit hints when requesting all secrets for a setting.
 /// Only a known PSK/SAE profile can safely infer the `psk` key in that case.
 pub(super) fn matches_wifi_psk_request(
     expected_profile: Option<&str>,

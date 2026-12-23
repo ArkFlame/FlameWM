@@ -599,7 +599,7 @@ impl NetworkManagerProvider {
                 }) {
                     Ok(()) => {}
                     Err(error) => {
-                        eprintln!("flamewm: Wi-Fi disconnect after forgetting failed: {error}")
+                        eprintln!("flamewm: Wi-Fi disconnect after forgetting failed: {error}");
                     }
                 }
             }
