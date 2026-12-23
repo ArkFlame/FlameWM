@@ -423,7 +423,9 @@ fn wayland_output_without_a_slot_writes_no_key_and_rolls_back() {
     // Only the primary has a slot. A secondary without one must not write `wayland-0`, and its
     // runtime scale must roll back with the failed persist.
     let path = fixture_path("wayland-scale-no-slot");
-    std::fs::write(&path, "").expect("write settings fixture");
+    // A blank file is quarantined at startup. Use a valid fixture so this test
+    // exercises the missing output slot rather than config recovery.
+    std::fs::write(&path, "# settings fixture\n").expect("write settings fixture");
     let mut display = fake_display(100);
     let mut secondary = display.outputs[0].clone();
     secondary.id = OutputId::new("DP-B");
