@@ -46,12 +46,14 @@ impl<C: Connection> Wm<'_, C> {
         let root = self.screen().root;
         for client in candidates {
             // Use the server's client origin and size so decorations and borders cannot shift
-            // the requested rectangle into a different part of the client.
-            let geometry = self.conn.get_geometry(client)?.reply()?;
-            let origin = self
-                .conn
-                .translate_coordinates(client, root, 0, 0)?
-                .reply()?;
+            // the requested rectangle into a different part of the client. A client that
+            // vanished after the candidate filter is skipped; it must not abort the others.
+            let Ok(geometry) = self.conn.get_geometry(client)?.reply() else {
+                continue;
+            };
+            let Ok(origin) = self.conn.translate_coordinates(client, root, 0, 0)?.reply() else {
+                continue;
+            };
             let client_rect = Rect::new(
                 i32::from(origin.dst_x),
                 i32::from(origin.dst_y),

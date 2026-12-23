@@ -24,7 +24,7 @@ pub use self::surface_live::*;
 
 use crate::xlib::*;
 
-/// Root ClientMessage requesting repaint beneath a just-hidden transient surface.
+/// Root `ClientMessage` requesting repaint beneath a just-hidden transient surface.
 /// The four 32-bit payload words are root x, y, width and height.
 pub const UNDERLAY_REFRESH_MESSAGE: &str = "_FLAMEWM_UNDERLAY_REFRESH";
 

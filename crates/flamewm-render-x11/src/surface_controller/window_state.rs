@@ -18,7 +18,7 @@ pub(super) fn unmap_and_reset(display: *mut Display, instance: &mut SurfaceInsta
 }
 
 impl SurfaceController {
-    /// Hide a transient surface and ask FlameWM to refresh the client pixels it covered.
+    /// Hide a transient surface and ask `FlameWM` to refresh the client pixels it covered.
     /// The request follows the unmap on this connection, so the WM sees the old bounds even
     /// if the retained surface is moved or shown again before it handles the request.
     pub fn hide_refreshing_underlay(&mut self, id: SurfaceId) -> Result<(), String> {

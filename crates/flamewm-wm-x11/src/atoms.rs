@@ -85,7 +85,7 @@ pub struct Atoms {
     pub session_locked: Atom,
     /// Root CARDINAL the WM rewrites when the session locks; the clipboard keeper clears on notify.
     pub clipboard_clear: Atom,
-    /// Root ClientMessage requesting a repaint under a hidden transient surface.
+    /// Root `ClientMessage` requesting a repaint under a hidden transient surface.
     pub underlay_refresh: Atom,
     /// EWMH `_NET_REQUEST_FRAME_EXTENTS`: client asks for its frame extents before mapping.
     pub net_request_frame_extents: Atom,
