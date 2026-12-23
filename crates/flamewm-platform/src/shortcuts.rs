@@ -34,6 +34,21 @@ pub fn screenshot_args(action: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Move the former pair of saved screenshot defaults to the new defaults.
+/// Any partial or customized pair remains exactly as the user configured it.
+pub fn migrate_legacy_screenshot_hotkeys(persisted: &mut BTreeMap<String, String>) {
+    let legacy_pair = persisted
+        .get(ACTION_SCREENSHOT_FULL)
+        .is_some_and(|key| key.eq_ignore_ascii_case("Print"))
+        && persisted
+            .get(ACTION_SCREENSHOT_REGION)
+            .is_some_and(|key| key.eq_ignore_ascii_case("Shift+Print"));
+    if legacy_pair {
+        persisted.insert(ACTION_SCREENSHOT_FULL.to_owned(), "Shift+Print".to_owned());
+        persisted.insert(ACTION_SCREENSHOT_REGION.to_owned(), "Print".to_owned());
+    }
+}
+
 /// Media-key actions. Their ids are local to the platform shortcut registry; they
 /// are dispatched through `PlatformHost::media_audio_key`.
 pub const ACTION_OPEN_FILES_SUPER: &str = "OpenFilesSuper";
@@ -857,6 +872,36 @@ mod tests {
             effective.binding(ACTION_WINDOW_CLOSE_CTRL_Q),
             Some(&KeyBinding::assigned("Ctrl+Q"))
         );
+    }
+
+    #[test]
+    fn screenshot_migration_changes_only_the_complete_legacy_pair() {
+        let mut legacy = BTreeMap::from([
+            (ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned()),
+            (
+                ACTION_SCREENSHOT_REGION.to_owned(),
+                "Shift+Print".to_owned(),
+            ),
+            (ACTION_WINDOW_CLOSE.to_owned(), "Super+Q".to_owned()),
+        ]);
+        migrate_legacy_screenshot_hotkeys(&mut legacy);
+        assert_eq!(legacy[ACTION_SCREENSHOT_FULL], "Shift+Print");
+        assert_eq!(legacy[ACTION_SCREENSHOT_REGION], "Print");
+        assert_eq!(legacy[ACTION_WINDOW_CLOSE], "Super+Q");
+        let migrated = legacy.clone();
+        migrate_legacy_screenshot_hotkeys(&mut legacy);
+        assert_eq!(legacy, migrated);
+
+        for region in [None, Some("Super+Print")] {
+            let mut custom =
+                BTreeMap::from([(ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned())]);
+            if let Some(region) = region {
+                custom.insert(ACTION_SCREENSHOT_REGION.to_owned(), region.to_owned());
+            }
+            let original = custom.clone();
+            migrate_legacy_screenshot_hotkeys(&mut custom);
+            assert_eq!(custom, original);
+        }
     }
 
     #[test]
