@@ -162,7 +162,7 @@ fn run(
     only_if_unowned: bool,
     ready: &mpsc::Sender<Result<Option<u32>, String>>,
 ) -> Result<(), String> {
-    let (conn, screen) = x11rb::connect(display).map_err(err)?;
+    let (conn, screen) = crate::connect::connect(display)?;
     let mut names = vec![
         selection_name,
         "TARGETS",

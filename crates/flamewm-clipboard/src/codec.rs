@@ -12,6 +12,8 @@ pub const URI_LIST: &str = "text/uri-list";
 pub const GNOME_FILES: &str = "x-special/gnome-copied-files";
 pub const KDE_CUT: &str = "application/x-kde-cutselection";
 pub const TEXT_PLAIN: &str = "text/plain";
+pub const TEXT_PLAIN_CHARSET_UTF8: &str = "text/plain;charset=utf-8";
+pub const TEXT: &str = "TEXT";
 
 /// Appends the `file://` URI for `path` to `uri`. Every byte outside the unreserved set is
 /// percent-encoded, so spaces, `#`, `%`, newlines and UTF-8 bytes all survive.
@@ -155,16 +157,22 @@ pub fn png_payloads_owned(png: Vec<u8>) -> Option<Payloads> {
         .then(|| vec![(IMAGE_PNG, Arc::new(png))])
 }
 
-/// Text targets: `UTF8_STRING` always, STRING only for ASCII text (its Latin-1 meaning would
-/// corrupt UTF-8 bytes). Bytes are copied once into a shared allocation that both ASCII targets
-/// reuse; non-ASCII text needs only `UTF8_STRING`.
+/// Text targets: UTF-8 targets (`UTF8_STRING`, `text/plain;charset=utf-8`, `text/plain`, `TEXT`)
+/// always, `STRING` only for ASCII text (its Latin-1 meaning would corrupt UTF-8 bytes). Modern
+/// toolkits (Chromium, Qt, GTK) advertise the `text/plain` family; legacy X11 clients use
+/// `TEXT`/`STRING`. Bytes are copied once into a shared allocation that every target reuses.
 pub fn text_payloads(text: &str) -> Payloads {
     let bytes: Arc<Vec<u8>> = Arc::new(text.as_bytes().to_vec());
+    let mut payloads = vec![
+        ("UTF8_STRING", Arc::clone(&bytes)),
+        (TEXT_PLAIN_CHARSET_UTF8, Arc::clone(&bytes)),
+        (TEXT_PLAIN, Arc::clone(&bytes)),
+        (TEXT, Arc::clone(&bytes)),
+    ];
     if text.is_ascii() {
-        vec![("UTF8_STRING", Arc::clone(&bytes)), ("STRING", bytes)]
-    } else {
-        vec![("UTF8_STRING", bytes)]
+        payloads.push(("STRING", bytes));
     }
+    payloads
 }
 
 #[cfg(test)]
@@ -310,25 +318,45 @@ mod text_tests {
     use super::*;
 
     #[test]
-    fn ascii_text_offers_both_string_targets() {
+    fn ascii_text_offers_utf8_mime_and_string_targets() {
         let targets: Vec<&str> = text_payloads("hi").iter().map(|(name, _)| *name).collect();
-        assert_eq!(targets, ["UTF8_STRING", "STRING"]);
+        assert_eq!(
+            targets,
+            [
+                "UTF8_STRING",
+                "text/plain;charset=utf-8",
+                "text/plain",
+                "TEXT",
+                "STRING"
+            ]
+        );
     }
 
     #[test]
-    fn ascii_targets_share_one_byte_allocation() {
+    fn text_targets_share_one_byte_allocation() {
         let payloads = text_payloads("one copy");
-        assert!(Arc::ptr_eq(&payloads[0].1, &payloads[1].1));
-        assert_eq!(payloads[0].1.as_slice(), b"one copy".as_slice());
-        assert_eq!(payloads[1].1.as_slice(), b"one copy".as_slice());
+        for (_, payload) in &payloads {
+            assert!(Arc::ptr_eq(&payloads[0].1, payload));
+            assert_eq!(payload.as_slice(), b"one copy".as_slice());
+        }
     }
 
     #[test]
-    fn non_ascii_text_offers_only_utf8_with_exact_bytes() {
+    fn non_ascii_text_offers_utf8_targets_without_latin1_string() {
         let payloads = text_payloads("é界");
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].0, "UTF8_STRING");
-        assert_eq!(payloads[0].1.as_slice(), "é界".as_bytes());
+        let targets: Vec<&str> = payloads.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            targets,
+            [
+                "UTF8_STRING",
+                "text/plain;charset=utf-8",
+                "text/plain",
+                "TEXT"
+            ]
+        );
+        for (_, payload) in &payloads {
+            assert_eq!(payload.as_slice(), "é界".as_bytes());
+        }
     }
 
     #[test]
