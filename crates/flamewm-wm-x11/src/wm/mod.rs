@@ -692,6 +692,7 @@ mod startup_fault_tests;
 mod super_tap;
 mod switcher;
 mod unredirect;
+mod underlay_refresh;
 // Alt+Tab thumbnail policy, provider and X11 source; driven by the switcher (see switcher.rs).
 mod switcher_thumb_provider;
 mod switcher_thumb_x11;

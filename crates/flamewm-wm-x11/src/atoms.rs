@@ -85,6 +85,8 @@ pub struct Atoms {
     pub session_locked: Atom,
     /// Root CARDINAL the WM rewrites when the session locks; the clipboard keeper clears on notify.
     pub clipboard_clear: Atom,
+    /// Root ClientMessage requesting a repaint under a hidden transient surface.
+    pub underlay_refresh: Atom,
     /// EWMH `_NET_REQUEST_FRAME_EXTENTS`: client asks for its frame extents before mapping.
     pub net_request_frame_extents: Atom,
     /// EWMH `_NET_WM_USER_TIME` (CARDINAL, client-set); read-only, not advertised.
@@ -96,7 +98,7 @@ pub struct Atoms {
 impl Atoms {
     pub fn new<C: Connection>(conn: &C) -> Result<Self, AnyError> {
         // Send every InternAtom before reading any reply: one round trip for all names.
-        let names: [&str; 68] = [
+        let names: [&str; 69] = [
             "UTF8_STRING",
             "WM_PROTOCOLS",
             "WM_DELETE_WINDOW",
@@ -162,6 +164,7 @@ impl Atoms {
             flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY,
             SESSION_LOCKED_PROPERTY,
             CLIPBOARD_CLEAR_PROPERTY,
+            flamewm_render_x11::backdrop::UNDERLAY_REFRESH_MESSAGE,
             "_NET_REQUEST_FRAME_EXTENTS",
             "_NET_WM_USER_TIME",
             "_NET_STARTUP_ID",
@@ -240,10 +243,11 @@ impl Atoms {
             wallpaper_outputs,
             session_locked,
             clipboard_clear,
+            underlay_refresh,
             net_request_frame_extents,
             net_wm_user_time,
             net_startup_id,
-        ]: [Atom; 68] = replies.try_into().map_err(|_| "atom count mismatch")?;
+        ]: [Atom; 69] = replies.try_into().map_err(|_| "atom count mismatch")?;
         Ok(Self {
             utf8_string,
             wm_protocols,
@@ -310,6 +314,7 @@ impl Atoms {
             wallpaper_outputs,
             session_locked,
             clipboard_clear,
+            underlay_refresh,
             net_request_frame_extents,
             net_wm_user_time,
             net_startup_id,

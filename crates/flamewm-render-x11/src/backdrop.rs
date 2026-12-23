@@ -24,6 +24,10 @@ pub use self::surface_live::*;
 
 use crate::xlib::*;
 
+/// Root ClientMessage requesting repaint beneath a just-hidden transient surface.
+/// The four 32-bit payload words are root x, y, width and height.
+pub const UNDERLAY_REFRESH_MESSAGE: &str = "_FLAMEWM_UNDERLAY_REFRESH";
+
 /// Accent from the shared `flamewm-skin` selection contract (0xef4048).
 pub const BACKDROP_ACCENT_RGB: (u8, u8, u8) = (0xef, 0x40, 0x48);
 

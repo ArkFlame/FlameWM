@@ -271,6 +271,11 @@ impl SurfaceRuntime {
         self.controller.hide_now(surface.0).map_err(Into::into)
     }
 
+    /// Hide immediately and request a repaint of managed content beneath the old bounds.
+    pub fn hide_refreshing_underlay(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
+        self.controller.hide_refreshing_underlay(surface.0).map_err(Into::into)
+    }
+
     /// Root dock rect for slide clipping when this process has no Dock surface (`None` clears).
     pub fn set_external_dock(&mut self, rect: Option<(i32, i32, u32, u32)>) {
         self.controller.set_external_dock(rect);

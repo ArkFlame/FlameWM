@@ -499,7 +499,7 @@ impl LaunchFeedback {
     fn hide(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
         if self.visible {
             if let Some(surface) = self.surface {
-                runtime.hide(surface)?;
+                runtime.hide_refreshing_underlay(surface)?;
             }
             self.visible = false;
         }
