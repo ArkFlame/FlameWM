@@ -365,12 +365,11 @@ fn emit_region(
                 }
                 let row = tap_at(&rows, i64::from(y) - origin_y, sh as usize);
                 for (i, column) in column_taps.iter().copied().enumerate() {
-                    match (row, column) {
-                        (Some(row), Some(column)) => {
-                            emit(i, j, &crate::scale::area_pixel(natural, column, row))
-                        }
-                        _ => emit(i, j, &BACKGROUND),
-                    }
+                    let pixel = match (row, column) {
+                        (Some(row), Some(column)) => crate::scale::area_pixel(natural, column, row),
+                        _ => BACKGROUND,
+                    };
+                    emit(i, j, &pixel);
                 }
             }
         }
