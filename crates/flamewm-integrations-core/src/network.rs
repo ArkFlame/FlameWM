@@ -292,6 +292,14 @@ impl NetworkController {
         &mut self,
         access_point_path: String,
     ) -> FlameResult<NetworkSecretRequestSnapshot> {
+        self.request_secret_from_agent_with_retry(access_point_path, false)
+    }
+
+    pub fn request_secret_from_agent_with_retry(
+        &mut self,
+        access_point_path: String,
+        authentication_retry: bool,
+    ) -> FlameResult<NetworkSecretRequestSnapshot> {
         self.ensure_available()?;
         if access_point_path.is_empty()
             || !self
@@ -309,6 +317,7 @@ impl NetworkController {
         let request = NetworkSecretRequestSnapshot {
             request_id: self.next_secret_request_id,
             access_point_path,
+            authentication_retry,
         };
         self.pending_secret = Some(request.clone());
         Ok(request)
@@ -499,6 +508,7 @@ mod tests {
             NetworkSecretRequestSnapshot {
                 request_id: 1,
                 access_point_path: "/ap/secure".to_owned(),
+                authentication_retry: false,
             }
         );
     }

@@ -12,6 +12,11 @@ pub struct HelperSurfaces {
     /// created on its first open and kept until shutdown: close only unmaps,
     /// and destroying a live display surface defers native library unloads.
     pub(crate) handles: [Option<SurfaceHandle>; 6],
+    pub(crate) password_dialog: Option<SurfaceHandle>,
+    pub(crate) password_identity: Option<(u64, u64)>,
+    pub(crate) password_dismissed: Option<(u64, u64)>,
+    pub(crate) password_focus: usize,
+    pub(crate) network_work_area: Option<flamewm_api::Rect>,
     pub open: Option<QuickControlKind>,
 }
 
@@ -26,6 +31,11 @@ impl HelperSurfaces {
     pub fn new() -> Self {
         Self {
             handles: [None; 6],
+            password_dialog: None,
+            password_identity: None,
+            password_dismissed: None,
+            password_focus: 0,
+            network_work_area: None,
             open: None,
         }
     }
@@ -85,6 +95,8 @@ impl HelperSurfaces {
     }
 
     pub fn close(&mut self, runtime: &mut SurfaceRuntime) {
+        self.hide_password_dialog(runtime);
+        self.network_work_area = None;
         let Some(surface) = self.close_handle() else {
             return;
         };
@@ -97,6 +109,12 @@ impl HelperSurfaces {
     /// diagnosed and returned so the process owner can choose nonzero exit.
     pub fn shutdown(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
         let mut first_error = None;
+        self.hide_password_dialog(runtime);
+        if let Some(surface) = self.password_dialog.take()
+            && let Err(error) = runtime.destroy(surface)
+        {
+            first_error = Some(error);
+        }
         if let Some(surface) = self.close_handle() {
             let _span = crate::runtime::shell_span("shell.quick.close/ungrab/unmap").start();
             if let Err(error) = close_helper(runtime, surface) {

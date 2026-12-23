@@ -14,6 +14,8 @@ pub(super) struct ConnectAttempt {
     pub(super) activating: bool,
     /// Credentials were rejected before the add reply named the created profile.
     pub(super) auth_failed: bool,
+    /// The device reported a reason consistent with rejected credentials.
+    pub(super) authentication_retry: bool,
 }
 
 /// Follow-up the provider must perform for an attempt signal. The tracker only decides.
@@ -24,10 +26,12 @@ pub(super) enum AttemptEffect {
     RetryNewNetwork {
         access_point: String,
         profile: Option<String>,
+        authentication_retry: bool,
     },
     /// Keep the saved profile and reopen the prompt for its access point.
     RetrySavedNetwork {
         access_point: String,
+        authentication_retry: bool,
     },
 }
 
@@ -48,6 +52,7 @@ impl ConnectAttempts {
             profile: None,
             activating: false,
             auth_failed: false,
+            authentication_retry: false,
         });
         self.next_id
     }
@@ -127,7 +132,12 @@ impl ConnectAttempts {
         };
         match state {
             DEVICE_STATE_DISCONNECTED if !activating => AttemptEffect::None,
-            DEVICE_STATE_FAILED if is_credential_reason(reason) => self.on_credentials_rejected(),
+            DEVICE_STATE_FAILED if is_credential_reason(reason) => {
+                self.on_credentials_rejected(matches!(
+                    reason,
+                    DEVICE_REASON_NO_SECRETS | DEVICE_REASON_SUPPLICANT_DISCONNECT
+                ))
+            }
             DEVICE_STATE_DISCONNECTED | DEVICE_STATE_ACTIVATED | DEVICE_STATE_FAILED => {
                 self.current = None;
                 AttemptEffect::None
@@ -136,12 +146,13 @@ impl ConnectAttempts {
         }
     }
 
-    pub(super) fn on_credentials_rejected(&mut self) -> AttemptEffect {
+    pub(super) fn on_credentials_rejected(&mut self, authentication_retry: bool) -> AttemptEffect {
         let Some(attempt) = self.current.as_mut() else {
             return AttemptEffect::None;
         };
+        attempt.auth_failed = true;
+        attempt.authentication_retry = authentication_retry;
         if attempt.created && attempt.profile.is_none() {
-            attempt.auth_failed = true;
             return AttemptEffect::None;
         }
         self.current
@@ -155,10 +166,12 @@ pub(super) fn retry_effect(attempt: ConnectAttempt) -> AttemptEffect {
         AttemptEffect::RetryNewNetwork {
             access_point: attempt.access_point,
             profile: attempt.profile,
+            authentication_retry: attempt.authentication_retry,
         }
     } else {
         AttemptEffect::RetrySavedNetwork {
             access_point: attempt.access_point,
+            authentication_retry: attempt.authentication_retry,
         }
     }
 }
@@ -1407,6 +1420,14 @@ impl NetworkManagerProvider {
                 secret_key,
                 reply,
             } => {
+                // Preserve the retry reason when NetworkManager asks for the same
+                // credential again after a rejected attempt.
+                let previous_retry = self
+                    .controller
+                    .snapshot()
+                    .pending_secret
+                    .filter(|request| request.authentication_retry)
+                    .map(|request| request.access_point_path);
                 // A failed cancel of the previous context must not drop this reply: log it and
                 // continue, so the new request is still stored or answered below.
                 if let Err(error) = self.cancel_secret_context() {
@@ -1430,7 +1451,11 @@ impl NetworkManagerProvider {
                         "NetworkManager secret request has no saved access point",
                     ));
                 };
-                let request = match self.controller.request_secret_from_agent(access_point_path) {
+                let retry = previous_retry.as_ref() == Some(&access_point_path);
+                let request = match self
+                    .controller
+                    .request_secret_from_agent_with_retry(access_point_path, retry)
+                {
                     Ok(request) => request,
                     Err(error) => {
                         // NetworkManager waits on this call until its own timeout unless it

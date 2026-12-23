@@ -643,12 +643,22 @@ impl NetworkManagerProvider {
     }
 
     pub(super) fn reopen_prompt(&mut self, prompt: SecretPrompt) -> FlameResult<()> {
+        self.reopen_prompt_with_retry(prompt, false)
+    }
+
+    fn reopen_prompt_with_retry(
+        &mut self,
+        prompt: SecretPrompt,
+        authentication_retry: bool,
+    ) -> FlameResult<()> {
         self.cancel_secret_context()?;
         let access_point = match &prompt {
             SecretPrompt::NewNetwork { access_point }
             | SecretPrompt::SavedNetwork { access_point } => access_point.clone(),
         };
-        let _ = self.controller.request_secret_from_agent(access_point)?;
+        let _ = self
+            .controller
+            .request_secret_from_agent_with_retry(access_point, authentication_retry)?;
         self.secret_prompt = Some(prompt);
         Ok(())
     }
@@ -771,17 +781,25 @@ impl NetworkManagerProvider {
             AttemptEffect::RetryNewNetwork {
                 access_point,
                 profile,
+                authentication_retry,
             } => {
                 if let Some(profile) = profile {
                     self.wireless_profiles.remove(&profile);
                     self.queue_delete_profile(profile)?;
                     self.publish_access_points();
                 }
-                self.reopen_prompt(SecretPrompt::NewNetwork { access_point })
+                self.reopen_prompt_with_retry(
+                    SecretPrompt::NewNetwork { access_point },
+                    authentication_retry,
+                )
             }
-            AttemptEffect::RetrySavedNetwork { access_point } => {
-                self.reopen_prompt(SecretPrompt::SavedNetwork { access_point })
-            }
+            AttemptEffect::RetrySavedNetwork {
+                access_point,
+                authentication_retry,
+            } => self.reopen_prompt_with_retry(
+                SecretPrompt::SavedNetwork { access_point },
+                authentication_retry,
+            ),
         }
     }
 

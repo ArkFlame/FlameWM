@@ -1644,6 +1644,7 @@ mod network_template_tests {
             .pending_secret = Some(flamewm_api::system::NetworkSecretRequestSnapshot {
             request_id: 7,
             access_point_path: "/ap/2".to_owned(),
+            authentication_retry: false,
         });
         let mut recorder = NetworkRecorder::new(&mut document);
         project_network(&mut recorder, &snapshot).expect("network projection must succeed");

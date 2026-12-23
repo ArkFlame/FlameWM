@@ -317,8 +317,22 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                         match outcome.result {
                             Ok(()) => clear_network_secret(&mut state.snapshot),
                             Err(()) => {
-                                state.snapshot.network_secret_error = true;
-                                // Reproject so the error line shows without another input event.
+                                if state
+                                    .snapshot
+                                    .system
+                                    .network
+                                    .pending_secret
+                                    .as_ref()
+                                    .is_some_and(|p| p.request_id == outcome.identity.0)
+                                {
+                                    state.snapshot.network_secret_error = true;
+                                } else {
+                                    clear_network_secret(&mut state.snapshot);
+                                    state.snapshot.network_action_error = Some(
+                                        "Could not submit the password. Try connecting again."
+                                            .to_owned(),
+                                    );
+                                }
                                 state.system_reprojection_pending = true;
                             }
                         }

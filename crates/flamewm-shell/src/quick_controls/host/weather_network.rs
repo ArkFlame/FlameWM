@@ -7,6 +7,7 @@ pub(crate) fn clear_network_secret(snapshot: &mut QuickControlSnapshot) {
     snapshot.network_secret_submit_id = None;
     snapshot.network_secret_error = false;
     snapshot.network_secret_visible = false;
+    snapshot.network_secret_focused = false;
 }
 
 /// Persists the chosen location, enables weather, and turns automatic location off so
@@ -126,6 +127,9 @@ pub(crate) fn submit_network_secret(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
 ) -> bool {
+    if snapshot.network_secret_submit_id.is_some() {
+        return true;
+    }
     let Some(identity) = snapshot.network_secret_request else {
         return true;
     };
@@ -175,6 +179,11 @@ pub(crate) fn sync_network_secret(snapshot: &mut QuickControlSnapshot) {
         .pending_secret
         .as_ref()
         .map(|pending| (pending.request_id, snapshot.system.network.generation));
+    // The backend can clear pending_secret before the submit reply arrives.
+    // Keep the identity until that reply settles so it cannot be mistaken for a stale result.
+    if key.is_none() && snapshot.network_secret_submit_id.is_some() {
+        return;
+    }
     if snapshot.network_secret_request != key {
         clear_network_secret(snapshot);
         snapshot.network_secret_focused = false;

@@ -264,6 +264,10 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
     );
     if let Some(pending) = &snapshot.network.pending_secret {
         out.insert(
+            "pendingNetworkSecretAuthenticationRetry".to_owned(),
+            WireValue::Bool(pending.authentication_retry),
+        );
+        out.insert(
             "pendingNetworkSecretRequestId".to_owned(),
             WireValue::U64(pending.request_id),
         );

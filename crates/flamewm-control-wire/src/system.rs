@@ -345,6 +345,10 @@ pub(crate) fn system_snapshot(dict: &WireDict) -> Result<SystemSnapshot, Control
                     request_id: dict_u64(dict, "pendingNetworkSecretRequestId")?,
                     access_point_path: dict_string(dict, "pendingNetworkSecretAccessPointPath")?
                         .to_owned(),
+                    authentication_retry: matches!(
+                        dict.get("pendingNetworkSecretAuthenticationRetry"),
+                        Some(WireValue::Bool(true))
+                    ),
                 })
             } else {
                 None

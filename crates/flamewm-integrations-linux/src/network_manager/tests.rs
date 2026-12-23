@@ -341,6 +341,7 @@ fn rejected_new_network_deletes_only_its_created_profile_and_reprompts() {
         AttemptEffect::RetryNewNetwork {
             access_point: AP.to_owned(),
             profile: Some(PROFILE.to_owned()),
+            authentication_retry: true,
         }
     );
     assert!(!attempts.is_busy());
@@ -361,6 +362,7 @@ fn rejection_before_profile_reply_defers_the_delete_until_the_profile_is_known()
         AttemptEffect::RetryNewNetwork {
             access_point: AP.to_owned(),
             profile: Some(PROFILE.to_owned()),
+            authentication_retry: true,
         }
     );
     assert!(!attempts.is_busy());
@@ -375,6 +377,7 @@ fn rejected_add_reprompts_without_deleting_anything() {
         AttemptEffect::RetryNewNetwork {
             access_point: AP.to_owned(),
             profile: None,
+            authentication_retry: false,
         }
     );
 }
@@ -389,6 +392,7 @@ fn rejected_saved_profile_reprompts_and_is_never_deleted() {
         attempts.on_device_state(DEV, 120, DEVICE_REASON_SUPPLICANT_CONFIG_FAILED),
         AttemptEffect::RetrySavedNetwork {
             access_point: AP.to_owned(),
+            authentication_retry: false,
         }
     );
     assert!(!attempts.is_busy());
@@ -505,8 +509,10 @@ fn known_network_credential_failure_reprompts_and_submit_updates_not_creates() {
     let mut attempts = ConnectAttempts::default();
     let _ = attempts.begin(AP.to_owned(), DEV.to_owned(), false);
     assert_eq!(attempts.on_device_state(DEV, 40, 0), AttemptEffect::None);
-    let AttemptEffect::RetrySavedNetwork { access_point } =
-        attempts.on_device_state(DEV, 120, DEVICE_REASON_NO_SECRETS)
+    let AttemptEffect::RetrySavedNetwork {
+        access_point,
+        authentication_retry: true,
+    } = attempts.on_device_state(DEV, 120, DEVICE_REASON_NO_SECRETS)
     else {
         panic!("known-network credential failure must reprompt");
     };

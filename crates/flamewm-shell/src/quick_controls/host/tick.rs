@@ -17,6 +17,21 @@ fn stop_bt_discovery(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
     stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
 }
 
+/// Cancel a live credential request when its owning popup is dismissed.
+fn cancel_open_password(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
+    let mut guard = state.borrow_mut();
+    let guard = &mut *guard;
+    if guard.surfaces.open == Some(QuickControlKind::Network) {
+        sync_network_secret(&mut guard.snapshot);
+        if guard.snapshot.network_secret_request.is_some()
+            && guard.snapshot.network_secret_submit_id.is_none()
+        {
+            guard.surfaces.password_dismissed = guard.snapshot.network_secret_request;
+            helper_events::cancel_network_secret(&mut guard.snapshot, guard.dispatcher.as_ref());
+        }
+    }
+}
+
 /// Tick: drain queued parent commands; OPEN closes the current helper
 /// popup then projects/fits/shows/grabs; CLOSE closes; SHUTDOWN stops.
 pub(crate) fn tick_host(
@@ -37,6 +52,7 @@ pub(crate) fn tick_host(
         let open_before = state.borrow().surfaces.open;
         match command {
             Command::Shutdown => {
+                cancel_open_password(state);
                 // Leave the open surface for the owning shutdown transaction
                 // below so close/ungrab/unmap/flush failures are observable.
                 flush_audio_drag(state);
@@ -44,6 +60,7 @@ pub(crate) fn tick_host(
                 state.borrow_mut().shutdown = true;
             }
             Command::Close => {
+                cancel_open_password(state);
                 flush_audio_drag(state);
                 stop_bt_discovery(state);
                 let mut guard = state.borrow_mut();
@@ -53,6 +70,7 @@ pub(crate) fn tick_host(
             Command::CloseSession(sequence) => {
                 let matches = close_matches_active(state.borrow().active_sequence, sequence);
                 if matches {
+                    cancel_open_password(state);
                     flush_audio_drag(state);
                     stop_bt_discovery(state);
                     let mut guard = state.borrow_mut();
@@ -79,6 +97,7 @@ pub(crate) fn tick_host(
                 // consumes the already-applied snapshot and never waits on a control call.
                 let settings_refresh = Duration::ZERO;
                 // The previous popup's held drag value goes out before it closes.
+                cancel_open_password(state);
                 flush_audio_drag(state);
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
@@ -110,6 +129,9 @@ pub(crate) fn tick_host(
                         error.rolled_back,
                     ));
                 } else {
+                    if request.kind == QuickControlKind::Network {
+                        guard.surfaces.network_work_area = Some(request.work_area);
+                    }
                     guard.active_sequence = request.scope.as_ref().map(|scope| scope.sequence);
                     send_open_result(scoped_result(request.scope.as_ref(), true, false));
                     // OPEN already projected the current snapshot; consume a
@@ -143,6 +165,17 @@ pub(crate) fn tick_host(
             drop(guard);
             state.borrow_mut().system_reprojection_pending = true;
         }
+    }
+    {
+        let mut guard = state.borrow_mut();
+        let guard = &mut *guard;
+        sync_network_secret(&mut guard.snapshot);
+        sync_password_dialog(
+            runtime,
+            &mut guard.surfaces,
+            &guard.snapshot,
+            guard.system_reprojection_pending,
+        );
     }
     // Wi-Fi Tab/Up/Down, power Tab and audio focus moves change only a focus ring: repaint those
     // outlines. A pending full reprojection below already draws the ring, so it takes the flag.
