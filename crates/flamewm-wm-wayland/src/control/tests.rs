@@ -184,6 +184,18 @@ fn saved_scales_come_from_the_settings_file_on_disk() {
     std::fs::write(&path, "scale.wayland-0=150\n").unwrap();
     assert_eq!(shell_scales_at(&path).get("wayland-0"), Some(&150));
     assert!(shell_scales_at(&dir.join("absent.toml")).is_empty());
+    let scales = super::settings::valid_shell_scales_at(&path).unwrap();
+    assert_eq!(super::settings::scale_or_default(&scales, "wayland-0"), 150);
+    assert_eq!(
+        super::settings::scale_or_default(&scales, "wayland-DP-1"),
+        100
+    );
+    std::fs::write(&path, "scale.wayland-0=137\n").unwrap();
+    assert!(super::settings::valid_shell_scales_at(&path).is_none());
+    assert!(super::settings::valid_shell_scales_at(&dir.join("absent.toml")).is_none());
+    std::fs::write(&path, "").unwrap();
+    let reset = super::settings::valid_shell_scales_at(&path).unwrap();
+    assert_eq!(super::settings::scale_or_default(&reset, "wayland-0"), 100);
     std::fs::remove_dir_all(&dir).ok();
 }
 /// A shell geometry request must reject the same rects X11 rejects, before it reaches the
