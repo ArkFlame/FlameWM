@@ -118,19 +118,53 @@ fn configure_reflows_each_window_in_its_own_output_work_area() {
     assert_eq!(model.get(2).unwrap().frame(), right);
 }
 
-/// A window moves with its output: its rect and restore rect shift together and a snapped window stays
-/// snapped. A zero shift changes nothing.
+/// A window moves with its output, including its saved placements.
 #[test]
-fn translate_moves_a_window_with_its_restore_rect_and_keeps_its_mode() {
+fn reflow_moves_a_window_with_its_restore_rects() {
     let mut model = model_with(&[1, 2]);
+    model.configure(false, 0);
     model.set_rect(1, Rect::new(900, 40, 300, 200));
-    model.translate(1, 700, 0);
+    let old = Rect::new(800, 0, 1000, 700);
+    let new = Rect::new(1500, 0, 1000, 700);
+    model.reflow_with_output(1, old, new);
     let moved = model.get(1).unwrap();
     assert_eq!(moved.rect, Rect::new(1600, 40, 300, 200));
     assert_eq!(moved.restore, Rect::new(1600, 40, 300, 200));
     let before = model.revision();
-    model.translate(2, 0, 0);
+    model.reflow_with_output(2, old, old);
     assert_eq!(model.revision(), before);
+}
+
+#[test]
+fn shrinking_an_output_keeps_windows_and_fullscreen_restores_on_it() {
+    let mut model = model_with(&[1, 2]);
+    model.configure(false, 0);
+    let old = Rect::new(1000, 0, 1000, 800);
+    let new = Rect::new(1000, 0, 500, 400);
+    model.set_rect(1, Rect::new(1750, 600, 300, 200));
+    model.set_rect(2, Rect::new(1700, 500, 300, 200));
+    assert!(model.set_fullscreen(2, old, true));
+    model.get_mut(2).unwrap().cover_restore_rect = Rect::new(1650, 550, 250, 150);
+    model.reflow_with_output(1, old, new);
+    model.reflow_with_output(2, old, new);
+    assert_eq!(model.get(1).unwrap().rect, Rect::new(1200, 200, 300, 200));
+    assert_eq!(
+        model.get(1).unwrap().restore,
+        Rect::new(1200, 200, 300, 200)
+    );
+    let fullscreen = model.get(2).unwrap();
+    assert_eq!(fullscreen.mode, Mode::Fullscreen);
+    assert_eq!(fullscreen.rect, new);
+    assert_eq!(
+        fullscreen.fullscreen_restore_rect,
+        Rect::new(1200, 200, 300, 200)
+    );
+    assert_eq!(
+        fullscreen.cover_restore_rect,
+        Rect::new(1250, 250, 250, 150)
+    );
+    assert!(model.set_fullscreen(2, new, false));
+    assert_eq!(model.get(2).unwrap().rect, Rect::new(1200, 200, 300, 200));
 }
 
 /// An unplugged output must not keep its cached work area forever.

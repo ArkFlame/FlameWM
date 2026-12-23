@@ -1058,12 +1058,13 @@ impl WindowModel {
         self.bump_revision();
     }
 
-    /// Moves a managed window by `(dx, dy)` together with its restore rects, keeping its mode. Used
-    /// when the output a window sits on moves under it, so the window stays on that output.
-    pub fn translate(&mut self, id: WindowId, dx: i32, dy: i32) {
-        if (dx, dy) == (0, 0) {
+    /// Move a window with its output during a scale reflow. An output can shrink
+    /// without moving, so fit the window and its saved placements as well.
+    pub fn reflow_with_output(&mut self, id: WindowId, old: Rect, new: Rect) {
+        if old == new || new.w <= 0 || new.h <= 0 {
             return;
         }
+        let (dx, dy) = (new.x.saturating_sub(old.x), new.y.saturating_sub(old.y));
         let shift = |rect: Rect| {
             Rect::new(
                 rect.x.saturating_add(dx),
@@ -1075,9 +1076,43 @@ impl WindowModel {
         let Some(window) = self.get_mut(id) else {
             return;
         };
-        window.rect = shift(window.rect);
-        window.restore = shift(window.restore);
-        window.maximize_restore_rect = shift(window.maximize_restore_rect);
+        let fit = |rect: Rect, band: i32| {
+            let rect = shift(rect);
+            let frame = Rect::new(
+                rect.x,
+                rect.y.saturating_sub(band),
+                rect.w,
+                rect.h.saturating_add(band),
+            );
+            let frame = clamp_into_output(frame, new);
+            Rect::new(
+                frame.x,
+                frame.y.saturating_add(band),
+                frame.w,
+                frame.h.saturating_sub(band).max(1),
+            )
+        };
+        let band = if window.band_drawn() {
+            TITLEBAR_HEIGHT
+        } else {
+            0
+        };
+        window.rect = if window.mode == Mode::Fullscreen || window.borderless_cover() {
+            new
+        } else {
+            fit(window.rect, if window.decorated() { band } else { 0 })
+        };
+        window.restore = fit(window.restore, band);
+        window.maximize_restore_rect = fit(window.maximize_restore_rect, band);
+        window.fullscreen_restore_rect = fit(
+            window.fullscreen_restore_rect,
+            if window.fullscreen_restore_borderless {
+                0
+            } else {
+                band
+            },
+        );
+        window.cover_restore_rect = fit(window.cover_restore_rect, band);
         window.snap_frame = flamewm_api::Rect::new(
             window.snap_frame.x.saturating_add(dx),
             window.snap_frame.y.saturating_add(dy),

@@ -1502,44 +1502,56 @@ pub(super) fn layout_scales_stale(d: &Drm, state: &State) -> bool {
 pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
     // Each window's output and that output's origin before the move. The window then shifts by
     // the delta of its output's origin, so it stays on the same output.
-    let placed: Vec<(crate::model::WindowId, String, (i32, i32))> = state
+    let placed: Vec<(crate::model::WindowId, String, crate::model::Rect)> = state
         .model
         .managed()
         .iter()
         .map(|window| {
             let name = state.window_output_name(window.id).to_owned();
-            let origin = state.output_rect_on(&name);
-            (window.id, name, (origin.x, origin.y))
+            let output = state.output_rect_on(&name);
+            (window.id, name, output)
         })
         .collect();
     let primary = state.primary_name.clone();
     let mut ordered = Vec::with_capacity(d.surfaces.len());
     ordered.extend(d.surfaces.iter().filter(|out| out.output.name() == primary));
     ordered.extend(d.surfaces.iter().filter(|out| out.output.name() != primary));
-    let mut origins: Vec<(String, (i32, i32))> = Vec::with_capacity(ordered.len());
+    let mut outputs: Vec<(String, crate::model::Rect)> = Vec::with_capacity(ordered.len());
     let mut next_x = 0;
     for out in ordered {
         let Some(mode) = out.output.current_mode() else {
             continue;
         };
         let scale = out.output.current_scale().fractional_scale();
-        let (width, _) =
+        let (width, height) =
             crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
         let origin = (next_x, 0);
         out.output
             .change_current_state(None, None, None, Some(origin.into()));
-        origins.push((out.output.name(), origin));
+        outputs.push((
+            out.output.name(),
+            crate::model::Rect::new(next_x, 0, width, height),
+        ));
         next_x += width;
     }
+    let mut relocated = Vec::new();
     for (id, name, old) in placed {
-        if let Some((_, new)) = origins.iter().find(|(known, _)| *known == name) {
-            state.model.translate(id, new.0 - old.0, new.1 - old.1);
+        if let Some((_, new)) = outputs.iter().find(|(known, _)| *known == name) {
+            if old != *new {
+                state.model.reflow_with_output(id, old, *new);
+                relocated.push(id);
+            }
         }
     }
     sync_pointer_layout(d, state);
     state.resize_lock_surfaces();
     state.mark_layer_layout_dirty();
     state.reflow_if_work_area_changed();
+    // Floating windows may already be fitted above and therefore skipped by the
+    // work-area reflow. Publish their new geometry too.
+    for id in relocated {
+        state.apply_geometry(id);
+    }
     state.request_full_redraw();
 }
 
