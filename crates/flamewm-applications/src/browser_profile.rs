@@ -90,17 +90,6 @@ fn profile_dir(command: &Command) -> Option<PathBuf> {
     )
 }
 
-/// Inspect directory metadata only. Never open Local State or a wallet.
-pub(crate) fn is_new_profile(command: &Command) -> bool {
-    let Some(dir) = profile_dir(command) else {
-        return false;
-    };
-    matches!(
-        std::fs::symlink_metadata(dir),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
-}
-
 fn skip_whitespace(bytes: &[u8], index: &mut usize) {
     while matches!(bytes.get(*index), Some(b' ' | b'\n' | b'\r' | b'\t')) {
         *index += 1;
@@ -438,16 +427,16 @@ mod tests {
         let profile = root.join("profile");
         let mut command = Command::new("brave-browser");
         command.arg(format!("--user-data-dir={}", profile.display()));
-        assert!(is_new_profile(&command));
+        assert_eq!(saved_backend(&command), SavedBackend::NewProfile);
         std::fs::create_dir(&profile).unwrap();
-        assert!(!is_new_profile(&command));
+        assert_eq!(saved_backend(&command), SavedBackend::Unknown);
         // A recorded label does not make an existing profile new.
         std::fs::write(
             profile.join("Local State"),
             br#"{"os_crypt":{"freedesktop_secret":{"backend":"kwallet6"}}}"#,
         )
         .unwrap();
-        assert!(!is_new_profile(&command));
+        assert_eq!(saved_backend(&command), SavedBackend::KWallet6);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
