@@ -779,6 +779,32 @@ fn draw_selection<C: Connection>(
     conn.flush().map_err(err)
 }
 
+/// Explain how to start before any selection is made. The banner is painted over the
+/// frozen frame and removed by a full repaint when the drag begins.
+fn draw_selection_hint<C: Connection>(conn: &C, o: &Overlay<'_, C>, pens: &Pens) -> Result<()> {
+    const HINT: &str = "Drag to select an area - Esc to cancel";
+    let width = label_width(HINT).min(u32::from(o.width));
+    if pens.text == 0 || width < label_width(HINT) || o.height < 32 {
+        return Ok(());
+    }
+    let x = clamp_i16(i64::from((u32::from(o.width) - width) / 2));
+    let y = 8;
+    conn.poly_fill_rectangle(
+        o.win,
+        pens.label,
+        &[Rectangle {
+            x,
+            y,
+            width: width as u16,
+            height: 24,
+        }],
+    )
+    .map_err(err)?;
+    conn.image_text8(o.win, pens.text, x + 5, y + 16, HINT.as_bytes())
+        .map_err(err)?;
+    conn.flush().map_err(err)
+}
+
 /// Drag-to-select over the frozen frame. The backdrop is shaded; the dragged rectangle shows the
 /// bright frame with a white border and a `W x H` label. Release confirms; Esc or a right click
 /// cancels. `full` is the whole output in its own pixels, and the returned rectangle is in those
@@ -809,6 +835,7 @@ pub fn select_region<C: Connection + EventFd>(
     let mut dirty = true;
     let mut exposed = true;
     let mut ready = false;
+    let mut started = false;
     let mut next = o.pending.pop_front();
     let outcome = loop {
         let event = match next.take() {
@@ -816,10 +843,14 @@ pub fn select_region<C: Connection + EventFd>(
             None => conn.wait_for_event().map_err(err)?,
         };
         let step = match event {
-            Event::ButtonPress(e) if e.event == o.win && e.detail == 1 => state.apply(
-                region::SelectionEvent::Press((i32::from(e.event_x), i32::from(e.event_y))),
-                bounds,
-            ),
+            Event::ButtonPress(e) if e.event == o.win && e.detail == 1 => {
+                started = true;
+                exposed = true;
+                state.apply(
+                    region::SelectionEvent::Press((i32::from(e.event_x), i32::from(e.event_y))),
+                    bounds,
+                )
+            }
             Event::ButtonPress(e) if e.event == o.win && e.detail == 3 => {
                 state.apply(region::SelectionEvent::Cancel, bounds)
             }
@@ -859,6 +890,9 @@ pub fn select_region<C: Connection + EventFd>(
             let selection = state.live(bounds);
             if exposed || selection != shown_selection {
                 draw_selection(conn, &o, &pens, shown_selection, selection, exposed)?;
+                if !started {
+                    draw_selection_hint(conn, &o, &pens)?;
+                }
             }
             shown_selection = selection;
             dirty = false;
