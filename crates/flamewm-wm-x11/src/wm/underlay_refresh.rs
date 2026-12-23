@@ -48,7 +48,10 @@ impl<C: Connection> Wm<'_, C> {
             // Use the server's client origin and size so decorations and borders cannot shift
             // the requested rectangle into a different part of the client.
             let geometry = self.conn.get_geometry(client)?.reply()?;
-            let origin = self.conn.translate_coordinates(client, root, 0, 0)?.reply()?;
+            let origin = self
+                .conn
+                .translate_coordinates(client, root, 0, 0)?
+                .reply()?;
             let client_rect = Rect::new(
                 i32::from(origin.dst_x),
                 i32::from(origin.dst_y),
@@ -68,7 +71,8 @@ impl<C: Connection> Wm<'_, C> {
                     height,
                     count: 0,
                 };
-                self.conn.send_event(false, client, EventMask::EXPOSURE, expose)?;
+                self.conn
+                    .send_event(false, client, EventMask::EXPOSURE, expose)?;
             }
             // Server-side decorations belong to the WM and need their own repaint.
             self.paint_chrome(client)?;

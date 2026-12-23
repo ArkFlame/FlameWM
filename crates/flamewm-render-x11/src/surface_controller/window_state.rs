@@ -24,7 +24,11 @@ impl SurfaceController {
     pub fn hide_refreshing_underlay(&mut self, id: SurfaceId) -> Result<(), String> {
         let (origin, size, shown) = {
             let instance = self.instance_ref(id)?;
-            (instance.origin, (instance.app.width, instance.app.height), instance.shown)
+            (
+                instance.origin,
+                (instance.app.width, instance.app.height),
+                instance.shown,
+            )
         };
         self.hide_now(id)?;
         if !shown {
@@ -48,13 +52,7 @@ impl SurfaceController {
                     message_type: atom,
                     format: 32,
                     data: ClientMessageData {
-                        l: [
-                            origin.0 as _,
-                            origin.1 as _,
-                            size.0 as _,
-                            size.1 as _,
-                            0,
-                        ],
+                        l: [origin.0 as _, origin.1 as _, size.0 as _, size.1 as _, 0],
                     },
                 };
                 crate::xlib_ext::XSendEvent(self.display, root, 0, 1 << 19, &mut event);
