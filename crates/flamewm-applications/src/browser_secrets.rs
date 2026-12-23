@@ -16,8 +16,9 @@ pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
 }
 
 /// The secret-storage policy for FlameWM-owned browser launches.
-/// Brave gets the existing `KWallet` generation; Helium is left untouched unless
-/// its original backend is explicitly opted in. Explicit user flags always win.
+/// Brave's recorded backend is resolved by the guard process; Helium is left
+/// untouched unless its original backend is explicitly opted in. Explicit user
+/// flags always win.
 pub(super) fn browser_secret_version(
     program: &str,
     args: &[String],

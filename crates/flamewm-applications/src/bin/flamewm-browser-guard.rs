@@ -13,6 +13,18 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn helium_program(program: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "helium-browser" | "helium" | "helium-bin" | "net.imput.helium"
+            )
+        })
+}
+
 // Older session overlays used `unknown` for an unqualified Brave command.
 // Preserve refusal for explicit ambiguous switches and desktop overrides.
 fn effective_version(
@@ -22,42 +34,33 @@ fn effective_version(
     opt_in: Option<&str>,
 ) -> String {
     use flamewm_session_core::{BrowserPasswordStore, browser_password_store};
-    if !preserve_desktop {
-        let words = args
-            .iter()
-            .map(|arg| arg.to_str())
-            .collect::<Option<Vec<_>>>();
-        match words
-            .as_deref()
-            .map(|words| browser_password_store(words.iter().copied()))
-        {
-            Some(BrowserPasswordStore::KWallet5) => return "5".to_owned(),
-            Some(BrowserPasswordStore::KWallet6) => return "6".to_owned(),
-            Some(BrowserPasswordStore::Other) => return "auto".to_owned(),
-            Some(BrowserPasswordStore::Ambiguous) => return "unknown".to_owned(),
-            _ => {}
-        }
-        if words.as_ref().is_some_and(|words| {
-            browser_password_store(words.iter().copied()) == BrowserPasswordStore::Unspecified
-        }) {
-            match opt_in {
+    let words = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>();
+    if !preserve_desktop && let Some(words) = words.as_deref() {
+        match browser_password_store(words.iter().copied()) {
+            BrowserPasswordStore::KWallet5 => return "5".to_owned(),
+            BrowserPasswordStore::KWallet6 => return "6".to_owned(),
+            BrowserPasswordStore::Other => return "auto".to_owned(),
+            BrowserPasswordStore::Ambiguous => return "unknown".to_owned(),
+            BrowserPasswordStore::Unspecified => match opt_in {
                 Some("kwallet5") => return "5".to_owned(),
                 Some("kwallet6") => return "6".to_owned(),
-                Some("basic" | "none" | "gnome-libsecret") => return opt_in.unwrap().to_owned(),
+                Some(value @ ("basic" | "none" | "gnome-libsecret")) => {
+                    return value.to_owned();
+                }
                 _ => {}
-            }
+            },
         }
     }
-    if version == "unknown" && !preserve_desktop {
-        let words = args
-            .iter()
-            .map(|arg| arg.to_str())
-            .collect::<Option<Vec<_>>>();
-        if words
+    if version == "unknown"
+        && !preserve_desktop
+        && words
+            .as_deref()
             .is_some_and(|words| browser_password_store(words) == BrowserPasswordStore::Unspecified)
-        {
-            return "auto".to_owned();
-        }
+    {
+        return "auto".to_owned();
     }
     if !preserve_desktop && matches!(version, "5" | "6") {
         // Old generated overlays may contain a generation inferred from installed
@@ -100,9 +103,11 @@ fn main() -> ExitCode {
         return fail("Missing browser command.");
     };
     let args: Vec<_> = args.collect();
-    let opt_in = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .ok()
-        .or_else(|| std::env::var("FLAMEWM_HELIUM_PASSWORD_STORE").ok());
+    let opt_in = if helium_program(&program) {
+        std::env::var("FLAMEWM_HELIUM_PASSWORD_STORE").ok()
+    } else {
+        std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE").ok()
+    };
     let version = effective_version(&version, preserve_desktop, &args, opt_in.as_deref());
     let mut command = Command::new(program);
     let explicit_store = args.iter().any(|arg| {
@@ -139,8 +144,16 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_version;
-    use std::ffi::OsString;
+    use super::{effective_version, helium_program};
+    use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn only_helium_selects_the_helium_opt_in() {
+        assert!(helium_program(OsStr::new("/usr/bin/helium-browser")));
+        assert!(helium_program(OsStr::new("helium")));
+        assert!(!helium_program(OsStr::new("brave-browser")));
+        assert!(!helium_program(OsStr::new("/opt/brave wrapper")));
+    }
 
     #[test]
     fn old_unqualified_overlay_uses_automatic_kde_identity() {

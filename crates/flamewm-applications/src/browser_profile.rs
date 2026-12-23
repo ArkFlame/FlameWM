@@ -93,6 +93,14 @@ fn backend_label(bytes: &[u8]) -> SavedBackend {
     }
 }
 
+fn environment(name: &str) -> Result<Option<String>, std::env::VarError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error @ std::env::VarError::NotUnicode(_)) => Err(error),
+    }
+}
+
 /// Unknown paths, oversized or malformed files, and missing labels leave
 /// Chromium's desktop identity untouched. No keys or cookie databases are read.
 pub(crate) fn saved_backend(command: &Command) -> SavedBackend {
@@ -111,9 +119,15 @@ pub(crate) fn saved_backend(command: &Command) -> SavedBackend {
     {
         return SavedBackend::Unknown;
     }
-    let user_data_dir = std::env::var("CHROME_USER_DATA_DIR").ok();
-    let config_home = std::env::var("XDG_CONFIG_HOME").ok();
-    let home = std::env::var("HOME").ok();
+    let Ok(user_data_dir) = environment("CHROME_USER_DATA_DIR") else {
+        return SavedBackend::Unknown;
+    };
+    let Ok(config_home) = environment("XDG_CONFIG_HOME") else {
+        return SavedBackend::Unknown;
+    };
+    let Ok(home) = environment("HOME") else {
+        return SavedBackend::Unknown;
+    };
     let Some(dir) = data_dir(
         program,
         &args,
@@ -125,11 +139,19 @@ pub(crate) fn saved_backend(command: &Command) -> SavedBackend {
     };
     // An existing directory without readable metadata may still contain
     // encrypted profiles. Only a genuinely absent directory is a new profile.
-    if matches!(std::fs::symlink_metadata(&dir), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    {
+    if matches!(
+        std::fs::symlink_metadata(&dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
         return SavedBackend::NewProfile;
     }
-    let Ok(file) = flamewm_api::safe_config::open_regular_file(&dir.join("Local State")) else {
+    let state_path = dir.join("Local State");
+    // Never follow a planted symlink out of the profile directory.
+    if !std::fs::symlink_metadata(&state_path).is_ok_and(|metadata| metadata.file_type().is_file())
+    {
+        return SavedBackend::Unknown;
+    }
+    let Ok(file) = flamewm_api::safe_config::open_regular_file(&state_path) else {
         return SavedBackend::Unknown;
     };
     let mut bytes = Vec::new();
@@ -235,6 +257,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved_backend(&command), SavedBackend::KWallet6);
+        std::fs::remove_file(profile.join("Local State")).unwrap();
+        let decoy = root.join("decoy");
+        std::fs::write(
+            &decoy,
+            br#"{"os_crypt":{"freedesktop_secret":{"backend":"kwallet6"}}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&decoy, profile.join("Local State")).unwrap();
+        assert_eq!(saved_backend(&command), SavedBackend::Unknown);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
