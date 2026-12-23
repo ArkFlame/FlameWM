@@ -201,10 +201,14 @@ impl NetworkManagerProvider {
                 generation,
             } => {
                 self.check_wifi_profile_action(generation, &profile_path)?;
-                self.check_wifi_profile_inactive(&profile_path)?;
+                let active = self.wifi_active_for_forget(&profile_path)?;
                 self.queue(
                     profile_call(&profile_path, DELETE)?,
-                    PendingRequest::ForgetProfile { generation },
+                    PendingRequest::ForgetProfile {
+                        generation,
+                        profile: profile_path,
+                        active,
+                    },
                 )
             }
             SystemAction::SetWifiProfileAutoconnect {

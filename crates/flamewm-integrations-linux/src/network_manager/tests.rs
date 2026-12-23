@@ -875,17 +875,57 @@ fn wifi_rows_use_active_settings_path_and_never_guess_ambiguous_profiles() {
 }
 
 #[test]
-fn forgetting_wifi_profiles_is_blocked_until_active_settings_are_known() {
-    let mut device = WifiDevice {
-        active_connection: "/active/7".to_owned(),
-        ..WifiDevice::default()
-    };
-    assert!(wifi_profile_may_be_active(&device, "/settings/1"));
-    device.active_profile = Some("/settings/2".to_owned());
-    assert!(wifi_profile_may_be_active(&device, "/settings/2"));
-    assert!(!wifi_profile_may_be_active(&device, "/settings/1"));
-    device.active_connection = "/".to_owned();
-    assert!(!wifi_profile_may_be_active(&device, "/settings/2"));
+fn forgetting_captures_only_exact_active_profiles_and_rechecks_identity() {
+    let mut devices = BTreeMap::from([(
+        "/device/1".to_owned(),
+        WifiDevice {
+            active_connection: "/active/7".to_owned(),
+            ..WifiDevice::default()
+        },
+    )]);
+    // An unidentified active object could belong to the profile being deleted.
+    assert!(wifi_active_for_forget(&devices, "/settings/1").is_err());
+    devices.get_mut("/device/1").unwrap().active_profile = Some("/settings/2".to_owned());
+    assert!(
+        wifi_active_for_forget(&devices, "/settings/1")
+            .unwrap()
+            .is_empty()
+    );
+    let active = wifi_active_for_forget(&devices, "/settings/2").unwrap();
+    assert_eq!(
+        active,
+        vec![("/device/1".to_owned(), "/active/7".to_owned())]
+    );
+    assert!(wifi_active_still_matches(
+        &devices,
+        "/device/1",
+        "/active/7",
+        "/settings/2"
+    ));
+    // A newer connection or a changed profile must never be disconnected by
+    // the delayed Delete reply.
+    devices.get_mut("/device/1").unwrap().active_connection = "/active/8".to_owned();
+    assert!(!wifi_active_still_matches(
+        &devices,
+        "/device/1",
+        "/active/7",
+        "/settings/2"
+    ));
+    devices.get_mut("/device/1").unwrap().active_connection = "/active/7".to_owned();
+    devices.get_mut("/device/1").unwrap().active_profile = Some("/settings/3".to_owned());
+    assert!(!wifi_active_still_matches(
+        &devices,
+        "/device/1",
+        "/active/7",
+        "/settings/2"
+    ));
+    devices.remove("/device/1");
+    assert!(!wifi_active_still_matches(
+        &devices,
+        "/device/1",
+        "/active/7",
+        "/settings/2"
+    ));
 }
 
 #[test]

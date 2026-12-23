@@ -933,9 +933,20 @@ impl NetworkManagerProvider {
                     }
                     return Ok(());
                 }
-                PendingRequest::Action
-                | PendingRequest::ForgetProfile { .. }
-                | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
+                PendingRequest::ForgetProfile { .. } => {
+                    eprintln!("flamewm: NetworkManager could not forget the Wi-Fi profile");
+                    return Ok(());
+                }
+                PendingRequest::ForgetDeactivate { generation } => {
+                    eprintln!(
+                        "flamewm: NetworkManager could not disconnect the forgotten Wi-Fi profile"
+                    );
+                    if generation == self.controller.generation() {
+                        self.queue_devices(generation)?;
+                    }
+                    return Ok(());
+                }
+                PendingRequest::Action | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
                 PendingRequest::ReadAutoconnect { .. } => return Ok(()),
                 PendingRequest::SetWifiEnabled { target, generation } => {
                     // A failed older request must not clear the marker of a newer toggle in flight.
@@ -1022,7 +1033,7 @@ impl NetworkManagerProvider {
                 let found =
                     vpn::active_uuid_from_items(&items, "network manager active uuid reply")?;
                 if found == uuid {
-                    let message = vpn::deactivate_vpn_message(&path)?;
+                    let message = vpn::deactivate_connection_message(&path)?;
                     self.queue(message, PendingRequest::VpnAction)
                 } else {
                     self.probe_vpn_active(uuid, remaining)
@@ -1032,9 +1043,14 @@ impl NetworkManagerProvider {
             | PendingRequest::Action
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent { .. } => Ok(()),
-            PendingRequest::ForgetProfile { generation } => {
+            PendingRequest::ForgetProfile {
+                generation,
+                profile,
+                active,
+            } => self.finish_wifi_forget(generation, &profile, active),
+            PendingRequest::ForgetDeactivate { generation } => {
                 if generation == self.controller.generation() {
-                    self.queue_profiles(generation)?;
+                    self.queue_devices(generation)?;
                 }
                 Ok(())
             }

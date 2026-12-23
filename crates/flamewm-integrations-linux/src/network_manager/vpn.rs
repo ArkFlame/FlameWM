@@ -168,9 +168,9 @@ pub fn active_uuid_message(active_path: &str) -> FlameResult<Message> {
     property_get_message(active_path, ACTIVE_CONNECTION_INTERFACE, "Uuid")
 }
 
-/// `DeactivateConnection(o active_connection)` on the root object. Takes an active-connection path
-/// found by the UUID probe; rejects anything outside the active-connection namespace.
-pub fn deactivate_vpn_message(active_path: &str) -> FlameResult<Message> {
+/// `DeactivateConnection(o active_connection)` on the root object. Rejects
+/// anything outside the active-connection namespace.
+pub fn deactivate_connection_message(active_path: &str) -> FlameResult<Message> {
     active_connection_path(active_path)?;
     let path = dbus::Path::new(active_path.to_owned()).map_err(|error| {
         FlameError::invalid(format!("network manager active connection path: {error}"))
@@ -184,6 +184,11 @@ pub fn deactivate_vpn_message(active_path: &str) -> FlameResult<Message> {
     .map_err(|error| FlameError::invalid(format!("network manager message: {error}")))?;
     message.append_items(&[MessageItem::ObjectPath(path)]);
     Ok(message)
+}
+
+/// Deactivate a VPN connection by its active object path.
+pub fn deactivate_vpn_message(active_path: &str) -> FlameResult<Message> {
+    deactivate_connection_message(active_path)
 }
 
 /// `DeactivateConnection` reply: success is an empty method return. Pure.
@@ -525,7 +530,7 @@ mod tests {
 
     #[test]
     fn deactivate_message_targets_root_with_active_path() {
-        let message = deactivate_vpn_message(ACTIVE_PATH).expect("active path");
+        let message = deactivate_connection_message(ACTIVE_PATH).expect("active path");
         assert_eq!(
             message.destination().as_deref(),
             Some(NETWORK_MANAGER_SERVICE)
@@ -543,10 +548,10 @@ mod tests {
 
     #[test]
     fn deactivate_message_rejects_profile_root_uuid_and_empty_paths() {
-        assert!(deactivate_vpn_message(PROFILE_PATH).is_err());
-        assert!(deactivate_vpn_message(ROOT_PATH).is_err());
-        assert!(deactivate_vpn_message(UUID).is_err());
-        assert!(deactivate_vpn_message("").is_err());
+        assert!(deactivate_connection_message(PROFILE_PATH).is_err());
+        assert!(deactivate_connection_message(ROOT_PATH).is_err());
+        assert!(deactivate_connection_message(UUID).is_err());
+        assert!(deactivate_connection_message("").is_err());
     }
 
     #[test]
@@ -603,7 +608,7 @@ mod tests {
 
     #[test]
     fn deactivate_reply_parser_accepts_empty_return_only() {
-        let mut call = deactivate_vpn_message(ACTIVE_PATH).expect("active path");
+        let mut call = deactivate_connection_message(ACTIVE_PATH).expect("active path");
         call.set_serial(1);
         assert!(parse_deactivate_vpn_reply(&call.method_return()).is_ok());
         let mut wrong = call.method_return();
