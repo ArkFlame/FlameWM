@@ -931,12 +931,11 @@ mod tests {
         assert_eq!(conflict[ACTION_SCREENSHOT_REGION], "Print");
         assert_eq!(conflict[ACTION_WINDOW_CLOSE], "Shift+Print");
 
-        for region in [Some("Super+Print")] {
-            let mut custom =
-                BTreeMap::from([(ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned())]);
-            if let Some(region) = region {
-                custom.insert(ACTION_SCREENSHOT_REGION.to_owned(), region.to_owned());
-            }
+        {
+            let mut custom = BTreeMap::from([
+                (ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned()),
+                (ACTION_SCREENSHOT_REGION.to_owned(), "Super+Print".to_owned()),
+            ]);
             let original = custom.clone();
             migrate_legacy_screenshot_hotkeys(&mut custom);
             assert_eq!(custom, original);
