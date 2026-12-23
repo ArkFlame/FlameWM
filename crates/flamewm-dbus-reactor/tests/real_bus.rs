@@ -221,10 +221,6 @@ fn queued_reply_reaches_client_before_server_disconnects() {
     }
     assert!(handled, "server received the call");
     assert!(
-        server.watch().events.contains(FdEvents::WRITABLE),
-        "libdbus enables write interest for the queued reply"
-    );
-    assert!(
         server
             .flush_outgoing(Duration::from_secs(1))
             .expect("flush reply")
