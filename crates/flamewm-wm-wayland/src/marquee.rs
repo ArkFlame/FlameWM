@@ -19,9 +19,6 @@ use crate::render::Elem;
 use crate::snap_preview::{Piece, RingPaint, ring_style, stroke_damage, stroke_damage_into};
 use crate::xwayland::Kind as WindowKind;
 
-/// Accent of the rubber band: the same colour the snap preview uses.
-const ACCENT: u32 = flamewm_api::settings::DEFAULT_ACCENT_RGB;
-
 /// Parses `FLAMEWM_MARQUEE_OVERLAY`. Only an explicit `0` or `false` turns the overlay off.
 pub(crate) fn enabled_from_env(value: Option<&str>) -> bool {
     !matches!(
@@ -117,7 +114,6 @@ pub(crate) fn union(pieces: &[Piece]) -> Option<Piece> {
     }))
 }
 
-#[derive(Default)]
 pub struct MarqueeLayer {
     /// The shown rect. The ring is the only thing drawn; there is no fill.
     shown: Option<Rect>,
@@ -125,9 +121,33 @@ pub struct MarqueeLayer {
     /// first change and after a hide, so the next change takes the safe whole-ring fallback.
     drawn_at: Option<((i32, i32), OutputRect)>,
     ring: RingPaint,
+    accent: u32,
+}
+
+impl Default for MarqueeLayer {
+    fn default() -> Self {
+        Self {
+            shown: None,
+            drawn_at: None,
+            ring: RingPaint::default(),
+            accent: flamewm_api::settings::DEFAULT_ACCENT_RGB,
+        }
+    }
 }
 
 impl MarqueeLayer {
+    /// Rebuild a visible ring when the shared accent changes.
+    pub(crate) fn set_accent(&mut self, rgb: u32) -> bool {
+        if self.accent == rgb {
+            return false;
+        }
+        self.accent = rgb;
+        if let Some(rect) = self.shown {
+            self.ring.set(ring_style(rgb), rect.w, rect.h);
+        }
+        true
+    }
+
     /// Shows the ring at `rect`. RING ONLY: there is no fill and no fill parameter, so the interior
     /// is never painted, damaged or updated. Do not add a fill back (user order). Returns whether
     /// the visible ring changed; a no-op repeat returns false.
@@ -135,7 +155,7 @@ impl MarqueeLayer {
         if self.shown == Some(rect) {
             return false;
         }
-        self.ring.set(ring_style(ACCENT), rect.w, rect.h);
+        self.ring.set(ring_style(self.accent), rect.w, rect.h);
         self.shown = Some(rect);
         true
     }
@@ -308,6 +328,24 @@ mod tests {
             layer.ring.rasters, 1,
             "one tile set serves every move and resize"
         );
+    }
+
+    #[test]
+    fn live_accent_rebuilds_the_visible_ring_once() {
+        let mut layer = MarqueeLayer::default();
+        let pink = 0x00f4_8fba;
+        assert!(layer.set_accent(pink));
+        assert_eq!(layer.ring.rasters, 0);
+        layer.show(RECT);
+        assert_eq!(layer.accent, pink);
+        let rasters = layer.ring.rasters;
+        let blue = 0x003d_aee9;
+        assert!(layer.set_accent(blue));
+        assert_eq!(layer.ring.rasters, rasters + 1);
+        assert_eq!(layer.accent, blue);
+        assert!(!layer.set_accent(blue));
+        assert!(!layer.show(RECT));
+        assert_eq!(layer.ring.rasters, rasters + 1);
     }
 
     #[test]

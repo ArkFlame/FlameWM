@@ -505,7 +505,13 @@ impl Service {
             state.decorations.borrow_mut().invalidate_bars();
             state.request_redraw();
         }
-        // The snap preview borrows the desktop-selection accent, the same `accent` setting.
+        // Both compositor-drawn outlines follow the live shared accent.
+        if state
+            .desktop_marquee
+            .set_accent(flamewm_api::settings::accent_rgb(&snapshot))
+        {
+            state.request_redraw();
+        }
         if state
             .snap_preview
             .set_accent(flamewm_api::settings::accent_rgb(&snapshot))
