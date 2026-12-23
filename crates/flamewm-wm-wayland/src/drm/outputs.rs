@@ -1821,7 +1821,7 @@ mod tests {
 
     #[test]
     fn empty_input_gives_empty_output() {
-        assert_eq!(assign_crtcs::<u32>(&[], &[]), Vec::new());
+        assert_eq!(assign_crtcs::<u32>(&[], &[]), [] as [Option<u32>; 0]);
     }
 
     /// S4: a scanout hint needs plane AND renderer support, so a format only one side has is dropped.
@@ -2112,10 +2112,10 @@ mod mode_fallback_tests {
 
     #[test]
     fn an_out_of_range_choice_gives_no_attempts() {
-        assert_eq!(mode_attempt_order(&[], 0), Vec::new());
+        assert_eq!(mode_attempt_order(&[], 0), [] as [usize; 0]);
         assert_eq!(
             mode_attempt_order(&[mode(1920, 1080, 60_000)], 3),
-            Vec::new()
+            [] as [usize; 0]
         );
     }
 
