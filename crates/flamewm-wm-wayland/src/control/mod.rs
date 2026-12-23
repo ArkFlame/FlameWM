@@ -86,9 +86,11 @@ const OUTPUT_NAME: &str = "wayland-0";
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Mirror {
     pub windows: Vec<WindowSnapshot>,
-    /// Connected outputs in layout order, with IDs derived from their live scale slots. The
+    /// Connected outputs in layout order, with IDs derived from connector names. The
     /// nested backend reports its single output here.
     pub outputs: Vec<OutputSnapshot>,
+    /// Native DRM outputs use connector IDs, while the nested output retains its slot ID.
+    pub connector_output_ids: bool,
     /// Work area of each output in `outputs`, index-aligned by output id.
     pub work_areas: Vec<(OutputId, Rect)>,
     /// Advances exactly when `outputs` changes; the platform announces the new topology on it.

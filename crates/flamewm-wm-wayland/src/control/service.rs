@@ -300,7 +300,12 @@ impl Service {
         }
         let applied = (state.output_scale() * 100.0).round() as u16;
         let Some(percent) = output_scale_to_apply(stamp, last, applied, || {
-            scales.as_ref()?.get(super::OUTPUT_NAME).copied()
+            let key = if state.drm_layout_initialized {
+                crate::output_layout::connector_output_key(&state.primary_name)
+            } else {
+                super::OUTPUT_NAME.to_owned()
+            };
+            scales.as_ref()?.get(&key).copied()
         }) else {
             self.scale_stamp.set(stamp);
             return;
@@ -327,18 +332,19 @@ impl Service {
         state.request_redraw();
     }
 
-    /// Applies saved scales to the secondary outputs. Each one is keyed by its scale slot, the key
-    /// the platform writes it under, so a saved change lands on the output it was made for. The
-    /// primary is handled by `sync_output_scale`. A changed scale reflows the DRM layout on the next
+    /// Applies saved scales to secondary outputs using their connector names. The primary is
+    /// handled by `sync_output_scale`. A changed scale reflows the DRM layout on the next
     /// paint (`drm::outputs::layout_scales_stale`).
     fn apply_secondary_scales(state: &mut State, scales: &BTreeMap<String, u16>) {
         let before = crate::presentation_scale::scale_snapshot(state);
         let mut changed = false;
-        for (handle, slot) in state.output_handles.iter().zip(&state.output_scale_slots) {
+        for handle in &state.output_handles {
             if handle.name() == state.primary_name {
                 continue;
             }
-            let Some(saved) = scales.get(super::displays::slot_id(*slot).as_str()) else {
+            let Some(saved) =
+                scales.get(&crate::output_layout::connector_output_key(&handle.name()))
+            else {
                 continue;
             };
             let percent = (*saved).clamp(100, 200);

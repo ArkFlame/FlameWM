@@ -424,10 +424,10 @@ mod output_scale_sync_tests {
     }
 }
 
-/// The saved scale of the output at `index` in the display snapshot (see `output_layout`).
-#[cfg_attr(not(feature = "drm"), allow(dead_code))] // only the drm backend builds outputs per index
-pub(crate) fn output_scale_percent(index: usize) -> u16 {
-    crate::output_layout::output_scale_percent(&saved_shell_scales(), index)
+/// The saved scale of the DRM connector (see `output_layout`).
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn output_scale_percent(connector: &str) -> u16 {
+    crate::output_layout::output_scale_percent(&saved_shell_scales(), connector)
 }
 
 /// `titlebars` and `windowMargin` from a committed settings snapshot.

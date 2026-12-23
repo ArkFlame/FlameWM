@@ -4,7 +4,10 @@ use flamewm_api::display::TopologyChange;
 
 impl<E: EnginePorts> PlatformHost<E> {
     pub fn display_snapshot(&mut self) -> FlameResult<DisplaySnapshot> {
-        Ok(self.displays.refresh(&mut self.engine)?.clone())
+        let snapshot = self.displays.refresh(&mut self.engine)?.clone();
+        // Native Wayland initializes its DRM outputs after the control host starts.
+        self.archive_legacy_output_settings();
+        Ok(snapshot)
     }
 
     /// Reconcile per-output panel surfaces/reservations after a display topology refresh.

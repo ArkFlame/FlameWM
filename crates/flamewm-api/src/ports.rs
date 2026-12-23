@@ -202,17 +202,17 @@ pub trait DisplayPort {
         ))
     }
     /// Settings keys a shell scale change persists under for this output. The backend owns the
-    /// mapping: a Wayland backend answers with the output's scale slot, never its snapshot
-    /// position, because positions change when outputs are re-plugged. Backends whose WM reads a
-    /// key per output name keep this default.
+    /// mapping. Backends that use connector IDs can keep this default.
     fn scale_keys(&self, output: &OutputId) -> Vec<String> {
         vec![output.as_str().to_owned()]
     }
+    /// Whether the backend uses connector IDs in place of historical Wayland slots.
+    fn uses_connector_output_ids(&self) -> bool {
+        false
+    }
 }
 
-/// Scale key for a Wayland output slot: `wayland-{slot}`. Slot 0 is the primary output, which
-/// keeps its key whichever outputs are connected. `wayland-0` is also the key that configs saved
-/// before per-output keys carry, so their scale survives.
+/// Historical Wayland slot key, also used by the single nested output.
 #[must_use]
 pub fn wayland_scale_keys(slot: usize) -> Vec<String> {
     vec![format!("wayland-{slot}")]
