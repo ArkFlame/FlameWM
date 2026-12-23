@@ -16,19 +16,29 @@ portal backends and Qt/GTK platform themes in a session that is not Plasma or
 GNOME. A session-wide identity cannot distinguish an existing profile from a
 new one, so backend selection belongs to the per-launch guard below.
 
-Recognized Brave desktop launchers
-use `flamewm-browser-guard` in a separate process. Without an explicit
-selection, the guard allows a new, unambiguously resolved Brave data directory
-to launch. It pauses launches for existing or unresolved profiles until the
-original backend is explicitly selected. It checks directory metadata only.
-It does not read Local State, cookie databases or wallet secrets, and it cannot
-identify the encryption backend from installed daemons or portal initialization.
-Installed KWallet or GNOME keyring daemons are therefore never treated as proof
-of an existing profile's backend.
+Recognized Brave, Chrome, Chromium, Microsoft Edge, Vivaldi and Opera desktop
+launchers use `flamewm-browser-guard` in a separate process. The shared
+per-browser table maps each executable and desktop ID to its own default
+user-data directory, while `--user-data-dir` overrides it. Without an explicit
+selection, the guard allows a new, unambiguously resolved data directory to
+launch. For existing Brave profiles, or when the data directory cannot be
+resolved, it pauses the launch until the original backend is explicitly
+selected.
 
-A single explicit `--password-store` switch is preserved. Ambiguous or
-repeated switches are refused by the guard. If the original backend is
-verified, select it with its original switch, such as
+For the other Chromium-family browsers, the guard checks directory metadata
+and, when it is a regular file inside the resolved profile directory, only the
+backend label in `Local State`. That label selects the recorded KWallet
+generation or libsecret backend so an existing profile is not silently
+switched. A missing wallet service pauses the launch. When no recorded label
+is available, the profile is left unchanged instead of newly blocking a
+non-Brave launch. The guard never reads cookie databases, keys or wallet
+secrets, and it cannot identify the encryption backend from installed daemons
+or portal initialization. Installed KWallet or GNOME keyring daemons are
+therefore never treated as proof of an existing profile's backend.
+
+A single explicit `--password-store` switch is preserved and wins for every
+browser. Ambiguous or repeated switches are refused by the guard. If the
+original backend is verified, select it with its original switch, such as
 `--password-store=kwallet6`. Alternatively, set
 `FLAMEWM_BRAVE_PASSWORD_STORE` to `kwallet5`, `kwallet6`,
 `gnome-libsecret`, `basic`, or `none` for unqualified Brave launches.
@@ -44,10 +54,9 @@ success does not establish the provider used for encryption. Verify the
 browser version and feature configuration before changing a working setup.
 
 Helium is left unchanged unless `FLAMEWM_HELIUM_PASSWORD_STORE` explicitly
-opts into a KWallet generation. Other Chromium browsers retain their normal
-behavior unless their desktop command explicitly selects KWallet. User-owned
-desktop entries, terminal launches and external launchers can bypass the
-guard. Existing browser processes retain the environment with which they started.
+opts into a KWallet generation. User-owned desktop entries, terminal launches
+and external launchers can bypass the guard. Existing browser processes retain
+the environment with which they started.
 
 ## Unlock and recovery
 

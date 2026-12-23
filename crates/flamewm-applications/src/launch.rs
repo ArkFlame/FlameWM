@@ -82,21 +82,13 @@ fn user_manager_present() -> bool {
 /// pretending to be another desktop or modifying the user's MIME database.
 #[must_use]
 pub(super) fn is_brave_program(program: &str) -> bool {
-    matches!(
-        std::path::Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str()),
-        Some("brave-browser" | "brave-browser-stable" | "brave" | "brave-bin")
-    )
+    crate::browser_secrets::browser_for_program(program)
+        .is_some_and(|spec| spec.policy == crate::browser_secrets::BrowserPolicy::Brave)
 }
 
 pub(super) fn is_helium_program(program: &str) -> bool {
-    matches!(
-        Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str()),
-        Some("helium-browser" | "helium" | "helium-bin" | "net.imput.helium")
-    )
+    crate::browser_secrets::browser_for_program(program)
+        .is_some_and(|spec| spec.policy == crate::browser_secrets::BrowserPolicy::Helium)
 }
 
 pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> FlameResult<()> {
