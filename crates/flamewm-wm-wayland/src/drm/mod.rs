@@ -3047,8 +3047,14 @@ impl Drm {
             std::mem::take(&mut state.screencopy_pending),
             |copy| copy.output.as_str(),
             |name| {
-                state.output_power.applied_mode(name).is_some()
-                    && !state.output_power.frame_allowed(name)
+                let missing = name != state.output.name()
+                    && !state
+                        .output_handles
+                        .iter()
+                        .any(|output| output.name() == name && output.current_mode().is_some());
+                missing
+                    || (state.output_power.applied_mode(name).is_some()
+                        && !state.output_power.frame_allowed(name))
             },
         );
         state.screencopy_pending = servable_copies;
@@ -3550,9 +3556,11 @@ impl Drm {
 
         // Screencopy readback shares the frame's elements; it runs before the dump so a dump
         // request and a capture of the same frame see identical pixels.
+        let primary_output = state.output.clone();
         render::serve_screencopy_frame(
             state,
             &mut self.renderer,
+            &primary_output,
             elements,
             scene.cursor_len,
             output_size,
@@ -4397,6 +4405,8 @@ impl Drm {
             #[cfg(feature = "multi-gpu")]
             if let Some((render, output)) = self.gpu.offload_pair(self.primary_dev)
                 && !state.session_locked
+                // Readback needs the Glow scene for the requested output.
+                && !state.screencopy_pending.iter().any(|copy| copy.output == out.output.name())
             {
                 let copy = output_copy_format(out);
                 match self.gpu.renderer(render, output, copy) {
@@ -4463,6 +4473,7 @@ impl Drm {
                     if state.snap_preview.fast() {
                         local.extend(state.snap_preview.elements(&mut self.renderer, scale));
                     }
+                    let cursor_len = local.len();
                     render::build_elements_on_output(
                         state,
                         &mut self.renderer,
@@ -4473,6 +4484,16 @@ impl Drm {
                         .into_iter()
                         .map(|element| output_scene_element(element, origin))
                         .collect();
+                    if let Some(mode) = out.output.current_mode() {
+                        render::serve_screencopy_frame(
+                            state,
+                            &mut self.renderer,
+                            &out.output,
+                            &local,
+                            cursor_len,
+                            mode.size,
+                        );
+                    }
                     render_and_record!(&mut self.renderer, &local);
                 }
             }

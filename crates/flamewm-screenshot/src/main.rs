@@ -648,11 +648,7 @@ fn run(args: &[String]) -> Result<(), String> {
     // Region selection on Wayland uses native fullscreen surfaces on each output. Capture
     // before mapping them so the selection UI can never appear in the saved image. The
     // X11 path below remains available for X11 sessions and recording.
-    if o.record.is_none()
-        && o.mode == Mode::Region
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_SOCKET").is_some())
-    {
+    if o.record.is_none() && o.mode == Mode::Region && wayland::configured() {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
         }
