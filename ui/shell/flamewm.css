@@ -1,6 +1,6 @@
 @import "../base/tokens.css";
 :root {
-  --rim:#ffffff7f; --urgent-critical:#da4453; --sticky-bg:#ffe56b; --sticky-fg:#171717; --desktop:#000000; --panel:#000000bf; --surface:#000000bf; --sidebar:#000000bf; --text:#f1f2f3; --muted:#aeb4bb; --hover-fill:#ffffff40; --pressed-fill:#ffffff26; --strong:#ffffff; --c-ffffff1f:#ffffff1f;
+  --rim:#ffffff7f; --urgent-critical:#da4453; --sticky-bg:#ffe56b; --sticky-fg:#171717; --desktop:#000000; --panel:#000000bf; --surface:#000000bf; --sidebar:#000000bf; --text:#f1f2f3; --muted:#aeb4bb; --entry-hover:#ffffff15; --entry-pressed:#ffffff0d; --hover-fill:#ffffff40; --pressed-fill:#ffffff26; --strong:#ffffff; --c-ffffff1f:#ffffff1f;
   --c-00000080:#00000080; --c-050607:#050607; --c-0c0d0e:#0c0d0e; --c-111315:#111315; --c-151719:#151719; --c-17191b:#17191b;
   --c-181a1c:#181a1c; --c-191b1d:#191b1d; --c-1abc9c:#1abc9c; --c-1c2740:#1c2740; --c-1e1e1e:#1e1e1e; --c-202224:#202224;
   --c-232629:#232629; --c-24272a:#24272a; --c-25282b:#25282b; --c-25314a:#25314a; --c-27292b:#27292b; --c-272a2d:#272a2d;
@@ -130,8 +130,10 @@ input { cursor:text; }
 .capsule { height:100%; display:flex; align-items:center; position:relative; }
 .task-button { width:42px; height:100%; position:relative; display:flex; align-items:center; justify-content:center; background:transparent; }
 .task-button, .task-slot, .tray-button, .clock, .workspace-button, .media-control { box-sizing:border-box; }
-.task-button:hover, .task-slot:hover, .tray-button:hover, .clock:hover, .media-control:hover { background:var(--hover-fill); border-radius:var(--r-md); }
-.task-button:active, .task-slot:active, .tray-button:active, .clock:active, .media-control:active { background:var(--pressed-fill); border-radius:var(--r-md); }
+/* Taskbar entries: the transparent border insets the hover pill and keeps the whole bar height clickable. */
+.task-button, .task-slot, .tray-button, .clock, .task-overflow { border:3px solid transparent; }
+.task-button:hover, .task-slot:hover, .tray-button:hover, .clock:hover, .media-control:hover { background:var(--entry-hover); border-radius:var(--r-sm); }
+.task-button:active, .task-slot:active, .tray-button:active, .clock:active, .media-control:active { background:var(--entry-pressed); border-radius:var(--r-sm); }
 .task-button.disabled:hover, .task-slot.disabled:hover, .tray-button.disabled:hover, .clock.disabled:hover, .workspace-button.disabled:hover, .task-button.disabled:active, .task-slot.disabled:active, .tray-button.disabled:active, .clock.disabled:active { background:transparent; }
 .task-start-icon, .task-slot-icon { width:25px; height:25px; display:block; position:relative; }
 .task-button img { width:25px; height:25px; }
@@ -139,7 +141,7 @@ input { cursor:text; }
 .task-slot-insert { position:absolute; left:0px; top:6px; width:0px; height:0px; background:var(--accent); }
 .task-slot { width:42px; height:100%; position:relative; display:flex; align-items:center; justify-content:center; background:transparent; color:var(--text); cursor:default; }.task-slot-label { position:absolute; left:0px; top:0px; width:0px; height:0px; overflow:hidden; }
 .task-slot .underline { background:transparent; }
-.task-overflow { width:42px; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text); font-size:12px; padding:0px; border:0px; background:transparent; cursor:default; }
+.task-overflow { width:42px; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text); font-size:12px; padding:0px; background:transparent; cursor:default; }
 .task-slot.running .underline { background:var(--c-87919b); }
 .task-slot.focused .underline { height:4px; background:var(--accent); }
 .underline { position:absolute; left:7px; bottom:0px; width:28px; height:3px; border-radius:3px; }
