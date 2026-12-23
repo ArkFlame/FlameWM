@@ -7,8 +7,7 @@ use flamewm_ui_core::MenuEntry;
 
 pub use flamewm_shell_core::menu_policy::{
     task_menu_for_entry, TASK_ROW_CLOSE, TASK_ROW_MOVE_OUTPUT, TASK_ROW_PIN, TASK_ROW_UNPIN,
-    WORKSPACE_ROW_ACTIVATE,
-    WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE,
+    WORKSPACE_ROW_ACTIVATE, WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,9 +218,7 @@ pub fn visible_row_count_for_kind(
     kind: &crate::ContextMenuKind,
 ) -> usize {
     match kind {
-        crate::ContextMenuKind::Task(id) => {
-            task_menu_for_entry(panels, windows, outputs, id).len()
-        }
+        crate::ContextMenuKind::Task(id) => task_menu_for_entry(panels, windows, outputs, id).len(),
         crate::ContextMenuKind::Workspace { index } => {
             workspaces.map_or(0, |snapshot| workspace_menu(snapshot, *index).len())
         }

@@ -88,11 +88,7 @@ pub trait WindowPort {
     fn output(&self, window: WindowRef) -> FlameResult<OutputId>;
     /// Moves `window` to the connected output `output`, keeping its place relative to the work
     /// area it left and fitting it inside the target work area. Maximized windows fill the target.
-    fn move_window_to_output(
-        &mut self,
-        _window: WindowRef,
-        _output: &OutputId,
-    ) -> FlameResult<()> {
+    fn move_window_to_output(&mut self, _window: WindowRef, _output: &OutputId) -> FlameResult<()> {
         Err(FlameError::new(
             ErrorCode::Unsupported,
             "desktop backend does not expose output moves",

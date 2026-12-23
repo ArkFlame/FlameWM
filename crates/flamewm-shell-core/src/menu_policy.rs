@@ -39,8 +39,8 @@ pub fn task_menu_for_entry(
         TaskEntryKind::PinnedSlot { window } => window,
         TaskEntryKind::Window { window } => Some(window),
     };
-    let live = window
-        .and_then(|window| windows.iter().find(|snapshot| snapshot.reference == window));
+    let live =
+        window.and_then(|window| windows.iter().find(|snapshot| snapshot.reference == window));
     let Some(live) = live else {
         return if entry.id.is_pinned() {
             vec![action(TASK_ROW_UNPIN, "Unpin from taskbar")]
@@ -270,16 +270,26 @@ mod task_menu_tests {
         let single = [output("out", true), output("B", false)];
         let multi = [output("out", true), output("B", true)];
         assert_eq!(
-            rows(&task_menu_for_entry(&snapshot, &[window(7)], &single, &entry)),
+            rows(&task_menu_for_entry(
+                &snapshot,
+                &[window(7)],
+                &single,
+                &entry
+            )),
             [
                 (TASK_ROW_PIN.to_owned(), "Pin to taskbar".to_owned()),
                 (TASK_ROW_CLOSE.to_owned(), "Close".to_owned()),
             ]
         );
-        let ids: Vec<String> = rows(&task_menu_for_entry(&snapshot, &[window(7)], &multi, &entry))
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+        let ids: Vec<String> = rows(&task_menu_for_entry(
+            &snapshot,
+            &[window(7)],
+            &multi,
+            &entry,
+        ))
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
         assert_eq!(ids, [TASK_ROW_MOVE_OUTPUT, TASK_ROW_PIN, TASK_ROW_CLOSE]);
     }
 
@@ -292,7 +302,10 @@ mod task_menu_tests {
         // A disconnected or unknown current output starts from the first connected one.
         assert_eq!(next_output(&outputs, Some(&OutputId::new("B"))), id("A"));
         assert_eq!(next_output(&outputs, None), id("A"));
-        assert_eq!(next_output(&[output("A", true)], Some(&OutputId::new("A"))), None);
+        assert_eq!(
+            next_output(&[output("A", true)], Some(&OutputId::new("A"))),
+            None
+        );
         assert_eq!(next_output(&[], None), None);
     }
 
