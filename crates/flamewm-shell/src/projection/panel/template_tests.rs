@@ -974,7 +974,7 @@ fn task_icon_device_edge_uses_the_even_snapped_css_edge() {
     taskbar_scale::set_factor(1.0);
     assert_eq!(task_icon_css_edge(), 24.0);
     assert_eq!(task_icon_device_px(None), 24);
-    taskbar_scale::set_factor(taskbar_scale::scale_for_height(72));
+    taskbar_scale::set_factor(1.65);
     assert_eq!(task_icon_css_edge(), 42.0);
     assert_eq!(task_icon_device_px(None), 42);
     taskbar_scale::set_factor(1.0);
