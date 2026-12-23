@@ -1011,7 +1011,7 @@ mod tests {
         s.now_ms = LOCK_TTL_MS - 1;
         p.request(key(1), 0);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0, "cached lock within TTL");
-        assert!(s.captures.is_empty());
+        assert_eq!(s.captures, [] as [u32; 0]);
 
         s.now_ms = LOCK_TTL_MS;
         p.request(key(1), 0);
