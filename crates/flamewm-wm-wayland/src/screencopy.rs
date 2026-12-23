@@ -661,7 +661,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
                     requested.as_ref(),
                     std::iter::once(&state.output).chain(state.output_handles.iter()),
                 );
-                let target = target_output.map(|output| output.name());
+                let target = target_output.map(smithay::output::Output::name);
                 let size = target_output.map_or((0, 0), |output| {
                     output.current_mode().map_or_else(
                         || {
