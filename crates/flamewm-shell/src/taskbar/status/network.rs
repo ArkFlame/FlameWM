@@ -371,13 +371,23 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             strength_percent: network.strength_percent.min(100),
             secured: false,
             security: NetworkSecurity::Unknown,
-            known: network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1,
+            known: network
+                .wifi_profiles
+                .iter()
+                .filter(|profile| profile.active)
+                .count()
+                == 1,
             profile_path: network
                 .wifi_profiles
                 .iter()
                 .find(|profile| profile.active)
                 .filter(|_| {
-                    network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1
+                    network
+                        .wifi_profiles
+                        .iter()
+                        .filter(|profile| profile.active)
+                        .count()
+                        == 1
                 })
                 .map_or_else(String::new, |profile| profile.path.clone()),
             connected: true,

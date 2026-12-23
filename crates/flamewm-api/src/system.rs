@@ -84,7 +84,7 @@ pub struct NetworkAccessPointSnapshot {
 pub struct NetworkSecretRequestSnapshot {
     pub request_id: u64,
     pub access_point_path: String,
-    /// NetworkManager requested another credential after an authentication failure.
+    /// `NetworkManager` requested another credential after an authentication failure.
     pub authentication_retry: bool,
 }
 

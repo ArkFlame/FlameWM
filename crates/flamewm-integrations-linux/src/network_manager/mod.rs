@@ -158,6 +158,11 @@ enum PendingRequest {
     },
     ForgetProfile {
         generation: u64,
+        profile: String,
+        active: Vec<(String, String)>,
+    },
+    ForgetDeactivate {
+        generation: u64,
     },
     ReadAutoconnect {
         generation: u64,
@@ -565,18 +570,41 @@ impl NetworkManagerProvider {
         self.publish_access_points();
     }
 
-    /// Deletion is unsafe while an active device's settings path is unresolved.
-    fn check_wifi_profile_inactive(&self, path: &str) -> FlameResult<()> {
-        if self
-            .wifi_devices
-            .values()
-            .any(|device| wifi_profile_may_be_active(device, path))
-        {
-            return Err(FlameError::unavailable(
-                "disconnect the active Wi-Fi connection before forgetting its profile",
-            ));
+    /// Capture exact active objects before deletion. An unresolved active device
+    /// could be using this profile, so wait for its identity before proceeding.
+    fn wifi_active_for_forget(&self, path: &str) -> FlameResult<Vec<(String, String)>> {
+        wifi_active_for_forget(&self.wifi_devices, path)
+    }
+
+    /// Only disconnect objects still associated with the confirmed profile.
+    /// Deletion must have succeeded before this is called.
+    fn finish_wifi_forget(
+        &mut self,
+        generation: u64,
+        profile: &str,
+        active: Vec<(String, String)>,
+    ) -> FlameResult<()> {
+        if generation != self.controller.generation() {
+            return Ok(());
         }
-        Ok(())
+        let mut disconnected = BTreeSet::new();
+        for (device, connection) in active {
+            if wifi_active_still_matches(&self.wifi_devices, &device, &connection, profile)
+                && disconnected.insert(connection.clone())
+            {
+                // NetworkManager's DeactivateConnection takes the active object,
+                // whereas Delete takes the settings object.
+                match vpn::deactivate_connection_message(&connection).and_then(|message| {
+                    self.queue(message, PendingRequest::ForgetDeactivate { generation })
+                }) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        eprintln!("flamewm: Wi-Fi disconnect after forgetting failed: {error}");
+                    }
+                }
+            }
+        }
+        self.queue_profiles(generation)
     }
 
     pub(super) fn publish_wifi_profiles(&mut self) {
@@ -656,8 +684,9 @@ impl NetworkManagerProvider {
     /// is cleared for retry, and generation reads degrade the status. A late
     /// reply for a swept serial finds no entry in `apply_reply` and is
     /// discarded, so no stale generation can apply afterwards. Variants whose
-    /// error reply is a no-op (`Action`, `ForgetProfile`, `ReadAutoconnect`,
-    /// `UpdateAutoconnect`) hold no completion state and simply expire.
+    /// error reply only logs (`Action`, `ReadAutoconnect`, `UpdateAutoconnect`)
+    /// hold no completion state and simply expire; a timed-out forget or
+    /// disconnect queues the profile or device refresh it was waiting for.
     fn sweep_expired_pending(&mut self) -> FlameResult<()> {
         let now = Instant::now();
         if self.secret_context.as_ref().is_some_and(|context| {
@@ -759,8 +788,19 @@ impl NetworkManagerProvider {
                 | PendingRequest::VpnRowsActiveUuid { .. } => {
                     eprintln!("flamewm: NetworkManager VPN request timed out");
                 }
+                PendingRequest::ForgetProfile { generation, .. } => {
+                    eprintln!("flamewm: NetworkManager Wi-Fi forget request timed out");
+                    if generation == self.controller.generation() {
+                        self.queue_profiles(generation)?;
+                    }
+                }
+                PendingRequest::ForgetDeactivate { generation } => {
+                    eprintln!("flamewm: NetworkManager Wi-Fi disconnect request timed out");
+                    if generation == self.controller.generation() {
+                        self.queue_devices(generation)?;
+                    }
+                }
                 PendingRequest::Action
-                | PendingRequest::ForgetProfile { .. }
                 | PendingRequest::ReadAutoconnect { .. }
                 | PendingRequest::UpdateAutoconnect { .. } => {}
             }
@@ -991,13 +1031,36 @@ fn wifi_profile_for_row<'a>(
     matching.next().is_none().then_some(path.as_str())
 }
 
-fn wifi_profile_may_be_active(device: &WifiDevice, path: &str) -> bool {
-    !device.active_connection.is_empty()
-        && device.active_connection != "/"
-        && device
-            .active_profile
-            .as_deref()
-            .is_none_or(|profile| profile == path)
+fn wifi_active_for_forget(
+    devices: &BTreeMap<String, WifiDevice>,
+    path: &str,
+) -> FlameResult<Vec<(String, String)>> {
+    let mut active = Vec::new();
+    for (device_path, device) in devices {
+        if device.active_connection.is_empty() || device.active_connection == "/" {
+            continue;
+        }
+        let Some(profile) = device.active_profile.as_deref() else {
+            return Err(FlameError::unavailable(
+                "wait for the active Wi-Fi profile to be identified before forgetting",
+            ));
+        };
+        if profile == path {
+            active.push((device_path.clone(), device.active_connection.clone()));
+        }
+    }
+    Ok(active)
+}
+
+fn wifi_active_still_matches(
+    devices: &BTreeMap<String, WifiDevice>,
+    device: &str,
+    active: &str,
+    profile: &str,
+) -> bool {
+    devices.get(device).is_some_and(|current| {
+        current.active_connection == active && current.active_profile.as_deref() == Some(profile)
+    })
 }
 
 fn object_paths(items: &[MessageItem], context: &str) -> FlameResult<Vec<String>> {

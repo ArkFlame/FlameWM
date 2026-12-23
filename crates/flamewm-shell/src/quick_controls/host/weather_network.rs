@@ -256,7 +256,7 @@ fn network_row_profile(snapshot: &QuickControlSnapshot, action: &str) -> Option<
 }
 
 /// The second activation confirms the same profile in the same NM generation.
-/// The provider rejects deletion while that profile may be the active connection.
+/// `NetworkManager` deletes an active profile as well, disconnecting it if needed.
 pub(crate) fn handle_network_row_forget(
     action: &str,
     snapshot: &mut QuickControlSnapshot,
@@ -266,19 +266,6 @@ pub(crate) fn handle_network_row_forget(
         snapshot.network_forget_confirmation = None;
         return;
     };
-    let profile_active = action == "network.connected.forget"
-        || snapshot
-            .system
-            .network
-            .wifi_profiles
-            .iter()
-            .find(|profile| profile.path == path)
-            .is_some_and(|profile| profile.active);
-    if profile_active {
-        snapshot.network_forget_confirmation = None;
-        snapshot.network_action_error = Some("Disconnect first".to_owned());
-        return;
-    }
     let generation = snapshot.system.network.generation;
     if snapshot.network_forget_confirmation.as_ref() == Some(&(path.clone(), generation)) {
         let request = ControlRequest::SystemAction {
@@ -351,7 +338,7 @@ mod row_tests {
         handle_network_row_forget("network.row.forget.1", &mut snapshot, None);
         assert_eq!(
             snapshot.network_forget_confirmation,
-            Some(("/settings/42".into(), 3))
+            Some(("/settings/42".to_owned(), 3))
         );
         assert_eq!(network_row_profile(&snapshot, "network.row.forget.2"), None);
     }
