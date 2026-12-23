@@ -857,7 +857,7 @@ fn pointer_snapshot<E: smithay::backend::renderer::element::Element>(
         .map(|element| element.geometry(smithay::utils::Scale::from(scale)))
         .reduce(smithay::utils::Rectangle::merge);
     let image = geometry.map(|geometry| cursor_plane::CursorImage {
-        id: cursor_image_id(&state.cursor_status, elements),
+        id: cursor_image_id(&state.cursor_status, elements, state.cursors.generation()),
         width: geometry.size.w,
         height: geometry.size.h,
         scale_milli: (scale * 1000.0).round() as u32,
@@ -889,6 +889,7 @@ fn output_scene_element<E: smithay::backend::renderer::element::Element>(
 fn cursor_image_id<E: smithay::backend::renderer::element::Element>(
     status: &smithay::input::pointer::CursorImageStatus,
     elements: &[E],
+    cursor_generation: u64,
 ) -> u64 {
     use smithay::input::pointer::CursorImageStatus;
     use std::hash::{Hash, Hasher};
@@ -903,7 +904,10 @@ fn cursor_image_id<E: smithay::backend::renderer::element::Element>(
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             // A named icon hashes its value; the Debug string this used to build allocated on every paint.
             match other {
-                CursorImageStatus::Named(icon) => icon.hash(&mut hasher),
+                CursorImageStatus::Named(icon) => {
+                    icon.hash(&mut hasher);
+                    cursor_generation.hash(&mut hasher);
+                }
                 _ => format!("{other:?}").hash(&mut hasher),
             }
             hasher.finish() | (1 << 63)

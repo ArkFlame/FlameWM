@@ -417,6 +417,12 @@ impl Service {
         state.focus_follows_mouse = focus_follows_mouse(&snapshot);
         state.snap_preview_enabled = snap_preview_enabled(&snapshot);
         state.apply_aids(crate::input::aids::Aids::from_snapshot(&snapshot));
+        let cursor_theme = flamewm_api::settings::setting_text(&snapshot, "cursorTheme", "");
+        let cursor_path = std::env::var("XCURSOR_PATH").unwrap_or_default();
+        if state.cursors.sync_theme(&cursor_theme, &cursor_path) {
+            state.request_cursor_paint();
+        }
+        state.configure_cursor_size(flamewm_api::settings::cursor_size_px(&snapshot));
         // The titlebar font re-resolves only when `fontFamily` actually changes, so this stays cheap per sync.
         if crate::font::set_family(font_family(&snapshot).as_deref()) {
             crate::font::warm();

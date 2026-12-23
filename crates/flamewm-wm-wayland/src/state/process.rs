@@ -190,6 +190,14 @@ impl State {
             // Only the compositor records a deliberate logout; a launched app must never be able
             // to consume or overwrite the session's marker.
             .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
+        // New clients must see the live cursor settings, including after a theme
+        // change. Preserve explicit desktop-entry environment overrides.
+        if !command.get_envs().any(|(key, _)| key == "XCURSOR_THEME") {
+            command.env("XCURSOR_THEME", self.cursors.theme_name());
+        }
+        if !command.get_envs().any(|(key, _)| key == "XCURSOR_SIZE") {
+            command.env("XCURSOR_SIZE", self.nominal_cursor_size().to_string());
+        }
         match self.display_number {
             Some(display) => {
                 command
