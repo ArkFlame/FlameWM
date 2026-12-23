@@ -285,8 +285,7 @@ fn wayland_socket_missing_from_env() -> bool {
 /// Whether a native Wayland connection is configured. A stale socket is
 /// resolved by the capture connection path.
 pub(crate) fn configured() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_SOCKET").is_some()
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
 }
 
 /// A relative socket name lives in the runtime directory; without one only an absolute name can
