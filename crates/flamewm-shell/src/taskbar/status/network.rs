@@ -26,14 +26,14 @@ pub const NETWORK_ROW_GAP: u32 = 2;
 /// Effective row pitch. `VirtualListModel::row_height` is a pitch, so the
 /// gap is folded in here rather than modeled separately.
 pub const NETWORK_ROW_PITCH: u32 = NETWORK_ROW_HEIGHT + NETWORK_ROW_GAP;
-/// Scrollable list height from `.network-slots { max-height:180px; overflow-y:auto; }`
-/// in `ui/shell/flamewm.css`. `ui/shell/network.html` keeps the class rule and only
-/// makes the list flex-grow inside the Wi-Fi card, so saved rows share this viewport.
+/// Conservative list height in the Wi-Fi card when a connection is present.
 pub const NETWORK_VIEWPORT_HEIGHT: u32 = 250;
 
 /// The connected row occupies one row of the card when present.
 pub fn network_viewport_height(network: &NetworkSnapshot) -> u32 {
-    NETWORK_VIEWPORT_HEIGHT + if network.active_access_point_path.is_empty() { NETWORK_ROW_PITCH } else { 0 }
+    let available = NETWORK_VIEWPORT_HEIGHT + if network.active_access_point_path.is_empty() { NETWORK_ROW_PITCH } else { 0 };
+    // VPN controls precede the Wi-Fi rows in the same list.
+    available.saturating_sub((network.vpn_profiles.len().min(4) as u32) * NETWORK_ROW_PITCH).max(NETWORK_ROW_PITCH)
 }
 
 /// Count the same filtered rows that the viewport projects.
