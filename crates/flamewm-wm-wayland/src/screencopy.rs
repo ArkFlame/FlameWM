@@ -358,15 +358,13 @@ pub struct FrameData {
     overlay_cursor: bool,
 }
 
-/// Decides which output a capture may serve. `requested` is the name the client's `wl_output`
-/// resolved to (`None` when it is unknown); `live` is the output the renderer exports. Only an
-/// exact match is served: an unknown `wl_output` or another monitor is refused, never substituted.
-#[must_use]
-pub fn capture_output_name(requested: Option<&str>, live: &str) -> Option<String> {
-    match requested {
-        Some(name) if !live.is_empty() && name == live => Some(name.to_owned()),
-        _ => None,
-    }
+/// Resolve a requested resource against live outputs without substituting a different monitor.
+fn live_output<'a, T: PartialEq + 'a>(
+    requested: Option<&T>,
+    outputs: impl IntoIterator<Item = &'a T>,
+) -> Option<&'a T> {
+    let requested = requested?;
+    outputs.into_iter().find(|output| *output == requested)
 }
 
 /// What a `copy` request is allowed to do with a frame.
@@ -595,7 +593,7 @@ impl State {
             .create_global::<State, ZwlrScreencopyManagerV1, ()>(VERSION, ());
     }
 
-    /// Size of the whole output in physical pixels: what every capture reports.
+    /// Size of the primary output in physical pixels, including nested backends without a mode.
     #[must_use]
     pub fn screencopy_output_size(&self) -> (u32, u32) {
         let size = self.physical_output_size();
@@ -655,11 +653,28 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
                 overlay_cursor,
                 output,
             } => {
-                let size = state.screencopy_output_size();
                 let locked = state.session_locked;
-                let requested = smithay::output::Output::from_resource(&output).map(|o| o.name());
-                let target = capture_output_name(requested.as_deref(), &state.output.name());
-                // An unknown wl_output (or one that is not the exported output) is refused.
+                let requested = smithay::output::Output::from_resource(&output);
+                // Match the actual live handle. Never substitute the primary for an unknown or
+                // unplugged output, even if a stale wl_output resource still exists.
+                let target_output = live_output(
+                    requested.as_ref(),
+                    std::iter::once(&state.output).chain(state.output_handles.iter()),
+                );
+                let target = target_output.map(|output| output.name());
+                let size = target_output.map_or((0, 0), |output| {
+                    output.current_mode().map_or_else(
+                        || {
+                            if *output == state.output {
+                                state.screencopy_output_size()
+                            } else {
+                                (0, 0)
+                            }
+                        },
+                        |mode| (mode.size.w.max(0) as u32, mode.size.h.max(0) as u32),
+                    )
+                });
+                // An unknown wl_output is refused.
                 let refused = locked || target.is_none() || !valid_capture_size(size.0, size.1);
                 let data = FrameData::for_output(
                     size.0,
@@ -872,17 +887,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_serves_only_the_exported_output() {
-        assert_eq!(
-            capture_output_name(Some("DP-1"), "DP-1"),
-            Some("DP-1".to_owned())
-        );
-        // Another monitor is refused, never substituted with the exported one.
-        assert_eq!(capture_output_name(Some("DP-2"), "DP-1"), None);
-        // An unknown wl_output is refused.
-        assert_eq!(capture_output_name(None, "DP-1"), None);
-        // No exported output name means nothing can match.
-        assert_eq!(capture_output_name(Some(""), ""), None);
+    fn capture_resolves_each_live_output_without_substituting_another() {
+        let outputs = ["DP-1", "HDMI-A-1"];
+        assert_eq!(live_output(Some(&"DP-1"), &outputs), Some(&"DP-1"));
+        assert_eq!(live_output(Some(&"HDMI-A-1"), &outputs), Some(&"HDMI-A-1"));
+        assert_eq!(live_output(Some(&"DP-2"), &outputs), None);
+        assert_eq!(live_output(None, &outputs), None);
     }
 
     #[test]
