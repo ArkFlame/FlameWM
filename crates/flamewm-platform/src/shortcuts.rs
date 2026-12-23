@@ -28,7 +28,7 @@ pub const ACTION_WINDOW_TRUE_FULLSCREEN: &str = "WindowTrueFullscreen";
 pub fn screenshot_args(action: &str) -> Option<&'static [&'static str]> {
     match action {
         ACTION_SCREENSHOT_FULL => Some(&["--full", "--copy"]),
-        ACTION_SCREENSHOT_REGION => Some(&["--region", "--annotate", "--copy"]),
+        ACTION_SCREENSHOT_REGION => Some(&["--region", "--copy"]),
         ACTION_SCREENSHOT_WINDOW => Some(&["--active", "--copy"]),
         _ => None,
     }
@@ -384,11 +384,11 @@ impl Default for ShortcutRegistry {
             ),
             (
                 ACTION_SCREENSHOT_FULL.to_owned(),
-                KeyBinding::assigned("Print"),
+                KeyBinding::assigned("Shift+Print"),
             ),
             (
                 ACTION_SCREENSHOT_REGION.to_owned(),
-                KeyBinding::assigned("Shift+Print"),
+                KeyBinding::assigned("Print"),
             ),
             (
                 ACTION_SCREENSHOT_WINDOW.to_owned(),
@@ -867,7 +867,7 @@ mod tests {
         );
         assert_eq!(
             screenshot_args(ACTION_SCREENSHOT_REGION),
-            Some(&["--region", "--annotate", "--copy"][..])
+            Some(&["--region", "--copy"][..])
         );
         assert_eq!(
             screenshot_args(ACTION_SCREENSHOT_WINDOW),
@@ -880,8 +880,8 @@ mod tests {
     fn screenshot_shortcuts_are_three_independent_configurable_actions() {
         let mut registry = ShortcutRegistry::default();
         for (action, binding) in [
-            (ACTION_SCREENSHOT_FULL, "Print"),
-            (ACTION_SCREENSHOT_REGION, "Shift+Print"),
+            (ACTION_SCREENSHOT_FULL, "Shift+Print"),
+            (ACTION_SCREENSHOT_REGION, "Print"),
             (ACTION_SCREENSHOT_WINDOW, "Ctrl+Print"),
         ] {
             assert_eq!(
@@ -891,8 +891,8 @@ mod tests {
             assert!(ACTIONS.contains(&action));
         }
         assert_eq!(
-            registry.conflict_for(ACTION_SCREENSHOT_REGION, "Print"),
-            Some(ACTION_SCREENSHOT_FULL.to_owned())
+            registry.conflict_for(ACTION_SCREENSHOT_FULL, "Print"),
+            Some(ACTION_SCREENSHOT_REGION.to_owned())
         );
         registry.clear(ACTION_SCREENSHOT_REGION).unwrap();
         assert_eq!(
@@ -902,7 +902,7 @@ mod tests {
         registry.reset_one(ACTION_SCREENSHOT_REGION).unwrap();
         assert_eq!(
             registry.binding(ACTION_SCREENSHOT_REGION),
-            Some(&KeyBinding::assigned("Shift+Print"))
+            Some(&KeyBinding::assigned("Print"))
         );
     }
 

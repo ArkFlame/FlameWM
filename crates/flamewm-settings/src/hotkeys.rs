@@ -51,7 +51,7 @@ pub(crate) static HOTKEY_ROWS: [HotkeyRow; 9] = [
     HotkeyRow {
         slot: "shot-region",
         action: flamewm_api::shortcuts::ACTION_SCREENSHOT_REGION,
-        label: "Capture and annotate region",
+        label: "Select a screenshot region",
         node: "hotkey-key-shot-region",
     },
     HotkeyRow {

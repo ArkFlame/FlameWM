@@ -1024,7 +1024,7 @@ fn dispatch_until(
 }
 
 /// A temporary file for the shm pool, unlinked at once: it lives while the descriptors do.
-fn temp_file(size: u64) -> Result<std::fs::File, String> {
+pub(crate) fn temp_file(size: u64) -> Result<std::fs::File, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
