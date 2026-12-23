@@ -448,7 +448,10 @@ impl Service {
         {
             let mut commands = self.commands.borrow_mut();
             busy |= !commands.is_empty();
-            if commands.iter().any(|command| matches!(command, Command::Logout)) {
+            if commands
+                .iter()
+                .any(|command| matches!(command, Command::Logout))
+            {
                 // The method reply was queued by on_ready. Give it a bounded
                 // chance to reach the caller before the loop and bus close.
                 self.server.flush_before_logout();

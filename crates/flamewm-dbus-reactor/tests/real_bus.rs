@@ -285,7 +285,10 @@ fn outgoing_flush_is_bounded_when_private_bus_is_stalled() {
             .flush_outgoing(Duration::from_millis(40))
             .expect("bus remains connected")
     );
-    assert!(started.elapsed() < Duration::from_secs(5), "flush exceeded its bound");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "flush exceeded its bound"
+    );
     // Daemon::drop kills and reaps this private process, including while stopped.
 }
 
