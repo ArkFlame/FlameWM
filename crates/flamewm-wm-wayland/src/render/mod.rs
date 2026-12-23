@@ -17,7 +17,7 @@ use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::element::{Element, Id, Kind};
+use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
 use smithay::backend::renderer::gles::{GlesTexProgram, GlesTexture};
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
@@ -2100,7 +2100,18 @@ fn render_into(
     // Lock and blank frames have no cache key, so their cursor prefix is unknown and taken as 0:
     // their copies keep every element, as before.
     let cursor_prefix = cache_key.as_ref().map_or(0, |key| key.0);
-    serve_screencopy_frame(state, backend.renderer(), &elements, cursor_prefix, size);
+    let output = state.output.clone();
+    serve_screencopy_frame(
+        state,
+        backend.renderer(),
+        &output,
+        &elements,
+        cursor_prefix,
+        size,
+    );
+    // The nested winit backend paints one window. Its optional virtual outputs have no
+    // independent framebuffer, so refuse their requests instead of leaving clients waiting.
+    crate::screencopy::fail(std::mem::take(&mut state.screencopy_pending));
     serve_switcher_thumbs(state, backend.renderer());
     lap.mark(stage_timers::Stage::Readbacks);
     // Partial repaint: when the driver reports a valid swapchain age, the damage tracker only
@@ -2356,10 +2367,10 @@ pub(crate) fn drop_offscreen_cache() {
 /// (`Abgr8888` bytes, memory order R, G, B, A). The one readback path shared by PPM dumps and
 /// screencopy. The bytes are borrowed from the GPU mapping, not copied: `read` runs while the
 /// mapping is alive, so it must not keep the slice past its return.
-pub fn with_offscreen_pixels<R>(
+pub fn with_offscreen_pixels<R, E: RenderElement<GlowRenderer>>(
     renderer: &mut GlowRenderer,
     output: &smithay::output::Output,
-    elements: &[Elem],
+    elements: &[E],
     size: Size<i32, Physical>,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, Box<dyn Error>> {
@@ -2470,12 +2481,13 @@ fn readback_elements<T>(elements: &[T], cursor_len: usize, overlay_cursor: bool)
 /// Answers queued screencopy requests from one readback of the frame about to be shown, for a frame
 /// whose elements start with `cursor_len` cursor entries. Does nothing (no GPU work) when no client
 /// asked for a copy. Copies
-/// for other outputs fail; the rest split by `overlay_cursor` into one readback each, so a frame
+/// for other outputs stay queued; the rest split by `overlay_cursor` into one readback each, so a frame
 /// with only cursor-carrying copies still takes one readback.
-pub fn serve_screencopy_frame(
+pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
     state: &mut State,
     renderer: &mut GlowRenderer,
-    elements: &[Elem],
+    output: &smithay::output::Output,
+    elements: &[E],
     cursor_len: usize,
     size: Size<i32, Physical>,
 ) {
@@ -2489,14 +2501,16 @@ pub fn serve_screencopy_frame(
     if pending.is_empty() {
         return;
     }
-    let output = state.output.name();
-    let (mine, others) = split_for_output(pending, |copy| copy.output.as_str(), &output);
-    crate::screencopy::fail(others);
+    let (mine, others) = split_for_output(pending, |copy| copy.output.as_str(), &output.name());
+    state.screencopy_pending = others;
+    if mine.is_empty() {
+        return;
+    }
     let (with_cursor, without_cursor): (
         Vec<crate::screencopy::PendingCopy>,
         Vec<crate::screencopy::PendingCopy>,
     ) = mine.into_iter().partition(|copy| copy.overlay_cursor);
-    let flipped = readback_is_flipped(&state.output);
+    let flipped = readback_is_flipped(output);
     let width = size.w.max(0) as u32;
     let height = size.h.max(0) as u32;
     for (overlay_cursor, group) in [(true, with_cursor), (false, without_cursor)] {
@@ -2507,7 +2521,7 @@ pub fn serve_screencopy_frame(
         // The copies move into the closure only when the readback reaches it. A readback that
         // fails earlier leaves them in `waiting`, so they can still be failed below.
         let mut waiting = Some(group);
-        let readback = with_offscreen_pixels(renderer, &state.output, draw, size, |rgba| {
+        let readback = with_offscreen_pixels(renderer, output, draw, size, |rgba| {
             if let Some(group) = waiting.take() {
                 crate::screencopy::serve(group, width, height, rgba, flipped);
             }

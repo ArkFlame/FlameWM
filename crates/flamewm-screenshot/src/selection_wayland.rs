@@ -68,10 +68,6 @@ impl Output {
     }
 }
 
-/// The selection the picker ended with; `None` inside means it was cancelled.
-#[derive(Clone, Copy)]
-struct Finished(Option<Rect>);
-
 struct Buffer {
     proxy: wl_buffer::WlBuffer,
     file: File,
@@ -85,22 +81,29 @@ struct Picker {
     pointer_output: Option<usize>,
     pointer_position: (i32, i32),
     selection: SelectionState,
-    done: Option<Finished>,
+    done: PickerOutcome,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     bounds: Option<Rect>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum PickerOutcome {
+    #[default]
+    Pending,
+    Done(Option<Rect>),
+}
+
 impl Picker {
     fn input(&mut self, event: SelectionEvent) {
-        if self.done.is_some() {
+        if matches!(self.done, PickerOutcome::Done(_)) {
             return;
         }
         let Some(bounds) = self.bounds else { return };
         match self.selection.apply(event, bounds) {
             SelectionStep::Ignore => return,
             SelectionStep::Redraw => {}
-            SelectionStep::Done(result) => self.done = Some(Finished(result)),
+            SelectionStep::Done(result) => self.done = PickerOutcome::Done(result),
         }
         for output in &mut self.outputs {
             output.dirty = true;
@@ -321,7 +324,7 @@ pub fn select(image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
         picker.present(&shm, &qh, image, grid)?;
         conn.flush()
             .map_err(|e| format!("Wayland selection flush: {e}"))?;
-        if let Some(Finished(result)) = picker.done {
+        if let PickerOutcome::Done(result) = picker.done {
             break result.map(|r| outputs::root_to_px(grid, r));
         }
         queue

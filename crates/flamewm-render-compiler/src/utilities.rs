@@ -755,13 +755,13 @@ mod tests {
     // Show notifications / Show AI usage toggle pairs that write the same stable `taskbarShow*`
     // keys the status-indicator menu disables (ui/settings.html).
     // Re-pinned 1_049_398 -> 1_031_497 for #83-#86: the Settings rows that had no runtime effect were removed.
-    /// Re-pinned for the notification relevance toggle and current Settings page after rebasing #382.
+    /// Re-pinned for the screenshot shortcut labels and description in Settings.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_049_095, 0x7297_82f6_95d5_1075)
+            (1_049_092, 0xd26e_ba1b_8954_e5bc)
         );
     }
 
