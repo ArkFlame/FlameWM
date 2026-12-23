@@ -23,9 +23,9 @@ fn dock_stack_change(
 ) -> Option<DockStackChange> {
     let below = |frame| {
         let stack = stack?;
-        let dock = stack.iter().position(|&window| window == dock)?;
-        let frame = stack.iter().position(|&window| window == frame)?;
-        Some(dock < frame)
+        let dock_pos = stack.iter().position(|&window| window == dock)?;
+        let frame_pos = stack.iter().position(|&window| window == frame)?;
+        Some(dock_pos < frame_pos)
     };
     if let Some(frame) = next_blocker {
         return (requested_stack || below(frame) != Some(true))
@@ -278,10 +278,11 @@ impl<C: Connection> Wm<'_, C> {
                 }
             }
             self.conn.configure_window(event.window, &aux)?;
-            // An unframed dock (the taskbar) may restack itself over a reveal strip, but only a
-            // stack-mode request can change z-order: a geometry-only configure leaves the strips
-            // on top, so re-raising them would be duplicate per-event X work.
-            if event.value_mask.contains(ConfigWindow::STACK_MODE) {
+            // An unframed dock (the taskbar) may restack itself over a reveal strip. Fullscreen
+            // protection can also add a stack mode to a geometry-only request, so decide from the
+            // sent configure: an untouched geometry-only request leaves the strips on top, and
+            // re-raising them would be duplicate per-event X work.
+            if aux.stack_mode.is_some() {
                 return self.raise_reveal_strips();
             }
             return Ok(());
