@@ -24,6 +24,49 @@ fn password_dialog_has_field_and_actions() {
 }
 
 #[test]
+fn password_dialog_uses_surface_theme_and_centers_button_content() {
+    let html = include_str!("../../../../../ui/shell/wifi-password.html");
+    let button = html
+        .split_once(".wifi-button {")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    assert!(button.contains("display:flex"));
+    assert!(button.contains("align-items:center"));
+    assert!(button.contains("justify-content:center"));
+    let mut document = decode_document(WIFI_PASSWORD_ARTIFACT).expect("password dialog");
+    let settings = flamewm_api::settings::SettingsSnapshot::new(1);
+    crate::settings_projection::project_menu_background(&mut document, &settings, "wifi-dialog")
+        .expect("project shared surface");
+    document
+        .text_ref("wifi-dialog-name", "Example Wi-Fi")
+        .unwrap();
+    document.text_ref("wifi-dialog-mask", "********").unwrap();
+    let viewport = (380.0, 210.0);
+    let rect = |id| {
+        document
+            .layout_box_by_id(id, viewport)
+            .expect("dialog element")
+    };
+    let cancel = rect("wifi-dialog-cancel");
+    let ok = rect("wifi-dialog-ok");
+    assert_eq!(cancel.1, ok.1);
+    assert_eq!(cancel.3, ok.3);
+    assert!(cancel.0 + cancel.2 <= ok.0);
+    assert!(ok.1 + ok.3 <= viewport.1);
+    if let Some(path) = std::env::var_os("FLAMEWM_WIFI_DIALOG_SHOT") {
+        let pixels = flamewm_ui_x11::test_support::paint_popup_software(
+            document,
+            viewport,
+            [30, 33, 35, 255],
+        );
+        std::fs::write(path, pixels).expect("write dialog preview");
+    }
+}
+
+#[test]
 fn password_dialog_edits_and_failed_submits_request_reprojection() {
     let events = include_str!("helper_events.rs");
     let route = events

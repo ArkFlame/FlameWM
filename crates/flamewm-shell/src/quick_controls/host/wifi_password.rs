@@ -32,7 +32,18 @@ fn project_dialog(
     snapshot: &QuickControlSnapshot,
     focus: usize,
 ) -> Result<(), UiBackendError> {
+    runtime.set_popup_backdrop(
+        surface,
+        Some(crate::settings_projection::surface_backdrop_percents(
+            &snapshot.settings,
+        )),
+    )?;
     runtime.with_document(surface, |document| {
+        crate::settings_projection::project_menu_background(
+            document,
+            &snapshot.settings,
+            "wifi-dialog",
+        )?;
         let network = &snapshot.system.network;
         let pending = network.pending_secret.as_ref();
         document.text_ref(
