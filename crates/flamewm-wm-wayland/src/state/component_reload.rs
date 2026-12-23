@@ -175,7 +175,10 @@ fn launch_with_endpoints(
     let mut errors = Vec::new();
     for (component, endpoint) in components.iter_mut().zip(endpoints) {
         if component.child.is_some() {
-            errors.push(format!("{} is still running; not replaced", component.program));
+            errors.push(format!(
+                "{} is still running; not replaced",
+                component.program
+            ));
         } else if let Err(error) = component.launch(display, endpoint) {
             errors.push(error);
         } else if let Err(error) = component.confirm(endpoint) {
