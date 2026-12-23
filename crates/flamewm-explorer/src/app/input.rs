@@ -660,7 +660,9 @@ impl ExplorerApp {
             return;
         }
         if action == "explorer.surface" {
-            if e.button == 3 && e.phase == UiActionPhase::Press && e.inside {
+            // The X11 runtime dispatches Press only for button 1 (buttons 2 and 3 fire on Release, see
+            // `event_loop.rs`), so secondary menus open on Release; the shell dock menu does the same.
+            if e.button == 3 && e.phase == UiActionPhase::Release && e.inside {
                 self.context_on_entry = false;
                 self.context_field = false;
                 self.context = Some((e.x, e.y));
@@ -721,7 +723,8 @@ impl ExplorerApp {
             }
             return;
         }
-        if e.phase == UiActionPhase::Press && e.button == 3 && e.inside {
+        if e.phase == UiActionPhase::Release && e.button == 3 && e.inside {
+            // A secondary release opens a menu and never activates the target under it.
             // Right-click on the path or search field: activate it like a left click, then open the text menu.
             if matches!(action, "explorer.address" | "explorer.search") {
                 if action == "explorer.address" {
@@ -763,6 +766,7 @@ impl ExplorerApp {
                 }
                 return;
             }
+            return;
         }
         if e.phase != UiActionPhase::Release || !e.inside {
             return;

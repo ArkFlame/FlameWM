@@ -1610,6 +1610,10 @@ mod address_bar_tests;
 #[path = "tests/access_dialog_tests.rs"]
 mod access_dialog_tests;
 
+#[cfg(test)]
+#[path = "tests/context_menu_tests.rs"]
+mod context_menu_tests;
+
 /// Which image fills a row's icon slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowIcon {
