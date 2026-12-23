@@ -6,13 +6,25 @@ can make existing cookies unreadable even when profile files remain present.
 
 ## FlameWM behavior
 
-FlameWM keeps its own session identity. Recognized Brave desktop launchers
+FlameWM keeps its own session identity (`XDG_CURRENT_DESKTOP=FlameWM`) and does
+not add a KDE or GNOME token session-wide. Chromium iterates the
+colon-separated `XDG_CURRENT_DESKTOP` tokens and recognizes a secondary `KDE`
+or `GNOME` token, so advertising one changes the default encryption backend of
+existing profiles that were created under `FlameWM` (previously `basic_text`
+or `gnome-libsecret`). It would also activate desktop-only autostart entries,
+portal backends and Qt/GTK platform themes in a session that is not Plasma or
+GNOME. A session-wide identity cannot distinguish an existing profile from a
+new one, so backend selection belongs to the per-launch guard below.
+
+Recognized Brave desktop launchers
 use `flamewm-browser-guard` in a separate process. Without an explicit
 selection, the guard allows a new, unambiguously resolved Brave data directory
 to launch. It pauses launches for existing or unresolved profiles until the
 original backend is explicitly selected. It checks directory metadata only.
 It does not read Local State, cookie databases or wallet secrets, and it cannot
 identify the encryption backend from installed daemons or portal initialization.
+Installed KWallet or GNOME keyring daemons are therefore never treated as proof
+of an existing profile's backend.
 
 A single explicit `--password-store` switch is preserved. Ambiguous or
 repeated switches are refused by the guard. If the original backend is

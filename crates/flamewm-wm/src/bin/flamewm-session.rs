@@ -211,15 +211,6 @@ fn main() {
         let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
             std::process::exit(EXIT_CONFIG);
         };
-        let (installed5, installed6) = installed_kwallet_generations();
-        let keyring = select_keyring(
-            &environment,
-            installed5,
-            installed6,
-            gnome_keyring_installed(),
-        );
-        let keyring_environment = start_session_keyring(keyring);
-        let identity = flamewm_session_core::keyring_desktop_identity(keyring);
         let mut plan = [ProcessPlan {
             role: SessionRole::Shell,
             program: PathBuf::new(),
@@ -240,14 +231,6 @@ fn main() {
                 std::process::exit(EXIT_CONFIG);
             };
             println!("{value}");
-        }
-        for (key, value) in keyring_environment.iter().chain(identity.iter()) {
-            let valid_key = key
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
-            if valid_key && !value.is_empty() && !value.chars().any(char::is_control) {
-                println!("{key}={value}");
-            }
         }
         return;
     }
@@ -611,10 +594,13 @@ fn execute() -> Result<(), String> {
         return Err(cause);
     }
     let (installed5, installed6) = installed_kwallet_generations();
-    let keyring = select_keyring(&existing, installed5, installed6, gnome_keyring_installed());
-    let keyring_environment = start_session_keyring(keyring);
+    let keyring_environment = start_session_keyring(select_keyring(
+        &existing,
+        installed5,
+        installed6,
+        gnome_keyring_installed(),
+    ));
     add_keyring_environment(&mut plan.processes, &keyring_environment);
-    add_keyring_identity(&mut plan.processes, keyring);
     // D-Bus/systemd user activation runs outside the process supervisor.
     // Without updating it, a portal or KWallet service activated after login
     // can inherit stale KDE identity, DISPLAY and desktop id.
@@ -624,6 +610,9 @@ fn execute() -> Result<(), String> {
     let activation_environment = plan.processes[0].environment.clone();
     let activation_restore = run_pre_wm_commands(&activation_environment);
     session_app_compat::finalize_pam_kwallet_login(&activation_environment);
+    for process in &mut plan.processes {
+        clear_kde_session_identity(&mut process.environment);
+    }
     let mut role_plans = plan.processes;
     let mut running: Vec<Running> = Vec::new();
 

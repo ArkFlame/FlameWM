@@ -14,7 +14,7 @@ fn unknown_backend_does_not_launch_an_unidentified_wrapper() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("encryption backend"));
 }
 
