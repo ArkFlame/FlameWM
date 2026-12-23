@@ -1380,8 +1380,8 @@ fn taskbar_entries_share_inset_rounded_hover_and_pressed_styles() {
             let body = declaration(&format!("{base}:{state}"));
             assert!(body.contains(token), "{base}:{state} color");
             assert!(
-                body.contains("border-radius:var(--r-sm)"),
-                "{base}:{state} radius"
+                body.contains("border-radius:var(--r-md)"),
+                "{base}:{state} rounded-rectangle radius"
             );
         }
     }
