@@ -292,17 +292,18 @@ impl<C: Connection> Wm<'_, C> {
             .iter()
             .zip(requests)
             .map(|(&dock, request)| {
-                let blocker = request
-                    .and_then(|request| request.reply().ok())
-                    .and_then(|geometry| {
-                        let rect = Rect::new(
-                            i32::from(geometry.x),
-                            i32::from(geometry.y),
-                            u32::from(geometry.width),
-                            u32::from(geometry.height),
-                        );
-                        self.dock_fullscreen_blocker_at(rect, raised, &stack)
-                    });
+                let blocker =
+                    request
+                        .and_then(|request| request.reply().ok())
+                        .and_then(|geometry| {
+                            let rect = Rect::new(
+                                i32::from(geometry.x),
+                                i32::from(geometry.y),
+                                u32::from(geometry.width),
+                                u32::from(geometry.height),
+                            );
+                            self.dock_fullscreen_blocker_at(rect, raised, &stack)
+                        });
                 (dock, blocker)
             })
             .collect()
