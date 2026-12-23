@@ -934,7 +934,10 @@ mod tests {
         {
             let mut custom = BTreeMap::from([
                 (ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned()),
-                (ACTION_SCREENSHOT_REGION.to_owned(), "Super+Print".to_owned()),
+                (
+                    ACTION_SCREENSHOT_REGION.to_owned(),
+                    "Super+Print".to_owned(),
+                ),
             ]);
             let original = custom.clone();
             migrate_legacy_screenshot_hotkeys(&mut custom);
