@@ -472,7 +472,7 @@ fn exited_desktop_replacement_drops_its_slot_and_the_session_keeps_running() {
     let desktop_pid = desktop.child.id();
     let mut children = vec![wm, desktop];
     let role_plans = [wm_plan, desktop_plan];
-    let result = supervise(&mut children, parent, &role_plans, &AtomicBool::new(false));
+    let result = supervise(&mut children, parent, &role_plans, &AtomicBool::new(false), None);
     // The session ends with the window manager, so the replacement's exit must not end it early.
     assert!(
         children[0].child.try_wait().expect("try_wait").is_some(),
@@ -516,7 +516,7 @@ fn failed_respawn_fallback_keeps_its_spent_budget_and_never_restarts_the_origina
         test_plan(SessionRole::Shell, "/bin/sleep", &["30"]),
     ];
     let mut children = vec![spawn(wm_plan).expect("spawn window manager"), desktop];
-    let result = supervise(&mut children, parent, &role_plans, &AtomicBool::new(false));
+    let result = supervise(&mut children, parent, &role_plans, &AtomicBool::new(false), None);
     let fallback_spent = children
         .get(1)
         .is_some_and(|child| child.supervisor.gave_up());
