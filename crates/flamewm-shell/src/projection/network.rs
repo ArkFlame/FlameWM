@@ -392,7 +392,7 @@ pub fn project_network_full(
 }
 
 /// Show Forget only for an unambiguous saved profile. The confirmation is
-/// fenced by the profile object path and the NetworkManager generation.
+/// fenced by the profile object path and the `NetworkManager` generation.
 fn project_wifi_forget(
     document: &mut impl UiDocumentAccess,
     id: &str,

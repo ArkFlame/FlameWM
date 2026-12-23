@@ -30,6 +30,7 @@ pub const NETWORK_ROW_PITCH: u32 = NETWORK_ROW_HEIGHT + NETWORK_ROW_GAP;
 pub const NETWORK_VIEWPORT_HEIGHT: u32 = 250;
 
 /// The connected row occupies one row of the card when present.
+#[must_use]
 pub fn network_viewport_height(network: &NetworkSnapshot) -> u32 {
     let available = NETWORK_VIEWPORT_HEIGHT
         + if network.active_access_point_path.is_empty() {
@@ -44,6 +45,7 @@ pub fn network_viewport_height(network: &NetworkSnapshot) -> u32 {
 }
 
 /// Count the same filtered rows that the viewport projects.
+#[must_use]
 pub fn filtered_network_count(
     network: &NetworkSnapshot,
     query: &flamewm_shell_core::status::NetworkQuery,

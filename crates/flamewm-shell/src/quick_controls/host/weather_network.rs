@@ -240,7 +240,7 @@ fn network_row_profile(snapshot: &QuickControlSnapshot, action: &str) -> Option<
 }
 
 /// The second activation confirms the same profile in the same NM generation.
-/// NetworkManager deletes an active profile as well, disconnecting it if needed.
+/// `NetworkManager` deletes an active profile as well, disconnecting it if needed.
 pub(crate) fn handle_network_row_forget(
     action: &str,
     snapshot: &mut QuickControlSnapshot,
