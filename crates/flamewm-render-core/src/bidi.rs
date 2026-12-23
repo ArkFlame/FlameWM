@@ -389,7 +389,9 @@ pub fn visual_char_index_at(text: &str, x: f32, mut width: impl FnMut(&str) -> f
         let before = drawn_before.last().copied().unwrap_or_default();
         drawn_before.push(before + usize::from(character != ZERO_WIDTH_NO_BREAK_SPACE));
     }
-    let slots = shown.caret.unwrap_or_else(|| (0..drawn_before.len()).collect());
+    let slots = shown
+        .caret
+        .unwrap_or_else(|| (0..drawn_before.len()).collect());
     let mut best = 0;
     let mut best_distance = f32::INFINITY;
     for (index, &slot) in slots.iter().enumerate() {
