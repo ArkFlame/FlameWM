@@ -98,8 +98,7 @@ impl StartCategory {
 /// including the `settings | system -> System` row and the `Utilities` default.
 #[must_use]
 pub fn presentation_key(raw_category: &str) -> Option<StartBucket> {
-    known_presentation_key(raw_category)
-        .or_else(|| vendor_presentation_key(raw_category))
+    known_presentation_key(raw_category).or_else(|| vendor_presentation_key(raw_category))
 }
 
 /// Recognized standard category (whole token, or a known word inside a vendor token).
