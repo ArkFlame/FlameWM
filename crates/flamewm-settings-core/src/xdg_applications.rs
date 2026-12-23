@@ -1533,20 +1533,22 @@ mod tests {
             TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let user = root.join("user");
+        let user_apps = user.join("applications");
         let system = root.join("system");
-        fs::create_dir_all(&user).unwrap();
-        fs::create_dir_all(&system).unwrap();
+        let system_apps = system.join("applications");
+        fs::create_dir_all(&user_apps).unwrap();
+        fs::create_dir_all(&system_apps).unwrap();
         let entry = |name: &str| {
             format!(
                 "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\nMimeType=text/plain;\n"
             )
         };
         // Create the entries out of order, and let a higher-priority root mask one ID.
-        fs::write(system.join("z.desktop"), entry("System Z")).unwrap();
-        fs::write(system.join("b.desktop"), entry("System B")).unwrap();
-        fs::write(user.join("y.desktop"), entry("User Y")).unwrap();
-        fs::write(user.join("a.desktop"), entry("User A")).unwrap();
-        fs::write(user.join("b.desktop"), entry("User B")).unwrap();
+        fs::write(system_apps.join("z.desktop"), entry("System Z")).unwrap();
+        fs::write(system_apps.join("b.desktop"), entry("System B")).unwrap();
+        fs::write(user_apps.join("y.desktop"), entry("User Y")).unwrap();
+        fs::write(user_apps.join("a.desktop"), entry("User A")).unwrap();
+        fs::write(user_apps.join("b.desktop"), entry("User B")).unwrap();
         let settings = ApplicationSettings {
             config_dirs: vec![root.join("config")],
             data_dirs: vec![user, system],

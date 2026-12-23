@@ -702,11 +702,13 @@ mod tests {
     #[test]
     // Re-pinned 284_447 -> 287_960 for the dock status strip (#34). Its symbolic icons are staged at
     // build time, so they are stripped; the app-slot images stay in the digest.
+    // Re-pinned 287_960 -> 288_574 for 0.2.59: intended `dock.html` / `flamewm.css` changes
+    // (dock +N overflow and pin cap #120, weather tray centering).
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, Some(r#"<img class="symbolic-icon""#)),
-            (287_960, 0x35bd_339e_032c_be60)
+            (288_574, 7_831_523_528_877_061_664)
         );
     }
 
