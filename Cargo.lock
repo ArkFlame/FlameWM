@@ -1393,7 +1393,6 @@ name = "flamewm-x11-desktop"
 version = "0.2.58"
 dependencies = [
  "flamewm-api",
- "flamewm-applications",
  "flamewm-session-core",
  "rustix 1.1.6",
  "x11rb 0.14.0",

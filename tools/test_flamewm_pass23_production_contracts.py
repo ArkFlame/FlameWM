@@ -24,8 +24,8 @@ class ProductionContracts(unittest.TestCase):
         self.assertNotIn('runtime.with_document(self.surfaces.panel(),',block)
         self.assertIn('runtime.redraw(panel)',block)
     def test_randr_two_providers_bind_physical_primary(self):
-        # RandR topology ownership moved from x11-desktop/src/lib.rs into ports.rs and topology.rs.
-        for rel in ['crates/flamewm-wm-x11/src/lib.rs','crates/flamewm-x11-desktop/src/ports.rs']:
+        # The live RandR snapshot is the window manager's display.rs (the dead x11-desktop copy is gone).
+        for rel in ['crates/flamewm-wm-x11/src/display.rs']:
             s=src(rel); self.assertIn('randr_get_output_primary(self.root)',s)
             self.assertIn('primary: output == primary_output',s)
             self.assertIn('outputs.sort_by(|a, b| a.connector.cmp(&b.connector))',s)

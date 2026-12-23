@@ -416,14 +416,14 @@ remove_by = "0.3.0"
 [[exception]]
 path = "crates/flamewm-x11-desktop/Cargo.toml"
 capability = "x11rb-dependency"
-reason = "`flamewm-x11-desktop` is the live X11 implementation of the api port traits (EWMH/RandR), so it speaks x11rb directly."
+reason = "`flamewm-x11-desktop` holds the shared EWMH/RandR helpers and the lock channel, which talk to the X server directly."
 canonical_target = "crates/flamewm-x11-desktop/src/shared.rs"
 remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-x11-desktop/src/lib.rs"
 capability = "x11rb-symbol"
-reason = "`lib.rs` wires the port implementations onto the shared x11rb connection and its RandR/xproto imports."
+reason = "`lib.rs` holds the session lock channel and the workspace-plan writer on x11rb's xproto and wrapper traits."
 canonical_target = "crates/flamewm-x11-desktop/src/shared.rs"
 remove_by = "0.3.0"
 

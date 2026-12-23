@@ -1,4 +1,4 @@
-//! X11 helper bodies shared by `X11Desktop` in this crate and in `flamewm-wm-x11`.
+//! X11 helper bodies shared by the `X11Desktop` port implementation in `flamewm-wm-x11`.
 //!
 //! Each owner keeps its own connection, root, atom table, property readers and
 //! `pending_mode` state; the owner passes those in as parameters.
@@ -52,7 +52,7 @@ pub fn window_geometry_aux(geometry: Rect) -> FlameResult<ConfigureWindowAux> {
         ))
 }
 
-/// The EWMH `_NET_WM_STATE_*` atom name a [`WindowFeature`] toggles; one owner for both `X11Desktop`s.
+/// The EWMH `_NET_WM_STATE_*` atom name a [`WindowFeature`] toggles; one owner, the window manager's `X11Desktop`.
 #[must_use]
 pub fn window_feature_atom(feature: WindowFeature) -> &'static str {
     match feature {
