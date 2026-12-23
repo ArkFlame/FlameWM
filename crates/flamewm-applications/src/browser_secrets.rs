@@ -1,5 +1,104 @@
 use super::*;
+use crate::browser_profile::SavedBackend;
 use flamewm_session_core::BrowserPasswordStore as Store;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserPolicy {
+    Brave,
+    Helium,
+    Chromium,
+}
+
+pub(crate) struct BrowserSpec {
+    pub(crate) policy: BrowserPolicy,
+    pub(crate) programs: &'static [&'static str],
+    pub(crate) desktop_ids: &'static [&'static str],
+    pub(crate) data_dir: &'static str,
+}
+
+/// Chromium-family browsers recognized by the launch guard. Each entry owns
+/// its executable names, desktop IDs and default user-data directory.
+pub(crate) const BROWSERS: &[BrowserSpec] = &[
+    BrowserSpec {
+        policy: BrowserPolicy::Brave,
+        programs: &[
+            "brave-browser",
+            "brave-browser-stable",
+            "brave",
+            "brave-bin",
+        ],
+        desktop_ids: &[
+            "brave-browser.desktop",
+            "brave-browser-stable.desktop",
+            "com.brave.Browser.desktop",
+        ],
+        data_dir: "BraveSoftware/Brave-Browser",
+    },
+    BrowserSpec {
+        policy: BrowserPolicy::Helium,
+        programs: &["helium-browser", "helium", "helium-bin", "net.imput.helium"],
+        desktop_ids: &["net.imput.helium.desktop"],
+        data_dir: "net.imput.helium",
+    },
+    BrowserSpec {
+        policy: BrowserPolicy::Chromium,
+        programs: &["google-chrome", "google-chrome-stable", "chrome"],
+        desktop_ids: &[
+            "google-chrome.desktop",
+            "google-chrome-stable.desktop",
+            "com.google.Chrome.desktop",
+        ],
+        data_dir: "google-chrome",
+    },
+    BrowserSpec {
+        policy: BrowserPolicy::Chromium,
+        programs: &["chromium", "chromium-browser", "chromium-browser-stable"],
+        desktop_ids: &[
+            "chromium.desktop",
+            "chromium-browser.desktop",
+            "org.chromium.Chromium.desktop",
+        ],
+        data_dir: "chromium",
+    },
+    BrowserSpec {
+        policy: BrowserPolicy::Chromium,
+        programs: &["microsoft-edge", "microsoft-edge-stable"],
+        desktop_ids: &["microsoft-edge.desktop", "microsoft-edge-stable.desktop"],
+        data_dir: "microsoft-edge",
+    },
+    BrowserSpec {
+        policy: BrowserPolicy::Chromium,
+        programs: &["vivaldi", "vivaldi-stable", "vivaldi-bin"],
+        desktop_ids: &["vivaldi-stable.desktop", "vivaldi.desktop"],
+        data_dir: "vivaldi",
+    },
+    BrowserSpec {
+        policy: BrowserPolicy::Chromium,
+        programs: &["opera", "opera-stable"],
+        desktop_ids: &["opera.desktop", "opera-stable.desktop"],
+        data_dir: "opera",
+    },
+];
+
+pub(crate) fn browser_for_program(program: &str) -> Option<&'static BrowserSpec> {
+    let name = Path::new(program).file_name()?.to_str()?;
+    BROWSERS.iter().find(|spec| spec.programs.contains(&name))
+}
+
+pub(crate) fn browser_for_desktop_id(id: &str) -> Option<&'static BrowserSpec> {
+    BROWSERS.iter().find(|spec| spec.desktop_ids.contains(&id))
+}
+
+/// Brave and Helium have a per-browser opt-in variable. Unknown wrappers keep
+/// the historical Brave setting; recognized Chromium browsers do not inherit it.
+#[must_use]
+pub fn browser_password_store_env(program: &str) -> Option<&'static str> {
+    match browser_for_program(program).map(|spec| spec.policy) {
+        Some(BrowserPolicy::Helium) => Some("FLAMEWM_HELIUM_PASSWORD_STORE"),
+        Some(BrowserPolicy::Chromium) => None,
+        Some(BrowserPolicy::Brave) | None => Some("FLAMEWM_BRAVE_PASSWORD_STORE"),
+    }
+}
 
 pub(super) fn explicit_password_store(
     args: &[String],
@@ -22,9 +121,7 @@ pub(super) fn browser_secret_version(
     program: &str,
     args: &[String],
 ) -> FlameResult<Option<&'static str>> {
-    let brave = is_brave_program(program);
-    let helium = is_helium_program(program);
-    if !brave && !helium {
+    if browser_for_program(program).is_none() {
         return Ok(None);
     }
     match explicit_password_store(args) {
@@ -34,7 +131,7 @@ pub(super) fn browser_secret_version(
         Store::Ambiguous => return Ok(Some("unknown")),
         Store::Unspecified => {}
     }
-    if helium {
+    if is_helium_program(program) {
         // Helium's portal/OSCrypt path is not assumed to be KWallet. Only an
         // explicit opt-in applies the KWallet contract to it.
         return Ok(
@@ -44,6 +141,9 @@ pub(super) fn browser_secret_version(
                 _ => None,
             },
         );
+    }
+    if !is_brave_program(program) {
+        return Ok(Some("auto"));
     }
     if let Ok(value) = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE") {
         match value.as_str() {
@@ -64,8 +164,47 @@ pub(super) fn browser_secret_version(
     Ok(Some("auto"))
 }
 
-/// Require an explicit selection for existing profiles. Chromium owns
-/// activation and any unlock prompt.
+/// Replace the command with the same execution plus one leading browser switch.
+/// A leading switch precedes every original argument, including any `--`.
+fn prepend_switch(command: &mut Command, switch: &str) {
+    let args = command
+        .get_args()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    let program = command.get_program().to_os_string();
+    let envs = command
+        .get_envs()
+        .map(|(name, value)| (name.to_os_string(), value.map(std::ffi::OsString::from)))
+        .collect::<Vec<_>>();
+    let current_dir = command.get_current_dir().map(Path::to_path_buf);
+    let mut rebuilt = Command::new(program);
+    rebuilt.arg(switch);
+    rebuilt.args(args);
+    for (name, value) in envs {
+        match value {
+            Some(value) => rebuilt.env(name, value),
+            None => rebuilt.env_remove(name),
+        };
+    }
+    if let Some(current_dir) = current_dir {
+        rebuilt.current_dir(current_dir);
+    }
+    *command = rebuilt;
+}
+
+fn require_identified_profile(command: &mut Command) -> FlameResult<()> {
+    if crate::browser_profile::is_new_profile(command) {
+        return Ok(());
+    }
+    Err(FlameError::new(
+        ErrorCode::Unavailable,
+        "The existing browser profile's encryption backend could not be identified. Select its original --password-store explicitly or set FLAMEWM_BRAVE_PASSWORD_STORE to the verified existing backend.",
+    ))
+}
+
+/// Require an explicit selection for existing Brave/Helium profiles. Other
+/// Chromium-family profiles preserve a recorded backend, but an unknown
+/// profile is left unchanged rather than newly blocked.
 pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
     if version != "auto" {
         return check_kwallet_guard(version);
@@ -83,13 +222,40 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
             Store::Unspecified => {}
         }
     }
-    if crate::browser_profile::is_new_profile(command) {
-        return Ok(());
+    let program = command.get_program();
+    let Some(spec) = program.to_str().and_then(browser_for_program) else {
+        return require_identified_profile(command);
+    };
+    if spec.policy != BrowserPolicy::Chromium {
+        return require_identified_profile(command);
     }
-    Err(FlameError::new(
-        ErrorCode::Unavailable,
-        "The existing browser profile's encryption backend could not be identified. Select its original --password-store explicitly or set FLAMEWM_BRAVE_PASSWORD_STORE to the verified existing backend.",
-    ))
+    let saved = crate::browser_profile::saved_backend(command);
+    let wallet = match saved {
+        SavedBackend::NewProfile | SavedBackend::Unknown => return Ok(()),
+        SavedBackend::KWallet5 => {
+            Some(("5", flamewm_session_core::installed_kwallet_generations().0))
+        }
+        SavedBackend::KWallet6 => {
+            Some(("6", flamewm_session_core::installed_kwallet_generations().1))
+        }
+        SavedBackend::Other => None,
+    };
+    let switch = match wallet {
+        Some((generation, installed)) => {
+            if !installed {
+                return Err(FlameError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "This profile identifies KWallet {generation}, which was not found. Restore that wallet service before launching."
+                    ),
+                ));
+            }
+            format!("--password-store=kwallet{generation}")
+        }
+        None => "--password-store=gnome-libsecret".to_owned(),
+    };
+    prepend_switch(command, &switch);
+    Ok(())
 }
 
 /// Validate the requested generation without preventing the browser from
@@ -120,33 +286,43 @@ pub(super) fn browser_launch_command(
         return Ok(Command::new(program));
     }
     // A desktop entry may invoke a wrapper whose basename is unrelated to the
-    // browser. Its desktop ID still identifies the launch as Chromium.
-    let chromium_entry =
-        app_id.is_some_and(|id| flamewm_session_core::CHROMIUM_DESKTOP_IDS.contains(&id.as_str()));
-    let other_chromium = chromium_entry
-        && app_id.is_some_and(|id| !flamewm_session_core::is_brave_desktop_id(id.as_str()))
-        && !is_brave_program(program);
+    // browser. Its desktop ID still identifies the launch as Chromium-family.
+    let program_spec = browser_for_program(program);
+    let desktop_spec = app_id.and_then(|id| browser_for_desktop_id(id.as_str()));
+    let spec = match desktop_spec {
+        Some(spec) if spec.policy == BrowserPolicy::Brave => Some(spec),
+        _ => program_spec.or(desktop_spec),
+    };
     let explicit_desktop =
         flamewm_session_core::explicit_desktop_identity(args.iter().map(String::as_str));
     let explicit = explicit_password_store(args);
-    // Other browsers retain their own backend selection unless they request a wallet.
-    if (other_chromium || explicit_desktop) && explicit == Store::Unspecified {
+    // A launch that sets its own KDE identity, or an explicit non-wallet
+    // choice, keeps its direct launch.
+    if explicit_desktop && explicit == Store::Unspecified {
         return Ok(Command::new(program));
     }
-    let detected_program = if chromium_entry {
-        "brave-browser"
-    } else {
-        program
+    let Some(spec) = spec else {
+        return Ok(Command::new(program));
     };
-    if !is_brave_program(detected_program) && !is_helium_program(detected_program) {
+    let other_chromium = spec.policy == BrowserPolicy::Chromium;
+    if explicit == Store::Other
+        || (other_chromium && explicit == Store::Unspecified && program_spec.is_none())
+    {
+        // An unrelated wrapper has no profile path to inspect; leave it alone.
         return Ok(Command::new(program));
     }
+    let detected_program = if program_spec.is_some() {
+        program
+    } else {
+        spec.programs[0]
+    };
     let version = if other_chromium {
         match explicit {
             Store::KWallet5 => Some("5"),
             Store::KWallet6 => Some("6"),
-            Store::Other | Store::Unspecified => None,
+            Store::Other => None,
             Store::Ambiguous => Some("unknown"),
+            Store::Unspecified => Some("auto"),
         }
     } else {
         browser_secret_version(detected_program, args)?
@@ -156,7 +332,7 @@ pub(super) fn browser_launch_command(
     if version.is_none()
         && (explicit == Store::Other
             || (explicitly_opted_out && explicit == Store::Unspecified)
-            || (is_helium_program(detected_program) && explicit == Store::Unspecified))
+            || (spec.policy == BrowserPolicy::Helium && explicit == Store::Unspecified))
     {
         return Ok(Command::new(program));
     }
@@ -174,12 +350,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_brave_desktop_does_not_inherit_brave_wallet_selection() {
+    fn non_brave_desktop_uses_auto_guard_and_explicit_switches() {
         let id = DesktopAppId::new("chromium.desktop");
         let argv = vec!["chromium".to_owned()];
         let command = browser_launch_command("chromium", &argv, Some(&id)).unwrap();
-        assert_eq!(command.get_program(), "chromium");
-        assert!(command.get_args().next().is_none());
+        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        assert_eq!(
+            command.get_args().next(),
+            Some(std::ffi::OsStr::new("auto"))
+        );
 
         for (flag, expected) in [
             ("--password-store=kwallet5", "5"),
@@ -195,6 +374,42 @@ mod tests {
         let argv = vec!["chromium".to_owned(), "--password-store=basic".to_owned()];
         let command = browser_launch_command("chromium", &argv, Some(&id)).unwrap();
         assert_eq!(command.get_program(), "chromium");
+    }
+
+    #[test]
+    fn every_chromium_family_browser_reaches_the_guard() {
+        for (program, desktop_id) in [
+            ("google-chrome", "google-chrome.desktop"),
+            ("google-chrome-stable", "com.google.Chrome.desktop"),
+            ("chromium", "org.chromium.Chromium.desktop"),
+            ("microsoft-edge", "microsoft-edge.desktop"),
+            ("vivaldi-stable", "vivaldi-stable.desktop"),
+            ("opera", "opera.desktop"),
+        ] {
+            let argv = vec![program.to_owned()];
+            let from_program = browser_launch_command(program, &argv, None).unwrap();
+            assert_eq!(
+                from_program.get_program(),
+                "flamewm-browser-guard",
+                "{program}"
+            );
+            assert_eq!(
+                from_program.get_args().next(),
+                Some(std::ffi::OsStr::new("auto"))
+            );
+            let id = DesktopAppId::new(desktop_id);
+            let from_desktop = browser_launch_command(program, &argv, Some(&id)).unwrap();
+            assert_eq!(
+                from_desktop.get_program(),
+                "flamewm-browser-guard",
+                "{desktop_id}"
+            );
+        }
+        // A wrapper desktop launch with no profile path to inspect is left alone.
+        let id = DesktopAppId::new("google-chrome.desktop");
+        let argv = vec!["custom-wrapper".to_owned()];
+        let command = browser_launch_command("custom-wrapper", &argv, Some(&id)).unwrap();
+        assert_eq!(command.get_program(), "custom-wrapper");
     }
 
     #[test]
@@ -229,5 +444,37 @@ mod tests {
             browser_launch_command("brave-browser", &brave(&["--password-store=none"]), None)
                 .unwrap();
         assert_eq!(command.get_program(), "brave-browser");
+    }
+
+    #[test]
+    fn recorded_chromium_backend_is_prepended_even_after_a_separator() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-browser-secrets-test-{}-{}",
+            std::process::id(),
+            flamewm_api::clock::unix_nanos()
+        ));
+        let profile = root.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("Local State"),
+            br#"{"os_crypt":{"freedesktop_secret":{"backend":"gnome-libsecret"}}}"#,
+        )
+        .unwrap();
+        let mut command = Command::new("opera");
+        command
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args(["--", "https://example.invalid/"]);
+        prepare_kwallet_guard(&mut command, "auto").unwrap();
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args[0], "--password-store=gnome-libsecret");
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://example.invalid/")
+        );
+        assert_eq!(args.len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

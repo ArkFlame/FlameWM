@@ -7,7 +7,7 @@ mod opener;
 pub mod terminal;
 pub use background_launch::run_launch_in_background;
 use browser_secrets::*;
-pub use browser_secrets::{check_kwallet_guard, prepare_kwallet_guard};
+pub use browser_secrets::{browser_password_store_env, check_kwallet_guard, prepare_kwallet_guard};
 pub use directory_open::{
     DirectoryHandler, DirectorySpawner, decide_directory_handler, open_directory, open_properties,
     route_directory,

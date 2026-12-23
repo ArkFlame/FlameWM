@@ -13,16 +13,12 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn helium_program(program: &std::ffi::OsStr) -> bool {
-    std::path::Path::new(program)
+fn browser_opt_in(program: &std::ffi::OsStr) -> Option<String> {
+    let name = std::path::Path::new(program)
         .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            matches!(
-                name,
-                "helium-browser" | "helium" | "helium-bin" | "net.imput.helium"
-            )
-        })
+        .and_then(|name| name.to_str())?;
+    let variable = flamewm_applications::browser_password_store_env(name)?;
+    std::env::var(variable).ok()
 }
 
 // Older session overlays used `unknown` for an unqualified Brave command.
@@ -103,11 +99,7 @@ fn main() -> ExitCode {
         return fail("Missing browser command.");
     };
     let args: Vec<_> = args.collect();
-    let opt_in = if helium_program(&program) {
-        std::env::var("FLAMEWM_HELIUM_PASSWORD_STORE").ok()
-    } else {
-        std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE").ok()
-    };
+    let opt_in = browser_opt_in(&program);
     let version = effective_version(&version, preserve_desktop, &args, opt_in.as_deref());
     let mut command = Command::new(program);
     let explicit_store = args.iter().any(|arg| {
@@ -144,15 +136,35 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_version, helium_program};
-    use std::ffi::{OsStr, OsString};
+    use super::effective_version;
+    use std::ffi::OsString;
 
     #[test]
-    fn only_helium_selects_the_helium_opt_in() {
-        assert!(helium_program(OsStr::new("/usr/bin/helium-browser")));
-        assert!(helium_program(OsStr::new("helium")));
-        assert!(!helium_program(OsStr::new("brave-browser")));
-        assert!(!helium_program(OsStr::new("/opt/brave wrapper")));
+    fn browser_opt_in_variables_are_selected_through_the_browser_table() {
+        assert_eq!(
+            flamewm_applications::browser_password_store_env("/usr/bin/helium-browser"),
+            Some("FLAMEWM_HELIUM_PASSWORD_STORE")
+        );
+        assert_eq!(
+            flamewm_applications::browser_password_store_env("brave-browser"),
+            Some("FLAMEWM_BRAVE_PASSWORD_STORE")
+        );
+        for program in [
+            "google-chrome",
+            "/usr/bin/chromium",
+            "microsoft-edge-stable",
+            "vivaldi-stable",
+            "opera",
+        ] {
+            assert_eq!(
+                flamewm_applications::browser_password_store_env(program),
+                None
+            );
+        }
+        assert_eq!(
+            flamewm_applications::browser_password_store_env("/opt/brave wrapper"),
+            Some("FLAMEWM_BRAVE_PASSWORD_STORE")
+        );
     }
 
     #[test]
