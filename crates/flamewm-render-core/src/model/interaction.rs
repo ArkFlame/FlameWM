@@ -204,6 +204,30 @@ pub struct ScrollMetrics {
     pub thumb_y: Rect,
 }
 
+impl ScrollMetrics {
+    /// Overlay track strip along the bottom edge; the same rect paint emits.
+    #[must_use]
+    pub fn track_x(&self) -> Rect {
+        Rect {
+            x: self.viewport.x,
+            y: self.viewport.y + self.viewport.height - 8.0,
+            width: self.viewport.width,
+            height: 8.0,
+        }
+    }
+
+    /// Overlay track strip along the right edge; the same rect paint emits.
+    #[must_use]
+    pub fn track_y(&self) -> Rect {
+        Rect {
+            x: self.viewport.x + self.viewport.width - 8.0,
+            y: self.viewport.y,
+            width: 8.0,
+            height: self.viewport.height,
+        }
+    }
+}
+
 impl RuntimeDocument {
     /// Damage bookkeeping: merge coverage (max), take clears the latch.
     pub fn mark_dirty(&mut self, damage: SurfaceDamage) {

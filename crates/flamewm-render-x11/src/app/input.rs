@@ -4,7 +4,9 @@
 
 use super::scroll::is_scroll_container;
 use super::*;
-use flamewm_render_core::{PointerEvents, ScrollDelta, ScrollState};
+use flamewm_render_core::{
+    CompiledNode, Overflow, PointerEvents, ScrollDelta, ScrollMetrics, ScrollState, Style,
+};
 
 /// Local raw-X-button mapping. Mirrors `PointerButton::from_raw_x` without
 /// importing feature logic; wheel buttons never act as press/release.
@@ -110,6 +112,278 @@ pub(crate) fn apply_wheel_scroll(
         metrics.viewport,
     );
     Some(index)
+}
+
+/// Overlay scrollbar axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollbarAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Hit part of an overlay scrollbar under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ScrollbarPart {
+    /// Pointer landed on the thumb, `grab` px from its leading edge.
+    Thumb { grab: f32 },
+    /// Pointer landed on the empty track beside the thumb.
+    Track,
+}
+
+/// Overlay scrollbar hit and the node whose scroll state it controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollbarHit {
+    pub(crate) node: u32,
+    pub(crate) axis: ScrollbarAxis,
+    pub(crate) part: ScrollbarPart,
+}
+
+/// Active thumb drag: node, axis, and pointer distance from the thumb start at press.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollbarDrag {
+    pub(crate) node: u32,
+    pub(crate) axis: ScrollbarAxis,
+    pub(crate) grab: f32,
+}
+
+/// Result of a primary press on an overlay scrollbar.
+pub(crate) enum ScrollbarPress {
+    Drag(ScrollbarDrag),
+    Paged,
+}
+
+fn is_descendant_or_self(nodes: &[CompiledNode], mut node: u32, ancestor: u32) -> bool {
+    for _ in 0..nodes.len() {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = nodes.get(node as usize).and_then(|entry| entry.parent) else {
+            return false;
+        };
+        node = parent;
+    }
+    false
+}
+
+fn scrollbar_axis_hit(
+    layout: &LayoutResult,
+    document: &RuntimeDocument,
+    index: u32,
+    style: &Style,
+    axis: ScrollbarAxis,
+    x: f32,
+    y: f32,
+) -> Option<ScrollbarHit> {
+    let metrics = layout.metrics_for(index, document.scroll_offset(index));
+    let (mode, max, track, thumb, coord, thumb_start) = match axis {
+        ScrollbarAxis::Vertical => (
+            style.overflow_y,
+            metrics.max_y,
+            metrics.track_y(),
+            metrics.thumb_y,
+            y,
+            metrics.thumb_y.y,
+        ),
+        ScrollbarAxis::Horizontal => (
+            style.overflow_x,
+            metrics.max_x,
+            metrics.track_x(),
+            metrics.thumb_x,
+            x,
+            metrics.thumb_x.x,
+        ),
+    };
+    // Only Auto/Scroll paint a scrollbar, and content that fits has no scrollable track.
+    if !matches!(mode, Overflow::Auto | Overflow::Scroll)
+        || !max.is_finite()
+        || max <= 0.0
+        || thumb.width <= 0.0
+        || thumb.height <= 0.0
+        || !track.contains(x, y)
+    {
+        return None;
+    }
+    let part = if thumb.contains(x, y) {
+        ScrollbarPart::Thumb {
+            grab: (coord - thumb_start).max(0.0),
+        }
+    } else {
+        ScrollbarPart::Track
+    };
+    Some(ScrollbarHit { node: index, axis, part })
+}
+
+/// Topmost overlay scrollbar under the logical point `(x, y)`. A scrollbar is overlay chrome, so a
+/// container's own descendants do not block it, while an action node painted over the container
+/// does (as in wheel scrolling). Nested scrollers resolve topmost first; one whose content fits
+/// has no track and falls through to its outer scroller.
+pub(crate) fn scrollbar_hit(
+    layout: &LayoutResult,
+    document: &RuntimeDocument,
+    interaction: InteractionState,
+    x: f32,
+    y: f32,
+) -> Option<ScrollbarHit> {
+    let nodes = &document.compiled().nodes;
+    let blocker = layout.hit_test_action(document, x, y);
+    for &index in layout.z_order.iter().rev() {
+        let Some(node) = nodes.get(index as usize) else {
+            continue;
+        };
+        if node.style.pointer_events == PointerEvents::None
+            || !document.is_effectively_visible(index)
+            || !layout.inside_clipping_ancestors(document, index, x, y)
+        {
+            continue;
+        }
+        let style = document.runtime_style_cow(index, interaction);
+        if style.hide_scrollbars {
+            continue;
+        }
+        for axis in [ScrollbarAxis::Vertical, ScrollbarAxis::Horizontal] {
+            if let Some(hit) =
+                scrollbar_axis_hit(layout, document, index, &style, axis, x, y)
+            {
+                let blocked_above = blocker.is_some_and(|blocked| {
+                    !is_descendant_or_self(nodes, blocked, index)
+                        && !is_descendant_or_self(nodes, index, blocked)
+                        && layout
+                            .z_order
+                            .iter()
+                            .rev()
+                            .take_while(|&&other| other != index)
+                            .any(|&other| other == blocked)
+                });
+                if blocked_above {
+                    return None;
+                }
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn apply_scrollbar_offset(
+    document: &mut RuntimeDocument,
+    node: u32,
+    axis: ScrollbarAxis,
+    target: ScrollState,
+    metrics: &ScrollMetrics,
+) -> bool {
+    let current = document.scroll_offset(node);
+    let delta = match axis {
+        ScrollbarAxis::Vertical => ScrollDelta {
+            dx: 0.0,
+            dy: target.offset_y - current.offset_y,
+        },
+        ScrollbarAxis::Horizontal => ScrollDelta {
+            dx: target.offset_x - current.offset_x,
+            dy: 0.0,
+        },
+    };
+    document.apply_scroll_delta_in_viewport(
+        node,
+        delta,
+        (metrics.max_x, metrics.max_y),
+        metrics.viewport,
+    ) != current
+}
+
+/// Applies a primary press on an overlay scrollbar: a thumb press starts a drag, a track press
+/// pages one viewport towards the click. Returns `None` when no scrollbar is under the point.
+pub(crate) fn apply_scrollbar_press(
+    layout: &LayoutResult,
+    document: &mut RuntimeDocument,
+    interaction: InteractionState,
+    x: f32,
+    y: f32,
+) -> Option<ScrollbarPress> {
+    let hit = scrollbar_hit(layout, document, interaction, x, y)?;
+    match hit.part {
+        ScrollbarPart::Thumb { grab } => Some(ScrollbarPress::Drag(ScrollbarDrag {
+            node: hit.node,
+            axis: hit.axis,
+            grab,
+        })),
+        ScrollbarPart::Track => {
+            let current = document.scroll_offset(hit.node);
+            let metrics = layout.metrics_for(hit.node, current);
+            let (thumb_start, coord, page) = match hit.axis {
+                ScrollbarAxis::Vertical => (metrics.thumb_y.y, y, metrics.viewport.height),
+                ScrollbarAxis::Horizontal => (metrics.thumb_x.x, x, metrics.viewport.width),
+            };
+            let direction = if coord < thumb_start { -1.0 } else { 1.0 };
+            let target = match hit.axis {
+                ScrollbarAxis::Vertical => ScrollState {
+                    offset_x: current.offset_x,
+                    offset_y: current.offset_y + direction * page,
+                },
+                ScrollbarAxis::Horizontal => ScrollState {
+                    offset_x: current.offset_x + direction * page,
+                    offset_y: current.offset_y,
+                },
+            }
+            .clamped(metrics.max_x, metrics.max_y);
+            apply_scrollbar_offset(document, hit.node, hit.axis, target, &metrics);
+            Some(ScrollbarPress::Paged)
+        }
+    }
+}
+
+/// Offset for a thumb drag at the logical point `(x, y)`, derived from the same thumb and track
+/// rects paint uses. `None` when the node no longer has a draggable track.
+pub(crate) fn scrollbar_drag_offset(
+    layout: &LayoutResult,
+    document: &RuntimeDocument,
+    drag: ScrollbarDrag,
+    x: f32,
+    y: f32,
+) -> Option<ScrollState> {
+    let current = document.scroll_offset(drag.node);
+    let metrics = layout.metrics_for(drag.node, current);
+    let (track, thumb, coord, max) = match drag.axis {
+        ScrollbarAxis::Vertical => (metrics.track_y(), metrics.thumb_y, y, metrics.max_y),
+        ScrollbarAxis::Horizontal => (metrics.track_x(), metrics.thumb_x, x, metrics.max_x),
+    };
+    let (track_start, track_len, thumb_len) = match drag.axis {
+        ScrollbarAxis::Vertical => (track.y, track.height, thumb.height),
+        ScrollbarAxis::Horizontal => (track.x, track.width, thumb.width),
+    };
+    let travel = track_len - thumb_len;
+    if !coord.is_finite()
+        || !drag.grab.is_finite()
+        || !track_start.is_finite()
+        || !travel.is_finite()
+        || travel <= 0.0
+        || !max.is_finite()
+        || max <= 0.0
+    {
+        return None;
+    }
+    let thumb_offset = (coord - track_start - drag.grab).clamp(0.0, travel);
+    let offset = thumb_offset / travel * max;
+    let mut next = current;
+    match drag.axis {
+        ScrollbarAxis::Vertical => next.offset_y = offset,
+        ScrollbarAxis::Horizontal => next.offset_x = offset,
+    }
+    Some(next.clamped(metrics.max_x, metrics.max_y))
+}
+
+/// Applies a thumb drag to the active node; returns whether the offset changed.
+pub(crate) fn apply_scrollbar_drag(
+    layout: &LayoutResult,
+    document: &mut RuntimeDocument,
+    drag: ScrollbarDrag,
+    x: f32,
+    y: f32,
+) -> bool {
+    let Some(target) = scrollbar_drag_offset(layout, document, drag, x, y) else {
+        return false;
+    };
+    let metrics = layout.metrics_for(drag.node, document.scroll_offset(drag.node));
+    apply_scrollbar_offset(document, drag.node, drag.axis, target, &metrics)
 }
 
 /// Map a pointer x on the track to a snapped value in [min, max].
@@ -425,6 +699,175 @@ mod tests {
         );
         assert_eq!(target, None);
         assert_eq!(doc.scroll_offset(1), ScrollState::default());
+    }
+
+    #[test]
+    fn scrollbar_thumb_and_track_hit_use_painted_geometry() {
+        let doc = wheel_fixture();
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let interaction = InteractionState::default();
+
+        let thumb = scrollbar_hit(&layout, &doc, interaction, 296.0, 10.0).expect("thumb hit");
+        assert_eq!(thumb.node, 0);
+        assert_eq!(thumb.axis, ScrollbarAxis::Vertical);
+        assert_eq!(thumb.part, ScrollbarPart::Thumb { grab: 10.0 });
+
+        let track = scrollbar_hit(&layout, &doc, interaction, 296.0, 50.0).expect("track hit");
+        assert_eq!(track.part, ScrollbarPart::Track);
+
+        assert!(scrollbar_hit(&layout, &doc, interaction, 100.0, 50.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_track_click_pages_towards_the_click() {
+        let mut doc = wheel_fixture();
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let interaction = InteractionState::default();
+        doc.take_damage();
+
+        assert!(matches!(
+            apply_scrollbar_press(&layout, &mut doc, interaction, 296.0, 50.0),
+            Some(ScrollbarPress::Paged)
+        ));
+        assert_eq!(doc.scroll_offset(0).offset_y, 100.0);
+        assert_eq!(
+            doc.peek_damage(),
+            flamewm_render_core::SurfaceDamage::Region(
+                layout.metrics_for(0, ScrollState::default()).viewport
+            )
+        );
+
+        // The thumb moved to 20..40; clicking above it pages back up.
+        assert!(matches!(
+            apply_scrollbar_press(&layout, &mut doc, interaction, 296.0, 10.0),
+            Some(ScrollbarPress::Paged)
+        ));
+        assert_eq!(doc.scroll_offset(0).offset_y, 0.0);
+    }
+
+    #[test]
+    fn scrollbar_drag_maps_thumb_travel_and_clamps() {
+        let mut doc = wheel_fixture();
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let interaction = InteractionState::default();
+        let Some(ScrollbarPress::Drag(drag)) =
+            apply_scrollbar_press(&layout, &mut doc, interaction, 296.0, 10.0)
+        else {
+            panic!("thumb press must start a drag");
+        };
+        assert_eq!(drag.grab, 10.0);
+
+        // Track is 100 tall, thumb 20 => travel 80 over max offset 400.
+        assert!(apply_scrollbar_drag(&layout, &mut doc, drag, 296.0, 80.0));
+        assert!((doc.scroll_offset(0).offset_y - 350.0).abs() < 0.01);
+
+        assert!(apply_scrollbar_drag(&layout, &mut doc, drag, 296.0, 500.0));
+        assert_eq!(doc.scroll_offset(0).offset_y, 400.0);
+        assert!(apply_scrollbar_drag(&layout, &mut doc, drag, 296.0, -100.0));
+        assert_eq!(doc.scroll_offset(0).offset_y, 0.0);
+    }
+
+    #[test]
+    fn scrollbar_nested_scrollers_pick_the_inner_one_and_skip_fitting_content() {
+        let doc = nested_wheel_fixture(200.0);
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let interaction = InteractionState::default();
+        let inner = scrollbar_hit(&layout, &doc, interaction, 176.0, 10.0).expect("inner hit");
+        assert_eq!(inner.node, 1);
+        let outer = scrollbar_hit(&layout, &doc, interaction, 296.0, 10.0).expect("outer hit");
+        assert_eq!(outer.node, 0);
+
+        let mut fitting = nested_wheel_fixture(60.0);
+        let layout = LayoutEngine::compute(&fitting, 300.0, 100.0, InteractionState::default());
+        assert!(
+            scrollbar_hit(&layout, &fitting, interaction, 176.0, 10.0).is_none(),
+            "a scroller whose content fits has no thumb or track to hit"
+        );
+        assert!(apply_scrollbar_press(&layout, &mut fitting, interaction, 176.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_horizontal_hit_page_and_drag() {
+        let root = Style {
+            width: Length::Px(300.0),
+            height: Length::Px(100.0),
+            overflow_x: Overflow::Auto,
+            ..Style::default()
+        };
+        let content = Style {
+            width: Length::Px(500.0),
+            height: Length::Px(100.0),
+            ..Style::default()
+        };
+        let mut doc = wheel_document(vec![
+            wheel_node(None, Some(1), None, root),
+            wheel_node(Some(0), None, None, content),
+        ]);
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let interaction = InteractionState::default();
+        assert_eq!(layout.metrics_for(0, ScrollState::default()).max_x, 200.0);
+
+        let Some(ScrollbarPress::Drag(drag)) =
+            apply_scrollbar_press(&layout, &mut doc, interaction, 10.0, 96.0)
+        else {
+            panic!("horizontal thumb press must start a drag");
+        };
+        assert_eq!(drag.axis, ScrollbarAxis::Horizontal);
+        assert_eq!(drag.grab, 10.0);
+        assert!(apply_scrollbar_drag(&layout, &mut doc, drag, 100.0, 96.0));
+        assert!((doc.scroll_offset(0).offset_x - 150.0).abs() < 0.01);
+
+        let mut paged = wheel_document(vec![
+            wheel_node(
+                None,
+                Some(1),
+                None,
+                Style {
+                    width: Length::Px(300.0),
+                    height: Length::Px(100.0),
+                    overflow_x: Overflow::Auto,
+                    ..Style::default()
+                },
+            ),
+            wheel_node(
+                Some(0),
+                None,
+                None,
+                Style {
+                    width: Length::Px(500.0),
+                    height: Length::Px(100.0),
+                    ..Style::default()
+                },
+            ),
+        ]);
+        let layout = LayoutEngine::compute(&paged, 300.0, 100.0, InteractionState::default());
+        assert!(matches!(
+            apply_scrollbar_press(&layout, &mut paged, interaction, 250.0, 96.0),
+            Some(ScrollbarPress::Paged)
+        ));
+        assert_eq!(paged.scroll_offset(0).offset_x, 200.0);
+    }
+
+    #[test]
+    fn scrollbar_fitting_content_has_no_hit() {
+        let root = Style {
+            width: Length::Px(300.0),
+            overflow_y: Overflow::Auto,
+            ..Style::default()
+        };
+        let content = Style {
+            width: Length::Px(180.0),
+            height: Length::Px(50.0),
+            ..Style::default()
+        };
+        let mut doc = wheel_document(vec![
+            wheel_node(None, Some(1), None, root),
+            wheel_node(Some(0), None, None, content),
+        ]);
+        let layout = LayoutEngine::compute(&doc, 300.0, 100.0, InteractionState::default());
+        let interaction = InteractionState::default();
+        assert!(scrollbar_hit(&layout, &doc, interaction, 296.0, 50.0).is_none());
+        assert!(apply_scrollbar_press(&layout, &mut doc, interaction, 296.0, 50.0).is_none());
     }
 
     #[test]

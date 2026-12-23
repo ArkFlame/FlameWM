@@ -4,7 +4,10 @@ use std::os::raw::{c_char, c_int, c_uint, c_ulong};
 
 use flamewm_api::keysym::{keysym_char, legacy_keysym_char};
 
-use super::input::{apply_wheel_scroll, wheel_node_target};
+use super::input::{
+    ScrollbarPress, apply_scrollbar_drag, apply_scrollbar_press, apply_wheel_scroll,
+    wheel_node_target,
+};
 use super::xdnd::SELECTION_NOTIFY;
 use super::*;
 use crate::WindowGeometrySlot;
