@@ -359,9 +359,54 @@ pub fn visual_text(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Logical char index of the caret nearest `x` when `text` is drawn in its visual order.
+///
+/// `width` is the advance of a prefix of [`visual_text`], in the units of `x`. Each boundary sits
+/// at the advance of the drawn characters before its visual slot, so right-to-left text maps a
+/// click to the boundary its caret is drawn at. Ties keep the lowest index, as
+/// `glyphs::char_index_at` does.
+#[must_use]
+pub fn visual_char_index_at(text: &str, x: f32, mut width: impl FnMut(&str) -> f32) -> usize {
+    let shown = visual(text);
+    let drawn: String = shown
+        .text
+        .chars()
+        .filter(|&character| character != ZERO_WIDTH_NO_BREAK_SPACE)
+        .collect();
+    // `ends[p]` is the byte length of the first `p` drawn characters.
+    let ends: Vec<usize> = std::iter::once(0)
+        .chain(
+            drawn
+                .char_indices()
+                .map(|(index, character)| index + character.len_utf8()),
+        )
+        .collect();
+    let widths: Vec<f32> = ends.iter().map(|&end| width(&drawn[..end])).collect();
+    // `drawn_before[s]`: drawn characters in the first `s` slots. A placeholder fills a slot only.
+    let mut drawn_before = Vec::with_capacity(shown.text.len() + 1);
+    drawn_before.push(0);
+    for character in shown.text.chars() {
+        let before = drawn_before.last().copied().unwrap_or_default();
+        drawn_before.push(before + usize::from(character != ZERO_WIDTH_NO_BREAK_SPACE));
+    }
+    let slots = shown.caret.unwrap_or_else(|| (0..drawn_before.len()).collect());
+    let mut best = 0;
+    let mut best_distance = f32::INFINITY;
+    for (index, &slot) in slots.iter().enumerate() {
+        let distance = (widths[drawn_before[slot]] - x).abs();
+        if distance < best_distance {
+            best = index;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ZERO_WIDTH_NO_BREAK_SPACE, join_arabic, visual, visual_text};
+    use super::{
+        ZERO_WIDTH_NO_BREAK_SPACE, join_arabic, visual, visual_char_index_at, visual_text,
+    };
     use std::borrow::Cow;
 
     fn joined(text: &str) -> String {
@@ -465,6 +510,34 @@ mod tests {
     fn neutrals_between_strong_runs_follow_the_shared_direction() {
         // Space between two Hebrew letters joins them; the trailing space takes the paragraph's.
         assert_eq!(visual_order("א ב "), " ב א");
+    }
+
+    #[test]
+    fn hit_test_follows_the_drawn_order() {
+        // Each drawn character is one unit wide. Boundaries 0..=3 are drawn at x = 3, 2, 1, 0, so the
+        // first letter's boundary is at the right edge and the logical end is at the left.
+        let width = |drawn: &str| drawn.chars().count() as f32;
+        assert_eq!(visual_char_index_at("אבג", 0.0, width), 3);
+        assert_eq!(visual_char_index_at("אבג", 2.1, width), 1);
+        assert_eq!(visual_char_index_at("אבג", 3.0, width), 0);
+        assert_eq!(visual_char_index_at("אבג", -5.0, width), 3);
+    }
+
+    #[test]
+    fn left_to_right_hit_test_is_nearest_logical_prefix() {
+        let width = |drawn: &str| drawn.chars().count() as f32;
+        assert_eq!(visual_char_index_at("abc", 1.4, width), 1);
+        assert_eq!(visual_char_index_at("abc", 1.6, width), 2);
+        assert_eq!(visual_char_index_at("abc", 9.0, width), 3);
+        assert_eq!(visual_char_index_at("", 4.0, width), 0);
+    }
+
+    #[test]
+    fn ligature_placeholder_adds_no_drawn_width() {
+        // "لا" draws one ligature glyph: boundary 0 is at the right edge, boundaries 1 and 2 at the left.
+        let width = |drawn: &str| drawn.chars().count() as f32;
+        assert_eq!(visual_char_index_at("لا", 1.0, width), 0);
+        assert!(matches!(visual_char_index_at("لا", 0.0, width), 1 | 2));
     }
 
     #[test]

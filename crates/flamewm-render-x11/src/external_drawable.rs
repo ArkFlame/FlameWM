@@ -476,6 +476,25 @@ impl ExternalDrawableTarget {
         unsafe { xft.measure_text(size, weight, text) }
     }
 
+    /// Char index nearest `x` when `text` is drawn in `family`: the live Xft hit-test of the drawn order
+    /// when the backend is up, else the layout estimate. The hit-test counterpart of
+    /// [`measure_decoration_text`](Self::measure_decoration_text).
+    pub fn char_index_decoration_text(
+        &mut self,
+        family: &str,
+        size: f32,
+        weight: u16,
+        text: &str,
+        x: f32,
+    ) -> usize {
+        match self.xft.as_mut() {
+            Some(xft) => unsafe { xft.char_index_at_in(Some(family), size, weight, text, x) },
+            None => flamewm_render_core::visual_char_index_at(text, x, |prefix| {
+                xft_measure_estimate(prefix, size).0
+            }),
+        }
+    }
+
     /// Persistent image-cache surface: entries, total native bytes
     /// (dst_w*dst_h*4 per cached pixmap), explicit invalidation.
     pub fn image_cache_len(&self) -> usize {

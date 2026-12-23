@@ -89,6 +89,26 @@ impl XftBackend {
         (width, estimate.1)
     }
 
+    /// Char index of the caret nearest `x` (run-relative px) when `text` is drawn in `family` (`None`
+    /// is the document family). Widths come from [`Self::measure_text_in`] of the drawn prefixes, so a
+    /// click on right-to-left text lands on the boundary its caret is drawn at.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::measure_text`].
+    pub unsafe fn char_index_at_in(
+        &mut self,
+        family: Option<&str>,
+        size: f32,
+        weight: u16,
+        text: &str,
+        x: f32,
+    ) -> usize {
+        flamewm_render_core::visual_char_index_at(text, x, |prefix| {
+            // SAFETY: the caller upholds the live-display contract of `measure_text`.
+            unsafe { self.measure_text_in(family, size, weight, prefix) }.0
+        })
+    }
+
     pub(super) unsafe fn font_for(
         &mut self,
         size: f32,

@@ -13,7 +13,7 @@ pub mod pixels;
 pub mod soft;
 pub mod text_layout;
 
-pub use bidi::visual_text;
+pub use bidi::{visual_char_index_at, visual_text};
 pub use codec::{decode, decode_static, encode};
 pub use glyphs::SharedBuffers;
 pub use layout::{
