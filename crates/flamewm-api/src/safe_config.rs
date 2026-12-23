@@ -142,6 +142,14 @@ pub fn corrupt_name(path: &Path, epoch_secs: u64, attempt: u16) -> Option<PathBu
 
 /// Move the unusable file aside without ever overwriting an earlier quarantine.
 pub fn quarantine(path: &Path, epoch_secs: u64) -> io::Result<PathBuf> {
+    // Never rename a directory, device, FIFO or symlink into a quarantine name.
+    // In particular, the rename fallback can otherwise move an entire directory.
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to quarantine a non-regular config file",
+        ));
+    }
     for attempt in 0..=u16::MAX {
         let candidate = corrupt_name(path, epoch_secs, attempt).ok_or_else(|| {
             io::Error::new(
@@ -414,6 +422,11 @@ fn write_destination(path: &Path) -> io::Result<(PathBuf, Option<u32>)> {
             ));
         }
         (resolved, meta)
+    } else if !link.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write to a non-regular config file",
+        ));
     } else {
         (path.to_path_buf(), link)
     };
@@ -423,6 +436,26 @@ fn write_destination(path: &Path) -> io::Result<(PathBuf, Option<u32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_and_writes_leave_directories_and_symlinks_untouched() {
+        let dir = temp_dir("non-regular");
+        let target = dir.join("settings.conf");
+        fs::create_dir(&target).expect("create directory");
+        fs::write(target.join("keep"), "data").expect("write marker");
+        let link = dir.join("linked.conf");
+        std::os::unix::fs::symlink(&target, &link).expect("create link");
+        for path in [&target, &link] {
+            assert!(quarantine_before_save(path, |_| false).is_err());
+            assert!(atomic_write_text(path, "replacement").is_err());
+        }
+        assert_eq!(
+            fs::read_to_string(target.join("keep")).expect("marker"),
+            "data"
+        );
+        assert!(fs::symlink_metadata(&link).expect("link").is_symlink());
+        fs::remove_dir_all(dir).expect("remove fixture");
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
