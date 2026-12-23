@@ -79,6 +79,7 @@ impl HelperSurfaces {
             && let Some(surface) = self.password_dialog
         {
             let _ = runtime.ungrab_pointer(surface);
+            let _ = runtime.release_keyboard_focus(surface);
             let _ = runtime.hide_now(surface);
         }
         self.password_focus = 0;
@@ -140,6 +141,7 @@ pub(crate) fn sync_password_dialog(
                 project_dialog(runtime, dialog, snapshot, 0)?;
                 runtime.mark_full(dialog)?;
                 runtime.show(dialog)?;
+                runtime.take_keyboard_focus(dialog)?;
                 runtime.grab_pointer(dialog)?;
                 Ok(())
             })();
@@ -148,6 +150,7 @@ pub(crate) fn sync_password_dialog(
                 Err(error) => {
                     eprintln!("flamewm-quick-control: Wi-Fi dialog open failed: {error:?}");
                     let _ = runtime.ungrab_pointer(dialog);
+                    let _ = runtime.release_keyboard_focus(dialog);
                     let _ = runtime.hide_now(dialog);
                     if let Some(popup) = popup {
                         let _ = runtime.grab_pointer(popup);
