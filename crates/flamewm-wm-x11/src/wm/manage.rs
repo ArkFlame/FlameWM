@@ -6,13 +6,25 @@ use crate::client::FrameMap;
 const MAX_RESTACKED_POPUPS: usize = 128;
 
 /// Docks yield on a fullscreen output until a normal window on that output is raised.
-fn dock_blocked_by_fullscreen(dock: Rect, output: Rect, raised_output: Option<Rect>) -> bool {
-    rect_overlap_area(dock, output) > 0 && raised_output != Some(output)
+fn dock_blocked_by_fullscreen(dock: Rect, output: Rect, raised: Option<Rect>) -> bool {
+    rect_overlap_area(dock, output) > 0
+        && raised.is_none_or(|window| rect_overlap_area(window, output) == 0)
+}
+
+/// QueryTree lists root children from bottom to top. Missing frames cannot establish a raise.
+fn frame_is_above(stack: &[Window], frame: Window, other: Window) -> bool {
+    match (
+        stack.iter().position(|&window| window == frame),
+        stack.iter().position(|&window| window == other),
+    ) {
+        (Some(frame), Some(other)) => frame > other,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod fullscreen_dock_tests {
-    use super::{Rect, dock_blocked_by_fullscreen};
+    use super::{Rect, dock_blocked_by_fullscreen, frame_is_above};
 
     #[test]
     fn fullscreen_blocks_docks_only_on_its_output_until_normal_window_is_raised() {
@@ -24,6 +36,18 @@ mod fullscreen_dock_tests {
         assert!(!dock_blocked_by_fullscreen(right_panel, left, None));
         assert!(dock_blocked_by_fullscreen(left_panel, left, Some(right)));
         assert!(!dock_blocked_by_fullscreen(left_panel, left, Some(left)));
+        assert!(!dock_blocked_by_fullscreen(
+            left_panel,
+            left,
+            Some(Rect::new(1200, 20, 400, 300))
+        ));
+    }
+
+    #[test]
+    fn background_windows_do_not_count_as_raised() {
+        assert!(frame_is_above(&[10, 20, 30], 30, 20));
+        assert!(!frame_is_above(&[10, 20, 30], 10, 20));
+        assert!(!frame_is_above(&[10, 20, 30], 40, 20));
     }
 }
 
@@ -237,12 +261,9 @@ impl<C: Connection> Wm<'_, C> {
         dock: Window,
         raised: Option<Window>,
     ) -> Option<Window> {
-        let fullscreen = self
-            .clients
-            .iter()
-            .filter(|(_, state)| state.is_fullscreen() && state.visible_on(self.current_workspace));
-        let mut fullscreen = fullscreen.peekable();
-        fullscreen.peek()?;
+        if !self.has_visible_fullscreen() {
+            return None;
+        }
         let geometry = self.conn.get_geometry(dock).ok()?.reply().ok()?;
         let dock_rect = Rect::new(
             i32::from(geometry.x),
@@ -250,18 +271,82 @@ impl<C: Connection> Wm<'_, C> {
             u32::from(geometry.width),
             u32::from(geometry.height),
         );
+        self.dock_fullscreen_blocker_at(dock_rect, raised)
+    }
+
+    pub(super) fn has_visible_fullscreen(&self) -> bool {
+        self.clients
+            .values()
+            .any(|state| state.is_fullscreen() && state.visible_on(self.current_workspace))
+    }
+
+    pub(super) fn dock_fullscreen_blocker_at(
+        &self,
+        dock_rect: Rect,
+        raised: Option<Window>,
+    ) -> Option<Window> {
         let output_for = |rect| {
             self.output_for_rect(rect)
                 .map_or(self.screen_rect, |output| output.geometry)
         };
-        let raised_output = raised
+        let raised_frame = raised
             .and_then(|client| self.clients.get(&client))
             .filter(|state| !state.is_fullscreen() && state.visible_on(self.current_workspace))
-            .map(|state| output_for(state.outer));
-        fullscreen.find_map(|(_, state)| {
-            dock_blocked_by_fullscreen(dock_rect, output_for(state.outer), raised_output)
-                .then_some(state.frame)
-        })
+            .map(|state| (state.frame, state.outer));
+        // A focus or fullscreen state change does not always raise the requesting client.
+        // Check the actual root order only when a normal window could uncover this output.
+        let stack = std::cell::OnceCell::new();
+        let mut blockers = self
+            .clients
+            .values()
+            .filter(|state| state.is_fullscreen() && state.visible_on(self.current_workspace))
+            .filter_map(|state| {
+                let output = output_for(state.outer);
+                let raised_rect = raised_frame.and_then(|(frame, rect)| {
+                    if rect_overlap_area(rect, output) == 0 {
+                        return None;
+                    }
+                    let stack = stack.get_or_init(|| {
+                        self.conn
+                            .query_tree(self.screen().root)
+                            .ok()?
+                            .reply()
+                            .ok()
+                            .map(|tree| tree.children)
+                    });
+                    stack
+                        .as_ref()
+                        .is_some_and(|stack| frame_is_above(stack, frame, state.frame))
+                        .then_some(rect)
+                });
+                dock_blocked_by_fullscreen(dock_rect, output, raised_rect).then_some(state.frame)
+            });
+        let first = blockers.next()?;
+        let Some(second) = blockers.next() else {
+            return Some(first);
+        };
+        // Place the dock below every fullscreen on this output, so removing one
+        // fullscreen frame cannot expose the dock above another.
+        let order = stack.get_or_init(|| {
+            self.conn
+                .query_tree(self.screen().root)
+                .ok()?
+                .reply()
+                .ok()
+                .map(|tree| tree.children)
+        });
+        let Some(order) = order else {
+            return Some(first);
+        };
+        std::iter::once(first)
+            .chain(std::iter::once(second))
+            .chain(blockers)
+            .min_by_key(|frame| {
+                order
+                    .iter()
+                    .position(|window| window == frame)
+                    .unwrap_or(usize::MAX)
+            })
     }
 
     /// Keep docks above the raised window on outputs without a fullscreen cover.
@@ -269,6 +354,17 @@ impl<C: Connection> Wm<'_, C> {
         &self,
         client: Window,
         frame: Window,
+    ) -> Result<(), ReplyError> {
+        self.raise_docks_for_placement(client, frame, Some(client))
+    }
+
+    /// `raised` names the frame actually raised by the caller, if any. A background
+    /// fullscreen exit must not expose a dock over a different fullscreen window.
+    pub(super) fn raise_docks_for_placement(
+        &self,
+        client: Window,
+        frame: Window,
+        raised: Option<Window>,
     ) -> Result<(), ReplyError> {
         if !self.clients.contains_key(&client) {
             return Ok(());
@@ -281,13 +377,19 @@ impl<C: Connection> Wm<'_, C> {
                 .configure_window(*popup, &dock_above_frame_aux(frame))?;
         }
         for dock in self.dock_struts.keys() {
-            if self.dock_fullscreen_blocker(*dock, Some(client)).is_some() {
+            if let Some(blocker) = self.dock_fullscreen_blocker(*dock, raised) {
+                self.conn.configure_window(
+                    *dock,
+                    &ConfigureWindowAux::new()
+                        .sibling(blocker)
+                        .stack_mode(StackMode::BELOW),
+                )?;
                 continue;
             }
             self.conn
                 .configure_window(*dock, &dock_above_frame_aux(frame))?;
         }
-        self.raise_reveal_strips_for(Some(client))
+        self.raise_reveal_strips_for(raised)
     }
 
     /// Restacks eligible reveal strips above the taskbar on non-fullscreen outputs.
@@ -301,7 +403,13 @@ impl<C: Connection> Wm<'_, C> {
             .iter()
             .map(|(dock, strut)| (*dock, strut.iter().any(|&value| value != 0)));
         for strip in reveal_strip_windows(docks) {
-            if self.dock_fullscreen_blocker(strip, raised).is_some() {
+            if let Some(blocker) = self.dock_fullscreen_blocker(strip, raised) {
+                self.conn.configure_window(
+                    strip,
+                    &ConfigureWindowAux::new()
+                        .sibling(blocker)
+                        .stack_mode(StackMode::BELOW),
+                )?;
                 continue;
             }
             self.conn.configure_window(
