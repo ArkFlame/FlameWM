@@ -601,17 +601,10 @@ impl ExternalDrawableTarget {
                 c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
             )
         };
-        unsafe {
-            XFillRectangle(
-                display,
-                self.drawable,
-                gc,
-                rect.x.round() as i32,
-                rect.y.round() as i32,
-                rect.width.round().max(1.0) as u32,
-                rect.height.round().max(1.0) as u32,
-            )
-        };
+        let (x, y, width, height) = crate::xrender_aa::raster_rect(rect);
+        if width > 0 && height > 0 {
+            unsafe { XFillRectangle(display, self.drawable, gc, x, y, width, height) };
+        }
         Ok(())
     }
 
