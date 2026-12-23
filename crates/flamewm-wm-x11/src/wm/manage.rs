@@ -11,7 +11,7 @@ fn dock_blocked_by_fullscreen(dock: Rect, output: Rect, raised: Option<Rect>) ->
         && raised.is_none_or(|window| rect_overlap_area(window, output) == 0)
 }
 
-/// QueryTree lists root children from bottom to top. Missing frames cannot establish a raise.
+/// `QueryTree` lists root children from bottom to top. Missing frames cannot establish a raise.
 fn frame_is_above(stack: &[Window], frame: Window, other: Window) -> bool {
     match (
         stack.iter().position(|&window| window == frame),
@@ -254,24 +254,58 @@ impl<C: Connection> Wm<'_, C> {
         ))
     }
 
-    /// Finds a fullscreen frame that must stay above this dock. Struts alone cannot identify
-    /// panels because a panel on an interior monitor edge has no root-edge strut.
-    pub(super) fn dock_fullscreen_blocker(
+    /// Root children from bottom to top. A caller shares one cache across its docks, so the
+    /// tree is queried at most once per restack.
+    fn root_stack<'a>(
         &self,
-        dock: Window,
+        cache: &'a std::cell::OnceCell<Option<Vec<Window>>>,
+    ) -> Option<&'a [Window]> {
+        cache
+            .get_or_init(|| {
+                self.conn
+                    .query_tree(self.screen().root)
+                    .ok()?
+                    .reply()
+                    .ok()
+                    .map(|tree| tree.children)
+            })
+            .as_deref()
+    }
+
+    /// Finds, for each dock, the fullscreen frame that must stay above it. Struts alone cannot
+    /// identify panels because a panel on an interior monitor edge has no root-edge strut. The
+    /// geometry requests are sent together, so a restack waits once instead of once per dock.
+    pub(super) fn dock_blockers(
+        &self,
+        docks: &[Window],
         raised: Option<Window>,
-    ) -> Option<Window> {
+    ) -> Vec<(Window, Option<Window>)> {
         if !self.has_visible_fullscreen() {
-            return None;
+            return docks.iter().map(|&dock| (dock, None)).collect();
         }
-        let geometry = self.conn.get_geometry(dock).ok()?.reply().ok()?;
-        let dock_rect = Rect::new(
-            i32::from(geometry.x),
-            i32::from(geometry.y),
-            u32::from(geometry.width),
-            u32::from(geometry.height),
-        );
-        self.dock_fullscreen_blocker_at(dock_rect, raised)
+        let requests: Vec<_> = docks
+            .iter()
+            .map(|&dock| self.conn.get_geometry(dock).ok())
+            .collect();
+        let stack = std::cell::OnceCell::new();
+        docks
+            .iter()
+            .zip(requests)
+            .map(|(&dock, request)| {
+                let blocker = request
+                    .and_then(|request| request.reply().ok())
+                    .and_then(|geometry| {
+                        let rect = Rect::new(
+                            i32::from(geometry.x),
+                            i32::from(geometry.y),
+                            u32::from(geometry.width),
+                            u32::from(geometry.height),
+                        );
+                        self.dock_fullscreen_blocker_at(rect, raised, &stack)
+                    });
+                (dock, blocker)
+            })
+            .collect()
     }
 
     pub(super) fn has_visible_fullscreen(&self) -> bool {
@@ -284,6 +318,7 @@ impl<C: Connection> Wm<'_, C> {
         &self,
         dock_rect: Rect,
         raised: Option<Window>,
+        stack: &std::cell::OnceCell<Option<Vec<Window>>>,
     ) -> Option<Window> {
         let output_for = |rect| {
             self.output_for_rect(rect)
@@ -295,7 +330,6 @@ impl<C: Connection> Wm<'_, C> {
             .map(|state| (state.frame, state.outer));
         // A focus or fullscreen state change does not always raise the requesting client.
         // Check the actual root order only when a normal window could uncover this output.
-        let stack = std::cell::OnceCell::new();
         let mut blockers = self
             .clients
             .values()
@@ -306,18 +340,8 @@ impl<C: Connection> Wm<'_, C> {
                     if rect_overlap_area(rect, output) == 0 {
                         return None;
                     }
-                    let stack = stack.get_or_init(|| {
-                        self.conn
-                            .query_tree(self.screen().root)
-                            .ok()?
-                            .reply()
-                            .ok()
-                            .map(|tree| tree.children)
-                    });
-                    stack
-                        .as_ref()
-                        .is_some_and(|stack| frame_is_above(stack, frame, state.frame))
-                        .then_some(rect)
+                    let order = self.root_stack(stack)?;
+                    frame_is_above(order, frame, state.frame).then_some(rect)
                 });
                 dock_blocked_by_fullscreen(dock_rect, output, raised_rect).then_some(state.frame)
             });
@@ -327,15 +351,7 @@ impl<C: Connection> Wm<'_, C> {
         };
         // Place the dock below every fullscreen on this output, so removing one
         // fullscreen frame cannot expose the dock above another.
-        let order = stack.get_or_init(|| {
-            self.conn
-                .query_tree(self.screen().root)
-                .ok()?
-                .reply()
-                .ok()
-                .map(|tree| tree.children)
-        });
-        let Some(order) = order else {
+        let Some(order) = self.root_stack(stack) else {
             return Some(first);
         };
         std::iter::once(first)
@@ -376,18 +392,13 @@ impl<C: Connection> Wm<'_, C> {
             self.conn
                 .configure_window(*popup, &dock_above_frame_aux(frame))?;
         }
-        for dock in self.dock_struts.keys() {
-            if let Some(blocker) = self.dock_fullscreen_blocker(*dock, raised) {
-                self.conn.configure_window(
-                    *dock,
-                    &ConfigureWindowAux::new()
-                        .sibling(blocker)
-                        .stack_mode(StackMode::BELOW),
-                )?;
-                continue;
-            }
-            self.conn
-                .configure_window(*dock, &dock_above_frame_aux(frame))?;
+        let docks: Vec<Window> = self.dock_struts.keys().copied().collect();
+        for (dock, blocker) in self.dock_blockers(&docks, raised) {
+            let aux = match blocker {
+                Some(blocker) => dock_below_frame_aux(blocker),
+                None => dock_above_frame_aux(frame),
+            };
+            self.conn.configure_window(dock, &aux)?;
         }
         self.raise_reveal_strips_for(raised)
     }
@@ -402,20 +413,13 @@ impl<C: Connection> Wm<'_, C> {
             .dock_struts
             .iter()
             .map(|(dock, strut)| (*dock, strut.iter().any(|&value| value != 0)));
-        for strip in reveal_strip_windows(docks) {
-            if let Some(blocker) = self.dock_fullscreen_blocker(strip, raised) {
-                self.conn.configure_window(
-                    strip,
-                    &ConfigureWindowAux::new()
-                        .sibling(blocker)
-                        .stack_mode(StackMode::BELOW),
-                )?;
-                continue;
-            }
-            self.conn.configure_window(
-                strip,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-            )?;
+        let strips = reveal_strip_windows(docks);
+        for (strip, blocker) in self.dock_blockers(&strips, raised) {
+            let aux = match blocker {
+                Some(blocker) => dock_below_frame_aux(blocker),
+                None => ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            };
+            self.conn.configure_window(strip, &aux)?;
         }
         Ok(())
     }
@@ -487,10 +491,12 @@ impl<C: Connection> Wm<'_, C> {
                 .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
         )?;
         self.conn.map_window(window)?;
-        let aux = match self.dock_fullscreen_blocker(window, self.active) {
-            Some(frame) => ConfigureWindowAux::new()
-                .sibling(frame)
-                .stack_mode(StackMode::BELOW),
+        let blocker = self
+            .dock_blockers(&[window], self.active)
+            .first()
+            .and_then(|&(_, blocker)| blocker);
+        let aux = match blocker {
+            Some(frame) => dock_below_frame_aux(frame),
             None => ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         };
         self.conn.configure_window(window, &aux)?;

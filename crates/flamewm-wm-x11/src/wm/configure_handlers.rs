@@ -194,21 +194,30 @@ impl<C: Connection> Wm<'_, C> {
                 desktop_stack_policy(ConfigureWindowAux::from_configure_request(&event), kind);
             if kind == WindowKind::Dock && self.has_visible_fullscreen() {
                 // A panel can move to a fullscreen output without requesting a restack.
-                // Decide using its requested geometry, before applying the configure.
-                let geometry = self.conn.get_geometry(event.window)?.reply()?;
-                let next = Rect::new(
-                    aux.x.unwrap_or(i32::from(geometry.x)),
-                    aux.y.unwrap_or(i32::from(geometry.y)),
-                    aux.width.unwrap_or(u32::from(geometry.width)),
-                    aux.height.unwrap_or(u32::from(geometry.height)),
-                );
-                if let Some(frame) = self.dock_fullscreen_blocker_at(next, self.active) {
-                    aux.sibling = Some(frame);
-                    aux.stack_mode = Some(StackMode::BELOW);
-                } else if aux.stack_mode.is_none() {
-                    // A panel moved away from fullscreen may still sit below its frame.
-                    aux.sibling = None;
-                    aux.stack_mode = Some(StackMode::ABOVE);
+                // Decide using its requested geometry, before applying the configure. A dock
+                // destroyed meanwhile keeps its requested configure unchanged.
+                let geometry = self
+                    .conn
+                    .get_geometry(event.window)
+                    .ok()
+                    .and_then(|request| request.reply().ok());
+                if let Some(geometry) = geometry {
+                    let next = Rect::new(
+                        aux.x.unwrap_or(i32::from(geometry.x)),
+                        aux.y.unwrap_or(i32::from(geometry.y)),
+                        aux.width.unwrap_or(u32::from(geometry.width)),
+                        aux.height.unwrap_or(u32::from(geometry.height)),
+                    );
+                    let stack = std::cell::OnceCell::new();
+                    if let Some(frame) = self.dock_fullscreen_blocker_at(next, self.active, &stack)
+                    {
+                        aux.sibling = Some(frame);
+                        aux.stack_mode = Some(StackMode::BELOW);
+                    } else if aux.stack_mode.is_none() {
+                        // A panel moved away from fullscreen may still sit below its frame.
+                        aux.sibling = None;
+                        aux.stack_mode = Some(StackMode::ABOVE);
+                    }
                 }
             }
             self.conn.configure_window(event.window, &aux)?;

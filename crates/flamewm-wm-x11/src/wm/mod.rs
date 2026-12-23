@@ -822,6 +822,13 @@ fn dock_above_frame_aux(frame: Window) -> ConfigureWindowAux {
         .stack_mode(StackMode::ABOVE)
 }
 
+/// Stacking for a dock that a fullscreen frame must cover: directly below `frame`.
+fn dock_below_frame_aux(frame: Window) -> ConfigureWindowAux {
+    ConfigureWindowAux::new()
+        .sibling(frame)
+        .stack_mode(StackMode::BELOW)
+}
+
 /// Zero-strut docks include reveal strips and panels on interior monitor edges.
 fn reveal_strip_windows(docks: impl IntoIterator<Item = (Window, bool)>) -> Vec<Window> {
     docks
