@@ -1,4 +1,4 @@
-## 0.2.60 — issues #425–#441
+## 0.2.60 — issues #425–#443
 
 - Print opens a fullscreen region selector on X11 and Wayland; Shift+Print captures the full screen (#425).
 - Titlebar minimize, maximize and close act on release over the pressed control (#426).
@@ -9,6 +9,8 @@
 - X11: geometry-only configure requests no longer raise docks over fullscreen windows (#437).
 - Wayland: output settings follow the connector across hotplug (#438).
 - Taskbar entries share an inset, translucent rounded hover highlight (#441).
+- Titlebars show the grabbing cursor only while dragging (#442); button hover no longer changes the window outline (#443).
+- The keyring guard now also covers Chrome, Chromium, Edge, Vivaldi and Opera (#427).
 
 ## 0.2.59 — issue and pull request sweep
 
