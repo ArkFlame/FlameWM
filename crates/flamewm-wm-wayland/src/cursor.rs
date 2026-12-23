@@ -328,7 +328,7 @@ impl Cursors {
             return false;
         }
         self.themes = load_themes(name);
-        self.theme_name = name.to_owned();
+        name.clone_into(&mut self.theme_name);
         self.generation = self.generation.wrapping_add(1);
         self.named.clear();
         self.prewarm();
