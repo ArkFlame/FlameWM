@@ -291,7 +291,7 @@ pub fn project_network_full(
         )?;
         document.visible("network-disconnect", popover.can_disconnect)?;
         let connected_profile = connected.as_ref().map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty());
-        project_wifi_forget(document, "network-connected-forget", connected_profile, forget_confirmation, network.generation)?;
+        project_wifi_forget(document, "network-connected-forget", connected_profile, forget_confirmation, network.generation, true)?;
 
 
         let pending_secret_path = network
@@ -332,7 +332,7 @@ pub fn project_network_full(
                 }
             }
             let forget_id = format!("{slot_id}-forget");
-            project_wifi_forget(document, &forget_id, row.map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty()), forget_confirmation, network.generation)?;
+            project_wifi_forget(document, &forget_id, row.map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty()), forget_confirmation, network.generation, false)?;
             document.visible(&slot_id, row.is_some())?;
             document.text_ref(&name_id, row.map_or("", |row| row.label.as_str()))?;
             document.text_ref(&status_id, &status)?;
@@ -383,13 +383,20 @@ fn project_wifi_forget(
     profile: Option<&str>,
     confirmation: Option<&(String, u64)>,
     generation: u64,
+    connected: bool,
 ) -> Result<(), String> {
     document.visible(id, profile.is_some())?;
     let confirming = profile.is_some_and(|path| {
         confirmation.is_some_and(|(selected, revision)| selected == path && *revision == generation)
     });
     document.text_ref(id, if confirming { "Confirm" } else { "Forget" })?;
-    document.attribute(id, "title", if confirming { "Confirm forgetting this network" } else { "Forget saved network" })
+    let title = match (connected, confirming) {
+        (true, true) => "Confirm forgetting and disconnecting this network",
+        (true, false) => "Forget and disconnect this network",
+        (false, true) => "Confirm forgetting this network",
+        (false, false) => "Forget saved network",
+    };
+    document.attribute(id, "title", title)
 }
 
 /// Names for the Bluetooth row status: alias when present, address otherwise.
