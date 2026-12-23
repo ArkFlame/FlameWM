@@ -1,6 +1,6 @@
 //! `Service` lifecycle: bus connection, one bus turn per loop wake, and the post-dispatch hooks.
 
-use super::settings::{output_scale_to_apply, shell_scales_at};
+use super::settings::{output_scale_to_apply, scale_or_default, valid_shell_scales_at};
 use super::*;
 use flamewm_api::clipboard::ClipboardRequest;
 use flamewm_api::resource_status::StatusPublisher;
@@ -294,7 +294,9 @@ impl Service {
             .ok();
         let last = self.scale_stamp.get();
         // Parsed once per change: the secondaries and the primary are saved in the same file.
-        let scales = (stamp != last).then(|| shell_scales_at(&path));
+        let scales = (stamp != last)
+            .then(|| valid_shell_scales_at(&path))
+            .flatten();
         if let Some(scales) = &scales {
             Self::apply_secondary_scales(state, scales);
         }
@@ -305,7 +307,7 @@ impl Service {
             } else {
                 super::OUTPUT_NAME.to_owned()
             };
-            scales.as_ref()?.get(&key).copied()
+            scales.as_ref().map(|scales| scale_or_default(scales, &key))
         }) else {
             self.scale_stamp.set(stamp);
             return;
@@ -342,12 +344,8 @@ impl Service {
             if handle.name() == state.primary_name {
                 continue;
             }
-            let Some(saved) =
-                scales.get(&crate::output_layout::connector_output_key(&handle.name()))
-            else {
-                continue;
-            };
-            let percent = (*saved).clamp(100, 200);
+            let key = crate::output_layout::connector_output_key(&handle.name());
+            let percent = scale_or_default(scales, &key).clamp(100, 200);
             let applied = (handle.current_scale().fractional_scale() * 100.0).round() as u16;
             if percent != applied {
                 handle.change_current_state(
