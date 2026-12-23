@@ -255,18 +255,27 @@ pub(crate) fn fullscreen_cover_on(state: &State, output: &Output) -> Option<Wind
     // `visible_top_first_iter` (not minimised, current workspace). Reading the window it already
     // holds avoids the per-id `get` scan, which made this O(windows^2) on every pointer motion.
     let current = state.model.current_workspace();
-    state
-        .model
-        .managed()
-        .iter()
-        .rev()
-        .find(|window| {
-            !window.minimized
-                && window.workspace == current
-                && window.mode == Mode::Fullscreen
-                && rect_covers_output(window.rect, output_rect)
-        })
-        .map(|window| window.id)
+    fullscreen_cover_in_stack(
+        state
+            .model
+            .managed()
+            .iter()
+            .rev()
+            .filter(|window| !window.minimized && window.workspace == current)
+            .map(|window| (window.id, window.mode, window.rect)),
+        output_rect,
+    )
+}
+
+/// The first managed window touching this output decides whether its panels yield.
+fn fullscreen_cover_in_stack(
+    windows: impl IntoIterator<Item = (WindowId, Mode, Rect)>,
+    output: Rect,
+) -> Option<WindowId> {
+    let (id, mode, rect) = windows
+        .into_iter()
+        .find(|(_, _, rect)| rect.overlap_area(output) > 0)?;
+    (mode == Mode::Fullscreen && rect_covers_output(rect, output)).then_some(id)
 }
 
 /// The fullscreen window whose cover the scene walk reaches on `output`. `walk_scene_on` emits the cover
@@ -418,7 +427,10 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
             });
         }
         emit!(SceneItem::Managed(id));
-        if hides_everything_below(covering, id) {
+        if hides_everything_below(covering, id)
+            || (managed.mode == Mode::Fullscreen
+                && rect_covers_output(managed.rect, state.output_rect_of_handle(output)))
+        {
             // The walk is front to back: the rest of this output's stack is hidden beneath an opaque
             // fullscreen cover, so it is neither built, painted nor hit-tested (FULLSCREEN-HIDDEN).
             return;
@@ -864,7 +876,8 @@ mod tests {
 
 #[cfg(test)]
 mod cover_tests {
-    use super::{hides_everything_below, rect_covers_output};
+    use super::{fullscreen_cover_in_stack, hides_everything_below, rect_covers_output};
+    use crate::model::Mode;
     use crate::model::Rect;
 
     #[test]
@@ -886,5 +899,25 @@ mod cover_tests {
             Rect::new(0, 0, 0, 0),
             Rect::new(0, 0, 0, 0)
         ));
+    }
+
+    #[test]
+    fn panels_return_when_a_normal_window_is_raised_on_the_same_output() {
+        let output = Rect::new(0, 0, 1280, 800);
+        let fullscreen = (1, Mode::Fullscreen, output);
+        let normal = (2, Mode::Normal, Rect::new(50, 50, 400, 300));
+        let other_output = (3, Mode::Normal, Rect::new(1280, 0, 400, 300));
+        assert_eq!(
+            fullscreen_cover_in_stack([fullscreen, normal], output),
+            Some(1)
+        );
+        assert_eq!(
+            fullscreen_cover_in_stack([normal, fullscreen], output),
+            None
+        );
+        assert_eq!(
+            fullscreen_cover_in_stack([other_output, fullscreen], output),
+            Some(1)
+        );
     }
 }

@@ -178,7 +178,7 @@ mod fullscreen_rehome_tests {
     }
 
     #[test]
-    fn fullscreen_rehomes_to_the_work_area_so_a_bottom_taskbar_stays_visible() {
+    fn fullscreen_rehomes_to_the_output_including_the_taskbar_area() {
         // 1280x800 output, 44 px bottom taskbar: the work area is 1280x756.
         let outputs = [output(
             0,
@@ -186,7 +186,7 @@ mod fullscreen_rehome_tests {
             flamewm_api::Rect::new(0, 0, 1280, 756),
         )];
         let global = rect(0, 0, 1280, 756);
-        // A fullscreen frame that still covers the whole output is pulled back above the taskbar.
+        // A fullscreen frame remains over the taskbar after work-area reconciliation.
         assert_eq!(
             rehome_outer(
                 PlacementMode::Fullscreen,
@@ -195,13 +195,13 @@ mod fullscreen_rehome_tests {
                 global,
                 0
             ),
-            rect(0, 0, 1280, 756)
+            rect(0, 0, 1280, 800)
         );
     }
 
     #[test]
-    fn fullscreen_on_a_second_output_uses_that_outputs_own_work_area() {
-        // Output 0 has a bottom taskbar, output 1 a top one: each keeps its own strip reserved.
+    fn fullscreen_on_a_second_output_uses_that_outputs_full_geometry() {
+        // Each output has its own reserved panel strip, which fullscreen covers.
         let outputs = [
             output(
                 0,
@@ -223,7 +223,7 @@ mod fullscreen_rehome_tests {
                 global,
                 0
             ),
-            rect(1280, 36, 1920, 1044)
+            rect(1280, 0, 1920, 1080)
         );
     }
 

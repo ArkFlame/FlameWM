@@ -190,10 +190,16 @@ impl<C: Connection> Wm<'_, C> {
                     classify(&self.atoms, &types, false)
                 }
             };
-            self.conn.configure_window(
-                event.window,
-                &desktop_stack_policy(ConfigureWindowAux::from_configure_request(&event), kind),
-            )?;
+            let mut aux =
+                desktop_stack_policy(ConfigureWindowAux::from_configure_request(&event), kind);
+            if kind == WindowKind::Dock
+                && event.value_mask.contains(ConfigWindow::STACK_MODE)
+                && let Some(frame) = self.dock_fullscreen_blocker(event.window, self.active)
+            {
+                aux.sibling = Some(frame);
+                aux.stack_mode = Some(StackMode::BELOW);
+            }
+            self.conn.configure_window(event.window, &aux)?;
             // An unframed dock (the taskbar) may restack itself over a reveal strip, but only a
             // stack-mode request can change z-order: a geometry-only configure leaves the strips
             // on top, so re-raising them would be duplicate per-event X work.
