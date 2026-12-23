@@ -27,6 +27,7 @@ pub fn project(
         SurfaceKind::Media => "media-popup",
         SurfaceKind::Usage => "usage-popup",
         SurfaceKind::NotificationCenter => "notification-center",
+        SurfaceKind::NotificationToast => "notification-card",
         SurfaceKind::Osd => "osd",
         SurfaceKind::Dock => "dock-bar",
     };
@@ -168,7 +169,7 @@ pub fn project(
             // same glass as Start; `.tray-popup` itself is transparent.
             apply_surface_glass(document, snapshot, root)?;
         }
-        SurfaceKind::NotificationCenter => {
+        SurfaceKind::NotificationCenter | SurfaceKind::NotificationToast => {
             // Same glass as the network popover: `.tray-popup` is transparent, so the root
             // carries the surface fill, its blur and the popup corner radius.
             apply_surface_glass(document, snapshot, root)?;

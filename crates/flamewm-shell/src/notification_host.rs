@@ -1,6 +1,10 @@
 use super::*;
 use std::borrow::Cow;
 
+#[path = "notification_placement.rs"]
+mod placement;
+use placement::NotificationPlacement;
+
 pub(super) const NOTIFICATION_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification.rwr"));
 const NOTIFICATION_WIDTH: u32 = 360;
@@ -9,8 +13,6 @@ const NOTIFICATION_CENTER_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification-center.rwr"));
 const NOTIFICATION_CENTER_WIDTH: u32 = 380;
 const NOTIFICATION_CENTER_HEIGHT: u32 = 520;
-/// Gap between the center and the bottom panel it opens above (`.taskbar` is 44px tall).
-const NOTIFICATION_CENTER_CLEARANCE: i32 = 44 + 16;
 /// Once the startup burst (icon loads, backdrop decode, first paints) has settled, its freed
 /// heap is handed back; later churn is trimmed on the minute clock tick.
 pub(super) const STARTUP_HEAP_TRIM_DELAY: Duration = Duration::from_secs(10);
@@ -39,7 +41,7 @@ pub(super) struct NotificationHost {
     surface: SurfaceHandle,
     visible: Option<flamewm_integrations_linux::notifications::NotificationView>,
     center: Option<SurfaceHandle>,
-    center_position: (i32, i32),
+    placement: NotificationPlacement,
     center_open: bool,
     center_view: notification_center::CenterView,
     /// Latest popup backdrop percents for the centre, reapplied before each show.
@@ -246,53 +248,34 @@ impl NotificationHost {
             record_notifications_unavailable(cause);
             return Ok(None);
         }
-        let Some(output) = snapshot
-            .displays
-            .outputs
-            .iter()
-            .find(|output| output.connected)
-        else {
+        let Some(placement) = placement::for_snapshot(snapshot) else {
             let _ = provider.stop();
             return Ok(None);
         };
-        let x = output
-            .geometry
-            .x
-            .saturating_add(output.geometry.width)
-            .saturating_sub(i32::try_from(NOTIFICATION_WIDTH).unwrap_or(i32::MAX))
-            .saturating_sub(16);
-        let y = output.geometry.y.saturating_add(16);
+        let toast = placement.toast;
         let document = decode_document(NOTIFICATION_ARTIFACT)
             .map_err(|error| format!("decode notification UI: {error:?}"))?;
         let surface = runtime
             .create_surface(
                 UiTemplate::new(document),
                 SurfaceConfig {
-                    width: NOTIFICATION_WIDTH,
-                    height: NOTIFICATION_HEIGHT,
+                    width: toast.width as u32,
+                    height: toast.height as u32,
                     title: "FlameWM notification".to_owned(),
                     role: SurfaceRole::Overlay,
                     input: SurfaceInputMode::Interactive,
                     initially_visible: false,
-                    x,
-                    y,
+                    x: toast.x,
+                    y: toast.y,
                 },
             )
             .map_err(|error| format!("create notification surface: {error:?}"))?;
-        let center_width = i32::try_from(NOTIFICATION_CENTER_WIDTH).unwrap_or(i32::MAX);
-        let center_height = i32::try_from(NOTIFICATION_CENTER_HEIGHT).unwrap_or(i32::MAX);
-        let center_x = output
-            .geometry
-            .x
-            .saturating_add(output.geometry.width)
-            .saturating_sub(center_width)
-            .saturating_sub(16);
-        let center_y = output
-            .geometry
-            .y
-            .saturating_add(output.geometry.height)
-            .saturating_sub(center_height)
-            .saturating_sub(NOTIFICATION_CENTER_CLEARANCE);
+        runtime
+            .apply_output_scale(
+                surface,
+                flamewm_shell::runtime::panel_ui_scale(placement.scale_percent),
+            )
+            .map_err(|error| format!("scale notification surface: {error:?}"))?;
         // Spawn the named-icon loader here so its wake fd can be registered with the reactor
         // alongside the other fd sources. It stays idle until a toast asks for an icon.
         let icons = IconLoader::spawn(icon_root.clone(), String::new());
@@ -301,7 +284,11 @@ impl NotificationHost {
         // The toast root is projected with the same defaults, so it is never an opaque CSS card
         // before the first settings snapshot arrives.
         if let Err(error) = runtime.with_document(surface, |document| {
-            settings_projection::apply_surface_glass(document, &defaults, "notification-card")
+            settings_projection::project(
+                document,
+                &defaults,
+                settings_projection::SurfaceKind::NotificationToast,
+            )
         }) {
             eprintln!(
                 "flamewm-shell: notification toast default projection failed (nonfatal): {error:?}"
@@ -315,7 +302,7 @@ impl NotificationHost {
             surface,
             visible: None,
             center: None,
-            center_position: (center_x, center_y),
+            placement,
             center_open: false,
             center_view: notification_center::CenterView::default(),
             backdrop: Some(backdrop),
@@ -461,7 +448,11 @@ impl NotificationHost {
             }
         }
         if let Err(error) = runtime.with_document(self.surface, |document| {
-            settings_projection::apply_surface_glass(document, settings, "notification-card")
+            settings_projection::project(
+                document,
+                settings,
+                settings_projection::SurfaceKind::NotificationToast,
+            )
         }) {
             self.settings_projected = None;
             eprintln!(
@@ -475,11 +466,56 @@ impl NotificationHost {
             eprintln!("flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}");
         }
         self.apply_backdrop(runtime);
+        if self.visible.is_some() {
+            if let Err(error) = runtime.redraw(self.surface) {
+                eprintln!("flamewm-shell: notification toast redraw failed (nonfatal): {error:?}");
+            }
+        }
         if self.center_open {
             if let Some(center) = self.center {
                 let _ = runtime.redraw(center);
             }
         }
+    }
+
+    /// Reconcile retained notification windows with the live panel and output geometry.
+    /// A failed native update is retried on the next shell turn.
+    pub(super) fn sync_placement(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        snapshot: &ShellSnapshot,
+    ) {
+        let Some(placement) = placement::for_snapshot(snapshot) else {
+            return;
+        };
+        if placement == self.placement {
+            return;
+        }
+        let scale = flamewm_shell::runtime::panel_ui_scale(placement.scale_percent);
+        let update = |runtime: &mut SurfaceRuntime, surface, rect: flamewm_api::Rect| {
+            runtime.apply_output_scale(surface, scale)?;
+            runtime.move_resize(
+                surface,
+                rect.x,
+                rect.y,
+                rect.width as u32,
+                rect.height as u32,
+            )?;
+            runtime.mark_full(surface)
+        };
+        if let Err(error) = update(runtime, self.surface, placement.toast) {
+            eprintln!("flamewm-shell: notification toast placement failed (nonfatal): {error:?}");
+            return;
+        }
+        if let Some(center) = self.center {
+            if let Err(error) = update(runtime, center, placement.center) {
+                eprintln!(
+                    "flamewm-shell: notification center placement failed (nonfatal): {error:?}"
+                );
+                return;
+            }
+        }
+        self.placement = placement;
     }
 
     pub(super) fn handle_event(
@@ -644,22 +680,28 @@ impl NotificationHost {
     fn create_center(&self, runtime: &mut SurfaceRuntime) -> Result<SurfaceHandle, String> {
         let document = decode_document(NOTIFICATION_CENTER_ARTIFACT)
             .map_err(|error| format!("decode notification center UI: {error:?}"))?;
-        let (x, y) = self.center_position;
+        let rect = self.placement.center;
         let center = runtime
             .create_surface(
                 UiTemplate::new(document),
                 SurfaceConfig {
-                    width: NOTIFICATION_CENTER_WIDTH,
-                    height: NOTIFICATION_CENTER_HEIGHT,
+                    width: rect.width as u32,
+                    height: rect.height as u32,
                     title: "FlameWM notification center".to_owned(),
                     role: SurfaceRole::Overlay,
                     input: SurfaceInputMode::Interactive,
                     initially_visible: false,
-                    x,
-                    y,
+                    x: rect.x,
+                    y: rect.y,
                 },
             )
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
+        runtime
+            .apply_output_scale(
+                center,
+                flamewm_shell::runtime::panel_ui_scale(self.placement.scale_percent),
+            )
+            .map_err(|error| format!("scale notification center: {error:?}"))?;
         let defaults;
         let settings = if let Some(settings) = &self.settings_projected {
             settings

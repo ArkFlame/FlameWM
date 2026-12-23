@@ -536,6 +536,7 @@ fn every_surface_kind_gets_the_one_glass_fill_and_blur() {
         (SurfaceKind::Media, "media-popup"),
         (SurfaceKind::Usage, "usage-popup"),
         (SurfaceKind::NotificationCenter, "notification-center"),
+        (SurfaceKind::NotificationToast, "notification-card"),
         (SurfaceKind::Osd, "osd"),
         (SurfaceKind::Dock, "dock-bar"),
     ] {
@@ -557,6 +558,39 @@ fn every_surface_kind_gets_the_one_glass_fill_and_blur() {
             _ => assert_eq!(doc.backdrops.get(root), Some(&Some(30)), "{root} blur"),
         }
     }
+}
+
+#[test]
+fn notification_toast_and_center_share_the_live_surface_and_palette() {
+    let _accent = lock_task_accent();
+    let mut snapshot = configured_glass_snapshot();
+    snapshot.values.insert(
+        "appearance".to_owned(),
+        SettingValue::Text("light".to_owned()),
+    );
+    snapshot.values.insert(
+        "surfaceColor".to_owned(),
+        SettingValue::Text("#913458".to_owned()),
+    );
+    let mut toast = RecordingDoc::default();
+    let mut center = RecordingDoc::default();
+    project(&mut toast, &snapshot, SurfaceKind::NotificationToast).expect("toast");
+    project(&mut center, &snapshot, SurfaceKind::NotificationCenter).expect("center");
+    assert_eq!(
+        toast.backgrounds["notification-card"],
+        surface_background(&snapshot)
+    );
+    assert_eq!(
+        center.backgrounds["notification-center"],
+        surface_background(&snapshot)
+    );
+    assert_eq!(toast.variables["--text"], center.variables["--text"]);
+    assert_eq!(toast.variables["--muted"], center.variables["--muted"]);
+    assert_eq!(
+        toast.radii["notification-card"],
+        center.radii["notification-center"]
+    );
+    assert_eq!(toast.backdrops["notification-card"], Some(30));
 }
 
 // OBSERVABLE: every popup root goes through the same helper, so none is a glass-less or opaque

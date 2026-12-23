@@ -42,6 +42,8 @@ pub enum SurfaceKind {
     /// The notification centre popover opened from the tray bell: the same frosted
     /// `.tray-popup` surface as the network/media popovers.
     NotificationCenter,
+    /// The notification toast uses the same surface material and appearance tokens.
+    NotificationToast,
     Osd,
     /// The auto-hide Dock pill: takes the taskbar material and outline, never its own colours.
     Dock,

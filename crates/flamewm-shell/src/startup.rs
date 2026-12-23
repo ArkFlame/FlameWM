@@ -1053,6 +1053,7 @@ pub(super) fn execute() -> Result<(), String> {
                         // The notification surfaces are not part of ShellSurfaces, so the
                         // centre picks up the shell's live settings here, once per revision.
                         let state = tick_state.borrow();
+                        host.sync_placement(runtime, state.shell.snapshot());
                         host.sync_settings(runtime, state.settings_cache.as_ref());
                         host.set_game_mode(runtime, state.game_mode.active());
                         host.set_session_locked(runtime, state.shell.session_locked());
@@ -1891,5 +1892,18 @@ mod tests {
                 .text(id, "test".to_owned())
                 .unwrap_or_else(|error| panic!("{id}: {error}"));
         }
+    }
+
+    #[test]
+    fn notification_template_accepts_the_complete_theme_projection() {
+        let document = decode_document(NOTIFICATION_ARTIFACT).expect("notification template");
+        let mut runtime = UiTemplate::new(document).into_runtime_document();
+        let mut document = flamewm_ui_x11::UiDocumentView::from_runtime(&mut runtime, None);
+        settings_projection::project(
+            &mut document,
+            &SettingsSnapshot::new(1),
+            settings_projection::SurfaceKind::NotificationToast,
+        )
+        .expect("notification theme projection");
     }
 }
