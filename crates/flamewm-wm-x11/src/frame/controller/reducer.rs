@@ -71,7 +71,7 @@ pub fn reduce_owned(
                     });
                     let effects = vec![FrameEffect::Grab {
                         window: state.grab,
-                        cursor: CursorKind::Move,
+                        cursor: CursorKind::Default,
                     }];
                     (state, effects)
                 }

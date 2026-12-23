@@ -1397,6 +1397,7 @@ impl XdgShellHandler for State {
             |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
         ) {
             self.grab = None;
+            self.refresh_cursor_status();
             self.snap_preview.hide();
         }
         self.clear_keyboard_grab_for(id);

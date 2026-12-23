@@ -580,7 +580,17 @@ impl State {
                     let (dx, dy) = grab_delta(pointer, (location.x, location.y));
                     let activated = move_activated(dx, dy);
                     if activated && let Some(live) = self.grab.as_mut() {
+                        let first = matches!(
+                            *live,
+                            Grab::Move {
+                                activated: false,
+                                ..
+                            }
+                        );
                         live.mark_activated();
+                        if first {
+                            self.refresh_cursor_status();
+                        }
                     }
                     // A client-side window draws its own bar: no band in its drag geometry. One
                     // lookup also keeps the pre-move rect for the live-rect guard below; each
@@ -723,6 +733,7 @@ impl State {
                     location.y,
                 ))
             }),
+            Some(Hit::Titlebar(_) | Hit::Button(_, _)) => Some(CursorIcon::Default),
             _ => None,
         };
         if self.decor_cursor != decor_cursor {

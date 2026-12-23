@@ -375,6 +375,7 @@ impl State {
             matches!(grab, Grab::Move { id, .. } | Grab::Resize { id, .. } if self.model.is_hidden(id))
         }) {
             self.grab = None;
+            self.refresh_cursor_status();
             self.snap_preview.hide();
         }
         let next = self.model.visible_top_first_iter().next();

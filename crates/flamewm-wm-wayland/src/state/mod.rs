@@ -1281,6 +1281,7 @@ impl State {
             _ => return false,
         };
         self.grab = None;
+        self.refresh_cursor_status();
         self.snap_preview.hide();
         self.last_title_click = None;
         if moved {

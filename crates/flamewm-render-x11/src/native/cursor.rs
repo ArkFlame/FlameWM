@@ -156,11 +156,12 @@ impl CursorLoader for XlibCursorLoader {
     }
 }
 
-const ALL_CURSOR_KINDS: [CursorKind; 8] = [
+const ALL_CURSOR_KINDS: [CursorKind; 9] = [
     CursorKind::Default,
     CursorKind::Pointer,
     CursorKind::Text,
     CursorKind::Move,
+    CursorKind::Grabbing,
     CursorKind::ResizeHorizontal,
     CursorKind::ResizeVertical,
     CursorKind::ResizeNorthWestSouthEast,
@@ -431,6 +432,7 @@ fn core_shape(kind: CursorKind) -> u32 {
         CursorKind::Pointer => crate::xlib::XC_HAND2,
         CursorKind::Text => crate::xlib::XC_XTERM,
         CursorKind::Move => crate::xlib::XC_FLEUR,
+        CursorKind::Grabbing => crate::xlib::XC_FLEUR,
         CursorKind::ResizeHorizontal => crate::xlib::XC_SB_H_DOUBLE_ARROW,
         CursorKind::ResizeVertical => crate::xlib::XC_SB_V_DOUBLE_ARROW,
         CursorKind::ResizeNorthWestSouthEast => crate::xlib::XC_BOTTOM_RIGHT_CORNER,
@@ -444,6 +446,7 @@ fn cursor_names(kind: CursorKind) -> &'static [&'static str] {
         CursorKind::Pointer => &["pointer", "hand2", "hand"],
         CursorKind::Text => &["text", "xterm", "ibeam"],
         CursorKind::Move => &["move", "fleur", "size_all"],
+        CursorKind::Grabbing => &["grabbing", "closedhand", "closed_hand", "move", "fleur"],
         CursorKind::ResizeHorizontal => &["h_double_arrow", "sb_h_double_arrow", "col-resize"],
         CursorKind::ResizeVertical => &["v_double_arrow", "sb_v_double_arrow", "row-resize"],
         CursorKind::ResizeNorthWestSouthEast => &["nwse-resize", "bottom_right_corner"],

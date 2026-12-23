@@ -241,6 +241,7 @@ impl State {
                 self.last_title_click = None;
             }
             self.grab = None;
+            self.refresh_cursor_status();
         }
         // Super+left moves and Ctrl+Super+right resizes from anywhere on the frame or client, the
         // X11 pointer.rs rules. The press is consumed so the client does not see the drag.

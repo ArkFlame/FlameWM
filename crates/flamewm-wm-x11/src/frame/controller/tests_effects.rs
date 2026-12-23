@@ -446,7 +446,7 @@ fn t03_maximized_press_has_floating_pending_snapshot() {
     assert_eq!(s1.placement, s0.placement);
     assert!(effects.contains(&FrameEffect::Grab {
         window: 71,
-        cursor: flamewm_render_core::CursorKind::Move,
+        cursor: flamewm_render_core::CursorKind::Default,
     }));
     match s1.session {
         InteractionSession::Move(session) => {
