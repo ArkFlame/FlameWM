@@ -42,6 +42,18 @@ impl ShellLoop {
         if Some(event.surface) == self.dock_menu {
             return self.route_dock_menu_event(runtime, &event);
         }
+        if Some(event.surface) == self.dock_preview {
+            return self.route_dock_preview_event(runtime, &event);
+        }
+        if self.dock_preview_entry.is_some()
+            && crate::notification_center::is_escape_key(
+                &event.action.action,
+                event.action.text.as_deref(),
+            )
+        {
+            self.dismiss_dock_preview(runtime);
+            return Ok(());
+        }
         let output = match resolve_interaction_origin(self.surfaces.input_output(event.surface)) {
             InteractionOrigin::Ignore => return Ok(()),
             InteractionOrigin::Output(output) => output,

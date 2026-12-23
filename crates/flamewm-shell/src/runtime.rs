@@ -43,6 +43,8 @@ const DOCK_MENU_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-dock-menu.rwr"));
 const DOCK_LABEL_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-dock-label.rwr"));
+const DOCK_PREVIEW_ARTIFACT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-dock-preview.rwr"));
 const START_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-start.rwr"));
 const START_FLYOUT_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-start-flyout.rwr"));
@@ -832,6 +834,22 @@ pub fn create_dock_menu_surface(
         DOCK_MENU_ARTIFACT,
         popup_config(
             "FlameWM dock menu",
+            SurfaceRole::DropdownMenu,
+            flamewm_api::Rect::new(rect.0, rect.1, rect.2 as i32, rect.3 as i32),
+        ),
+    )
+}
+
+/// Hover window-preview popup for a dock slot. Starts hidden; `rect` is device px.
+pub fn create_dock_preview_surface(
+    runtime: &mut SurfaceRuntime,
+    rect: (i32, i32, u32, u32),
+) -> Result<SurfaceHandle, String> {
+    create_surface(
+        runtime,
+        DOCK_PREVIEW_ARTIFACT,
+        popup_config(
+            "FlameWM dock preview",
             SurfaceRole::DropdownMenu,
             flamewm_api::Rect::new(rect.0, rect.1, rect.2 as i32, rect.3 as i32),
         ),

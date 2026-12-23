@@ -9,7 +9,8 @@ use flamewm_shell::dock::{self, DockSettings};
 use flamewm_shell::icon_loader::IconTarget;
 use flamewm_shell_core::autohide::{AutoHide, PointerSurface};
 use flamewm_shell_core::dock::{
-    drag_off_removes, hover_scaled_rect, move_pinned, slot_at, Edge, HOVER_SCALE, OVERFLOW_SLOT_ID,
+    dock_entry_state, drag_off_removes, hover_scaled_rect, move_pinned, slot_at, windows_for_app,
+    DockEntryState, DockPreviewHover, Edge, HOVER_SCALE, MAX_PREVIEW_CARDS, OVERFLOW_SLOT_ID,
     TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
@@ -27,6 +28,8 @@ pub(crate) struct CatalogEntry {
 
 /// Pointer distance (surface px) before a pressed pinned slot becomes a drag.
 const DRAG_START_PX: f32 = 6.0;
+/// Preview card icon edge in CSS px; matches `.dock-preview-icon`.
+const PREVIEW_ICON_CSS: f32 = 24.0;
 /// Pointer distance off the bar (surface px) that unpins a dragged slot.
 const DRAG_OFF_PX: f32 = 48.0;
 /// Minimum spacing between dock catalog staleness checks. `sync_dock` runs on every reactor
@@ -90,6 +93,8 @@ pub(crate) struct DockStage {
     /// Text and root position the label popup last showed; `None` while hidden. A tick with the
     /// same label writes nothing, so the popup is not re-mapped and repainted every frame.
     label_shown: Option<(String, (i32, i32))>,
+    /// Hover state machine for the window preview popup (delay, grace, pointer on popup).
+    pub(crate) preview_hover: DockPreviewHover,
     /// Set when a pointer hold changed the auto-hide model since the last rebuild. Only then may an
     /// auto-hide dock skip the idle early-out; an unchanged hold leaves the applied state current.
     autohide_dirty: bool,
@@ -467,7 +472,9 @@ impl ShellLoop {
             self.dock_entries.clear();
             self.dock_hidden_pins.clear();
             self.dock_last = None;
+            self.dock_hover = None;
             self.close_dock_menu(runtime);
+            self.dismiss_dock_preview(runtime);
             // A drag or bounce begun before disabling would otherwise survive into a re-enable:
             // a stale `dock_drag` pins the dock open and blocks the idle early-out.
             self.dock_drag = None;
@@ -560,6 +567,7 @@ impl ShellLoop {
             if let Some(label) = self.dock_stage.label {
                 let _ = runtime.hide(label);
             }
+            self.dismiss_dock_preview(runtime);
             self.dock_stage.mapped = Some((false, false));
             self.dock_stage.label_shown = None;
             // A drag with no panel would otherwise pin the dock open until the panel returns.
@@ -586,6 +594,7 @@ impl ShellLoop {
             if let Some(label) = self.dock_stage.label {
                 let _ = runtime.hide(label);
             }
+            self.dismiss_dock_preview(runtime);
             self.dock_stage.mapped = Some((false, false));
             self.dock_stage.label_shown = None;
             self.dock_drag = None;
@@ -670,9 +679,13 @@ impl ShellLoop {
                 status_width,
             );
             let layout = dock::layout_for(&settings, &snapshot.windows, capacity);
-            let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
-            let frame = dock::dock_frame_with_status(
-                &running,
+            let states: Vec<DockEntryState> = layout
+                .entries
+                .iter()
+                .map(|entry| dock_entry_state(&entry.app_id, &snapshot.windows))
+                .collect();
+            let frame = dock::dock_frame_with_state_status(
+                &states,
                 layout.separator_after,
                 layout.trash_separator_after,
                 settings.icon_size,
@@ -890,6 +903,7 @@ impl ShellLoop {
                 // A rebuilt slot table may put a different app under the stationary pointer.
                 // Drop the old identity until the next real hover event hit-tests the new geometry.
                 self.dock_hover = None;
+                self.dismiss_dock_preview(runtime);
             } else {
                 // A failed pass may have written part of the dock. Drop the retained key so the
                 // next tick re-projects instead of treating the partial document as committed.
@@ -950,9 +964,11 @@ impl ShellLoop {
     /// hides it. The popup follows the dock's slide-adjusted rect and never paints inside the dock.
     pub(crate) fn sync_dock_label(&mut self, runtime: &mut SurfaceRuntime) {
         let dock_mapped = self.dock_stage.mapped.is_some_and(|(dock, _)| dock);
-        let hovered = self
-            .dock_hover
-            .filter(|_| dock_mapped && self.dock_menu_slot.is_none());
+        let hovered = self.dock_hover.filter(|_| {
+            dock_mapped
+                && self.dock_menu_slot.is_none()
+                && self.dock_preview_entry.is_none()
+        });
         let shown = match (hovered, self.dock_stage.placed, self.dock_last.as_ref()) {
             (Some(index), Some(placed), Some(state)) => {
                 let name = state.2.get(index).map_or("", String::as_str);
@@ -1036,6 +1052,298 @@ impl ShellLoop {
         };
         let _ = runtime
             .set_surface_backdrop(popup, words.as_deref().map(|words| (words, rect.2, rect.3)));
+    }
+
+    /// Hides the hover window preview popup without changing the hover state machine.
+    fn hide_dock_preview(&mut self, runtime: &mut SurfaceRuntime) {
+        if let Some(preview) = self.dock_preview {
+            let _ = runtime.ungrab_pointer(preview);
+            let _ = runtime.hide(preview);
+        }
+        self.dock_preview_entry = None;
+        self.dock_preview_windows.clear();
+    }
+
+    /// Escape, click-away, or a rebuild: close the popup and forget every pending transition.
+    pub(crate) fn dismiss_dock_preview(&mut self, runtime: &mut SurfaceRuntime) {
+        self.dock_stage.preview_hover.dismiss();
+        self.hide_dock_preview(runtime);
+        self.sync_dock_label(runtime);
+    }
+
+    /// True when the dock entry at `index` has at least one listed window for a preview popup.
+    fn dock_entry_has_preview(&self, index: usize) -> bool {
+        let Some(entry) = self.dock_entries.get(index) else {
+            return false;
+        };
+        if entry.app_id == TRASH_SLOT_ID || entry.app_id == OVERFLOW_SLOT_ID {
+            return false;
+        }
+        let snapshot = self.shell.snapshot();
+        !windows_for_app(&entry.app_id, &snapshot.windows).is_empty()
+    }
+
+    /// Applies the state machine's open/close result to the preview surface.
+    fn sync_dock_preview_transition(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
+        let visible = self.dock_stage.preview_hover.poll(now);
+        if visible == self.dock_preview_entry {
+            return;
+        }
+        if let Some(index) = visible {
+            if !self.open_dock_preview(runtime, index) {
+                self.dock_stage.preview_hover.dismiss();
+                self.hide_dock_preview(runtime);
+            }
+        } else {
+            self.hide_dock_preview(runtime);
+        }
+        self.sync_dock_label(runtime);
+    }
+
+    /// Steps the hover preview state machine on the shell tick. Only a pending open or close
+    /// deadline wakes the loop, so an idle dock costs nothing.
+    pub(crate) fn tick_dock_preview(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
+        let hidden = self
+            .dock_stage
+            .autohide
+            .as_ref()
+            .is_some_and(AutoHide::is_hidden);
+        let mapped = self.dock_stage.mapped.is_some_and(|(dock, _)| dock);
+        if hidden || !mapped || self.dock_surface.is_none() {
+            if self.dock_preview_entry.is_some()
+                || self.dock_stage.preview_hover.visible().is_some()
+                || self.dock_stage.preview_hover.deadline().is_some()
+            {
+                self.dismiss_dock_preview(runtime);
+            }
+            return;
+        }
+        self.sync_dock_preview_transition(runtime, now);
+    }
+
+    /// Opens or updates the preview popup for dock slot `index`, showing one card per window.
+    /// Returns false when there is no window or the surface/edit fails, so the caller can reset.
+    fn open_dock_preview(&mut self, runtime: &mut SurfaceRuntime, index: usize) -> bool {
+        let Some((frame, placed, ..)) = self.dock_last.as_ref() else {
+            return false;
+        };
+        let Some(entry) = self.dock_entries.get(index).cloned() else {
+            return false;
+        };
+        if entry.app_id == TRASH_SLOT_ID || entry.app_id == OVERFLOW_SLOT_ID {
+            return false;
+        }
+        let frame = frame.clone();
+        let placed = *placed;
+        let snapshot = self.shell.snapshot();
+        let windows = windows_for_app(&entry.app_id, &snapshot.windows);
+        if windows.is_empty() {
+            return false;
+        }
+        let card_windows = &windows[..windows.len().min(MAX_PREVIEW_CARDS)];
+        let refs: Vec<flamewm_api::WindowRef> =
+            card_windows.iter().map(|window| window.reference).collect();
+        let (app_name, icon_name) = snapshot
+            .applications
+            .iter()
+            .find(|app| app.id.as_str() == entry.app_id.as_str())
+            .map(|app| (app.name.clone(), app.icon_name.clone()))
+            .or_else(|| {
+                self.dock_catalog.as_ref().and_then(|catalog| {
+                    catalog
+                        .iter()
+                        .find(|app| app.id == entry.app_id)
+                        .map(|app| (app.name.clone(), app.icon_name.clone()))
+                })
+            })
+            .unwrap_or_else(|| (entry.app_id.clone(), String::new()));
+        let cards: Vec<(String, String)> = card_windows
+            .iter()
+            .map(|window| {
+                let title = if window.title.trim().is_empty() {
+                    app_name.clone()
+                } else {
+                    window.title.clone()
+                };
+                let state = if window.state == flamewm_api::window::WindowState::Minimized {
+                    "Minimized".to_owned()
+                } else if window.focused {
+                    "Focused".to_owned()
+                } else {
+                    String::new()
+                };
+                (title, state)
+            })
+            .collect();
+        let scale = placed.2 as f32 / frame.width.max(1.0);
+        let (x, y, w, h) =
+            dock::preview_popup_rect(&frame, placed, index, cards.len(), scale);
+        let output_bounds = snapshot.panels.panels.first().and_then(|panel| {
+            snapshot
+                .displays
+                .outputs
+                .iter()
+                .find(|output| output.id == panel.output)
+                .map(|output| output.geometry)
+        });
+        let wanted = flamewm_api::Rect::new(x, y, w as i32, h as i32);
+        let clamped = output_bounds.map_or(wanted, |bounds| wanted.clamp_inside(bounds));
+        let geometry = (
+            clamped.x,
+            clamped.y,
+            clamped.width as u32,
+            clamped.height as u32,
+        );
+        let preview = match self.dock_preview {
+            Some(preview) => {
+                let _ = runtime.move_resize(
+                    preview,
+                    geometry.0,
+                    geometry.1,
+                    geometry.2,
+                    geometry.3,
+                );
+                preview
+            }
+            None => match flamewm_shell::runtime::create_dock_preview_surface(runtime, geometry) {
+                Ok(preview) => {
+                    self.dock_preview = Some(preview);
+                    preview
+                }
+                Err(error) => {
+                    eprintln!("flamewm-shell: dock preview create failed: {error}");
+                    return false;
+                }
+            },
+        };
+        let settings = self.settings_cache.as_ref();
+        if let Some(settings) = settings {
+            let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
+            if let Err(error) = runtime.set_popup_backdrop(preview, Some(percents)) {
+                eprintln!("flamewm-shell: dock preview backdrop failed (nonfatal): {error:?}");
+            }
+        }
+        let icon_px = (PREVIEW_ICON_CSS * scale).round().max(1.0) as u32;
+        let icon_loader = &mut self.icon_loader;
+        let outcome = runtime.with_document(preview, |document| {
+            if let Some(settings) = settings {
+                crate::entry::settings_projection::apply_surface_glass(
+                    document,
+                    settings,
+                    "dock-preview",
+                )?;
+            }
+            for n in 0..MAX_PREVIEW_CARDS {
+                let card = format!("dock-preview-card-{}", n + 1);
+                match cards.get(n) {
+                    Some((title, state_label)) => {
+                        document.visible(&card, true)?;
+                        document.text_ref(&format!("{card}-title"), title)?;
+                        let state_id = format!("{card}-state");
+                        if state_label.is_empty() {
+                            document.visible(&state_id, false)?;
+                        } else {
+                            document.text_ref(&state_id, state_label)?;
+                            document.visible(&state_id, true)?;
+                        }
+                        let Ok(slot) = u8::try_from(n) else {
+                            continue;
+                        };
+                        let target = IconTarget::DockPreview(slot);
+                        let icon_id = async_projection::icon_node_id_for_target(target);
+                        let mut loader = icon_loader.as_mut();
+                        async_projection::schedule_visible(
+                            document,
+                            &icon_id,
+                            &mut loader,
+                            target,
+                            &icon_name,
+                            icon_px,
+                            icon_px,
+                        )?;
+                    }
+                    None => document.visible(&card, false)?,
+                }
+            }
+            Ok::<(), String>(())
+        });
+        if let Err(error) = outcome {
+            eprintln!("flamewm-shell: dock preview projection failed: {error:?}");
+            return false;
+        }
+        let _ = runtime.show(preview);
+        let _ = runtime.redraw(preview);
+        if let Err(error) = runtime.grab_pointer(preview) {
+            eprintln!("flamewm-shell: dock preview pointer grab refused: {error:?}");
+        }
+        self.dock_preview_entry = Some(index);
+        self.dock_preview_windows = refs;
+        true
+    }
+
+    /// Hover, Escape, click-away, card activation and per-card close on the preview popup.
+    pub(crate) fn route_dock_preview_event(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        event: &SurfaceEvent,
+    ) -> Result<(), UiBackendError> {
+        let now = Instant::now();
+        if is_escape_key(&event.action.action, event.action.text.as_deref())
+            || (event.action.phase == ActionPhase::Release
+                && !event.action.inside
+                && event.action.action == "surface.outside.release")
+        {
+            self.dismiss_dock_preview(runtime);
+            return Ok(());
+        }
+        if event.action.phase == ActionPhase::Hover {
+            self.dock_stage
+                .preview_hover
+                .hover_popup(event.action.inside, now);
+            self.sync_dock_preview_transition(runtime, now);
+            self.publish_wake(now);
+            return Ok(());
+        }
+        if event.action.phase != ActionPhase::Release
+            || !event.action.inside
+            || event.action.button != 1
+        {
+            return Ok(());
+        }
+        let action = event.action.action.as_str();
+        if let Some(n) = action
+            .strip_prefix("dock.preview.close.")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            if let Some(window) = self.dock_preview_windows.get(n.wrapping_sub(1)).copied() {
+                self.submit(ControlRequest::CloseWindow(window));
+            }
+            self.dismiss_dock_preview(runtime);
+            return Ok(());
+        }
+        if let Some(n) = action
+            .strip_prefix("dock.preview.card.")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            if let Some(window) = self.dock_preview_windows.get(n.wrapping_sub(1)).copied() {
+                let state = self
+                    .shell
+                    .snapshot()
+                    .windows
+                    .iter()
+                    .find(|candidate| candidate.reference == window)
+                    .map(|candidate| candidate.state);
+                let request =
+                    if state == Some(flamewm_api::window::WindowState::Minimized) {
+                        ControlRequest::RestoreWindow(window)
+                    } else {
+                        ControlRequest::ActivateWindow(window)
+                    };
+                self.submit(request);
+            }
+            self.dismiss_dock_preview(runtime);
+        }
+        Ok(())
     }
 
     /// Moves the dock and reveal strip, keeps the work-area strut in step with auto-hide, and maps
@@ -1393,6 +1701,12 @@ impl ShellLoop {
             .flatten();
         let (x, y) = (event.action.x, event.action.y);
         let action = event.action.action.as_str();
+        if self.dock_preview_entry.is_some()
+            && is_escape_key(&event.action.action, event.action.text.as_deref())
+        {
+            self.dismiss_dock_preview(runtime);
+            return Ok(());
+        }
         // Status nodes (only present while the taskbar is off) reuse the taskbar's popover
         // controls. No dock slot owns these actions, so resolve them before the slot branches.
         if slot.is_none()
@@ -1436,6 +1750,9 @@ impl ShellLoop {
         match event.action.phase {
             ActionPhase::Press => {
                 self.close_dock_menu(runtime);
+                if self.dock_preview_entry.is_some() {
+                    self.dismiss_dock_preview(runtime);
+                }
                 // Capture focus now, before the click can change it: the release decides from the
                 // press-time focus so a dock click cannot first focus the app and then treat it
                 // as already focused (which would never minimise).
@@ -1485,6 +1802,9 @@ impl ShellLoop {
                 return Ok(());
             }
             ActionPhase::Release => {
+                if event.action.button == 1 && self.dock_preview_entry.is_some() {
+                    self.dismiss_dock_preview(runtime);
+                }
                 // The backend emits press only for the primary button; secondary opens on release.
                 if event.action.button == 3 {
                     self.close_dock_menu(runtime);
@@ -1535,9 +1855,18 @@ impl ShellLoop {
                         .is_some_and(|name| !name.is_empty())
                 });
             if hovered != self.dock_hover {
+                let now = Instant::now();
                 self.set_dock_hover_scale(runtime, hovered);
                 self.dock_hover = hovered;
                 self.sync_dock_label(runtime);
+                let eligible = hovered.filter(|index| self.dock_entry_has_preview(*index));
+                if let Some(index) = eligible {
+                    self.dock_stage.preview_hover.hover_entry(index, now);
+                } else {
+                    self.dock_stage.preview_hover.leave_entry(now);
+                }
+                self.sync_dock_preview_transition(runtime, now);
+                self.publish_wake(now);
             }
             return Ok(());
         }

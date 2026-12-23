@@ -626,6 +626,7 @@ impl ShellLoop {
         self.tick_osd(runtime, changed, now_instant);
         self.tick_switcher(runtime, now_instant);
         self.tick_dock_bounce(runtime, now_instant);
+        self.tick_dock_preview(runtime, now_instant);
         self.tick_drag_hover(now_instant);
         // A bluetooth prompt past its timeout is rejected only by `expire_due`, which the bus
         // pump and the card routes call. Nothing else consumes its deadline, so a due deadline
@@ -857,6 +858,11 @@ impl ShellLoop {
                         .is_some_and(flamewm_shell_core::autohide::AutoHide::is_hidden)
                 })
                 .map(|(_, bounce)| bounce.expires_at().max(now)),
+            self.dock_stage
+                .preview_hover
+                .deadline()
+                .map(|at| at.max(now))
+                .filter(|_| !self.game_mode.active() && !self.shell.session_locked()),
             self.bluetooth_agent
                 .as_ref()
                 .and_then(|agent| agent.borrow().next_deadline()),

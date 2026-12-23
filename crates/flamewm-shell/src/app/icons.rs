@@ -231,6 +231,13 @@ impl ShellLoop {
                         }
                     }
                 }
+                DependentSurface::DockPreview => {
+                    if let Some(surface) = self.dock_preview {
+                        if matches!(runtime.with_document(surface, apply), Ok(true)) {
+                            let _ = runtime.redraw(surface);
+                        }
+                    }
+                }
                 DependentSurface::Switcher => {
                     if let Some(surface) = self.switcher.surface() {
                         if matches!(runtime.with_document(surface, apply), Ok(true)) {
