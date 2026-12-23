@@ -34,8 +34,8 @@ pub fn screenshot_args(action: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// Move the former pair of saved screenshot defaults to the new defaults.
-/// Any partial or customized pair remains exactly as the user configured it.
+/// Older installations can contain only the former full-screen Print binding.
+/// Restore region selection for Print in that case without overriding other bindings.
 pub fn migrate_legacy_screenshot_hotkeys(persisted: &mut BTreeMap<String, String>) {
     let legacy_pair = persisted
         .get(ACTION_SCREENSHOT_FULL)
@@ -46,6 +46,20 @@ pub fn migrate_legacy_screenshot_hotkeys(persisted: &mut BTreeMap<String, String
     if legacy_pair {
         persisted.insert(ACTION_SCREENSHOT_FULL.to_owned(), "Shift+Print".to_owned());
         persisted.insert(ACTION_SCREENSHOT_REGION.to_owned(), "Print".to_owned());
+    } else if persisted
+        .get(ACTION_SCREENSHOT_FULL)
+        .is_some_and(|key| normalized_eq(key, "Print"))
+        && !persisted.contains_key(ACTION_SCREENSHOT_REGION)
+    {
+        persisted.insert(ACTION_SCREENSHOT_REGION.to_owned(), "Print".to_owned());
+        if persisted
+            .values()
+            .any(|key| normalized_eq(key, "Shift+Print"))
+        {
+            persisted.remove(ACTION_SCREENSHOT_FULL);
+        } else {
+            persisted.insert(ACTION_SCREENSHOT_FULL.to_owned(), "Shift+Print".to_owned());
+        }
     }
 }
 
@@ -875,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_migration_changes_only_the_complete_legacy_pair() {
+    fn screenshot_migration_restores_legacy_defaults_without_overriding_custom_bindings() {
         let mut legacy = BTreeMap::from([
             (ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned()),
             (
@@ -903,7 +917,21 @@ mod tests {
         assert_eq!(spaced[ACTION_SCREENSHOT_FULL], "Shift+Print");
         assert_eq!(spaced[ACTION_SCREENSHOT_REGION], "Print");
 
-        for region in [None, Some("Super+Print")] {
+        let mut partial = BTreeMap::from([(ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned())]);
+        migrate_legacy_screenshot_hotkeys(&mut partial);
+        assert_eq!(partial[ACTION_SCREENSHOT_FULL], "Shift+Print");
+        assert_eq!(partial[ACTION_SCREENSHOT_REGION], "Print");
+
+        let mut conflict = BTreeMap::from([
+            (ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned()),
+            (ACTION_WINDOW_CLOSE.to_owned(), "Shift+Print".to_owned()),
+        ]);
+        migrate_legacy_screenshot_hotkeys(&mut conflict);
+        assert!(!conflict.contains_key(ACTION_SCREENSHOT_FULL));
+        assert_eq!(conflict[ACTION_SCREENSHOT_REGION], "Print");
+        assert_eq!(conflict[ACTION_WINDOW_CLOSE], "Shift+Print");
+
+        for region in [Some("Super+Print")] {
             let mut custom =
                 BTreeMap::from([(ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned())]);
             if let Some(region) = region {
