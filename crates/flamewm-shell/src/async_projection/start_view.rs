@@ -1439,6 +1439,44 @@ mod tests {
     }
 
     #[test]
+    fn reused_flyout_replaces_rows_when_switching_between_categories() {
+        let _guard = icon_test_lock().lock();
+        let model = StartModel::new(vec![
+            start_test_app("org.example.calc", "Calculator", "Utility"),
+            start_test_app("org.example.web", "Browser", "Network"),
+            start_test_app("org.example.monitor", "Monitor", "System"),
+        ]);
+        let session = SessionCapabilities {
+            lock: true,
+            logout: true,
+            shutdown: true,
+            ..SessionCapabilities::default()
+        };
+        let mut doc = FakeDoc::default();
+        for (category, label) in [
+            (StartCategory::Utilities, Some("Calculator")),
+            (StartCategory::Power, None),
+            (StartCategory::Internet, Some("Browser")),
+            (StartCategory::System, Some("Monitor")),
+            (StartCategory::Power, None),
+            (StartCategory::Utilities, Some("Calculator")),
+        ] {
+            project_start_flyout(&mut doc, &model, category, "", &session, None, 0, false)
+                .expect("each category projects into the same flyout");
+            assert_eq!(doc.visible.get("start-app-slot-1"), Some(&label.is_some()));
+            assert_eq!(
+                doc.texts.get("start-app-slot-1-label").map(String::as_str),
+                Some(label.unwrap_or(""))
+            );
+            assert_eq!(doc.visible.get("start-group-power"), Some(&label.is_none()));
+            assert_eq!(
+                doc.visible.get("start-session-lock"),
+                Some(&label.is_none())
+            );
+        }
+    }
+
+    #[test]
     fn first_power_hover_from_another_category_projects_the_same_flyout_as_the_click() {
         let _guard = icon_test_lock().lock();
         let model = StartModel::new(vec![start_test_app("org.example.chess", "Chess", "Game")]);
