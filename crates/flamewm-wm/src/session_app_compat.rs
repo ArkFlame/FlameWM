@@ -501,10 +501,10 @@ pub fn configure(
     )?;
 
     // Regenerate only from original XDG sources, never our own previous copy.
-    // A wallet-generation hint is not proof of the user's original encryption
-    // backend. Existing browser flags remain authoritative over auto-detection.
-    let wallet = flamewm_session_core::resolve_browser_kwallet_version(&first.environment)
-        .unwrap_or("unknown");
+    // In automatic mode Chromium chooses its saved backend under the KDE
+    // identity. Existing browser flags remain authoritative.
+    let wallet =
+        flamewm_session_core::resolve_browser_kwallet_version(&first.environment).unwrap_or("auto");
     let opted_out = first
         .environment
         .get("FLAMEWM_BRAVE_PASSWORD_STORE")
@@ -859,6 +859,10 @@ mod tests {
             wrapped.contains(
                 "Exec=flamewm-browser-guard 5 -- \"/opt/browser wrapper\" --incognito %U"
             )
+        );
+        assert!(
+            brave_desktop_entry("Exec=brave %U\n", "auto")
+                .contains("Exec=flamewm-browser-guard auto -- brave %U")
         );
         assert!(
             brave_desktop_entry("Exec=brave %U\n", "unknown")

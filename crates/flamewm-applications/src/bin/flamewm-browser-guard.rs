@@ -1,4 +1,4 @@
-//! Guard an automatically selected `KWallet` before launching a browser.
+//! Prepare browser launches for the KDE wallet integration.
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
@@ -11,6 +11,24 @@ fn fail(message: &str) -> ExitCode {
         .args(["--app-name=FlameWM", "Browser launch paused", message])
         .status();
     ExitCode::FAILURE
+}
+
+// Older session overlays used `unknown` for an unqualified Brave command.
+// Preserve refusal for explicit ambiguous switches and desktop overrides.
+fn effective_version(version: &str, preserve_desktop: bool, args: &[std::ffi::OsString]) -> String {
+    use flamewm_session_core::{BrowserPasswordStore, browser_password_store};
+    if version == "unknown" && !preserve_desktop {
+        let words = args
+            .iter()
+            .map(|arg| arg.to_str())
+            .collect::<Option<Vec<_>>>();
+        if words
+            .is_some_and(|words| browser_password_store(words) == BrowserPasswordStore::Unspecified)
+        {
+            return "auto".to_owned();
+        }
+    }
+    version.to_owned()
 }
 
 fn main() -> ExitCode {
@@ -29,6 +47,8 @@ fn main() -> ExitCode {
     let Some(program) = args.next() else {
         return fail("Missing browser command.");
     };
+    let args: Vec<_> = args.collect();
+    let version = effective_version(&version, preserve_desktop, &args);
     let mut command = Command::new(program);
     command.args(args);
     let prepared = if preserve_desktop {
@@ -41,4 +61,19 @@ fn main() -> ExitCode {
     }
     let error = command.exec();
     fail(&format!("Could not start browser: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_version;
+    use std::ffi::OsString;
+
+    #[test]
+    fn old_unqualified_overlay_uses_automatic_kde_identity() {
+        assert_eq!(effective_version("unknown", false, &["%U".into()]), "auto");
+        assert_eq!(effective_version("unknown", true, &[]), "unknown");
+        let args = [OsString::from("--password-store=kwallet")];
+        assert_eq!(effective_version("unknown", false, &args), "unknown");
+        assert_eq!(effective_version("6", false, &[]), "6");
+    }
 }

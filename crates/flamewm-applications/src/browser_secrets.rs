@@ -132,7 +132,18 @@ pub(super) fn browser_secret_version(
             },
         );
     }
-    auto_wallet_version()
+    let selected = auto_wallet_version()?;
+    if selected.is_some() {
+        return Ok(selected);
+    }
+    if std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE")
+        .is_ok_and(|value| matches!(value.as_str(), "basic" | "none" | "gnome-libsecret"))
+    {
+        return Ok(None);
+    }
+    // Let Chromium select its saved backend and perform KDE's normal D-Bus
+    // activation and unlock prompt. A running daemon is not required yet.
+    Ok(Some("auto"))
 }
 
 fn check_kwallet_with(
@@ -156,9 +167,31 @@ fn check_kwallet_with(
     })
 }
 
-/// Prepare a child process for a guarded, KDE-compatible browser launch.
-/// No wallet is opened or read. Refuse the launch if readiness is unknown.
+fn kde_browser_environment(command: &mut Command, installed: (bool, bool)) {
+    // Match Plasma's desktop identity only for this browser process. Do not
+    // force a password-store switch: Chromium remembers its previous backend.
+    let version = match installed {
+        (_, true) => "6",
+        (true, false) => "5",
+        (false, false) => return,
+    };
+    command
+        .env("XDG_CURRENT_DESKTOP", "KDE")
+        .env("XDG_SESSION_DESKTOP", "KDE")
+        .env("KDE_SESSION_VERSION", version);
+}
+
+/// Prepare a child process for a KDE-compatible browser launch.
+/// Automatic mode delegates activation, unlock prompts and saved-backend
+/// selection to Chromium, as Plasma does. Explicit generations remain guarded.
 pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
+    if version == "auto" {
+        kde_browser_environment(
+            command,
+            flamewm_session_core::installed_kwallet_generations(),
+        );
+        return Ok(());
+    }
     let selected = check_kwallet_with(version, wait_for_wallet)?;
     command
         .env("XDG_CURRENT_DESKTOP", "KDE")
@@ -267,6 +300,31 @@ mod tests {
         let argv = vec!["brave-browser".to_owned()];
         let command = browser_launch_command("brave-browser", &argv, Some(&id)).unwrap();
         assert_eq!(command.get_program(), "flamewm-browser-guard");
+    }
+
+    #[test]
+    fn automatic_kde_identity_leaves_backend_selection_to_chromium() {
+        for (installed, expected) in [
+            ((true, true), Some("6")),
+            ((false, true), Some("6")),
+            ((true, false), Some("5")),
+            ((false, false), None),
+        ] {
+            let mut command = Command::new("brave");
+            kde_browser_environment(&mut command, installed);
+            let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("KDE_SESSION_VERSION"))
+                    .and_then(|value| *value)
+                    .and_then(std::ffi::OsStr::to_str),
+                expected
+            );
+            assert!(command.get_args().next().is_none());
+            assert_eq!(
+                env.contains_key(std::ffi::OsStr::new("XDG_CURRENT_DESKTOP")),
+                expected.is_some()
+            );
+        }
     }
 
     #[test]
