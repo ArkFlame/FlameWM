@@ -1065,7 +1065,12 @@ impl WindowModel {
             return;
         }
         let shift = |rect: Rect| {
-            Rect::new(rect.x.saturating_add(dx), rect.y.saturating_add(dy), rect.w, rect.h)
+            Rect::new(
+                rect.x.saturating_add(dx),
+                rect.y.saturating_add(dy),
+                rect.w,
+                rect.h,
+            )
         };
         let Some(window) = self.get_mut(id) else {
             return;

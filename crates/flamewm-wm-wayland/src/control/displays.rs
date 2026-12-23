@@ -243,8 +243,14 @@ mod tests {
         // Slot 1 has no saved key, so it takes the primary's scale (`output_scale_percent`).
         for (slot, percent) in [(2, 125), (0, 150), (1, 150)] {
             let id = slot_id(slot);
-            assert_eq!(scale_keys_for_output(&outputs, &id), vec![id.as_str().to_owned()]);
-            assert_eq!(crate::output_layout::output_scale_percent(&scales, slot), percent);
+            assert_eq!(
+                scale_keys_for_output(&outputs, &id),
+                vec![id.as_str().to_owned()]
+            );
+            assert_eq!(
+                crate::output_layout::output_scale_percent(&scales, slot),
+                percent
+            );
         }
     }
 
