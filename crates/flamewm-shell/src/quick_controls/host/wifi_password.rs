@@ -67,7 +67,7 @@ fn project_dialog(
         let focus_id = ["wifi-dialog-field", "wifi-dialog-cancel", "wifi-dialog-ok"]
             .get(focus)
             .copied();
-        document.set_focus_node(focus_id)?;
+        UiDocumentAccess::set_focus_node(document, focus_id)?;
         Ok(())
     })?;
     runtime.redraw(surface)
