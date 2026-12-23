@@ -15,16 +15,18 @@
     .audio-tab { flex:1; height:34px; padding:0px; display:flex; align-items:center; justify-content:center; background:#ffffff1a; border-width:0px; border-radius:var(--r-pill); font-size:var(--fs-md); font-weight:600; color:#f0f0f0; }
     .audio-list { position:relative; height:336px; overflow-y:auto; }
     .audio-group { position:relative; width:431px; height:96px; margin:0px 14px 8px 14px; background:#ffffff14; border-radius:18px; }
-    .audio-slot-label { position:absolute; left:16px; top:10px; font-size:14px; font-weight:600; color:var(--text); }
+    .audio-slot-label { position:absolute; left:16px; top:10px; width:312px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:14px; font-weight:600; color:var(--text); }
     .audio-slot-subtitle { position:absolute; left:16px; top:28px; width:399px; font-size:11px; color:#b9bdc1; }
     .audio-row-icon { position:absolute; left:16px; top:44px; width:20px; height:20px; }
     .audio-lane { position:absolute; left:52px; top:45px; width:362px; height:16px; }
     .audio-track { position:absolute; left:6px; top:0px; width:350px; height:16px; background:#ffffff33; border-radius:var(--r-md); }
     .audio-track-fill { position:absolute; left:0px; top:0px; width:0px; height:16px; background:#ffffff; border-radius:var(--r-md); }
     .audio-thumb { position:absolute; left:0px; top:0px; width:16px; height:16px; box-sizing:border-box; border:1px solid #00000059; border-radius:var(--r-md); background:#ffffff; }
-    .audio-row-value { position:absolute; left:372px; top:12px; width:40px; font-size:var(--fs-sm); font-weight:600; color:var(--text); }
+    .audio-row-value { position:absolute; left:332px; top:8px; width:52px; height:24px; display:flex; align-items:center; justify-content:flex-end; font-size:var(--fs-sm); font-weight:600; color:var(--text); }
     .audio-mute-slash { position:absolute; left:16px; top:44px; width:20px; height:20px; }
-    .audio-default { position:absolute; left:84px; top:63px; width:28px; height:28px; padding:0px; background:#ffffff1f; border-width:0px; border-radius:var(--r-pill); }
+    .audio-default { position:absolute; left:390px; top:6px; width:28px; height:28px; padding:0px; display:flex; align-items:center; justify-content:center; background:transparent; border-width:0px; border-radius:var(--r-pill); }
+    .audio-default:hover { background:var(--entry-hover); }
+    .audio-default-icon { position:absolute; left:4px; top:4px; width:20px; height:20px; }
     .audio-separator { position:absolute; left:14px; right:14px; bottom:0px; height:0px; background:transparent; }
     .audio-empty { position:absolute; left:58px; top:24px; font-size:var(--fs-sm); color:var(--text); }
     .audio-footer { position:relative; height:32px; display:flex; flex-direction:row; align-items:center; padding:0px 14px; }
@@ -55,7 +57,7 @@
         <img id="audio-slot-1-mute-slash" class="audio-mute-slash" data-action="audio.slot.1.mute" src="assets/breeze/audio-mute-slash.svg" alt="Muted">
         <div class="audio-lane" data-action="audio.slot.1.set"><div id="audio-slot-1-track" class="audio-track"><div id="audio-slot-1-fill" class="audio-track-fill"></div></div><div id="audio-slot-1-thumb" class="audio-thumb"></div></div>
         <span id="audio-slot-1-value" class="audio-row-value">&#8203;</span>
-        <button id="audio-slot-1-default" class="audio-default" data-action="audio.slot.1.default" aria-label="Set as default output">★</button>
+        <button id="audio-slot-1-default" class="audio-default" data-action="audio.slot.1.default" aria-label="Set as default output"><img id="audio-slot-1-default-on" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-checked.svg"><img id="audio-slot-1-default-off" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-unchecked.svg"></button>
         <div class="audio-separator"></div>
       </div>
       <div id="audio-slot-2" class="audio-group">
@@ -67,7 +69,7 @@
         <img id="audio-slot-2-mute-slash" class="audio-mute-slash" data-action="audio.slot.2.mute" src="assets/breeze/audio-mute-slash.svg" alt="Muted">
         <div class="audio-lane" data-action="audio.slot.2.set"><div id="audio-slot-2-track" class="audio-track"><div id="audio-slot-2-fill" class="audio-track-fill"></div></div><div id="audio-slot-2-thumb" class="audio-thumb"></div></div>
         <span id="audio-slot-2-value" class="audio-row-value">&#8203;</span>
-        <button id="audio-slot-2-default" class="audio-default" data-action="audio.slot.2.default" aria-label="Set as default output">★</button>
+        <button id="audio-slot-2-default" class="audio-default" data-action="audio.slot.2.default" aria-label="Set as default output"><img id="audio-slot-2-default-on" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-checked.svg"><img id="audio-slot-2-default-off" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-unchecked.svg"></button>
         <div class="audio-separator"></div>
       </div>
       <div id="audio-slot-3" class="audio-group">
@@ -79,7 +81,7 @@
         <img id="audio-slot-3-mute-slash" class="audio-mute-slash" data-action="audio.slot.3.mute" src="assets/breeze/audio-mute-slash.svg" alt="Muted">
         <div class="audio-lane" data-action="audio.slot.3.set"><div id="audio-slot-3-track" class="audio-track"><div id="audio-slot-3-fill" class="audio-track-fill"></div></div><div id="audio-slot-3-thumb" class="audio-thumb"></div></div>
         <span id="audio-slot-3-value" class="audio-row-value">&#8203;</span>
-        <button id="audio-slot-3-default" class="audio-default" data-action="audio.slot.3.default" aria-label="Set as default output">★</button>
+        <button id="audio-slot-3-default" class="audio-default" data-action="audio.slot.3.default" aria-label="Set as default output"><img id="audio-slot-3-default-on" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-checked.svg"><img id="audio-slot-3-default-off" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-unchecked.svg"></button>
         <div class="audio-separator"></div>
       </div>
       <div id="audio-slot-4" class="audio-group">
@@ -91,7 +93,7 @@
         <img id="audio-slot-4-mute-slash" class="audio-mute-slash" data-action="audio.slot.4.mute" src="assets/breeze/audio-mute-slash.svg" alt="Muted">
         <div class="audio-lane" data-action="audio.slot.4.set"><div id="audio-slot-4-track" class="audio-track"><div id="audio-slot-4-fill" class="audio-track-fill"></div></div><div id="audio-slot-4-thumb" class="audio-thumb"></div></div>
         <span id="audio-slot-4-value" class="audio-row-value">&#8203;</span>
-        <button id="audio-slot-4-default" class="audio-default" data-action="audio.slot.4.default" aria-label="Set as default output">★</button>
+        <button id="audio-slot-4-default" class="audio-default" data-action="audio.slot.4.default" aria-label="Set as default output"><img id="audio-slot-4-default-on" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-checked.svg"><img id="audio-slot-4-default-off" class="symbolic-icon audio-default-icon" src="assets/breeze/flamewm-radio-unchecked.svg"></button>
         <div class="audio-separator"></div>
       </div>
     </div>
