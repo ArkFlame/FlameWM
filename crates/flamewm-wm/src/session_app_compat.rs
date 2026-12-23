@@ -4,6 +4,7 @@
 //! activate and race `FlameWM`'s own `XRandR` authority. Keep the session `FlameWM`,
 //! borrow only MIME defaults and Brave's wallet backend on application launch.
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -562,12 +563,29 @@ fn pam_socket_ready(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
+/// KDE's `pam_kwallet_init` reads only `PAM_KWALLET5_LOGIN`; `PAM_KWALLET_LOGIN` names the same
+/// handoff. The versioned name wins while it is a live socket, otherwise the generic one is used.
+fn pam_kwallet_socket<'a>(
+    versioned: Option<&'a OsStr>,
+    generic: Option<&'a OsStr>,
+) -> Option<&'a OsStr> {
+    [versioned, generic]
+        .into_iter()
+        .flatten()
+        .find(|path| pam_socket_ready(Path::new(path)))
+}
+
 pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> bool {
     static PAM_INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let Some(socket) = std::env::var_os("PAM_KWALLET5_LOGIN")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("PAM_KWALLET_LOGIN").filter(|value| !value.is_empty()))
-    else {
+    let versioned = std::env::var_os("PAM_KWALLET5_LOGIN").filter(|value| !value.is_empty());
+    let generic = std::env::var_os("PAM_KWALLET_LOGIN").filter(|value| !value.is_empty());
+    let Some(socket) = pam_kwallet_socket(versioned.as_deref(), generic.as_deref()) else {
+        if versioned.is_some() || generic.is_some() {
+            eprintln!(
+                "flamewm-session: PAM KWallet handoff socket unavailable; automatic unlock unverified"
+            );
+            return false;
+        }
         // Passwordless login, missing PAM hook, or a session where PAM already
         // completed its handshake: no credential is available to synthesize.
         if environment.contains_key("KDE_SESSION_VERSION") {
@@ -577,12 +595,6 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
         }
         return true;
     };
-    if !pam_socket_ready(Path::new(&socket)) {
-        eprintln!(
-            "flamewm-session: PAM KWallet handoff socket unavailable; automatic unlock unverified"
-        );
-        return false;
-    }
     *PAM_INIT.get_or_init(|| {
         let helper = [
             "/usr/lib/x86_64-linux-gnu/libexec/pam_kwallet_init",
@@ -595,7 +607,11 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
             eprintln!("flamewm-session: pam_kwallet_init missing; automatic unlock unavailable");
             return false;
         };
-        let Ok(mut child) = Command::new(path).envs(environment).spawn() else {
+        let Ok(mut child) = Command::new(path)
+            .envs(environment)
+            .env("PAM_KWALLET5_LOGIN", socket)
+            .spawn()
+        else {
             eprintln!("flamewm-session: unable to run PAM KWallet handoff helper");
             return false;
         };
@@ -632,6 +648,29 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pam_kwallet_socket_prefers_live_versioned_then_generic() {
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir().join(format!("flamewm-pam-kwallet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let versioned = root.join("kwallet5.socket");
+        let generic = root.join("kwallet.socket");
+        let stale = root.join("stale");
+        let missing = root.join("missing.socket");
+        std::fs::write(&stale, "").expect("stale regular file");
+        let _live_versioned = UnixListener::bind(&versioned).expect("bind versioned");
+        let _live_generic = UnixListener::bind(&generic).expect("bind generic");
+        let (v, g) = (versioned.as_os_str(), generic.as_os_str());
+        assert_eq!(pam_kwallet_socket(Some(v), Some(g)), Some(v));
+        assert_eq!(pam_kwallet_socket(None, Some(g)), Some(g));
+        assert_eq!(pam_kwallet_socket(Some(stale.as_os_str()), Some(g)), Some(g));
+        assert_eq!(pam_kwallet_socket(Some(missing.as_os_str()), Some(g)), Some(g));
+        assert_eq!(pam_kwallet_socket(Some(missing.as_os_str()), None), None);
+        assert_eq!(pam_kwallet_socket(None, None), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn brave_desktop_entry(original: &str, version: &str) -> String {
         browser_desktop_entry(original, Some(version))
