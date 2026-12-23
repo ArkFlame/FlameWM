@@ -103,9 +103,8 @@ fn mount_for_path(path: &Path, mountinfo: &str) -> Option<(PathBuf, String)> {
         .filter_map(|line| {
             let (before, after) = line.split_once(" - ")?;
             let mount = before.split_whitespace().nth(4)?;
-            let mount = PathBuf::from(
-                flamewm_integrations_linux::removable_mounts::unescape_mount(mount),
-            );
+            let mount =
+                PathBuf::from(flamewm_integrations_linux::removable_mounts::unescape_mount(mount));
             let kind = after.split_whitespace().next()?.to_owned();
             path.starts_with(&mount).then_some((mount, kind))
         })
