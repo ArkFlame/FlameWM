@@ -620,10 +620,10 @@ impl ExternalDrawableTarget {
                 c_ulong::try_from(pixel).unwrap_or(c_ulong::MAX),
             )
         };
+        // Keep the old one-pixel floor: a sub-pixel rule still paints, it does not vanish.
         let (x, y, width, height) = crate::xrender_aa::raster_rect(rect);
-        if width > 0 && height > 0 {
-            unsafe { XFillRectangle(display, self.drawable, gc, x, y, width, height) };
-        }
+        let (width, height) = (width.max(1), height.max(1));
+        unsafe { XFillRectangle(display, self.drawable, gc, x, y, width, height) };
         Ok(())
     }
 

@@ -133,11 +133,14 @@ impl X11App {
         // One shared intersection (the same helper every primitive uses) instead of a
         // second hand-rolled fold; an empty intersection is the zero clip below.
         let region = stack_bounds(&self.clip_stack).unwrap_or_default();
+        // Same edge snapping as every fill, so a clip never drops the pixel column a
+        // neighbouring fill paints at a fractional scale.
+        let (x, y, width, height) = crate::xrender_aa::raster_rect(region);
         let rect = XRectangle {
-            x: region.x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-            y: region.y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-            width: region.width.round().max(0.0).min(u16::MAX as f32) as u16,
-            height: region.height.round().max(0.0).min(u16::MAX as f32) as u16,
+            x: x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            y: y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            width: width.min(u32::from(u16::MAX)) as u16,
+            height: height.min(u32::from(u16::MAX)) as u16,
         };
         let key = Some((rect.x, rect.y, rect.width, rect.height));
         if self.gc_clip == Some(key) {
