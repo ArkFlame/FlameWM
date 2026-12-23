@@ -167,6 +167,22 @@ fn shrinking_an_output_keeps_windows_and_fullscreen_restores_on_it() {
     assert_eq!(model.get(2).unwrap().rect, Rect::new(1200, 200, 300, 200));
 }
 
+/// With titlebars on, a borderless cover that went fullscreen and comes back after a shrink must
+/// return to the shrunk output exactly, with no band offset at its top edge.
+#[test]
+fn shrinking_an_output_returns_a_cover_without_a_titlebar_offset() {
+    let mut model = model_with(&[1]);
+    model.configure(true, 0);
+    let old = Rect::new(1000, 0, 1000, 800);
+    let new = Rect::new(1000, 0, 500, 400);
+    model.set_rect(1, Rect::new(1100, 100, 300, 200));
+    assert!(model.set_fullscreen_on(1, None, old, true, FullscreenIntent::Borderless));
+    assert!(model.set_fullscreen_on(1, None, old, true, FullscreenIntent::Requested));
+    assert!(model.reflow_with_output(1, old, new));
+    assert!(model.set_fullscreen_on(1, None, new, false, FullscreenIntent::Requested));
+    assert_eq!(model.get(1).unwrap().rect, new);
+}
+
 /// An unplugged output must not keep its cached work area forever.
 #[test]
 fn retain_work_areas_drops_unplugged_outputs_and_keeps_primary() {

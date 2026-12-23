@@ -1059,10 +1059,11 @@ impl WindowModel {
     }
 
     /// Move a window with its output during a scale reflow. An output can shrink
-    /// without moving, so fit the window and its saved placements as well.
-    pub fn reflow_with_output(&mut self, id: WindowId, old: Rect, new: Rect) {
+    /// without moving, so fit the window and its saved placements as well. Returns whether
+    /// the output changed and the window was reflowed.
+    pub fn reflow_with_output(&mut self, id: WindowId, old: Rect, new: Rect) -> bool {
         if old == new || new.w <= 0 || new.h <= 0 {
-            return;
+            return false;
         }
         let (dx, dy) = (new.x.saturating_sub(old.x), new.y.saturating_sub(old.y));
         let shift = |rect: Rect| {
@@ -1074,7 +1075,7 @@ impl WindowModel {
             )
         };
         let Some(window) = self.get_mut(id) else {
-            return;
+            return false;
         };
         let fit = |rect: Rect, band: i32| {
             let rect = shift(rect);
@@ -1112,7 +1113,9 @@ impl WindowModel {
                 band
             },
         );
-        window.cover_restore_rect = fit(window.cover_restore_rect, band);
+        // A cover is stored band-free (`set_fullscreen_on` saves its client rect as drawn), so it
+        // fits without a band; fitting it with one would shift it down by a titlebar.
+        window.cover_restore_rect = fit(window.cover_restore_rect, 0);
         window.snap_frame = flamewm_api::Rect::new(
             window.snap_frame.x.saturating_add(dx),
             window.snap_frame.y.saturating_add(dy),
@@ -1120,6 +1123,7 @@ impl WindowModel {
             window.snap_frame.height,
         );
         self.bump_revision();
+        true
     }
 
     /// Puts a floating window back at the rect and restore rect it had when a cancelled pointer

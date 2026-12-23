@@ -1536,11 +1536,11 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
     }
     let mut relocated = Vec::new();
     for (id, name, old) in placed {
-        if let Some((_, new)) = outputs.iter().find(|(known, _)| *known == name) {
-            if old != *new {
-                state.model.reflow_with_output(id, old, *new);
-                relocated.push(id);
-            }
+        let Some((_, new)) = outputs.iter().find(|(known, _)| *known == name) else {
+            continue;
+        };
+        if state.model.reflow_with_output(id, old, *new) {
+            relocated.push(id);
         }
     }
     sync_pointer_layout(d, state);
