@@ -146,24 +146,9 @@ struct ChooserIds {
 /// file about twenty; each slot in `explorer.html` (`dialog-line-N`) is shown only while its line has text.
 /// A detail line has a label cell (`dialog-key-N`) and a value cell (`dialog-value-N`).
 pub(crate) const DIALOG_LINE_SLOTS: usize = 24;
-/// Longest body line the dialog shows; longer values end with an ellipsis instead of overflowing.
-const DIALOG_LINE_CHARS: usize = 140;
 /// Longest edge of the Quick Look image, in logical pixels, so the picture fits the panel beside
 /// its name and metadata lines.
 const PREVIEW_IMAGE_EDGE: u32 = 456;
-
-fn clip_dialog_line(text: String) -> String {
-    // chars().count() is at most the byte length: a line this short cannot need clipping.
-    if text.len() <= DIALOG_LINE_CHARS {
-        return text;
-    }
-    if text.chars().count() <= DIALOG_LINE_CHARS {
-        return text;
-    }
-    let mut clipped: String = text.chars().take(DIALOG_LINE_CHARS - 1).collect();
-    clipped.push('…');
-    clipped
-}
 
 struct IdTables {
     sidebar: Vec<SidebarIds>,
@@ -825,7 +810,13 @@ impl ExplorerApp {
                 "copy" | "cut" | "trash" | "duplicate" => {
                     self.context_on_entry && selected.is_some()
                 }
-                "open" | "openwith" | "rename" | "properties" => {
+                // Background Properties describes the viewed folder even when a row stays selected;
+                // the overflow menu stays a view/options menu.
+                "properties" => {
+                    (self.context_on_entry && !many && selected.is_some())
+                        || (!self.context_on_entry && !self.menu_overflow)
+                }
+                "open" | "openwith" | "rename" => {
                     self.context_on_entry && !many && selected.is_some()
                 }
                 // Offered only for a local regular file whose format has at least one conversion target.
@@ -1833,7 +1824,9 @@ impl ExplorerApp {
         dialog: &Dialog,
     ) -> (String, Vec<String>, [Option<&'static str>; 4]) {
         match dialog {
-            Dialog::Properties { props, size, .. } => {
+            Dialog::Properties {
+                props, size, page, ..
+            } => {
                 // Same order as the common file dialogs: type and location, size and contents, then the
                 // timestamps, permissions and owner.
                 let kind = if props.is_dir {
@@ -1852,7 +1845,13 @@ impl ExplorerApp {
                     format!("Location: {location}"),
                     format!(
                         "Size: {}",
-                        size.map_or("calculating…".to_owned(), flamewm_api::format::human_size)
+                        size.map_or_else(
+                            || "Calculating…".to_owned(),
+                            |bytes| format!(
+                                "{} ({bytes} bytes)",
+                                flamewm_api::format::human_size(bytes)
+                            ),
+                        )
                     ),
                 ];
                 if props.is_dir {
@@ -1882,22 +1881,85 @@ impl ExplorerApp {
                             .accessed
                             .map_or("unknown".to_owned(), properties::format_modified)
                     ),
-                    format!("Permissions: {}", properties::mode_string(props.mode)),
+                    format!(
+                        "Permissions: {} ({:04o})",
+                        properties::mode_string(props.mode),
+                        props.mode
+                    ),
                     format!("Owner: uid {} · group {}", props.uid, props.gid),
                 ]);
                 if let Some(desktop) = &props.desktop {
                     lines.extend(properties::desktop_lines(desktop));
                 }
-                (
-                    props
-                        .path
-                        .file_name()
-                        .unwrap_or(props.path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned(),
-                    lines,
-                    [Some("Edit Permissions"), None, None, Some("Close")],
-                )
+                let buttons = match page {
+                    properties::PropertiesPage::General => {
+                        lines.retain(|line| {
+                            !line.starts_with("Permissions:") && !line.starts_with("Owner:")
+                        });
+                        if !props.is_dir {
+                            lines.insert(
+                                3.min(lines.len()),
+                                format!(
+                                    "Size on disk: {} ({} bytes)",
+                                    flamewm_api::format::human_size(props.allocated),
+                                    props.allocated
+                                ),
+                            );
+                        }
+                        // Application-specific fields belong to Details.
+                        if let Some(desktop) = &props.desktop {
+                            let count = properties::desktop_lines(desktop).len();
+                            lines.truncate(lines.len().saturating_sub(count));
+                        }
+                        [None, None, None, Some("Close")]
+                    }
+                    properties::PropertiesPage::Permissions => {
+                        let mode = properties::mode_string(props.mode);
+                        lines = vec![
+                            format!("Owner: uid {}", props.uid),
+                            format!("Group: gid {}", props.gid),
+                            format!("Permissions: {mode} ({:04o})", props.mode),
+                            format!("Owner access: {}", &mode[0..3]),
+                            format!("Group access: {}", &mode[3..6]),
+                            format!("Other access: {}", &mode[6..9]),
+                        ];
+                        [Some("Edit Permissions"), None, None, Some("Close")]
+                    }
+                    properties::PropertiesPage::Details => {
+                        lines.clear();
+                        if let Some(storage) = &props.storage {
+                            lines.push(format!(
+                                "Filesystem: {}",
+                                storage.filesystem.as_deref().unwrap_or("Unknown")
+                            ));
+                            lines.push(format!(
+                                "Mount point: {}",
+                                storage
+                                    .mount
+                                    .as_deref()
+                                    .map_or_else(|| "Unknown".into(), display_home)
+                            ));
+                            lines.push(format!(
+                                "Free space: {}",
+                                flamewm_api::format::human_size(storage.free)
+                            ));
+                            lines.push(format!(
+                                "Capacity: {}",
+                                flamewm_api::format::human_size(storage.total)
+                            ));
+                        } else {
+                            lines.push("Filesystem: unavailable".into());
+                        }
+                        if let Some(target) = &props.link_target {
+                            lines.push(format!("Link target: {}", display_home(target)));
+                        }
+                        if let Some(desktop) = &props.desktop {
+                            lines.extend(properties::desktop_lines(desktop));
+                        }
+                        [None, None, None, Some("Close")]
+                    }
+                };
+                ("Properties".into(), lines, buttons)
             }
             Dialog::Conflicts {
                 sources,
@@ -2013,9 +2075,60 @@ impl ExplorerApp {
         // Keep the modal inside small windows: its CSS width (460px) and fixed top are clamped to the window.
         let dialog_w = 460f32.min(self.window.0 - 16.0).max(1.0);
         let (title, lines, buttons) = Self::dialog_model(dialog);
-        // Title, gaps and actions take about 96px; each visible body line about 20px (a wrapped line grows, so the budget is generous).
+        let properties = if let Dialog::Properties { props, .. } = dialog {
+            Some(props)
+        } else {
+            None
+        };
+        doc.visible("dialog-title", properties.is_none())?;
+        doc.visible("properties-heading", properties.is_some())?;
+        if let Some(props) = properties {
+            let name = props.path.file_name().unwrap_or(props.path.as_os_str());
+            doc.text("properties-name", name.to_string_lossy().into_owned())?;
+            let family = properties::icon_family(props);
+            for (kind, id) in [
+                ("folder", "properties-icon-folder"),
+                ("pdf", "properties-icon-pdf"),
+                ("source", "properties-icon-source"),
+                ("file", "properties-icon-file"),
+            ] {
+                doc.visible(id, family == kind)?;
+            }
+        }
+        doc.visible("properties-tabs", properties.is_some())?;
+        if let Dialog::Properties { page, .. } = dialog {
+            for (id, active) in [
+                (
+                    "properties-tab-general",
+                    *page == properties::PropertiesPage::General,
+                ),
+                (
+                    "properties-tab-permissions",
+                    *page == properties::PropertiesPage::Permissions,
+                ),
+                (
+                    "properties-tab-details",
+                    *page == properties::PropertiesPage::Details,
+                ),
+            ] {
+                if active {
+                    doc.background(id, self.theme.selection_fill())?;
+                } else {
+                    doc.background_clear(id)?;
+                }
+            }
+        }
+        // Reserve room for the title, optional item heading, and actions.
         let shown = lines.len().min(DIALOG_LINE_SLOTS);
-        let dialog_h = (96.0 + 20.0 * shown as f32).min((self.window.1 - 16.0).max(96.0));
+        // Properties draws the item name in its heading instead of the generic title line.
+        let chrome_h = if properties.is_some() { 184.0 } else { 104.0 };
+        // Allow wrapped paths a second line before enabling the body scrollbar.
+        let desired_body_h = 24.0 * shown as f32 + if shown > 0 { 32.0 } else { 0.0 };
+        let dialog_h = (chrome_h + desired_body_h).min((self.window.1 - 16.0).max(96.0));
+        // The body scrolls independently, keeping the actions reachable on small
+        // windows and for long .desktop metadata values.
+        let body_h = desired_body_h.min((dialog_h - chrome_h).max(0.0));
+        doc.size("dialog-body", (dialog_w - 34.0).max(1.0), body_h)?;
         doc.size("dialog", dialog_w, dialog_h)?;
         doc.position(
             "dialog",
@@ -2044,7 +2157,7 @@ impl ExplorerApp {
             if let Some(label) = label {
                 doc.text(&ids.dialog_keys[i], label)?;
             }
-            doc.text(&ids.dialog_values[i], clip_dialog_line(value))?;
+            doc.text(&ids.dialog_values[i], value)?;
         }
         for (i, label) in buttons.iter().enumerate() {
             doc.visible(&ids.dialog_buttons[i], label.is_some())?;

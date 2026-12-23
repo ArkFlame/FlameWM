@@ -340,7 +340,9 @@ impl ExplorerApp {
         }
         let selected = self.selected();
         let paths = self.selected_files();
-        if paths.len() > 1
+        if self.context_place.is_none()
+            && self.context_on_entry
+            && paths.len() > 1
             && [
                 "open",
                 "openwith",
@@ -492,7 +494,7 @@ impl ExplorerApp {
                 }
             }
             "properties" => {
-                if let Some(path) = self.context_place_path().or(selected) {
+                if let Some(path) = self.properties_menu_target() {
                     self.open_properties(path);
                 }
             }
@@ -575,6 +577,18 @@ impl ExplorerApp {
         self.context_place = None;
     }
 
+    /// Properties describes the menu target, not a selection left over from
+    /// another menu. The background represents the directory being viewed.
+    pub(crate) fn properties_menu_target(&self) -> Option<PathBuf> {
+        if self.context_place.is_some() {
+            self.context_place_path()
+        } else if self.context_on_entry {
+            self.selected()
+        } else {
+            Some(self.model.tab().path().to_path_buf())
+        }
+    }
+
     pub(crate) fn open_properties(&mut self, path: PathBuf) {
         // Metadata and the symlink target are syscalls that can block on a stale network mount.
         // When the event channel exists the read runs on a worker and the dialog opens on arrival;
@@ -643,6 +657,7 @@ impl ExplorerApp {
         self.context = None;
         self.dialog = Some(Dialog::Properties {
             props,
+            page: properties::PropertiesPage::General,
             size,
             size_generation,
             cancel,
@@ -665,6 +680,7 @@ impl ExplorerApp {
                     // The child count is not re-read on the UI thread; keep the one already shown.
                     *props = properties::Properties {
                         entries: props.entries,
+                        storage: props.storage.clone(),
                         ..fresh
                     };
                 }
@@ -681,5 +697,6 @@ impl ExplorerApp {
 fn read_for_dialog(path: &Path) -> Result<properties::Properties, String> {
     properties::read(path)
         .map(properties::Properties::with_child_count)
+        .map(properties::Properties::with_storage)
         .map_err(|e| e.to_string())
 }

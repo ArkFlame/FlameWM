@@ -384,6 +384,15 @@ impl ExplorerApp {
         self.context_scroll = 0;
     }
 
+    fn open_background_context(&mut self, x: f32, y: f32) {
+        self.context_on_entry = false;
+        self.context_place = None;
+        self.context_field = false;
+        self.context = Some((x, y));
+        self.menu_overflow = false;
+        self.context_scroll = 0;
+    }
+
     /// Whether a rubber Motion to `(x,y)` changes the window rows the band covers (`rubber_rows`). Only such a
     /// move can flip a row's selection, so only it needs the painted-slot scan. A corner that stays inside the
     /// same rows leaves `band_update` with the same desired rows, so the overlay alone is repainted.
@@ -501,6 +510,20 @@ impl ExplorerApp {
         }
         // Dialogs are modal: only their own buttons and the progress Cancel react.
         if self.dialog.is_some() {
+            if e.phase == UiActionPhase::Release && e.inside && e.button == 1 {
+                let page = match action {
+                    "explorer.properties.general" => Some(properties::PropertiesPage::General),
+                    "explorer.properties.permissions" => {
+                        Some(properties::PropertiesPage::Permissions)
+                    }
+                    "explorer.properties.details" => Some(properties::PropertiesPage::Details),
+                    _ => None,
+                };
+                if let Some(page) = page {
+                    self.set_properties_page(page);
+                    return;
+                }
+            }
             if let Some(slot) = action.strip_prefix("explorer.dialog.")
                 && e.phase == UiActionPhase::Release
                 && e.inside
@@ -663,11 +686,7 @@ impl ExplorerApp {
             // The X11 runtime dispatches Press only for button 1 (buttons 2 and 3 fire on Release, see
             // `event_loop.rs`), so secondary menus open on Release; the shell dock menu does the same.
             if e.button == 3 && e.phase == UiActionPhase::Release && e.inside {
-                self.context_on_entry = false;
-                self.context_field = false;
-                self.context = Some((e.x, e.y));
-                self.menu_overflow = false;
-                self.context_scroll = 0;
+                self.open_background_context(e.x, e.y);
                 self.rubber = None;
                 // A context click during a band drag cancels it and restores the selection from press.
                 self.model.tab_mut().band_cancel();
@@ -923,6 +942,7 @@ impl ExplorerApp {
                     self.menu_overflow = false;
                 } else {
                     self.context_on_entry = false;
+                    self.context_place = None;
                     self.context_field = false;
                     self.menu_overflow = true;
                     self.context_scroll = 0;
@@ -1269,6 +1289,14 @@ impl ExplorerApp {
                 .as_ref()
                 .map_or([None; 4], |dialog| Self::dialog_model(dialog).2);
             match name {
+                "tab" | "iso_left_tab"
+                    if ctrl && matches!(self.dialog.as_ref(), Some(Dialog::Properties { .. })) =>
+                {
+                    if let Some(Dialog::Properties { page, .. }) = self.dialog.as_ref() {
+                        let next = page.cycle(shift || name == "iso_left_tab");
+                        self.set_properties_page(next);
+                    }
+                }
                 "escape" => {
                     self.cancel_pending_host_key_probe();
                     self.dialog_action("cancel");
@@ -1302,15 +1330,18 @@ impl ExplorerApp {
             return;
         }
         if name == "menu" || name == "keysym(0xff67)" || (name == "f10" && shift) {
-            let Some(path) = self.selected() else { return };
-            let Some(slot) = (1..=self.visible_rows())
-                .find(|&slot| self.row_entry(slot).is_some_and(|entry| entry.path == path))
-            else {
-                return;
-            };
             let x = SIDEBAR_WIDTH + 8.0;
-            let y = list_top(self.model.tabs.len() > 1) + (slot as f32 - 0.5) * ROW_HEIGHT;
-            self.open_entry_context(path, x, y);
+            let top = list_top(self.model.tabs.len() > 1);
+            let selected = self.selected().and_then(|path| {
+                (1..=self.visible_rows())
+                    .find(|&slot| self.row_entry(slot).is_some_and(|entry| entry.path == path))
+                    .map(|slot| (path, slot))
+            });
+            if let Some((path, slot)) = selected {
+                self.open_entry_context(path, x, top + (slot as f32 - 0.5) * ROW_HEIGHT);
+            } else {
+                self.open_background_context(x, top + 8.0);
+            }
             return;
         }
         if let Some(text) = key
@@ -1456,6 +1487,13 @@ impl ExplorerApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn set_properties_page(&mut self, next: properties::PropertiesPage) {
+        if let Some(Dialog::Properties { page, .. }) = self.dialog.as_mut() {
+            *page = next;
+            self.dialog_focus = 0;
         }
     }
 

@@ -72,6 +72,7 @@ ui/
 @exec scripts/idle-lock-acceptance
 @exec scripts/lint
 @exec scripts/verify-visual
+@exec scripts/check-explorer-properties-visual
 @exec scripts/doctor
 @exec scripts/release-gate
 @exec scripts/xephyr
