@@ -43,41 +43,48 @@ impl<C: Connection> Wm<'_, C> {
             .filter(|client| exposed_client_region(client.outer, damage).is_some())
             .map(|client| client.client)
             .collect();
-        let root = self.screen().root;
         for client in candidates {
-            // Use the server's client origin and size so decorations and borders cannot shift
-            // the requested rectangle into a different part of the client.
-            let geometry = self.conn.get_geometry(client)?.reply()?;
-            let origin = self
-                .conn
-                .translate_coordinates(client, root, 0, 0)?
-                .reply()?;
-            let client_rect = Rect::new(
-                i32::from(origin.dst_x),
-                i32::from(origin.dst_y),
-                u32::from(geometry.width),
-                u32::from(geometry.height),
-            );
-            if let Some((x, y, width, height)) = exposed_client_region(client_rect, damage) {
-                // Do not clear the client. A synthetic Expose asks it to redraw the region
-                // while preserving its existing pixels until it responds.
-                let expose = ExposeEvent {
-                    response_type: EXPOSE_EVENT,
-                    sequence: 0,
-                    window: client,
-                    x,
-                    y,
-                    width,
-                    height,
-                    count: 0,
-                };
-                self.conn
-                    .send_event(false, client, EventMask::EXPOSURE, expose)?;
-            }
-            // Server-side decorations belong to the WM and need their own repaint.
-            self.paint_chrome(client)?;
+            // The client can disappear after the candidate list is built. A race on
+            // one window must not abort the refresh of the remaining windows.
+            super::ignore_destroyed_window_race(self.refresh_transient_client(client, damage))?;
         }
         Ok(())
+    }
+
+    fn refresh_transient_client(&mut self, client: Window, damage: Rect) -> Result<(), ReplyError> {
+        // Use the server's client origin and size so decorations and borders cannot shift
+        // the requested rectangle into a different part of the client.
+        let geometry = self.conn.get_geometry(client)?.reply()?;
+        let origin = self
+            .conn
+            .translate_coordinates(client, self.screen().root, 0, 0)?
+            .reply()?;
+        let client_rect = Rect::new(
+            i32::from(origin.dst_x),
+            i32::from(origin.dst_y),
+            u32::from(geometry.width),
+            u32::from(geometry.height),
+        );
+        if let Some((x, y, width, height)) = exposed_client_region(client_rect, damage) {
+            // Do not clear the client. A synthetic Expose asks it to redraw the region
+            // while preserving its existing pixels until it responds.
+            let expose = ExposeEvent {
+                response_type: EXPOSE_EVENT,
+                sequence: 0,
+                window: client,
+                x,
+                y,
+                width,
+                height,
+                count: 0,
+            };
+            self.conn
+                .send_event(false, client, EventMask::EXPOSURE, expose)?
+                .check()?;
+        }
+        // Candidates intersect the outer frame. Damage may touch only its titlebar
+        // or border, so repaint chrome even when it misses the client rectangle.
+        self.paint_chrome(client)
     }
 }
 
@@ -108,5 +115,12 @@ mod tests {
         ] {
             assert_eq!(exposed_client_region(client, damage), None);
         }
+    }
+
+    #[test]
+    fn titlebar_damage_does_not_send_a_client_expose() {
+        let client = Rect::new(100, 130, 300, 200);
+        let titlebar = Rect::new(100, 100, 300, 30);
+        assert_eq!(exposed_client_region(client, titlebar), None);
     }
 }
