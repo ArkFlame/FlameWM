@@ -1,6 +1,6 @@
 use flamewm_api::system::{
-    AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot, AudioTarget,
-    AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
+    AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
+    AudioTarget, AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
@@ -203,11 +203,13 @@ impl PulseController {
 
     #[must_use]
     pub fn snapshot(&self) -> AudioSnapshot {
+        // `is_default` is set on the default source too, so the output fields need the kind
+        // check: a default input must never be reported as the output sink.
         let default_sink = self
             .status
             .endpoints
             .iter()
-            .find(|endpoint| endpoint.is_default);
+            .find(|endpoint| endpoint.is_default && endpoint.kind == AudioEndpointKind::Sink);
         AudioSnapshot {
             availability: if self.status.state == PulseState::Ready {
                 ServiceAvailability::Available
@@ -353,6 +355,61 @@ mod tests {
             "stale generation"
         );
         assert!(pulse.request_reconcile(pulse.generation()));
+    }
+
+    fn endpoint(
+        kind: AudioEndpointKind,
+        id: u32,
+        volume_percent: u8,
+        muted: bool,
+        is_default: bool,
+    ) -> AudioEndpointSnapshot {
+        AudioEndpointSnapshot {
+            id,
+            kind,
+            name: format!("device{id}"),
+            description: String::new(),
+            volume_percent,
+            muted,
+            is_default,
+        }
+    }
+
+    fn snapshot_with(endpoints: Vec<AudioEndpointSnapshot>) -> AudioSnapshot {
+        let mut pulse = PulseController::default();
+        pulse.connect_started();
+        let generation = pulse.generation();
+        assert!(pulse.ready(generation));
+        assert!(pulse.reconcile(endpoints, Vec::new(), generation, pulse.server_generation()));
+        pulse.snapshot()
+    }
+
+    #[test]
+    fn default_source_without_default_sink_leaves_output_fields_empty() {
+        let snapshot = snapshot_with(vec![
+            endpoint(AudioEndpointKind::Source, 1, 30, true, true),
+            endpoint(AudioEndpointKind::Sink, 2, 80, true, false),
+        ]);
+        assert_eq!(snapshot.sink_name, "");
+        assert_eq!(snapshot.volume_percent, 0);
+        assert!(!snapshot.muted);
+        let source = snapshot
+            .endpoints()
+            .iter()
+            .find(|endpoint| endpoint.kind == AudioEndpointKind::Source)
+            .expect("default source stays listed as input");
+        assert!(source.is_default);
+    }
+
+    #[test]
+    fn default_source_listed_first_does_not_shadow_default_sink() {
+        let snapshot = snapshot_with(vec![
+            endpoint(AudioEndpointKind::Source, 1, 30, true, true),
+            endpoint(AudioEndpointKind::Sink, 2, 70, false, true),
+        ]);
+        assert_eq!(snapshot.sink_name, "device2");
+        assert_eq!(snapshot.volume_percent, 70);
+        assert!(!snapshot.muted);
     }
 
     #[test]
