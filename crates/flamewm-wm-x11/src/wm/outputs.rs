@@ -133,6 +133,17 @@ pub(super) fn select_output_for_rect(outputs: &[OutputWorkArea], rect: Rect) -> 
         .or_else(|| outputs.iter().position(|output| output.primary))
 }
 
+/// Geometry of the output `id` in `outputs`, while that output is still present.
+pub(super) fn output_geometry(
+    outputs: &[OutputWorkArea],
+    id: &flamewm_api::OutputId,
+) -> Option<Rect> {
+    outputs
+        .iter()
+        .find(|output| &output.output == id)
+        .map(|output| output.geometry)
+}
+
 /// Direction the monitor actions cycle outputs, in `RandR` output order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MonitorStep {
@@ -225,6 +236,42 @@ mod fullscreen_rehome_tests {
             ),
             rect(1280, 0, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn fullscreen_keeps_its_output_when_the_layout_moves_under_it() {
+        // The game covers output 1 at (1600, 0). A mode change makes output 1 1360x768 at the
+        // origin and moves output 0 to its right, so the stale rect now centres on output 0.
+        let before = [
+            output(
+                0,
+                flamewm_api::Rect::new(0, 0, 1600, 900),
+                flamewm_api::Rect::new(0, 0, 1600, 900),
+            ),
+            output(
+                1,
+                flamewm_api::Rect::new(1600, 0, 1920, 1080),
+                flamewm_api::Rect::new(1600, 0, 1920, 1080),
+            ),
+        ];
+        let after = [
+            output(
+                0,
+                flamewm_api::Rect::new(1360, 0, 1600, 900),
+                flamewm_api::Rect::new(1360, 0, 1600, 900),
+            ),
+            output(
+                1,
+                flamewm_api::Rect::new(0, 0, 1360, 768),
+                flamewm_api::Rect::new(0, 0, 1360, 768),
+            ),
+        ];
+        let outer = rect(1600, 0, 1920, 1080);
+        let home = select_output_for_rect(&before, outer).map(|index| before[index].output.clone());
+        assert_eq!(home, Some(flamewm_api::OutputId("out1".to_owned())));
+        assert_eq!(select_output_for_rect(&after, outer), Some(0));
+        let geometry = home.as_ref().and_then(|id| output_geometry(&after, id));
+        assert_eq!(geometry, Some(rect(0, 0, 1360, 768)));
     }
 
     #[test]
@@ -389,7 +436,11 @@ impl<C: Connection> Wm<'_, C> {
             .collect::<Vec<_>>();
         {
             self.finish_all_transitions()?;
+            // A fullscreen client keeps the output it covers by identity, not by where its rect
+            // lands in the new layout. The homes are read from the layout its rect was fitted to.
+            let homes = self.fullscreen_homes();
             self.output_work_areas = next;
+            self.rehome_fullscreen(&homes)?;
             // The wallpaper behind titlebars is laid out per output, as the desktop draws it.
             let geometries = self
                 .output_work_areas
@@ -404,6 +455,41 @@ impl<C: Connection> Wm<'_, C> {
             self.reconcile_work_area()?;
             // `_NET_WORKAREA` is published from `work_area()`, so it must follow the Dock reserve too.
             self.publish_workspace_metadata()?;
+        }
+        Ok(())
+    }
+
+    /// The output each fullscreen client covers, read from the current layout.
+    fn fullscreen_homes(&self) -> Vec<(Window, flamewm_api::OutputId)> {
+        self.clients
+            .iter()
+            .filter(|(_, state)| state.is_fullscreen() && !state.minimized)
+            .filter_map(|(&window, state)| {
+                let index = select_output_for_rect(&self.output_work_areas, state.outer)?;
+                Some((window, self.output_work_areas[index].output.clone()))
+            })
+            .collect()
+    }
+
+    /// Moves each fullscreen client onto the geometry of its home output in the new layout.
+    /// A home that vanished is left to the centre-based rehome in `reconcile_work_area`.
+    fn rehome_fullscreen(
+        &mut self,
+        homes: &[(Window, flamewm_api::OutputId)],
+    ) -> Result<(), ReplyError> {
+        for (window, home) in homes {
+            let Some(geometry) = output_geometry(&self.output_work_areas, home) else {
+                continue;
+            };
+            let Some(state) = self.clients.get_mut(window) else {
+                continue;
+            };
+            if geometry == state.outer {
+                continue;
+            }
+            state.set_outer(geometry);
+            self.apply_frame_geometry(*window)?;
+            self.publish_window_state(*window)?;
         }
         Ok(())
     }
