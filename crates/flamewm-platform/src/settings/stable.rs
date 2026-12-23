@@ -188,6 +188,7 @@ stable_settings! {
     (false, performance, "backgroundQuotaPercent", background_quota_percent),
     (false, windows, "windowMargin", window_margin),
     (false, windows, "showContentWhileDragging", show_content_while_dragging),
+    (false, windows, "windowShadows", window_shadows),
     (false, windows, "titlebars", titlebars),
     (false, windows, "focusFollowsMouse", focus_follows_mouse),
     (false, appearance, "cursorSize", cursor_size),

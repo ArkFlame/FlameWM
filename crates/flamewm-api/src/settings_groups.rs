@@ -139,6 +139,7 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
         switch: "windowsCustom",
         members: &[
             ("focusFollowsMouse", B(false)),
+            ("windowShadows", B(false)),
             ("titlebars", B(true)),
             ("showContentWhileDragging", B(false)),
             ("windowMargin", I(2)),

@@ -15,6 +15,8 @@ const DEFAULT_FOCUS_FOLLOWS_MOUSE: bool = false;
 const DEFAULT_SHOW_CONTENT_WHILE_DRAGGING: bool = false;
 /// `titlebars`: Server decoration draws the Flame titlebar band.
 const DEFAULT_TITLEBARS: bool = true;
+/// `windowShadows`: cached frame shadows behind floating normal/utility windows.
+const DEFAULT_WINDOW_SHADOWS: bool = false;
 /// `taskbarActivities`: the shell shows running windows, so they may be minimized.
 const DEFAULT_TASKBAR_ACTIVITIES: bool = true;
 const DEFAULT_WINDOW_MARGIN: u32 = 2;
@@ -39,6 +41,7 @@ static FOCUS_FOLLOWS_MOUSE: AtomicBool = AtomicBool::new(DEFAULT_FOCUS_FOLLOWS_M
 static SHOW_CONTENT_WHILE_DRAGGING: AtomicBool =
     AtomicBool::new(DEFAULT_SHOW_CONTENT_WHILE_DRAGGING);
 static TITLEBARS: AtomicBool = AtomicBool::new(DEFAULT_TITLEBARS);
+static WINDOW_SHADOWS: AtomicBool = AtomicBool::new(DEFAULT_WINDOW_SHADOWS);
 static TASKBAR_ACTIVITIES: AtomicBool = AtomicBool::new(DEFAULT_TASKBAR_ACTIVITIES);
 /// `shareWallpaper`: one wallpaper spans the outputs instead of one copy per output.
 static SHARE_WALLPAPER: AtomicBool = AtomicBool::new(false);
@@ -166,6 +169,11 @@ pub(crate) fn hot_corners_enabled() -> bool {
     })
 }
 
+/// Pure mapping from a settings snapshot to `windowShadows`; missing or ill-typed keeps off.
+fn window_shadows_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
+    setting_bool(snapshot, "windowShadows", DEFAULT_WINDOW_SHADOWS)
+}
+
 fn window_margin_from_snapshot(snapshot: &SettingsSnapshot) -> u32 {
     match snapshot.values.get("windowMargin") {
         Some(SettingValue::Integer(value)) => u32::try_from(*value)
@@ -195,6 +203,7 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
         setting_bool(snapshot, "titlebars", DEFAULT_TITLEBARS),
         Ordering::Relaxed,
     );
+    WINDOW_SHADOWS.store(window_shadows_from_snapshot(snapshot), Ordering::Relaxed);
     TASKBAR_ACTIVITIES.store(
         setting_bool(snapshot, "taskbarActivities", DEFAULT_TASKBAR_ACTIVITIES),
         Ordering::Relaxed,
@@ -273,6 +282,11 @@ pub(crate) fn show_content_while_dragging() -> bool {
 /// `titlebars` (default `true`): Server frames include the titlebar band.
 pub(crate) fn titlebars() -> bool {
     TITLEBARS.load(Ordering::Relaxed)
+}
+
+/// `windowShadows` (default `false`): floating windows cast a cached shadow.
+pub(crate) fn window_shadows() -> bool {
+    WINDOW_SHADOWS.load(Ordering::Relaxed)
 }
 
 /// `taskbarActivities` (default `true`): the shell lists running windows, so minimize is allowed.
@@ -511,5 +525,14 @@ mod tests {
         ));
         let junk = snapshot(&[("titlebars", SettingValue::Integer(0))]);
         assert!(setting_bool(&junk, "titlebars", DEFAULT_TITLEBARS));
+    }
+
+    #[test]
+    fn window_shadows_default_off_and_honour_a_true_value() {
+        assert!(!window_shadows_from_snapshot(&SettingsSnapshot::new(1)));
+        let on = snapshot(&[("windowShadows", SettingValue::Boolean(true))]);
+        assert!(window_shadows_from_snapshot(&on));
+        let junk = snapshot(&[("windowShadows", SettingValue::Integer(1))]);
+        assert!(!window_shadows_from_snapshot(&junk));
     }
 }

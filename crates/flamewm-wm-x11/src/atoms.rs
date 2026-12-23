@@ -77,6 +77,8 @@ pub struct Atoms {
     /// EWMH 1.5 `_NET_WM_STATE_FOCUSED`: set on the active client, cleared on the previous one.
     pub net_wm_state_focused: Atom,
     pub wm_change_state: Atom,
+    /// Presented desktop frame on the root (`flamewm_render_x11::backdrop::DESKTOP_FRAME_PROPERTY`).
+    pub desktop_frame: Atom,
     /// Frames the WM redirects (`flamewm_render_x11::backdrop::REDIRECTED_FRAMES_PROPERTY`).
     pub redirected_frames: Atom,
     /// Wallpaper layout (`flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY`).
@@ -98,7 +100,7 @@ pub struct Atoms {
 impl Atoms {
     pub fn new<C: Connection>(conn: &C) -> Result<Self, AnyError> {
         // Send every InternAtom before reading any reply: one round trip for all names.
-        let names: [&str; 69] = [
+        let names: [&str; 70] = [
             "UTF8_STRING",
             "WM_PROTOCOLS",
             "WM_DELETE_WINDOW",
@@ -160,6 +162,7 @@ impl Atoms {
             "_NET_WM_STATE_SKIP_TASKBAR",
             "_NET_WM_STATE_FOCUSED",
             "WM_CHANGE_STATE",
+            flamewm_render_x11::backdrop::DESKTOP_FRAME_PROPERTY,
             flamewm_render_x11::backdrop::REDIRECTED_FRAMES_PROPERTY,
             flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY,
             SESSION_LOCKED_PROPERTY,
@@ -239,6 +242,7 @@ impl Atoms {
             net_wm_state_skip_taskbar,
             net_wm_state_focused,
             wm_change_state,
+            desktop_frame,
             redirected_frames,
             wallpaper_outputs,
             session_locked,
@@ -247,7 +251,7 @@ impl Atoms {
             net_request_frame_extents,
             net_wm_user_time,
             net_startup_id,
-        ]: [Atom; 69] = replies.try_into().map_err(|_| "atom count mismatch")?;
+        ]: [Atom; 70] = replies.try_into().map_err(|_| "atom count mismatch")?;
         Ok(Self {
             utf8_string,
             wm_protocols,
@@ -310,6 +314,7 @@ impl Atoms {
             net_wm_state_skip_taskbar,
             net_wm_state_focused,
             wm_change_state,
+            desktop_frame,
             redirected_frames,
             wallpaper_outputs,
             session_locked,

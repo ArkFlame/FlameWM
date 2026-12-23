@@ -191,6 +191,7 @@ where
         let wait = wm.transition_wait(wait);
         let wait = wm.deferred_chrome_wait(wait);
         let wait = wm.resize_deferred_wait(wait);
+        let wait = wm.shadow_content_wait(wait);
         // One clock read for every deadline cap below instead of one per owner.
         let now = std::time::Instant::now();
         let wait = hot_corner::hot_corner_wait(wm.hot_corner.deadline, now, wait);
@@ -200,6 +201,7 @@ where
         let wait = wm.xres.cap_wait(wait);
         emit_resize_summary();
         emit_move_summary();
+        wm.reconcile_frame_shadows()?;
         // A deferred client-list publish requested after the last drain (edge-drag or workspace
         // ticks) must reach the root before this turn blocks, so nothing is stale across the wait.
         wm.flush_client_list_publish()?;

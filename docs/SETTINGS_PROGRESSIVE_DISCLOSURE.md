@@ -70,7 +70,7 @@ code, are in `crates/flamewm-api/src/settings_groups.rs` (`SWITCH_GROUPS`).
 | lockBackground | `lockBackgroundCustom` | lockBackgroundMode, lockBackgroundColor, lockBackgroundImage, lockBackgroundBlurPercent, lockBackgroundDimPercent |
 | lockClock | `lockClockCustom` | lockClockFormat, lockShowDate, lockShowUsername, avatarImage |
 | screensaver | `screensaverCustom` | screensaverMode, screensaverAfterLockMinutes, screensaverDisplayOffMinutes |
-| windows | `windowsCustom` | focusFollowsMouse, titlebars, showContentWhileDragging, windowMargin, snapPreviewEnabled |
+| windows | `windowsCustom` | focusFollowsMouse, windowShadows, titlebars, showContentWhileDragging, windowMargin, snapPreviewEnabled |
 | panel | `panelCustom` | taskbarHeight, taskbarStyle, taskbarSeparate |
 | items | `itemsCustom` | taskbarShowWeather/Volume/Network/Battery, taskbarBatteryOnlyWhenRelevant, taskbarShowClock/Workspaces/DesktopButton |
 | fonts | `fontsCustom` | fontFamily, fontBold, textShadow, fontSizeOffset |

@@ -81,6 +81,8 @@ pub struct ProductSettings {
     pub window_margin: u16,
     /// `false` (XP style): move/resize shows an outline and applies the geometry on release.
     pub show_content_while_dragging: bool,
+    /// `windowShadows`: cached frame shadows behind floating normal/utility windows.
+    pub window_shadows: bool,
     /// `fullscreenScaling`: fit of a fullscreen client that keeps its mode size. `stretch` (default)
     /// fills the output, `fit` keeps the aspect with black bars, `integer` uses a whole-number scale.
     pub fullscreen_scaling: FullscreenScaling,
@@ -386,6 +388,7 @@ impl Default for ProductSettings {
             snap_preview_enabled: true,
             window_margin: 2,
             show_content_while_dragging: false,
+            window_shadows: false,
             fullscreen_scaling: FullscreenScaling::Stretch,
             adaptive_priority: false,
             // On: the shell has always suppressed surfaces in fullscreen, so the default keeps

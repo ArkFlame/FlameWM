@@ -36,6 +36,7 @@ fn focus_follows_mouse_toggle_flips_its_boolean_and_moves_the_highlight() {
 #[test]
 fn titlebar_and_taskbar_toggles_flip_their_boolean_and_move_the_highlight() {
     for (key, on_id, off_id) in [
+        ("windowShadows", "shadows-on", "shadows-off"),
         ("titlebars", "titlebars-on", "titlebars-off"),
         (
             "taskbarActivities",

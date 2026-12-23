@@ -37,6 +37,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "sticky-toggle-on",
     "downloads-organize-on",
     "focus-mouse-on",
+    "shadows-on",
     "adaptive-priority-on",
     "adaptive-priority-off",
     "hard-cpu-quota-on",
@@ -320,6 +321,7 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "time-auto-zone-off",
         false,
     ),
+    ("windowShadows", "shadows-on", "shadows-off", false),
     ("titlebars", "titlebars-on", "titlebars-off", true),
     ("outlines", "outlines-on", "outlines-off", true),
     (

@@ -112,6 +112,7 @@ const FIELD_SEARCH: [(&str, &[&str]); 19] = [
             "organize downloads",
             "desktop entry size",
             "focus follows mouse",
+            "window shadows",
             "titlebars",
             "show content while dragging",
             "window margin",
