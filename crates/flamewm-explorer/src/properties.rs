@@ -51,6 +51,7 @@ pub enum PropertiesPage {
 }
 
 impl PropertiesPage {
+    #[must_use]
     pub fn cycle(self, reverse: bool) -> Self {
         match (self, reverse) {
             (Self::General, false) | (Self::Details, true) => Self::Permissions,
@@ -211,6 +212,12 @@ pub fn mode_string(mode: u32) -> String {
         .collect()
 }
 
+/// Icon family for a Properties target, matching the compiled row icon families.
+#[must_use]
+pub fn icon_family(props: &Properties) -> &'static str {
+    crate::view::file_icon_for(&props.path, props.is_dir)
+}
+
 /// Parses an octal chmod value such as `644` or `4755`.
 pub fn parse_mode(text: &str) -> Result<u32, String> {
     let text = text.trim();
@@ -334,6 +341,24 @@ mod tests {
         assert_eq!(page.cycle(false), PropertiesPage::Permissions);
         assert_eq!(page.cycle(true), PropertiesPage::Details);
         assert_eq!(page.cycle(false).cycle(false).cycle(false), page);
+    }
+
+    #[test]
+    fn icon_family_follows_the_item_kind() {
+        let dir = std::env::temp_dir().join(format!("flame-props-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("report.pdf");
+        let code = dir.join("main.rs");
+        let plain = dir.join("notes.txt");
+        for path in [&doc, &code, &plain] {
+            fs::write(path, b"x").unwrap();
+        }
+        assert_eq!(icon_family(&read(&dir).unwrap()), "folder");
+        assert_eq!(icon_family(&read(&doc).unwrap()), "pdf");
+        assert_eq!(icon_family(&read(&code).unwrap()), "source");
+        assert_eq!(icon_family(&read(&plain).unwrap()), "file");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

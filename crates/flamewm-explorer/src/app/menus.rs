@@ -340,8 +340,9 @@ impl ExplorerApp {
         }
         let selected = self.selected();
         let paths = self.selected_files();
-        if paths.len() > 1
-            && (cmd != "properties" || (self.context_on_entry && self.context_place.is_none()))
+        if self.context_place.is_none()
+            && self.context_on_entry
+            && paths.len() > 1
             && [
                 "open",
                 "openwith",

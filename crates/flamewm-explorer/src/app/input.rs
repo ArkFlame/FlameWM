@@ -513,7 +513,9 @@ impl ExplorerApp {
             if e.phase == UiActionPhase::Release && e.inside && e.button == 1 {
                 let page = match action {
                     "explorer.properties.general" => Some(properties::PropertiesPage::General),
-                    "explorer.properties.permissions" => Some(properties::PropertiesPage::Permissions),
+                    "explorer.properties.permissions" => {
+                        Some(properties::PropertiesPage::Permissions)
+                    }
                     "explorer.properties.details" => Some(properties::PropertiesPage::Details),
                     _ => None,
                 };
@@ -1287,9 +1289,12 @@ impl ExplorerApp {
                 .as_ref()
                 .map_or([None; 4], |dialog| Self::dialog_model(dialog).2);
             match name {
-                "tab" | "iso_left_tab" if ctrl => {
+                "tab" | "iso_left_tab"
+                    if ctrl && matches!(self.dialog.as_ref(), Some(Dialog::Properties { .. })) =>
+                {
                     if let Some(Dialog::Properties { page, .. }) = self.dialog.as_ref() {
-                        self.set_properties_page(page.cycle(shift || name == "iso_left_tab"));
+                        let next = page.cycle(shift || name == "iso_left_tab");
+                        self.set_properties_page(next);
                     }
                 }
                 "escape" => {
@@ -1335,7 +1340,7 @@ impl ExplorerApp {
             if let Some((path, slot)) = selected {
                 self.open_entry_context(path, x, top + (slot as f32 - 0.5) * ROW_HEIGHT);
             } else {
-                self.open_background_context(x, top);
+                self.open_background_context(x, top + 8.0);
             }
             return;
         }

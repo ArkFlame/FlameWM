@@ -450,10 +450,16 @@ fn is_source_extension(ext: &str) -> bool {
 /// must always name one of the compiled families.
 #[must_use]
 pub fn file_icon(entry: &Entry) -> &'static str {
-    if entry.directory {
+    file_icon_for(&entry.path, entry.directory)
+}
+
+/// Row icon family for a path and its directory flag, for callers without a listed [`Entry`].
+#[must_use]
+pub fn file_icon_for(path: &Path, directory: bool) -> &'static str {
+    if directory {
         return "folder";
     }
-    match extension_of(&entry.path) {
+    match extension_of(path) {
         Some(ext) if ext.eq_ignore_ascii_case("pdf") => "pdf",
         Some(ext) if is_source_extension(ext) => "source",
         _ => "file",
