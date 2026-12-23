@@ -1,6 +1,6 @@
 //! Native Wayland region picker. The compositor places one fullscreen surface per output.
 //! The selection is in logical desktop coordinates, while the saved image retains its
-//! original screencopy pixel grid. No XWayland connection is required for selection.
+//! original screencopy pixel grid. No `XWayland` connection is required for selection.
 
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -81,10 +81,17 @@ struct Picker {
     pointer_output: Option<usize>,
     pointer_position: (i32, i32),
     selection: SelectionState,
-    done: Option<Option<Rect>>,
+    done: PickerOutcome,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     bounds: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum PickerOutcome {
+    #[default]
+    Pending,
+    Done(Option<Rect>),
 }
 
 impl Picker {
@@ -93,7 +100,7 @@ impl Picker {
         match self.selection.apply(event, bounds) {
             SelectionStep::Ignore => return,
             SelectionStep::Redraw => {}
-            SelectionStep::Done(result) => self.done = Some(result),
+            SelectionStep::Done(result) => self.done = PickerOutcome::Done(result),
         }
         for output in &mut self.outputs {
             output.dirty = true;
@@ -311,7 +318,7 @@ pub fn select(image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
         picker.present(&shm, &qh, image, grid)?;
         conn.flush()
             .map_err(|e| format!("Wayland selection flush: {e}"))?;
-        if let Some(result) = picker.done {
+        if let PickerOutcome::Done(result) = picker.done {
             break result.map(|r| outputs::root_to_px(grid, r));
         }
         queue
@@ -341,7 +348,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Picker {
         state: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
@@ -364,7 +371,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
         state: &mut Self,
         _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -400,7 +407,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } if state.pointer_output.is_some() => {
-                state.input(SelectionEvent::Press(state.pointer_position))
+                state.input(SelectionEvent::Press(state.pointer_position));
             }
             wl_pointer::Event::Button {
                 button: 0x110,
@@ -422,7 +429,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Picker {
         state: &mut Self,
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -467,7 +474,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Picker {
                 );
             }
             wl_output::Event::Scale { factor } => {
-                out.scale = u32::try_from(factor).unwrap_or(1).max(1)
+                out.scale = u32::try_from(factor).unwrap_or(1).max(1);
             }
             _ => {}
         }
@@ -507,7 +514,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Picker {
         _: &mut Self,
         wm: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
