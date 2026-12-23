@@ -11,9 +11,8 @@ use super::panel::PanelGeometryKey;
 use super::*;
 use crate::projection::{TrayState, TASK_LINE_IDLE};
 
-/// Icon lookup name for one task slot. A window with no desktop entry of
-/// its own resolves through a desktop entry whose `StartupWMClass` matches
-/// its WM_CLASS-derived name; otherwise the state's name is used unchanged.
+/// Icon lookup name for one task slot. Wayland app IDs and XWayland classes
+/// may differ from desktop IDs in case or the `.desktop` suffix.
 fn task_icon_name(
     resolved: &mut Vec<ResolvedTaskIcon>,
     state: &TaskVisualState,
@@ -31,7 +30,8 @@ fn task_icon_name(
     let icon_out = if has_own_entry {
         state.icon_name.clone()
     } else {
-        desktop_icon_for_wm_class(applications, &state.icon_name)
+        desktop_icon_for_normalized_id(applications, state.app_id.as_str())
+            .or_else(|| desktop_icon_for_wm_class(applications, &state.icon_name))
             .unwrap_or_else(|| state.icon_name.clone())
     };
     // Get-or-insert on the full `(app_id, icon_in)` key: keep other variants
@@ -51,6 +51,24 @@ fn task_icon_name(
         icon_out: icon_out.clone(),
     });
     icon_out
+}
+
+/// Resolve only a unique normalized desktop ID. Ambiguous IDs must not select
+/// an arbitrary application's icon.
+fn desktop_icon_for_normalized_id(
+    applications: &[DesktopApplication],
+    id: &str,
+) -> Option<String> {
+    let id = flamewm_api::app_identity::normalize_token_cow(id)?;
+    let mut matches = applications.iter().filter(|application| {
+        flamewm_api::app_identity::normalize_token_cow(application.id.as_str())
+            .is_some_and(|candidate| candidate == id)
+    });
+    let application = matches.next()?;
+    if matches.next().is_some() || application.icon_name.is_empty() {
+        return None;
+    }
+    Some(application.icon_name.clone())
 }
 
 /// Upper bound on retained `(app_id, icon_in)` resolutions; eight task slots need far fewer.
@@ -829,6 +847,43 @@ mod tests {
         );
         assert_eq!(
             desktop_icon_for_wm_class(std::slice::from_ref(&app), "gimp"),
+            None
+        );
+    }
+
+    #[test]
+    fn wayland_task_icon_uses_unique_normalized_desktop_id() {
+        let app = DesktopApplication {
+            id: DesktopAppId::new("chatgpt"),
+            name: "ChatGPT".to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            startup_wm_class: String::new(),
+            argv: Vec::new(),
+            keywords: Vec::new(),
+            icon_name: "/usr/share/pixmaps/chatgpt.png".to_owned(),
+            categories: Vec::new(),
+        };
+        let state = TaskVisualState {
+            id: TaskEntryId::new("window"),
+            app_id: DesktopAppId::new("Chatgpt.desktop"),
+            window: None,
+            icon_name: "Chatgpt.desktop".to_owned(),
+            running: true,
+            focused: false,
+            minimized: false,
+            unresponsive: false,
+            attention: false,
+        };
+        assert_eq!(
+            task_icon_name(&mut Vec::new(), &state, std::slice::from_ref(&app)),
+            app.icon_name
+        );
+        let mut conflicting = app.clone();
+        conflicting.id = DesktopAppId::new("CHATGPT.desktop");
+        conflicting.icon_name = "other".to_owned();
+        assert_eq!(
+            desktop_icon_for_normalized_id(&[app, conflicting], "Chatgpt.desktop"),
             None
         );
     }
