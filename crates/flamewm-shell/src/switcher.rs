@@ -169,6 +169,26 @@ pub fn fullscreen_focus_target(snapshot: &ShellSnapshot) -> Option<(Rect, f32)> 
         })
 }
 
+/// Card targets for every active output: connected outputs with a positive size, in snapshot
+/// order, each paired with its shell UI scale. Disconnected and zero-size outputs are excluded.
+#[must_use]
+pub fn output_targets(snapshot: &ShellSnapshot) -> Vec<(Rect, f32)> {
+    snapshot
+        .displays
+        .outputs
+        .iter()
+        .filter(|output| {
+            output.connected && output.geometry.width > 0 && output.geometry.height > 0
+        })
+        .map(|output| {
+            (
+                output.geometry,
+                f32::from(output.shell_scale_percent) / 100.0,
+            )
+        })
+        .collect()
+}
+
 /// Label for one row: the title, else the application class, else a fixed word.
 #[must_use]
 pub fn row_label(entry: &SwitcherEntry) -> &str {
@@ -431,29 +451,67 @@ pub fn switcher_icon_name(app_id: &str, applications: &[DesktopApplication]) -> 
     GENERIC_APP_ICON.to_owned()
 }
 
-/// Owns the single retained overlay surface and its show/hide timing.
+/// Output targets a switcher paint can place cards on: one `(output, scale)` or a list of them.
+pub trait SwitcherTargets {
+    /// Expands into one `(output, scale)` per active output.
+    fn switcher_targets(self) -> Vec<(Rect, f32)>;
+}
+
+impl SwitcherTargets for (Rect, f32) {
+    fn switcher_targets(self) -> Vec<(Rect, f32)> {
+        vec![self]
+    }
+}
+
+impl SwitcherTargets for Vec<(Rect, f32)> {
+    fn switcher_targets(self) -> Vec<(Rect, f32)> {
+        self
+    }
+}
+
+/// Owns the retained overlay surfaces, one per active output, and their show/hide timing.
 #[derive(Default)]
 pub struct SwitcherController {
     frame: Option<SwitcherFrame>,
     show_at: Option<Instant>,
     visible: bool,
     dirty: bool,
-    surface: Option<SurfaceHandle>,
-    /// The frame whose rows the document last painted. Resolved entries carry no pixel bytes, so
+    surfaces: Vec<SurfaceHandle>,
+    /// Output rects and scales the surfaces were last placed and painted on.
+    targets: Vec<(Rect, f32)>,
+    /// The frame whose rows the documents last painted. Resolved entries carry no pixel bytes, so
     /// keeping this copy costs only labels and shared handles. A highlight-only paint leaves it
     /// alone: the rows on screen are unchanged, so the copy still describes them.
     painted: Option<SwitcherFrame>,
-    /// Settings last projected into the document. A selection move repeats with the same settings,
-    /// so the projection runs only when they change or the surface is new. Compared by value, not by
+    /// Settings last projected into the documents. A selection move repeats with the same settings,
+    /// so the projection runs only when they change or a surface is new. Compared by value, not by
     /// revision: a derived value such as `wallpaperMeanRgb` changes with the revision unchanged.
     projected_settings: Option<SettingsSnapshot>,
 }
 
 impl SwitcherController {
-    /// The retained overlay surface, once created. Icon results for switcher rows repaint it.
+    /// The retained overlay surface on the first output, once created. Icon results for switcher
+    /// rows repaint every surface (see [`Self::surfaces`]).
     #[must_use]
     pub fn surface(&self) -> Option<SurfaceHandle> {
-        self.surface
+        self.surfaces.first().copied()
+    }
+
+    /// Every retained overlay surface, one per active output.
+    pub fn surfaces(&self) -> impl Iterator<Item = SurfaceHandle> + '_ {
+        self.surfaces.iter().copied()
+    }
+
+    /// True while the card is visible.
+    #[must_use]
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Whether the active output set differs from the one the card was last placed on.
+    #[must_use]
+    pub fn targets_changed(&self, targets: &[(Rect, f32)]) -> bool {
+        self.targets.as_slice() != targets
     }
 
     /// The pending show deadline, if the card is waiting out its hold delay.
@@ -467,26 +525,36 @@ impl SwitcherController {
     }
 
     /// Applies at most one WM snapshot, shows the card when its delay has passed, and repaints
-    /// only when the content changed. `target` is the output and scale the card centres on.
-    pub fn update(
+    /// only when the content changed. `target` yields one `(output, scale)` per active output.
+    pub fn update<T: SwitcherTargets>(
         &mut self,
         runtime: &mut SurfaceRuntime,
         frame: Option<SwitcherFrame>,
-        target: impl FnOnce() -> (Rect, f32),
+        target: impl FnOnce() -> T,
         settings: Option<&SettingsSnapshot>,
         icons: SwitcherIcons<'_>,
         now: Instant,
     ) -> Result<(), UiBackendError> {
         if let Some(frame) = frame {
             if self.apply(frame, now) {
-                return match self.surface {
-                    Some(surface) => runtime.hide(surface),
-                    None => Ok(()),
-                };
+                return hide_all(runtime, &self.surfaces);
             }
         }
         self.advance_show(now);
-        if !self.visible || !self.dirty {
+        if !self.visible {
+            return Ok(());
+        }
+        let targets = target().switcher_targets();
+        if targets.is_empty() {
+            hide_all(runtime, &self.surfaces)?;
+            self.targets = targets;
+            self.dirty = true;
+            return Ok(());
+        }
+        if self.targets.as_slice() != targets.as_slice() {
+            self.dirty = true;
+        }
+        if !self.dirty {
             return Ok(());
         }
         self.dirty = false;
@@ -509,9 +577,10 @@ impl SwitcherController {
             (Some(settings), Some(projected)) => settings == projected,
             _ => false,
         };
-        if !rows_changed
+        if targets.as_slice() == self.targets.as_slice()
+            && !rows_changed
             && settings_unchanged
-            && self.surface.is_some()
+            && !self.surfaces.is_empty()
             && self
                 .painted
                 .as_ref()
@@ -527,7 +596,7 @@ impl SwitcherController {
             &frame,
             rows_changed,
             painted.as_ref(),
-            target,
+            &targets,
             settings,
             icons,
         );
@@ -541,10 +610,14 @@ impl SwitcherController {
             }),
             Err(_) => None,
         };
+        if result.is_ok() {
+            self.targets = targets;
+        }
         // A failed paint left the document stale: keep the card dirty so the next tick that
         // reaches `update` retries. No timer is armed; the caller logs each error rate-limited.
         if result.is_err() {
             self.dirty = true;
+            self.projected_settings = None;
         }
         self.frame = Some(frame);
         result
@@ -566,8 +639,9 @@ impl SwitcherController {
     fn apply(&mut self, frame: SwitcherFrame, now: Instant) -> bool {
         if !frame.open {
             let was_visible = self.visible;
+            let surfaces = std::mem::take(&mut self.surfaces);
             *self = Self {
-                surface: self.surface,
+                surfaces,
                 ..Self::default()
             };
             return was_visible;
@@ -600,54 +674,95 @@ impl SwitcherController {
         frame: &SwitcherFrame,
         rows_changed: bool,
         previous: Option<&SwitcherFrame>,
-        target: impl FnOnce() -> (Rect, f32),
+        targets: &[(Rect, f32)],
         settings: Option<&SettingsSnapshot>,
         icons: SwitcherIcons<'_>,
     ) -> Result<(), UiBackendError> {
-        let (output, scale) = target();
-        let surface = if let Some(surface) = self.surface {
-            surface
-        } else {
-            let surface = create(runtime)?;
-            self.surface = Some(surface);
-            self.projected_settings = None;
-            surface
-        };
-        let scale = runtime.apply_output_scale(surface, scale)?;
-        let (width, height) = card_size(frame.entries.len());
-        let width = (width as f32 * scale).round() as i32;
-        let height = (height as f32 * scale).round() as i32;
-        let card = placement(output, width, height);
-        if let Some(settings) = settings {
-            // The projection is a pure function of the settings, so unchanged settings leave the
-            // document as it is and the cycle skips the whole-document rewrite.
-            if self.projected_settings.as_ref() != Some(settings) {
-                runtime.with_document(surface, |document| {
-                    settings_projection::project(document, settings, SurfaceKind::Switcher)
-                })?;
-                self.projected_settings = Some(settings.clone());
+        let old_len = self.surfaces.len();
+        while self.surfaces.len() > targets.len() {
+            if let Some(surface) = self.surfaces.pop() {
+                let _ = runtime.destroy(surface);
             }
-            let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
-            runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
-        let icon_px = switcher_icon_device_px(scale);
-        runtime.with_document(surface, |document| {
-            if rows_changed {
-                paint_scaled(document, frame, previous, icons, icon_px)
-            } else {
-                // Same rows: only the highlight moved, so the row nodes keep what they show.
-                paint_highlight(document, frame)
+        while self.surfaces.len() < targets.len() {
+            let surface = create(runtime)?;
+            self.surfaces.push(surface);
+        }
+        let (width, height) = card_size(frame.entries.len());
+        let project_settings = self.projected_settings.as_ref() != settings;
+        let SwitcherIcons {
+            applications,
+            mut loader,
+        } = icons;
+        for (index, &(output, scale)) in targets.iter().enumerate() {
+            let surface = self.surfaces[index];
+            let fresh = index >= old_len;
+            let scale = runtime.apply_output_scale(surface, scale)?;
+            let width = (width as f32 * scale).round() as i32;
+            let height = (height as f32 * scale).round() as i32;
+            let card = placement(output, width, height);
+            if let Some(settings) = settings {
+                // The projection is a pure function of the settings, so unchanged settings leave
+                // the document as it is and the cycle skips the whole-document rewrite.
+                if project_settings || fresh {
+                    runtime.with_document(surface, |document| {
+                        settings_projection::project(document, settings, SurfaceKind::Switcher)
+                    })?;
+                }
+                let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
+                runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
             }
-        })?;
-        runtime.move_resize(
-            surface,
-            card.x,
-            card.y,
-            card.width as u32,
-            card.height as u32,
-        )?;
-        runtime.show(surface)?;
-        runtime.redraw(surface)
+            let icon_px = switcher_icon_device_px(scale);
+            let surface_rows_changed = rows_changed || fresh;
+            let surface_previous = if fresh { None } else { previous };
+            runtime.with_document(surface, |document| {
+                if surface_rows_changed {
+                    paint_scaled(
+                        document,
+                        frame,
+                        surface_previous,
+                        SwitcherIcons {
+                            applications,
+                            loader: loader.as_deref_mut(),
+                        },
+                        icon_px,
+                    )
+                } else {
+                    // Same rows: only the highlight moved, so the row nodes keep what they show.
+                    paint_highlight(document, frame)
+                }
+            })?;
+            runtime.move_resize(
+                surface,
+                card.x,
+                card.y,
+                card.width as u32,
+                card.height as u32,
+            )?;
+            runtime.show(surface)?;
+            runtime.redraw(surface)?;
+        }
+        self.projected_settings = settings.cloned();
+        Ok(())
+    }
+}
+
+/// Hides every retained surface, attempting all of them even if one hide fails.
+fn hide_all(
+    runtime: &mut SurfaceRuntime,
+    surfaces: &[SurfaceHandle],
+) -> Result<(), UiBackendError> {
+    let mut first_error = None;
+    for &surface in surfaces {
+        if let Err(error) = runtime.hide(surface)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -1093,6 +1208,68 @@ mod tests {
         let output = Rect::new(1920, 0, 1000, 800);
         assert_eq!(placement(output, 400, 200), Rect::new(2220, 300, 400, 200));
         assert_eq!(placement(output, 2000, 2000), Rect::new(1920, 0, 1000, 800));
+    }
+
+    fn output(
+        id: &str,
+        geometry: Rect,
+        connected: bool,
+        scale_percent: u16,
+    ) -> flamewm_api::display::OutputSnapshot {
+        flamewm_api::display::OutputSnapshot {
+            id: flamewm_api::OutputId::new(id),
+            connector: id.to_owned(),
+            edid_identity: String::new(),
+            connected,
+            primary: false,
+            geometry,
+            current_mode: flamewm_api::ModeId(1),
+            modes: Vec::new(),
+            shell_scale_percent: scale_percent,
+            rotation: flamewm_api::display::Rotation::Normal,
+        }
+    }
+
+    #[test]
+    fn switcher_targets_accept_one_output_or_many() {
+        let left = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(
+            (left, 1.0).switcher_targets(),
+            vec![(left, 1.0)],
+            "a single output keeps the legacy one-target paint"
+        );
+        let both = vec![(left, 1.0), (Rect::new(1920, 0, 1280, 1024), 1.5)];
+        assert_eq!(both.clone().switcher_targets(), both);
+    }
+
+    #[test]
+    fn output_targets_include_every_active_output_with_a_positive_size() {
+        let mut snapshot = ShellSnapshot::default();
+        let left = Rect::new(0, 0, 1920, 1080);
+        let right = Rect::new(1920, 0, 1280, 1024);
+        snapshot.displays.outputs = vec![
+            output("LEFT", left, true, 100),
+            output("OFF", Rect::new(0, 0, 800, 600), false, 100),
+            output("ZERO", Rect::new(0, 0, 0, 1080), true, 100),
+            output("RIGHT", right, true, 150),
+        ];
+        assert_eq!(
+            output_targets(&snapshot),
+            vec![(left, 1.0), (right, 1.5)],
+            "disconnected and zero-size outputs stay excluded"
+        );
+        // Every active output gets the same card, centred on its own rectangle.
+        let (width, height) = card_size(2);
+        assert_eq!(
+            placement(left, width, height),
+            Rect::new(750, 488, 420, 104)
+        );
+        assert_eq!(
+            placement(right, width, height),
+            Rect::new(2350, 460, 420, 104)
+        );
+        snapshot.displays.outputs.clear();
+        assert_eq!(output_targets(&snapshot), Vec::new());
     }
 
     #[test]

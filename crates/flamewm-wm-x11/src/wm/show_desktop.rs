@@ -91,6 +91,11 @@ impl<C: Connection> Wm<'_, C> {
         let Some((saved, active)) = self.show_desktop.finish() else {
             return Ok(());
         };
+        // A minimize still in flight has not set `minimized` yet; land it first so a quick
+        // show-then-restore still restores every saved window instead of losing the set.
+        for &window in &saved {
+            self.land_restore_flight(window)?;
+        }
         let targets = select_to_restore(&saved, |window| {
             self.clients
                 .get(&window)

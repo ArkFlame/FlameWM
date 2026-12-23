@@ -232,7 +232,7 @@ impl ShellLoop {
                     }
                 }
                 DependentSurface::Switcher => {
-                    if let Some(surface) = self.switcher.surface() {
+                    for surface in self.switcher.surfaces() {
                         if matches!(runtime.with_document(surface, apply), Ok(true)) {
                             let _ = runtime.redraw(surface);
                         }

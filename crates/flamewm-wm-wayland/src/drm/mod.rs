@@ -1049,14 +1049,14 @@ fn scanout_candidate(
             });
         (any_layer, ignore_panel, top_panel_visible)
     };
-    // The shell centres the card on the focused fullscreen window's output (see `switcher_card_bound`).
-    // `None` (no focused fullscreen window) keeps the veto; a bound on another output lets scanout stay.
+    // The shell paints the card on every active output, so its bounds are not known per output;
+    // `None` vetoes scanout on every output while the switcher is open.
     let switcher_over_surface = state
         .control
         .as_ref()
         .is_some_and(|control| control.switcher_open())
         && crate::scanout_overlay_veto::switcher_card_overlaps(
-            state.switcher_card_bound(),
+            None,
             (output_rect.x, output_rect.y, output_rect.w, output_rect.h),
         );
     let overlay_veto =

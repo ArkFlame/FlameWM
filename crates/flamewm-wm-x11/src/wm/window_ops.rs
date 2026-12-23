@@ -674,6 +674,36 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Lands a running minimize/restore flight so the committed minimized state is current.
+    pub(super) fn land_restore_flight(&mut self, client: Window) -> Result<(), ReplyError> {
+        if matches!(
+            self.animator.running(client),
+            Some(Effect::Minimize | Effect::Restore)
+        ) && let Some(landed) = self.animator.cancel(client)
+        {
+            self.finish_transition(client, landed)?;
+        }
+        Ok(())
+    }
+
+    /// Lands every running restore flight in one pass. Leaving show-desktop starts a restore
+    /// flight per window; committing a switcher selection needs the chosen window focused last,
+    /// not whichever asynchronous flight happens to finish last.
+    pub(super) fn land_restore_flights(&mut self) -> Result<(), ReplyError> {
+        let restoring: Vec<Window> = self
+            .clients
+            .keys()
+            .copied()
+            .filter(|&client| self.animator.running(client) == Some(Effect::Restore))
+            .collect();
+        for client in restoring {
+            if let Some(Effect::Restore) = self.animator.cancel(client) {
+                self.finish_transition(client, Effect::Restore)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn toggle_maximize(&mut self, client: Window) -> Result<(), ReplyError> {
         // A toggle during a running maximize/unmaximize flight must invert that flight's landing.
         self.land_maximize_flight(client)?;

@@ -94,6 +94,18 @@ pub(crate) fn switcher_order(
     out
 }
 
+/// Whether a managed normal window belongs in the Alt+Tab list. Minimized windows stay listed:
+/// revealing the desktop minimizes them and the next Alt+Tab must still reach every window.
+pub(crate) fn switcher_window_eligible(
+    kind: WindowKind,
+    _minimized: bool,
+    sticky: bool,
+    workspace: usize,
+    current: usize,
+) -> bool {
+    kind == WindowKind::Normal && (sticky || workspace == current)
+}
+
 /// Modifier bits that hold the switcher open. Alt is the default chord; `NumLock` and `CapsLock`
 /// never count as part of it.
 pub(crate) const CHORD_MODS: u16 = MOD_ALT;
@@ -644,7 +656,13 @@ impl<C: Connection> Wm<'_, C> {
         let current = self.current_workspace;
         Ok(switcher_order(self.mru.order(), &stack, |client| {
             self.clients.get(&client).is_some_and(|state| {
-                state.kind == WindowKind::Normal && (state.sticky || state.workspace == current)
+                switcher_window_eligible(
+                    state.kind,
+                    state.minimized,
+                    state.sticky,
+                    state.workspace,
+                    current,
+                )
             })
         }))
     }
@@ -911,9 +929,11 @@ impl<C: Connection> Wm<'_, C> {
         let Some(target) = target.filter(|target| self.clients.contains_key(target)) else {
             return Ok(());
         };
-        // A window pick leaves a shown desktop first, so the windows it hid come back.
+        // A window pick leaves a shown desktop first, so the windows it hid come back. Land the
+        // restore flights synchronously so the picked window is focused and raised last.
         if self.show_desktop.is_shown() {
             self.toggle_show_desktop()?;
+            self.land_restore_flights()?;
         }
         let others: Vec<Window> = self
             .fullscreen_clients()
@@ -936,6 +956,7 @@ impl<C: Connection> Wm<'_, C> {
             // (or leaves both to the restore flight's end state), so a following `focus` would
             // repeat the configure ABOVE, the root tree read and the active/client-list publishes.
             self.restore_minimized(target)?;
+            self.land_restore_flight(target)?;
         } else {
             self.focus(target)?;
         }
@@ -1088,6 +1109,41 @@ mod tests {
         // Stack top first: 9 is never focused and sits on top.
         let order = switcher_order(&[2, 4, 7], &[9, 4, 3, 2], |w| w != 7);
         assert_eq!(order, vec![2, 4, 9, 3]);
+    }
+
+    #[test]
+    fn minimized_windows_stay_eligible_for_the_switcher() {
+        assert!(switcher_window_eligible(
+            WindowKind::Normal,
+            true,
+            false,
+            0,
+            0
+        ));
+        assert!(switcher_window_eligible(
+            WindowKind::Normal,
+            false,
+            false,
+            1,
+            1
+        ));
+        assert!(!switcher_window_eligible(
+            WindowKind::Normal,
+            false,
+            false,
+            0,
+            1
+        ));
+        assert!(!switcher_window_eligible(
+            WindowKind::Dock,
+            false,
+            true,
+            0,
+            0
+        ));
+        // After the Desktop row minimizes every window, the next open keeps every window.
+        let order = switcher_list(switcher_order(&[2, 1], &[1, 2], |_| true));
+        assert_eq!(order, vec![2, 1, DESKTOP_ENTRY]);
     }
 
     #[test]
