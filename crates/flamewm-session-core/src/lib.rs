@@ -1501,6 +1501,7 @@ mod tests {
         let root = cursor_test_root("env");
         // Session search root is <data_root>/icons. Installed MacTahoe is detect-only.
         install_cursor_theme(&root.join("icons"), MACTAHOE_CURSOR_THEME_ID);
+        install_cursor_theme(&root.join("icons"), CURSOR_THEME_ID);
         let paths = SessionPaths {
             bindir: "/usr/bin".into(),
             config_home: "/home/test/.config".into(),

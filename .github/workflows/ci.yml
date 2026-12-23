@@ -63,7 +63,7 @@ jobs:
           pactl set-default-sink ci_null
           test "$(pactl get-default-sink)" = ci_null
           pactl info
-      - run: cargo test --workspace --all-features --all-targets
+      - run: cargo test --workspace --all-features --all-targets --no-fail-fast
         env:
           XDG_RUNTIME_DIR: /tmp/flamewm-xdg-runtime
 
