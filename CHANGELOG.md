@@ -1,10 +1,14 @@
-## 0.2.60 — issues #425–#429
+## 0.2.60 — issues #425–#441
 
 - Print opens a fullscreen region selector on X11 and Wayland; Shift+Print captures the full screen (#425).
 - Titlebar minimize, maximize and close act on release over the pressed control (#426).
 - Brave keeps the profile's existing encryption backend when launched from FlameWM (#427).
 - Wi-Fi: simpler network list and a separate password dialog (#428).
 - Explorer: context-menu targeting and a clearer Properties dialog (#429).
+- Notifications use the shell surface colour and stay clear of the taskbar (#434).
+- X11: geometry-only configure requests no longer raise docks over fullscreen windows (#437).
+- Wayland: output settings follow the connector across hotplug (#438).
+- Taskbar entries share an inset, translucent rounded hover highlight (#441).
 
 ## 0.2.59 — issue and pull request sweep
 
