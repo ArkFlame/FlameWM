@@ -91,8 +91,7 @@ impl State {
             }
             ACTION_WINDOW_MINIMIZE => {
                 if let Some(id) = self.focused {
-                    self.model.minimize(id);
-                    self.refocus();
+                    self.minimize_window(id);
                 }
             }
             ACTION_WINDOW_MAXIMIZE => {

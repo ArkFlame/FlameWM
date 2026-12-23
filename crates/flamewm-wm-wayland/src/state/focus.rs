@@ -367,6 +367,26 @@ impl State {
         true
     }
 
+    /// Hide a window immediately, regardless of an outstanding client configure.
+    /// All minimize entry points share the same focus and repaint transition.
+    pub(crate) fn minimize_window(&mut self, id: WindowId) {
+        if self.model.get(id).is_none_or(|window| window.minimized) {
+            return;
+        }
+        self.model.minimize(id);
+        self.dismiss_popup_grab_if_root_hidden();
+        if self.focused == Some(id) {
+            self.refocus();
+        }
+        // Refocusing may have sent a deactivation configure to the hidden window.
+        // Its acknowledgement must not hold the visible outputs' repaint.
+        self.geometry_txn.forget(id);
+        if self.pending_configure == Some(id) {
+            self.pending_configure = None;
+        }
+        self.request_redraw();
+    }
+
     /// Focuses the topmost visible window, or clears focus when the workspace is empty.
     pub fn refocus(&mut self) {
         // A pointer move or resize on a window that a shortcut just minimised or sent to another
