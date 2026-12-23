@@ -704,11 +704,12 @@ mod tests {
     // build time, so they are stripped; the app-slot images stay in the digest.
     // Re-pinned 287_960 -> 288_574 for 0.2.59: intended `dock.html` / `flamewm.css` changes
     // (dock +N overflow and pin cap #120, weather tray centering).
+    // Re-pinned 288_574 -> 288_618 for the inset taskbar hover pill in flamewm.css (#441).
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, Some(r#"<img class="symbolic-icon""#)),
-            (288_574, 7_831_523_528_877_061_664)
+            (288_618, 17_951_221_344_581_979_294)
         );
     }
 

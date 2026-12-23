@@ -457,7 +457,7 @@ mod css_contract_tests {
     fn shell_pressed_state_uses_pressed_token() {
         assert_eq!(
             decl(SHELL_CSS, ".task-button:active", "background"),
-            "var(--pressed-fill)"
+            "var(--entry-pressed)"
         );
         assert_eq!(
             decl(SHELL_CSS, ".show-desktop:active", "background"),
