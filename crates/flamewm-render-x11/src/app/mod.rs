@@ -853,6 +853,7 @@ impl X11App {
             CursorKind::Pointer,
             CursorKind::Text,
             CursorKind::Move,
+            CursorKind::Grabbing,
             CursorKind::ResizeHorizontal,
             CursorKind::ResizeVertical,
             CursorKind::ResizeNorthWestSouthEast,

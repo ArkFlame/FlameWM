@@ -53,7 +53,7 @@ pub const CONTROL_ORDER: [FrameControl; 3] = [
 pub const fn cursor_for_region(region: FrameRegion) -> CursorKind {
     match region {
         FrameRegion::Resize(edges) => cursor_for_edges(edges),
-        FrameRegion::TitleDrag => CursorKind::Move,
+        FrameRegion::TitleDrag => CursorKind::Default,
         FrameRegion::Control(_) | FrameRegion::Client => CursorKind::Default,
     }
 }
@@ -361,7 +361,7 @@ mod tests {
             cursor_for_region(FrameRegion::Resize(ResizeEdges::bottom_left())),
             C::ResizeNorthEastSouthWest
         );
-        assert_eq!(cursor_for_region(FrameRegion::TitleDrag), C::Move);
+        assert_eq!(cursor_for_region(FrameRegion::TitleDrag), C::Default);
         assert_eq!(
             cursor_for_region(FrameRegion::Control(FrameControl::Close)),
             C::Default

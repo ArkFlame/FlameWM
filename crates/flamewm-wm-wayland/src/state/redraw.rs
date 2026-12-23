@@ -576,10 +576,18 @@ impl State {
         )
     }
 
-    /// Recomputes [`Self::cursor_status`]: a decoration resize cursor under the pointer wins over
-    /// the client's request, which is kept so leaving the handle restores it.
+    /// Recompute the cursor from the active titlebar move, decoration, or client.
     pub fn refresh_cursor_status(&mut self) {
+        let titlebar_drag = matches!(
+            self.grab,
+            Some(Grab::Move {
+                titlebar: true,
+                activated: true,
+                ..
+            })
+        );
         let wanted = match self.decor_cursor {
+            _ if titlebar_drag => CursorImageStatus::Named(CursorIcon::Grabbing),
             Some(icon) => CursorImageStatus::Named(icon),
             None => self.client_cursor_status.clone(),
         };
