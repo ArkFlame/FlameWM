@@ -24,8 +24,11 @@ pub fn reduce_owned(
             match target.region {
                 FrameRegion::TitleDrag => {
                     let (start_mode, start_rect) = match state.placement.mode {
-                        PlacementMode::Fullscreen => return (state, vec![FrameEffect::Noop]),
-                        PlacementMode::Maximized | PlacementMode::Snapped(_) => {
+                        // Fullscreen has no titlebar, but the WM's modifier-drag also
+                        // enters here. Detach only after the normal move threshold.
+                        PlacementMode::Fullscreen
+                        | PlacementMode::Maximized
+                        | PlacementMode::Snapped(_) => {
                             // Re-anchor the floating restore rect to the visible frame.
                             let visible_anchor = move_anchor(
                                 pointer,
@@ -51,6 +54,9 @@ pub fn reduce_owned(
                             (PlacementMode::Floating, state.placement.current)
                         }
                     };
+                    if state.placement.mode == PlacementMode::Fullscreen {
+                        state.last_title_click = None;
+                    }
                     let anchor = move_anchor(pointer, start_rect, state.extents.titlebar_h);
                     state.pre_activation_placement = None;
                     state.session.begin_move(MoveSession {
@@ -144,6 +150,14 @@ pub fn reduce_owned(
                     }
                     None => (state, Vec::new()),
                 };
+                // A modifier click on a fullscreen client is never a titlebar click.
+                if state.placement.mode == PlacementMode::Fullscreen {
+                    let mut state = state;
+                    state.session = InteractionSession::Idle;
+                    state.last_title_click = None;
+                    effects.push(FrameEffect::Ungrab);
+                    return (state, effects);
+                }
                 let (next, click) = title_click_release(state, pointer, time_ms);
                 effects.extend(click);
                 (next, effects)
@@ -367,9 +381,14 @@ fn undo_move_activation(
     start: PlacementSnapshot,
 ) -> (ControllerState, Vec<FrameEffect>) {
     if let Some(before) = state.pre_activation_placement.take() {
-        // Leaving a snapped or maximized placement reconfigured the native frame at activation.
+        // Leaving a tiled or fullscreen placement reconfigured the frame at activation.
         state.placement = before;
-        let effects = full_configure(before.current, state.extents);
+        let extents = if before.mode == PlacementMode::Fullscreen {
+            super::super::geometry::FrameExtents::new(0, 0)
+        } else {
+            state.extents
+        };
+        let effects = full_configure(before.current, extents);
         return (state, effects);
     }
     // A floating move only moved the stored rect while the frame stayed still (outline mode);

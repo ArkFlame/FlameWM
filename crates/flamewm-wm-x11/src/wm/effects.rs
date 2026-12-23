@@ -669,6 +669,9 @@ impl<C: Connection> Wm<'_, C> {
                 PlacementMode::Maximized | PlacementMode::Snapped(_)
             )
             && next.placement.mode == PlacementMode::Floating;
+        let fullscreen_changed_during_drag = matches!(pre_session, InteractionSession::Move(_))
+            && (placement == PlacementMode::Fullscreen)
+                != (next.placement.mode == PlacementMode::Fullscreen);
         let pointer = match event {
             FrameEvent::Press { pointer, .. }
             | FrameEvent::Motion { pointer }
@@ -728,6 +731,12 @@ impl<C: Connection> Wm<'_, C> {
         if result.is_ok() && drag_away_from_tiled {
             self.mark_windows();
             self.publish_window_state(client)?;
+        }
+        if result.is_ok() && fullscreen_changed_during_drag {
+            self.sync_input_child_mapping(client)?;
+            self.mark_windows();
+            self.publish_window_state(client)?;
+            self.reconcile_frame_redirects();
         }
         result
     }

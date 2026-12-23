@@ -125,6 +125,10 @@ impl<C: Connection> Wm<'_, C> {
         );
         if let Some(controller) = controller.as_mut() {
             controller.last_title_click = last_title_click;
+            controller.pre_activation_placement = self
+                .sessions
+                .get(&client)
+                .and_then(|session| session.pre_activation_placement);
         }
         controller
     }

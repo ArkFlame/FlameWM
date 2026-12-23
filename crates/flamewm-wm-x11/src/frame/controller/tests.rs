@@ -447,6 +447,41 @@ fn cancel_after_an_activated_maximized_move_restores_the_maximized_window() {
 }
 
 #[test]
+fn fullscreen_modifier_drag_detaches_only_after_motion_and_cancel_restores_fullscreen() {
+    let (mut fullscreen, _) = reduce(&floating_state(), FrameEvent::ToggleFullscreen);
+    // The live controller supplies decoration extents for a possible exit from fullscreen.
+    fullscreen.extents = EXT;
+    let original = fullscreen.placement;
+    let (pressed, grab) = reduce(&fullscreen, press(1, 960, 540));
+    assert_eq!(pressed.placement, original);
+    assert!(matches!(grab.as_slice(), [FrameEffect::Grab { .. }]));
+    let (still, _) = reduce(&pressed, motion(961, 540));
+    assert_eq!(still.placement, original);
+    let (moving, effects) = reduce(&still, motion(1010, 560));
+    assert_eq!(moving.placement.mode, PlacementMode::Floating);
+    assert_eq!(moving.placement.current.w, START.w);
+    assert!(has_full_configure(&effects));
+    let (cancelled, effects) = reduce(&moving, FrameEvent::Cancel);
+    assert_eq!(cancelled.placement, original);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, FrameEffect::ConfigureClientLocal { x: 0, y: 0, .. }))
+    );
+}
+
+#[test]
+fn fullscreen_modifier_click_keeps_fullscreen_and_does_not_count_as_title_click() {
+    let (mut fullscreen, _) = reduce(&floating_state(), FrameEvent::ToggleFullscreen);
+    fullscreen.extents = EXT;
+    let (pressed, _) = reduce(&fullscreen, press(1, 960, 540));
+    let (released, effects) = reduce(&pressed, release_at(960, 540, 1000));
+    assert_eq!(released.placement, fullscreen.placement);
+    assert!(released.last_title_click.is_none());
+    assert!(effects.contains(&FrameEffect::Ungrab));
+}
+
+#[test]
 fn maximized_drag_beyond_the_slop_moves_instead_of_restoring_the_click() {
     let (s1, _) = reduce(&maximized_state(), press(1, 150, 120));
     let (s2, _) = reduce(&s1, motion(200, 170));

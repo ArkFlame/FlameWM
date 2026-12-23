@@ -101,6 +101,7 @@ pub fn store_controller(
     entry.session = next.session;
     entry.placement = next.placement;
     entry.last_title_click = next.last_title_click;
+    entry.pre_activation_placement = next.pre_activation_placement;
     if let Some(state) = client_state {
         if next.outline_drag() {
             // The native frame keeps its committed rect until release; paint and shape read
@@ -183,5 +184,34 @@ mod tests {
         let (second, _) = title_release(&build(floating_placement()), 1300);
         // Rebuilt without seeding: a click is not carried, so this is a first click.
         assert_eq!(second.placement.mode, PlacementMode::Floating);
+    }
+
+    #[test]
+    fn activated_fullscreen_drag_snapshot_survives_store() {
+        let (fullscreen, _) = step(&build(floating_placement()), FrameEvent::ToggleFullscreen);
+        let (pressed, _) = step(
+            &fullscreen,
+            FrameEvent::Press {
+                source: 1,
+                pointer: RootPoint::new(960, 540),
+            },
+        );
+        let (moving, _) = step(
+            &pressed,
+            FrameEvent::Motion {
+                pointer: RootPoint::new(1010, 560),
+            },
+        );
+        let mut sessions = HashMap::new();
+        store_controller(&mut sessions, None, 7, &moving);
+        assert_eq!(
+            sessions[&7].pre_activation_placement,
+            Some(fullscreen.placement)
+        );
+        let mut rebuilt = build(sessions[&7].placement);
+        rebuilt.session = sessions[&7].session;
+        rebuilt.pre_activation_placement = sessions[&7].pre_activation_placement;
+        let (cancelled, _) = step(&rebuilt, FrameEvent::Cancel);
+        assert_eq!(cancelled.placement, fullscreen.placement);
     }
 }
