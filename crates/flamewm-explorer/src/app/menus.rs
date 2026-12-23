@@ -341,6 +341,7 @@ impl ExplorerApp {
         let selected = self.selected();
         let paths = self.selected_files();
         if paths.len() > 1
+            && (cmd != "properties" || (self.context_on_entry && self.context_place.is_none()))
             && [
                 "open",
                 "openwith",
@@ -492,7 +493,7 @@ impl ExplorerApp {
                 }
             }
             "properties" => {
-                if let Some(path) = self.context_place_path().or(selected) {
+                if let Some(path) = self.properties_menu_target() {
                     self.open_properties(path);
                 }
             }
@@ -573,6 +574,18 @@ impl ExplorerApp {
         }
         self.context = None;
         self.context_place = None;
+    }
+
+    /// Properties describes the menu target, not a selection left over from
+    /// another menu. The background represents the directory being viewed.
+    pub(crate) fn properties_menu_target(&self) -> Option<PathBuf> {
+        if self.context_place.is_some() {
+            self.context_place_path()
+        } else if self.context_on_entry {
+            self.selected()
+        } else {
+            Some(self.model.tab().path().to_path_buf())
+        }
     }
 
     pub(crate) fn open_properties(&mut self, path: PathBuf) {

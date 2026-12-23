@@ -384,6 +384,15 @@ impl ExplorerApp {
         self.context_scroll = 0;
     }
 
+    fn open_background_context(&mut self, x: f32, y: f32) {
+        self.context_on_entry = false;
+        self.context_place = None;
+        self.context_field = false;
+        self.context = Some((x, y));
+        self.menu_overflow = false;
+        self.context_scroll = 0;
+    }
+
     /// Whether a rubber Motion to `(x,y)` changes the window rows the band covers (`rubber_rows`). Only such a
     /// move can flip a row's selection, so only it needs the painted-slot scan. A corner that stays inside the
     /// same rows leaves `band_update` with the same desired rows, so the overlay alone is repainted.
@@ -663,11 +672,7 @@ impl ExplorerApp {
             // The X11 runtime dispatches Press only for button 1 (buttons 2 and 3 fire on Release, see
             // `event_loop.rs`), so secondary menus open on Release; the shell dock menu does the same.
             if e.button == 3 && e.phase == UiActionPhase::Release && e.inside {
-                self.context_on_entry = false;
-                self.context_field = false;
-                self.context = Some((e.x, e.y));
-                self.menu_overflow = false;
-                self.context_scroll = 0;
+                self.open_background_context(e.x, e.y);
                 self.rubber = None;
                 // A context click during a band drag cancels it and restores the selection from press.
                 self.model.tab_mut().band_cancel();
@@ -923,6 +928,7 @@ impl ExplorerApp {
                     self.menu_overflow = false;
                 } else {
                     self.context_on_entry = false;
+                    self.context_place = None;
                     self.context_field = false;
                     self.menu_overflow = true;
                     self.context_scroll = 0;
@@ -1302,15 +1308,18 @@ impl ExplorerApp {
             return;
         }
         if name == "menu" || name == "keysym(0xff67)" || (name == "f10" && shift) {
-            let Some(path) = self.selected() else { return };
-            let Some(slot) = (1..=self.visible_rows())
-                .find(|&slot| self.row_entry(slot).is_some_and(|entry| entry.path == path))
-            else {
-                return;
-            };
             let x = SIDEBAR_WIDTH + 8.0;
-            let y = list_top(self.model.tabs.len() > 1) + (slot as f32 - 0.5) * ROW_HEIGHT;
-            self.open_entry_context(path, x, y);
+            let top = list_top(self.model.tabs.len() > 1);
+            let selected = self.selected().and_then(|path| {
+                (1..=self.visible_rows())
+                    .find(|&slot| self.row_entry(slot).is_some_and(|entry| entry.path == path))
+                    .map(|slot| (path, slot))
+            });
+            if let Some((path, slot)) = selected {
+                self.open_entry_context(path, x, top + (slot as f32 - 0.5) * ROW_HEIGHT);
+            } else {
+                self.open_background_context(x, top);
+            }
             return;
         }
         if let Some(text) = key

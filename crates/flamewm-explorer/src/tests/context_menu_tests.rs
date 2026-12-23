@@ -61,3 +61,40 @@ fn secondary_release_does_not_activate_the_target_it_lands_on() {
     app.event(&secondary("explorer.tab.new", UiActionPhase::Release));
     assert_eq!(app.model.tabs.len(), 1);
 }
+
+#[test]
+fn background_menu_clears_sidebar_target_and_properties_uses_current_directory() {
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    app.model.tab_mut().select_one(PathBuf::from("/tmp/old-selection"));
+    app.context_place = Some(123);
+    app.event(&secondary("explorer.surface", UiActionPhase::Release));
+    assert_eq!(app.context_place, None);
+    assert!(!app.context_on_entry);
+    assert_eq!(app.properties_menu_target(), Some(PathBuf::from("/tmp")));
+    assert!(app.menu_item_enabled("properties", None, false, false, false));
+}
+
+#[test]
+fn entry_properties_uses_the_selected_entry() {
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    let path = PathBuf::from("/tmp/folder");
+    app.model.tab_mut().select_one(path.clone());
+    app.context_on_entry = true;
+    assert_eq!(app.properties_menu_target(), Some(path));
+    assert!(!app.menu_item_enabled("properties", None, false, false, false));
+    assert!(!app.menu_item_enabled("properties", app.selected().as_deref(), true, false, false));
+}
+
+#[test]
+fn keyboard_context_without_selection_opens_background_menu() {
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    app.key_inner(&UiKeyEvent {
+        phase: UiKeyPhase::Press,
+        modifiers: vec!["shift".into()],
+        key: "f10".into(),
+        text: None,
+    });
+    assert!(app.context.is_some());
+    assert!(!app.context_on_entry);
+    assert_eq!(app.properties_menu_target(), Some(PathBuf::from("/tmp")));
+}

@@ -825,7 +825,8 @@ impl ExplorerApp {
                 "copy" | "cut" | "trash" | "duplicate" => {
                     self.context_on_entry && selected.is_some()
                 }
-                "open" | "openwith" | "rename" | "properties" => {
+                "properties" => !self.context_on_entry || (!many && selected.is_some()),
+                "open" | "openwith" | "rename" => {
                     self.context_on_entry && !many && selected.is_some()
                 }
                 // Offered only for a local regular file whose format has at least one conversion target.
@@ -1852,7 +1853,13 @@ impl ExplorerApp {
                     format!("Location: {location}"),
                     format!(
                         "Size: {}",
-                        size.map_or("calculating…".to_owned(), flamewm_api::format::human_size)
+                        size.map_or_else(
+                            || "Calculating…".to_owned(),
+                            |bytes| format!(
+                                "{} ({bytes} bytes)",
+                                flamewm_api::format::human_size(bytes)
+                            ),
+                        )
                     ),
                 ];
                 if props.is_dir {
@@ -1882,19 +1889,18 @@ impl ExplorerApp {
                             .accessed
                             .map_or("unknown".to_owned(), properties::format_modified)
                     ),
-                    format!("Permissions: {}", properties::mode_string(props.mode)),
+                    format!(
+                        "Permissions: {} ({:04o})",
+                        properties::mode_string(props.mode),
+                        props.mode
+                    ),
                     format!("Owner: uid {} · group {}", props.uid, props.gid),
                 ]);
                 if let Some(desktop) = &props.desktop {
                     lines.extend(properties::desktop_lines(desktop));
                 }
                 (
-                    props
-                        .path
-                        .file_name()
-                        .unwrap_or(props.path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned(),
+                    "Properties".into(),
                     lines,
                     [Some("Edit Permissions"), None, None, Some("Close")],
                 )
@@ -2013,9 +2019,26 @@ impl ExplorerApp {
         // Keep the modal inside small windows: its CSS width (460px) and fixed top are clamped to the window.
         let dialog_w = 460f32.min(self.window.0 - 16.0).max(1.0);
         let (title, lines, buttons) = Self::dialog_model(dialog);
-        // Title, gaps and actions take about 96px; each visible body line about 20px (a wrapped line grows, so the budget is generous).
+        let properties = match dialog {
+            Dialog::Properties { props, .. } => Some(props),
+            _ => None,
+        };
+        doc.visible("properties-heading", properties.is_some())?;
+        if let Some(props) = properties {
+            let name = props.path.file_name().unwrap_or(props.path.as_os_str());
+            doc.text("properties-name", name.to_string_lossy().into_owned())?;
+            doc.visible("properties-folder-icon", props.is_dir)?;
+            doc.visible("properties-file-icon", !props.is_dir)?;
+        }
+        // Reserve room for the title, optional item heading, and actions.
         let shown = lines.len().min(DIALOG_LINE_SLOTS);
-        let dialog_h = (96.0 + 20.0 * shown as f32).min((self.window.1 - 16.0).max(96.0));
+        let chrome_h = if properties.is_some() { 176.0 } else { 104.0 };
+        let desired_body_h = 24.0 * shown as f32;
+        let dialog_h = (chrome_h + desired_body_h).min((self.window.1 - 16.0).max(96.0));
+        // The body scrolls independently, keeping the actions reachable on small
+        // windows and for long .desktop metadata values.
+        let body_h = desired_body_h.min((dialog_h - chrome_h).max(0.0));
+        doc.size("dialog-body", (dialog_w - 34.0).max(1.0), body_h)?;
         doc.size("dialog", dialog_w, dialog_h)?;
         doc.position(
             "dialog",
