@@ -1341,6 +1341,18 @@ pub(crate) fn shared_caret_positions(text: &str, size: f32) -> Option<Arc<Vec<f3
     TextStyle::new(size, 1.0, None)?.shared_carets(text)
 }
 
+/// Left and right edges, in run-relative px, of the selection between logical char boundaries
+/// `start` and `end`, in either order. Right-to-left text draws later boundaries further left, so
+/// the edges are the smaller and the larger caret position. A selection inside one run gets exactly
+/// its edges; a selection that crosses runs of different direction also covers the text between
+/// them. `None` when no font is installed or a boundary is past the end of the run.
+#[must_use]
+pub fn selection_span(text: &str, size: f32, start: usize, end: usize) -> Option<(f32, f32)> {
+    let carets = shared_caret_positions(text, size)?;
+    let (first, last) = (*carets.get(start)?, *carets.get(end)?);
+    Some((first.min(last), first.max(last)))
+}
+
 /// Char index whose caret boundary is nearest to `x` (run-relative px), clamped to the run.
 ///
 /// Inverse of [`caret_positions`]: `char_index_at(t, s, caret_positions(t, s)[k])` is `k`.
@@ -1969,6 +1981,25 @@ mod tests {
                 assert_eq!(char_index_at(&text, size, -500.0), Some(0));
             }
         }
+    }
+
+    #[test]
+    fn selection_span_orders_right_to_left_edges() {
+        if !any_font() {
+            return;
+        }
+        let text = "אבג";
+        let size = 16.0;
+        let carets = caret_positions(text, size).expect("carets");
+        let low = carets.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = carets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        // Either argument order selects the same span, and the whole run is covered.
+        assert_eq!(selection_span(text, size, 0, 3), Some((low, high)));
+        assert_eq!(selection_span(text, size, 3, 0), Some((low, high)));
+        // One letter: its two edges, left before right.
+        let (left, right) = selection_span(text, size, 0, 1).expect("span");
+        assert!(left < right);
+        assert_eq!(selection_span(text, size, 0, 4), None);
     }
 
     #[test]

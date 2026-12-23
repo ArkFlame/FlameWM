@@ -770,11 +770,23 @@ fn push_chunks<'a>(
     let estimate = char_width(font_size);
     let mut start = 0usize;
     let mut start_byte = 0usize;
+    // Lowest and highest caret position among boundaries `start..=end`. Right-to-left text draws
+    // later boundaries further left, so a chunk's width is the spread of its boundaries, not their
+    // difference, which would be negative and never wrap.
+    let first = boundaries
+        .as_ref()
+        .and_then(|b| b.first().copied())
+        .unwrap_or_default();
+    let (mut low, mut high) = (first, first);
     for (offset, (byte, character)) in text.char_indices().enumerate() {
         let end = offset + 1;
         let end_byte = byte + character.len_utf8();
         let width = match &boundaries {
-            Some(boundaries) => boundaries[end] - boundaries[start],
+            Some(boundaries) => {
+                low = low.min(boundaries[end]);
+                high = high.max(boundaries[end]);
+                high - low
+            }
             None if has_backend => {
                 text_width(&text[start_byte..end_byte], family, font_size, weight)
             }
@@ -785,6 +797,10 @@ fn push_chunks<'a>(
             push_measured(lines, &text[start_byte..byte], family, font_size, weight);
             start = end - 1;
             start_byte = byte;
+            if let Some(boundaries) = &boundaries {
+                let (left, right) = (boundaries[start], boundaries[end]);
+                (low, high) = (left.min(right), left.max(right));
+            }
         } else if !fit {
             // One char wider than the available width still gets its own line.
             push_measured(
@@ -796,6 +812,9 @@ fn push_chunks<'a>(
             );
             start = end;
             start_byte = end_byte;
+            if let Some(boundaries) = &boundaries {
+                (low, high) = (boundaries[end], boundaries[end]);
+            }
         }
     }
     // `start_byte` is the first byte of char `start`; the tail is empty exactly when it has
@@ -880,6 +899,18 @@ mod tests {
         });
         assert_eq!(texts(&layout), vec!["abcdefg", "hi jk"]);
         assert!(widths(&layout).iter().all(|&w| fits(w, 7.0)));
+    }
+
+    #[test]
+    fn right_to_left_text_wraps_by_its_drawn_width() {
+        // Logical boundaries of right-to-left text run backwards: a difference of two of them is
+        // negative, so the text would never wrap. The chunk width is the spread of its boundaries.
+        let Some(avail) = glyphs::advance_width("אבג", 16.0) else {
+            return;
+        };
+        let layout = layout_text("אבגדהוזחט", 16.0, avail, TextWrap::Wrap, false);
+        assert!(layout.lines.len() > 1, "{:?}", texts(&layout));
+        assert!(widths(&layout).iter().all(|&w| fits(w, avail)));
     }
 
     #[test]

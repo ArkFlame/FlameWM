@@ -17,7 +17,7 @@
 //!
 //! Not handled here: explicit embedding, override and isolate controls, bracket mirroring, and
 //! complex-script shaping beyond Arabic joining (Hebrew points, Indic reordering). Those stay open in
-//! issue #377.
+//! issue #399.
 
 use std::borrow::Cow;
 
