@@ -10,7 +10,7 @@ pub(super) fn target_in_range(target: IconTarget) -> bool {
         IconTarget::LauncherSlot(n) => usize::from(n) < crate::launcher::LAUNCHER_ROWS,
         IconTarget::TaskSlot(n) => u32::from(n) < TASK_SLOT_COUNT as u32,
         IconTarget::DockSlot(n) => usize::from(n) < crate::dock::MAX_SLOTS,
-        IconTarget::DockPreview(n) => usize::from(n) < crate::dock::MAX_PREVIEW_CARDS,
+        IconTarget::DockPreview(n) => usize::from(n) < flamewm_shell_core::dock::MAX_PREVIEW_CARDS,
         IconTarget::TraySlot(n) => usize::from(n) < crate::tray_host::SLOT_COUNT,
         IconTarget::SwitcherRow(n) => (1..=crate::switcher::ROWS).contains(&usize::from(n)),
     }
@@ -98,7 +98,7 @@ struct IconNodeIds {
     task: [String; TASK_SLOT_COUNT],
     tray: [String; crate::tray_host::SLOT_COUNT],
     switcher: [String; crate::switcher::ROWS],
-    dock_preview: [String; crate::dock::MAX_PREVIEW_CARDS],
+    dock_preview: [String; flamewm_shell_core::dock::MAX_PREVIEW_CARDS],
 }
 
 fn icon_node_ids() -> &'static IconNodeIds {

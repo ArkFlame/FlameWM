@@ -550,6 +550,7 @@ impl ShellLoop {
         if self.dock_idle(changed, force, now) {
             return;
         }
+        let mut rebuilt = false;
         let settings: DockSettings = dock::dock_settings(self.settings_cache.as_ref());
         if self.dock_last.is_none() {
             // A rebuild reads the Trash folder once; later changes re-read it only on reveal.
@@ -912,7 +913,7 @@ impl ShellLoop {
                 // A rebuilt slot table may put a different app under the stationary pointer.
                 // Drop the old identity until the next real hover event hit-tests the new geometry.
                 self.dock_hover = None;
-                self.dismiss_dock_preview(runtime);
+                rebuilt = true;
             } else {
                 // A failed pass may have written part of the dock. Drop the retained key so the
                 // next tick re-projects instead of treating the partial document as committed.
@@ -960,6 +961,9 @@ impl ShellLoop {
                 model,
             },
         );
+        if rebuilt {
+            self.dismiss_dock_preview(runtime);
+        }
         self.sync_dock_label(runtime);
         self.dock_settings_key = Some((self.settings_revision, self.settings_cache.is_some()));
         self.dock_stage.layout_cache = Some(DockLayoutCache {
@@ -974,9 +978,7 @@ impl ShellLoop {
     pub(crate) fn sync_dock_label(&mut self, runtime: &mut SurfaceRuntime) {
         let dock_mapped = self.dock_stage.mapped.is_some_and(|(dock, _)| dock);
         let hovered = self.dock_hover.filter(|_| {
-            dock_mapped
-                && self.dock_menu_slot.is_none()
-                && self.dock_preview_entry.is_none()
+            dock_mapped && self.dock_menu_slot.is_none() && self.dock_preview_entry.is_none()
         });
         let shown = match (hovered, self.dock_stage.placed, self.dock_last.as_ref()) {
             (Some(index), Some(placed), Some(state)) => {
@@ -1185,8 +1187,7 @@ impl ShellLoop {
             })
             .collect();
         let scale = placed.2 as f32 / frame.width.max(1.0);
-        let (x, y, w, h) =
-            dock::preview_popup_rect(&frame, placed, index, cards.len(), scale);
+        let (x, y, w, h) = dock::preview_popup_rect(&frame, placed, index, cards.len(), scale);
         let output_bounds = snapshot.panels.panels.first().and_then(|panel| {
             snapshot
                 .displays
@@ -1205,13 +1206,8 @@ impl ShellLoop {
         );
         let preview = match self.dock_preview {
             Some(preview) => {
-                let _ = runtime.move_resize(
-                    preview,
-                    geometry.0,
-                    geometry.1,
-                    geometry.2,
-                    geometry.3,
-                );
+                let _ =
+                    runtime.move_resize(preview, geometry.0, geometry.1, geometry.2, geometry.3);
                 preview
             }
             None => match flamewm_shell::runtime::create_dock_preview_surface(runtime, geometry) {
@@ -1342,12 +1338,11 @@ impl ShellLoop {
                     .iter()
                     .find(|candidate| candidate.reference == window)
                     .map(|candidate| candidate.state);
-                let request =
-                    if state == Some(flamewm_api::window::WindowState::Minimized) {
-                        ControlRequest::RestoreWindow(window)
-                    } else {
-                        ControlRequest::ActivateWindow(window)
-                    };
+                let request = if state == Some(flamewm_api::window::WindowState::Minimized) {
+                    ControlRequest::RestoreWindow(window)
+                } else {
+                    ControlRequest::ActivateWindow(window)
+                };
                 self.submit(request);
             }
             self.dismiss_dock_preview(runtime);

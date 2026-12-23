@@ -449,10 +449,7 @@ impl DockPreviewHover {
                 self.open_entry = Some(index);
             }
         }
-        if self
-            .close_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
+        if self.close_deadline.is_some_and(|deadline| now >= deadline) {
             self.close_deadline = None;
             if self.hovered_entry.is_none() && !self.pointer_over_popup {
                 self.open_entry = None;
@@ -933,9 +930,16 @@ mod preview_hover_tests {
         hover.hover_entry(0, t0);
         assert_eq!(hover.visible(), None);
         assert_eq!(hover.deadline(), Some(t0 + PREVIEW_OPEN_DELAY));
-        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY - Duration::from_millis(1)), None);
+        assert_eq!(
+            hover.poll(t0 + PREVIEW_OPEN_DELAY.saturating_sub(Duration::from_millis(1))),
+            None
+        );
         assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
-        assert_eq!(hover.deadline(), None, "resting on the open entry wakes nothing");
+        assert_eq!(
+            hover.deadline(),
+            None,
+            "resting on the open entry wakes nothing"
+        );
     }
 
     #[test]
@@ -978,7 +982,10 @@ mod preview_hover_tests {
         assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
         let left = t0 + PREVIEW_OPEN_DELAY + Duration::from_millis(1);
         hover.leave_entry(left);
-        assert_eq!(hover.poll(left + PREVIEW_CLOSE_DELAY - Duration::from_millis(1)), Some(0));
+        assert_eq!(
+            hover.poll(left + PREVIEW_CLOSE_DELAY.saturating_sub(Duration::from_millis(1))),
+            Some(0)
+        );
         assert_eq!(hover.poll(left + PREVIEW_CLOSE_DELAY), None);
     }
 
@@ -991,7 +998,10 @@ mod preview_hover_tests {
         let switch = t0 + PREVIEW_OPEN_DELAY + Duration::from_millis(5);
         hover.hover_entry(1, switch);
         assert_eq!(hover.visible(), Some(0));
-        assert_eq!(hover.poll(switch + PREVIEW_OPEN_DELAY - Duration::from_millis(1)), Some(0));
+        assert_eq!(
+            hover.poll(switch + PREVIEW_OPEN_DELAY.saturating_sub(Duration::from_millis(1))),
+            Some(0)
+        );
         assert_eq!(hover.poll(switch + PREVIEW_OPEN_DELAY), Some(1));
     }
 

@@ -716,7 +716,10 @@ fn pill_layout(slot: Rect, icon: f32, state: DockEntryState, vertical: bool) -> 
     let along_len = if vertical { slot.h } else { slot.w };
     let max_len = (along_len - 2.0).max(2.0);
     let short = (icon * 0.30).round().clamp(8.0, 28.0).min(max_len);
-    let wide = (short * 1.9).max(icon * 0.55).clamp(short, 44.0).min(max_len);
+    let wide = (short * 1.9)
+        .max(icon * 0.55)
+        .clamp(short, 44.0)
+        .min(max_len);
     let gap = (thickness * 0.75).max(2.0);
     let cross_inset = (icon * 0.04).clamp(1.0, 3.0);
     let make = |start: f32, len: f32| -> Rect {
@@ -1878,7 +1881,10 @@ mod preview_layout_tests {
         assert!(pill.h > pill.w);
         let placed = place(&frame, (0, 0, 1000, 800), 1.0, 0);
         let (x, _y, w, h) = preview_popup_rect(&frame, placed, 0, 2, 1.0);
-        assert!(x >= placed.0 + placed.2 as i32, "vertical preview opens inward");
+        assert!(
+            x >= placed.0 + placed.2 as i32,
+            "vertical preview opens inward"
+        );
         assert!(w > 0 && h > 0);
     }
 
