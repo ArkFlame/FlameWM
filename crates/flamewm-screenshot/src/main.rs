@@ -650,8 +650,7 @@ fn run(args: &[String]) -> Result<(), String> {
     // X11 path below remains available for X11 sessions and recording.
     if o.record.is_none()
         && o.mode == Mode::Region
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_SOCKET").is_some())
+        && wayland::configured()
     {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
