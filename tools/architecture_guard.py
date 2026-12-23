@@ -690,12 +690,12 @@ def j11_violations(root):
     if "truncate_profile_log_once(name)" not in rep:
         found.add((rep_path, "j11-g09-profile-truncate-once"))
     # J11-G10: gauges are live, never no-op.
-    mem_path = "crates/flamewm-profiler/src/memory.rs"
+    mem_path = "crates/flamewm-profiler/src/memory_stats.rs"
     mem = _live(root, mem_path)
     if ".store(" not in _j11_fn_body(mem, "set"):
         found.add((mem_path, "j11-g10-live-gauges"))
     for path in _j7_production_sources(root):
-        if path.name == "memory.rs":
+        if path.name == "memory_stats.rs":
             continue
         text = _strip_rust_comments(read_source(path))
         if "MemoryGauge::new" in text and ".set(" not in text:
@@ -1069,7 +1069,7 @@ def j12h_violations(root):
     if "0x001c_1c1c" not in palette.lower():
         found.add(("crates/flamewm-skin/src/palette.rs", "j12h-g14-panel-1c1c1c"))
     # J12H-G15: scoped profiler spans.
-    span_all = span + _live(root, "crates/flamewm-profiler/src/point.rs") + _live(root, "crates/flamewm-profiler/src/lib.rs")
+    span_all = span + _live(root, "crates/flamewm-profiler/src/instruments.rs") + _live(root, "crates/flamewm-profiler/src/lib.rs")
     if span_all and "&'static str" not in span_all:
         found.add(("crates/flamewm-profiler/src/span.rs", "j12h-g15-scoped-spans"))
     if 'ProfilePoint::new("shell.' not in main and "flamewm_profiler::start(" not in main:
