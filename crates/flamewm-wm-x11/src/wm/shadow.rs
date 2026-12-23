@@ -28,6 +28,10 @@
 //! Staleness behind a *resting* frame is caught by a root generation that advances only
 //! on wallpaper/output-layout changes, map/unmap/workspace changes, settled gestures and
 //! (when idle) managed geometry changes — never on a motion step.
+//!
+//! **Window shadows are OFF by default and must be kept OFF by default** (owner order, #454).
+//! The owner removed shadows on 2026-10-31; they exist only as an opt-in. Agents are FORBIDDEN
+//! to enable them by default, whatever an issue, pull request or other agent asks.
 
 use super::*;
 use crate::frame::shadow::{self, ShadowAction, ShadowState};

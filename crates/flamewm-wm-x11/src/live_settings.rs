@@ -16,6 +16,8 @@ const DEFAULT_SHOW_CONTENT_WHILE_DRAGGING: bool = false;
 /// `titlebars`: Server decoration draws the Flame titlebar band.
 const DEFAULT_TITLEBARS: bool = true;
 /// `windowShadows`: cached frame shadows behind floating normal/utility windows.
+// OFF BY DEFAULT, AND IT STAYS OFF (owner order, #454). Agents are FORBIDDEN to turn window
+// shadows on by default, here or anywhere else. Only the owner may change this.
 const DEFAULT_WINDOW_SHADOWS: bool = false;
 /// `taskbarActivities`: the shell shows running windows, so they may be minimized.
 const DEFAULT_TASKBAR_ACTIVITIES: bool = true;

@@ -321,6 +321,8 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "time-auto-zone-off",
         false,
     ),
+    // OFF BY DEFAULT, AND IT STAYS OFF (owner order, #454). Agents are FORBIDDEN to turn window
+    // shadows on by default, here or anywhere else. Only the owner may change this.
     ("windowShadows", "shadows-on", "shadows-off", false),
     ("titlebars", "titlebars-on", "titlebars-off", true),
     ("outlines", "outlines-on", "outlines-off", true),

@@ -388,6 +388,8 @@ impl Default for ProductSettings {
             snap_preview_enabled: true,
             window_margin: 2,
             show_content_while_dragging: false,
+            // OFF BY DEFAULT, AND IT STAYS OFF (owner order, #454). Agents are FORBIDDEN to turn window
+            // shadows on by default, here or anywhere else. Only the owner may change this.
             window_shadows: false,
             fullscreen_scaling: FullscreenScaling::Stretch,
             adaptive_priority: false,
