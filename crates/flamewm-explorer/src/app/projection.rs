@@ -165,6 +165,30 @@ fn clip_dialog_line(text: String) -> String {
     clipped
 }
 
+/// Properties values are in a wrapping, scrollable body and must remain
+/// accessible in full, especially for long paths and desktop entry fields.
+fn dialog_value_text(text: String, properties: bool) -> String {
+    if properties {
+        text
+    } else {
+        clip_dialog_line(text)
+    }
+}
+
+#[cfg(test)]
+mod dialog_value_tests {
+    use super::{DIALOG_LINE_CHARS, dialog_value_text};
+
+    #[test]
+    fn properties_preserve_long_values_while_other_dialogs_stay_bounded() {
+        let value = "é".repeat(DIALOG_LINE_CHARS + 20);
+        assert_eq!(dialog_value_text(value.clone(), true), value);
+        let clipped = dialog_value_text(value, false);
+        assert_eq!(clipped.chars().count(), DIALOG_LINE_CHARS);
+        assert!(clipped.ends_with('…'));
+    }
+}
+
 struct IdTables {
     sidebar: Vec<SidebarIds>,
     rows: Vec<SlotIds>,
@@ -2134,7 +2158,7 @@ impl ExplorerApp {
             if let Some(label) = label {
                 doc.text(&ids.dialog_keys[i], label)?;
             }
-            doc.text(&ids.dialog_values[i], clip_dialog_line(value))?;
+            doc.text(&ids.dialog_values[i], dialog_value_text(value, labelled))?;
         }
         for (i, label) in buttons.iter().enumerate() {
             doc.visible(&ids.dialog_buttons[i], label.is_some())?;
