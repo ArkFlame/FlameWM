@@ -22,6 +22,7 @@ pub struct AccessPoint {
     pub secured: bool,
     pub security: NetworkSecurity,
     pub known: bool,
+    pub profile_path: String,
 }
 
 /// True when a saved-profile security can authenticate against an access-point security.
@@ -182,6 +183,7 @@ impl NetworkController {
                 secured: ap.secured,
                 security: ap.security,
                 known: ap.known,
+                profile_path: ap.profile_path.clone(),
             })
             .collect();
         snapshot.pending_secret.clone_from(&self.pending_secret);
@@ -480,6 +482,7 @@ mod tests {
                     secured: true,
                     security: NetworkSecurity::WpaPsk,
                     known: false,
+                    profile_path: String::new(),
                 }],
                 ..NetworkStatus::default()
             },
@@ -522,6 +525,7 @@ mod tests {
                     secured: true,
                     security: NetworkSecurity::WpaPsk,
                     known: true,
+                    profile_path: String::new(),
                 }],
                 networking_enabled: true,
             },
@@ -558,6 +562,7 @@ mod tests {
                     secured: false,
                     security: NetworkSecurity::Open,
                     known: false,
+                    profile_path: String::new(),
                 }],
                 ..NetworkStatus::default()
             },
@@ -588,6 +593,7 @@ mod tests {
                     secured: true,
                     security: NetworkSecurity::WpaPsk,
                     known: false,
+                    profile_path: String::new(),
                 }],
                 ..NetworkStatus::default()
             },

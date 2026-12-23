@@ -838,9 +838,8 @@ impl NetworkManagerProvider {
                 strength_percent: properties.strength_percent,
                 secured: properties.secured,
                 security: properties.security,
-                known: self
-                    .profile_for(&properties.ssid_bytes, properties.security)
-                    .is_some(),
+                known: self.profile_for(&properties.ssid_bytes, properties.security).is_some(),
+                profile_path: self.profile_for_row(path, properties).unwrap_or_default().to_owned(),
             })
             .collect::<Vec<_>>();
         access_points.sort_by(|left, right| {
@@ -870,6 +869,24 @@ impl NetworkManagerProvider {
         // `refresh_active_access_point` above already set `strength_percent` from the
         // connected AP's cached properties (0 when nothing is connected).
         self.publish_status();
+    }
+
+    /// Resolve a row to its actual active profile, or to the sole compatible saved
+    /// profile. Multiple matching saved profiles must never be deleted by guessing.
+    fn profile_for_row(&self, path: &str, ap: &AccessPointProperties) -> Option<&str> {
+        let matches = |profile: &WirelessProfile| {
+            profile.ssid == ap.ssid_bytes && security_compatible(profile.security, ap.security)
+        };
+        if let Some(device) = self.wifi_devices.get(&ap.device)
+            && device.active_access_point == path
+            && self.wireless_profiles.get(&device.active_connection).is_some_and(matches)
+        {
+            return self.wireless_profiles.get_key_value(&device.active_connection)
+                .map(|(path, _)| path.as_str());
+        }
+        let mut matching = self.wireless_profiles.iter().filter(|(_, profile)| matches(profile));
+        let (path, _) = matching.next()?;
+        matching.next().is_none().then_some(path.as_str())
     }
 
     /// Saved profile path whose SSID bytes and security can authenticate this access point.

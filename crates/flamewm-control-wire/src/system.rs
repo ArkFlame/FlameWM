@@ -59,6 +59,7 @@ pub(crate) fn access_point_wire_value(point: &NetworkAccessPointSnapshot) -> Wir
     );
     item.insert("secured".to_owned(), WireValue::Bool(point.secured));
     item.insert("known".to_owned(), WireValue::Bool(point.known));
+    item.insert("profilePath".to_owned(), WireValue::String(point.profile_path.clone()));
     WireValue::Dict(item)
 }
 
@@ -148,6 +149,7 @@ pub(crate) fn access_point_snapshot(
         secured: dict_bool(dict, "secured")?,
         security: flamewm_api::system::NetworkSecurity::default(),
         known: dict_bool(dict, "known")?,
+        profile_path: optional_string(dict, "profilePath")?.unwrap_or_default(),
     })
 }
 

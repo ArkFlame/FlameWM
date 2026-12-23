@@ -118,6 +118,7 @@ fn header_label_never_claims_connection_when_disconnected() {
         secured: true,
         security: NetworkSecurity::WpaPsk,
         known: true,
+        profile_path: String::new(),
     };
     assert_eq!(header_label_for(Some(&connected), true), "FlameNet");
 }
@@ -138,6 +139,7 @@ fn header_label_follows_active_path_when_it_arrives_after_scan() {
         secured: true,
         security: NetworkSecurity::WpaPsk,
         known: true,
+        profile_path: String::new(),
     }];
     assert_eq!(header_label_for_active("", &scan), "Not connected");
     assert_eq!(header_label_for_active("/nm/ap/7", &scan), "LinsaFTW Guest");
