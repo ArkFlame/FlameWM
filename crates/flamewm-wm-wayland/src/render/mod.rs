@@ -17,7 +17,7 @@ use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::element::{Element, Id, Kind};
+use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
 use smithay::backend::renderer::gles::{GlesTexProgram, GlesTexture};
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
@@ -2364,10 +2364,10 @@ pub(crate) fn drop_offscreen_cache() {
 /// (`Abgr8888` bytes, memory order R, G, B, A). The one readback path shared by PPM dumps and
 /// screencopy. The bytes are borrowed from the GPU mapping, not copied: `read` runs while the
 /// mapping is alive, so it must not keep the slice past its return.
-pub fn with_offscreen_pixels<R>(
+pub fn with_offscreen_pixels<R, E: RenderElement<GlowRenderer>>(
     renderer: &mut GlowRenderer,
     output: &smithay::output::Output,
-    elements: &[Elem],
+    elements: &[E],
     size: Size<i32, Physical>,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, Box<dyn Error>> {
@@ -2480,11 +2480,11 @@ fn readback_elements<T>(elements: &[T], cursor_len: usize, overlay_cursor: bool)
 /// asked for a copy. Copies
 /// for other outputs stay queued; the rest split by `overlay_cursor` into one readback each, so a frame
 /// with only cursor-carrying copies still takes one readback.
-pub fn serve_screencopy_frame(
+pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
     state: &mut State,
     renderer: &mut GlowRenderer,
     output: &smithay::output::Output,
-    elements: &[Elem],
+    elements: &[E],
     cursor_len: usize,
     size: Size<i32, Physical>,
 ) {
