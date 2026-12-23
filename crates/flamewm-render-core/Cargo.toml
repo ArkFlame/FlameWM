@@ -15,6 +15,7 @@ path = "src/lib.rs"
 flamewm-api = { path = "../flamewm-api" }
 flamewm-image-core = { path = "../flamewm-image-core" }
 fontdue.workspace = true
+unicode-segmentation = "1.13.3"
 
 [dev-dependencies]
 # Integration tests only (tests/): compiles the shipped ui/ pages. The compiler depends on this crate.

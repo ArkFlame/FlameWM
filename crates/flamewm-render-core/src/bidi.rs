@@ -15,11 +15,13 @@
 //! still names one slot. [`visual`] also gives, for each logical caret boundary, the visual boundary
 //! the caret sits at, so carets and hit-testing follow the drawn order.
 //!
-//! Not handled here: explicit embedding, override and isolate controls, bracket mirroring, and
-//! complex-script shaping beyond Arabic joining (Hebrew points, Indic reordering). Those stay open in
-//! issue #399.
+//! Extended grapheme clusters stay intact during reordering, so combining marks follow their base
+//! in the drawn text. This does not perform font-specific mark positioning or Indic shaping.
+//! Explicit embedding, override and isolate controls, bracket mirroring, and complex-script
+//! shaping remain open in issue #399.
 
 use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Zero-width placeholder in the slot of the alef that a lam-alef ligature absorbs. Its advance is
 /// zero and it draws nothing.
@@ -226,6 +228,21 @@ pub(crate) fn visual(text: &str) -> Visual<'_> {
         return unchanged();
     }
 
+    // Preserve the logical grapheme boundaries before Arabic presentation-form substitution.
+    // UAX #9 W1 assigns combining marks the preceding character's direction. Applying that
+    // direction to the entire cluster also keeps joiners and variation selectors with their base.
+    let mut clusters = Vec::new();
+    let mut start = 0;
+    for grapheme in text.graphemes(true) {
+        let end = start + grapheme.chars().count();
+        if end > start + 1 {
+            let class = classes[start];
+            classes[start + 1..end].fill(class);
+            clusters.push(start..end);
+        }
+        start = end;
+    }
+
     // Paragraph direction: the first letter decides, as in UAX #9 P2. Digits do not count.
     let paragraph_rtl = classes
         .iter()
@@ -308,7 +325,18 @@ pub(crate) fn visual(text: &str) -> Visual<'_> {
         }
     }
 
+    // UAX #9 L3: keep the base and its combining marks in logical order within a
+    // reversed run. Every member has the same level, so the cluster is contiguous.
     let mut visual_at = vec![0usize; units.len()];
+    for (slot, &logical) in units.iter().enumerate() {
+        visual_at[logical] = slot;
+    }
+    for cluster in &clusters {
+        if levels[cluster.start] % 2 == 1 {
+            let left = visual_at[cluster.end - 1];
+            units[left..left + cluster.len()].reverse();
+        }
+    }
     for (slot, &logical) in units.iter().enumerate() {
         visual_at[logical] = slot;
     }
@@ -316,21 +344,42 @@ pub(crate) fn visual(text: &str) -> Visual<'_> {
     // one run the caret sits between them. Where the levels differ, it sits on the deeper
     // character's edge that faces the boundary: the start edge of a deeper character after the
     // boundary, the end edge of a deeper character before it.
-    let start_edge = |logical: usize| visual_at[logical] + usize::from(levels[logical] % 2 == 1);
-    let end_edge = |logical: usize| visual_at[logical] + usize::from(levels[logical] % 2 == 0);
+    let mut start_edges: Vec<_> = (0..units.len())
+        .map(|logical| visual_at[logical] + usize::from(levels[logical] % 2 == 1))
+        .collect();
+    let mut end_edges: Vec<_> = (0..units.len())
+        .map(|logical| visual_at[logical] + usize::from(levels[logical] % 2 == 0))
+        .collect();
+    let mut inside_cluster = vec![false; units.len() + 1];
+    for cluster in &clusters {
+        let left = visual_at[cluster.start..cluster.end]
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(0);
+        let right = left + cluster.len();
+        let (start, end) = if levels[cluster.start] % 2 == 1 {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        start_edges[cluster.clone()].fill(start);
+        end_edges[cluster.clone()].fill(end);
+        inside_cluster[cluster.start + 1..cluster.end].fill(true);
+    }
     let caret: Vec<usize> = (0..=units.len())
         .map(|boundary| {
+            if inside_cluster[boundary] {
+                return end_edges[boundary - 1];
+            }
             match (
                 boundary.checked_sub(1),
                 (boundary < units.len()).then_some(boundary),
             ) {
-                (Some(before), Some(after)) if levels[before] == levels[after] => {
-                    visual_at[before].max(visual_at[after])
-                }
-                (Some(before), Some(after)) if levels[before] > levels[after] => end_edge(before),
-                (Some(_), Some(after)) => start_edge(after),
-                (Some(before), None) => end_edge(before),
-                (None, Some(after)) => start_edge(after),
+                (Some(before), Some(after)) if levels[before] >= levels[after] => end_edges[before],
+                (Some(_), Some(after)) => start_edges[after],
+                (Some(before), None) => end_edges[before],
+                (None, Some(after)) => start_edges[after],
                 (None, None) => 0,
             }
         })
@@ -482,6 +531,24 @@ mod tests {
     fn hebrew_run_inside_left_to_right_line_is_reversed() {
         // "אב" is logical א then ב, drawn with א at the right.
         assert_eq!(visual_order("abc אב"), "abc בא");
+    }
+
+    #[test]
+    fn hebrew_points_stay_after_their_base_in_visual_order() {
+        assert_eq!(visual_order("שָׁלוֹם"), "םוֹלשָׁ");
+        assert_eq!(visual_order("abc שָׁב xyz"), "abc בשָׁ xyz");
+        assert_eq!(
+            visual("שָׁלוֹם").caret,
+            Some(vec![7, 4, 4, 4, 3, 1, 1, 0]),
+            "boundaries within a grapheme share its logical end"
+        );
+    }
+
+    #[test]
+    fn arabic_marks_follow_the_joined_base_after_reversal() {
+        assert_eq!(visual_order("بَت"), "\u{FE96}\u{FE91}\u{064E}");
+        // A Latin combining mark also remains attached in mixed-direction text.
+        assert_eq!(visual_order("e\u{0301} אב"), "e\u{0301} בא");
     }
 
     #[test]

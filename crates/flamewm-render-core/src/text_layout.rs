@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::glyphs;
 use crate::model::{TextOverflow, TextWrap};
@@ -679,7 +680,7 @@ fn layout_styled_uncached(
     }
 }
 
-/// Pushes `text` whole when it fits, else its longest char-boundary prefix plus `…` whose measured
+/// Pushes `text` whole when it fits, else its longest grapheme-boundary prefix plus `…` whose measured
 /// width (the exact string paint draws) fits `avail`. Nothing fits: pushes an empty line.
 fn push_ellipsized(
     lines: &mut Vec<TextLine>,
@@ -693,9 +694,10 @@ fn push_ellipsized(
         push_measured(lines, text, family, font_size, weight);
         return;
     }
-    // Byte offsets of char boundaries, ascending; `cuts[k]` keeps `k` leading chars.
-    let cuts: Vec<usize> = std::iter::once(0)
-        .chain(text.char_indices().skip(1).map(|(index, _)| index))
+    // Never separate a base from its combining marks when truncating.
+    let cuts: Vec<usize> = text
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
         .collect();
     // One candidate buffer for every probe: the search only needs widths, so it reuses this
     // string instead of allocating a fresh prefix per binary-search step.
@@ -741,8 +743,8 @@ fn push_measured(
     });
 }
 
-/// Greedy char-level chunks by measured caret position; a degenerate avail yields one char per
-/// chunk. Full chunks are pushed straight into `lines`: no intermediate `Vec<String>`, and one
+/// Greedy grapheme-level chunks by measured caret position; a degenerate avail yields one grapheme
+/// per chunk. Full chunks are pushed straight into `lines`: no intermediate `Vec<String>`, and one
 /// byte-offset table slices the source instead of collecting a `Vec<char>` per token. The last
 /// piece is returned unpushed (empty when none), so a caller that keeps filling the line can
 /// append following words to it; a caller that ends the line pushes it itself.
@@ -765,7 +767,7 @@ fn push_chunks<'a>(
         .then(|| glyphs::shared_caret_positions(text, font_size))
         .flatten();
     let usable = avail_width.is_finite() && avail_width > 0.0;
-    // The walk itself carries the byte offset of the current char, so no boundary table is
+    // The walk itself carries the byte offset of the current grapheme, so no boundary table is
     // collected: `start`/`start_byte` describe the chunk being filled and slicing stays O(1).
     let estimate = char_width(font_size);
     let mut start = 0usize;
@@ -778,9 +780,11 @@ fn push_chunks<'a>(
         .and_then(|b| b.first().copied())
         .unwrap_or_default();
     let (mut low, mut high) = (first, first);
-    for (offset, (byte, character)) in text.char_indices().enumerate() {
-        let end = offset + 1;
-        let end_byte = byte + character.len_utf8();
+    let mut end = 0usize;
+    for (byte, grapheme) in text.grapheme_indices(true) {
+        let offset = end;
+        end += grapheme.chars().count();
+        let end_byte = byte + grapheme.len();
         let width = match &boundaries {
             Some(boundaries) => {
                 low = low.min(boundaries[end]);
@@ -793,16 +797,16 @@ fn push_chunks<'a>(
             None => end as f32 * estimate - start as f32 * estimate,
         };
         let fit = usable && fits(width, avail_width);
-        if !fit && end - start > 1 {
+        if !fit && byte > start_byte {
             push_measured(lines, &text[start_byte..byte], family, font_size, weight);
-            start = end - 1;
+            start = offset;
             start_byte = byte;
             if let Some(boundaries) = &boundaries {
                 let (left, right) = (boundaries[start], boundaries[end]);
                 (low, high) = (left.min(right), left.max(right));
             }
         } else if !fit {
-            // One char wider than the available width still gets its own line.
+            // One grapheme wider than the available width still gets its own line.
             push_measured(
                 lines,
                 &text[start_byte..end_byte],
@@ -817,9 +821,7 @@ fn push_chunks<'a>(
             }
         }
     }
-    // `start_byte` is the first byte of char `start`; the tail is empty exactly when it has
-    // reached the end of the run. Its last char passed the fit test (or stood alone as one wide
-    // char), so the tail fits on its own.
+    // The tail is empty exactly when the last grapheme stood alone as too wide.
     &text[start_byte..]
 }
 
@@ -923,6 +925,32 @@ mod tests {
                 .iter()
                 .all(|&w| w <= 3.0 * 10.0 * 0.58 + 0.01)
         );
+    }
+
+    #[test]
+    fn narrow_wrap_keeps_combining_marks_with_their_base() {
+        let measure = |text: &str, _: Option<&str>, _: f32, _: u16| text.chars().count() as f32;
+        let layout = with_measure(&measure, || {
+            layout_text("שָׁב", 10.0, 1.0, TextWrap::Wrap, true)
+        });
+        assert_eq!(texts(&layout), vec!["שָׁ", "ב"]);
+    }
+
+    #[test]
+    fn ellipsis_does_not_cut_a_combining_sequence() {
+        let measure = |text: &str, _: Option<&str>, _: f32, _: u16| text.chars().count() as f32;
+        let layout = with_measure(&measure, || {
+            layout_styled(
+                "e\u{0301}xyz",
+                10.0,
+                REGULAR_WEIGHT,
+                3.0,
+                TextWrap::NoWrap,
+                false,
+                TextOverflow::Ellipsis,
+            )
+        });
+        assert_eq!(texts(&layout), vec!["e\u{0301}…"]);
     }
 
     #[test]
