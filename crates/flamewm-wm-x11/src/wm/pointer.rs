@@ -252,10 +252,6 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         };
         let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
-        // The pointer is grabbed on the frame while an interaction capture window sits above it,
-        // so X can report no child (or a stale child) on release. Resolve the pressed control
-        // from root coordinates against the frame's current geometry instead.
-        let released_on = self.frame_pointer_region(client_id, pointer);
         // Snapshot the release origin BEFORE the reducer runs: the release
         // reducer always idles the session, so post-reducer reads cannot tell
         // Move from resize/control-terminal origins.
@@ -274,6 +270,11 @@ impl<C: Connection> Wm<'_, C> {
         let (was_control, control) =
             match self.sessions.get(&client_id).map(|session| session.session) {
                 Some(InteractionSession::ControlPress(session)) => {
+                    // The pointer is grabbed on the frame while an interaction capture
+                    // window sits above it, so X can report no child (or a stale child)
+                    // on release. Resolve the released region from root coordinates
+                    // against the frame's current geometry and chrome.
+                    let released_on = self.frame_pointer_region(client_id, pointer);
                     (true, session.fires_on(released_on))
                 }
                 _ => (false, None),
@@ -629,8 +630,9 @@ impl<C: Connection> Wm<'_, C> {
             return FrameRegion::Client;
         };
         let outer = RootRect::from_legacy(state.outer);
+        let border = self.effective_frame_border(client);
         let titlebar_h = self.extents_for(client).titlebar_h;
-        crate::frame::input::frame_region_at(outer, titlebar_h, pointer)
+        crate::frame::input::frame_region_at(outer, border, titlebar_h, pointer)
     }
 
     pub(super) fn idle_hover(
