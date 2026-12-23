@@ -846,7 +846,7 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_workspace_metadata()?;
             return Ok(());
         }
-        if atom == u32::from(AtomEnum::WM_HINTS) && self.clients.contains_key(&window) {
+        if atom == AtomEnum::WM_HINTS.into() && self.clients.contains_key(&window) {
             // The input flag and the urgency bit can both flip at runtime. Re-read them now, so the
             // cached input flag is never stale and an urgency request shows at once.
             let hints = self.fetch_wm_hints(window);
@@ -1009,7 +1009,7 @@ impl<C: Connection> Wm<'_, C> {
         let Some(client_id) = self.client_for(window) else {
             return Ok(());
         };
-        if atom == u32::from(AtomEnum::WM_CLASS) {
+        if atom == AtomEnum::WM_CLASS.into() {
             // WM_CLASS may arrive after the window is managed. The manage-time
             // copy names the catalog icon and the chrome identity, so refresh
             // it here and re-request the icon under a fresh lifetime token:
@@ -1049,7 +1049,7 @@ impl<C: Connection> Wm<'_, C> {
             }
             self.mark_windows();
             self.defer_chrome_paint(client_id);
-        } else if atom == self.atoms.net_wm_name || atom == u32::from(AtomEnum::WM_NAME) {
+        } else if atom == self.atoms.net_wm_name || atom == AtomEnum::WM_NAME.into() {
             if let Ok(title) = self.read_title(client_id) {
                 // Clients rewrite the same title on focus changes; skip the text measurement
                 // and the chrome repaint when the value did not change.
@@ -1111,7 +1111,7 @@ impl<C: Connection> Wm<'_, C> {
             }
             self.mark_windows();
             self.defer_chrome_paint(client_id);
-        } else if atom == u32::from(AtomEnum::WM_TRANSIENT_FOR) {
+        } else if atom == AtomEnum::WM_TRANSIENT_FOR.into() {
             let transient_for = self.read_transient_for(client_id)?;
             // An unchanged parent changes no stacking/modal ordering: skip the
             // snapshot invalidation. The fresh read above stays authoritative.
@@ -1126,7 +1126,7 @@ impl<C: Connection> Wm<'_, C> {
                 client.transient_for = transient_for;
             }
             self.mark_windows();
-        } else if atom == u32::from(AtomEnum::WM_NORMAL_HINTS) {
+        } else if atom == AtomEnum::WM_NORMAL_HINTS.into() {
             let hints = self.read_hints(client_id);
             // IceWM guards this the same way (wmclient.cc: old != new before
             // updateMwmHints): identical hints relayout nothing.
@@ -1832,7 +1832,7 @@ mod net_wm_state_tests {
 
     #[test]
     fn none_atom_zero_is_ignored() {
-        assert_eq!(plan_net_wm_state([0, 0], &KNOWN), [] as [StateStep; 0]);
+        assert_eq!(plan_net_wm_state([0, 0], &KNOWN), vec![]);
         assert_eq!(
             plan_net_wm_state([0, 104], &KNOWN),
             vec![StateStep::Fullscreen]

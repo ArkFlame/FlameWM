@@ -366,7 +366,7 @@ mod desktop_row_tests {
 
     #[test]
     fn desktop_row_is_last_and_absent_without_windows() {
-        assert_eq!(switcher_list(Vec::new()), [] as [u32; 0]);
+        assert_eq!(switcher_list(Vec::new()), vec![]);
         assert_eq!(switcher_list(vec![0x10]), vec![0x10, DESKTOP_ENTRY]);
         assert_eq!(
             switcher_list(vec![0x10, 0x20]),
@@ -1061,7 +1061,7 @@ mod tests {
     fn batch_map_of_nothing_is_nothing() {
         let items: [u32; 0] = [];
         let out: Vec<Option<u32>> = batch_map(&items, |_| Some(0u32), Some);
-        assert_eq!(out, [] as [Option<u32>; 0]);
+        assert_eq!(out, vec![]);
     }
 
     #[test]
