@@ -290,9 +290,18 @@ pub fn project_network_full(
                 && snapshot.system.network.wifi_hardware_enabled,
         )?;
         document.visible("network-disconnect", popover.can_disconnect)?;
-        let connected_profile = connected.as_ref().map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty());
-        project_wifi_forget(document, "network-connected-forget", connected_profile, forget_confirmation, network.generation, true)?;
-
+        let connected_profile = connected
+            .as_ref()
+            .map(|row| row.profile_path.as_str())
+            .filter(|path| !path.is_empty());
+        project_wifi_forget(
+            document,
+            "network-connected-forget",
+            connected_profile,
+            forget_confirmation,
+            network.generation,
+            true,
+        )?;
 
         let pending_secret_path = network
             .pending_secret
@@ -332,7 +341,15 @@ pub fn project_network_full(
                 }
             }
             let forget_id = format!("{slot_id}-forget");
-            project_wifi_forget(document, &forget_id, row.map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty()), forget_confirmation, network.generation, false)?;
+            project_wifi_forget(
+                document,
+                &forget_id,
+                row.map(|row| row.profile_path.as_str())
+                    .filter(|path| !path.is_empty()),
+                forget_confirmation,
+                network.generation,
+                false,
+            )?;
             document.visible(&slot_id, row.is_some())?;
             document.text_ref(&name_id, row.map_or("", |row| row.label.as_str()))?;
             document.text_ref(&status_id, &status)?;
@@ -363,7 +380,6 @@ pub fn project_network_full(
         document.visible("network-scan", false)?;
         document.visible("network-disconnect", false)?;
         document.visible("network-connected-forget", false)?;
-
     }
     // `NetworkView::visible` is the availability matrix: hidden only when Unavailable,
     // or when the dedicated connected row already renders the connection (above).
@@ -1648,7 +1664,6 @@ mod network_template_tests {
             "42% · secured · password required"
         );
         assert_eq!(recorder.texts["network-slot-2-status"], "30% · secured");
-
     }
 
     // REGRESSION: static connection sentences are borrowed from the binary; only the

@@ -214,15 +214,27 @@ fn network_row_profile(snapshot: &QuickControlSnapshot, action: &str) -> Option<
     let row = if action == "network.connected.forget" {
         connected_row(&snapshot.system)
     } else {
-        let slot = action.strip_prefix("network.row.forget.")?
-            .parse::<usize>().ok()?.checked_sub(1)?;
-        project_visible_rows(&snapshot.system, &snapshot.network_query, snapshot.network_scroll_offset)
-            .into_iter().nth(slot)
+        let slot = action
+            .strip_prefix("network.row.forget.")?
+            .parse::<usize>()
+            .ok()?
+            .checked_sub(1)?;
+        project_visible_rows(
+            &snapshot.system,
+            &snapshot.network_query,
+            snapshot.network_scroll_offset,
+        )
+        .into_iter()
+        .nth(slot)
     }?;
     if row.profile_path.is_empty() {
         return None;
     }
-    snapshot.system.network.wifi_profiles.iter()
+    snapshot
+        .system
+        .network
+        .wifi_profiles
+        .iter()
         .find(|profile| profile.path == row.profile_path)
         .map(|profile| profile.path.clone())
 }
@@ -254,10 +266,11 @@ pub(crate) fn handle_network_row_forget(
     }
 }
 
-
 /// Scroll by whole rows, clamping to the filtered list and the current card size.
 pub(crate) fn scroll_network_rows(snapshot: &mut QuickControlSnapshot, dy: f32) {
-    use crate::taskbar::status::network::{filtered_network_count, network_viewport_height, NETWORK_ROW_PITCH};
+    use crate::taskbar::status::network::{
+        filtered_network_count, network_viewport_height, NETWORK_ROW_PITCH,
+    };
     if dy == 0.0 {
         return;
     }
@@ -266,7 +279,11 @@ pub(crate) fn scroll_network_rows(snapshot: &mut QuickControlSnapshot, dy: f32) 
     let visible = (network_viewport_height(network) / NETWORK_ROW_PITCH).max(1) as usize;
     let max_row = count.saturating_sub(visible);
     let row = (snapshot.network_scroll_offset / NETWORK_ROW_PITCH) as usize;
-    let next = if dy > 0.0 { row.saturating_add(1).min(max_row) } else { row.saturating_sub(1).min(max_row) };
+    let next = if dy > 0.0 {
+        row.saturating_add(1).min(max_row)
+    } else {
+        row.saturating_sub(1).min(max_row)
+    };
     snapshot.network_scroll_offset = (next as u32).saturating_mul(NETWORK_ROW_PITCH);
 }
 
@@ -298,9 +315,15 @@ mod row_tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(network_row_profile(&snapshot, "network.row.forget.1").as_deref(), Some("/settings/42"));
+        assert_eq!(
+            network_row_profile(&snapshot, "network.row.forget.1").as_deref(),
+            Some("/settings/42")
+        );
         handle_network_row_forget("network.row.forget.1", &mut snapshot, None);
-        assert_eq!(snapshot.network_forget_confirmation, Some(("/settings/42".into(), 3)));
+        assert_eq!(
+            snapshot.network_forget_confirmation,
+            Some(("/settings/42".into(), 3))
+        );
         assert_eq!(network_row_profile(&snapshot, "network.row.forget.2"), None);
     }
 
@@ -308,15 +331,20 @@ mod row_tests {
     fn scrolling_reaches_the_last_filtered_network_and_clamps() {
         let mut snapshot = QuickControlSnapshot::new(Default::default());
         let network = &mut std::rc::Rc::make_mut(&mut snapshot.system).network;
-        network.access_points = (0..12).map(|i| flamewm_api::system::NetworkAccessPointSnapshot {
-            path: format!("/ap/{i}"),
-            ssid: format!("Network {i}"),
-            ..Default::default()
-        }).collect();
+        network.access_points = (0..12)
+            .map(|i| flamewm_api::system::NetworkAccessPointSnapshot {
+                path: format!("/ap/{i}"),
+                ssid: format!("Network {i}"),
+                ..Default::default()
+            })
+            .collect();
         for _ in 0..20 {
             scroll_network_rows(&mut snapshot, 1.0);
         }
-        assert_eq!(snapshot.network_scroll_offset, 6 * crate::taskbar::status::network::NETWORK_ROW_PITCH);
+        assert_eq!(
+            snapshot.network_scroll_offset,
+            6 * crate::taskbar::status::network::NETWORK_ROW_PITCH
+        );
         for _ in 0..20 {
             scroll_network_rows(&mut snapshot, -1.0);
         }

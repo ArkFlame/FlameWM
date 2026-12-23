@@ -11,13 +11,11 @@ fn password_dialog_has_field_and_actions() {
     assert!(html.contains("data-action=\"wifi.password.cancel\""));
     assert!(html.contains("data-action=\"wifi.password.submit\""));
     let field = html.split_once(".wifi-field {").expect("field style").1;
-    assert!(
-        field
-            .split_once('}')
-            .expect("field rule")
-            .0
-            .contains("height:38px")
-    );
+    assert!(field
+        .split_once('}')
+        .expect("field rule")
+        .0
+        .contains("height:38px"));
     let source = include_str!("wifi_password.rs");
     assert!(source.contains("authentication_retry"));
     assert!(source.contains("Wrong Password"));
@@ -37,13 +35,11 @@ fn password_dialog_edits_and_failed_submits_request_reprojection() {
         "snapshot.network_secret.push_str(text);",
     ] {
         let after = route.split_once(edit).expect("edit exists").1;
-        assert!(
-            after
-                .split_once('}')
-                .expect("edit block")
-                .0
-                .contains("*reprojection = true;")
-        );
+        assert!(after
+            .split_once('}')
+            .expect("edit block")
+            .0
+            .contains("*reprojection = true;"));
     }
     let source = include_str!("run.rs");
     let outcome = source

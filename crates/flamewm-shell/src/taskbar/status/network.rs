@@ -31,14 +31,26 @@ pub const NETWORK_VIEWPORT_HEIGHT: u32 = 250;
 
 /// The connected row occupies one row of the card when present.
 pub fn network_viewport_height(network: &NetworkSnapshot) -> u32 {
-    let available = NETWORK_VIEWPORT_HEIGHT + if network.active_access_point_path.is_empty() { NETWORK_ROW_PITCH } else { 0 };
+    let available = NETWORK_VIEWPORT_HEIGHT
+        + if network.active_access_point_path.is_empty() {
+            NETWORK_ROW_PITCH
+        } else {
+            0
+        };
     // VPN controls precede the Wi-Fi rows in the same list.
-    available.saturating_sub((network.vpn_profiles.len().min(4) as u32) * NETWORK_ROW_PITCH).max(NETWORK_ROW_PITCH)
+    available
+        .saturating_sub((network.vpn_profiles.len().min(4) as u32) * NETWORK_ROW_PITCH)
+        .max(NETWORK_ROW_PITCH)
 }
 
 /// Count the same filtered rows that the viewport projects.
-pub fn filtered_network_count(network: &NetworkSnapshot, query: &flamewm_shell_core::status::NetworkQuery) -> usize {
-    available_access_points(network).filter(|ap| query.matches(&row_label(ap))).count()
+pub fn filtered_network_count(
+    network: &NetworkSnapshot,
+    query: &flamewm_shell_core::status::NetworkQuery,
+) -> usize {
+    available_access_points(network)
+        .filter(|ap| query.matches(&row_label(ap)))
+        .count()
 }
 /// Rows the viewport covers: `ceil(viewport / pitch)`. The ceiling is the
 /// bounded overscan policy shared with `VirtualListModel` (and the audio
@@ -326,9 +338,24 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             strength_percent: network.strength_percent.min(100),
             secured: false,
             security: NetworkSecurity::Unknown,
-            known: network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1,
-            profile_path: network.wifi_profiles.iter().find(|profile| profile.active)
-                .filter(|_| network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1)
+            known: network
+                .wifi_profiles
+                .iter()
+                .filter(|profile| profile.active)
+                .count()
+                == 1,
+            profile_path: network
+                .wifi_profiles
+                .iter()
+                .find(|profile| profile.active)
+                .filter(|_| {
+                    network
+                        .wifi_profiles
+                        .iter()
+                        .filter(|profile| profile.active)
+                        .count()
+                        == 1
+                })
                 .map_or_else(String::new, |profile| profile.path.clone()),
             connected: true,
         },

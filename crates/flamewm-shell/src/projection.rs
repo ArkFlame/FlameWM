@@ -94,8 +94,7 @@ pub use network::{
     airplane_active, bluetooth_row_action, bluetooth_row_status, bluetooth_trust_action,
     project_bluetooth_devices, project_bluetooth_popup, project_bluetooth_power,
     project_bluetooth_row, project_network, project_network_details, project_network_focus,
-    project_network_full, project_network_status, project_vpn_rows,
-    vpn_toggle_action,
+    project_network_full, project_network_status, project_vpn_rows, vpn_toggle_action,
 };
 pub(crate) use panel::pager_active_fill;
 pub(crate) use panel::set_start_header_ink;

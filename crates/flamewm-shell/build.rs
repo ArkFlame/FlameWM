@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flamewm_render_compiler::{CompileOptions, compile_file, encode, rerun_tree, stage_tree};
+use flamewm_render_compiler::{compile_file, encode, rerun_tree, stage_tree, CompileOptions};
 
 fn main() {
     let manifest = if let Some(value) = env::var_os("CARGO_MANIFEST_DIR") {

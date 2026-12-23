@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::popup_controller::PopupError;
 use crate::projection::project_weather_popup;
-use crate::weather_host::{LocationSearch, SearchStatus, spawn_location_search};
+use crate::weather_host::{spawn_location_search, LocationSearch, SearchStatus};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_control_core::ControlRequest;
 use flamewm_control_dbus::{ControlClient, ControlSignalClient};
@@ -24,8 +24,8 @@ use flamewm_dbus_reactor::BusKind;
 use flamewm_debug::DebugEventId;
 use flamewm_shell_core::status::{AudioSettings, AudioTab, NetworkQuery};
 use flamewm_ui_x11::{
-    ActionPhase, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole, SurfaceRuntime,
-    UiBackendError, UiDocumentAccess, UiTemplate, decode_document,
+    decode_document, ActionPhase, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
+    SurfaceRuntime, UiBackendError, UiDocumentAccess, UiTemplate,
 };
 use flamewm_weather::weather::WeatherFeed;
 
@@ -33,7 +33,7 @@ use self::popup::{
     arm_slide, close_helper, fit_helper, grab, measure_helper, popup_slide, prepare_commit, present,
 };
 use super::protocol::{
-    Command, MAX_LINE_LEN, OpenRequest, OpenResult, OpenScope, QuickControlKind, decode_line,
+    decode_line, Command, OpenRequest, OpenResult, OpenScope, QuickControlKind, MAX_LINE_LEN,
 };
 use super::supervisor::{QuickControlSupervisor, SupervisorError};
 
