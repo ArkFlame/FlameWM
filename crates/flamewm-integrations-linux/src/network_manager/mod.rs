@@ -981,10 +981,10 @@ fn wifi_profile_for_row<'a>(
     if let Some(device) = devices.get(&ap.device)
         && device.active_access_point == path
     {
-        return device
-            .active_profile
-            .as_deref()
-            .filter(|profile| profiles.get(*profile).is_some_and(matches));
+        return profiles
+            .get_key_value(device.active_profile.as_deref()?)
+            .filter(|(_, profile)| matches(profile))
+            .map(|(path, _)| path.as_str());
     }
     let mut matching = profiles.iter().filter(|(_, profile)| matches(profile));
     let (path, _) = matching.next()?;
