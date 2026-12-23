@@ -191,8 +191,8 @@ fn prepend_switch(command: &mut Command, switch: &str) {
     *command = rebuilt;
 }
 
-/// Plasma supplies these variables at session startup. Scope them to Brave so FlameWM and its other
-/// applications retain their real desktop identity. With no KWallet installed,
+/// Plasma supplies these variables at session startup. Scope them to Brave so `FlameWM` and its other
+/// applications retain their real desktop identity. With no `KWallet` installed,
 /// leave the browser's environment unchanged and let it start normally.
 fn configure_brave_wallet(command: &mut Command, installed: (bool, bool)) {
     let version = if installed.1 {
