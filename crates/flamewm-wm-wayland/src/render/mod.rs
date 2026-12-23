@@ -2109,6 +2109,9 @@ fn render_into(
         cursor_prefix,
         size,
     );
+    // The nested winit backend paints one window. Its optional virtual outputs have no
+    // independent framebuffer, so refuse their requests instead of leaving clients waiting.
+    crate::screencopy::fail(std::mem::take(&mut state.screencopy_pending));
     serve_switcher_thumbs(state, backend.renderer());
     lap.mark(stage_timers::Stage::Readbacks);
     // Partial repaint: when the driver reports a valid swapchain age, the damage tracker only
