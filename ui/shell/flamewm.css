@@ -134,8 +134,8 @@ input { cursor:text; }
 .taskbar .task-button, .taskbar .task-slot, .taskbar .tray-button, .taskbar .clock, .taskbar .task-overflow { border:4px solid transparent; }
 .task-button:hover, .task-slot:hover, .tray-button:hover, .clock:hover, .media-control:hover { background:var(--entry-hover); border-radius:var(--r-sm); }
 .task-button:active, .task-slot:active, .tray-button:active, .clock:active, .media-control:active { background:var(--entry-pressed); border-radius:var(--r-sm); }
-.taskbar .task-button:hover, .taskbar .task-slot:hover, .taskbar .tray-button:hover, .taskbar .clock:hover, .taskbar .task-overflow:hover { background:var(--entry-hover); border-radius:var(--r-pill); }
-.taskbar .task-button:active, .taskbar .task-slot:active, .taskbar .tray-button:active, .taskbar .clock:active, .taskbar .task-overflow:active { background:var(--entry-pressed); border-radius:var(--r-pill); }
+.taskbar .task-button:hover, .taskbar .task-slot:hover, .taskbar .tray-button:hover, .taskbar .clock:hover, .taskbar .task-overflow:hover { background:var(--entry-hover); border-radius:var(--r-sm); }
+.taskbar .task-button:active, .taskbar .task-slot:active, .taskbar .tray-button:active, .taskbar .clock:active, .taskbar .task-overflow:active { background:var(--entry-pressed); border-radius:var(--r-sm); }
 .taskbar .disabled:hover, .taskbar .disabled:active, .workspace-button.disabled:hover { background:transparent; }
 .task-start-icon, .task-slot-icon { width:25px; height:25px; display:block; position:relative; }
 .task-button img { width:25px; height:25px; }
@@ -214,7 +214,7 @@ input { cursor:text; }
 .workspace-pager { width:51px; height:100%; display:flex; flex-direction:row; align-items:center; justify-content:center; gap:1px; padding:var(--sp-2) 3px; overflow:hidden; }
 .workspace-column { position:absolute; top:0px; width:22px; height:33px; display:flex; flex-direction:column; gap:1px; }
 .workspace-button { width:22px; height:16px; display:flex; align-items:center; justify-content:center; border:0px solid transparent; border-radius:5px; background:var(--c-00000080); font-size:9px; }
-.workspace-button:hover { background:var(--entry-hover); border-radius:var(--r-pill); }
+.workspace-button:hover { background:var(--entry-hover); border-radius:var(--r-sm); }
 .workspace-button.active { color:var(--strong); background:var(--accent-soft); border-radius:5px; font-weight:700; }
 .files-line, .code-line { background:var(--c-87919b); }
 .browser-window { left:182px; top:84px; width:790px; height:470px; }

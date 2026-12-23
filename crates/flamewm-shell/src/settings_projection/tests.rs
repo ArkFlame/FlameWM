@@ -1320,7 +1320,7 @@ fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
 }
 
 #[test]
-fn workspace_pager_cells_keep_borderless_selection_and_pill_hover() {
+fn workspace_pager_cells_keep_borderless_selection_and_rounded_hover() {
     let css = include_str!("../../../../ui/shell/flamewm.css");
     let rules = css_rules(css);
     for (selector, body) in &rules {
@@ -1347,12 +1347,12 @@ fn workspace_pager_cells_keep_borderless_selection_and_pill_hover() {
         .find(|(selector, _)| *selector == ".workspace-button:hover")
         .map(|(_, body)| *body)
         .expect("workspace hover");
-    assert!(hover.contains("border-radius:var(--r-pill)"));
+    assert!(hover.contains("border-radius:var(--r-sm)"));
     assert!(hover.contains("background:var(--entry-hover)"));
 }
 
 #[test]
-fn taskbar_entries_share_inset_pill_hover_and_pressed_styles() {
+fn taskbar_entries_share_inset_rounded_hover_and_pressed_styles() {
     let rules = css_rules(include_str!("../../../../ui/shell/flamewm.css"));
     let declaration = |selector: &str| {
         rules
@@ -1365,8 +1365,7 @@ fn taskbar_entries_share_inset_pill_hover_and_pressed_styles() {
                     .split(',')
                     .any(|item| item.trim() == selector)
             })
-            .map(|(_, body)| *body)
-            .unwrap_or_else(|| panic!("missing {selector}"))
+            .map_or_else(|| panic!("missing {selector}"), |(_, body)| *body)
     };
     for entry in [
         "task-button",
@@ -1381,7 +1380,7 @@ fn taskbar_entries_share_inset_pill_hover_and_pressed_styles() {
             let body = declaration(&format!("{base}:{state}"));
             assert!(body.contains(token), "{base}:{state} color");
             assert!(
-                body.contains("border-radius:var(--r-pill)"),
+                body.contains("border-radius:var(--r-sm)"),
                 "{base}:{state} radius"
             );
         }
