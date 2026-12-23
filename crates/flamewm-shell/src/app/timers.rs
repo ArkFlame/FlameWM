@@ -959,24 +959,33 @@ impl ShellLoop {
     pub(super) fn tick_switcher(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
         let frame = self.shell.take_switcher_frame();
         let due = self.switcher.deadline().is_some_and(|at| now >= at);
-        if frame.is_none() && !due {
+        let visible = self.switcher.visible();
+        if frame.is_none() && !due && !visible {
             return;
         }
-        // A focused fullscreen window's output wins, so the card lands on the monitor the user is
-        // looking at. Otherwise the panel's output, as before.
+        // The card is shown on every active output with a positive size. Outputs may hotplug
+        // while the card is open, so a visible card is checked against the current output set.
         self.ensure_loader();
         let snapshot = self.shell.snapshot();
-        let (output, scale) = crate::switcher::fullscreen_focus_target(snapshot)
-            .unwrap_or_else(|| active_output_target(&self.surfaces, snapshot));
+        let targets = match crate::switcher::output_targets(snapshot) {
+            targets if targets.is_empty() => {
+                vec![active_output_target(&self.surfaces, snapshot)]
+            }
+            targets => targets,
+        };
+        let changed = visible && self.switcher.targets_changed(&targets);
+        if frame.is_none() && !due && !changed {
+            return;
+        }
         let settings = self.settings_cache.as_ref();
         // Row icons: appId -> desktop icon name, resolved on the shell icon loader.
         let icons = crate::switcher::SwitcherIcons {
             applications: snapshot.applications.as_slice(),
             loader: self.icon_loader.as_mut(),
         };
-        if let Err(error) =
-            self.switcher
-                .update(runtime, frame, || (output, scale), settings, icons, now)
+        if let Err(error) = self
+            .switcher
+            .update(runtime, frame, || targets, settings, icons, now)
         {
             crate::log_limit::emit(
                 "window switcher failed",

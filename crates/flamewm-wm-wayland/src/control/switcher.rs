@@ -274,12 +274,11 @@ fn switcher_has_window(order: &[WindowId]) -> bool {
 }
 
 impl State {
-    /// Output-sized bound `(x, y, w, h)` of the Alt+Tab card, in layout coordinates. The shell places
-    /// the card on the focused fullscreen window's output (`fullscreen_focus_output`), clamped inside
-    /// it, so that output's rect contains the card. `None` when no focused fullscreen window exists:
-    /// the shell then uses the panel output, which the WM does not know, and the veto must hold.
-    /// Outputs never overlap, so a bound on another output cannot paint over this output's scanout.
+    /// Output-sized bound `(x, y, w, h)` of the Alt+Tab card, in layout coordinates. Retained for
+    /// the single-output bound tests: the shell now paints the card on every active output, so the
+    /// scanout veto holds on every output whenever the switcher is open.
     #[cfg(feature = "drm")]
+    #[allow(dead_code)]
     pub(crate) fn switcher_card_bound(&self) -> Option<(i32, i32, i32, i32)> {
         let focused = self.focused?;
         let window = self.model.get(focused)?;
