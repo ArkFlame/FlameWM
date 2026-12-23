@@ -88,6 +88,32 @@ pub fn state_changed(old: Option<ChromeState>, next: ChromeState) -> bool {
 /// Hover/pressed-only repaint targets: one cell per control plus how many are valid.
 type PartialCells = ([(FrameControl, i32, u16); 3], usize);
 
+/// Restrict a ring upload to pixels overwritten by a control repaint.
+fn clip_outline_to_cell(
+    strip: &crate::frame::chrome::OutlineBlit,
+    cell_x: i32,
+    cell_width: u16,
+    titlebar_height: u16,
+) -> Option<crate::frame::chrome::OutlineBlit> {
+    let (x, y, w, h, pixels) = strip;
+    let cell_x = u32::try_from(cell_x).ok()?;
+    let left = (*x).max(cell_x);
+    let right = x
+        .checked_add(*w)?
+        .min(cell_x.checked_add(u32::from(cell_width))?);
+    let bottom = y.checked_add(*h)?.min(u32::from(titlebar_height));
+    if left >= right || *y >= bottom {
+        return None;
+    }
+    let mut clipped = Vec::new();
+    for row in *y..bottom {
+        let start = ((row - *y) as usize * *w as usize + (left - *x) as usize) * 4;
+        let end = start + (right - left) as usize * 4;
+        clipped.extend_from_slice(pixels.get(start..end)?);
+    }
+    Some((left, *y, right - left, bottom - *y, clipped))
+}
+
 /// Controls whose hover/pressed look differs between two states, as one bit per
 /// control in `[Minimize, MaximizeRestore, Close]` order, when that is the *only*
 /// difference. `None` (unchanged, or any other input moved) means the next paint
@@ -447,18 +473,18 @@ impl ChromeRuntime {
                 // The ring strips over an affected cell were overwritten by
                 // the cell clear; repaint exactly the intersecting strips.
                 if paint_ring {
-                    for (x, y, w, h, pixels) in
+                    for strip in
                         crate::frame::chrome::outline_blits(scene, origin, root, client_edges)
                     {
-                        let strip_x = i32::try_from(x).unwrap_or(i32::MAX);
-                        let strip_w = i32::try_from(w).unwrap_or(i32::MAX);
-                        let hit = cells[..count].iter().any(|(_, cell_x, cell_w)| {
-                            strip_x < *cell_x + i32::from(*cell_w) && strip_x + strip_w > *cell_x
-                        });
-                        if hit
-                            && i32::try_from(y).unwrap_or(i32::MAX)
-                                < i32::from(scene.titlebar_height)
-                        {
+                        for (_, cell_x, cell_w) in &cells[..count] {
+                            let Some((x, y, w, h, pixels)) = clip_outline_to_cell(
+                                &strip,
+                                *cell_x,
+                                *cell_w,
+                                scene.titlebar_height,
+                            ) else {
+                                continue;
+                            };
                             renderer
                                 .blit_rgba(
                                     &pixels,
@@ -525,6 +551,21 @@ impl ChromeRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_ring_upload_is_limited_to_the_repainted_cell() {
+        let strip = (10, 1, 4, 2, (0_u8..32).collect::<Vec<_>>());
+        let clipped = clip_outline_to_cell(&strip, 12, 1, 2).unwrap();
+        assert_eq!((clipped.0, clipped.1, clipped.2, clipped.3), (12, 1, 1, 1));
+        assert_eq!(clipped.4, vec![8, 9, 10, 11]);
+        let clipped = clip_outline_to_cell(&strip, 11, 2, 3).unwrap();
+        assert_eq!(
+            clipped.4,
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25, 26, 27]
+        );
+        assert!(clip_outline_to_cell(&strip, 14, 2, 3).is_none());
+        assert!(clip_outline_to_cell(&strip, 10, 4, 1).is_none());
+    }
 
     fn identity() -> ChromeIdentity {
         ChromeIdentity {
