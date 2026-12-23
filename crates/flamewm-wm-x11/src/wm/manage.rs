@@ -5,6 +5,28 @@ use crate::client::FrameMap;
 /// Most override-redirect popups re-raised above a frame per focus change.
 const MAX_RESTACKED_POPUPS: usize = 128;
 
+/// Docks yield on a fullscreen output until a normal window on that output is raised.
+fn dock_blocked_by_fullscreen(dock: Rect, output: Rect, raised_output: Option<Rect>) -> bool {
+    rect_overlap_area(dock, output) > 0 && raised_output != Some(output)
+}
+
+#[cfg(test)]
+mod fullscreen_dock_tests {
+    use super::{Rect, dock_blocked_by_fullscreen};
+
+    #[test]
+    fn fullscreen_blocks_docks_only_on_its_output_until_normal_window_is_raised() {
+        let left = Rect::new(0, 0, 1280, 800);
+        let right = Rect::new(1280, 0, 1920, 1080);
+        let left_panel = Rect::new(0, 756, 1280, 44);
+        let right_panel = Rect::new(1280, 1036, 1920, 44);
+        assert!(dock_blocked_by_fullscreen(left_panel, left, None));
+        assert!(!dock_blocked_by_fullscreen(right_panel, left, None));
+        assert!(dock_blocked_by_fullscreen(left_panel, left, Some(right)));
+        assert!(!dock_blocked_by_fullscreen(left_panel, left, Some(left)));
+    }
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn scan_existing(&mut self) -> Result<(), ReplyOrIdError> {
         let root = self.screen().root;
@@ -208,21 +230,49 @@ impl<C: Connection> Wm<'_, C> {
         ))
     }
 
-    /// Keeps every dock above a normal client that was just raised to the top of the stack,
-    /// unless a fullscreen layer must stay above the docks (see `docks_may_rise`).
+    /// Finds a fullscreen frame that must stay above this dock. Struts alone cannot identify
+    /// panels because a panel on an interior monitor edge has no root-edge strut.
+    pub(super) fn dock_fullscreen_blocker(
+        &self,
+        dock: Window,
+        raised: Option<Window>,
+    ) -> Option<Window> {
+        let fullscreen = self
+            .clients
+            .iter()
+            .filter(|(_, state)| state.is_fullscreen() && state.visible_on(self.current_workspace));
+        let mut fullscreen = fullscreen.peekable();
+        fullscreen.peek()?;
+        let geometry = self.conn.get_geometry(dock).ok()?.reply().ok()?;
+        let dock_rect = Rect::new(
+            i32::from(geometry.x),
+            i32::from(geometry.y),
+            u32::from(geometry.width),
+            u32::from(geometry.height),
+        );
+        let output_for = |rect| {
+            self.output_for_rect(rect)
+                .map_or(self.screen_rect, |output| output.geometry)
+        };
+        let raised_output = raised
+            .and_then(|client| self.clients.get(&client))
+            .filter(|state| !state.is_fullscreen() && state.visible_on(self.current_workspace))
+            .map(|state| output_for(state.outer));
+        fullscreen.find_map(|(_, state)| {
+            dock_blocked_by_fullscreen(dock_rect, output_for(state.outer), raised_output)
+                .then_some(state.frame)
+        })
+    }
+
+    /// Keep docks above the raised window on outputs without a fullscreen cover.
     pub(super) fn raise_docks_above_normal(
         &self,
         client: Window,
         frame: Window,
     ) -> Result<(), ReplyError> {
-        let Some(state) = self.clients.get(&client) else {
+        if !self.clients.contains_key(&client) {
             return Ok(());
-        };
-        let fullscreen_elsewhere = self.clients.iter().any(|(&other, other_state)| {
-            other != client
-                && other_state.is_fullscreen()
-                && other_state.visible_on(self.current_workspace)
-        });
+        }
         // Popups sit directly above the raised frame and below the docks restacked after them.
         // Bounded: a client mapping thousands of override-redirect windows must not multiply into
         // thousands of requests per focus; popups past the bound were stacked above at map time.
@@ -230,27 +280,30 @@ impl<C: Connection> Wm<'_, C> {
             self.conn
                 .configure_window(*popup, &dock_above_frame_aux(frame))?;
         }
-        for (dock, strut) in &self.dock_struts {
-            // A dock that reserves no space is an auto-hide dock or its reveal strip: it only
-            // maps while revealed, so it may rise over a fullscreen client to stay reachable.
-            let reserves_space = strut.iter().any(|&value| value != 0);
-            if !dock_may_rise(reserves_space, state.is_fullscreen(), fullscreen_elsewhere) {
+        for dock in self.dock_struts.keys() {
+            if self.dock_fullscreen_blocker(*dock, Some(client)).is_some() {
                 continue;
             }
             self.conn
                 .configure_window(*dock, &dock_above_frame_aux(frame))?;
         }
-        self.raise_reveal_strips()
+        self.raise_reveal_strips_for(Some(client))
     }
 
-    /// Restacks every reveal strip to the top, above the taskbar it may share an edge with.
-    /// Strips map only while auto-hidden, so this never lifts a visible dock.
+    /// Restacks eligible reveal strips above the taskbar on non-fullscreen outputs.
     pub(super) fn raise_reveal_strips(&self) -> Result<(), ReplyError> {
+        self.raise_reveal_strips_for(self.active)
+    }
+
+    pub(super) fn raise_reveal_strips_for(&self, raised: Option<Window>) -> Result<(), ReplyError> {
         let docks = self
             .dock_struts
             .iter()
             .map(|(dock, strut)| (*dock, strut.iter().any(|&value| value != 0)));
         for strip in reveal_strip_windows(docks) {
+            if self.dock_fullscreen_blocker(strip, raised).is_some() {
+                continue;
+            }
             self.conn.configure_window(
                 strip,
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -325,7 +378,14 @@ impl<C: Connection> Wm<'_, C> {
             &ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
         )?;
-        self.map_unframed(window, StackMode::ABOVE)?;
+        self.conn.map_window(window)?;
+        let aux = match self.dock_fullscreen_blocker(window, self.active) {
+            Some(frame) => ConfigureWindowAux::new()
+                .sibling(frame)
+                .stack_mode(StackMode::BELOW),
+            None => ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        };
+        self.conn.configure_window(window, &aux)?;
         self.changes.panels = true;
         self.mark_work_area();
         self.reconcile_work_area()?;

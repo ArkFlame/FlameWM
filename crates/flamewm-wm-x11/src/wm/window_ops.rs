@@ -181,7 +181,7 @@ impl<C: Connection> Wm<'_, C> {
             } else if delivery.send_take_focus {
                 self.send_protocol(client, self.atoms.wm_take_focus)?;
             }
-            self.raise_reveal_strips()?;
+            self.raise_reveal_strips_for(Some(client))?;
             return Ok(());
         }
         let delivery = self.focus_delivery_for(client)?;
@@ -225,7 +225,7 @@ impl<C: Connection> Wm<'_, C> {
             restacked = self.enforce_stack_layers_from_tree(tree)?;
         } else {
             // focus_hover never restacks: only reveal strips are raised, as before.
-            self.raise_reveal_strips()?;
+            self.raise_reveal_strips_for(Some(client))?;
         }
         if delivery.send_take_focus {
             self.send_protocol(client, self.atoms.wm_take_focus)?;

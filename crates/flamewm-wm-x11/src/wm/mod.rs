@@ -786,7 +786,9 @@ fn rehome_outer(
     window_margin: i32,
 ) -> Rect {
     match mode {
-        PlacementMode::Fullscreen => work_area_for_rect_in(outputs, global, outer),
+        PlacementMode::Fullscreen => {
+            select_output_for_rect(outputs, outer).map_or(global, |index| outputs[index].geometry)
+        }
         PlacementMode::Maximized => {
             let work_area = to_core_rect(work_area_for_rect_in(outputs, global, outer));
             from_core_rect(flamewm_window_core::apply_window_margin(
@@ -819,26 +821,7 @@ fn dock_above_frame_aux(frame: Window) -> ConfigureWindowAux {
         .stack_mode(StackMode::ABOVE)
 }
 
-/// Docks may be restacked above a raised frame only when that frame is not fullscreen and no
-/// other visible fullscreen client exists. Otherwise the dock would rise over the fullscreen layer
-/// (the taskbar showing over a fullscreen client, or over an OSD raised above it).
-const fn docks_may_rise(frame_fullscreen: bool, fullscreen_elsewhere: bool) -> bool {
-    !frame_fullscreen && !fullscreen_elsewhere
-}
-
-/// Narrow exception to `docks_may_rise`: a dock that reserves no space (auto-hide dock or its
-/// reveal strip) may always rise, so an auto-hidden dock stays reachable over fullscreen. A
-/// space-reserving dock keeps the fullscreen rule.
-const fn dock_may_rise(
-    reserves_space: bool,
-    frame_fullscreen: bool,
-    fullscreen_elsewhere: bool,
-) -> bool {
-    !reserves_space || docks_may_rise(frame_fullscreen, fullscreen_elsewhere)
-}
-
-/// Zero-strut docks (reveal strips and auto-hidden docks) that must stay topmost. A reserving
-/// dock such as the taskbar shares its edge with a strip, so the strip is restacked above it.
+/// Zero-strut docks include reveal strips and panels on interior monitor edges.
 fn reveal_strip_windows(docks: impl IntoIterator<Item = (Window, bool)>) -> Vec<Window> {
     docks
         .into_iter()
@@ -849,7 +832,7 @@ fn reveal_strip_windows(docks: impl IntoIterator<Item = (Window, bool)>) -> Vec<
 
 #[cfg(test)]
 mod dock_stacking_tests {
-    use super::{dock_may_rise, docks_may_rise, reveal_strip_windows};
+    use super::reveal_strip_windows;
 
     #[test]
     fn reveal_strips_are_the_zero_strut_docks() {
@@ -857,35 +840,6 @@ mod dock_stacking_tests {
             reveal_strip_windows(vec![(1, true), (2, false), (3, true), (4, false)]),
             vec![2, 4]
         );
-    }
-
-    #[test]
-    fn auto_hide_dock_rises_over_fullscreen() {
-        assert!(dock_may_rise(false, true, false));
-        assert!(dock_may_rise(false, false, true));
-    }
-
-    #[test]
-    fn reserved_dock_keeps_fullscreen_rule() {
-        assert!(!dock_may_rise(true, true, false));
-        assert!(!dock_may_rise(true, false, true));
-        assert!(dock_may_rise(true, false, false));
-    }
-
-    #[test]
-    fn normal_frame_without_fullscreen_lets_docks_rise() {
-        assert!(docks_may_rise(false, false));
-    }
-
-    #[test]
-    fn fullscreen_frame_never_lets_docks_rise() {
-        assert!(!docks_may_rise(true, false));
-        assert!(!docks_may_rise(true, true));
-    }
-
-    #[test]
-    fn osd_or_normal_raise_over_fullscreen_keeps_docks_below() {
-        assert!(!docks_may_rise(false, true));
     }
 }
 
