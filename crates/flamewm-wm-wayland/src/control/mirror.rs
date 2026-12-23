@@ -240,6 +240,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     Mirror {
         windows,
+        connector_output_ids: state.drm_layout_initialized,
         outputs,
         work_areas,
         display_revision: 1,

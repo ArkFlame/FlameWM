@@ -72,23 +72,20 @@ pub(crate) fn scale_percent_for(scales: &BTreeMap<String, u16>, output: &str) ->
     }
 }
 
-/// Scale for the output at snapshot `index`: its own `wayland-{index}` key when saved, else the
-/// `wayland-0` key that configs saved before per-output keys carry. Old configs keep their scale.
-pub(crate) fn output_scale_percent(scales: &BTreeMap<String, u16>, index: usize) -> u16 {
-    let own = format!("wayland-{index}");
-    if scales.contains_key(&own) {
-        scale_percent_for(scales, &own)
-    } else {
-        scale_percent_for(scales, "wayland-0")
-    }
+/// DRM connector names survive interleaved unplug and replug. Scale slots do not.
+pub(crate) fn connector_output_key(name: &str) -> String {
+    format!("wayland-{name}")
 }
 
-/// Scale slot of the primary output. It is always `wayland-0`, whichever outputs are live when the
-/// primary is (re)built, so a re-plugged primary never reads a secondary's key.
+/// A new connector starts at the default scale until it has its own saved setting.
+pub(crate) fn output_scale_percent(scales: &BTreeMap<String, u16>, connector: &str) -> u16 {
+    scale_percent_for(scales, &connector_output_key(connector))
+}
+
+/// Historical primary scale slot, retained for live output bookkeeping.
 pub(crate) const PRIMARY_SCALE_SLOT: usize = 0;
 
-/// Scale slot for a secondary output: the lowest slot above the primary that no live output holds.
-/// With only the primary live, a re-added secondary takes its old `wayland-1` slot back.
+/// Allocate the lowest unused historical slot above the primary.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))] // only the drm backend builds outputs per slot
 pub(crate) fn secondary_scale_slot(live_slots: &[usize]) -> usize {
     // Of the `len + 1` candidates at most `len` are taken, so one is always free.
@@ -568,35 +565,24 @@ mod tests {
     }
 
     #[test]
-    fn output_reads_its_own_key_then_the_legacy_wayland_0_key() {
-        let mut scales = BTreeMap::new();
-        scales.insert("wayland-0".to_owned(), 150);
-        // Old config: only wayland-0, so the primary and every secondary keep 150.
-        assert_eq!(output_scale_percent(&scales, 0), 150);
-        assert_eq!(output_scale_percent(&scales, 2), 150);
-        scales.insert("wayland-1".to_owned(), 125);
-        assert_eq!(output_scale_percent(&scales, 1), 125);
-        assert_eq!(output_scale_percent(&scales, 2), 150);
-        // An own key that is invalid is 100, not the legacy value.
-        scales.insert("wayland-1".to_owned(), 137);
-        assert_eq!(output_scale_percent(&scales, 1), 100);
-        assert_eq!(output_scale_percent(&BTreeMap::new(), 3), 100);
+    fn connector_scales_do_not_follow_reused_slots() {
+        let mut scales = BTreeMap::from([
+            ("wayland-HDMI-A-1".to_owned(), 150),
+            ("wayland-DP-1".to_owned(), 125),
+            ("wayland-0".to_owned(), 200),
+        ]);
+        assert_eq!(output_scale_percent(&scales, "HDMI-A-1"), 150);
+        assert_eq!(output_scale_percent(&scales, "DP-1"), 125);
+        // A new connector never inherits a disconnected monitor's slot or primary scale.
+        assert_eq!(output_scale_percent(&scales, "DP-2"), 100);
+        assert_eq!(output_scale_percent(&scales, "HDMI-A-1"), 150);
+        scales.insert("wayland-DP-1".to_owned(), 137);
+        assert_eq!(output_scale_percent(&scales, "DP-1"), 100);
     }
 
     #[test]
-    fn replugged_primary_reads_wayland_0_while_a_secondary_is_live() {
-        let mut scales = BTreeMap::new();
-        scales.insert("wayland-0".to_owned(), 150);
-        scales.insert("wayland-1".to_owned(), 100);
-        // Primary re-added while the secondary (slot 1) is live: slot 0, not the live count.
-        assert_eq!(output_scale_percent(&scales, PRIMARY_SCALE_SLOT), 150);
-        // Secondary re-added alone takes slot 1 back, so its own key still applies.
+    fn legacy_slots_still_have_unique_live_allocations() {
         assert_eq!(secondary_scale_slot(&[PRIMARY_SCALE_SLOT]), 1);
-        assert_eq!(
-            output_scale_percent(&scales, secondary_scale_slot(&[0])),
-            100
-        );
-        // Slot 1 held: the next secondary takes the lowest free slot, filling gaps first.
         assert_eq!(secondary_scale_slot(&[0, 1]), 2);
         assert_eq!(secondary_scale_slot(&[0, 2]), 1);
     }

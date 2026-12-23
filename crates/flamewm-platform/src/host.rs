@@ -157,6 +157,7 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.sync_volume_cap();
         self.windows.refresh(&self.engine)?;
         self.displays.refresh(&mut self.engine)?;
+        self.archive_legacy_output_settings();
         self.seed_persisted_shell_scales()?;
         let displays = self.displays.cached().cloned().ok_or_else(|| {
             FlameError::new(ErrorCode::InternalFailure, "display snapshot missing")
@@ -189,6 +190,14 @@ impl<E: EnginePorts> PlatformHost<E> {
             }
         }
         OutputId::new(name.to_owned())
+    }
+
+    fn archive_legacy_output_settings(&mut self) {
+        if self.engine.uses_connector_output_ids()
+            && let Err(error) = self.settings.archive_wayland_output_slots()
+        {
+            eprintln!("flamewm: could not archive legacy output settings: {error}");
+        }
     }
 
     /// Re-applies persisted panel edges after panels exist for the connected outputs. An entry for a

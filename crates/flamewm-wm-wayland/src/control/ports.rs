@@ -200,10 +200,13 @@ impl DisplayPort for WaylandDesktop {
         ))
     }
 
-    /// Each live output keys its saved scale by its scale slot (`wayland-{slot}`). An output that is
-    /// not in the mirror has no slot, so it gets no key and its scale is not persisted.
+    /// Only connected outputs can receive scale settings.
     fn scale_keys(&self, output: &OutputId) -> Vec<String> {
         scale_keys_for_output(&self.mirror.borrow().outputs, output)
+    }
+
+    fn uses_connector_output_ids(&self) -> bool {
+        self.mirror.borrow().connector_output_ids
     }
 }
 

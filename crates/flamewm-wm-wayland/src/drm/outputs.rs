@@ -893,15 +893,16 @@ pub(super) fn build_output(
     let mode = presentation_mode(mode);
     // The first output is `State::output`, which already has a global; later ones get their own.
     let secondary = d.surfaces.iter().any(|out| out.global.is_none());
-    // Each output reads the saved scale of its slot, not of the live count: a re-plugged primary
-    // must not pick up a secondary's `wayland-{N}` key. The mode stays physical, layout logical.
+    // Retain live slot bookkeeping separately from the connector identity used for scale settings.
     let scale_slot = if secondary {
         let live: Vec<usize> = d.surfaces.iter().map(|out| out.scale_slot).collect();
         crate::output_layout::secondary_scale_slot(&live)
     } else {
         crate::output_layout::PRIMARY_SCALE_SLOT
     };
-    let percent = crate::control::output_scale_percent(scale_slot);
+    let connector_name =
+        crate::backend::drm_output_name(info.interface().as_str(), info.interface_id());
+    let percent = crate::control::output_scale_percent(&connector_name);
     let output_scale = crate::presentation_scale::output_scale(percent);
     let (output, global) = if secondary {
         let name = crate::backend::drm_output_name(info.interface().as_str(), info.interface_id());

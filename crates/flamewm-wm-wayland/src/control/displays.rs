@@ -1,13 +1,13 @@
-//! Display snapshots and scale-slot identities for the control service.
+//! Display snapshots and connector identities for the control service.
 
 use super::*;
 
-pub(super) fn slot_id(slot: usize) -> OutputId {
+#[cfg(test)]
+fn slot_id(slot: usize) -> OutputId {
     OutputId::new(format!("wayland-{slot}"))
 }
 
-/// The nested backend has one output. DRM assigns each live output a scale slot when it is built.
-/// The slot, rather than the current position in the output list, identifies its saved scale.
+/// Nested output keeps its historical ID. DRM outputs use connector names.
 pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
     if !state.drm_layout_initialized {
         let geometry = to_api_rect(state.output_rect());
@@ -37,12 +37,11 @@ pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
         .layout_outputs
         .iter()
         .zip(&state.output_handles)
-        .zip(&state.output_scale_slots)
         .enumerate()
-        .filter_map(|(index, ((name, output), slot))| {
+        .filter_map(|(index, (name, output))| {
             let mode = output.current_mode()?;
             Some(OutputSnapshot {
-                id: slot_id(*slot),
+                id: OutputId::new(crate::output_layout::connector_output_key(name)),
                 connector: name.clone(),
                 edid_identity: String::new(),
                 connected: true,
@@ -75,10 +74,7 @@ pub(super) fn displays_match(outputs: &[OutputSnapshot], state: &State) -> bool 
             && outputs[0].geometry == to_api_rect(state.output_rect())
             && outputs[0].shell_scale_percent == (state.output_scale() * 100.0).round() as u16;
     }
-    if outputs.len() != state.layout_outputs.len()
-        || outputs.len() != state.output_handles.len()
-        || outputs.len() != state.output_scale_slots.len()
-    {
+    if outputs.len() != state.layout_outputs.len() || outputs.len() != state.output_handles.len() {
         return false;
     }
     let primary_present = state
@@ -89,16 +85,10 @@ pub(super) fn displays_match(outputs: &[OutputSnapshot], state: &State) -> bool 
         .iter()
         .zip(&state.layout_outputs)
         .zip(&state.output_handles)
-        .zip(&state.output_scale_slots)
         .enumerate()
-        .all(|(index, (((snapshot, name), output), slot))| {
+        .all(|(index, ((snapshot, name), output))| {
             let mode = output.current_mode();
-            snapshot
-                .id
-                .as_str()
-                .strip_prefix("wayland-")
-                .and_then(|s| s.parse::<usize>().ok())
-                == Some(*slot)
+            snapshot.id.as_str().strip_prefix("wayland-") == Some(name.as_str())
                 && snapshot.connector == *name
                 && snapshot.primary
                     == (if primary_present {
@@ -194,7 +184,9 @@ mod tests {
 
     fn output(slot: usize, x: i32, primary: bool) -> OutputSnapshot {
         OutputSnapshot {
-            id: slot_id(slot),
+            id: OutputId::new(crate::output_layout::connector_output_key(&format!(
+                "connector-{slot}"
+            ))),
             connector: format!("connector-{slot}"),
             edid_identity: String::new(),
             connected: true,
@@ -213,19 +205,19 @@ mod tests {
     }
 
     #[test]
-    fn scale_writer_uses_slots_after_reordering_and_replug() {
+    fn scale_writer_uses_connectors_after_reordering_and_replug() {
         let outputs = vec![
             output(2, 0, false),
             output(0, 100, true),
             output(1, 200, false),
         ];
         assert_eq!(
-            scale_keys_for_output(&outputs, &OutputId::new("wayland-0")),
-            vec!["wayland-0"]
+            scale_keys_for_output(&outputs, &OutputId::new("wayland-connector-0")),
+            vec!["wayland-connector-0"]
         );
         assert_eq!(
-            scale_keys_for_output(&outputs, &OutputId::new("wayland-2")),
-            vec!["wayland-2"]
+            scale_keys_for_output(&outputs, &OutputId::new("wayland-connector-2")),
+            vec!["wayland-connector-2"]
         );
         assert_eq!(
             scale_keys_for_output(&outputs, &OutputId::new("wayland-3")),
@@ -233,22 +225,25 @@ mod tests {
         );
         assert_eq!(
             output_at_point(&outputs, (25, 10)).unwrap().id.as_str(),
-            "wayland-2"
+            "wayland-connector-2"
         );
         assert_eq!(
             output_at_point(&outputs, (150, 10)).unwrap().id.as_str(),
-            "wayland-0"
+            "wayland-connector-0"
         );
-        let scales = BTreeMap::from([("wayland-0".to_owned(), 150), ("wayland-2".to_owned(), 125)]);
-        // Slot 1 has no saved key, so it takes the primary's scale (`output_scale_percent`).
-        for (slot, percent) in [(2, 125), (0, 150), (1, 150)] {
-            let id = slot_id(slot);
+        let scales = BTreeMap::from([
+            ("wayland-connector-0".to_owned(), 150),
+            ("wayland-connector-2".to_owned(), 125),
+        ]);
+        for (slot, percent) in [(2, 125), (0, 150), (1, 100)] {
+            let connector = format!("connector-{slot}");
+            let id = OutputId::new(crate::output_layout::connector_output_key(&connector));
             assert_eq!(
                 scale_keys_for_output(&outputs, &id),
                 vec![id.as_str().to_owned()]
             );
             assert_eq!(
-                crate::output_layout::output_scale_percent(&scales, slot),
+                crate::output_layout::output_scale_percent(&scales, &connector),
                 percent
             );
         }

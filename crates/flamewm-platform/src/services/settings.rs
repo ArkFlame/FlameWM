@@ -301,9 +301,87 @@ impl SettingsService {
         Ok(())
     }
 
+    /// Archive ambiguous historical slots without guessing their former connectors. Keep slot 0
+    /// for the nested backend. Scales and panel edges are committed together.
+    pub fn archive_wayland_output_slots(&mut self) -> FlameResult<()> {
+        let mut candidate = self.store.current().clone();
+        archive_slot_keys(&mut candidate.per_output_scale);
+        archive_slot_keys(&mut candidate.panel_edges);
+        if candidate.per_output_scale == self.store.current().per_output_scale
+            && candidate.panel_edges == self.store.current().panel_edges
+        {
+            return Ok(());
+        }
+        self.persist_now(&candidate)?;
+        self.store.adopt_scales(&candidate);
+        self.store.adopt_panel_edges(&candidate);
+        self.bump_generation();
+        Ok(())
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+fn archive_slot_keys<T>(values: &mut BTreeMap<String, T>) {
+    let legacy: Vec<String> = values
+        .keys()
+        .filter(|key| {
+            key.strip_prefix("wayland-").is_some_and(|slot| {
+                slot != "0"
+                    && !slot.is_empty()
+                    && slot.bytes().all(|byte| byte.is_ascii_digit())
+                    && slot.parse::<usize>().is_ok()
+            })
+        })
+        .cloned()
+        .collect();
+    for old in legacy {
+        let value = values.remove(&old).expect("legacy key exists");
+        // Preserve unknown values without letting a future connector inherit them.
+        let mut archive = format!("legacy-{old}");
+        let mut suffix = 1;
+        while values.contains_key(&archive) {
+            archive = format!("legacy-{suffix}-{old}");
+            suffix += 1;
+        }
+        values.insert(archive, value);
+    }
+}
+
+#[cfg(test)]
+mod output_id_migration_tests {
+    use super::*;
+    #[test]
+    fn ambiguous_slots_are_archived_without_guessing_connectors() {
+        let mut scales = BTreeMap::from([
+            ("wayland-0".to_owned(), 150),
+            ("wayland-1".to_owned(), 125),
+            ("wayland-2".to_owned(), 175),
+            ("wayland-DP-1".to_owned(), 200),
+        ]);
+        archive_slot_keys(&mut scales);
+        assert_eq!(scales.get("wayland-0"), Some(&150));
+        assert_eq!(scales.get("wayland-DP-1"), Some(&200));
+        assert_eq!(scales.get("legacy-wayland-1"), Some(&125));
+        assert_eq!(scales.get("legacy-wayland-2"), Some(&175));
+        assert!(!scales.contains_key("wayland-1"));
+        let migrated = scales.clone();
+        archive_slot_keys(&mut scales);
+        assert_eq!(scales, migrated);
+    }
+
+    #[test]
+    fn panel_edges_follow_the_same_migration() {
+        let mut edges = BTreeMap::from([
+            ("wayland-1".to_owned(), PanelEdge::Top),
+            ("wayland-2".to_owned(), PanelEdge::Left),
+        ]);
+        archive_slot_keys(&mut edges);
+        assert_eq!(edges.get("legacy-wayland-1"), Some(&PanelEdge::Top));
+        assert_eq!(edges.get("legacy-wayland-2"), Some(&PanelEdge::Left));
     }
 }
 
