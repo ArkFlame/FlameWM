@@ -315,7 +315,12 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                         state.snapshot.network_secret_submit_id = None;
                         #[allow(clippy::single_match_else)]
                         match outcome.result {
-                            Ok(()) => clear_network_secret(&mut state.snapshot),
+                            Ok(()) => {
+                                // Keep a cached pending snapshot from re-adapting this request
+                                // after a successful submit until the backend clears it.
+                                state.surfaces.password_dismissed = Some(outcome.identity);
+                                clear_network_secret(&mut state.snapshot);
+                            }
                             Err(()) => {
                                 if state
                                     .snapshot

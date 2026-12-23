@@ -302,9 +302,22 @@ pub fn project_network_full(
                 && snapshot.system.network.wifi_hardware_enabled,
         )?;
         document.visible("network-disconnect", popover.can_disconnect)?;
-        let connected_profile = connected.as_ref().map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty());
-        project_wifi_forget(document, "network-connected-forget", connected_profile, forget_confirmation, network.generation)?;
-
+        let connected_profile = connected
+            .as_ref()
+            .map(|row| row.profile_path.as_str())
+            .filter(|path| !path.is_empty());
+        project_wifi_forget(
+            document,
+            "network-connected-forget",
+            connected_profile,
+            forget_confirmation,
+            network.generation,
+            true,
+        )?;
+        document.visible(
+            "network-forget-note",
+            crate::taskbar::status::network::has_unlisted_saved_profiles(network),
+        )?;
 
         let pending_secret_path = network
             .pending_secret
@@ -344,7 +357,15 @@ pub fn project_network_full(
                 }
             }
             let forget_id = format!("{slot_id}-forget");
-            project_wifi_forget(document, &forget_id, row.map(|row| row.profile_path.as_str()).filter(|path| !path.is_empty()), forget_confirmation, network.generation)?;
+            project_wifi_forget(
+                document,
+                &forget_id,
+                row.map(|row| row.profile_path.as_str())
+                    .filter(|path| !path.is_empty()),
+                forget_confirmation,
+                network.generation,
+                false,
+            )?;
             document.visible(&slot_id, row.is_some())?;
             document.text_ref(&name_id, row.map_or("", |row| row.label.as_str()))?;
             document.text_ref(&status_id, &status)?;
@@ -375,7 +396,7 @@ pub fn project_network_full(
         document.visible("network-scan", false)?;
         document.visible("network-disconnect", false)?;
         document.visible("network-connected-forget", false)?;
-
+        document.visible("network-forget-note", false)?;
     }
     // `NetworkView::visible` is the availability matrix: hidden only when Unavailable,
     // or when the dedicated connected row already renders the connection (above).
@@ -395,13 +416,29 @@ fn project_wifi_forget(
     profile: Option<&str>,
     confirmation: Option<&(String, u64)>,
     generation: u64,
+    active: bool,
 ) -> Result<(), String> {
     document.visible(id, profile.is_some())?;
     let confirming = profile.is_some_and(|path| {
         confirmation.is_some_and(|(selected, revision)| selected == path && *revision == generation)
     });
     document.text_ref(id, if confirming { "Confirm" } else { "Forget" })?;
-    document.attribute(id, "title", if confirming { "Confirm forgetting this network" } else { "Forget saved network" })
+    document.attribute(
+        id,
+        "disabled",
+        if active { "true" } else { "false" },
+    )?;
+    document.attribute(
+        id,
+        "title",
+        if active {
+            "Disconnect first"
+        } else if confirming {
+            "Confirm forgetting this network"
+        } else {
+            "Forget saved network"
+        },
+    )
 }
 
 /// Names for the Bluetooth row status: alias when present, address otherwise.
@@ -930,7 +967,7 @@ mod bluetooth_row_tests {
 #[cfg(test)]
 mod network_template_tests {
     use super::*;
-    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, NETWORK_VIEWPORT_HEIGHT};
+    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, network_viewport_height};
     use flamewm_api::system::ServiceAvailability;
 
     const NETWORK_ARTIFACT: &[u8] =
@@ -1507,7 +1544,7 @@ mod network_template_tests {
     // MUTATION: a button without a row layout (children stacked below its box) fails.
     #[test]
     fn wifi_switch_geometry_is_inside_button_and_clear_of_connected_row() {
-        const POPUP: (f32, f32) = (461.0, 453.0);
+        const POPUP: (f32, f32) = (461.0, 470.0);
         let mut document = network_document();
         let snapshot = network_snapshot("/ap/1", "LinsaFTW", vec![("/ap/1", "LinsaFTW", 72)]);
         {
@@ -1592,7 +1629,7 @@ mod network_template_tests {
         let (first, last) = flamewm_shell_core::status::visible_window(
             20,
             NETWORK_ROW_PITCH,
-            NETWORK_VIEWPORT_HEIGHT,
+            network_viewport_height(&snapshot.system.network),
             0,
         );
         let shown = last - first;

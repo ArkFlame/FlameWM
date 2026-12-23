@@ -67,10 +67,30 @@ fn project_dialog(
         let focus_id = ["wifi-dialog-field", "wifi-dialog-cancel", "wifi-dialog-ok"]
             .get(focus)
             .copied();
-        document.set_focus_node(focus_id)?;
+        UiDocumentAccess::set_focus_node(document, focus_id)?;
         Ok(())
-    })?;
-    runtime.redraw(surface)
+    })
+}
+
+fn open_dialog(
+    runtime: &mut SurfaceRuntime,
+    dialog: SurfaceHandle,
+    rect: flamewm_api::Rect,
+    snapshot: &QuickControlSnapshot,
+) -> Result<(), UiBackendError> {
+    runtime.move_resize(
+        dialog,
+        rect.x,
+        rect.y,
+        rect.width as u32,
+        rect.height as u32,
+    )?;
+    project_dialog(runtime, dialog, snapshot, 0)?;
+    runtime.mark_full(dialog)?;
+    runtime.show(dialog)?;
+    runtime.take_keyboard_focus(dialog)?;
+    runtime.grab_pointer(dialog)?;
+    Ok(())
 }
 
 impl HelperSurfaces {
@@ -130,22 +150,7 @@ pub(crate) fn sync_password_dialog(
                 let _ = runtime.ungrab_pointer(popup);
             }
             surfaces.password_focus = 0;
-            let result = (|| -> Result<(), UiBackendError> {
-                runtime.move_resize(
-                    dialog,
-                    rect.x,
-                    rect.y,
-                    rect.width as u32,
-                    rect.height as u32,
-                )?;
-                project_dialog(runtime, dialog, snapshot, 0)?;
-                runtime.mark_full(dialog)?;
-                runtime.show(dialog)?;
-                runtime.take_keyboard_focus(dialog)?;
-                runtime.grab_pointer(dialog)?;
-                Ok(())
-            })();
-            match result {
+            match open_dialog(runtime, dialog, rect, snapshot) {
                 Ok(()) => surfaces.password_identity = Some(id),
                 Err(error) => {
                     eprintln!("flamewm-quick-control: Wi-Fi dialog open failed: {error:?}");
@@ -162,7 +167,9 @@ pub(crate) fn sync_password_dialog(
         }
     } else if repaint && identity.is_some() {
         if let Some(dialog) = surfaces.password_dialog {
-            if let Err(error) = project_dialog(runtime, dialog, snapshot, surfaces.password_focus) {
+            if let Err(error) = project_dialog(runtime, dialog, snapshot, surfaces.password_focus)
+                .and_then(|()| runtime.redraw(dialog))
+            {
                 eprintln!("flamewm-quick-control: Wi-Fi dialog repaint failed: {error:?}");
             }
         }

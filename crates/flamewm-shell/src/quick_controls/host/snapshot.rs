@@ -1,9 +1,54 @@
 use super::*;
 
+/// Ephemeral Wi-Fi password buffer. Debug prints only its length, and clearing or dropping it
+/// wipes the whole allocation like the polkit password field. The value never leaves the helper
+/// except through the redacted `SubmitNetworkSecret` action.
+#[derive(Clone, Default)]
+pub struct NetworkSecret(String);
+
+impl NetworkSecret {
+    pub fn push_str(&mut self, text: &str) {
+        self.0.push_str(text);
+    }
+
+    pub fn pop(&mut self) {
+        let _ = self.0.pop();
+    }
+
+    pub fn clear(&mut self) {
+        crate::polkit_dialog::wipe_string(&mut self.0);
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for NetworkSecret {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for NetworkSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NetworkSecret {{ len: {} }}", self.0.len())
+    }
+}
+
+impl Drop for NetworkSecret {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Snapshot projection for the helper: one [`ControlClient`] fetch round over the System domain
-/// plus the read-only desktop-entry catalog that resolves audio stream identity. No secret is
-/// ever carried: secrets travel via the `SecretAgent` snapshot, never in this struct or the
-/// protocol.
+/// plus the read-only desktop-entry catalog that resolves audio stream identity. The password
+/// buffer masks itself in Debug and travels only through the redacted `SubmitNetworkSecret`
+/// action, never through the helper protocol.
 #[derive(Debug, Clone)]
 pub struct QuickControlSnapshot {
     pub system: std::rc::Rc<flamewm_api::system::SystemSnapshot>,
@@ -36,7 +81,7 @@ pub struct QuickControlSnapshot {
     pub network_scroll_offset: u32,
     pub network_secret_masked_len: usize,
     /// Ephemeral helper-only editor value; never projected except as a mask.
-    pub network_secret: String,
+    pub network_secret: NetworkSecret,
     pub network_secret_request: Option<(u64, u64)>,
     pub network_secret_focused: bool,
     pub network_secret_visible: bool,
@@ -97,7 +142,7 @@ impl QuickControlSnapshot {
             awaiting_weather_location: None,
             weather_search: LocationSearch::default(),
             network_secret_masked_len: 0,
-            network_secret: String::new(),
+            network_secret: NetworkSecret::default(),
             network_secret_request: None,
             network_secret_focused: false,
             network_secret_visible: false,

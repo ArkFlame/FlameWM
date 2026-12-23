@@ -31,8 +31,9 @@
     .network-chevron { width:12px; height:12px; }
     .network-details-toggle { display:flex; align-items:center; padding:var(--sp-2); border-radius:var(--r-pill); }
     .network-action-error { width:100%; height:16px; overflow:hidden; font-size:var(--fs-xs); color:#e8a0a0; }
+    .network-forget-note { width:100%; height:16px; overflow:hidden; font-size:var(--fs-xs); color:#aeb4bb; }
     /* The shell pages rows on wheel events. Avoid a second renderer scroll offset. */
-    #network-slots { width:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-1); overflow:hidden; }
+    #network-slots { width:100%; max-height:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-1); overflow:hidden; }
     .network-wifi-track { position:relative; width:44px; height:24px; border-radius:var(--r-pill); background:#42474b; }
     .network-wifi-knob { position:absolute; left:3px; top:3px; width:18px; height:18px; border-radius:var(--r-pill); background:#ffffff; }
   </style>
@@ -59,6 +60,7 @@
       <div id="network-slot-8" class="network-row" data-action="network.connect.8"><img class="symbolic-icon network-tile" src="assets/breeze/network-wireless.svg"><div class="network-text"><div id="network-slot-8-name" class="network-name">&#8203;</div><div id="network-slot-8-status" class="network-status">&#8203;</div></div><button id="network-slot-8-forget" class="network-action" data-action="network.row.forget.8">Forget</button><span class="network-connect">Connect</span><img class="symbolic-icon" src="assets/breeze/network-wired.svg"><span class="network-details-toggle" data-action="network.details.8"><img class="symbolic-icon network-chevron" src="assets/breeze/go-next.svg"></span></div>
      </div>
     <div id="network-action-error" class="network-action-error" role="status" aria-live="polite">&#8203;</div>
+    <div id="network-forget-note" class="network-forget-note" role="status">Saved networks out of range are not shown and cannot be forgotten here</div>
     </div>
   </section>
 </body>

@@ -166,7 +166,7 @@ mod popup_contract_tests {
             PopupRole::Media => flamewm_shell_core::MEDIA_POPOVER_SIZE,
             // ui/shell/audio.html:10 `.audio-popup` width:459px height:460px.
             PopupRole::Audio => flamewm_shell_core::AUDIO_POPOVER_SIZE,
-            // ui/shell/network.html:9 `#wifi-popup` width:461px height:430px.
+            // ui/shell/network.html:9 `#wifi-popup` width:461px height:470px.
             PopupRole::Network => flamewm_shell_core::NETWORK_POPOVER_SIZE,
             // ui/shell/bluetooth-popup.html:9 `#bluetooth-popup` width:461px height:420px.
             PopupRole::Bluetooth => flamewm_shell_core::BLUETOOTH_POPOVER_SIZE,

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn clear_network_secret(snapshot: &mut QuickControlSnapshot) {
-    crate::polkit_dialog::wipe_string(&mut snapshot.network_secret);
+    snapshot.network_secret.clear();
     snapshot.network_secret_masked_len = 0;
     snapshot.network_secret_request = None;
     snapshot.network_secret_submit_id = None;
@@ -133,16 +133,32 @@ pub(crate) fn submit_network_secret(
     let Some(identity) = snapshot.network_secret_request else {
         return true;
     };
-    let Some(request) =
-        network_secret_submit_request(identity, &snapshot.network_secret, snapshot.system.revision)
-    else {
+    let pending_identity = snapshot
+        .system
+        .network
+        .pending_secret
+        .as_ref()
+        .map(|pending| (pending.request_id, snapshot.system.network.generation));
+    if pending_identity != Some(identity) {
+        // The dialog's identity no longer matches the shown request: never send its secret
+        // to a different network.
+        snapshot.network_secret.clear();
+        snapshot.network_secret_masked_len = 0;
+        snapshot.network_secret_error = true;
+        return true;
+    }
+    let Some(request) = network_secret_submit_request(
+        identity,
+        snapshot.network_secret.as_str(),
+        snapshot.system.revision,
+    ) else {
         // Empty secret: keep the prompt and report it; never submit.
         snapshot.network_secret_error = true;
         return true;
     };
     snapshot.network_secret_submit_id =
         crate::control_actions::enqueue_network_secret(dispatcher, identity, request);
-    crate::polkit_dialog::wipe_string(&mut snapshot.network_secret);
+    snapshot.network_secret.clear();
     snapshot.network_secret_masked_len = 0;
     snapshot.network_secret_visible = false;
     if snapshot.network_secret_submit_id.is_none() {
@@ -214,21 +230,33 @@ fn network_row_profile(snapshot: &QuickControlSnapshot, action: &str) -> Option<
     let row = if action == "network.connected.forget" {
         connected_row(&snapshot.system)
     } else {
-        let slot = action.strip_prefix("network.row.forget.")?
-            .parse::<usize>().ok()?.checked_sub(1)?;
-        project_visible_rows(&snapshot.system, &snapshot.network_query, snapshot.network_scroll_offset)
-            .into_iter().nth(slot)
+        let slot = action
+            .strip_prefix("network.row.forget.")?
+            .parse::<usize>()
+            .ok()?
+            .checked_sub(1)?;
+        project_visible_rows(
+            &snapshot.system,
+            &snapshot.network_query,
+            snapshot.network_scroll_offset,
+        )
+        .into_iter()
+        .nth(slot)
     }?;
     if row.profile_path.is_empty() {
         return None;
     }
-    snapshot.system.network.wifi_profiles.iter()
+    snapshot
+        .system
+        .network
+        .wifi_profiles
+        .iter()
         .find(|profile| profile.path == row.profile_path)
         .map(|profile| profile.path.clone())
 }
 
 /// The second activation confirms the same profile in the same NM generation.
-/// NetworkManager deletes an active profile as well, disconnecting it if needed.
+/// The provider rejects deletion while that profile may be the active connection.
 pub(crate) fn handle_network_row_forget(
     action: &str,
     snapshot: &mut QuickControlSnapshot,
@@ -238,6 +266,19 @@ pub(crate) fn handle_network_row_forget(
         snapshot.network_forget_confirmation = None;
         return;
     };
+    let profile_active = action == "network.connected.forget"
+        || snapshot
+            .system
+            .network
+            .wifi_profiles
+            .iter()
+            .find(|profile| profile.path == path)
+            .is_some_and(|profile| profile.active);
+    if profile_active {
+        snapshot.network_forget_confirmation = None;
+        snapshot.network_action_error = Some("Disconnect first".to_owned());
+        return;
+    }
     let generation = snapshot.system.network.generation;
     if snapshot.network_forget_confirmation.as_ref() == Some(&(path.clone(), generation)) {
         let request = ControlRequest::SystemAction {
@@ -254,10 +295,11 @@ pub(crate) fn handle_network_row_forget(
     }
 }
 
-
 /// Scroll by whole rows, clamping to the filtered list and the current card size.
 pub(crate) fn scroll_network_rows(snapshot: &mut QuickControlSnapshot, dy: f32) {
-    use crate::taskbar::status::network::{filtered_network_count, network_viewport_height, NETWORK_ROW_PITCH};
+    use crate::taskbar::status::network::{
+        filtered_network_count, network_viewport_height, NETWORK_ROW_PITCH,
+    };
     if dy == 0.0 {
         return;
     }
@@ -266,7 +308,11 @@ pub(crate) fn scroll_network_rows(snapshot: &mut QuickControlSnapshot, dy: f32) 
     let visible = (network_viewport_height(network) / NETWORK_ROW_PITCH).max(1) as usize;
     let max_row = count.saturating_sub(visible);
     let row = (snapshot.network_scroll_offset / NETWORK_ROW_PITCH) as usize;
-    let next = if dy > 0.0 { row.saturating_add(1).min(max_row) } else { row.saturating_sub(1).min(max_row) };
+    let next = if dy > 0.0 {
+        row.saturating_add(1).min(max_row)
+    } else {
+        row.saturating_sub(1).min(max_row)
+    };
     snapshot.network_scroll_offset = (next as u32).saturating_mul(NETWORK_ROW_PITCH);
 }
 
@@ -298,9 +344,15 @@ mod row_tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(network_row_profile(&snapshot, "network.row.forget.1").as_deref(), Some("/settings/42"));
+        assert_eq!(
+            network_row_profile(&snapshot, "network.row.forget.1").as_deref(),
+            Some("/settings/42")
+        );
         handle_network_row_forget("network.row.forget.1", &mut snapshot, None);
-        assert_eq!(snapshot.network_forget_confirmation, Some(("/settings/42".into(), 3)));
+        assert_eq!(
+            snapshot.network_forget_confirmation,
+            Some(("/settings/42".into(), 3))
+        );
         assert_eq!(network_row_profile(&snapshot, "network.row.forget.2"), None);
     }
 
@@ -308,15 +360,20 @@ mod row_tests {
     fn scrolling_reaches_the_last_filtered_network_and_clamps() {
         let mut snapshot = QuickControlSnapshot::new(Default::default());
         let network = &mut std::rc::Rc::make_mut(&mut snapshot.system).network;
-        network.access_points = (0..12).map(|i| flamewm_api::system::NetworkAccessPointSnapshot {
-            path: format!("/ap/{i}"),
-            ssid: format!("Network {i}"),
-            ..Default::default()
-        }).collect();
+        network.access_points = (0..12)
+            .map(|i| flamewm_api::system::NetworkAccessPointSnapshot {
+                path: format!("/ap/{i}"),
+                ssid: format!("Network {i}"),
+                ..Default::default()
+            })
+            .collect();
         for _ in 0..20 {
             scroll_network_rows(&mut snapshot, 1.0);
         }
-        assert_eq!(snapshot.network_scroll_offset, 6 * crate::taskbar::status::network::NETWORK_ROW_PITCH);
+        assert_eq!(
+            snapshot.network_scroll_offset,
+            6 * crate::taskbar::status::network::NETWORK_ROW_PITCH
+        );
         for _ in 0..20 {
             scroll_network_rows(&mut snapshot, -1.0);
         }

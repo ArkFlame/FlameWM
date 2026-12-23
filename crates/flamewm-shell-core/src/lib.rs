@@ -83,8 +83,8 @@ impl StatusViews {
 /// Audio popup: 459x460 logical px (matches ui/shell/audio.html root).
 pub const AUDIO_POPOVER_SIZE: Size = Size::new(459, 460);
 pub const MEDIA_POPOVER_SIZE: Size = Size::new(276, 80);
-/// Network popup: 461x430 logical px (matches ui/shell/network.html root).
-pub const NETWORK_POPOVER_SIZE: Size = Size::new(461, 430);
+/// Network popup: 461x470 logical px (matches ui/shell/network.html root).
+pub const NETWORK_POPOVER_SIZE: Size = Size::new(461, 470);
 /// Bluetooth popup: 461x420 logical px (matches ui/shell/bluetooth-popup.html root).
 pub const BLUETOOTH_POPOVER_SIZE: Size = Size::new(461, 420);
 /// Battery popup: 300x184 logical px (matches ui/shell/battery.html:10 root).
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn audio_and_network_popovers_match_html_roots() {
         assert_eq!(AUDIO_POPOVER_SIZE, Size::new(459, 460));
-        assert_eq!(NETWORK_POPOVER_SIZE, Size::new(461, 430));
+        assert_eq!(NETWORK_POPOVER_SIZE, Size::new(461, 470));
         // Independent Bluetooth card: ui/shell/bluetooth-popup.html root.
         assert_eq!(BLUETOOTH_POPOVER_SIZE, Size::new(461, 420));
     }
