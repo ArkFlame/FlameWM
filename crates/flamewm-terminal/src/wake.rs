@@ -141,6 +141,25 @@ pub fn drain_and_commit(
     changed: bool,
     commit: impl FnOnce(&mut App) -> Result<(), String>,
 ) -> Result<(), String> {
+    drain_and_commit_within(
+        app,
+        backlog,
+        events,
+        changed,
+        DISPATCH_TIME_BUDGET,
+        commit,
+    )
+}
+
+/// `drain_and_commit` with an explicit time budget, so tests can disable the wall-clock cut-off.
+fn drain_and_commit_within(
+    app: &mut App,
+    backlog: &mut OutputBacklog,
+    events: &Receiver<SessionEvent>,
+    changed: bool,
+    time_budget: Duration,
+    commit: impl FnOnce(&mut App) -> Result<(), String>,
+) -> Result<(), String> {
     let started = Instant::now();
     let mut parsed = 0;
     let mut served = 0_usize;
@@ -148,7 +167,7 @@ pub fn drain_and_commit(
     backlog.dirty |= changed;
     while parsed < OUTPUT_BUDGET {
         // Byte and time budgets both yield to the event loop; the first event is always applied so the backlog advances.
-        if served > 0 && started.elapsed() >= DISPATCH_TIME_BUDGET {
+        if served > 0 && started.elapsed() >= time_budget {
             break;
         }
         let Some(event) = backlog.next_event() else {
@@ -368,7 +387,9 @@ mod tests {
         .expect("second cat tab");
         let quiet_id = app.tabs[1].id;
         // The reader caps each `Output` event at `session::BATCH_BYTES` (8 KiB), so the flood is sent in events of that
-        // size; larger events would take longer than the dispatch time budget to parse on their own.
+        // size. The wall-clock budget is disabled here so the byte budget alone decides where the dispatch stops:
+        // under parallel test load, parsing the first event could exceed the real time budget and defer the quiet
+        // tab's event to the next dispatch, which tests timing rather than fairness.
         let chunk = vec![b'x'; 8 * 1024];
         let chunks = OUTPUT_BUDGET / chunk.len() + 2;
         for _ in 0..chunks {
@@ -376,7 +397,15 @@ mod tests {
         }
         tx.send(output(quiet_id, b"b")).unwrap();
         let mut backlog = OutputBacklog::default();
-        drain_and_commit(&mut app, &mut backlog, &rx, false, |_| Ok(())).unwrap();
+        drain_and_commit_within(
+            &mut app,
+            &mut backlog,
+            &rx,
+            false,
+            Duration::from_secs(3600),
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             screen_text(&app, quiet_id),
             "b",
