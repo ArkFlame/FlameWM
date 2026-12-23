@@ -45,6 +45,57 @@ pub fn frame_control_at(frame_width: u32, titlebar_height: u16, x: i16) -> Optio
         .find_map(|(rect, role)| (x >= rect.x && x < rect.x + rect.w).then_some(role))
 }
 
+/// Resolve a release during a pointer grab in root coordinates. The WM's
+/// capture window is a root sibling of the frame, so X can report the frame
+/// with no child even when the pointer is over a control. Use the same layout
+/// as the native input children, including the resize grips stacked above them.
+#[must_use]
+pub fn frame_control_at_root(
+    frame: super::coords::RootRect,
+    border: u16,
+    titlebar_height: i32,
+    pointer: super::coords::RootPoint,
+) -> Option<FrameControl> {
+    use super::layout::{
+        controls_width_for_titlebar, layout_frame_children, resize_thickness_for_titlebar,
+    };
+
+    if titlebar_height <= 0 || frame.w <= 0 || frame.h <= 0 {
+        return None;
+    }
+    // X coordinates for a child start at the frame's inner origin, after its border.
+    let x = pointer
+        .x
+        .saturating_sub(frame.x)
+        .saturating_sub(i32::from(border));
+    let y = pointer
+        .y
+        .saturating_sub(frame.y)
+        .saturating_sub(i32::from(border));
+    let layout = layout_frame_children(
+        frame.w,
+        frame.h,
+        titlebar_height,
+        controls_width_for_titlebar(titlebar_height),
+        resize_thickness_for_titlebar(titlebar_height),
+    );
+    let contains = |rect: super::coords::FrameRect| {
+        x >= rect.x
+            && x < rect.x.saturating_add(rect.w)
+            && y >= rect.y
+            && y < rect.y.saturating_add(rect.h)
+    };
+    // Resize children are raised above controls where their rectangles overlap.
+    if layout.resize_rects().into_iter().any(contains) {
+        return None;
+    }
+    layout
+        .controls
+        .into_iter()
+        .zip(super::resources::CONTROL_ORDER)
+        .find_map(|(rect, control)| contains(rect).then_some(control))
+}
+
 /// Resolve an event source XID via the registry map (value-side).
 /// Known child XID -> its registered region (source XID is truth, no geometry);
 /// anything else -> client.
@@ -100,6 +151,44 @@ mod tests {
         registry.insert(202, FrameRegion::Control(FrameControl::MaximizeRestore));
         registry.insert(203, FrameRegion::Control(FrameControl::Close));
         (registry, client)
+    }
+
+    #[test]
+    fn grabbed_control_release_uses_root_coordinates_and_native_stacking() {
+        use super::super::coords::{RootPoint, RootRect};
+
+        let frame = RootRect::new(100, 200, 400, 300);
+        let hit = |x, y| frame_control_at_root(frame, 1, 31, RootPoint::new(x, y));
+        // A capture window can hide the child XID. The centre of each button
+        // still resolves from the release's root coordinates.
+        assert_eq!(hit(405, 220), Some(FrameControl::Minimize));
+        assert_eq!(hit(443, 220), Some(FrameControl::MaximizeRestore));
+        assert_eq!(hit(481, 220), Some(FrameControl::Close));
+        // Outside the frame or on the raised resize grip, a release cannot
+        // complete a button press.
+        assert_eq!(hit(501, 220), None);
+        assert_eq!(hit(481, 250), None);
+        assert_eq!(hit(498, 210), None);
+        assert_eq!(hit(481, 204), None);
+        assert_eq!(
+            frame_control_at_root(frame, 1, 0, RootPoint::new(481, 220)),
+            None
+        );
+    }
+
+    #[test]
+    fn grabbed_control_release_scales_with_titlebar_and_handles_negative_outputs() {
+        use super::super::coords::{RootPoint, RootRect};
+
+        let frame = RootRect::new(-800, -100, 600, 400);
+        assert_eq!(
+            frame_control_at_root(frame, 0, 62, RootPoint::new(-240, -70)),
+            Some(FrameControl::Close),
+        );
+        assert_eq!(
+            frame_control_at_root(frame, 0, 62, RootPoint::new(-201, -99)),
+            None
+        );
     }
 
     #[test]

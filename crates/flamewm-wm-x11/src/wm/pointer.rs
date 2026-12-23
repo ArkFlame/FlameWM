@@ -268,10 +268,27 @@ impl<C: Connection> Wm<'_, C> {
             .is_some_and(|session| matches!(session.session, InteractionSession::Resize(_)));
         let (was_control, control) =
             match self.sessions.get(&client_id).map(|session| session.session) {
-                Some(InteractionSession::ControlPress(session)) => (
-                    true,
-                    session.fires_on(pointer_hit_region(self.registry.lookup_by_xid(source))),
-                ),
+                Some(InteractionSession::ControlPress(session)) => {
+                    // The capture overlay is a root sibling of the frame. During
+                    // the grab X may deliver the release to the frame with no
+                    // child XID, so source-based hit testing loses every click.
+                    let region = self
+                        .clients
+                        .get(&client_id)
+                        .and_then(|client| {
+                            let frame = crate::client::rect_to_root(client.outer);
+                            let pointer =
+                                RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
+                            crate::frame::input::frame_control_at_root(
+                                frame,
+                                self.effective_frame_border(client_id),
+                                self.extents_for(client_id).titlebar_h,
+                                pointer,
+                            )
+                        })
+                        .map_or(FrameRegion::Client, FrameRegion::Control);
+                    (true, session.fires_on(region))
+                }
                 _ => (false, None),
             };
         if matches!(control, Some(FrameControl::MaximizeRestore)) {
