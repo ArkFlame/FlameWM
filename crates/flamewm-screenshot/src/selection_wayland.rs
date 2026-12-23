@@ -68,6 +68,10 @@ impl Output {
     }
 }
 
+/// The selection the picker ended with; `None` inside means it was cancelled.
+#[derive(Clone, Copy)]
+struct Finished(Option<Rect>);
+
 struct Buffer {
     proxy: wl_buffer::WlBuffer,
     file: File,
@@ -81,7 +85,7 @@ struct Picker {
     pointer_output: Option<usize>,
     pointer_position: (i32, i32),
     selection: SelectionState,
-    done: Option<Option<Rect>>,
+    done: Option<Finished>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     bounds: Option<Rect>,
@@ -96,7 +100,7 @@ impl Picker {
         match self.selection.apply(event, bounds) {
             SelectionStep::Ignore => return,
             SelectionStep::Redraw => {}
-            SelectionStep::Done(result) => self.done = Some(result),
+            SelectionStep::Done(result) => self.done = Some(Finished(result)),
         }
         for output in &mut self.outputs {
             output.dirty = true;
@@ -317,7 +321,7 @@ pub fn select(image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
         picker.present(&shm, &qh, image, grid)?;
         conn.flush()
             .map_err(|e| format!("Wayland selection flush: {e}"))?;
-        if let Some(result) = picker.done {
+        if let Some(Finished(result)) = picker.done {
             break result.map(|r| outputs::root_to_px(grid, r));
         }
         queue
@@ -406,7 +410,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } if state.pointer_output.is_some() => {
-                state.input(SelectionEvent::Press(state.pointer_position))
+                state.input(SelectionEvent::Press(state.pointer_position));
             }
             wl_pointer::Event::Button {
                 button: 0x110,
@@ -473,7 +477,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Picker {
                 );
             }
             wl_output::Event::Scale { factor } => {
-                out.scale = u32::try_from(factor).unwrap_or(1).max(1)
+                out.scale = u32::try_from(factor).unwrap_or(1).max(1);
             }
             _ => {}
         }

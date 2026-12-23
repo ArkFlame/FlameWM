@@ -1,6 +1,6 @@
 pkgbase = flamewm-git
 	pkgdesc = Rust desktop session and window manager for X11, with a Wayland compositor
-	pkgver = 0.2.59
+	pkgver = 0.2.60
 	pkgrel = 1
 	url = https://github.com/ArkFlame/FlameWM
 	arch = x86_64
@@ -72,7 +72,7 @@ pkgbase = flamewm-git
 	optdepends = ttf-ibm-plex: default interface font (falls back to Noto Sans or DejaVu Sans)
 	optdepends = kwallet6: existing KDE wallet and Secret Service for browsers, git, NetworkManager
 	optdepends = kwallet-pam: unlock the existing KWallet at login (pam_kwallet_init)
-	provides = flamewm=0.2.59
+	provides = flamewm=0.2.60
 	conflicts = flamewm
 	conflicts = mcmojave-cursors
 	conflicts = mcmojave-cursors-git

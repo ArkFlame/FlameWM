@@ -2112,10 +2112,10 @@ mod mode_fallback_tests {
 
     #[test]
     fn an_out_of_range_choice_gives_no_attempts() {
-        assert_eq!(mode_attempt_order(&[], 0), Vec::new());
+        assert_eq!(mode_attempt_order(&[], 0), Vec::<usize>::new());
         assert_eq!(
             mode_attempt_order(&[mode(1920, 1080, 60_000)], 3),
-            Vec::new()
+            Vec::<usize>::new()
         );
     }
 

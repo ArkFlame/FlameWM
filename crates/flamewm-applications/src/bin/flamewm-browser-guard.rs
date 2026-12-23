@@ -56,9 +56,9 @@ fn effective_version(
     }
     if version == "unknown"
         && !preserve_desktop
-        && words
-            .as_deref()
-            .is_some_and(|words| browser_password_store(words) == BrowserPasswordStore::Unspecified)
+        && words.as_deref().is_some_and(|words| {
+            browser_password_store(words.iter().copied()) == BrowserPasswordStore::Unspecified
+        })
     {
         return "auto".to_owned();
     }

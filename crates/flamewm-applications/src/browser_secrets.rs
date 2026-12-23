@@ -68,6 +68,9 @@ pub(super) fn browser_secret_version(
 /// Leave an existing non-KWallet or unidentified profile's desktop identity
 /// untouched. Chromium owns activation and any unlock prompt.
 pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
+    use crate::browser_profile::SavedBackend;
+    use flamewm_session_core::{BrowserPasswordStore as Store, browser_password_store};
+
     if version != "auto" {
         return check_kwallet_guard(version);
     }
@@ -77,14 +80,12 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>();
     if let Some(args) = args {
-        use flamewm_session_core::{BrowserPasswordStore as Store, browser_password_store};
         match browser_password_store(args.iter().copied()) {
             Store::KWallet5 | Store::KWallet6 | Store::Other => return Ok(()),
             Store::Ambiguous => return check_kwallet_guard("unknown"),
             Store::Unspecified => {}
         }
     }
-    use crate::browser_profile::SavedBackend;
     let saved = crate::browser_profile::saved_backend(command);
     let (generation, installed) = match saved {
         SavedBackend::KWallet5 => ("5", flamewm_session_core::installed_kwallet_generations().0),
@@ -125,7 +126,7 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
 }
 
 /// Validate the requested generation without preventing the browser from
-/// activating KWallet or displaying its normal unlock prompt.
+/// activating `KWallet` or displaying its normal unlock prompt.
 pub fn check_kwallet_guard(version: &str) -> FlameResult<()> {
     if matches!(
         version,

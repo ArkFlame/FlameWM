@@ -366,7 +366,7 @@ mod desktop_row_tests {
 
     #[test]
     fn desktop_row_is_last_and_absent_without_windows() {
-        assert_eq!(switcher_list(Vec::new()), vec![]);
+        assert_eq!(switcher_list(Vec::new()), Vec::<u32>::new());
         assert_eq!(switcher_list(vec![0x10]), vec![0x10, DESKTOP_ENTRY]);
         assert_eq!(
             switcher_list(vec![0x10, 0x20]),

@@ -240,13 +240,19 @@ mod tests {
                 FrameRegion::Control(control)
             );
         }
-        assert_eq!(frame_region_at(outer, 31, at(100, 20)), FrameRegion::TitleDrag);
+        assert_eq!(
+            frame_region_at(outer, 31, at(100, 20)),
+            FrameRegion::TitleDrag
+        );
         // The corner grip stacks above the control column and owns its square.
         assert_eq!(
             frame_region_at(outer, 31, at(392, 8)),
             FrameRegion::Resize(ResizeEdges::top_right())
         );
-        assert_eq!(frame_region_at(outer, 31, at(200, 100)), FrameRegion::Client);
+        assert_eq!(
+            frame_region_at(outer, 31, at(200, 100)),
+            FrameRegion::Client
+        );
         // Outside the frame cancels.
         assert_eq!(
             frame_region_at(outer, 31, RootPoint::new(99, 99)),

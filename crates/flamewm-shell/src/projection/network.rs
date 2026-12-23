@@ -409,7 +409,7 @@ pub fn project_network_full(
 }
 
 /// Show Forget only for an unambiguous saved profile. The confirmation is
-/// fenced by the profile object path and the NetworkManager generation.
+/// fenced by the profile object path and the `NetworkManager` generation.
 fn project_wifi_forget(
     document: &mut impl UiDocumentAccess,
     id: &str,
@@ -423,11 +423,7 @@ fn project_wifi_forget(
         confirmation.is_some_and(|(selected, revision)| selected == path && *revision == generation)
     });
     document.text_ref(id, if confirming { "Confirm" } else { "Forget" })?;
-    document.attribute(
-        id,
-        "disabled",
-        if active { "true" } else { "false" },
-    )?;
+    document.attribute(id, "disabled", if active { "true" } else { "false" })?;
     document.attribute(
         id,
         "title",
@@ -967,7 +963,7 @@ mod bluetooth_row_tests {
 #[cfg(test)]
 mod network_template_tests {
     use super::*;
-    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, network_viewport_height};
+    use crate::taskbar::status::network::{network_viewport_height, NETWORK_ROW_PITCH};
     use flamewm_api::system::ServiceAvailability;
 
     const NETWORK_ARTIFACT: &[u8] =
@@ -1690,7 +1686,6 @@ mod network_template_tests {
             "42% · secured · password required"
         );
         assert_eq!(recorder.texts["network-slot-2-status"], "30% · secured");
-
     }
 
     // REGRESSION: static connection sentences are borrowed from the binary; only the

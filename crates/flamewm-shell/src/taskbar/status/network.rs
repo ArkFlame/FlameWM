@@ -59,15 +59,15 @@ pub fn has_unlisted_saved_profiles(network: &NetworkSnapshot) -> bool {
 /// out-of-range note consume list space.
 #[must_use]
 pub fn network_viewport_height(network: &NetworkSnapshot) -> u32 {
-    let mut available =
-        NETWORK_VIEWPORT_HEIGHT + if network.active_access_point_path.is_empty() {
+    let mut available = NETWORK_VIEWPORT_HEIGHT
+        + if network.active_access_point_path.is_empty() {
             NETWORK_ROW_PITCH
         } else {
             0
         };
     // VPN controls precede the Wi-Fi rows in the same list.
-    available = available
-        .saturating_sub((network.vpn_profiles.len().min(4) as u32) * NETWORK_ROW_PITCH);
+    available =
+        available.saturating_sub((network.vpn_profiles.len().min(4) as u32) * NETWORK_ROW_PITCH);
     if has_unlisted_saved_profiles(network) {
         available = available.saturating_sub(NETWORK_ROW_PITCH);
     }
@@ -371,13 +371,23 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             strength_percent: network.strength_percent.min(100),
             secured: false,
             security: NetworkSecurity::Unknown,
-            known: network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1,
+            known: network
+                .wifi_profiles
+                .iter()
+                .filter(|profile| profile.active)
+                .count()
+                == 1,
             profile_path: network
                 .wifi_profiles
                 .iter()
                 .find(|profile| profile.active)
                 .filter(|_| {
-                    network.wifi_profiles.iter().filter(|profile| profile.active).count() == 1
+                    network
+                        .wifi_profiles
+                        .iter()
+                        .filter(|profile| profile.active)
+                        .count()
+                        == 1
                 })
                 .map_or_else(String::new, |profile| profile.path.clone()),
             connected: true,
