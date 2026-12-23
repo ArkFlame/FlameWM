@@ -509,7 +509,12 @@ impl NotificationHost {
             }
             Ok::<(), flamewm_ui_x11::UiBackendError>(())
         };
-        if let Err(error) = update(runtime, self.surface, placement.toast, self.visible.is_some()) {
+        if let Err(error) = update(
+            runtime,
+            self.surface,
+            placement.toast,
+            self.visible.is_some(),
+        ) {
             eprintln!("flamewm-shell: notification toast placement failed (nonfatal): {error:?}");
             return;
         }
