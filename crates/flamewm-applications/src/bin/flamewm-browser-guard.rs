@@ -1,4 +1,4 @@
-//! Prepare browser launches for the KDE wallet integration.
+//! Guard browser launches against unverified password-store changes.
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn old_unqualified_overlay_uses_automatic_kde_identity() {
+    fn old_unqualified_overlay_requires_automatic_profile_check() {
         assert_eq!(
             effective_version("unknown", false, &["%U".into()], None),
             "auto"

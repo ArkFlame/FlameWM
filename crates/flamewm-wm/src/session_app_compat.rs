@@ -501,8 +501,8 @@ pub fn configure(
     )?;
 
     // Regenerate only from original XDG sources, never our own previous copy.
-    // Automatic mode changes the browser identity only for a known saved
-    // KWallet backend. Existing browser flags remain authoritative.
+    // Automatic mode checks whether the Brave profile is new before launch.
+    // Existing browser flags remain authoritative.
     let explicit_store = first
         .environment
         .get("FLAMEWM_BRAVE_PASSWORD_STORE")

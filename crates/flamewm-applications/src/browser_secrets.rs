@@ -16,9 +16,8 @@ pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
 }
 
 /// The secret-storage policy for FlameWM-owned browser launches.
-/// Brave's recorded backend is resolved by the guard process; Helium is left
-/// untouched unless its original backend is explicitly opted in. Explicit user
-/// flags always win.
+/// Brave requires an explicit choice for existing profiles. Helium is left
+/// untouched unless opted in. Explicit user flags always win.
 pub(super) fn browser_secret_version(
     program: &str,
     args: &[String],
@@ -60,13 +59,13 @@ pub(super) fn browser_secret_version(
     if selected.is_some() {
         return Ok(selected);
     }
-    // Let Chromium select its saved backend and perform KDE's normal D-Bus
-    // activation and unlock prompt. A running daemon is not required yet.
+    // The guard checks whether the profile is new. Chromium handles service
+    // activation and any unlock prompt after launch.
     Ok(Some("auto"))
 }
 
-/// Leave an existing non-KWallet or unidentified profile's desktop identity
-/// untouched. Chromium owns activation and any unlock prompt.
+/// Require an explicit selection for existing profiles. Chromium owns
+/// activation and any unlock prompt.
 pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
     if version != "auto" {
         return check_kwallet_guard(version);
@@ -84,48 +83,17 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
             Store::Unspecified => {}
         }
     }
-    use crate::browser_profile::SavedBackend;
-    let saved = crate::browser_profile::saved_backend(command);
-    let (generation, installed) = match saved {
-        SavedBackend::KWallet5 => ("5", flamewm_session_core::installed_kwallet_generations().0),
-        SavedBackend::KWallet6 => ("6", flamewm_session_core::installed_kwallet_generations().1),
-        SavedBackend::Other => {
-            // Keep the recorded libsecret backend authoritative even if the
-            // ambient desktop would otherwise choose KWallet as a fallback.
-            if command.get_args().any(|arg| arg == "--") {
-                return Err(FlameError::new(
-                    ErrorCode::Unavailable,
-                    "Cannot safely select the recorded browser backend after an argument separator. Set its original --password-store explicitly.",
-                ));
-            }
-            command.arg("--password-store=gnome-libsecret");
-            return Ok(());
-        }
-        SavedBackend::NewProfile => return Ok(()),
-        SavedBackend::Unknown => {
-            return Err(FlameError::new(
-                ErrorCode::Unavailable,
-                "The existing browser profile's encryption backend could not be identified. Select its original --password-store explicitly or set FLAMEWM_BRAVE_PASSWORD_STORE to the verified existing backend.",
-            ));
-        }
-    };
-    if !installed {
-        return Err(FlameError::new(
-            ErrorCode::Unavailable,
-            format!(
-                "This profile identifies KWallet {generation}, which was not found. Restore that wallet service before launching."
-            ),
-        ));
+    if crate::browser_profile::is_new_profile(command) {
+        return Ok(());
     }
-    command
-        .env("XDG_CURRENT_DESKTOP", "KDE")
-        .env("XDG_SESSION_DESKTOP", "KDE")
-        .env("KDE_SESSION_VERSION", generation);
-    Ok(())
+    Err(FlameError::new(
+        ErrorCode::Unavailable,
+        "The existing browser profile's encryption backend could not be identified. Select its original --password-store explicitly or set FLAMEWM_BRAVE_PASSWORD_STORE to the verified existing backend.",
+    ))
 }
 
 /// Validate the requested generation without preventing the browser from
-/// activating KWallet or displaying its normal unlock prompt.
+/// activating `KWallet` or displaying its normal unlock prompt.
 pub fn check_kwallet_guard(version: &str) -> FlameResult<()> {
     if matches!(
         version,
