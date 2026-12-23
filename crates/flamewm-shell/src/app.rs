@@ -212,6 +212,12 @@ pub(crate) struct ShellLoop {
     pub(crate) dock_menu: Option<flamewm_ui_x11::SurfaceHandle>,
     pub(crate) dock_menu_slot: Option<usize>,
     pub(crate) dock_menu_items: Vec<flamewm_shell_core::dock::DockMenuAction>,
+    /// Hover window preview popup surface, created on first use and hidden otherwise.
+    pub(crate) dock_preview: Option<flamewm_ui_x11::SurfaceHandle>,
+    /// Dock slot index whose window preview popup is currently shown.
+    pub(crate) dock_preview_entry: Option<usize>,
+    /// Window references shown by the open preview cards, in card order.
+    pub(crate) dock_preview_windows: Vec<flamewm_api::WindowRef>,
     pub(crate) settings_projection_pending: bool,
     /// A real settings snapshot changed the accent/theme the task slots render with, so the
     /// next settings projection must reproject every slot. A domain-only refresh reuses the
@@ -400,6 +406,9 @@ impl ShellLoop {
             dock_menu: None,
             dock_menu_slot: None,
             dock_menu_items: Vec::new(),
+            dock_preview: None,
+            dock_preview_entry: None,
+            dock_preview_windows: Vec::new(),
             settings_projection_pending: false,
             settings_full_reprojection: false,
             settings_duplicate_reprojected: std::cell::Cell::new(false),

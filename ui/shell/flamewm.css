@@ -351,7 +351,8 @@ input { cursor:text; }
 .dock-icon { position:absolute; left:0px; top:0px; width:0px; height:0px; }
 .dock-overflow { position:absolute; left:0px; top:0px; width:0px; height:0px; display:flex; align-items:center; justify-content:center; pointer-events:none; }
 .dock-overflow-label { color:var(--text); font-size:12px; font-weight:600; }
-.dock-dot { position:absolute; left:0px; top:0px; width:0px; height:0px; border-radius:2px; background:var(--accent); }
+.dock-dot { position:absolute; left:0px; top:0px; width:0px; height:0px; border-radius:var(--r-pill); background:var(--muted); }
+.dock-dot-accent { background:var(--accent); }
 .dock-separator { position:absolute; left:0px; top:0px; width:0px; height:0px; background:var(--rim); }
 /* Status strip (taskbar disabled): positions and sizes are written by the shell, reusing the
    panel tray's nodes, glyph rules and popups. */
@@ -362,6 +363,17 @@ input { cursor:text; }
 .dock-menu-item { box-sizing:border-box; width:100%; height:28px; padding:0px 10px; display:flex; align-items:center; background:transparent; border:0px; border-radius:var(--radius-sm); color:var(--text); cursor:default; }
 .dock-menu-item:hover { background:var(--hover-fill); }
 .dock-menu-label { font-size:var(--fs-xs); color:var(--text); }
+
+/* Dock window preview popup (dock-preview.html): one card per window with title and icon. */
+.dock-preview { position:absolute; left:0px; top:0px; width:100%; height:100%; box-sizing:border-box; padding:8px; display:flex; flex-direction:column; gap:4px; background:transparent; border:1px solid var(--rim); border-radius:var(--radius-md); color:var(--text); }
+.dock-preview-card { box-sizing:border-box; width:100%; height:48px; padding:0px 8px; display:flex; align-items:center; gap:8px; background:transparent; border:0px; border-radius:var(--radius-sm); color:var(--text); cursor:default; }
+.dock-preview-card:hover { background:var(--hover-fill); }
+.dock-preview-icon { width:24px; height:24px; }
+.dock-preview-text { flex-grow:1; min-width:0; display:flex; flex-direction:column; }
+.dock-preview-title { font-size:var(--fs-sm); color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dock-preview-state { font-size:var(--fs-xs); color:var(--muted); }
+.dock-preview-close { width:22px; height:22px; display:flex; align-items:center; justify-content:center; background:transparent; border:1px solid transparent; border-radius:var(--radius-sm); color:var(--muted); font-size:var(--fs-xs); cursor:default; }
+.dock-preview-close:hover { background:var(--hover-fill); color:var(--text); border-color:var(--rim); }
 
 .taskbar-gradient { position:absolute; left:0px; top:0px; width:100%; height:100%; }
 

@@ -8,8 +8,8 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::dock::{
-    merge_dock, DockEntry, DockLayout, DockMenuAction, Edge, MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID,
-    TRASH_SLOT_ID,
+    merge_dock, DockEntry, DockEntryState, DockIndicator, DockLayout, DockMenuAction, Edge,
+    MAX_PREVIEW_CARDS, MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID, TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
 
@@ -182,7 +182,9 @@ pub fn dock_settings(snapshot: Option<&SettingsSnapshot>) -> DockSettings {
 pub fn running_apps(windows: &[WindowSnapshot]) -> Vec<String> {
     let mut apps: Vec<String> = Vec::with_capacity(windows.len());
     // Every app is listed, not just the slots that fit: the `+N` overflow cell counts the rest.
-    for window in windows.iter().filter(|window| !window.skip_taskbar) {
+    for window in windows.iter().filter(|window| {
+        !window.skip_taskbar && window.state != flamewm_api::window::WindowState::Hidden
+    }) {
         let id = window.app_id.as_str();
         // A taskbar lists at most a couple of dozen apps, so a linear scan over the result
         // beats allocating and hashing a `HashSet` on every layout pass.
@@ -403,7 +405,74 @@ pub const REVEAL_PX: f32 = 3.0;
 pub const LABEL_W: f32 = 160.0;
 pub const LABEL_H: f32 = 22.0;
 const LABEL_GAP: f32 = 4.0;
-const DOT: f32 = 4.0;
+/// Dock window preview popup sizes, in CSS px. Must match `dock-preview.html` and
+/// `.dock-preview` in `ui/shell/flamewm.css`.
+pub const PREVIEW_WIDTH: f32 = 240.0;
+pub const PREVIEW_CARD_H: f32 = 48.0;
+pub const PREVIEW_GAP: f32 = 4.0;
+pub const PREVIEW_PAD: f32 = 8.0;
+const PREVIEW_BORDER: f32 = 2.0;
+const PREVIEW_DOCK_GAP: f32 = 4.0;
+
+/// Device-px popup size for `cards` preview cards.
+#[must_use]
+pub fn preview_popup_size(cards: usize, scale: f32) -> (u32, u32) {
+    let cards = cards.clamp(1, MAX_PREVIEW_CARDS);
+    let height = PREVIEW_PAD * 2.0
+        + PREVIEW_BORDER
+        + cards as f32 * PREVIEW_CARD_H
+        + (cards.saturating_sub(1)) as f32 * PREVIEW_GAP;
+    (
+        (PREVIEW_WIDTH * scale).round().max(1.0) as u32,
+        (height * scale).round().max(1.0) as u32,
+    )
+}
+
+/// Device-px popup origin and size anchored beside the dock slot at `slot_index` on `frame.edge`.
+/// Bottom docks open above the bar, top docks below, and vertical docks toward the screen interior.
+#[must_use]
+pub fn preview_popup_rect(
+    frame: &DockFrame,
+    placed: (i32, i32, u32, u32),
+    slot_index: usize,
+    cards: usize,
+    scale: f32,
+) -> (i32, i32, u32, u32) {
+    let (w, h) = preview_popup_size(cards, scale);
+    let slot = frame.slots.get(slot_index).copied().unwrap_or(frame.bar);
+    let bar = frame.bar;
+    let gap = (PREVIEW_DOCK_GAP * scale).round() as i32;
+    let slot_center_x = placed.0 + ((slot.x + slot.w / 2.0) * scale).round() as i32;
+    let slot_center_y = placed.1 + ((slot.y + slot.h / 2.0) * scale).round() as i32;
+    let (x, y) = match frame.edge {
+        Edge::Bottom => (
+            slot_center_x - w as i32 / 2,
+            placed.1 + (bar.y * scale).round() as i32 - h as i32 - gap,
+        ),
+        Edge::Top => (
+            slot_center_x - w as i32 / 2,
+            placed.1 + ((bar.y + bar.h) * scale).round() as i32 + gap,
+        ),
+        Edge::Left => (
+            placed.0 + ((bar.x + bar.w) * scale).round() as i32 + gap,
+            slot_center_y - h as i32 / 2,
+        ),
+        Edge::Right => (
+            placed.0 + (bar.x * scale).round() as i32 - w as i32 - gap,
+            slot_center_y - h as i32 / 2,
+        ),
+    };
+    (x, y, w, h)
+}
+
+/// Indicator pill rectangles and style for one dock slot.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DockPills {
+    pub primary: Option<Rect>,
+    pub secondary: Option<Rect>,
+    pub accent: bool,
+    pub dim: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -422,7 +491,8 @@ pub struct DockFrame {
     /// One per visible entry, in surface coordinates.
     pub slots: Vec<Rect>,
     pub icons: Vec<Rect>,
-    pub dots: Vec<Option<Rect>>,
+    /// Underline pills per visible entry (Windows 11 style activity indicators).
+    pub pills: Vec<DockPills>,
     pub labels: Vec<Rect>,
     /// Group and trash separators, in slot order; at most two.
     pub separators: Vec<Rect>,
@@ -464,8 +534,35 @@ pub fn dock_frame_with_status(
     edge: Edge,
     status_width: f32,
 ) -> DockFrame {
+    let states: Vec<DockEntryState> = running
+        .iter()
+        .map(|running| DockEntryState {
+            windows: usize::from(*running),
+            ..DockEntryState::default()
+        })
+        .collect();
+    dock_frame_with_state_status(
+        &states,
+        separator_after,
+        trash_separator_after,
+        icon,
+        edge,
+        status_width,
+    )
+}
+
+/// Dock frame with full per-entry window state powering the activity pills.
+#[must_use]
+pub fn dock_frame_with_state_status(
+    states: &[DockEntryState],
+    separator_after: Option<usize>,
+    trash_separator_after: Option<usize>,
+    icon: f32,
+    edge: Edge,
+    status_width: f32,
+) -> DockFrame {
     let status_width = status_width.max(0.0);
-    let count = running.len().min(MAX_SLOTS);
+    let count = states.len().min(MAX_SLOTS);
     let slot = icon + 2.0 * GAP;
     let vertical = edge.is_vertical();
     let main = count as f32 * slot + 2.0 * PAD + status_width;
@@ -531,7 +628,7 @@ pub fn dock_frame_with_status(
     };
     let mut slots = Vec::with_capacity(count);
     let mut icons = Vec::with_capacity(count);
-    let mut dots = Vec::with_capacity(count);
+    let mut pills = Vec::with_capacity(count);
     let mut labels = Vec::with_capacity(count);
     // Invariants across slots: the label row and both centred insets depend only on the bar.
     let label_y = if edge == Edge::Bottom {
@@ -539,9 +636,8 @@ pub fn dock_frame_with_status(
     } else {
         bar.y + bar.h + LABEL_GAP
     };
-    let dot_inset = (slot - DOT) / 2.0;
     let label_inset = slot / 2.0 - LABEL_W / 2.0;
-    for (i, running) in running.iter().take(count).enumerate() {
+    for (i, state) in states.iter().take(count).enumerate() {
         let along = PAD + i as f32 * slot;
         let s = map(along, PAD, slot, slot);
         slots.push(s);
@@ -551,23 +647,7 @@ pub fn dock_frame_with_status(
             w: icon,
             h: icon,
         });
-        dots.push(running.then(|| {
-            if vertical {
-                Rect {
-                    x: s.x + 1.0,
-                    y: s.y + dot_inset,
-                    w: DOT,
-                    h: DOT,
-                }
-            } else {
-                Rect {
-                    x: s.x + dot_inset,
-                    y: s.y + slot - DOT - 1.0,
-                    w: DOT,
-                    h: DOT,
-                }
-            }
-        }));
+        pills.push(pill_layout(s, icon, *state, vertical));
         labels.push(if vertical {
             Rect {
                 x: 0.0,
@@ -614,11 +694,69 @@ pub fn dock_frame_with_status(
         bar,
         slots,
         icons,
-        dots,
+        pills,
         labels,
         separators,
         status,
         edge,
+    }
+}
+
+/// Underline pill rectangles inside one slot, sized from the icon edge so every dock scale keeps
+/// the same visual weight. Not running draws nothing; focused is wider and accent; minimized is
+/// dim; two or more windows draw a second pill beside the first.
+fn pill_layout(slot: Rect, icon: f32, state: DockEntryState, vertical: bool) -> DockPills {
+    let indicator = state.indicator();
+    if indicator == DockIndicator::None {
+        return DockPills::default();
+    }
+    let accent = indicator == DockIndicator::Focused;
+    let dim = indicator == DockIndicator::Minimized;
+    let thickness = (icon * 0.09).round().clamp(2.0, 6.0);
+    let along_len = if vertical { slot.h } else { slot.w };
+    let max_len = (along_len - 2.0).max(2.0);
+    let short = (icon * 0.30).round().clamp(8.0, 28.0).min(max_len);
+    let wide = (short * 1.9).max(icon * 0.55).clamp(short, 44.0).min(max_len);
+    let gap = (thickness * 0.75).max(2.0);
+    let cross_inset = (icon * 0.04).clamp(1.0, 3.0);
+    let make = |start: f32, len: f32| -> Rect {
+        if vertical {
+            Rect {
+                x: slot.x + cross_inset,
+                y: slot.y + start,
+                w: thickness,
+                h: len,
+            }
+        } else {
+            Rect {
+                x: slot.x + start,
+                y: slot.y + slot.h - thickness - cross_inset,
+                w: len,
+                h: thickness,
+            }
+        }
+    };
+    if state.multiple() {
+        let second = short;
+        let first_max = (max_len - gap - second).max(short.min(max_len));
+        let first = if accent { wide } else { short }.min(first_max);
+        let total = first + gap + second;
+        let start = (along_len - total).max(0.0) / 2.0;
+        DockPills {
+            primary: Some(make(start, first)),
+            secondary: Some(make(start + first + gap, second)),
+            accent,
+            dim,
+        }
+    } else {
+        let len = if accent { wide } else { short };
+        let start = (along_len - len).max(0.0) / 2.0;
+        DockPills {
+            primary: Some(make(start, len)),
+            secondary: None,
+            accent,
+            dim,
+        }
     }
 }
 
@@ -780,12 +918,14 @@ fn highlight_css(bar: Rect) -> (f32, f32, f32, f32) {
 }
 
 /// Stable document node ids for the fixed dock slot count, built once. A
-/// projection then borrows `&'static str` instead of allocating three
-/// `format!` strings per slot (72 heap allocations per redraw).
+/// projection then borrows `&'static str` instead of allocating strings per slot.
 pub(crate) struct DockNodeIds {
     slot: [String; MAX_SLOTS],
     pub(crate) icon: [String; MAX_SLOTS],
-    dot: [String; MAX_SLOTS],
+    pill: [String; MAX_SLOTS],
+    pill_accent: [String; MAX_SLOTS],
+    pill_second: [String; MAX_SLOTS],
+    pill_second_accent: [String; MAX_SLOTS],
 }
 
 pub(crate) fn dock_node_ids() -> &'static DockNodeIds {
@@ -793,7 +933,10 @@ pub(crate) fn dock_node_ids() -> &'static DockNodeIds {
     IDS.get_or_init(|| DockNodeIds {
         slot: std::array::from_fn(|i| format!("dock-slot-{}", i + 1)),
         icon: std::array::from_fn(|i| format!("dock-slot-{}-icon", i + 1)),
-        dot: std::array::from_fn(|i| format!("dock-slot-{}-dot", i + 1)),
+        pill: std::array::from_fn(|i| format!("dock-slot-{}-dot", i + 1)),
+        pill_accent: std::array::from_fn(|i| format!("dock-slot-{}-dot-accent", i + 1)),
+        pill_second: std::array::from_fn(|i| format!("dock-slot-{}-dot-2", i + 1)),
+        pill_second_accent: std::array::from_fn(|i| format!("dock-slot-{}-dot-2-accent", i + 1)),
     })
 }
 
@@ -824,6 +967,33 @@ pub fn project_overflow(
     document.visible("dock-overflow", true)
 }
 
+/// Shows one pill variant (normal or accent) at `rect`, hiding the other, with the minimized
+/// dim applied through node opacity.
+fn project_pill(
+    document: &mut impl UiDocumentAccess,
+    slot: Rect,
+    normal_id: &str,
+    accent_id: &str,
+    pill: Option<Rect>,
+    accent: bool,
+    dim: bool,
+) -> Result<(), String> {
+    let Some(rect) = pill else {
+        document.visible(normal_id, false)?;
+        return document.visible(accent_id, false);
+    };
+    let (show, hide) = if accent {
+        (accent_id, normal_id)
+    } else {
+        (normal_id, accent_id)
+    };
+    document.visible(hide, false)?;
+    document.visible(show, true)?;
+    document.position(show, rect.x - slot.x, rect.y - slot.y)?;
+    document.size(show, rect.w, rect.h)?;
+    document.opacity(show, if dim { 0.45 } else { 1.0 })
+}
+
 /// Writes one frame into `dock.html`. Hover labels are separate popups (`sync_dock_label`).
 pub fn project_dock(
     document: &mut impl UiDocumentAccess,
@@ -836,27 +1006,36 @@ pub fn project_dock(
         let slot = frame.slots[i];
         let slot_id = ids.slot[i].as_str();
         let icon_id = ids.icon[i].as_str();
-        let dot_id = ids.dot[i].as_str();
         let (x, y, w, h) = rect_to_css(slot);
         document.visible(slot_id, true)?;
         document.position(slot_id, x, y)?;
         document.size(slot_id, w, h)?;
-        // Icon and dot are children of the slot button, so their
+        // Icon and pills are children of the slot button, so their
         // positions are slot-local.
         let local = |r: Rect| (r.x - slot.x, r.y - slot.y, r.w, r.h);
         let (ix, iy, iw, ih) = local(frame.icons[i]);
         document.visible(icon_id, true)?;
         document.position(icon_id, ix, iy)?;
         document.size(icon_id, iw, ih)?;
-        match frame.dots[i] {
-            Some(dot) => {
-                let (dx, dy, dw, dh) = local(dot);
-                document.visible(dot_id, true)?;
-                document.position(dot_id, dx, dy)?;
-                document.size(dot_id, dw, dh)?;
-            }
-            None => document.visible(dot_id, false)?,
-        }
+        let pills = frame.pills[i];
+        project_pill(
+            document,
+            slot,
+            ids.pill[i].as_str(),
+            ids.pill_accent[i].as_str(),
+            pills.primary,
+            pills.accent,
+            pills.dim,
+        )?;
+        project_pill(
+            document,
+            slot,
+            ids.pill_second[i].as_str(),
+            ids.pill_second_accent[i].as_str(),
+            pills.secondary,
+            pills.accent,
+            pills.dim,
+        )?;
     }
     // Hide the unused slot buttons only: effective visibility walks ancestors, so hiding the
     // slot hides its icon and dot with two fewer document writes per empty slot.
@@ -1321,7 +1500,7 @@ mod tests {
         let top = dock_frame(&[true], None, None, 44.0, Edge::Top);
         assert_eq!(top.labels[0].y, top.bar.y + top.bar.h + LABEL_GAP);
         assert_eq!(frame.slots[1].x, PAD + 50.0);
-        assert!(frame.dots[0].is_some() && frame.dots[1].is_none());
+        assert!(frame.pills[0].primary.is_some() && frame.pills[1].primary.is_none());
     }
 
     #[test]
@@ -1609,5 +1788,114 @@ mod menu_label_tests {
         assert_eq!(pill_corner_radius(62.0, 1.0), 31);
         assert_eq!(pill_corner_radius(62.0, 2.0), 62);
         assert_eq!(pill_corner_radius(0.0, 1.0), 0);
+    }
+}
+
+#[cfg(test)]
+mod preview_layout_tests {
+    use super::*;
+
+    fn state(windows: usize, focused: bool, minimized: bool) -> DockEntryState {
+        DockEntryState {
+            windows,
+            focused,
+            minimized,
+        }
+    }
+
+    #[test]
+    fn pill_geometry_distinguishes_running_focused_minimized_and_multiple() {
+        let running = dock_frame_with_state_status(
+            &[state(1, false, false)],
+            None,
+            None,
+            32.0,
+            Edge::Bottom,
+            0.0,
+        );
+        let running_pill = running.pills[0];
+        let running_len = running_pill.primary.expect("running pill").w;
+        assert!(!running_pill.accent && !running_pill.dim);
+        assert!(running_pill.secondary.is_none());
+
+        let focused = dock_frame_with_state_status(
+            &[state(1, true, false)],
+            None,
+            None,
+            32.0,
+            Edge::Bottom,
+            0.0,
+        );
+        let focused_pill = focused.pills[0];
+        assert!(focused_pill.accent);
+        assert!(focused_pill.primary.expect("focused pill").w > running_len);
+
+        let minimized = dock_frame_with_state_status(
+            &[state(1, false, true)],
+            None,
+            None,
+            32.0,
+            Edge::Bottom,
+            0.0,
+        );
+        assert!(minimized.pills[0].dim);
+
+        let multiple = dock_frame_with_state_status(
+            &[state(2, false, false)],
+            None,
+            None,
+            32.0,
+            Edge::Bottom,
+            0.0,
+        );
+        let both = multiple.pills[0];
+        assert!(both.primary.is_some() && both.secondary.is_some());
+        let (first, second) = (both.primary.unwrap(), both.secondary.unwrap());
+        assert!(second.x > first.x + first.w, "two pills stay separated");
+
+        let idle = dock_frame_with_state_status(
+            &[state(0, false, false)],
+            None,
+            None,
+            32.0,
+            Edge::Bottom,
+            0.0,
+        );
+        assert!(idle.pills[0].primary.is_none());
+    }
+
+    #[test]
+    fn vertical_dock_pills_and_preview_use_the_vertical_axis() {
+        let frame = dock_frame_with_state_status(
+            &[state(1, false, false)],
+            None,
+            None,
+            32.0,
+            Edge::Left,
+            0.0,
+        );
+        let pill = frame.pills[0].primary.expect("vertical pill");
+        assert!(pill.h > pill.w);
+        let placed = place(&frame, (0, 0, 1000, 800), 1.0, 0);
+        let (x, _y, w, h) = preview_popup_rect(&frame, placed, 0, 2, 1.0);
+        assert!(x >= placed.0 + placed.2 as i32, "vertical preview opens inward");
+        assert!(w > 0 && h > 0);
+    }
+
+    #[test]
+    fn bottom_dock_preview_opens_above_the_bar_and_grows_with_cards() {
+        let frame = dock_frame_with_state_status(
+            &[state(1, false, false)],
+            None,
+            None,
+            32.0,
+            Edge::Bottom,
+            0.0,
+        );
+        let placed = place(&frame, (0, 0, 1000, 800), 1.0, 0);
+        let (_, one_y, _, one_h) = preview_popup_rect(&frame, placed, 0, 1, 1.0);
+        let (_, two_y, _, two_h) = preview_popup_rect(&frame, placed, 0, 2, 1.0);
+        assert!(one_y + one_h as i32 <= placed.1);
+        assert!(two_h > one_h && two_y < one_y);
     }
 }

@@ -164,6 +164,8 @@ pub enum IconTarget {
     TraySlot(u8),
     /// Alt+Tab switcher row, 1-based like its node id `switcher-row-{n}-icon`.
     SwitcherRow(u8),
+    /// Dock window-preview card, 0-based; node id `dock-preview-card-{n+1}-icon`.
+    DockPreview(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +181,7 @@ pub struct IconRequest {
 pub enum DependentSurface {
     Panel,
     Dock,
+    DockPreview,
     Start,
     Launcher,
     Switcher,
@@ -738,6 +741,7 @@ impl IconLoader {
             IconTarget::LauncherSlot(_) => DependentSurface::Launcher,
             IconTarget::TaskSlot(_) | IconTarget::TraySlot(_) => DependentSurface::Panel,
             IconTarget::DockSlot(_) => DependentSurface::Dock,
+            IconTarget::DockPreview(_) => DependentSurface::DockPreview,
             IconTarget::SwitcherRow(_) => DependentSurface::Switcher,
         }
     }

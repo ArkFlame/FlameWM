@@ -10,6 +10,7 @@ pub(super) fn target_in_range(target: IconTarget) -> bool {
         IconTarget::LauncherSlot(n) => usize::from(n) < crate::launcher::LAUNCHER_ROWS,
         IconTarget::TaskSlot(n) => u32::from(n) < TASK_SLOT_COUNT as u32,
         IconTarget::DockSlot(n) => usize::from(n) < crate::dock::MAX_SLOTS,
+        IconTarget::DockPreview(n) => usize::from(n) < crate::dock::MAX_PREVIEW_CARDS,
         IconTarget::TraySlot(n) => usize::from(n) < crate::tray_host::SLOT_COUNT,
         IconTarget::SwitcherRow(n) => (1..=crate::switcher::ROWS).contains(&usize::from(n)),
     }
@@ -85,7 +86,7 @@ pub(super) fn epoch_for_target(target: IconTarget) -> u64 {
         IconTarget::StartSlot(_) => START_EPOCH.load(Ordering::SeqCst),
         IconTarget::LauncherSlot(_) => LAUNCHER_EPOCH.load(Ordering::SeqCst),
         IconTarget::TaskSlot(_) | IconTarget::TraySlot(_) => TASK_EPOCH.load(Ordering::SeqCst),
-        IconTarget::DockSlot(_) => DOCK_EPOCH.load(Ordering::SeqCst),
+        IconTarget::DockSlot(_) | IconTarget::DockPreview(_) => DOCK_EPOCH.load(Ordering::SeqCst),
         IconTarget::SwitcherRow(_) => SWITCHER_EPOCH.load(Ordering::SeqCst),
     }
 }
@@ -97,6 +98,7 @@ struct IconNodeIds {
     task: [String; TASK_SLOT_COUNT],
     tray: [String; crate::tray_host::SLOT_COUNT],
     switcher: [String; crate::switcher::ROWS],
+    dock_preview: [String; crate::dock::MAX_PREVIEW_CARDS],
 }
 
 fn icon_node_ids() -> &'static IconNodeIds {
@@ -107,6 +109,7 @@ fn icon_node_ids() -> &'static IconNodeIds {
         task: std::array::from_fn(|i| format!("task-slot-{}-icon", i + 1)),
         tray: std::array::from_fn(|i| format!("tray-sni-{}-icon", i + 1)),
         switcher: std::array::from_fn(|i| format!("switcher-row-{}-icon", i + 1)),
+        dock_preview: std::array::from_fn(|i| format!("dock-preview-card-{}-icon", i + 1)),
     })
 }
 
@@ -120,6 +123,7 @@ pub fn icon_node_id_for_target(target: IconTarget) -> Cow<'static, str> {
         IconTarget::LauncherSlot(n) => ids.launcher.get(usize::from(n)),
         IconTarget::TaskSlot(n) => ids.task.get(usize::from(n)),
         IconTarget::DockSlot(n) => return dock_node_id(usize::from(n)),
+        IconTarget::DockPreview(n) => ids.dock_preview.get(usize::from(n)),
         IconTarget::TraySlot(n) => ids.tray.get(usize::from(n)),
         IconTarget::SwitcherRow(n) => usize::from(n)
             .checked_sub(1)
@@ -146,6 +150,7 @@ fn formatted_icon_node_id(target: IconTarget) -> String {
         IconTarget::LauncherSlot(n) => format!("launcher-row-{}-icon", u32::from(n) + 1),
         IconTarget::TaskSlot(n) => format!("task-slot-{}-icon", u32::from(n) + 1),
         IconTarget::DockSlot(n) => format!("dock-slot-{}-icon", u32::from(n) + 1),
+        IconTarget::DockPreview(n) => format!("dock-preview-card-{}-icon", u32::from(n) + 1),
         IconTarget::TraySlot(n) => format!("tray-sni-{}-icon", u32::from(n) + 1),
         IconTarget::SwitcherRow(n) => format!("switcher-row-{n}-icon"),
     }

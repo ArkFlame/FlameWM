@@ -2,6 +2,8 @@
 //! gradient-edge geometry for the taskbar surface. Pure logic; no X11 or CSS
 //! output lives here.
 
+use flamewm_api::window::{WindowSnapshot, WindowState};
+
 /// Screen edge a dock or gradient surface sits on or fades from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
@@ -292,6 +294,191 @@ pub fn trash_icon_name(full: bool) -> &'static str {
         "user-trash-full"
     } else {
         "user-trash"
+    }
+}
+
+/// Visible, taskbar-listed windows matching `app_id` with canonical app identity matching.
+#[must_use]
+pub fn windows_for_app<'a>(app_id: &str, windows: &'a [WindowSnapshot]) -> Vec<&'a WindowSnapshot> {
+    let known: Vec<&str> = std::iter::once(app_id)
+        .chain(windows.iter().map(|window| window.app_id.as_str()))
+        .collect();
+    windows
+        .iter()
+        .filter(|window| {
+            !window.skip_taskbar
+                && window.state != WindowState::Hidden
+                && flamewm_api::app_identity::same_identity_among(
+                    app_id,
+                    window.app_id.as_str(),
+                    &known,
+                )
+        })
+        .collect()
+}
+
+/// Most dock preview cards a popup renders. Further windows stay listed by the app only.
+pub const MAX_PREVIEW_CARDS: usize = 8;
+
+/// Which underline-pill style a dock entry shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockIndicator {
+    #[default]
+    None,
+    Running,
+    Focused,
+    Minimized,
+}
+
+/// Aggregate window state powering one dock entry's indicator and preview popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DockEntryState {
+    pub windows: usize,
+    pub focused: bool,
+    /// True when there is at least one window and every window is minimized.
+    pub minimized: bool,
+}
+
+impl DockEntryState {
+    /// True when at least one listed window belongs to the app.
+    #[must_use]
+    pub const fn running(self) -> bool {
+        self.windows > 0
+    }
+
+    /// True when the app has two or more windows.
+    #[must_use]
+    pub const fn multiple(self) -> bool {
+        self.windows >= 2
+    }
+
+    /// Visual pill style: focused wins over minimized, which wins over running.
+    #[must_use]
+    pub const fn indicator(self) -> DockIndicator {
+        if self.windows == 0 {
+            DockIndicator::None
+        } else if self.focused {
+            DockIndicator::Focused
+        } else if self.minimized {
+            DockIndicator::Minimized
+        } else {
+            DockIndicator::Running
+        }
+    }
+}
+
+/// Classifies one dock app from the current window snapshot.
+#[must_use]
+pub fn dock_entry_state(app_id: &str, windows: &[WindowSnapshot]) -> DockEntryState {
+    let matching = windows_for_app(app_id, windows);
+    DockEntryState {
+        windows: matching.len(),
+        focused: matching.iter().any(|window| window.focused),
+        minimized: !matching.is_empty()
+            && matching
+                .iter()
+                .all(|window| window.state == WindowState::Minimized),
+    }
+}
+
+/// Delay before hovering a dock entry opens its window preview popup.
+pub const PREVIEW_OPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(450);
+/// Grace period after the pointer leaves both the entry and the popup before it closes.
+pub const PREVIEW_CLOSE_DELAY: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// Pure hover state machine for the dock window preview popup. It exposes one deadline at a
+/// time, so no wake is armed while the pointer rests on an open entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DockPreviewHover {
+    hovered_entry: Option<usize>,
+    pending_entry: Option<usize>,
+    open_entry: Option<usize>,
+    pointer_over_popup: bool,
+    open_deadline: Option<std::time::Instant>,
+    close_deadline: Option<std::time::Instant>,
+}
+
+impl DockPreviewHover {
+    /// Hovering `index` arms or keeps the open delay for that entry. Re-hovering the already-open
+    /// entry cancels any pending switch or close.
+    pub fn hover_entry(&mut self, index: usize, now: std::time::Instant) {
+        self.close_deadline = None;
+        self.pointer_over_popup = false;
+        self.hovered_entry = Some(index);
+        if self.open_entry == Some(index) {
+            self.pending_entry = None;
+            self.open_deadline = None;
+            return;
+        }
+        if self.pending_entry != Some(index) || self.open_deadline.is_none() {
+            self.pending_entry = Some(index);
+            self.open_deadline = Some(now + PREVIEW_OPEN_DELAY);
+        }
+    }
+
+    /// Pointer left every eligible dock entry. A pending open cancels immediately; an open popup
+    /// gets a short grace so crossing into the popup does not flicker it closed.
+    pub fn leave_entry(&mut self, now: std::time::Instant) {
+        self.hovered_entry = None;
+        self.pending_entry = None;
+        self.open_deadline = None;
+        if self.open_entry.is_some() && !self.pointer_over_popup && self.close_deadline.is_none() {
+            self.close_deadline = Some(now + PREVIEW_CLOSE_DELAY);
+        }
+    }
+
+    /// Pointer entered or left the popup surface. Entering cancels a pending close.
+    pub fn hover_popup(&mut self, inside: bool, now: std::time::Instant) {
+        self.pointer_over_popup = inside;
+        if inside {
+            self.close_deadline = None;
+        } else if self.open_entry.is_some()
+            && self.hovered_entry.is_none()
+            && self.close_deadline.is_none()
+        {
+            self.close_deadline = Some(now + PREVIEW_CLOSE_DELAY);
+        }
+    }
+
+    /// Advances due deadlines and returns the entry the popup should show, if any.
+    #[must_use]
+    pub fn poll(&mut self, now: std::time::Instant) -> Option<usize> {
+        if self.open_deadline.is_some_and(|deadline| now >= deadline) {
+            self.open_deadline = None;
+            if let Some(index) = self.pending_entry.take() {
+                self.open_entry = Some(index);
+            }
+        }
+        if self
+            .close_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.close_deadline = None;
+            if self.hovered_entry.is_none() && !self.pointer_over_popup {
+                self.open_entry = None;
+            }
+        }
+        self.open_entry
+    }
+
+    /// Entry the popup is open for, if any.
+    #[must_use]
+    pub const fn visible(&self) -> Option<usize> {
+        self.open_entry
+    }
+
+    /// Next wake instant for an open or close transition; `None` while idle or resting open.
+    #[must_use]
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        match (self.open_deadline, self.close_deadline) {
+            (Some(open), Some(close)) => Some(open.min(close)),
+            (open, close) => open.or(close),
+        }
+    }
+
+    /// Escape or click-away: close at once and forget every pending transition.
+    pub fn dismiss(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -638,5 +825,185 @@ mod launch_bounce_tests {
         let bounce = LaunchBounce::start(Instant::now(), 2);
         assert!(!bounce.arrived(2));
         assert!(bounce.arrived(3));
+    }
+}
+
+#[cfg(test)]
+mod entry_state_tests {
+    use super::*;
+    use flamewm_api::{DesktopAppId, OutputId, Rect, WindowRef, WorkspaceRef};
+
+    fn window(
+        id: u64,
+        app: &str,
+        state: WindowState,
+        focused: bool,
+        skip_taskbar: bool,
+    ) -> WindowSnapshot {
+        WindowSnapshot {
+            reference: WindowRef::new(id, 1),
+            title: format!("Window {id}"),
+            app_id: DesktopAppId::new(app),
+            outer_geometry: Rect::new(0, 0, 100, 100),
+            restore_geometry: Rect::new(0, 0, 100, 100),
+            state,
+            sticky: false,
+            focused,
+            workspace: WorkspaceRef::new(0, 1),
+            output: OutputId::new("A"),
+            state_generation: 1,
+            unresponsive: false,
+            skip_taskbar,
+            attention: false,
+        }
+    }
+
+    #[test]
+    fn classifies_not_running_running_focused_minimized_and_multiple() {
+        let absent = dock_entry_state("app", &[]);
+        assert_eq!(absent.indicator(), DockIndicator::None);
+        assert!(!absent.running() && !absent.multiple());
+
+        let running = dock_entry_state(
+            "app",
+            &[window(1, "app", WindowState::Normal, false, false)],
+        );
+        assert_eq!(running.indicator(), DockIndicator::Running);
+        assert!(running.running() && !running.multiple() && !running.minimized);
+
+        let focused = dock_entry_state(
+            "app",
+            &[
+                window(1, "app", WindowState::Normal, false, false),
+                window(2, "app", WindowState::Normal, true, false),
+            ],
+        );
+        assert_eq!(focused.indicator(), DockIndicator::Focused);
+        assert!(focused.multiple() && !focused.minimized);
+
+        let minimized = dock_entry_state(
+            "app",
+            &[window(1, "app", WindowState::Minimized, false, false)],
+        );
+        assert_eq!(minimized.indicator(), DockIndicator::Minimized);
+        assert!(minimized.minimized);
+
+        let mixed = dock_entry_state(
+            "app",
+            &[
+                window(1, "app", WindowState::Minimized, false, false),
+                window(2, "app", WindowState::Normal, false, false),
+            ],
+        );
+        assert_eq!(mixed.indicator(), DockIndicator::Running);
+        assert!(!mixed.minimized && mixed.multiple());
+    }
+
+    #[test]
+    fn ignores_hidden_and_skip_taskbar_windows_and_uses_canonical_identity() {
+        let windows = [
+            window(1, "Firefox.desktop", WindowState::Normal, true, false),
+            window(2, "firefox", WindowState::Hidden, true, false),
+            window(3, "firefox", WindowState::Normal, true, true),
+        ];
+        let state = dock_entry_state("firefox", &windows);
+        assert_eq!(state.windows, 1);
+        assert!(state.focused);
+        assert_eq!(windows_for_app("firefox", &windows).len(), 1);
+
+        // Ambiguous reverse-DNS last segments stay apart.
+        let ambiguous = [
+            window(1, "org.a.foo.desktop", WindowState::Normal, false, false),
+            window(2, "org.b.foo.desktop", WindowState::Normal, false, false),
+        ];
+        assert_eq!(dock_entry_state("foo", &ambiguous).windows, 0);
+    }
+}
+
+#[cfg(test)]
+mod preview_hover_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn opens_only_after_the_hover_delay_and_clears_the_wake_when_idle() {
+        let t0 = Instant::now();
+        let mut hover = DockPreviewHover::default();
+        assert_eq!(hover.deadline(), None);
+        hover.hover_entry(0, t0);
+        assert_eq!(hover.visible(), None);
+        assert_eq!(hover.deadline(), Some(t0 + PREVIEW_OPEN_DELAY));
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY - Duration::from_millis(1)), None);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
+        assert_eq!(hover.deadline(), None, "resting on the open entry wakes nothing");
+    }
+
+    #[test]
+    fn leaving_before_the_delay_cancels_a_pending_open() {
+        let t0 = Instant::now();
+        let mut hover = DockPreviewHover::default();
+        hover.hover_entry(1, t0);
+        hover.leave_entry(t0 + Duration::from_millis(50));
+        assert_eq!(hover.deadline(), None);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY * 2), None);
+    }
+
+    #[test]
+    fn popup_stays_while_the_pointer_is_over_the_popup_then_closes_after_leaving() {
+        let t0 = Instant::now();
+        let mut hover = DockPreviewHover::default();
+        hover.hover_entry(0, t0);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
+        let left = t0 + PREVIEW_OPEN_DELAY + Duration::from_millis(10);
+        hover.leave_entry(left);
+        assert_eq!(hover.deadline(), Some(left + PREVIEW_CLOSE_DELAY));
+        // Entering the popup cancels the close and keeps the same entry open.
+        hover.hover_popup(true, left + Duration::from_millis(50));
+        assert_eq!(hover.deadline(), None);
+        assert_eq!(hover.poll(left + PREVIEW_CLOSE_DELAY * 2), Some(0));
+        // Leaving the popup while the entry is not hovered arms the close.
+        let popup_left = left + PREVIEW_CLOSE_DELAY * 2;
+        hover.hover_popup(false, popup_left);
+        assert_eq!(hover.visible(), Some(0));
+        assert_eq!(hover.deadline(), Some(popup_left + PREVIEW_CLOSE_DELAY));
+        assert_eq!(hover.poll(popup_left + PREVIEW_CLOSE_DELAY), None);
+        assert_eq!(hover.deadline(), None);
+    }
+
+    #[test]
+    fn leaving_entry_without_entering_the_popup_closes_after_the_grace() {
+        let t0 = Instant::now();
+        let mut hover = DockPreviewHover::default();
+        hover.hover_entry(0, t0);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
+        let left = t0 + PREVIEW_OPEN_DELAY + Duration::from_millis(1);
+        hover.leave_entry(left);
+        assert_eq!(hover.poll(left + PREVIEW_CLOSE_DELAY - Duration::from_millis(1)), Some(0));
+        assert_eq!(hover.poll(left + PREVIEW_CLOSE_DELAY), None);
+    }
+
+    #[test]
+    fn hovering_a_different_entry_switches_after_the_delay() {
+        let t0 = Instant::now();
+        let mut hover = DockPreviewHover::default();
+        hover.hover_entry(0, t0);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
+        let switch = t0 + PREVIEW_OPEN_DELAY + Duration::from_millis(5);
+        hover.hover_entry(1, switch);
+        assert_eq!(hover.visible(), Some(0));
+        assert_eq!(hover.poll(switch + PREVIEW_OPEN_DELAY - Duration::from_millis(1)), Some(0));
+        assert_eq!(hover.poll(switch + PREVIEW_OPEN_DELAY), Some(1));
+    }
+
+    #[test]
+    fn escape_or_click_away_dismisses_everything() {
+        let t0 = Instant::now();
+        let mut hover = DockPreviewHover::default();
+        hover.hover_entry(0, t0);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY), Some(0));
+        hover.dismiss();
+        assert_eq!(hover.visible(), None);
+        assert_eq!(hover.deadline(), None);
+        assert_eq!(hover.poll(t0 + PREVIEW_OPEN_DELAY * 2), None);
     }
 }
