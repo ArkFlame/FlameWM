@@ -117,7 +117,6 @@ pub fn project_audio_full(
     // Reused across rows and properties; buffers grow only to the widest projected value.
     let mut slot_id = String::with_capacity(32);
     let mut value = String::with_capacity(8);
-    let mut label = String::with_capacity(64);
     for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
         let n = slot + 1;
         let row = rows.get(slot);
@@ -134,12 +133,7 @@ pub fn project_audio_full(
 
         slot_id.truncate(base);
         slot_id.push_str("-label");
-        label.clear();
-        label.push_str(&row.label);
-        if row.selected {
-            label.push_str(" · Default");
-        }
-        document.text_ref(&slot_id, &label)?;
+        document.text_ref(&slot_id, &row.label)?;
         // Stream title under the application name; endpoint rows leave it empty and hidden.
         slot_id.truncate(base);
         slot_id.push_str("-subtitle");
@@ -147,10 +141,27 @@ pub fn project_audio_full(
         document.text_ref(&slot_id, &row.subtitle)?;
         slot_id.truncate(base);
         slot_id.push_str("-default");
-        document.visible(
+        let output = devices && !is_stream && row.id.starts_with("endpoint:sink:");
+        document.visible(&slot_id, output)?;
+        document.attribute(
             &slot_id,
-            devices && !is_stream && row.id.starts_with("endpoint:sink:") && !row.selected,
+            "aria-pressed",
+            if row.selected { "true" } else { "false" },
         )?;
+        document.attribute(
+            &slot_id,
+            "aria-label",
+            if row.selected {
+                "Default output"
+            } else {
+                "Set as default output"
+            },
+        )?;
+        slot_id.push_str("-on");
+        document.visible(&slot_id, row.selected)?;
+        slot_id.truncate(base);
+        slot_id.push_str("-default-off");
+        document.visible(&slot_id, !row.selected)?;
         value.clear();
         let _ = write!(value, "{}%", row.volume_percent);
         slot_id.truncate(base);
@@ -564,11 +575,24 @@ mod audio_template_tests {
     #[test]
     fn devices_tab_projects_default_output_then_outputs_then_inputs_with_own_slider() {
         let recorded = fixture(AudioTab::Devices, false);
-        assert_eq!(
-            text(&recorded, "audio-slot-1-label"),
-            "Built-in Speakers · Default"
-        );
+        assert_eq!(text(&recorded, "audio-slot-1-label"), "Built-in Speakers");
         assert_eq!(text(&recorded, "audio-slot-2-label"), "Headphones");
+        assert_eq!(recorded.visible.get("audio-slot-1-default"), Some(&true));
+        assert_eq!(recorded.visible.get("audio-slot-1-default-on"), Some(&true));
+        assert_eq!(
+            recorded.visible.get("audio-slot-1-default-off"),
+            Some(&false)
+        );
+        assert_eq!(recorded.visible.get("audio-slot-2-default"), Some(&true));
+        assert_eq!(
+            recorded.visible.get("audio-slot-2-default-on"),
+            Some(&false)
+        );
+        assert_eq!(
+            recorded.visible.get("audio-slot-2-default-off"),
+            Some(&true)
+        );
+        assert_eq!(recorded.visible.get("audio-slot-3-default"), Some(&false));
         assert_eq!(text(&recorded, "audio-slot-3-label"), "Microphone");
         assert_eq!(recorded.visible.get("audio-slot-4"), Some(&false));
         // Cap 100: the 120% default output shows its real value but its fill snaps to the cap.
@@ -787,10 +811,7 @@ mod audio_template_tests {
         }];
         reset_audio_projection_cache();
         let first = project_keeping_cache(&snapshot, AudioTab::Devices, AudioSettings::default());
-        assert_eq!(
-            text(&first, "audio-slot-1-label"),
-            "Built-in Speakers · Default"
-        );
+        assert_eq!(text(&first, "audio-slot-1-label"), "Built-in Speakers");
         // Same model again: the document already holds every value, so nothing is written.
         let second = project_keeping_cache(&snapshot, AudioTab::Devices, AudioSettings::default());
         assert!(second.texts.is_empty(), "{:?}", second.texts);
@@ -841,7 +862,7 @@ mod audio_template_tests {
         assert!(!recorded.texts.contains_key("audio-details"));
         assert_eq!(
             text(&recorded, "audio-slot-1-label"),
-            "Built-in Audio Analog Stereo · Default"
+            "Built-in Audio Analog Stereo"
         );
     }
 
@@ -1000,6 +1021,11 @@ mod audio_template_tests {
                 !overlaps(value, label),
                 "slot {n}: value label {value:?} intersects name label {label:?}"
             );
+            if n <= 2 && std::ptr::eq(document, &devices) {
+                let selector = layout_rect(document, &format!("audio-slot-{n}-default"));
+                assert!(value.0 + value.2 <= selector.0);
+                assert!(inside(selector, group));
+            }
             assert!(
                 inside(mute, group),
                 "slot {n}: mute icon {mute:?} is outside row {group:?}"
@@ -1083,6 +1109,68 @@ mod audio_render_tests {
         )
         .expect("every projected audio id must be a valid target");
         document
+    }
+
+    /// Open the projected native surface on an isolated X11 display for visual review.
+    /// Close it by clicking the back button.
+    #[test]
+    #[ignore = "requires an X11 display and interactive close"]
+    fn native_audio_preview() {
+        use flamewm_ui_x11::{
+            SurfaceConfig, SurfaceInputMode, SurfaceRole, SurfaceRuntime, UiTemplate,
+        };
+        let mut snapshot = output_snapshot(50);
+        let audio = &mut std::rc::Rc::make_mut(&mut snapshot.system).audio;
+        audio.endpoints.push(AudioEndpointSnapshot {
+            id: 2,
+            kind: AudioEndpointKind::Sink,
+            name: "headphones".into(),
+            description: "Very long USB headphones and external audio output device".into(),
+            volume_percent: 100,
+            muted: false,
+            is_default: false,
+        });
+        let mut document = flamewm_ui_x11::decode_document(AUDIO_ARTIFACT).unwrap();
+        reset_audio_projection_cache();
+        project_audio_full(
+            &mut document,
+            &snapshot,
+            &[],
+            AudioTab::Devices,
+            AudioSettings::default(),
+            0,
+        )
+        .unwrap();
+        flamewm_ui_x11::install_default_layout_measure();
+        let mut runtime = SurfaceRuntime::new().unwrap();
+        let surface = runtime
+            .create_surface(
+                UiTemplate::new(document),
+                SurfaceConfig {
+                    width: 459,
+                    height: 460,
+                    title: "FlameWM audio preview".into(),
+                    role: SurfaceRole::Normal,
+                    input: SurfaceInputMode::Interactive,
+                    initially_visible: true,
+                    x: 0,
+                    y: 0,
+                },
+            )
+            .unwrap();
+        let mut reactor = flamewm_reactor::Reactor::new().unwrap();
+        flamewm_ui_x11::run_surface_runtime_with_reactor_access(
+            &mut runtime,
+            &mut reactor,
+            |event, runtime| {
+                if event.action.action == "audio.back" {
+                    runtime.destroy(surface)?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
     }
 
     fn pixel(frame: &[u8], x: u32, y: u32) -> [u8; 4] {
