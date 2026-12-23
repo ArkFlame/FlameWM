@@ -201,6 +201,14 @@ fn show_desktop_chord_is_down(action: &str, server_state: u16) -> bool {
     }
 }
 
+/// The raw XI modifier cache can miss a release during a keyboard grab. Compare
+/// the cached chord with the server's current modifiers before opening the
+/// switcher. Sticky modifiers are intentionally included in both states.
+fn raw_switch_modifiers_match(raw_state: u16, server_state: u16, sticky: u16) -> bool {
+    let modifiers = |state: u16| state & 0x00ff & !LOOKUP_LOCK_BITS;
+    modifiers(raw_state) == modifiers(server_state | sticky)
+}
+
 /// Last shortcut lookup for one key press, shared by the raw feed and the passive path. The
 /// lookup is a pure function of `(keycode, state without lock bits)` over the active grab set, so
 /// a stored result is reusable only while the press, the masked state and the grab generation all
@@ -553,7 +561,8 @@ impl<C: Connection> Wm<'_, C> {
             raw.claim.claim(key.time, key.keycode);
             return self.switcher_key(key.keycode, state);
         }
-        let state = state | sticky_other_press(raw, sticky_on, key.time, key.keycode, state);
+        let sticky = sticky_other_press(raw, sticky_on, key.time, key.keycode, state);
+        let state = state | sticky;
         let generation = crate::ports::shortcut_grab_generation();
         let action = if bare_lookup && state == before {
             bare_action
@@ -577,6 +586,24 @@ impl<C: Connection> Wm<'_, C> {
         };
         if !is_escape_chord(&action) {
             return Ok(());
+        }
+        if matches!(
+            action.as_str(),
+            ACTION_WINDOW_SWITCH | ACTION_WINDOW_SWITCH_PREV
+        ) {
+            let Ok(cookie) = self.conn.query_pointer(root) else {
+                return Ok(());
+            };
+            let Ok(pointer) = cookie.reply() else {
+                return Ok(());
+            };
+            let live = u16::from(pointer.mask);
+            if !raw_switch_modifiers_match(state, live, sticky) {
+                // A lost release must not turn ordinary Tab into Alt+Tab on
+                // every later press. Resync the raw feed to the server.
+                raw.modifiers.seed(live);
+                return Ok(());
+            }
         }
         if matches!(
             action.as_str(),
@@ -690,6 +717,35 @@ mod tests {
             ACTION_SHOW_DESKTOP_CTRL_ALT,
             MOD_CONTROL
         ));
+    }
+
+    #[test]
+    fn stale_alt_never_turns_plain_tab_into_a_switcher_chord() {
+        assert!(!raw_switch_modifiers_match(MOD_ALT, 0, 0));
+        assert!(!raw_switch_modifiers_match(
+            MOD_ALT | MOD_SHIFT,
+            MOD_SHIFT,
+            0
+        ));
+        assert!(raw_switch_modifiers_match(
+            MOD_ALT,
+            MOD_ALT | MOD_NUM_LOCK,
+            0
+        ));
+        assert!(raw_switch_modifiers_match(
+            MOD_ALT | MOD_SHIFT,
+            MOD_ALT | MOD_SHIFT | 0x100,
+            0
+        ));
+        assert!(
+            raw_switch_modifiers_match(MOD_ALT, 0, MOD_ALT),
+            "sticky Alt is valid"
+        );
+        assert!(
+            raw_switch_modifiers_match(MOD_SUPER, MOD_SUPER, 0),
+            "rebound switch chord"
+        );
+        assert!(!raw_switch_modifiers_match(MOD_SUPER, 0, 0));
     }
 
     #[test]
