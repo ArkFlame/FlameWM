@@ -1,15 +1,14 @@
-//! Guard browser launches against unverified password-store changes.
+//! Forward browser launches while preserving the browser's wallet handling.
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
 fn fail(message: &str) -> ExitCode {
     let _ = writeln!(std::io::stderr().lock(), "flamewm-browser-guard: {message}");
-    // Desktop launchers usually have no terminal. Notification failure must not
-    // cause the browser to launch without the guard.
+    // Desktop launchers usually have no terminal. Do not wait for notification.
     let _ = Command::new("notify-send")
-        .args(["--app-name=FlameWM", "Browser launch paused", message])
-        .status();
+        .args(["--app-name=FlameWM", "Browser could not start", message])
+        .spawn();
     ExitCode::FAILURE
 }
 
@@ -22,7 +21,7 @@ fn browser_opt_in(program: &std::ffi::OsStr) -> Option<String> {
 }
 
 // Older session overlays used `unknown` for an unqualified Brave command.
-// Preserve refusal for explicit ambiguous switches and desktop overrides.
+// Forward ambiguous switches unchanged so Chromium can handle them.
 fn effective_version(
     version: &str,
     preserve_desktop: bool,
@@ -168,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn old_unqualified_overlay_requires_automatic_profile_check() {
+    fn old_unqualified_overlay_uses_native_selection() {
         assert_eq!(
             effective_version("unknown", false, &["%U".into()], None),
             "auto"

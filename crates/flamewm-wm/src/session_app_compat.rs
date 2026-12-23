@@ -501,7 +501,7 @@ pub fn configure(
     )?;
 
     // Regenerate only from original XDG sources, never our own previous copy.
-    // Automatic mode checks whether the Brave profile is new before launch.
+    // Brave selects its wallet using the scoped Plasma environment.
     // Existing browser flags remain authoritative.
     let explicit_store = first
         .environment
@@ -515,7 +515,7 @@ pub fn configure(
         });
     let wallet = explicit_store
         .or_else(|| flamewm_session_core::resolve_browser_kwallet_version(&first.environment))
-        .unwrap_or("auto");
+        .unwrap_or("brave-native");
     for id in CHROMIUM_DESKTOP_IDS {
         let brave = flamewm_session_core::is_brave_desktop_id(id);
         let destination = data_dir.join("applications").join(id);
@@ -867,6 +867,10 @@ mod tests {
             wrapped.contains(
                 "Exec=flamewm-browser-guard 5 -- \"/opt/browser wrapper\" --incognito %U"
             )
+        );
+        assert!(
+            brave_desktop_entry("Exec=brave %U\n", "brave-native")
+                .contains("Exec=flamewm-browser-guard brave-native -- brave %U")
         );
         assert!(
             brave_desktop_entry("Exec=brave %U\n", "auto")

@@ -115,8 +115,8 @@ pub(super) fn auto_wallet_version() -> FlameResult<Option<&'static str>> {
 }
 
 /// The secret-storage policy for FlameWM-owned browser launches.
-/// Brave requires an explicit choice for existing profiles. Helium is left
-/// untouched unless opted in. Explicit user flags always win.
+/// Brave uses the browser's native wallet selection. Helium is left untouched
+/// unless opted in. Explicit user flags always win.
 pub(super) fn browser_secret_version(
     program: &str,
     args: &[String],
@@ -159,9 +159,8 @@ pub(super) fn browser_secret_version(
     if selected.is_some() {
         return Ok(selected);
     }
-    // The guard checks whether the profile is new. Chromium handles service
-    // activation and any unlock prompt after launch.
-    Ok(Some("auto"))
+    // Chromium handles wallet activation and unlock prompts.
+    Ok(Some("brave-native"))
 }
 
 /// Replace the command with the same execution plus one leading browser switch.
@@ -192,21 +191,28 @@ fn prepend_switch(command: &mut Command, switch: &str) {
     *command = rebuilt;
 }
 
-fn require_identified_profile(command: &mut Command) -> FlameResult<()> {
-    if crate::browser_profile::is_new_profile(command) {
-        return Ok(());
-    }
-    Err(FlameError::new(
-        ErrorCode::Unavailable,
-        "The existing browser profile's encryption backend could not be identified. Select its original --password-store explicitly or set FLAMEWM_BRAVE_PASSWORD_STORE to the verified existing backend.",
-    ))
+/// Plasma supplies these variables at session startup. Scope them to Brave so `FlameWM` and its other
+/// applications retain their real desktop identity. With no `KWallet` installed,
+/// leave the browser's environment unchanged and let it start normally.
+fn configure_brave_wallet(command: &mut Command, installed: (bool, bool)) {
+    let version = if installed.1 {
+        "6"
+    } else if installed.0 {
+        "5"
+    } else {
+        return;
+    };
+    command
+        .env("XDG_CURRENT_DESKTOP", "KDE")
+        .env("KDE_FULL_SESSION", "true")
+        .env("KDE_SESSION_VERSION", version);
 }
 
-/// Require an explicit selection for existing Brave/Helium profiles. Other
-/// Chromium-family profiles preserve a recorded backend, but an unknown
-/// profile is left unchanged rather than newly blocked.
+/// Prepare a browser without blocking it on wallet discovery. Brave selects
+/// its backend using the Plasma environment. Other Chromium profiles retain recorded
+/// backend handling for compatibility.
 pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResult<()> {
-    if version != "auto" {
+    if version != "auto" && version != "brave-native" {
         return check_kwallet_guard(version);
     }
     // Explicit switches remain authoritative even for older generated overlays.
@@ -218,16 +224,43 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
         use flamewm_session_core::{BrowserPasswordStore as Store, browser_password_store};
         match browser_password_store(args.iter().copied()) {
             Store::KWallet5 | Store::KWallet6 | Store::Other => return Ok(()),
-            Store::Ambiguous => return check_kwallet_guard("unknown"),
+            Store::Ambiguous => return Ok(()),
             Store::Unspecified => {}
         }
     }
     let program = command.get_program();
-    let Some(spec) = program.to_str().and_then(browser_for_program) else {
-        return require_identified_profile(command);
+    if version == "brave-native" {
+        // Desktop entries can use a wrapper with an unrelated executable name.
+        if command.get_args().all(|arg| arg.to_str().is_some()) {
+            configure_brave_wallet(
+                command,
+                flamewm_session_core::installed_kwallet_generations(),
+            );
+        }
+        return Ok(());
+    }
+    let spec = program.to_str().and_then(browser_for_program);
+    // Older overlays passed `auto` for Brave wrappers such as brave-cdp.
+    // The new overlays identify Brave explicitly with `brave-native`.
+    let legacy_brave_wrapper = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("brave-"));
+    if legacy_brave_wrapper || spec.is_some_and(|spec| spec.policy == BrowserPolicy::Brave) {
+        // Non-UTF-8 arguments are passed through without changing the environment.
+        if command.get_args().all(|arg| arg.to_str().is_some()) {
+            configure_brave_wallet(
+                command,
+                flamewm_session_core::installed_kwallet_generations(),
+            );
+        }
+        return Ok(());
+    }
+    let Some(spec) = spec else {
+        return Ok(());
     };
     if spec.policy != BrowserPolicy::Chromium {
-        return require_identified_profile(command);
+        return Ok(());
     }
     let saved = crate::browser_profile::saved_backend(command);
     let wallet = match saved {
@@ -243,12 +276,7 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
     let switch = match wallet {
         Some((generation, installed)) => {
             if !installed {
-                return Err(FlameError::new(
-                    ErrorCode::Unavailable,
-                    format!(
-                        "This profile identifies KWallet {generation}, which was not found. Restore that wallet service before launching."
-                    ),
-                ));
+                return Ok(());
             }
             format!("--password-store=kwallet{generation}")
         }
@@ -258,20 +286,10 @@ pub fn prepare_kwallet_guard(command: &mut Command, version: &str) -> FlameResul
     Ok(())
 }
 
-/// Validate the requested generation without preventing the browser from
-/// activating `KWallet` or displaying its normal unlock prompt.
-pub fn check_kwallet_guard(version: &str) -> FlameResult<()> {
-    if matches!(
-        version,
-        "5" | "6" | "auto" | "basic" | "none" | "gnome-libsecret"
-    ) {
-        Ok(())
-    } else {
-        Err(FlameError::new(
-            ErrorCode::Unavailable,
-            "Browser wallet backend is ambiguous. Select the existing backend with a single --password-store switch.",
-        ))
-    }
+/// Accept legacy overlay values. Wallet availability and unknown switches must
+/// never prevent the browser from starting.
+pub fn check_kwallet_guard(_version: &str) -> FlameResult<()> {
+    Ok(())
 }
 
 /// Build the guard command in a separate process so profile inspection never
@@ -311,7 +329,9 @@ pub(super) fn browser_launch_command(
         // An unrelated wrapper has no profile path to inspect; leave it alone.
         return Ok(Command::new(program));
     }
-    let detected_program = if program_spec.is_some() {
+    let detected_program = if spec.policy == BrowserPolicy::Brave && !is_brave_program(program) {
+        spec.programs[0]
+    } else if program_spec.is_some() {
         program
     } else {
         spec.programs[0]
@@ -335,6 +355,27 @@ pub(super) fn browser_launch_command(
             || (spec.policy == BrowserPolicy::Helium && explicit == Store::Unspecified))
     {
         return Ok(Command::new(program));
+    }
+    if spec.policy == BrowserPolicy::Brave {
+        // Launch Brave directly. A stale or missing compatibility helper must
+        // not prevent a launch initiated by FlameWM itself.
+        let mut command = Command::new(program);
+        match version {
+            Some("brave-native") => configure_brave_wallet(
+                &mut command,
+                flamewm_session_core::installed_kwallet_generations(),
+            ),
+            Some(generation @ ("5" | "6")) if explicit == Store::Unspecified => {
+                command.arg(format!("--password-store=kwallet{generation}"));
+            }
+            Some(store @ ("basic" | "none" | "gnome-libsecret"))
+                if explicit == Store::Unspecified =>
+            {
+                command.arg(format!("--password-store={store}"));
+            }
+            _ => {}
+        }
+        return Ok(command);
     }
     let mut command = Command::new("flamewm-browser-guard");
     command.arg(version.unwrap_or("unknown"));
@@ -413,37 +454,81 @@ mod tests {
     }
 
     #[test]
-    fn brave_binary_under_chromium_desktop_id_keeps_brave_guard() {
+    fn brave_binary_under_chromium_desktop_id_uses_native_launch() {
         let id = DesktopAppId::new("chromium.desktop");
         let argv = vec!["brave-browser".to_owned()];
         let command = browser_launch_command("brave-browser", &argv, Some(&id)).unwrap();
-        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        assert_eq!(command.get_program(), "brave-browser");
     }
 
     #[test]
-    fn launch_routing_guards_ambiguous_and_ignores_trailing_environment_words() {
+    fn brave_desktop_wrapper_launches_without_an_installed_guard() {
+        let id = DesktopAppId::new("com.brave.Browser.desktop");
+        let argv = vec![
+            "/home/user/.local/bin/brave-cdp".to_owned(),
+            "https://example.org".to_owned(),
+        ];
+        let command = browser_launch_command(&argv[0], &argv, Some(&id)).unwrap();
+        assert_eq!(command.get_program(), argv[0].as_str());
+        assert_eq!(command.get_args().count(), 0);
+    }
+
+    #[test]
+    fn brave_launch_preserves_ambiguous_switches_and_ignores_trailing_environment_words() {
         let brave = |extra: &[&str]| -> Vec<String> {
             std::iter::once("brave-browser")
                 .chain(extra.iter().copied())
                 .map(str::to_owned)
                 .collect()
         };
-        // An ambiguous switch reaches the guard as `unknown`; the guard refuses without probing.
+        // An ambiguous switch is forwarded unchanged for the browser to interpret.
         let command =
             browser_launch_command("brave-browser", &brave(&["--password-store=kwallet"]), None)
                 .unwrap();
-        assert_eq!(command.get_program(), "flamewm-browser-guard");
-        assert!(command.get_args().any(|arg| arg == "unknown"));
+        assert_eq!(command.get_program(), "brave-browser");
+        assert_eq!(command.get_args().count(), 0);
         // A URI or argument that looks like a desktop identity is not environment.
         let command =
             browser_launch_command("brave-browser", &brave(&["XDG_CURRENT_DESKTOP=KDE"]), None)
                 .unwrap();
-        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        assert_eq!(command.get_program(), "brave-browser");
         // An explicit non-KWallet choice keeps its direct launch.
         let command =
             browser_launch_command("brave-browser", &brave(&["--password-store=none"]), None)
                 .unwrap();
         assert_eq!(command.get_program(), "brave-browser");
+    }
+
+    #[test]
+    fn brave_wallet_environment_is_scoped_and_optional() {
+        for (installed, expected) in [
+            ((false, false), None),
+            ((true, false), Some("5")),
+            ((false, true), Some("6")),
+            ((true, true), Some("6")),
+        ] {
+            let mut command = Command::new("brave-browser");
+            command.arg("--user-data-dir=/example");
+            configure_brave_wallet(&mut command, installed);
+            let env = command.get_envs().collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("KDE_SESSION_VERSION"))
+                    .and_then(|value| *value)
+                    .and_then(|value| value.to_str()),
+                expected
+            );
+            assert_eq!(command.get_args().count(), 1);
+            if expected.is_some() {
+                assert_eq!(
+                    env.get(std::ffi::OsStr::new("XDG_CURRENT_DESKTOP"))
+                        .and_then(|value| *value)
+                        .and_then(|value| value.to_str()),
+                    Some("KDE")
+                );
+            } else {
+                assert!(env.is_empty());
+            }
+        }
     }
 
     #[test]
