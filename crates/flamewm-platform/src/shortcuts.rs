@@ -39,10 +39,10 @@ pub fn screenshot_args(action: &str) -> Option<&'static [&'static str]> {
 pub fn migrate_legacy_screenshot_hotkeys(persisted: &mut BTreeMap<String, String>) {
     let legacy_pair = persisted
         .get(ACTION_SCREENSHOT_FULL)
-        .is_some_and(|key| key.eq_ignore_ascii_case("Print"))
+        .is_some_and(|key| normalized_eq(key, "Print"))
         && persisted
             .get(ACTION_SCREENSHOT_REGION)
-            .is_some_and(|key| key.eq_ignore_ascii_case("Shift+Print"));
+            .is_some_and(|key| normalized_eq(key, "Shift+Print"));
     if legacy_pair {
         persisted.insert(ACTION_SCREENSHOT_FULL.to_owned(), "Shift+Print".to_owned());
         persisted.insert(ACTION_SCREENSHOT_REGION.to_owned(), "Print".to_owned());
@@ -892,12 +892,36 @@ mod tests {
         migrate_legacy_screenshot_hotkeys(&mut legacy);
         assert_eq!(legacy, migrated);
 
+        let mut spaced = BTreeMap::from([
+            (ACTION_SCREENSHOT_FULL.to_owned(), " print ".to_owned()),
+            (
+                ACTION_SCREENSHOT_REGION.to_owned(),
+                "Shift + Print".to_owned(),
+            ),
+        ]);
+        migrate_legacy_screenshot_hotkeys(&mut spaced);
+        assert_eq!(spaced[ACTION_SCREENSHOT_FULL], "Shift+Print");
+        assert_eq!(spaced[ACTION_SCREENSHOT_REGION], "Print");
+
         for region in [None, Some("Super+Print")] {
             let mut custom =
                 BTreeMap::from([(ACTION_SCREENSHOT_FULL.to_owned(), "Print".to_owned())]);
             if let Some(region) = region {
                 custom.insert(ACTION_SCREENSHOT_REGION.to_owned(), region.to_owned());
             }
+            let original = custom.clone();
+            migrate_legacy_screenshot_hotkeys(&mut custom);
+            assert_eq!(custom, original);
+        }
+
+        for full in ["Ctrl+Print", "Shift+Print"] {
+            let mut custom = BTreeMap::from([
+                (ACTION_SCREENSHOT_FULL.to_owned(), full.to_owned()),
+                (
+                    ACTION_SCREENSHOT_REGION.to_owned(),
+                    "Shift+Print".to_owned(),
+                ),
+            ]);
             let original = custom.clone();
             migrate_legacy_screenshot_hotkeys(&mut custom);
             assert_eq!(custom, original);

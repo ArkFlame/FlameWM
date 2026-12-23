@@ -1,6 +1,6 @@
 //! Native Wayland region picker. The compositor places one fullscreen surface per output.
 //! The selection is in logical desktop coordinates, while the saved image retains its
-//! original screencopy pixel grid. No XWayland connection is required for selection.
+//! original screencopy pixel grid. No X11 connection is required for selection.
 
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -89,6 +89,9 @@ struct Picker {
 
 impl Picker {
     fn input(&mut self, event: SelectionEvent) {
+        if self.done.is_some() {
+            return;
+        }
         let Some(bounds) = self.bounds else { return };
         match self.selection.apply(event, bounds) {
             SelectionStep::Ignore => return,
@@ -186,7 +189,10 @@ fn render(
     if grid.rect.w == 0 || grid.rect.h == 0 || image.width == 0 || image.height == 0 {
         return Err("empty selection grid".into());
     }
-    let expected = bounded_frame_len(image.width as usize * 4, image.height)?;
+    let image_stride = (image.width as usize)
+        .checked_mul(4)
+        .ok_or("selection image stride overflow")?;
+    let expected = bounded_frame_len(image_stride, image.height)?;
     if image.rgba.len() != expected {
         return Err("invalid selection image".into());
     }
@@ -198,12 +204,12 @@ fn render(
         for x in 0..w {
             let rx = i64::from(output.x) + i64::from(x) * i64::from(output.w) / i64::from(w);
             let px = ((rx - left) * i64::from(image.width)).div_euclid(i64::from(grid.rect.w));
-            let dest = (y as usize * w as usize + x as usize) * 4;
+            let dest = y as usize * stride as usize + x as usize * 4;
             if px < 0 || py < 0 || px >= i64::from(image.width) || py >= i64::from(image.height) {
                 pixels[dest + 3] = 255;
                 continue;
             }
-            let src = (py as usize * image.width as usize + px as usize) * 4;
+            let src = py as usize * image_stride + px as usize * 4;
             let inside = selected.is_some_and(|r| {
                 rx >= i64::from(r.x)
                     && ry >= i64::from(r.y)
@@ -232,7 +238,7 @@ fn render(
 }
 
 /// Opens fullscreen surfaces after the screenshot has been captured. Returns a crop in the
-/// screenshot's pixel coordinates. Cancellation returns None.
+/// screenshot's pixel coordinates. Cancellation returns `None`.
 pub fn select(image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
     let conn =
         Connection::connect_to_env().map_err(|e| format!("Wayland selection connection: {e}"))?;
@@ -341,7 +347,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Picker {
         state: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
@@ -364,7 +370,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Picker {
         state: &mut Self,
         _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -422,7 +428,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Picker {
         state: &mut Self,
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -507,7 +513,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Picker {
         _: &mut Self,
         wm: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -596,7 +602,7 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for Picker {
 macro_rules! ignore_events {
     ($($ty:ty),* $(,)?) => {$(
         impl Dispatch<$ty, ()> for Picker {
-            fn event(_: &mut Self, _: &$ty, _: <$ty as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+            fn event(_: &mut Self, _: &$ty, _: <$ty as Proxy>::Event, (): &(), _: &Connection, _: &QueueHandle<Self>) {}
         }
     )*};
 }
