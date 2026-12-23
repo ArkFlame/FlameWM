@@ -968,6 +968,18 @@ fn usage_cell_needs_a_login_and_a_wide_bar() {
     }
 }
 
+#[test]
+fn task_icon_device_edge_uses_the_even_snapped_css_edge() {
+    let _guard = taskbar_scale::test_lock();
+    taskbar_scale::set_factor(1.0);
+    assert_eq!(task_icon_css_edge(), 24.0);
+    assert_eq!(task_icon_device_px(None), 24);
+    taskbar_scale::set_factor(taskbar_scale::scale_for_height(72));
+    assert_eq!(task_icon_css_edge(), 42.0);
+    assert_eq!(task_icon_device_px(None), 42);
+    taskbar_scale::set_factor(1.0);
+}
+
 // `#taskbar-gradient` is a full-bar `<img>` whose src is the Start logo SVG. The template draws it
 // stretched over the whole bar until a projection hides it, so creation must hide it first.
 // MUTATION: make `hide_taskbar_gradient_until_projected` a no-op or drop its call in create_panel_surface.

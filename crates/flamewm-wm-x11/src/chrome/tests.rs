@@ -139,6 +139,30 @@ fn icon_scales_into_slot_with_alpha_preserved() {
 }
 
 #[test]
+fn icon_downscale_averages_source_texels_instead_of_dropping_them() {
+    // 4x4 black/white checker into a 2x2 slot: every output pixel averages the
+    // full 2x2 footprint, which is mid grey; nearest sampling would keep pure
+    // black or white texels and alias thin strokes.
+    let mut argb = Vec::with_capacity(16);
+    for y in 0..4 {
+        for x in 0..4 {
+            argb.push(if (x + y) % 2 == 0 {
+                0xff00_0000
+            } else {
+                0xffff_ffff
+            });
+        }
+    }
+    let icon = IconImage {
+        width: 4,
+        height: 4,
+        argb,
+    };
+    let scaled = scale_icon_to_slot(&icon, 2).expect("scaled");
+    assert_eq!(scaled.argb, vec![0xff80_8080; 4]);
+}
+
+#[test]
 fn settings_map_to_skin_tokens_and_bad_values_fall_back() {
     let mut snapshot = SettingsSnapshot::new(1);
     let unset = chrome_tokens_from_settings(&snapshot);

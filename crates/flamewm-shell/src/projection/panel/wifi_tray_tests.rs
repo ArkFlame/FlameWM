@@ -1,4 +1,4 @@
-use super::wifi_tray_asset;
+use super::{wifi_tray_asset, wifi_tray_target_px};
 use flamewm_ui_core::IconRole;
 
 fn alpha_at(icon: IconRole, x: usize, y: usize) -> u8 {
@@ -27,6 +27,18 @@ fn inactive_arcs_remain_visible_and_active_arcs_gain_full_opacity() {
             }
         }
     }
+}
+
+#[test]
+fn wifi_target_scales_the_laid_out_css_edge_once() {
+    assert_eq!(wifi_tray_target_px(1.0, 1.0_f32.to_bits()), 17);
+    assert_eq!(wifi_tray_target_px(1.0, 1.5_f32.to_bits()), 26);
+    // The laid-out edge is 17 * 1.65 CSS px, scaled by 1.05 -> 29.45 device px.
+    // The old scale-first rounding produced 30 here and resampled the icon.
+    assert_eq!(wifi_tray_target_px(1.65, 1.05_f32.to_bits()), 29);
+    // Degenerate scales clamp to the producer range instead of saturating.
+    assert_eq!(wifi_tray_target_px(f32::NAN, 1.0_f32.to_bits()), 17);
+    assert_eq!(wifi_tray_target_px(1.0, 0.0_f32.to_bits()), 17);
 }
 
 #[test]

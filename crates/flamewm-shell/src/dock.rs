@@ -682,6 +682,21 @@ fn device_px(css: f32, scale: f32) -> i32 {
     (css * scale).round() as i32
 }
 
+/// Device-pixel raster edge for one laid-out CSS icon rect, matching the renderer's
+/// edge snapping (`round(far) - round(origin)` in device space, at least one pixel).
+/// The raster is square: when the two snapped axes differ by rounding (possible with
+/// fractional scale and a fractional origin), use the larger edge so paint never has to
+/// upscale a smaller bitmap (which blurs instead of sharpening).
+#[must_use]
+pub fn snapped_icon_edge(rect: Rect, scale: f32) -> u32 {
+    let snap = |origin: f32, extent: f32| {
+        let start = (origin * scale).round();
+        let end = ((origin + extent) * scale).round();
+        (end - start).max(1.0) as u32
+    };
+    snap(rect.x, rect.w).max(snap(rect.y, rect.h))
+}
+
 /// Device-px distance from `placed` to the point where it sits wholly past its screen edge on
 /// `output`. The taskbar inset is part of the distance, so a hidden dock clears the taskbar too.
 #[must_use]
@@ -1481,6 +1496,20 @@ mod status_layout_tests {
         assert_eq!(rects[2], Some(rect(0.0, 40.0, 40.0, 30.0)));
         assert_eq!(rects[3], None);
         assert_eq!(rects[4], Some(rect(0.0, 70.0, 40.0, 40.0)));
+    }
+
+    #[test]
+    fn snapped_icon_edge_matches_the_device_snapped_rect_at_fractional_scales() {
+        let icon = rect(12.0, 12.0, 32.0, 32.0);
+        assert_eq!(snapped_icon_edge(icon, 1.0), 32);
+        assert_eq!(snapped_icon_edge(icon, 1.05), 33);
+        assert_eq!(snapped_icon_edge(icon, 1.25), 40);
+        // The origin's fractional part decides the rounded edge; both axes share
+        // the larger snapped extent so a square raster is never upscaled.
+        let offset = rect(12.4, 12.0, 32.0, 32.0);
+        assert_eq!(snapped_icon_edge(offset, 1.05), 34);
+        let tiny = rect(0.0, 0.0, 0.1, 0.1);
+        assert_eq!(snapped_icon_edge(tiny, 1.0), 1);
     }
 
     #[test]

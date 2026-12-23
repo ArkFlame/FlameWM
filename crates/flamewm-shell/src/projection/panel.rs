@@ -1392,30 +1392,29 @@ type WifiTrayCacheEntry = (&'static str, u32, u32, u32, Arc<Vec<u8>>);
 
 /// Raster edge for the Wi-Fi tray glyph at taskbar `factor` and output
 /// device scale (`device_scale_bits`, `1.0` only on the no-output legacy
-/// entry point): the
-/// same `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes
-/// the `tray-wifi` node to (that edge gets no even snap, unlike the task
-/// icon edge behind `task_icon_device_px`), in two-stage rounding —
-/// `round(round(TRAY_ICON_LOGICAL_PX * output_scale) * factor)` — so the
-/// raster edge matches the device-px derivation of the displayed rect
-/// instead of a single `round(17 * factor * output_scale)`, which can
-/// differ by 1px and resample-blur at paint. The cap
-/// follows the needed edge clamped to `64..=256`, so at 100% device scale
-/// (needed edge at most 64 for any sane factor) the cap is the legacy 64 px
-/// bound, while a higher device scale may raster up to 256 px instead of
-/// being clamped back to a blurry 64 px. A non-finite or non-positive
-/// factor or device scale falls back to the reference factor. Finite but
-/// out-of-range inputs are clamped before the multiply to the ranges their
-/// producers actually emit: `panel_ui_scale` yields
-/// `crate::runtime::PANEL_UI_SCALE_MIN..=crate::runtime::PANEL_UI_SCALE_MAX`
+/// entry point): the `TRAY_ICON_LOGICAL_PX * factor` logical edge
+/// `project_taskbar_metrics` sizes the `tray-wifi` node to (that edge gets no
+/// even snap, unlike the task icon edge behind `task_icon_device_px`), scaled
+/// once to device pixels as `round(TRAY_ICON_LOGICAL_PX * factor *
+/// output_scale)`. Rounding `17 * scale` first and multiplying by `factor`
+/// afterwards diverged from the laid-out rect at combinations such as
+/// `factor=1.65, scale=1.05` (30 px raster vs 29 px painted edge), forcing a
+/// 1 px resample-blur at paint. The cap follows the needed edge clamped to
+/// `64..=256`, so at 100% device scale (needed edge at most 64 for any sane
+/// factor) the cap is the legacy 64 px bound, while a higher device scale may
+/// raster up to 256 px instead of being clamped back to a blurry 64 px. A
+/// non-finite or non-positive factor or device scale falls back to the
+/// reference factor. Finite but out-of-range inputs are clamped before the
+/// multiply to the ranges their producers actually emit: `panel_ui_scale`
+/// yields `crate::runtime::PANEL_UI_SCALE_MIN..=crate::runtime::PANEL_UI_SCALE_MAX`
 /// (100..=200% in steps of 5, otherwise 100%; imported from `runtime`, the
-/// single source of that range, not re-literalised) and
-/// `scale_for_height` yields `MIN_SCALE..=MAX_SCALE` from `taskbar_scale`
-/// (imported below, not re-literalised), so a bogus output snapshot (e.g. a
-/// hotplug scale of 0 or a huge value) cannot saturate the `u32` cast or
-/// inflate the raster/cache key; the largest legitimate edge is
-/// `round(round(TRAY_ICON_LOGICAL_PX * PANEL_UI_SCALE_MAX) * MAX_SCALE)`
-/// = `round(round(17 * 2.0) * 1.65)` = 56 px, under the 64 px cap.
+/// single source of that range, not re-literalised) and `scale_for_height`
+/// yields `MIN_SCALE..=MAX_SCALE` from `taskbar_scale` (imported below, not
+/// re-literalised), so a bogus output snapshot (e.g. a hotplug scale of 0 or
+/// a huge value) cannot saturate the `u32` cast or inflate the raster/cache
+/// key; the largest legitimate edge is
+/// `round(TRAY_ICON_LOGICAL_PX * MAX_SCALE * PANEL_UI_SCALE_MAX)`
+/// = `round(17 * 1.65 * 2.0)` = 56 px, under the 64 px cap.
 #[must_use]
 fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     let factor = if factor.is_finite() && factor > 0.0 {
@@ -1435,7 +1434,7 @@ fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     } else {
         1.0
     };
-    let edge = ((TRAY_ICON_LOGICAL_PX * output_scale).round() * factor).round() as u32;
+    let edge = (TRAY_ICON_LOGICAL_PX * factor * output_scale).round() as u32;
     edge.clamp(1, edge.clamp(64, 256))
 }
 

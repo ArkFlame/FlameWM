@@ -54,21 +54,40 @@ pub fn parse_net_wm_icon(cardinals: &[u32]) -> Option<IconImage> {
     best.filter(|image| !image.argb.is_empty())
 }
 
-/// Nearest-neighbor scale into a square titlebar slot, alpha preserved.
+/// Area-filtered scale into a square titlebar slot, alpha preserved.
+///
+/// EWMH `_NET_WM_ICON` usually carries a large source (up to 256 or 512 px) for a
+/// 16 px slot; nearest-neighbour sampling dropped most texels and made the titlebar
+/// icon grainy. The shared premultiplied-aware area filter downscales cleanly and
+/// keeps exact texels for integer upscales.
 pub fn scale_icon_to_slot(icon: &IconImage, slot: u32) -> Option<IconImage> {
     if slot == 0 || icon.width == 0 || icon.height == 0 {
         return None;
     }
-    let slot_usize = usize::try_from(slot).ok()?;
-    let width_usize = usize::try_from(icon.width).ok()?;
-    let height_usize = usize::try_from(icon.height).ok()?;
-    let mut argb = Vec::with_capacity(slot_usize * slot_usize);
-    for y in 0..slot_usize {
-        let source_y = y * height_usize / slot_usize;
-        for x in 0..slot_usize {
-            let source_x = x * width_usize / slot_usize;
-            argb.push(icon.argb[source_y * width_usize + source_x]);
-        }
+    let mut rgba = Vec::with_capacity(icon.argb.len() * 4);
+    for pixel in &icon.argb {
+        rgba.extend_from_slice(&[
+            ((pixel >> 16) & 0xff) as u8,
+            ((pixel >> 8) & 0xff) as u8,
+            (pixel & 0xff) as u8,
+            ((pixel >> 24) & 0xff) as u8,
+        ]);
+    }
+    let source = flamewm_image_core::RgbaImage::from_rgba8(icon.width, icon.height, rgba)?;
+    let scaled = flamewm_image_core::scale::scale_rgba(
+        &source,
+        slot,
+        slot,
+        flamewm_image_core::scale::ScaleFilter::Area,
+    )?;
+    let mut argb = Vec::with_capacity(scaled.pixels.len() / 4);
+    for pixel in scaled.pixels.as_chunks::<4>().0 {
+        argb.push(
+            (u32::from(pixel[3]) << 24)
+                | (u32::from(pixel[0]) << 16)
+                | (u32::from(pixel[1]) << 8)
+                | u32::from(pixel[2]),
+        );
     }
     Some(IconImage {
         width: slot,

@@ -819,7 +819,7 @@ impl ShellLoop {
                 && last.3 == squared
         });
         if !unchanged {
-            let icon_px = (settings.icon_size * scale).round() as u32;
+            let fallback_icon_px = (settings.icon_size * scale).round().max(1.0) as u32;
             let icon_names: Vec<String> = layout
                 .entries
                 .iter()
@@ -865,6 +865,13 @@ impl ShellLoop {
                     };
                     let target = IconTarget::DockSlot(slot);
                     let icon_id = async_projection::icon_node_id_for_target(target);
+                    // Request the snapped device edge of this slot's laid-out rect, so a
+                    // fractional origin or shell scale never makes paint resample the raster.
+                    let icon_px = frame
+                        .icons
+                        .get(index)
+                        .copied()
+                        .map_or(fallback_icon_px, |rect| dock::snapped_icon_edge(rect, scale));
                     let mut loader = icon_loader.as_mut();
                     async_projection::schedule_visible(
                         document,
