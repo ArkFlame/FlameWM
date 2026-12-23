@@ -24,14 +24,22 @@ use super::resources::{CONTROL_ORDER, FrameEventTarget, RESIZE_ORDER};
 /// `titlebar_h` is the effective titlebar band (0 for client-side decorations, hidden
 /// titlebars and fullscreen).
 #[must_use]
-pub fn frame_region_at(outer: RootRect, titlebar_h: i32, point: RootPoint) -> FrameRegion {
+pub fn frame_region_at(
+    outer: RootRect,
+    border: u16,
+    titlebar_h: i32,
+    point: RootPoint,
+) -> FrameRegion {
     let w = outer.w.max(0);
     let h = outer.h.max(0);
-    let x = point.x.saturating_sub(outer.x);
-    let y = point.y.saturating_sub(outer.y);
-    if x < 0 || y < 0 || x >= w || y >= h {
+    let root_x = point.x.saturating_sub(outer.x);
+    let root_y = point.y.saturating_sub(outer.y);
+    if root_x < 0 || root_y < 0 || root_x >= w || root_y >= h {
         return FrameRegion::Client;
     }
+    // X child coordinates start after the frame border.
+    let x = root_x.saturating_sub(i32::from(border));
+    let y = root_y.saturating_sub(i32::from(border));
     let layout = layout_frame_children(
         w,
         h,
@@ -236,30 +244,29 @@ mod tests {
             (FrameControl::Close, 380),
         ] {
             assert_eq!(
-                frame_region_at(outer, 31, at(x, 20)),
+                frame_region_at(outer, 0, 31, at(x, 20)),
                 FrameRegion::Control(control)
             );
         }
-        assert_eq!(
-            frame_region_at(outer, 31, at(100, 20)),
-            FrameRegion::TitleDrag
-        );
+        assert_eq!(frame_region_at(outer, 0, 31, at(100, 20)), FrameRegion::TitleDrag);
         // The corner grip stacks above the control column and owns its square.
         assert_eq!(
-            frame_region_at(outer, 31, at(392, 8)),
+            frame_region_at(outer, 0, 31, at(392, 8)),
             FrameRegion::Resize(ResizeEdges::top_right())
         );
-        assert_eq!(
-            frame_region_at(outer, 31, at(200, 100)),
-            FrameRegion::Client
-        );
+        assert_eq!(frame_region_at(outer, 0, 31, at(200, 100)), FrameRegion::Client);
         // Outside the frame cancels.
         assert_eq!(
-            frame_region_at(outer, 31, RootPoint::new(99, 99)),
+            frame_region_at(outer, 0, 31, RootPoint::new(99, 99)),
             FrameRegion::Client
         );
         // A hidden titlebar (client-side decoration or fullscreen) has no control band.
-        assert_eq!(frame_region_at(outer, 0, at(380, 20)), FrameRegion::Client);
+        assert_eq!(frame_region_at(outer, 0, 0, at(380, 20)), FrameRegion::Client);
+        // A frame border shifts the child origin by its thickness.
+        assert_eq!(
+            frame_region_at(outer, 1, 31, at(381, 21)),
+            FrameRegion::Control(FrameControl::Close)
+        );
     }
 
     #[test]
@@ -267,9 +274,9 @@ mod tests {
         use crate::frame::session::ControlPressSession;
         let outer = RootRect::new(100, 100, W, H);
         let press = ControlPressSession::new(7, FrameControl::Close, 100);
-        let close = frame_region_at(outer, 31, RootPoint::new(100 + 380, 100 + 20));
-        let minimize = frame_region_at(outer, 31, RootPoint::new(100 + 300, 100 + 20));
-        let outside = frame_region_at(outer, 31, RootPoint::new(0, 0));
+        let close = frame_region_at(outer, 0, 31, RootPoint::new(100 + 380, 100 + 20));
+        let minimize = frame_region_at(outer, 0, 31, RootPoint::new(100 + 300, 100 + 20));
+        let outside = frame_region_at(outer, 0, 31, RootPoint::new(0, 0));
         assert_eq!(press.fires_on(close), Some(FrameControl::Close));
         assert_eq!(press.fires_on(minimize), None);
         assert_eq!(press.fires_on(outside), None);
