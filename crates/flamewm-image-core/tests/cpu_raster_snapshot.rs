@@ -5,6 +5,7 @@
 //! Exception: `blur_r12_96x40` and `frosted_r9_tint` sit in the 2x downscale tier
 //! (radius above 6, see `blur.rs`). Their digests were re-captured after that change; against the
 //! previous output on this white-noise fixture the mean abs diff is 1.39 and 0.22 (of 255).
+//! Area scaling weights RGB by alpha. The wallpaper and area digests include that change.
 
 use flamewm_image_core::blur::{BlurScratch, frosted_backdrop_with, gaussian_blur_rgba_with};
 use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
@@ -134,9 +135,9 @@ fn cpu_raster_outputs_match_pinned_snapshot() {
     // Digits are kept as captured (no separators) so they can be compared by eye.
     #[allow(clippy::unreadable_literal)]
     let expected: &[(&str, u64)] = &[
-        ("wallpaper_fill", 0x77d53703472ea41d),
-        ("wallpaper_fit", 0xb1cc21fa7dfa19f0),
-        ("wallpaper_stretch", 0x26f01a94b9fd4e4e),
+        ("wallpaper_fill", 0x08087f014ec4b3ee),
+        ("wallpaper_fit", 0x2a7162fc501abdda),
+        ("wallpaper_stretch", 0x11ca8a4e2e0797c5),
         ("wallpaper_center", 0x0ce0e0d522587d1c),
         ("wallpaper_tile", 0xce62a962f7d4402c),
         ("blur_r0.5_33x17", 0x93a11cf02d6aa338),
@@ -149,7 +150,7 @@ fn cpu_raster_outputs_match_pinned_snapshot() {
         ("frosted_r40", 0xf13185019baf2187),
         ("scale_nearest_37x29", 0xb47a4f638e756373),
         ("scale_bilinear_131x97", 0xf056851dfcdb9b89),
-        ("scale_area_19x13", 0x7f136691936c5577),
+        ("scale_area_19x13", 0xeeef5880e6862a22),
     ];
     let actual = cases();
     assert_eq!(actual.len(), expected.len(), "snapshot case count");

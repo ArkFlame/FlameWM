@@ -171,44 +171,58 @@ impl TapTable {
 
 fn scale_area(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]) {
     let target_w = width as usize;
-    let src_w = source.width as usize;
-    let x_taps = TapTable::new(src_w, target_w);
+    let x_taps = TapTable::new(source.width as usize, target_w);
     let y_taps = TapTable::new(source.height as usize, height as usize);
-    // Every row reads the same column taps: resolve each destination x once, not per row.
-    let columns: Vec<(usize, usize, usize)> = (0..target_w)
-        .map(|x| {
-            (
-                x_taps.first[x],
-                x_taps.offsets[x] as usize,
-                x_taps.offsets[x + 1] as usize,
-            )
-        })
-        .collect();
+    // Each row uses the same column taps.
+    let columns: Vec<_> = (0..target_w).map(|x| x_taps.tap(x)).collect();
     for y in 0..height as usize {
-        let (first_row, row_weights) = y_taps.tap(y);
+        let row = y_taps.tap(y);
         let out_row = &mut output[y * target_w * 4..(y + 1) * target_w * 4];
-        for (out, &(first_col, col_start, col_end)) in
-            out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns)
-        {
-            let col_weights = &x_taps.weights[col_start..col_end];
-            let mut acc = [0f32; 4];
-            let mut row_base = (first_row * src_w + first_col) * 4;
-            for row_weight in row_weights {
-                let mut index = row_base;
-                for col_weight in col_weights {
-                    let weight = row_weight * col_weight;
-                    for (sum, &value) in acc.iter_mut().zip(&source.pixels[index..index + 4]) {
-                        *sum += weight * f32::from(value);
-                    }
-                    index += 4;
-                }
-                row_base += src_w * 4;
-            }
-            for channel in 0..4 {
-                out[channel] = acc[channel].round().clamp(0.0, 255.0) as u8;
-            }
+        for (out, &column) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            *out = area_pixel(source, column, row);
         }
     }
+}
+
+/// Average premultiplied colour and coverage, returning straight RGBA. Transparent source pixels
+/// contribute no colour, even when their stored RGB channels are nonzero.
+#[inline]
+pub(crate) fn area_pixel(
+    source: &RgbaImage,
+    column: (usize, &[f32]),
+    row: (usize, &[f32]),
+) -> [u8; 4] {
+    let src_w = source.width as usize;
+    let mut acc = [0f32; 4];
+    let mut opaque = true;
+    let mut row_base = (row.0 * src_w + column.0) * 4;
+    for row_weight in row.1 {
+        let mut index = row_base;
+        for col_weight in column.1 {
+            let pixel = &source.pixels[index..index + 4];
+            let weight = row_weight * col_weight;
+            let alpha = f32::from(pixel[3]);
+            opaque &= pixel[3] == 255;
+            let colour_weight = weight * (alpha / 255.0);
+            for channel in 0..3 {
+                acc[channel] += colour_weight * f32::from(pixel[channel]);
+            }
+            acc[3] += weight * alpha;
+            index += 4;
+        }
+        row_base += src_w * 4;
+    }
+    let alpha = acc[3].round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let divisor = if opaque { 1.0 } else { acc[3] / 255.0 };
+    [
+        (acc[0] / divisor).round().clamp(0.0, 255.0) as u8,
+        (acc[1] / divisor).round().clamp(0.0, 255.0) as u8,
+        (acc[2] / divisor).round().clamp(0.0, 255.0) as u8,
+        alpha,
+    ]
 }
 
 /// Box-area downscale of packed opaque RGB8 straight into RGBA8 (alpha 255), without a full-size RGBA
@@ -409,6 +423,27 @@ mod tests {
                 .0
                 .iter()
                 .all(|p| *p == [7, 99, 201, 180])
+        );
+    }
+
+    #[test]
+    fn area_weights_colour_by_alpha() {
+        let source = RgbaImage::from_rgba8(
+            4,
+            1,
+            vec![255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 128, 255, 0, 255, 0],
+        )
+        .unwrap();
+        let scaled = scale_rgba(&source, 2, 1, ScaleFilter::Area).unwrap();
+        assert_eq!(scaled.pixels, [255, 0, 0, 128, 0, 255, 0, 64]);
+    }
+
+    #[test]
+    fn area_clears_fully_transparent_colours() {
+        let source = RgbaImage::from_rgba8(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 0]).unwrap();
+        assert_eq!(
+            scale_rgba(&source, 1, 1, ScaleFilter::Area).unwrap().pixels,
+            [0, 0, 0, 0]
         );
     }
 
