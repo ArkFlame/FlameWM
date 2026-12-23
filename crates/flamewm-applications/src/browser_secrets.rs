@@ -45,17 +45,19 @@ pub(super) fn browser_secret_version(
             },
         );
     }
-    let selected = auto_wallet_version()?;
-    if selected.is_some() {
-        return Ok(selected);
-    }
     if let Ok(value) = std::env::var("FLAMEWM_BRAVE_PASSWORD_STORE") {
         match value.as_str() {
+            "kwallet5" => return Ok(Some("5")),
+            "kwallet6" => return Ok(Some("6")),
             "basic" => return Ok(Some("basic")),
             "none" => return Ok(Some("none")),
             "gnome-libsecret" => return Ok(Some("gnome-libsecret")),
             _ => {}
         }
+    }
+    let selected = auto_wallet_version()?;
+    if selected.is_some() {
+        return Ok(selected);
     }
     // Let Chromium select its saved backend and perform KDE's normal D-Bus
     // activation and unlock prompt. A running daemon is not required yet.

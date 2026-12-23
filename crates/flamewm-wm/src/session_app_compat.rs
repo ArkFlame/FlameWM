@@ -507,7 +507,12 @@ pub fn configure(
         .environment
         .get("FLAMEWM_BRAVE_PASSWORD_STORE")
         .map(String::as_str)
-        .filter(|value| matches!(*value, "basic" | "none" | "gnome-libsecret"));
+        .and_then(|value| match value {
+            "kwallet5" => Some("5"),
+            "kwallet6" => Some("6"),
+            "basic" | "none" | "gnome-libsecret" => Some(value),
+            _ => None,
+        });
     let wallet = explicit_store
         .or_else(|| flamewm_session_core::resolve_browser_kwallet_version(&first.environment))
         .unwrap_or("auto");

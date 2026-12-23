@@ -37,6 +37,16 @@ fn effective_version(
             Some(BrowserPasswordStore::Ambiguous) => return "unknown".to_owned(),
             _ => {}
         }
+        if words.as_ref().is_some_and(|words| {
+            browser_password_store(words.iter().copied()) == BrowserPasswordStore::Unspecified
+        }) {
+            match opt_in {
+                Some("kwallet5") => return "5".to_owned(),
+                Some("kwallet6") => return "6".to_owned(),
+                Some("basic" | "none" | "gnome-libsecret") => return opt_in.unwrap().to_owned(),
+                _ => {}
+            }
+        }
     }
     if version == "unknown" && !preserve_desktop {
         let words = args
