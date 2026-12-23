@@ -141,6 +141,27 @@ pub fn active_connections_message() -> FlameResult<Message> {
     property_get_message(ROOT_PATH, ROOT_INTERFACE, ACTIVE_CONNECTIONS)
 }
 
+/// Read the saved settings object behind a live connection.
+pub(super) fn active_profile_message(active_path: &str) -> FlameResult<Message> {
+    active_connection_path(active_path)?;
+    property_get_message(active_path, ACTIVE_CONNECTION_INTERFACE, "Connection")
+}
+
+/// The Connection property is a variant containing an object path.
+pub(super) fn active_profile_from_items(items: &[MessageItem]) -> FlameResult<String> {
+    let [MessageItem::Variant(inner)] = items else {
+        return Err(FlameError::invalid("network manager active profile reply"));
+    };
+    let MessageItem::ObjectPath(path) = inner.as_ref() else {
+        return Err(FlameError::invalid("network manager active profile reply"));
+    };
+    let path = path.to_string();
+    if !path.starts_with("/org/freedesktop/NetworkManager/Settings/") {
+        return Err(FlameError::invalid("network manager active profile path"));
+    }
+    Ok(path)
+}
+
 /// `Properties.Get(active, Connection.Active, Uuid)` for one candidate active connection.
 pub fn active_uuid_message(active_path: &str) -> FlameResult<Message> {
     active_connection_path(active_path)?;
@@ -332,6 +353,34 @@ mod tests {
     const UUID: &str = "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
     const PROFILE_PATH: &str = "/org/freedesktop/NetworkManager/Settings/7";
     const ACTIVE_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/3";
+
+    #[test]
+    fn active_profile_reads_connection_property_and_validates_settings_path() {
+        let message = active_profile_message(ACTIVE_PATH).expect("active path");
+        assert_eq!(message.path().as_deref(), Some(ACTIVE_PATH));
+        assert_eq!(message.member().as_deref(), Some("Get"));
+        assert_eq!(
+            message.get_items(),
+            vec![
+                MessageItem::Str(ACTIVE_CONNECTION_INTERFACE.to_owned()),
+                MessageItem::Str("Connection".to_owned()),
+            ]
+        );
+        assert!(active_profile_message(PROFILE_PATH).is_err());
+        let path = |value: &str| {
+            MessageItem::Variant(Box::new(MessageItem::ObjectPath(
+                Path::new(value.to_owned()).expect("valid object path"),
+            )))
+        };
+        assert_eq!(
+            active_profile_from_items(&[path(PROFILE_PATH)]).unwrap(),
+            PROFILE_PATH
+        );
+        assert!(active_profile_from_items(&[path(ACTIVE_PATH)]).is_err());
+        assert!(active_profile_from_items(&[path("/")]).is_err());
+        assert!(active_profile_from_items(&[]).is_err());
+        assert!(active_profile_from_items(&[MessageItem::Str(PROFILE_PATH.to_owned())]).is_err());
+    }
 
     #[test]
     fn activate_message_passes_profile_with_wildcard_device_and_object() {

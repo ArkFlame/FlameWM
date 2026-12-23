@@ -216,6 +216,7 @@ fn device_signal_requests_ap_refresh_only_for_changed_ap_or_scan() {
         active_access_point: "/ap/7".to_owned(),
         last_scan: Some(10),
         state: 100,
+        ..WifiDevice::default()
     };
     let signal = |ap: Option<&str>, scan: Option<i64>| NetworkManagerProperties {
         active_access_point: ap.map(str::to_owned),
@@ -825,4 +826,79 @@ fn profile_refresh_ignores_replies_from_another_pass() {
     assert!(!refresh.settle(3, 8, "/profile/1".to_owned(), (None, None)));
     assert!(!refresh.settle(2, 9, "/profile/1".to_owned(), (None, None)));
     assert_eq!(refresh.remaining, 1);
+}
+
+#[test]
+fn wifi_rows_use_active_settings_path_and_never_guess_ambiguous_profiles() {
+    let profile = WirelessProfile {
+        ssid: b"home".to_vec(),
+        security: NetworkSecurity::WpaPsk,
+    };
+    let profiles = BTreeMap::from([
+        ("/settings/1".to_owned(), profile.clone()),
+        ("/settings/2".to_owned(), profile),
+    ]);
+    let ap = AccessPointProperties {
+        device: "/device/1".to_owned(),
+        ssid_bytes: b"home".to_vec(),
+        security: NetworkSecurity::WpaPsk,
+        ..AccessPointProperties::default()
+    };
+    let mut devices = BTreeMap::from([(
+        "/device/1".to_owned(),
+        WifiDevice {
+            active_connection: "/active/7".to_owned(),
+            active_access_point: "/ap/1".to_owned(),
+            ..WifiDevice::default()
+        },
+    )]);
+    assert_eq!(
+        wifi_profile_for_row(&devices, &profiles, "/ap/1", &ap),
+        None
+    );
+    devices.get_mut("/device/1").unwrap().active_profile = Some("/settings/2".to_owned());
+    assert_eq!(
+        wifi_profile_for_row(&devices, &profiles, "/ap/1", &ap),
+        Some("/settings/2")
+    );
+    assert_eq!(
+        wifi_profile_for_row(&devices, &profiles, "/ap/2", &ap),
+        None
+    );
+    let unique = BTreeMap::from([("/settings/1".to_owned(), profiles["/settings/1"].clone())]);
+    assert_eq!(
+        wifi_profile_for_row(&devices, &unique, "/ap/2", &ap),
+        Some("/settings/1")
+    );
+    // A stale or missing active profile must not fall back to a different profile.
+    assert_eq!(wifi_profile_for_row(&devices, &unique, "/ap/1", &ap), None);
+}
+
+#[test]
+fn forgetting_wifi_profiles_is_blocked_until_active_settings_are_known() {
+    let mut device = WifiDevice {
+        active_connection: "/active/7".to_owned(),
+        ..WifiDevice::default()
+    };
+    assert!(wifi_profile_may_be_active(&device, "/settings/1"));
+    device.active_profile = Some("/settings/2".to_owned());
+    assert!(wifi_profile_may_be_active(&device, "/settings/2"));
+    assert!(!wifi_profile_may_be_active(&device, "/settings/1"));
+    device.active_connection = "/".to_owned();
+    assert!(!wifi_profile_may_be_active(&device, "/settings/2"));
+}
+
+#[test]
+fn active_profile_reply_must_match_current_connection_and_probe() {
+    let mut device = WifiDevice {
+        active_connection: "/active/7".to_owned(),
+        active_profile_probe: Some(12),
+        ..WifiDevice::default()
+    };
+    assert!(device.accepts_active_profile_reply("/active/7", 12));
+    assert!(!device.accepts_active_profile_reply("/active/8", 12));
+    assert!(!device.accepts_active_profile_reply("/active/7", 11));
+    // The same object path may be reused after disconnect and reconnect.
+    device.active_profile_probe = Some(13);
+    assert!(!device.accepts_active_profile_reply("/active/7", 12));
 }

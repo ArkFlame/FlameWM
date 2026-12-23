@@ -201,6 +201,7 @@ impl NetworkManagerProvider {
                 generation,
             } => {
                 self.check_wifi_profile_action(generation, &profile_path)?;
+                self.check_wifi_profile_inactive(&profile_path)?;
                 self.queue(
                     profile_call(&profile_path, DELETE)?,
                     PendingRequest::ForgetProfile { generation },
@@ -860,6 +861,43 @@ impl NetworkManagerProvider {
         let serial = self.pump.send(message)?;
         self.pending.insert(serial, request);
         self.pending_sent_at.insert(serial, Instant::now());
+        Ok(())
+    }
+
+    /// Resolve a device's active object asynchronously. Only one probe per
+    /// device is in flight, and a changed device invalidates its probe.
+    pub(super) fn queue_wifi_active_profile(
+        &mut self,
+        generation: u64,
+        device: &str,
+    ) -> FlameResult<()> {
+        let Some(wifi) = self.wifi_devices.get(device) else {
+            return Ok(());
+        };
+        if generation != self.controller.generation()
+            || wifi.active_connection.is_empty()
+            || wifi.active_connection == "/"
+            || wifi.active_profile.is_some()
+            || wifi.active_profile_probe.is_some()
+        {
+            return Ok(());
+        }
+        let active = wifi.active_connection.clone();
+        let message = vpn::active_profile_message(&active)?;
+        let probe = self.next_active_profile_probe.saturating_add(1).max(1);
+        self.next_active_profile_probe = probe;
+        self.queue(
+            message,
+            PendingRequest::WifiActiveProfile {
+                generation,
+                device: device.to_owned(),
+                active,
+                probe,
+            },
+        )?;
+        if let Some(wifi) = self.wifi_devices.get_mut(device) {
+            wifi.active_profile_probe = Some(probe);
+        }
         Ok(())
     }
 

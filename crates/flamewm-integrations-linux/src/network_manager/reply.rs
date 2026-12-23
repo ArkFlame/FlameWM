@@ -956,6 +956,15 @@ impl NetworkManagerProvider {
                     let effect = self.attempts.on_request_failed(attempt);
                     return self.apply_attempt_effect(effect);
                 }
+                PendingRequest::WifiActiveProfile {
+                    generation,
+                    device,
+                    active,
+                    probe,
+                } => {
+                    self.settle_wifi_active_profile(generation, &device, &active, probe, None);
+                    return Ok(());
+                }
                 PendingRequest::Devices { generation }
                 | PendingRequest::DeviceProperties { generation, .. }
                 | PendingRequest::WirelessProperties { generation, .. }
@@ -1163,10 +1172,21 @@ impl NetworkManagerProvider {
                     .retain(|_, properties| live_devices.contains(&properties.device));
                 if (self.wifi_devices.len(), self.access_points.len()) != before {
                     self.publish_access_points();
+                    self.publish_wifi_profiles();
                 }
                 for device in devices {
                     self.queue_device_properties(generation, device)?;
                 }
+                Ok(())
+            }
+            PendingRequest::WifiActiveProfile {
+                generation,
+                device,
+                active,
+                probe,
+            } => {
+                let profile = vpn::active_profile_from_items(&items).ok();
+                self.settle_wifi_active_profile(generation, &device, &active, probe, profile);
                 Ok(())
             }
             PendingRequest::DeviceProperties { generation, device } => {
@@ -1179,14 +1199,24 @@ impl NetworkManagerProvider {
                 }
                 let properties = parse_device_properties(items.first())?;
                 if properties.is_wifi {
-                    let (last_scan, active_access_point, existing_interface) = self
+                    let (
+                        last_scan,
+                        active_access_point,
+                        existing_interface,
+                        active_profile,
+                        active_profile_probe,
+                    ) = self
                         .wifi_devices
                         .get(&device)
                         .map(|wifi| {
+                            let same_active =
+                                wifi.active_connection == properties.active_connection;
                             (
                                 wifi.last_scan,
                                 wifi.active_access_point.clone(),
                                 wifi.interface.clone(),
+                                same_active.then(|| wifi.active_profile.clone()).flatten(),
+                                same_active.then_some(wifi.active_profile_probe).flatten(),
                             )
                         })
                         .unwrap_or_default();
@@ -1202,10 +1232,15 @@ impl NetworkManagerProvider {
                             },
                             active_connection: properties.active_connection,
                             active_access_point,
+                            active_profile,
+                            active_profile_probe,
                             last_scan,
                             state: properties.state,
                         },
                     );
+                    self.queue_wifi_active_profile(generation, &device)?;
+                    self.publish_wifi_profiles();
+                    self.publish_access_points();
                     self.refresh_active_access_point();
                     if self
                         .wifi_devices
