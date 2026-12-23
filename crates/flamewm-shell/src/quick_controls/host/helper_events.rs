@@ -678,15 +678,15 @@ fn route_password_event(
                 && !event.action.inside));
     let mut submit = false;
     if action == "__flamewm.ui.key" && event.action.phase == ActionPhase::Press {
-        if let Some(payload) = event.action.text.as_deref()
-            && let Some(next) = flamewm_shell::focus_keys::tab_focus_after(
+        if let Some(payload) = event.action.text.as_deref() {
+            if let Some(next) = flamewm_shell::focus_keys::tab_focus_after(
                 payload,
                 Some(surfaces.password_focus),
                 3,
-            )
-        {
-            surfaces.password_focus = next;
-            *reprojection = true;
+            ) {
+                surfaces.password_focus = next;
+                *reprojection = true;
+            }
         }
         return true;
     }

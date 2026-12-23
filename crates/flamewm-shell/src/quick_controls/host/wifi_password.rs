@@ -75,12 +75,12 @@ fn project_dialog(
 
 impl HelperSurfaces {
     pub(crate) fn hide_password_dialog(&mut self, runtime: &mut SurfaceRuntime) {
-        if self.password_identity.take().is_some()
-            && let Some(surface) = self.password_dialog
-        {
-            let _ = runtime.ungrab_pointer(surface);
-            let _ = runtime.release_keyboard_focus(surface);
-            let _ = runtime.hide_now(surface);
+        if self.password_identity.take().is_some() {
+            if let Some(surface) = self.password_dialog {
+                let _ = runtime.ungrab_pointer(surface);
+                let _ = runtime.release_keyboard_focus(surface);
+                let _ = runtime.hide_now(surface);
+            }
         }
         self.password_focus = 0;
     }
@@ -160,12 +160,12 @@ pub(crate) fn sync_password_dialog(
         } else if let Some(popup) = surfaces.open.and_then(|kind| surfaces.handle(kind)) {
             let _ = runtime.grab_pointer(popup);
         }
-    } else if repaint
-        && identity.is_some()
-        && let Some(dialog) = surfaces.password_dialog
-        && let Err(error) = project_dialog(runtime, dialog, snapshot, surfaces.password_focus)
-    {
-        eprintln!("flamewm-quick-control: Wi-Fi dialog repaint failed: {error:?}");
+    } else if repaint && identity.is_some() {
+        if let Some(dialog) = surfaces.password_dialog {
+            if let Err(error) = project_dialog(runtime, dialog, snapshot, surfaces.password_focus) {
+                eprintln!("flamewm-quick-control: Wi-Fi dialog repaint failed: {error:?}");
+            }
+        }
     }
 }
 

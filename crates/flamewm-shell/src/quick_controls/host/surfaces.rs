@@ -110,10 +110,10 @@ impl HelperSurfaces {
     pub fn shutdown(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
         let mut first_error = None;
         self.hide_password_dialog(runtime);
-        if let Some(surface) = self.password_dialog.take()
-            && let Err(error) = runtime.destroy(surface)
-        {
-            first_error = Some(error);
+        if let Some(surface) = self.password_dialog.take() {
+            if let Err(error) = runtime.destroy(surface) {
+                first_error = Some(error);
+            }
         }
         if let Some(surface) = self.close_handle() {
             let _span = crate::runtime::shell_span("shell.quick.close/ungrab/unmap").start();

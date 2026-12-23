@@ -114,3 +114,8 @@ fn non_empty_password_builds_submit_for_its_identity() {
         other => panic!("unexpected request: {other:?}"),
     }
 }
+
+fn css_rule<'a>(html: &'a str, selector: &str) -> &'a str {
+    let start = html.split_once(selector).expect("CSS selector").1;
+    start.split_once('}').expect("CSS rule").0
+}
