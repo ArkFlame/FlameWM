@@ -193,8 +193,19 @@ impl<E: EnginePorts> PlatformHost<E> {
     }
 
     fn archive_legacy_output_settings(&mut self) {
-        if self.engine.uses_connector_output_ids()
-            && let Err(error) = self.settings.archive_wayland_output_slots()
+        if !self.engine.uses_connector_output_ids() {
+            return;
+        }
+        let primary = self.displays.cached().and_then(|snapshot| {
+            snapshot
+                .outputs
+                .iter()
+                .find(|output| output.connected && output.primary)
+                .map(|output| output.id.as_str().to_owned())
+        });
+        if let Err(error) = self
+            .settings
+            .migrate_wayland_output_slots(primary.as_deref())
         {
             eprintln!("flamewm: could not archive legacy output settings: {error}");
         }

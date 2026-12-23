@@ -304,9 +304,20 @@ impl SettingsService {
     /// Archive ambiguous historical slots without guessing their former connectors. Keep slot 0
     /// for the nested backend. Scales and panel edges are committed together.
     pub fn archive_wayland_output_slots(&mut self) -> FlameResult<()> {
+        self.migrate_wayland_output_slots(None)
+    }
+
+    /// Migrates historical slot keys for a native DRM session. All slots except 0 are archived;
+    /// slot 0's settings are copied to the live primary connector key and kept for the nested
+    /// backend. Scales and panel edges are committed together.
+    pub fn migrate_wayland_output_slots(&mut self, primary_key: Option<&str>) -> FlameResult<()> {
         let mut candidate = self.store.current().clone();
         archive_slot_keys(&mut candidate.per_output_scale);
         archive_slot_keys(&mut candidate.panel_edges);
+        if let Some(primary) = primary_key {
+            copy_primary_slot(&mut candidate.per_output_scale, primary);
+            copy_primary_slot(&mut candidate.panel_edges, primary);
+        }
         if candidate.per_output_scale == self.store.current().per_output_scale
             && candidate.panel_edges == self.store.current().panel_edges
         {
@@ -322,6 +333,15 @@ impl SettingsService {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+fn copy_primary_slot<T: Clone>(values: &mut BTreeMap<String, T>, primary_key: &str) {
+    if primary_key != "wayland-0"
+        && !values.contains_key(primary_key)
+        && let Some(value) = values.get("wayland-0").cloned()
+    {
+        values.insert(primary_key.to_owned(), value);
     }
 }
 
@@ -382,6 +402,20 @@ mod output_id_migration_tests {
         archive_slot_keys(&mut edges);
         assert_eq!(edges.get("legacy-wayland-1"), Some(&PanelEdge::Top));
         assert_eq!(edges.get("legacy-wayland-2"), Some(&PanelEdge::Left));
+    }
+
+    #[test]
+    fn primary_slot_copies_to_the_primary_connector_without_overwriting() {
+        let mut scales = BTreeMap::from([("wayland-0".to_owned(), 150)]);
+        copy_primary_slot(&mut scales, "wayland-DP-1");
+        assert_eq!(scales.get("wayland-0"), Some(&150));
+        assert_eq!(scales.get("wayland-DP-1"), Some(&150));
+        scales.insert("wayland-DP-1".to_owned(), 125);
+        copy_primary_slot(&mut scales, "wayland-DP-1");
+        assert_eq!(scales.get("wayland-DP-1"), Some(&125));
+        let unchanged = scales.clone();
+        copy_primary_slot(&mut scales, "wayland-0");
+        assert_eq!(scales, unchanged);
     }
 }
 
