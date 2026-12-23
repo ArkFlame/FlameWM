@@ -588,3 +588,10 @@ capability = "x11rb-symbol"
 reason = "The session supervisor watches RandR changes and the lid on its own x11rb connection, because the layout must be adapted even while the WM restarts."
 canonical_target = "crates/flamewm-wm-x11/src"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-clipboard/src/connect.rs"
+capability = "x11rb-symbol"
+reason = "Shared connector (with the Linux abstract-socket fallback) for the clipboard owner, keeper and file transfer connections."
+canonical_target = "crates/flamewm-clipboard/src/owner.rs"
+remove_by = "0.3.0"

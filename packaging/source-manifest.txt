@@ -169,3 +169,9 @@ ui/
 @exec scripts/fullscreen-perf
 @exec scripts/fullscreen-frames
 @exec scripts/fullscreen-grid-run
+@exec scripts/check-unused-pub-fns
+@exec scripts/kab-land
+@exec scripts/kab-wt
+@exec scripts/shot-nested
+@exec scripts/tests/wayland-prefix-bindir.sh
+@exec scripts/wayland-check
