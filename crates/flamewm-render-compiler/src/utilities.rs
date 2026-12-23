@@ -705,6 +705,7 @@ mod tests {
     // Re-pinned 287_960 -> 288_574 for 0.2.59: intended `dock.html` / `flamewm.css` changes
     // (dock +N overflow and pin cap #120, weather tray centering).
     // Re-pinned 288_574 -> 288_618 for the inset taskbar hover pill in flamewm.css (#441).
+    // Re-pinned `288_618` -> `304_071` for the dock window-state pills (#453).
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
