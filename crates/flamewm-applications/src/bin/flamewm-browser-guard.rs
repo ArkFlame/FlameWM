@@ -22,6 +22,22 @@ fn effective_version(
     opt_in: Option<&str>,
 ) -> String {
     use flamewm_session_core::{BrowserPasswordStore, browser_password_store};
+    if !preserve_desktop {
+        let words = args
+            .iter()
+            .map(|arg| arg.to_str())
+            .collect::<Option<Vec<_>>>();
+        match words
+            .as_deref()
+            .map(|words| browser_password_store(words.iter().copied()))
+        {
+            Some(BrowserPasswordStore::KWallet5) => return "5".to_owned(),
+            Some(BrowserPasswordStore::KWallet6) => return "6".to_owned(),
+            Some(BrowserPasswordStore::Other) => return "auto".to_owned(),
+            Some(BrowserPasswordStore::Ambiguous) => return "unknown".to_owned(),
+            _ => {}
+        }
+    }
     if version == "unknown" && !preserve_desktop {
         let words = args
             .iter()
@@ -72,7 +88,15 @@ fn main() -> ExitCode {
         .or_else(|| std::env::var("FLAMEWM_HELIUM_PASSWORD_STORE").ok());
     let version = effective_version(&version, preserve_desktop, &args, opt_in.as_deref());
     let mut command = Command::new(program);
-    if !preserve_desktop && matches!(version.as_str(), "5" | "6") {
+    let explicit_store = args.iter().any(|arg| {
+        arg.to_str().is_some_and(|arg| {
+            arg == "--password-store"
+                || arg == "-password-store"
+                || arg.starts_with("--password-store=")
+                || arg.starts_with("-password-store=")
+        })
+    });
+    if !preserve_desktop && !explicit_store && matches!(version.as_str(), "5" | "6") {
         command.arg(format!("--password-store=kwallet{version}"));
     }
     command.args(args);
@@ -105,5 +129,23 @@ mod tests {
         assert_eq!(effective_version("6", false, &[], None), "auto");
         assert_eq!(effective_version("6", false, &[], Some("kwallet6")), "6");
         assert_eq!(effective_version("6", true, &[], None), "6");
+        assert_eq!(
+            effective_version(
+                "5",
+                false,
+                &["--password-store=gnome-libsecret".into()],
+                Some("kwallet5")
+            ),
+            "auto"
+        );
+        assert_eq!(
+            effective_version(
+                "5",
+                false,
+                &["--password-store=kwallet6".into()],
+                Some("kwallet5")
+            ),
+            "6"
+        );
     }
 }
