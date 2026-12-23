@@ -305,6 +305,10 @@ class Session:
         if self.out_dir:
             for log in self.temp.glob("*.log"):
                 shutil.copy(log, self.out_dir / f"{self.layout}-{log.name}")
+            # The WM's own stderr goes to the session state log, not to the spawn log above.
+            state_log = self.temp / "home" / ".local" / "state" / "flamewm" / "session.log"
+            if state_log.is_file():
+                shutil.copy(state_log, self.out_dir / f"{self.layout}-state-session.log")
         shutil.rmtree(self.temp, ignore_errors=True)
 
 
