@@ -480,6 +480,10 @@ pub(super) fn init_backend(
 /// and borrow-safe, so it can run from `Drop` on a normal exit, an error path or a panic.
 pub fn finish(handle: &DrmHandle) {
     let Ok(mut d) = handle.0.try_borrow_mut() else {
+        // Nothing can be released from here; log it so a skipped seat hand-back is visible.
+        eprintln!(
+            "flamewm-wayland: DRM state busy at shutdown; scanout and logind control not released"
+        );
         return;
     };
     d.quiesce();

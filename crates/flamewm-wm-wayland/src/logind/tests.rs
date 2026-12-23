@@ -1093,4 +1093,34 @@ mod real_bus {
         let error = super::super::Bus::pump(&bus).expect_err("a dead daemon fails the pump");
         assert_ne!(error.to_string(), "");
     }
+
+    /// `release_control` only queues `ReleaseControl`, and the compositor exits right after it, which
+    /// drops anything still queued in libdbus. The flush must put the message on the wire before the
+    /// call returns; a stand-in logind on the private daemon has to read it back.
+    #[test]
+    fn release_control_is_on_the_wire_before_the_call_returns() {
+        use std::time::{Duration, Instant};
+
+        let Some((_daemon, address)) = daemon() else {
+            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            return;
+        };
+        let session = "/org/freedesktop/login1/session/_3";
+        let bus = SystemBus::from_channel(private_channel(&address)).expect("watchable bus");
+        let stand_in = logind_stand_in(&address);
+        super::super::Bus::release_control(&bus, session).expect("queue ReleaseControl");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while !seen && Instant::now() < deadline {
+            if let Some(message) = stand_in
+                .channel()
+                .blocking_pop_message(Duration::from_millis(200))
+                .expect("stand-in reads the bus")
+            {
+                seen = message.member().map(|member| member.to_string()).as_deref()
+                    == Some("ReleaseControl");
+            }
+        }
+        assert!(seen, "ReleaseControl never reached logind");
+    }
 }
