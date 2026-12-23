@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Compare the X11 frame outline before and during titlebar button hover.
+# Usage: scripts/check-titlebar-hover-outline /path/to/flamewm [NEW_OUTPUT_DIR]
+set -euo pipefail
+
+if [[ ${1:-} == --inside ]]; then
+    root=$2
+    binary=$3
+    "$binary" >"$root/wm.log" 2>&1 &
+    wm=$!
+    trap 'kill "$wm" "${client:-}" 2>/dev/null || true; wait 2>/dev/null || true' EXIT
+    sleep 1
+    xmessage -title FlameWM-hover-test -geometry 420x180+200+180 'Titlebar hover test' >"$root/client.log" 2>&1 &
+    client=$!
+    window=$(timeout 15 xdotool search --sync --onlyvisible --name '^FlameWM-hover-test$' | head -n1)
+    sleep 1
+    frame=$(xwininfo -id "$window" -tree | awk '/Parent window id:/ {print $4; exit}')
+    [[ -n "$frame" ]] || { echo 'Could not resolve the frame' >&2; exit 1; }
+    info=$(xwininfo -id "$frame")
+    x=$(awk '/Absolute upper-left X:/ {print $4}' <<<"$info")
+    y=$(awk '/Absolute upper-left Y:/ {print $4}' <<<"$info")
+    width=$(awk '/^  Width:/ {print $2}' <<<"$info")
+    (( width > 160 )) || { echo 'Frame is too narrow' >&2; exit 1; }
+    xdotool mousemove 10 10
+    sleep 0.5
+    import -window root "$root/before.png"
+    xdotool mousemove "$((x + width - 20))" "$((y + 15))"
+    sleep 0.5
+    import -window root "$root/hover.png"
+    crop="120x3+$((x + width - 140))+$((y + 1))"
+    convert "$root/before.png" -crop "$crop" +repage "$root/before-ring.png"
+    convert "$root/hover.png" -crop "$crop" +repage "$root/hover-ring.png"
+    difference=$(compare -metric AE "$root/before-ring.png" "$root/hover-ring.png" null: 2>&1) || true
+    echo "Frame=$frame outline_changed_pixels=$difference"
+    [[ "${difference%% *}" == 0 ]] || { echo 'FAIL: outline changed on hover' >&2; exit 1; }
+    echo 'PASS: sampled top outline unchanged on hover'
+    exit 0
+fi
+
+[[ $# -ge 1 && $# -le 2 ]] || { echo "Usage: $0 FLAMEWM_BINARY [NEW_OUTPUT_DIR]" >&2; exit 2; }
+for tool in Xvfb xmessage xdotool xwininfo dbus-run-session import convert compare timeout; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }
+done
+binary=$(realpath "$1")
+[[ -x "$binary" ]] || { echo 'Binary is not executable' >&2; exit 2; }
+if [[ $# == 2 ]]; then
+    mkdir -- "$2"
+    root=$(realpath "$2")
+else
+    root=$(mktemp -d)
+fi
+mkdir "$root"/{home,run,config,cache,data}
+chmod 700 "$root/run"
+mkfifo "$root/display-fifo"
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset -ac 3>"$root/display-fifo" >"$root/xvfb.log" 2>&1 &
+xvfb=$!
+trap 'kill "$xvfb" 2>/dev/null || true; wait "$xvfb" 2>/dev/null || true' EXIT
+IFS= read -r display <"$root/display-fifo"
+rm "$root/display-fifo"
+env -i PATH=/usr/bin:/bin HOME="$root/home" DISPLAY=":$display" XDG_RUNTIME_DIR="$root/run" \
+    XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache" XDG_DATA_HOME="$root/data" \
+    DBUS_SYSTEM_BUS_ADDRESS="unix:path=$root/no-system-bus" \
+    timeout 30 dbus-run-session -- "$(realpath "${BASH_SOURCE[0]}")" --inside "$root" "$binary"
+echo "Artifacts: $root"

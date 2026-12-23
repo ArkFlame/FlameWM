@@ -484,6 +484,21 @@ pub(super) fn shell_scales_at(path: &std::path::Path) -> BTreeMap<String, u16> {
         .unwrap_or_default()
 }
 
+/// Read only a complete, valid settings file. An invalid or missing file
+/// must not be interpreted as a request to reset every output.
+pub(super) fn valid_shell_scales_at(path: &std::path::Path) -> Option<BTreeMap<String, u16>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    flamewm_platform::settings::ConfigStore::default()
+        .parse_snapshot(&text)
+        .ok()
+        .map(|settings| settings.per_output_scale)
+}
+
+/// A valid settings file without an output override uses the default scale.
+pub(super) fn scale_or_default(scales: &BTreeMap<String, u16>, output: &str) -> u16 {
+    scales.get(output).copied().unwrap_or(100)
+}
+
 /// Parses settings text into per-output scales.
 ///
 /// `parse_snapshot` validates every `scale.*` entry against the same 100..=200 in 5% steps rule

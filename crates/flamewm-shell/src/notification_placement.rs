@@ -50,6 +50,7 @@ pub(super) fn for_snapshot(snapshot: &ShellSnapshot) -> Option<NotificationPlace
     )
 }
 
+#[cfg(test)]
 fn place(
     output: Rect,
     panel: Option<(Rect, PanelEdge)>,

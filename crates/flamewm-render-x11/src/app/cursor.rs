@@ -49,6 +49,7 @@ pub(crate) fn cursor_shape(kind: CursorKind) -> u32 {
         CursorKind::Pointer => XC_HAND2,
         CursorKind::Text => XC_XTERM,
         CursorKind::Move => XC_FLEUR,
+        CursorKind::Grabbing => XC_FLEUR,
         CursorKind::ResizeHorizontal => XC_SB_H_DOUBLE_ARROW,
         CursorKind::ResizeVertical => XC_SB_V_DOUBLE_ARROW,
         CursorKind::ResizeNorthWestSouthEast => XC_BOTTOM_RIGHT_CORNER,

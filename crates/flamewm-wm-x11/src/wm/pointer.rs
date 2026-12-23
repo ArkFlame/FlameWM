@@ -471,6 +471,19 @@ impl<C: Connection> Wm<'_, C> {
                 };
                 let _ = self.reduce_and_execute(client_id, frame_event);
             }
+            // A titlebar press can still become a click. Show the grabbing
+            // cursor only after the move threshold activates the session.
+            if move_session.is_some_and(|session| !session.anchor.is_activated())
+                && self.sessions.get(&client_id).is_some_and(|session| {
+                    matches!(session.session, InteractionSession::Move(m) if m.anchor.is_activated())
+                })
+                && let (Some(renderer), Some(capture)) =
+                    (self.renderer.as_ref(), self.registry.capture())
+            {
+                let _ = renderer
+                    .borrow_mut()
+                    .define_cursor(u64::from(capture), flamewm_render_core::CursorKind::Grabbing);
+            }
             // Snap preview requires an already activated move and the
             // post-reducer placement to be Floating. Resize and control
             // motion never reach the preview path.

@@ -41,6 +41,7 @@ wire_enum!("cursor kind" CursorKind {
     ResizeVertical = 5,
     ResizeNorthWestSouthEast = 6,
     ResizeNorthEastSouthWest = 7,
+    Grabbing = 8,
 });
 wire_enum!("overflow" Overflow { Visible = 0, Hidden = 1, Auto = 2, Scroll = 3 });
 wire_enum!("image treatment" ImageTreatment { Original = 0, SymbolicForeground = 1 });

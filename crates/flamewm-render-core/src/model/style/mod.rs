@@ -169,6 +169,7 @@ pub enum CursorKind {
     Pointer,
     Text,
     Move,
+    Grabbing,
     ResizeHorizontal,
     ResizeVertical,
     ResizeNorthWestSouthEast,
