@@ -1,3 +1,13 @@
+## 0.2.61 — issues #447–#462
+
+- Dock: window state pills, hover previews, one icon per app (#451–#453).
+- Alt+Tab keeps cycling and shows on every monitor (#449, #450).
+- Overlay scrollbars respond to clicks and drags; Task Manager fills on open (#447, #448).
+- Window shadows can be enabled again; off by default (#454).
+- Sharper icons (#455).
+- Rounded-square taskbar hover and lighter virtual desktop cells on hover (#456, #462).
+- Brave uses the Plasma wallet and is never blocked from launching (#458, #460).
+
 ## 0.2.60 — issues #425–#443
 
 - Print opens a fullscreen region selector on X11 and Wayland; Shift+Print captures the full screen (#425).
