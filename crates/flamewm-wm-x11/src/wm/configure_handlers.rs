@@ -6,6 +6,37 @@ fn override_redirect_kind(override_redirect: bool) -> Option<WindowKind> {
     override_redirect.then_some(WindowKind::Popup)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DockStackChange {
+    Below(Window),
+    Above,
+}
+
+/// Preserve the existing order unless fullscreen protection or leaving a blocked output
+/// actually requires a restack. Root children are ordered bottom to top.
+fn dock_stack_change(
+    dock: Window,
+    previous_blocker: Option<Window>,
+    next_blocker: Option<Window>,
+    stack: Option<&[Window]>,
+    requested_stack: bool,
+) -> Option<DockStackChange> {
+    let below = |frame| {
+        let stack = stack?;
+        let dock_pos = stack.iter().position(|&window| window == dock)?;
+        let frame_pos = stack.iter().position(|&window| window == frame)?;
+        Some(dock_pos < frame_pos)
+    };
+    if let Some(frame) = next_blocker {
+        return (requested_stack || below(frame) != Some(true))
+            .then_some(DockStackChange::Below(frame));
+    }
+    if !requested_stack && previous_blocker.is_some_and(|frame| below(frame) == Some(true)) {
+        return Some(DockStackChange::Above);
+    }
+    None
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_configure_notify(
         &mut self,
@@ -202,6 +233,12 @@ impl<C: Connection> Wm<'_, C> {
                     .ok()
                     .and_then(|request| request.reply().ok());
                 if let Some(geometry) = geometry {
+                    let previous = Rect::new(
+                        i32::from(geometry.x),
+                        i32::from(geometry.y),
+                        u32::from(geometry.width),
+                        u32::from(geometry.height),
+                    );
                     let next = Rect::new(
                         aux.x.unwrap_or(i32::from(geometry.x)),
                         aux.y.unwrap_or(i32::from(geometry.y)),
@@ -209,22 +246,43 @@ impl<C: Connection> Wm<'_, C> {
                         aux.height.unwrap_or(u32::from(geometry.height)),
                     );
                     let stack = std::cell::OnceCell::new();
-                    if let Some(frame) = self.dock_fullscreen_blocker_at(next, self.active, &stack)
-                    {
-                        aux.sibling = Some(frame);
-                        aux.stack_mode = Some(StackMode::BELOW);
-                    } else if aux.stack_mode.is_none() {
-                        // A panel moved away from fullscreen may still sit below its frame.
-                        aux.sibling = None;
-                        aux.stack_mode = Some(StackMode::ABOVE);
+                    let next_blocker = self.dock_fullscreen_blocker_at(next, self.active, &stack);
+                    let requested_stack = aux.stack_mode.is_some();
+                    let previous_blocker = if next_blocker.is_none() && !requested_stack {
+                        self.dock_fullscreen_blocker_at(previous, self.active, &stack)
+                    } else {
+                        None
+                    };
+                    let order = if next_blocker.is_some() || previous_blocker.is_some() {
+                        self.root_stack(&stack)
+                    } else {
+                        None
+                    };
+                    match dock_stack_change(
+                        event.window,
+                        previous_blocker,
+                        next_blocker,
+                        order,
+                        requested_stack,
+                    ) {
+                        Some(DockStackChange::Below(frame)) => {
+                            aux.sibling = Some(frame);
+                            aux.stack_mode = Some(StackMode::BELOW);
+                        }
+                        Some(DockStackChange::Above) => {
+                            aux.sibling = None;
+                            aux.stack_mode = Some(StackMode::ABOVE);
+                        }
+                        None => {}
                     }
                 }
             }
             self.conn.configure_window(event.window, &aux)?;
-            // An unframed dock (the taskbar) may restack itself over a reveal strip, but only a
-            // stack-mode request can change z-order: a geometry-only configure leaves the strips
-            // on top, so re-raising them would be duplicate per-event X work.
-            if event.value_mask.contains(ConfigWindow::STACK_MODE) {
+            // An unframed dock (the taskbar) may restack itself over a reveal strip. Fullscreen
+            // protection can also add a stack mode to a geometry-only request, so decide from the
+            // sent configure: an untouched geometry-only request leaves the strips on top, and
+            // re-raising them would be duplicate per-event X work.
+            if aux.stack_mode.is_some() {
                 return self.raise_reveal_strips();
             }
             return Ok(());
@@ -440,5 +498,59 @@ mod moveresize_tests {
     fn override_redirect_short_circuits_type_classification() {
         assert_eq!(override_redirect_kind(true), Some(WindowKind::Popup));
         assert_eq!(override_redirect_kind(false), None);
+    }
+
+    #[test]
+    fn geometry_on_an_unblocked_output_preserves_the_stack() {
+        assert_eq!(
+            dock_stack_change(20, None, None, Some(&[10, 20, 30]), false),
+            None
+        );
+    }
+
+    #[test]
+    fn remaining_on_a_fullscreen_output_preserves_a_correct_stack() {
+        assert_eq!(
+            dock_stack_change(20, Some(30), Some(30), Some(&[10, 20, 30]), false),
+            None
+        );
+        assert_eq!(
+            dock_stack_change(20, Some(30), Some(30), Some(&[10, 30, 20]), false),
+            Some(DockStackChange::Below(30))
+        );
+    }
+
+    #[test]
+    fn moving_between_fullscreen_and_unblocked_outputs_restores_only_when_needed() {
+        let stack = [10, 20, 30];
+        assert_eq!(
+            dock_stack_change(20, None, Some(30), Some(&stack), false),
+            None
+        );
+        assert_eq!(
+            dock_stack_change(20, None, Some(10), Some(&stack), false),
+            Some(DockStackChange::Below(10))
+        );
+        assert_eq!(
+            dock_stack_change(20, Some(30), None, Some(&stack), false),
+            Some(DockStackChange::Above)
+        );
+        assert_eq!(
+            dock_stack_change(20, Some(30), None, Some(&[10, 30, 20]), false),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_restacks_cannot_raise_a_dock_over_its_blocker() {
+        assert_eq!(
+            dock_stack_change(20, Some(30), Some(30), Some(&[10, 20, 30]), true),
+            Some(DockStackChange::Below(30))
+        );
+        assert_eq!(dock_stack_change(20, Some(30), None, None, true), None);
+        assert_eq!(
+            dock_stack_change(20, None, Some(30), None, false),
+            Some(DockStackChange::Below(30))
+        );
     }
 }
