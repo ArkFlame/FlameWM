@@ -33,7 +33,7 @@ impl FocusGuard {
 }
 
 /// True when X server `time` is not older than `since` (no recorded input: always true). The
-/// difference is taken modulo 2^32, so the server's wrapping clock compares correctly (KWin
+/// difference is taken modulo 2^32, so the server's wrapping clock compares correctly (`KWin`
 /// `NET::timestampCompare`).
 pub(super) fn time_not_before(time: u32, since: Option<u32>) -> bool {
     since.is_none_or(|since| time.wrapping_sub(since) < 0x8000_0000)
@@ -66,7 +66,7 @@ pub(super) fn needs_attention<T: PartialEq>(target: T, active: Option<T>) -> boo
 
 /// An explicit `_NET_ACTIVE_WINDOW` request is honoured after recent user input from a pager, or
 /// when the requested window belongs to the active window's application (`same_application`): the
-/// same application moves focus between its windows (KWin `X11Window::allowWindowActivation`, the
+/// same application moves focus between its windows (`KWin` `X11Window::allowWindowActivation`, the
 /// "belongs to active application" rule).
 pub(super) fn active_request_may_focus(
     source: u32,

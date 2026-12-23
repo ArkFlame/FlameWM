@@ -214,7 +214,7 @@ impl App {
     /// Removes this session's drop folders on exit: running extractions are cancelled first and given a
     /// short wait to clear their staging folders, then every pending and kept folder is removed.
     pub fn remove_ark_drop_dirs(&mut self) {
-        let pending: Vec<PendingArkDrop> = self.ark_drops.drain(..).collect();
+        let pending: Vec<PendingArkDrop> = std::mem::take(&mut self.ark_drops);
         for job in &pending {
             job.cancel.cancel();
         }

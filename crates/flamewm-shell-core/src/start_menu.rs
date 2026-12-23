@@ -1200,7 +1200,7 @@ mod tests {
         model.replace_applications(vec![named("calc.desktop", "Calculator", &[])]);
         assert_eq!(model.favorites(), ["calc.desktop"]);
         model.replace_applications(vec![named("gimp.desktop", "GIMP", &[])]);
-        assert!(model.favorites().is_empty());
+        assert_eq!(model.favorites().len(), 0);
         assert_eq!(model.category_view(StartCategory::Favorites).len(), 0);
     }
 

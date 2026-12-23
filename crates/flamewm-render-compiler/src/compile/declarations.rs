@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a> Compiler<'a> {
+impl Compiler<'_> {
     pub(super) fn apply_declaration(
         &mut self,
         style: &mut Style,
@@ -98,7 +98,7 @@ impl<'a> Compiler<'a> {
             "flex-grow" => style.flex_grow = parse_number(value)?.max(0.0),
             "flex" => style.flex_grow = parse_flex_grow(value)?,
             "background" | "background-color" => {
-                style.background = parse_color_value(value, self.variable_map)?
+                style.background = parse_color_value(value, self.variable_map)?;
             }
             "color" => style.color = parse_color_value(value, self.variable_map)?,
             "border-color" => style.border_color = parse_color_value(value, self.variable_map)?,

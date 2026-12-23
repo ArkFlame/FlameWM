@@ -12,7 +12,9 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flamewm_api::workspace::{WorkspacePlan, WorkspacePlanKind, remapped_desktop};
+#[cfg(test)]
+use flamewm_api::workspace::WorkspacePlanKind;
+use flamewm_api::workspace::{WorkspacePlan, remapped_desktop};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt, Window};

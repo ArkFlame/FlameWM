@@ -146,7 +146,7 @@ fn cache_key(
     input.push(0);
     input.extend_from_slice(&utilities_revision.to_le_bytes());
     input.push(0);
-    input.push(options.strict as u8);
+    input.push(u8::from(options.strict));
     input.push(0);
     input.extend_from_slice(html_source.as_bytes());
     input.push(0);

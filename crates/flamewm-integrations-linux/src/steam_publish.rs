@@ -201,7 +201,7 @@ impl Publisher {
         let projected = state.project(snapshot);
         if state.next_job(Instant::now()).is_some() {
             match self.wake.try_send(()) {
-                Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {}
+                Ok(()) | Err(TrySendError::Full(()) | TrySendError::Disconnected(())) => {}
             }
         }
         drop(state);

@@ -70,8 +70,8 @@ pub(super) fn apply_border(
             "border shorthand '{input}' is unsupported; expected 'none', '0', or '<px> solid <color>'"
         ));
     };
-    let width = parse_px(*width)?;
-    let color = parse_color_value(*color, variables)?;
+    let width = parse_px(width)?;
+    let color = parse_color_value(color, variables)?;
     style.border_width = width;
     style.border_color = color;
     Ok(())

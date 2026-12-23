@@ -1,4 +1,4 @@
-//! Guard an automatically selected KWallet before launching a browser.
+//! Guard an automatically selected `KWallet` before launching a browser.
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};

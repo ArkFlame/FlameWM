@@ -119,10 +119,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 
 /// True when the next token must be an operand, so a `+`/`-` there is a sign.
 fn expects_operand(previous: Option<&Token>) -> bool {
-    matches!(previous, None | Some(Token::Op(_)) | Some(Token::Open))
+    matches!(previous, None | Some(Token::Op(_) | Token::Open))
 }
 
-/// Deepest `(` nesting accepted in one calc(); deeper input is rejected, not recursed into.
+/// Deepest `(` nesting accepted in one `calc()`; deeper input is rejected, not recursed into.
 const MAX_CALC_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -204,9 +204,8 @@ fn add_or_sub(left: CalcValue, right: CalcValue, op: char) -> Result<CalcValue, 
 }
 
 fn multiply(left: CalcValue, right: CalcValue) -> Result<CalcValue, String> {
-    let unit = match (left.unit, right.unit) {
-        (CalcUnit::Number, unit) | (unit, CalcUnit::Number) => unit,
-        _ => return Err("calc() cannot multiply two lengths".to_string()),
+    let ((CalcUnit::Number, unit) | (unit, CalcUnit::Number)) = (left.unit, right.unit) else {
+        return Err("calc() cannot multiply two lengths".to_string());
     };
     Ok(CalcValue {
         value: left.value * right.value,

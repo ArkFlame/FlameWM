@@ -249,6 +249,8 @@ struct ProfileRefresh {
     metadata: BTreeMap<String, (String, bool)>,
 }
 
+type ProfileEntry = (Option<WirelessProfile>, Option<(String, bool)>);
+
 impl ProfileRefresh {
     /// Settles one listed profile of pass `(generation, id)` whatever its reply held: a readable
     /// identity or metadata is kept, a missing one contributes nothing to the pass.
@@ -566,12 +568,12 @@ impl NetworkManagerProvider {
     /// timeout or unreadable reply: the profile keeps its committed entry instead of dropping out
     /// of the saved list. The pass commits its saved-profile list and metadata when its last
     /// listed profile settles.
-    pub(super) fn settle_profile_refresh(
+    fn settle_profile_refresh(
         &mut self,
         generation: u64,
         refresh_id: u64,
         profile: String,
-        entry: Option<(Option<WirelessProfile>, Option<(String, bool)>)>,
+        entry: Option<ProfileEntry>,
     ) {
         let entry = entry.unwrap_or_else(|| {
             (

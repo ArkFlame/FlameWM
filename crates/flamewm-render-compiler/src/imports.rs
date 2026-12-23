@@ -1,4 +1,4 @@
-//! Compile-time `@import "partial.css";` for FlameWM Render stylesheets. A partial is inlined in
+//! Compile-time `@import "partial.css";` for `FlameWM` Render stylesheets. A partial is inlined in
 //! place of its statement. Paths resolve relative to the importing file and must be relative local
 //! `.css` paths. The import graph must be acyclic. Each partial is inlined once per top-level sheet.
 

@@ -111,7 +111,7 @@ fn linked_sheet_imports_are_expanded_relative_to_the_sheet() {
 }
 
 fn count_entries(dir: &Path) -> usize {
-    fs::read_dir(dir).map(Iterator::count).unwrap_or(0)
+    fs::read_dir(dir).map_or(0, Iterator::count)
 }
 
 #[test]

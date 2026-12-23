@@ -616,6 +616,7 @@ pub fn display_text(url: &Url) -> String {
 
 /// Local cache for files opened from remote locations. `None` without an absolute cache base, so
 /// downloads are never written into the working directory.
+#[must_use]
 pub fn cache_root() -> Option<PathBuf> {
     cache_root_in(&XdgDirs::from_env())
 }

@@ -77,13 +77,15 @@ impl SurfaceController {
     }
 
     pub(super) fn release_popup_live(&mut self, id: SurfaceId) {
-        if let Some(mut popup) = self.popup_live.remove(&id) {
-            if !x_io_broken() && !x_error_seen() && display_fd_alive(self.display) {
-                // SAFETY: the display is live. Restore the controller's root selection
-                // after releasing a scene, which clears that selection.
-                unsafe { popup.scene.release(self.display) };
-                self.watch_root_changes();
-            }
+        if let Some(mut popup) = self.popup_live.remove(&id)
+            && !x_io_broken()
+            && !x_error_seen()
+            && display_fd_alive(self.display)
+        {
+            // SAFETY: the display is live. Restore the controller's root selection
+            // after releasing a scene, which clears that selection.
+            unsafe { popup.scene.release(self.display) };
+            self.watch_root_changes();
         }
     }
 

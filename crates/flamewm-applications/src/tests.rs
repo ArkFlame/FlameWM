@@ -315,7 +315,7 @@ fn spawn_plan_carries_path_and_kde_environment_for_dolphin_only() {
     .unwrap();
     let plan = plain.spawn_plan(&options).unwrap();
     assert_eq!(plan.working_dir, None);
-    assert!(plan.env.is_empty());
+    assert_eq!(plan.env.len(), 0);
 }
 
 fn app_with_icon(icon: &str) -> DesktopApplication {

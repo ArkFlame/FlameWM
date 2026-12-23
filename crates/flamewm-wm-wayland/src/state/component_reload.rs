@@ -1,4 +1,4 @@
-//! Own only the shell and desktop started with XWayland. The compositor and
+//! Own only the shell and desktop started with `XWayland`. The compositor and
 //! other autostart applications never participate in a component reload.
 
 use std::io::Read;
@@ -235,7 +235,10 @@ fn run(
                 }
             }
             match poll(&mut fds, None) {
-                Ok(_) => fds.iter().map(|fd| fd.revents()).collect::<Vec<_>>(),
+                Ok(_) => fds
+                    .iter()
+                    .map(rustix::event::PollFd::revents)
+                    .collect::<Vec<_>>(),
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => {
                     eprintln!("flamewm-wayland: component watch failed: {error}");

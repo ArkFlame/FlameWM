@@ -647,7 +647,7 @@ mod tests {
         let mut killed = false;
         let started = Instant::now();
         let error = wait_bounded("stuck", &receiver, Duration::from_millis(50), || {
-            killed = true
+            killed = true;
         })
         .expect_err("a silent waiter must time out");
         assert!(error.contains("timed out"), "{error}");

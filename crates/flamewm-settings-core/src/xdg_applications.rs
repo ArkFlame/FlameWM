@@ -624,7 +624,7 @@ impl ApplicationSettings {
             // Directory enumeration order is filesystem-dependent. Keep
             // precedence between roots, and order entries within each root.
             let mut files = files.collect::<io::Result<Vec<_>>>()?;
-            files.sort_by_key(|file| file.file_name());
+            files.sort_by_key(std::fs::DirEntry::file_name);
             for file in files {
                 let Some(id) = file.file_name().to_str().map(str::to_owned) else {
                     continue;

@@ -1169,7 +1169,7 @@ mod tests {
         let deadline = sessions
             .next_deadline()
             .expect("pending prompt has a deadline");
-        let just_before = deadline - Duration::from_nanos(1);
+        let just_before = deadline.checked_sub(Duration::from_nanos(1)).unwrap();
         assert_eq!(sessions.expire(&mut prompt, just_before, PROMPT_TIMEOUT), 0);
         assert_eq!(sessions.expire(&mut prompt, deadline, PROMPT_TIMEOUT), 1);
         assert_eq!(sessions.take_outbox()[0].msg_type(), MessageType::Error);

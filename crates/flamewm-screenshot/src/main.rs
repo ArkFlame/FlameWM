@@ -323,7 +323,7 @@ fn default_output(
     Ok(dir.join(name))
 }
 
-/// The XFixes pointer is positioned in X root coordinates, so it only lines up with pixels read
+/// The `XFixes` pointer is positioned in X root coordinates, so it only lines up with pixels read
 /// from the X11 root. Screencopy frames are output-local, so the pointer is skipped for them.
 fn draws_pointer(requested: bool, from_screencopy: bool) -> bool {
     requested && !from_screencopy

@@ -32,7 +32,7 @@ fn every_ui_stylesheet_resolves_length_variables() {
     let ui = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui"));
     let mut sheets = Vec::new();
     css_files(ui, &mut sheets);
-    assert!(!sheets.is_empty());
+    assert_ne!(sheets.len(), 0);
     // Shared tokens live in base.css, which pages load alongside their own sheet.
     let base = ui.join("base/base.css");
     for sheet in &sheets {

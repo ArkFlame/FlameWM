@@ -335,7 +335,7 @@ fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
     for (index, ch) in input.char_indices() {
         match quote {
             Some(active) if ch == active => quote = None,
-            Some(_) => continue,
+            Some(_) => {}
             None if ch == '\'' || ch == '"' => quote = Some(ch),
             None if ch == '(' => paren_depth += 1,
             None if ch == ')' => {

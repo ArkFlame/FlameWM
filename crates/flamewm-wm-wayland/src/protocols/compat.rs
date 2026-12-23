@@ -152,7 +152,7 @@ impl CompatState {
     }
 }
 
-/// How a client arrived. Our own clients carry `ClientState`; XWayland, which the compositor spawns
+/// How a client arrived. Our own clients carry `ClientState`; `XWayland`, which the compositor spawns
 /// itself, carries `XWaylandClientData` and is unsandboxed. Any other client without either is
 /// treated as sandboxed: the fail-closed default for a filter that gates privileged globals.
 pub(crate) fn client_kind(client: &Client) -> ClientKind {

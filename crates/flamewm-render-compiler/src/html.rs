@@ -49,8 +49,7 @@ pub fn parse_html(input: &str) -> Result<ParsedHtml, String> {
         if bytes[cursor] != b'<' {
             let next = input[cursor..]
                 .find('<')
-                .map(|offset| cursor + offset)
-                .unwrap_or(bytes.len());
+                .map_or(bytes.len(), |offset| cursor + offset);
             let raw = &input[cursor..next];
             // Decode first, then collapse: `&#10;` and `&#32;` act as the whitespace they name, as in
             // a browser. `&nbsp;` decodes to U+00A0, which is not ASCII whitespace, so it survives.
@@ -200,7 +199,7 @@ fn collect_stylesheet_links(nodes: &[HtmlNode]) -> Vec<String> {
         .iter()
         .filter(|node| node.kind == HtmlNodeKind::Element && node.tag == "link")
         .filter(|node| {
-            let rel = node.attrs.get("rel").map(String::as_str).unwrap_or("");
+            let rel = node.attrs.get("rel").map_or("", String::as_str);
             rel.split_ascii_whitespace()
                 .any(|part| part.eq_ignore_ascii_case("stylesheet"))
         })
@@ -226,14 +225,14 @@ fn find_tag_end(input: &str, start: usize) -> Result<usize, String> {
 fn parse_tag(input: &str) -> Result<(String, BTreeMap<String, String>), String> {
     let mut chars = input.char_indices().peekable();
     skip_ws(&mut chars);
-    let name_start = chars.peek().map(|(i, _)| *i).unwrap_or(input.len());
+    let name_start = chars.peek().map_or(input.len(), |(i, _)| *i);
     while let Some((_, ch)) = chars.peek() {
         if ch.is_ascii_whitespace() {
             break;
         }
         chars.next();
     }
-    let name_end = chars.peek().map(|(i, _)| *i).unwrap_or(input.len());
+    let name_end = chars.peek().map_or(input.len(), |(i, _)| *i);
     let tag = input[name_start..name_end].trim().to_ascii_lowercase();
     if tag.is_empty()
         || !tag
@@ -255,7 +254,7 @@ fn parse_tag(input: &str) -> Result<(String, BTreeMap<String, String>), String> 
             }
             chars.next();
         }
-        let name_end = chars.peek().map(|(i, _)| *i).unwrap_or(input.len());
+        let name_end = chars.peek().map_or(input.len(), |(i, _)| *i);
         let name = input[name_start..name_end].trim().to_ascii_lowercase();
         if name.is_empty() {
             break;
@@ -267,7 +266,7 @@ fn parse_tag(input: &str) -> Result<(String, BTreeMap<String, String>), String> 
             skip_ws(&mut chars);
             if let Some((_, quote @ ('\'' | '"'))) = chars.peek().copied() {
                 chars.next();
-                let start = chars.peek().map(|(i, _)| *i).unwrap_or(input.len());
+                let start = chars.peek().map_or(input.len(), |(i, _)| *i);
                 let mut end = input.len();
                 for (index, ch) in chars.by_ref() {
                     if ch == quote {
@@ -277,14 +276,14 @@ fn parse_tag(input: &str) -> Result<(String, BTreeMap<String, String>), String> 
                 }
                 value = decode_entities(&input[start..end]).into_owned();
             } else {
-                let start = chars.peek().map(|(i, _)| *i).unwrap_or(input.len());
+                let start = chars.peek().map_or(input.len(), |(i, _)| *i);
                 while let Some((_, ch)) = chars.peek() {
                     if ch.is_ascii_whitespace() {
                         break;
                     }
                     chars.next();
                 }
-                let end = chars.peek().map(|(i, _)| *i).unwrap_or(input.len());
+                let end = chars.peek().map_or(input.len(), |(i, _)| *i);
                 value = decode_entities(&input[start..end]).into_owned();
             }
         }
@@ -488,7 +487,7 @@ mod tests {
         let parsed = parse_html("<p>a&#10;b&#9;&#32;c</p>").unwrap();
         assert_eq!(text_nodes(&parsed), ["a b c"]);
         let parsed = parse_html("<p>&#10;&#32;</p>").unwrap();
-        assert!(text_nodes(&parsed).is_empty());
+        assert_eq!(text_nodes(&parsed).len(), 0);
     }
 
     #[test]
@@ -499,7 +498,7 @@ mod tests {
 
     #[test]
     fn parses_nested_markup_and_stylesheet() {
-        let parsed = parse_html(r#"<!doctype html><html><head><style>.a { color: red; }</style></head><body><div id='x'>Hello <span>world</span></div></body></html>"#).unwrap();
+        let parsed = parse_html(r"<!doctype html><html><head><style>.a { color: red; }</style></head><body><div id='x'>Hello <span>world</span></div></body></html>").unwrap();
         assert_eq!(parsed.nodes[parsed.root].tag, "body");
         assert!(parsed.embedded_css.contains("color: red"));
         let div = parsed

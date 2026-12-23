@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_session_core::BrowserPasswordStore as Store;
 
 pub(super) fn explicit_password_store(
     args: &[String],
@@ -113,7 +114,6 @@ pub(super) fn browser_secret_version(
     if !brave && !helium {
         return Ok(None);
     }
-    use flamewm_session_core::BrowserPasswordStore as Store;
     match explicit_password_store(args) {
         Store::KWallet5 => return Ok(Some("5")),
         Store::KWallet6 => return Ok(Some("6")),
@@ -192,7 +192,6 @@ pub(super) fn browser_launch_command(
         && !is_brave_program(program);
     let explicit_desktop =
         flamewm_session_core::explicit_desktop_identity(args.iter().map(String::as_str));
-    use flamewm_session_core::BrowserPasswordStore as Store;
     let explicit = explicit_password_store(args);
     // Other browsers retain their own backend selection unless they request a wallet.
     if (other_chromium || explicit_desktop) && explicit == Store::Unspecified {

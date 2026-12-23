@@ -169,7 +169,7 @@ pub(super) fn launch_argv_for_app(
 }
 
 /// Variables for a launched application that needs the KDE platform theme. Dolphin gets the theme
-/// KIO uses when it is opened through KIO, scoped to Dolphin so FlameWM does not start KDE session
+/// KIO uses when it is opened through KIO, scoped to Dolphin so `FlameWM` does not start KDE session
 /// services. Every other application gets none.
 pub(super) fn kde_theme_env(
     program: &str,

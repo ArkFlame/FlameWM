@@ -113,7 +113,7 @@ fn early_mode_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
         None => return Some(EXIT_USAGE),
     };
     match text.as_slice() {
-        [] | ["--check"] | ["--prepare-wayland-compat"] | ["--finish-kwallet-login"] => None,
+        [] | ["--check" | "--prepare-wayland-compat" | "--finish-kwallet-login"] => None,
         ["--resource-recover", token] => match parse_session_token(token) {
             Some(t) => Some(run_resource_recover(t)),
             None => Some(EXIT_USAGE),

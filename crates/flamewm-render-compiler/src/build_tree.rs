@@ -15,25 +15,24 @@ fn check_dest_collision(target: &Path, want_dir: bool, source: &Path) {
     } else {
         found_dir || (!metadata.file_type().is_symlink() && !metadata.is_file())
     };
-    if collision {
-        panic!(
-            "stage_tree: destination collision: expected {} for staged asset {} \
-             (from {}), but {} already exists and is not a {}",
-            if want_dir {
-                "a directory"
-            } else {
-                "a regular file"
-            },
-            target.display(),
-            source.display(),
-            target.display(),
-            if want_dir {
-                "directory"
-            } else {
-                "regular file"
-            },
-        );
-    }
+    assert!(
+        !collision,
+        "stage_tree: destination collision: expected {} for staged asset {} \
+         (from {}), but {} already exists and is not a {}",
+        if want_dir {
+            "a directory"
+        } else {
+            "a regular file"
+        },
+        target.display(),
+        source.display(),
+        target.display(),
+        if want_dir {
+            "directory"
+        } else {
+            "regular file"
+        },
+    );
 }
 
 /// Canonicalize `path`, resolving a not-yet-created tail against the
@@ -107,14 +106,13 @@ fn canonical_any(path: &Path) -> PathBuf {
 fn check_no_overlap(source: &Path, dest: &Path) {
     let source = canonical_any(source);
     let dest = canonical_any(dest);
-    if source.starts_with(&dest) || dest.starts_with(&source) {
-        panic!(
-            "stage_tree: source and destination overlap: source {} and \
-             destination {} must not contain or equal each other",
-            source.display(),
-            dest.display(),
-        );
-    }
+    assert!(
+        !(source.starts_with(&dest) || dest.starts_with(&source)),
+        "stage_tree: source and destination overlap: source {} and \
+         destination {} must not contain or equal each other",
+        source.display(),
+        dest.display(),
+    );
 }
 
 pub fn stage_tree(source: &Path, dest: &Path) {
@@ -148,7 +146,7 @@ fn stage_entries(source: &Path, dest: &Path) {
             )
         }));
     }
-    entries.sort_by_key(|a| a.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
         // `file_type` does not follow symlinks, so a symlink to a
@@ -156,17 +154,15 @@ fn stage_entries(source: &Path, dest: &Path) {
         // A symlink to a regular file reaches the `is_file` branch
         // below (`Path::is_file` follows links) and `fs::copy`
         // stages the target's content, not the link itself.
-        let is_symlink = fs::symlink_metadata(&path)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_symlink && !path.exists() {
-            panic!(
-                "stage_tree: broken symlink staged asset {} (tree {}, into {})",
-                path.display(),
-                source.display(),
-                dest.display()
-            );
-        }
+        let is_symlink =
+            fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        assert!(
+            !is_symlink || path.exists(),
+            "stage_tree: broken symlink staged asset {} (tree {}, into {})",
+            path.display(),
+            source.display(),
+            dest.display()
+        );
         let file_type = entry.file_type().unwrap_or_else(|error| {
             panic!(
                 "stage_tree: read staged asset entry type {} (tree {}): {error}",

@@ -56,7 +56,7 @@ fn compile_svg_fixture(name: &str) -> CompileOutput {
 fn mean_rgb(pixels: &[u8]) -> (f32, f32, f32) {
     let mut sum = [0u64; 3];
     let mut count = 0u64;
-    for pixel in pixels.as_chunks::<4>().0.iter() {
+    for pixel in pixels.as_chunks::<4>().0 {
         if pixel[3] > 8 {
             sum[0] += u64::from(pixel[0]);
             sum[1] += u64::from(pixel[1]);

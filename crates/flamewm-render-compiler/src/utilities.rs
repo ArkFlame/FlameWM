@@ -623,9 +623,11 @@ mod tests {
                     compile_parsed(&source, &css, parsed, CompileOptions::default(), Some(base));
                 compile.push(start.elapsed().as_nanos());
                 if let Err(error) = result {
-                    if !error.starts_with("failed to read image") {
-                        panic!("{}: {error}", page.display());
-                    }
+                    assert!(
+                        error.starts_with("failed to read image"),
+                        "{}: {error}",
+                        page.display()
+                    );
                 }
                 let parsed = parse_html(&source).expect("parse page");
                 let start = Instant::now();
@@ -683,20 +685,20 @@ mod tests {
         (bytes.len(), fnv1a(&bytes))
     }
 
-    /// Migrating dock slot classes to utilities must not change the compiled dock document.
-    /// Golden recorded from the pre-migration dock (dock slot classes reverted after 2e41bbe4 regressed compile
-    /// time). Re-pinned from 284001 bytes once the shared shell styles (a0a0034b) changed the compiled output.
-    /// Re-pinned 284_243 -> 284_327 for the iNiR shared tokens and launcher styling (0.2.0).
-    /// Re-pinned 284_345 -> 284_403 on 2026-12-07 (shared surface glass CSS, Start flyout and search styles).
-    /// Update only for an intended dock change.
-    /// Re-pinned 284_218 -> 284_243 for intended shell changes since a0a0034b (64a2c909 urgency tokens,
-    /// d162695b media focus ring, b6e0b87b notification centre, 13a66467, 3966bd23, a8c1e394, d42da107).
-    /// Re-pinned 284_327 / 0x6577_9431_7844_305a -> 284_345 / 0x8700_f670_70f2_b502 on 2026-12-06: the default
-    /// accent is now red #D32F2F (ui/shell/flamewm.css gained the `--c-d32f2f` tone token, +18 bytes).
-    /// Re-pinned 284_505 / 0xc654_4433_80d3_cb4e -> 284_447 / 0x3a83_f394_9be2_f47f:
-    /// `ui/shell/flamewm.css` `.start-app:focus-visible` uses a supported border instead of
-    /// the unsupported `outline`/`outline-offset` pair (V29 UI compiler-subset repair). The
-    /// dock markup itself is unchanged.
+    // Migrating dock slot classes to utilities must not change the compiled dock document.
+    // Golden recorded from the pre-migration dock (dock slot classes reverted after 2e41bbe4 regressed compile
+    // time). Re-pinned from 284001 bytes once the shared shell styles (a0a0034b) changed the compiled output.
+    // Re-pinned 284_243 -> 284_327 for the iNiR shared tokens and launcher styling (0.2.0).
+    // Re-pinned 284_345 -> 284_403 on 2026-12-07 (shared surface glass CSS, Start flyout and search styles).
+    // Update only for an intended dock change.
+    // Re-pinned 284_218 -> 284_243 for intended shell changes since a0a0034b (64a2c909 urgency tokens,
+    // d162695b media focus ring, b6e0b87b notification centre, 13a66467, 3966bd23, a8c1e394, d42da107).
+    // Re-pinned 284_327 / 0x6577_9431_7844_305a -> 284_345 / 0x8700_f670_70f2_b502 on 2026-12-06: the default
+    // accent is now red #D32F2F (ui/shell/flamewm.css gained the `--c-d32f2f` tone token, +18 bytes).
+    // Re-pinned 284_505 / 0xc654_4433_80d3_cb4e -> 284_447 / 0x3a83_f394_9be2_f47f:
+    // `ui/shell/flamewm.css` `.start-app:focus-visible` uses a supported border instead of
+    // the unsupported `outline`/`outline-offset` pair (V29 UI compiler-subset repair). The
+    // dock markup itself is unchanged.
     #[test]
     // Re-pinned 284_447 -> 287_960 for the dock status strip (#34). Its symbolic icons are staged at
     // build time, so they are stripped; the app-slot images stay in the digest.
@@ -708,49 +710,49 @@ mod tests {
         );
     }
 
-    /// Settings hotkeys section: row and key classes moved to utilities; the compiled page must not change.
-    /// Re-pinned from 785_753 bytes: ARK AI branding (b8f6e15f) renamed the Assistant page labels (785_726 bytes),
-    /// then the Dock page and sidebar scroll wrapper (58f66676) added its markup and styles (827_242 bytes).
-    /// Re-pinned 860_016 -> 882_067 for the iNiR style preset and font picker rows (0.2.0).
-    /// Re-pinned 882_067 / 0x21d5_d5d5_4e49_3217 -> 889_079 / 0x6375_5010_3d22_7ed9 on 2026-12-06 for the
-    /// intended Surfaces rows `surfacePaddingPx` and `widgetOpacityPercent` in settings.html.
-    /// Re-pinned 889_079 -> 885_563: the surface padding row was removed until padding is painted (0.2.0).
-    /// Re-pinned 885_563 / 0x522b_1421_41ce_ea5d -> 889_084 / 0x159d_b574_68ca_77fc on 2026-12-06: the
-    /// `surfacePaddingPx` row is back after the corner-radius row, now painted by the render-core padding override.
-    /// Update only for an intended settings page change.
-    /// Re-pinned 0xdf93_9260_dd67_2338 -> 0xc575_3a91_ac46_57f8 for the --muted unification: settings.css
-    /// text colour #aeb9cc -> #aeb4bb, now from ui/base/base.css. Byte count unchanged.
-    /// Re-pinned 827_242 / 0xc575_3a91_ac46_57f8 -> 828_052 / 0x4784_cecd_88bd_f6ea for the intended
-    /// settings slider-track focus ring (`.slider-track:focus-visible` in ui/base/base.css).
-    /// Re-pinned 828_052 / 0x4784_cecd_88bd_f6ea -> 828_456 / 0xb788_7d9f_bc6a_259a (+404 bytes) for the
-    /// Re-pinned 828_456 -> 838_838 for the settings usage rows added by d98649e5 (settings.html).
-    /// Re-pinned 838_838 -> 845_055 for the settings primary and rotation rows added by 00c067b1 (settings.html).
-    /// intended sidebar nav-row focus ring (`.settings-nav .nav-row:focus-visible` in ui/base/base.css).
-    /// Re-pinned 845_055 -> 850_429 for the intended Displays canvas changes (1858d480, 62bdee42, 915b9343; fee4cc54
-    /// settings.css changes the hash at the same byte count).
-    /// Re-pinned 850_429 -> 853_259 for the intended All Programs default toggle row in settings.html.
-    /// Re-pinned 897_987 -> 901_490 for the idle display-off stepper row added to settings.html (schema key idleDisplayOffMinutes had no control).
-    /// Re-pinned 849_574 -> 860_016 for the settings AI usage page added by eba95409 (settings.html).
-    /// Re-pinned 853_259 -> 849_574 / 0xbbbe_c96d_4717_3e3b for removing nine redundant `setting-note`
-    /// descriptions that only restated their row titles (settings.html; see the commit message for the list).
-    /// Re-pinned 889_084 / 0x159d_b574_68ca_77fc -> 889_077 / 0x68e4_7573_9c21_e599 on 2026-12-06 for the sidebar
-    /// search: the nav-search button takes the shared `.pill-search` class (base/components.css is linked), and the
-    /// empty state text reads "No results" (-7 bytes). Intended settings.html change.
-    /// Re-pinned 0x68e4_7573_9c21_e599 -> 0x9fee_7365_6b8e_e179 on 2026-12-06 at the same 889_077 bytes: the
-    /// default accent is now red #D32F2F (ui/settings.css `--accent`, `--on-accent` #ffffff, `.swatch-red`).
-    /// Re-pinned (901_490, 0xa1b9_1719_a801_c621) -> (905_530, 0x3441_4cba_5527_2490) on 2026-12-10: the Displays page gains the fullscreen scaling (stretch / fit / integer) segmented row.
-    /// Re-pinned 910_159 / 0xc110_808c_5ed0_97c5 -> 997_691 / 0xda68_2ae3_f9a7_cf3d for the
-    /// V28 settings-page work integrated after the 2026-12-10 pin, then
-    /// 997_691 -> 1_001_415 / 0x7a56_67b9_8d6a_8226: the 19 nav count spans gained their
-    /// zero-width text child so `document.text` writes target an existing node, and
-    /// 1_001_415 / 0x7a56_67b9_8d6a_8226 -> 1_039_883 / 0x434f_2209_e6bc_1431: the interactive
-    /// Default Apps note rows gained a layout-neutral `:focus-visible` fill (UI contract
-    /// guard). No class migration is part of this change.
-    /// Re-pinned 1_039_883 / 0x434f_2209_e6bc_1431 -> 1_049_398 / 0x327d_0f9f_ad30_05ae for the V30
-    /// taskbar-indicator work: the Taskbar items body gained the Show media / Show Bluetooth /
-    /// Show notifications / Show AI usage toggle pairs that write the same stable `taskbarShow*`
-    /// keys the status-indicator menu disables (ui/settings.html).
-    /// Re-pinned 1_049_398 -> 1_031_497 for #83-#86: the Settings rows that had no runtime effect were removed.
+    // Settings hotkeys section: row and key classes moved to utilities; the compiled page must not change.
+    // Re-pinned from 785_753 bytes: ARK AI branding (b8f6e15f) renamed the Assistant page labels (785_726 bytes),
+    // then the Dock page and sidebar scroll wrapper (58f66676) added its markup and styles (827_242 bytes).
+    // Re-pinned 860_016 -> 882_067 for the iNiR style preset and font picker rows (0.2.0).
+    // Re-pinned 882_067 / 0x21d5_d5d5_4e49_3217 -> 889_079 / 0x6375_5010_3d22_7ed9 on 2026-12-06 for the
+    // intended Surfaces rows `surfacePaddingPx` and `widgetOpacityPercent` in settings.html.
+    // Re-pinned 889_079 -> 885_563: the surface padding row was removed until padding is painted (0.2.0).
+    // Re-pinned 885_563 / 0x522b_1421_41ce_ea5d -> 889_084 / 0x159d_b574_68ca_77fc on 2026-12-06: the
+    // `surfacePaddingPx` row is back after the corner-radius row, now painted by the render-core padding override.
+    // Update only for an intended settings page change.
+    // Re-pinned 0xdf93_9260_dd67_2338 -> 0xc575_3a91_ac46_57f8 for the --muted unification: settings.css
+    // text colour #aeb9cc -> #aeb4bb, now from ui/base/base.css. Byte count unchanged.
+    // Re-pinned 827_242 / 0xc575_3a91_ac46_57f8 -> 828_052 / 0x4784_cecd_88bd_f6ea for the intended
+    // settings slider-track focus ring (`.slider-track:focus-visible` in ui/base/base.css).
+    // Re-pinned 828_052 / 0x4784_cecd_88bd_f6ea -> 828_456 / 0xb788_7d9f_bc6a_259a (+404 bytes) for the
+    // Re-pinned 828_456 -> 838_838 for the settings usage rows added by d98649e5 (settings.html).
+    // Re-pinned 838_838 -> 845_055 for the settings primary and rotation rows added by 00c067b1 (settings.html).
+    // intended sidebar nav-row focus ring (`.settings-nav .nav-row:focus-visible` in ui/base/base.css).
+    // Re-pinned 845_055 -> 850_429 for the intended Displays canvas changes (1858d480, 62bdee42, 915b9343; fee4cc54
+    // settings.css changes the hash at the same byte count).
+    // Re-pinned 850_429 -> 853_259 for the intended All Programs default toggle row in settings.html.
+    // Re-pinned 897_987 -> 901_490 for the idle display-off stepper row added to settings.html (schema key idleDisplayOffMinutes had no control).
+    // Re-pinned 849_574 -> 860_016 for the settings AI usage page added by eba95409 (settings.html).
+    // Re-pinned 853_259 -> 849_574 / 0xbbbe_c96d_4717_3e3b for removing nine redundant `setting-note`
+    // descriptions that only restated their row titles (settings.html; see the commit message for the list).
+    // Re-pinned 889_084 / 0x159d_b574_68ca_77fc -> 889_077 / 0x68e4_7573_9c21_e599 on 2026-12-06 for the sidebar
+    // search: the nav-search button takes the shared `.pill-search` class (base/components.css is linked), and the
+    // empty state text reads "No results" (-7 bytes). Intended settings.html change.
+    // Re-pinned 0x68e4_7573_9c21_e599 -> 0x9fee_7365_6b8e_e179 on 2026-12-06 at the same 889_077 bytes: the
+    // default accent is now red #D32F2F (ui/settings.css `--accent`, `--on-accent` #ffffff, `.swatch-red`).
+    // Re-pinned (901_490, 0xa1b9_1719_a801_c621) -> (905_530, 0x3441_4cba_5527_2490) on 2026-12-10: the Displays page gains the fullscreen scaling (stretch / fit / integer) segmented row.
+    // Re-pinned 910_159 / 0xc110_808c_5ed0_97c5 -> 997_691 / 0xda68_2ae3_f9a7_cf3d for the
+    // V28 settings-page work integrated after the 2026-12-10 pin, then
+    // 997_691 -> 1_001_415 / 0x7a56_67b9_8d6a_8226: the 19 nav count spans gained their
+    // zero-width text child so `document.text` writes target an existing node, and
+    // 1_001_415 / 0x7a56_67b9_8d6a_8226 -> 1_039_883 / 0x434f_2209_e6bc_1431: the interactive
+    // Default Apps note rows gained a layout-neutral `:focus-visible` fill (UI contract
+    // guard). No class migration is part of this change.
+    // Re-pinned 1_039_883 / 0x434f_2209_e6bc_1431 -> 1_049_398 / 0x327d_0f9f_ad30_05ae for the V30
+    // taskbar-indicator work: the Taskbar items body gained the Show media / Show Bluetooth /
+    // Show notifications / Show AI usage toggle pairs that write the same stable `taskbarShow*`
+    // keys the status-indicator menu disables (ui/settings.html).
+    // Re-pinned 1_049_398 -> 1_031_497 for #83-#86: the Settings rows that had no runtime effect were removed.
     /// Re-pinned for the notification relevance toggle and current Settings page after rebasing #382.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {

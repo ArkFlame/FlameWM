@@ -23,7 +23,7 @@ fn run() -> Result<(), String> {
             "-o" | "--output" => {
                 output = Some(PathBuf::from(
                     args.next().ok_or("--output requires a path")?,
-                ))
+                ));
             }
             "--css" => css.push(PathBuf::from(args.next().ok_or("--css requires a path")?)),
             "--allow-unsupported" => strict = false,

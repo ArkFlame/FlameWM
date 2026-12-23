@@ -511,7 +511,7 @@ mod panel_tray_tests {
                 "{panel}: pill top {} not flush with glyph bottom {glyph_bottom} ({span:?} vs {glyph:?})",
                 span.1
             );
-            let group_centre = (glyph.1 + pill_bottom) / 2.0;
+            let group_centre = f32::midpoint(glyph.1, pill_bottom);
             assert!(
                 (group_centre - entry_centre).abs() <= 0.01,
                 "{panel}: group centre {group_centre} != entry centre {entry_centre} ({glyph:?} and {span:?} in {button:?})"

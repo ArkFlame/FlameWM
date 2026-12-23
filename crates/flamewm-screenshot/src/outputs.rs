@@ -193,7 +193,7 @@ fn blit(rgba: &mut [u8], (canvas_w, canvas_h): (u32, u32), slot: Rect, src: &Ima
         if sw == w {
             line.copy_from_slice(&src.rgba[src_y * src_stride..(src_y + 1) * src_stride]);
         } else {
-            for (col, pixel) in line.chunks_exact_mut(4).enumerate() {
+            for (col, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let at = src_y * src_stride + (col * sw / w) * 4;
                 pixel.copy_from_slice(&src.rgba[at..at + 4]);
             }
