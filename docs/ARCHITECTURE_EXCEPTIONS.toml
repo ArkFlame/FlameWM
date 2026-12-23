@@ -176,6 +176,13 @@ canonical_target = "crates/flamewm-screenshot/src/ui.rs"
 remove_by = "0.3.0"
 
 [[exception]]
+path = "crates/flamewm-applications/src/browser_profile.rs"
+capability = "j11-g08-prefixed-env"
+reason = "Chromium defines CHROME_USER_DATA_DIR as a profile location override. The guard must honor it before examining nonsecret backend metadata."
+canonical_target = "crates/flamewm-applications/src/browser_profile.rs"
+remove_by = "0.3.0"
+
+[[exception]]
 path = "crates/flamewm-screenshot/src/wayland.rs"
 capability = "j11-g08-prefixed-env"
 reason = "Screencopy connect reads `WAYLAND_DISPLAY` and `WAYLAND_SOCKET`, the libwayland-defined variables that say whether a Wayland connection is configured at all. A configured session that fails to connect is an error and never falls back to reading the X11 root."
