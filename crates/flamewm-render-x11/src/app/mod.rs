@@ -470,6 +470,8 @@ pub(crate) struct X11App {
     pub(crate) pending_window_resize: Option<(u32, u32)>,
     /// Combined obscuration change, dispatched before returning from the event loop.
     pub(crate) pending_visibility: Option<bool>,
+    /// Whether the initial visibility state was reported, so a window mapped visible still emits once.
+    pub(crate) visibility_announced: bool,
     pub(crate) visibility_fully_obscured: bool,
     pub(crate) state_hidden: bool,
     pub(crate) net_wm_state: Atom,
@@ -1015,6 +1017,7 @@ impl X11App {
             published_window_material: None,
             pending_window_resize: None,
             pending_visibility: None,
+            visibility_announced: false,
             visibility_fully_obscured: false,
             state_hidden: false,
             net_wm_state: if config.role == X11WindowRole::Desktop {

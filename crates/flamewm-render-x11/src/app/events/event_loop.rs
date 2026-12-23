@@ -76,15 +76,22 @@ struct PrimaryRelease {
     lost: bool,
 }
 
+/// The obscured state to report, or `None` when nothing changed. The first report always emits so
+/// a window that maps visible (the default state) still delivers its initial visibility.
+fn visibility_to_emit(announced: bool, previous: bool, obscured: bool) -> Option<bool> {
+    (!announced || obscured != previous).then_some(obscured)
+}
+
 impl X11App {
     fn update_obscured(&mut self, fully_obscured: bool, hidden: bool) {
         let previous = self.visibility_fully_obscured || self.state_hidden;
         self.visibility_fully_obscured = fully_obscured;
         self.state_hidden = hidden;
         let obscured = fully_obscured || hidden;
-        if obscured != previous {
+        if let Some(obscured) = visibility_to_emit(self.visibility_announced, previous, obscured) {
+            self.visibility_announced = true;
             self.pending_visibility = Some(obscured);
-            if !obscured {
+            if !obscured && previous {
                 // Uncover from any source (VisibilityNotify, Expose, _NET_WM_STATE, map). Paints and
                 // visual deadlines skipped while suspended left work pending; one latched Full repaint
                 // runs refresh_window_backdrop, which recaptures when due or re-arms backdrop_deadline.
@@ -1424,5 +1431,29 @@ mod crossing_hover_tests {
         assert!(button_still_held(4, 0)); // wheel buttons never gate a release
         assert!(button_still_held(9, 0));
         assert!(button_still_held(0, 0));
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::visibility_to_emit;
+
+    #[test]
+    fn initial_visible_state_is_emitted_once() {
+        assert_eq!(visibility_to_emit(false, false, false), Some(false));
+        assert_eq!(visibility_to_emit(true, false, false), None);
+    }
+
+    #[test]
+    fn initial_hidden_state_is_emitted_once() {
+        assert_eq!(visibility_to_emit(false, false, true), Some(true));
+        assert_eq!(visibility_to_emit(true, true, true), None);
+    }
+
+    #[test]
+    fn changes_are_emitted_after_initial_state() {
+        assert_eq!(visibility_to_emit(true, false, true), Some(true));
+        assert_eq!(visibility_to_emit(true, true, false), Some(false));
+        assert_eq!(visibility_to_emit(true, true, true), None);
     }
 }
