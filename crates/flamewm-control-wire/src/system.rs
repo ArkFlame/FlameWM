@@ -59,7 +59,10 @@ pub(crate) fn access_point_wire_value(point: &NetworkAccessPointSnapshot) -> Wir
     );
     item.insert("secured".to_owned(), WireValue::Bool(point.secured));
     item.insert("known".to_owned(), WireValue::Bool(point.known));
-    item.insert("profilePath".to_owned(), WireValue::String(point.profile_path.clone()));
+    item.insert(
+        "profilePath".to_owned(),
+        WireValue::String(point.profile_path.clone()),
+    );
     WireValue::Dict(item)
 }
 
