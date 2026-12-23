@@ -493,7 +493,7 @@ impl NotificationHost {
             return;
         }
         let scale = flamewm_shell::runtime::panel_ui_scale(placement.scale_percent);
-        let update = |runtime: &mut SurfaceRuntime, surface, rect: flamewm_api::Rect| {
+        let update = |runtime: &mut SurfaceRuntime, surface, rect: flamewm_api::Rect, visible| {
             runtime.apply_output_scale(surface, scale)?;
             runtime.move_resize(
                 surface,
@@ -502,14 +502,25 @@ impl NotificationHost {
                 rect.width as u32,
                 rect.height as u32,
             )?;
-            runtime.mark_full(surface)
+            runtime.mark_full(surface)?;
+            // A settings/display update may arrive without a native input event.
+            // Paint visible surfaces now instead of waiting for a later X event.
+            if visible {
+                runtime.redraw(surface)?;
+            }
+            Ok::<(), flamewm_ui_x11::UiBackendError>(())
         };
-        if let Err(error) = update(runtime, self.surface, placement.toast) {
+        if let Err(error) = update(
+            runtime,
+            self.surface,
+            placement.toast,
+            self.visible.is_some(),
+        ) {
             eprintln!("flamewm-shell: notification toast placement failed (nonfatal): {error:?}");
             return;
         }
         if let Some(center) = self.center {
-            if let Err(error) = update(runtime, center, placement.center) {
+            if let Err(error) = update(runtime, center, placement.center, self.center_open) {
                 eprintln!(
                     "flamewm-shell: notification center placement failed (nonfatal): {error:?}"
                 );
