@@ -139,7 +139,7 @@ pub fn reduce_owned(
                     return (next, release_tail(contents, effects));
                 }
                 let activated = m.anchor.is_activated().then_some(m.start_placement);
-                let (state, mut effects) = match activated {
+                let (mut state, mut effects) = match activated {
                     Some(start) => {
                         let contents = state.contents_while_dragging;
                         let (state, mut effects) = undo_move_activation(state, start);
@@ -152,7 +152,6 @@ pub fn reduce_owned(
                 };
                 // A modifier click on a fullscreen client is never a titlebar click.
                 if state.placement.mode == PlacementMode::Fullscreen {
-                    let mut state = state;
                     state.session = InteractionSession::Idle;
                     state.last_title_click = None;
                     effects.push(FrameEffect::Ungrab);
@@ -384,7 +383,7 @@ fn undo_move_activation(
         // Leaving a tiled or fullscreen placement reconfigured the frame at activation.
         state.placement = before;
         let extents = if before.mode == PlacementMode::Fullscreen {
-            super::super::geometry::FrameExtents::new(0, 0)
+            FrameExtents::new(0, 0)
         } else {
             state.extents
         };

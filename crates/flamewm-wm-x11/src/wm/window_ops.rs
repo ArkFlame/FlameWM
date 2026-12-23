@@ -749,39 +749,51 @@ impl<C: Connection> Wm<'_, C> {
         // ToggleFullscreen is a pure toggle; the early return above guarantees a single reduce.
         self.reduce_and_execute(client, FrameEvent::ToggleFullscreen)?;
         self.sync_input_child_mapping(client)?;
-        if !enable {
-            self.note_client_gone_for_desktop_mode();
-        }
-        if let Some(frame) = self.clients.get(&client).map(|state| state.frame) {
-            if enable {
-                // Fullscreen covers docks: raise the frame to the top of the stack. Game mode: the
-                // reveal strips are not lifted above it, so no dock strip sits over the game and
-                // the edge reveal waits for the exit path to restore the stack.
-                self.conn.configure_window(
-                    frame,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                )?;
-                if self.switcher.is_open() {
-                    // The frame just went to the top: lift an open switcher card above it.
-                    workspace_counters().query_tree.increment();
-                    let tree = self.conn.query_tree(self.screen().root)?.reply()?;
-                    self.raise_switcher_cards(&tree)?;
-                }
-            } else {
-                // A client may leave fullscreen in the background. Only treat its
-                // window as raised when it is actually active. Anchor docks to
-                // the active frame so a background exit cannot lower them.
-                let anchor = self
-                    .active
-                    .and_then(|active| self.clients.get(&active))
-                    .map_or(frame, |state| state.frame);
-                self.raise_docks_for_placement(client, anchor, self.active)?;
-            }
-        }
+        self.restack_for_fullscreen(client, enable)?;
         self.mark_windows();
         self.publish_window_state(client)?;
         // The frame has its final fullscreen geometry now: decide its redirection (no-op when off).
         self.reconcile_frame_redirects();
+        Ok(())
+    }
+
+    /// Stacking and desktop-mode hooks for a fullscreen transition. Shared by the keybind path
+    /// and a Meta-drag that crosses fullscreen, so both leave the same stack behind.
+    pub(super) fn restack_for_fullscreen(
+        &mut self,
+        client: Window,
+        enable: bool,
+    ) -> Result<(), ReplyError> {
+        if !enable {
+            self.note_client_gone_for_desktop_mode();
+        }
+        let Some(frame) = self.clients.get(&client).map(|state| state.frame) else {
+            return Ok(());
+        };
+        if enable {
+            // Fullscreen covers docks: raise the frame to the top of the stack. Game mode: the
+            // reveal strips are not lifted above it, so no dock strip sits over the game and
+            // the edge reveal waits for the exit path to restore the stack.
+            self.conn.configure_window(
+                frame,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?;
+            if self.switcher.is_open() {
+                // The frame just went to the top: lift an open switcher card above it.
+                workspace_counters().query_tree.increment();
+                let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+                self.raise_switcher_cards(&tree)?;
+            }
+        } else {
+            // A client may leave fullscreen in the background. Only treat its
+            // window as raised when it is actually active. Anchor docks to
+            // the active frame so a background exit cannot lower them.
+            let anchor = self
+                .active
+                .and_then(|active| self.clients.get(&active))
+                .map_or(frame, |state| state.frame);
+            self.raise_docks_for_placement(client, anchor, self.active)?;
+        }
         Ok(())
     }
 

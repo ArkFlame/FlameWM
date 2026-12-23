@@ -736,23 +736,9 @@ impl<C: Connection> Wm<'_, C> {
             self.sync_input_child_mapping(client)?;
             self.mark_windows();
             self.publish_window_state(client)?;
-            if placement == PlacementMode::Fullscreen {
-                self.note_client_gone_for_desktop_mode();
-                if let Some(frame) = self.clients.get(&client).map(|state| state.frame) {
-                    self.raise_docks_above_normal(client, frame)?;
-                }
-            } else if let Some(frame) = self.clients.get(&client).map(|state| state.frame) {
-                // Cancellation restores fullscreen, including its stack layer.
-                self.conn.configure_window(
-                    frame,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                )?;
-                if self.switcher.is_open() {
-                    workspace_counters().query_tree.increment();
-                    let tree = self.conn.query_tree(self.screen().root)?.reply()?;
-                    self.raise_switcher_cards(&tree)?;
-                }
-            }
+            // `placement` is the pre-event mode: leaving fullscreen restores the docks, while a
+            // cancel back into fullscreen re-raises the frame (the same stack as `set_fullscreen`).
+            self.restack_for_fullscreen(client, placement != PlacementMode::Fullscreen)?;
             self.reconcile_frame_redirects();
         }
         result
