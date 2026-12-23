@@ -1,4 +1,4 @@
-## 0.2.61 — issues #447–#462
+## 0.2.61 — issues #447–#468
 
 - Dock: window state pills, hover previews, one icon per app (#451–#453).
 - Alt+Tab keeps cycling and shows on every monitor (#449, #450).
@@ -7,6 +7,9 @@
 - Sharper icons (#455).
 - Rounded-square taskbar hover and lighter virtual desktop cells on hover (#456, #462).
 - Brave uses the Plasma wallet and is never blocked from launching (#458, #460).
+- X11 screenshot shortcuts open region selection again (#463).
+- Wi-Fi password dialog follows the shell style (#464).
+- Clearer audio device selector and names (#465).
 
 ## 0.2.60 — issues #425–#443
 
