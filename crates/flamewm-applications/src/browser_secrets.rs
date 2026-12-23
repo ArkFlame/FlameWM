@@ -329,7 +329,9 @@ pub(super) fn browser_launch_command(
         // An unrelated wrapper has no profile path to inspect; leave it alone.
         return Ok(Command::new(program));
     }
-    let detected_program = if program_spec.is_some() {
+    let detected_program = if spec.policy == BrowserPolicy::Brave && !is_brave_program(program) {
+        spec.programs[0]
+    } else if program_spec.is_some() {
         program
     } else {
         spec.programs[0]
@@ -353,6 +355,27 @@ pub(super) fn browser_launch_command(
             || (spec.policy == BrowserPolicy::Helium && explicit == Store::Unspecified))
     {
         return Ok(Command::new(program));
+    }
+    if spec.policy == BrowserPolicy::Brave {
+        // Launch Brave directly. A stale or missing compatibility helper must
+        // not prevent a launch initiated by FlameWM itself.
+        let mut command = Command::new(program);
+        match version {
+            Some("brave-native") => configure_brave_wallet(
+                &mut command,
+                flamewm_session_core::installed_kwallet_generations(),
+            ),
+            Some(generation @ ("5" | "6")) if explicit == Store::Unspecified => {
+                command.arg(format!("--password-store=kwallet{generation}"));
+            }
+            Some(store @ ("basic" | "none" | "gnome-libsecret"))
+                if explicit == Store::Unspecified =>
+            {
+                command.arg(format!("--password-store={store}"));
+            }
+            _ => {}
+        }
+        return Ok(command);
     }
     let mut command = Command::new("flamewm-browser-guard");
     command.arg(version.unwrap_or("unknown"));
@@ -431,15 +454,27 @@ mod tests {
     }
 
     #[test]
-    fn brave_binary_under_chromium_desktop_id_keeps_brave_guard() {
+    fn brave_binary_under_chromium_desktop_id_uses_native_launch() {
         let id = DesktopAppId::new("chromium.desktop");
         let argv = vec!["brave-browser".to_owned()];
         let command = browser_launch_command("brave-browser", &argv, Some(&id)).unwrap();
-        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        assert_eq!(command.get_program(), "brave-browser");
     }
 
     #[test]
-    fn launch_routing_guards_ambiguous_and_ignores_trailing_environment_words() {
+    fn brave_desktop_wrapper_launches_without_an_installed_guard() {
+        let id = DesktopAppId::new("com.brave.Browser.desktop");
+        let argv = vec![
+            "/home/user/.local/bin/brave-cdp".to_owned(),
+            "https://example.org".to_owned(),
+        ];
+        let command = browser_launch_command(&argv[0], &argv, Some(&id)).unwrap();
+        assert_eq!(command.get_program(), argv[0].as_str());
+        assert_eq!(command.get_args().count(), 0);
+    }
+
+    #[test]
+    fn brave_launch_preserves_ambiguous_switches_and_ignores_trailing_environment_words() {
         let brave = |extra: &[&str]| -> Vec<String> {
             std::iter::once("brave-browser")
                 .chain(extra.iter().copied())
@@ -450,13 +485,13 @@ mod tests {
         let command =
             browser_launch_command("brave-browser", &brave(&["--password-store=kwallet"]), None)
                 .unwrap();
-        assert_eq!(command.get_program(), "flamewm-browser-guard");
-        assert!(command.get_args().any(|arg| arg == "unknown"));
+        assert_eq!(command.get_program(), "brave-browser");
+        assert_eq!(command.get_args().count(), 0);
         // A URI or argument that looks like a desktop identity is not environment.
         let command =
             browser_launch_command("brave-browser", &brave(&["XDG_CURRENT_DESKTOP=KDE"]), None)
                 .unwrap();
-        assert_eq!(command.get_program(), "flamewm-browser-guard");
+        assert_eq!(command.get_program(), "brave-browser");
         // An explicit non-KWallet choice keeps its direct launch.
         let command =
             browser_launch_command("brave-browser", &brave(&["--password-store=none"]), None)

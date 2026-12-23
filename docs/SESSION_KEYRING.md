@@ -16,8 +16,11 @@ portal backends and Qt/GTK platform themes in a session that is not Plasma or
 GNOME. The Brave launcher scopes the Plasma wallet environment to the browser
 process when KWallet is installed.
 
-Recognized Brave, Chrome, Chromium, Microsoft Edge, Vivaldi and Opera desktop
-launchers use `flamewm-browser-guard` in a separate process. The shared
+FlameWM launches Brave directly with the scoped wallet environment, so a
+missing or stale `flamewm-browser-guard` cannot block that path. Session
+compatibility entries for external launchers use the guard in a separate
+process. Recognized Chrome, Chromium, Microsoft Edge, Vivaldi and Opera
+launchers also use the guard. The shared
 per-browser table maps each executable and desktop ID to its own default
 user-data directory, while `--user-data-dir` overrides it. Brave receives the
 Plasma wallet environment when KWallet is installed. Chromium 157 selects
