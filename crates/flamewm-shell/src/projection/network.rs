@@ -2,18 +2,6 @@ use std::borrow::Cow;
 
 use super::*;
 
-pub fn project_network_secret(
-    document: &mut impl UiDocumentAccess,
-    secret: &str,
-) -> Result<(), String> {
-    // The caller already passes the masked run of `*`; borrow it instead of allocating a second
-    // copy. Any other input is still masked to one `*` per character, so the secret never leaks.
-    if secret.bytes().all(|byte| byte == b'*') {
-        return document.text_ref("network-secret-value", secret);
-    }
-    document.text("network-secret-value", "*".repeat(secret.chars().count()))
-}
-
 /// The truthful connection sentence for the popup subtitle. The template carries no fixed prefix,
 /// so every state reads as a full phrase ("Connected to X", "Not connected", ...). Static phrases
 /// are borrowed so an unchanged subtitle costs no allocation.
@@ -930,7 +918,7 @@ mod bluetooth_row_tests {
 #[cfg(test)]
 mod network_template_tests {
     use super::*;
-    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, NETWORK_VIEWPORT_HEIGHT};
+    use crate::taskbar::status::network::{network_viewport_height, NETWORK_ROW_PITCH};
     use flamewm_api::system::ServiceAvailability;
 
     const NETWORK_ARTIFACT: &[u8] =
@@ -1592,7 +1580,7 @@ mod network_template_tests {
         let (first, last) = flamewm_shell_core::status::visible_window(
             20,
             NETWORK_ROW_PITCH,
-            NETWORK_VIEWPORT_HEIGHT,
+            network_viewport_height(&snapshot.system.network),
             0,
         );
         let shown = last - first;

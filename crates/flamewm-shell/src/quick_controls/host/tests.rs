@@ -578,8 +578,6 @@ fn network_open_projects_unavailable_backend_without_refusal() {
         None,
     )
     .expect("unavailable network projects");
-    crate::projection::project_network_secret(&mut document, "").expect("secret prompt projects");
-    document
-        .text("network-secret-error", String::new())
-        .expect("empty secret error projects");
+    crate::projection::project_network_status(&mut document, None)
+        .expect("empty network status projects");
 }
