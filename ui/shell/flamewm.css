@@ -214,7 +214,7 @@ input { cursor:text; }
 .workspace-pager { width:51px; height:100%; display:flex; flex-direction:row; align-items:center; justify-content:center; gap:1px; padding:var(--sp-2) 3px; overflow:hidden; }
 .workspace-column { position:absolute; top:0px; width:22px; height:33px; display:flex; flex-direction:column; gap:1px; }
 .workspace-button { width:22px; height:16px; display:flex; align-items:center; justify-content:center; border:0px solid transparent; border-radius:5px; background:var(--c-00000080); font-size:9px; }
-.workspace-button:hover { background:var(--entry-hover); border-radius:var(--r-sm); }
+.workspace-button:hover { background:var(--entry-hover); border-radius:5px; }
 .workspace-button.active { color:var(--strong); background:var(--accent-soft); border-radius:5px; font-weight:700; }
 .files-line, .code-line { background:var(--c-87919b); }
 .browser-window { left:182px; top:84px; width:790px; height:470px; }

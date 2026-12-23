@@ -92,6 +92,11 @@ impl RuntimeDocument {
         self.set_literal_color(id, |style| &mut style.background, color)
     }
 
+    /// Override the node's hover fill without replacing its normal fill.
+    pub fn set_hover_background_color(&mut self, id: &str, color: Color) -> Result<(), String> {
+        self.set_literal_color(id, |style| &mut style.hover_background, color)
+    }
+
     /// Per-node backdrop request: the root pixels beneath a translucent node are captured,
     /// blurred by `blur_percent` and laid under its fill. `None` or `Some(0)` clears it.
     pub fn set_node_backdrop(&mut self, id: &str, blur_percent: Option<u8>) -> Result<(), String> {
@@ -627,6 +632,13 @@ impl RuntimeDocument {
             );
             apply!(flex_direction, font_size, font_weight);
             apply!(overflow_x, overflow_y);
+            if interaction.hover == Some(index)
+                && (interaction.active != Some(index) || node.active_style.is_none())
+                && (interaction.focus != Some(index) || node.focus_style.is_none())
+                && let Some(background) = override_style.hover_background
+            {
+                style.background = background;
+            }
         }
         style.font_size =
             (style.font_size * self.ui_text_scale + self.ui_font_size_offset).max(6.0);

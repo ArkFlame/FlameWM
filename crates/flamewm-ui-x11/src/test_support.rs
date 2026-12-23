@@ -43,6 +43,7 @@ pub struct RecordingUiDoc {
     pub visible: HashMap<String, bool>,
     pub toggles: HashMap<String, bool>,
     pub backgrounds: HashMap<String, UiColor>,
+    pub hover_backgrounds: HashMap<String, UiColor>,
     pub borders: HashMap<String, UiColor>,
     pub foregrounds: HashMap<String, UiColor>,
     /// Foregrounds bound to a colour custom property, by node id.
@@ -105,6 +106,10 @@ impl UiDocumentAccess for RecordingUiDoc {
     }
     fn background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
         self.backgrounds.insert(id.to_owned(), color);
+        Ok(())
+    }
+    fn hover_background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        self.hover_backgrounds.insert(id.to_owned(), color);
         Ok(())
     }
     fn border(&mut self, id: &str, color: UiColor) -> Result<(), String> {

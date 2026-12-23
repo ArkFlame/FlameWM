@@ -382,6 +382,24 @@ const PAGER_OCCUPIED_FILL: UiColor = UiColor {
     a: 40,
 };
 
+/// Composite the taskbar's subtle white hover overlay over the cell's own
+/// fill, retaining the distinction between empty, occupied and active cells.
+fn pager_hover_fill(fill: UiColor) -> UiColor {
+    const OVERLAY_ALPHA: u32 = 21;
+    let remaining = 255 - OVERLAY_ALPHA;
+    let alpha = OVERLAY_ALPHA * 255 + u32::from(fill.a) * remaining;
+    let channel = |value: u8| {
+        ((u32::from(value) * u32::from(fill.a) * remaining + 255 * OVERLAY_ALPHA * 255 + alpha / 2)
+            / alpha) as u8
+    };
+    UiColor {
+        r: channel(fill.r),
+        g: channel(fill.g),
+        b: channel(fill.b),
+        a: ((alpha + 127) / 255) as u8,
+    }
+}
+
 /// Pager columns, box and cell visibility for `shown`; no labels or fills.
 ///
 /// `workspace-column-j` is an absolutely positioned child of the pager, so
@@ -510,6 +528,7 @@ pub(crate) fn project_pager(
             PAGER_IDLE_FILL
         };
         document.background(&cell_id, fill)?;
+        document.hover_background(&cell_id, pager_hover_fill(fill))?;
     }
     Ok(())
 }

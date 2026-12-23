@@ -100,6 +100,9 @@ impl<D: UiDocumentAccess> UiDocumentAccess for Recording<'_, D> {
     fn background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
         self.inner.background(id, color)
     }
+    fn hover_background(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+        self.inner.hover_background(id, color)
+    }
     fn border(&mut self, id: &str, color: UiColor) -> Result<(), String> {
         self.inner.border(id, color)
     }
