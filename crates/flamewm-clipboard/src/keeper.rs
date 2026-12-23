@@ -1,14 +1,14 @@
 //! Clipboard keeper: keeps the last CLIPBOARD text after its owner goes away.
 //!
 //! A background thread watches CLIPBOARD owner changes through `XFixes`. For each new owner it
-//! reads text targets (`UTF8_STRING`, then `STRING`) and pushes them into a bounded
-//! [`ClipHistory`]. Owners that advertise `x-kde-passwordManagerHint` in TARGETS, or that do
-//! not answer TARGETS, are never kept. When the owner window or client closes, it serves the
-//! newest kept text again through [`Clipboard::set_text`]. An explicit clear (`SetSelectionOwner`
-//! with no owner) empties the history, and so does a root-property write by the window manager
-//! when the session locks; such a lock clear also relinquishes the keeper's own re-served
-//! selection, so its serve thread exits instead of answering with pre-lock text. Without
-//! `XFixes` the keeper reports once and ends.
+//! reads its best text target (`UTF8_STRING`, then the `text/plain` family, `TEXT`, and `STRING`)
+//! and pushes it into a bounded [`ClipHistory`]. Owners that advertise
+//! `x-kde-passwordManagerHint` in TARGETS, or that do not answer TARGETS, are never kept. When the
+//! owner window or client closes, it serves the newest kept text again through
+//! [`Clipboard::set_text`]. An explicit clear (`SetSelectionOwner` with no owner) empties the
+//! history, and so does a root-property write by the window manager when the session locks; such
+//! a lock clear also relinquishes the keeper's own re-served selection, so its serve thread exits
+//! instead of answering with pre-lock text. Without `XFixes` the keeper reports once and ends.
 
 use std::time::Instant;
 
@@ -206,7 +206,7 @@ fn evict(conn: &RustConnection, selection: Atom) -> Result<(), String> {
 }
 
 fn run(display: Option<&str>) -> Result<(), String> {
-    let (conn, screen) = x11rb::connect(display).map_err(err)?;
+    let (conn, screen) = crate::connect::connect(display)?;
     conn.xfixes_query_version(5, 0)
         .map_err(err)?
         .reply()

@@ -9,6 +9,7 @@
 //! is next touched; this crate does not edit the screenshot binary.
 
 mod codec;
+mod connect;
 mod history;
 mod keeper;
 mod owner;
@@ -112,8 +113,9 @@ impl Clipboard {
         )
     }
 
-    /// Takes CLIPBOARD and serves `text` as `UTF8_STRING` (and STRING for ASCII text) until another
-    /// client replaces it. Returns once the selection is owned.
+    /// Takes CLIPBOARD and serves `text` as UTF-8 text targets (`UTF8_STRING`, `text/plain;charset=utf-8`,
+    /// `text/plain`, `TEXT`, and `STRING` for ASCII text) until another client replaces it. Returns once
+    /// the selection is owned.
     pub fn set_text(&self, text: &str) -> Result<(), String> {
         owner::spawn(
             self.display.clone(),
@@ -131,36 +133,24 @@ impl Clipboard {
     pub fn get_primary_text(&self) -> Result<Option<String>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        let primary = requester.primary;
-        if let Some(bytes) =
-            requester.read_selection(primary, requester.utf8_string, deadline, MAX_READ_BYTES)?
-        {
-            return Ok(Some(text_from_bytes(bytes)));
-        }
-        Ok(requester
-            .read_selection(primary, requester.string, deadline, MAX_READ_BYTES)?
-            .map(text_from_string_bytes))
+        requester.read_text(requester.primary, deadline, MAX_READ_BYTES)
     }
 
-    /// Reads text from CLIPBOARD, preferring `UTF8_STRING` and falling back to STRING. Returns
-    /// `Ok(None)` when the clipboard holds no text or the owner does not answer within 500 ms.
+    /// Reads text from CLIPBOARD, preferring `UTF8_STRING` and falling back through
+    /// `text/plain;charset=utf-8`, `text/plain`, `TEXT`, and `STRING`. Returns `Ok(None)` when the
+    /// clipboard holds no text or the owner does not answer within 500 ms.
     pub fn get_text(&self) -> Result<Option<String>, String> {
         self.get_text_within(MAX_READ_BYTES)
     }
 
     /// `get_text` for a caller that keeps at most `limit` bytes. A value over `limit` is refused
     /// (`Ok(None)` for that target) and never truncated, so the result is always whole text. When
-    /// `UTF8_STRING` is absent or over the limit, `STRING` is requested under the same limit and
-    /// deadline, so an oversize UTF-8 value with a small STRING value yields the STRING text.
+    /// a target is absent or over the limit, the next text target is requested under the same limit
+    /// and deadline, so an oversize UTF-8 value with a small fallback value yields the fallback text.
     pub(crate) fn get_text_within(&self, limit: usize) -> Result<Option<String>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        if let Some(bytes) = requester.read_within(requester.utf8_string, deadline, limit)? {
-            return Ok(Some(text_from_bytes(bytes)));
-        }
-        Ok(requester
-            .read_within(requester.string, deadline, limit)?
-            .map(text_from_string_bytes))
+        requester.read_text(requester.selection, deadline, limit)
     }
 
     /// Reads the file list on CLIPBOARD. Returns `Ok(None)` when the clipboard holds no
@@ -223,11 +213,14 @@ struct Requester {
     utf8_string: Atom,
     string: Atom,
     primary: Atom,
+    text_plain_utf8: Atom,
+    text_plain: Atom,
+    text: Atom,
 }
 
 impl Requester {
     fn connect(display: Option<&str>) -> Result<Self, String> {
-        let (conn, screen) = x11rb::connect(display).map_err(err)?;
+        let (conn, screen) = connect::connect(display)?;
         let atoms = intern(
             &conn,
             &[
@@ -240,6 +233,9 @@ impl Requester {
                 UTF8_STRING,
                 STRING,
                 "PRIMARY",
+                codec::TEXT_PLAIN_CHARSET_UTF8,
+                codec::TEXT_PLAIN,
+                codec::TEXT,
             ],
         )?;
         let window = owner::helper_window(&conn, screen)?;
@@ -255,7 +251,38 @@ impl Requester {
             utf8_string: atoms[6],
             string: atoms[7],
             primary: atoms[8],
+            text_plain_utf8: atoms[9],
+            text_plain: atoms[10],
+            text: atoms[11],
         })
+    }
+
+    /// Reads the best text target on `selection` within `deadline`. UTF-8 targets are
+    /// decoded as UTF-8; `text/plain`, `TEXT`, and `STRING` keep valid UTF-8 and otherwise
+    /// fall back to Latin-1 bytes.
+    fn read_text(
+        &self,
+        selection: Atom,
+        deadline: Instant,
+        limit: usize,
+    ) -> Result<Option<String>, String> {
+        let targets = [
+            (self.utf8_string, true),
+            (self.text_plain_utf8, true),
+            (self.text_plain, false),
+            (self.text, false),
+            (self.string, false),
+        ];
+        for (target, utf8_declared) in targets {
+            if let Some(bytes) = self.read_selection(selection, target, deadline, limit)? {
+                return Ok(Some(if utf8_declared {
+                    text_from_bytes(bytes)
+                } else {
+                    text_from_string_bytes(bytes)
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Requests `target` from CLIPBOARD; `None` when refused, absent, or past `deadline`.
