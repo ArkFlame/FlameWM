@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# Scoped client-side composition bench: shell/taskbar, desktop, explorer, UI renderer.
+#
+# One scenario = private Xvfb + nested winit flamewm-wayland + the client(s) under test,
+# then ONE second of sampling while a scripted input action runs. Reports SHARES (which
+# process/thread owns the sampled second), wakeups/s (context switches) and the profiler
+# dumps. Never a verdict on total CPU.
+#
+# Isolation: the run re-executes itself inside bwrap (read-only root, tmpfs /tmp,
+# private pid/net/ipc namespaces, private HOME/XDG_*/DBUS). The host display and the
+# host session bus are unreachable. Release binaries only; nothing is built here.
+#
+# Usage: CARGO_TARGET_DIR=/home/linsaftw/.cache/cargo-target-bs scripts/perf/shell-bench \
+#          [--scenario NAME]... [--out DIR] [--list]
+# Env:   BIN_DIR        release bin dir (default $CARGO_TARGET_DIR/release)
+#        XTEST_BIN      prebuilt XTest helper (default: scripts/perf/build-input-helper)
+#        SETTLE=6       seconds after launch before the action starts
+#        SAMPLE_DELAY=0.5  seconds after the action starts before the 1 s sample
+#        START_XY=x,y   start-button position relative to the nested window (default: left, taskbar)
+#        TASKBAR_DY=16  taskbar centre, pixels above the nested window bottom
+# Waits use a FIFO held open read-write + `read -rt` (no sleep binary, no polling loop).
+set -Eeuo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+HERE=$(dirname "$SELF")
+ROOT=$(cd "$HERE/../.." && pwd -P)
+ALL_SCENARIOS=(shell-idle shell-hover shell-start shell-search desktop-idle desktop-select explorer-idle explorer-scroll session-idle)
+SCENARIOS=()
+OUT=""
+LIST=0
+
+usage() {
+  printf '%s\n' \
+    'Usage: scripts/perf/shell-bench [--scenario NAME]... [--out DIR] [--list]' \
+    "Scenarios: ${ALL_SCENARIOS[*]}" \
+    'Output: DIR/summary.txt (ranked hot spots), DIR/<scenario>.txt, DIR/profiles/, DIR/logs/.'
+}
+while (($#)); do
+  case "$1" in
+    --scenario) (($# >= 2)) || { echo '--scenario needs a name' >&2; exit 2; }; SCENARIOS+=("$2"); shift 2 ;;
+    --out) (($# >= 2)) || { echo '--out needs a dir' >&2; exit 2; }; OUT=$2; shift 2 ;;
+    --list) LIST=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+if ((LIST)); then printf '%s\n' "${ALL_SCENARIOS[@]}"; exit 0; fi
+((${#SCENARIOS[@]})) || SCENARIOS=("${ALL_SCENARIOS[@]}")
+for s in "${SCENARIOS[@]}"; do
+  [[ " ${ALL_SCENARIOS[*]} " == *" $s "* ]] || { echo "unknown scenario: $s" >&2; exit 2; }
+done
+OUT=${OUT:-$ROOT/docs/perf/evidence/$(date -u +%Y%m%dT%H%M%SZ)-shell-bench}
+
+# ---- outer stage: re-exec inside bwrap -------------------------------------------------
+if [[ -z ${FLAMEWM_SHELL_BENCH_IN_SANDBOX:-} ]]; then
+  command -v bwrap >/dev/null || { echo 'bwrap is required for isolation; refusing to run on the host session' >&2; exit 2; }
+  mkdir -p "$OUT"
+  # The XTest helper is compiled here (it writes under scripts/perf/.build, which the sandbox root forbids).
+  XT=${XTEST_BIN:-}
+  [[ -n $XT ]] || XT=$("$HERE/build-input-helper")
+  args=(--out "$OUT")
+  for s in "${SCENARIOS[@]}"; do args+=(--scenario "$s"); done
+  # --uid/--gid 0 maps us to root inside the user namespace only: Xvfb refuses a non-root X socket dir.
+  # --dev-bind: the NVIDIA EGL probe inside Xvfb segfaults on a minimal /dev. Device nodes only; no display socket.
+  exec bwrap --uid 0 --gid 0 --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp \
+    --bind "$OUT" "$OUT" --unshare-pid --unshare-net --unshare-ipc --die-with-parent \
+    --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY \
+    --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK \
+    --setenv FLAMEWM_SHELL_BENCH_IN_SANDBOX 1 --setenv XTEST_BIN "$XT" \
+    "$SELF" "${args[@]}"
+fi
+
+# ---- inside the sandbox ----------------------------------------------------------------
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target}
+BIN_DIR=${BIN_DIR:-$CARGO_TARGET_DIR/release}
+SETTLE=${SETTLE:-6}
+SAMPLE_DELAY=${SAMPLE_DELAY:-0.5}
+TASKBAR_DY=${TASKBAR_DY:-16}
+COMP="$BIN_DIR/flamewm-wayland"
+for b in "$COMP" "$BIN_DIR/flamewm-shell" "$BIN_DIR/flamewm-desktop" "$BIN_DIR/flamewm-explorer"; do
+  [[ -x $b ]] || { echo "missing release binary: $b (build with cargo build --release -j3)" >&2; exit 2; }
+done
+command -v Xvfb >/dev/null || { echo 'Xvfb unavailable' >&2; exit 2; }
+command -v xwininfo >/dev/null || { echo 'xwininfo unavailable' >&2; exit 2; }
+XT=${XTEST_BIN:-}
+[[ -n $XT ]] || XT=$("$HERE/build-input-helper")
+[[ -x $XT ]] || { echo "XTest helper unavailable: $XT" >&2; exit 2; }
+
+PIDS=()          # every PID this run captured; the only PIDs ever killed
+RUN=""
+cleanup() {
+  for p in "${PIDS[@]}"; do kill -KILL "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  [[ -n $RUN ]] && rm -rf "$RUN"
+}
+trap cleanup EXIT
+
+# One FIFO held open read-write: bounded, sleep-free waits.
+pause() { read -rt "$1" -u "$PFD" || true; }
+
+ticks() { awk '{s=$0;sub(/^.*\) /,"",s);split(s,f," ");t+=f[12]+f[13]} END{print t+0}' /proc/$1/task/*/stat 2>/dev/null || echo 0; }
+ctxt() { awk '/^(voluntary|nonvoluntary)_ctxt_switches/{s+=$2} END{print s+0}' /proc/$1/task/*/status 2>/dev/null || echo 0; }
+
+# Nested window geometry on the private Xvfb: "W H X Y" of the largest top-level window.
+win_geom() {
+  xwininfo -root -children -display "$DISP" 2>/dev/null \
+    | sed -nE 's/.* ([0-9]+)x([0-9]+)\+(-?[0-9]+)\+(-?[0-9]+) +[+-][0-9]+[+-][0-9]+ *$/\1 \2 \3 \4/p' \
+    | awk 'BEGIN{b=-1} {a=$1*$2; if (a>b) {b=a; w=$0}} END{print w}'
+}
+
+# Scripted input for each scenario; coordinates are relative to the nested window.
+drive() {
+  local x=$INLOG
+  case $1 in
+    shell-hover)    "$XT" hover "$((WX+WW/5))" "$TB" "$((WX+WW*4/5))" "$TB" 40 25 2>>"$x" ;;
+    shell-start)    "$XT" click "$SX" "$SY" 1 2>>"$x" ;;
+    shell-search)   "$XT" click "$SX" "$SY" 1 2>>"$x"; pause 0.8
+                    for k in t e r m; do "$XT" key "$k" 2>>"$x"; pause 0.1; done ;;
+    desktop-select) "$XT" marquee "$((WX+WW/20))" "$((WY+WH/12))" "$((WX+WW*3/5))" "$((WY+WH*7/10))" 1500 8 2>>"$x" ;;
+    explorer-scroll) local i; for i in $(seq 1 15); do "$XT" click "$((WX+WW/2))" "$((WY+WH/2))" 5 2>>"$x"; done ;;
+    *) : ;;   # idle scenarios: the sample measures the natural timer/clock/animation load
+  esac
+}
+
+scenario_clients() { # sets CLIENTS=(bin...) and CNAMES=(name...) per scenario
+  CLIENTS=(); CNAMES=()
+  case $1 in
+    shell-*)        CLIENTS=("$BIN_DIR/flamewm-shell"); CNAMES=(shell) ;;
+    desktop-*)      CLIENTS=("$BIN_DIR/flamewm-desktop"); CNAMES=(desktop) ;;
+    explorer-*)     CLIENTS=("$BIN_DIR/flamewm-explorer"); CNAMES=(explorer) ;;
+    session-idle)   CLIENTS=("$BIN_DIR/flamewm-shell" "$BIN_DIR/flamewm-desktop" "$BIN_DIR/flamewm-explorer"); CNAMES=(shell desktop explorer) ;;
+  esac
+}
+
+run_one() {
+  local sc=$1 i
+  RUN=$(mktemp -d /tmp/shell-bench.XXXXXX)
+  mkdir -p "$RUN/home/.config/flamewm" "$RUN/home/.cache" "$RUN/home/.local/state" "$RUN/home/.local/share" \
+           "$RUN/rt" "$RUN/prof" "$RUN/fixtures" "$OUT/logs" "$OUT/profiles"
+  chmod 700 "$RUN/rt"
+  for i in $(seq -w 1 240); do : >"$RUN/fixtures/file-$i.txt"; done
+  for i in $(seq -w 1 24); do mkdir -p "$RUN/fixtures/folder-$i"; done
+  mkfifo "$RUN/pause"; exec {PFD}<>"$RUN/pause"
+
+  export HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" XDG_CONFIG_HOME="$RUN/home/.config" \
+         XDG_STATE_HOME="$RUN/home/.local/state" XDG_CACHE_HOME="$RUN/home/.cache" \
+         XDG_DATA_HOME="$RUN/home/.local/share" FLAMEWM_CONFIG_DIR="$RUN/home/.config/flamewm" \
+         DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/rt/no-bus" \
+         FLAMEWM_PROFILE=1 FLAMEWM_PROFILE_COMPOSE=1 FLAMEWM_PROFILE_DIR="$RUN/prof" \
+         FLAMEWM_PROFILE_INTERVAL=1 FLAMEWM_PROFILE_FAST_INTERVAL=1 FLAMEWM_PROFILE_TOP=16
+
+  Xvfb -displayfd 3 -screen 0 1600x900x24 -nolisten tcp -noreset \
+    >"$OUT/logs/$sc.xvfb.log" 2>&1 3>"$RUN/display" & PIDS+=($!)
+  local xpid=$!
+  local num=''
+  for i in $(seq 1 200); do
+    num=$(tr -d '[:space:]' <"$RUN/display" 2>/dev/null || true)
+    [[ -n $num ]] && break
+    kill -0 "$xpid" 2>/dev/null || break
+    pause 0.05
+  done
+  [[ -n $num ]] || { echo "$sc: private Xvfb did not start" >&2; return 1; }
+  DISP=":$num"
+  export DISPLAY="$DISP"   # the XTest helper and xwininfo talk to the private Xvfb only
+  local sock="wayland-shellbench-$$-$sc" log="$OUT/logs/$sc.compositor.log"
+
+  env -u WAYLAND_DISPLAY FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET="$sock" \
+      FLAMEWM_WAYLAND_AUTOSTART='' DISPLAY="$DISP" "$COMP" >"$log" 2>&1 & COMP_PID=$!
+  PIDS+=("$COMP_PID")
+  for i in $(seq 1 200); do
+    [[ -S $RUN/rt/$sock ]] && break
+    kill -0 "$COMP_PID" 2>/dev/null || break
+    pause 0.05
+  done
+  [[ -S $RUN/rt/$sock ]] || { echo "$sc: compositor socket missing; see $log" >&2; return 1; }
+  # The shell and the UI renderer are X11 clients: they connect to the compositor's own XWayland.
+  local xw=''
+  for i in $(seq 1 200); do
+    xw=$(sed -n 's/.*XWayland ready on DISPLAY=\(:[0-9][0-9]*\).*/\1/p' "$log" | tail -1)
+    [[ -n $xw ]] && break
+    kill -0 "$COMP_PID" 2>/dev/null || break
+    pause 0.05
+  done
+  [[ -n $xw ]] || { echo "$sc: XWayland never ready; see $log" >&2; return 1; }
+
+  scenario_clients "$sc"
+  CPIDS=()
+  for i in "${!CLIENTS[@]}"; do
+    local -a extra=()
+    [[ ${CNAMES[i]} == explorer ]] && extra=("$RUN/fixtures")
+    env WAYLAND_DISPLAY="$sock" DISPLAY="$xw" XDG_SESSION_TYPE=wayland "${CLIENTS[i]}" "${extra[@]}" \
+      >"$OUT/logs/$sc.${CNAMES[i]}.log" 2>&1 & CPIDS+=($!); PIDS+=($!)
+  done
+  # Shell placement, not driven when idle: window geometry is read after the settle.
+  pause "$SETTLE"
+  read -r WW WH WX WY <<<"$(win_geom)"
+  [[ -n ${WW:-} ]] || { echo "$sc: nested window not found" >&2; return 1; }
+  TB=$((WY + WH - TASKBAR_DY))
+  local sxy=${START_XY:-26,$((WH - TASKBAR_DY))}
+  SX=$((WX + ${sxy%,*})); SY=$((WY + ${sxy#*,}))
+
+  INLOG="$OUT/logs/$sc.input.log"
+  local pids=("$COMP_PID" "${CPIDS[@]}") names=(compositor "${CNAMES[@]}")
+  ( drive "$sc" ) & local apid=$!
+  pause "$SAMPLE_DELAY"
+  local -a ta=() ca=() tb=() cb=() comp_out=()
+  for i in "${!pids[@]}"; do ta[i]=$(ticks "${pids[i]}"); ca[i]=$(ctxt "${pids[i]}"); done
+  local -a cp=()
+  for i in "${!pids[@]}"; do
+    "$HERE/perf-compose" "${pids[i]}" 1 >"$RUN/compose-$i.txt" 2>/dev/null & cp+=($!)
+  done
+  wait "${cp[@]}" 2>/dev/null || true
+  for i in "${!pids[@]}"; do tb[i]=$(ticks "${pids[i]}"); cb[i]=$(ctxt "${pids[i]}"); done
+  wait "$apid" 2>/dev/null || true
+
+  local report="$OUT/$sc.txt"
+  {
+    echo "scenario=$sc window=${WW}x${WH}+${WX}+${WY} action_xy_start=$SX,$SY display=$DISP"
+    echo "# CPU ms are per 1 s sample (ticks x 10). Shares are of this scenario's sampled total, not of the machine."
+    echo "# wakeups_per_s = voluntary + nonvoluntary context switches in the sample (each is a scheduling wake)."
+    local total=0
+    for i in "${!pids[@]}"; do
+      local d=$(( ${tb[i]} - ${ta[i]} )); (( d < 0 )) && d=0
+      total=$(( total + d ))
+    done
+    echo "total_cpu_ms=$(( total * 10 ))"
+    for i in "${!pids[@]}"; do
+      local d=$(( ${tb[i]} - ${ta[i]} )); (( d < 0 )) && d=0
+      local w=$(( ${cb[i]} - ${ca[i]} )); (( w < 0 )) && w=0
+      printf 'proc=%s pid=%s cpu_ms=%s share_pct=%s wakeups_per_s=%s ticks_before=%s ticks_after=%s\n' \
+        "${names[i]}" "${pids[i]}" "$((d*10))" \
+        "$(awk -v a="$d" -v t="$total" 'BEGIN{ if (t>0) printf "%.1f", 100*a/t; else print "0.0" }')" "$w" \
+        "${ta[i]}" "${tb[i]}"
+      # Thread composition from perf-compose (share within this process), scaled to the scenario total.
+      awk -v proc="${names[i]}" -v sc="$sc" -v d="$d" -v t="$total" '
+        /%/ { pct=$1; sub(/%/,"",pct); $1=""; sub(/^ +/,""); thr=$0
+              printf "THREAD\t%s\t%s\t%.2f\t%.1f\t%s\n", sc, proc, pct*d/(t>0?t:1), pct*d/100*10, thr }' \
+        "$RUN/compose-$i.txt" >>"$OUT/.threads"
+    done
+  } >"$report"
+  # Profiler dumps (layout/paint/damage counters where the crates instrument them).
+  for f in "$RUN"/prof/*.profile.log; do
+    [[ -f $f ]] && cp "$f" "$OUT/profiles/$sc.$(basename "$f")"
+  done
+  # Release the FIFO so the next scenario starts clean.
+  exec {PFD}>&-
+  for p in "${PIDS[@]}"; do kill -KILL "$p" 2>/dev/null || true; done
+  PIDS=()
+  wait 2>/dev/null || true
+  rm -rf "$RUN"; RUN=""
+  echo "$sc: $report"
+}
+
+: >"$OUT/.threads"
+# Xvfb needs the X socket dir; it cannot create it as non-root. /tmp is a private tmpfs here.
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+for sc in "${SCENARIOS[@]}"; do
+  run_one "$sc" || echo "$sc: FAILED (see $OUT/logs)" >&2
+done
+
+# Ranked hot spots across scenarios: global share (of each scenario's sampled total), ms per 1 s, thread.
+{
+  echo "# shell-bench ranked hot spots (global share of each scenario's 1 s sample)"
+  echo "# columns: scenario  global_share_pct  cpu_ms_1s  process  thread"
+  awk -F'\t' '$1=="THREAD"{printf "%-16s %8.2f%% %8.1f ms  %-10s %s\n", $2, $4, $5, $3, $6}' "$OUT/.threads" | sort -k2,2 -gr | head -60
+} >"$OUT/summary.txt"
+rm -f "$OUT/.threads"
+echo "summary: $OUT/summary.txt"

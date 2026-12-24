@@ -31,6 +31,7 @@ ui/
 @exec scripts/perf/build-input-helper
 @exec scripts/perf/matched-latency
 @exec scripts/perf/matched-marquee
+@exec scripts/perf/shell-bench
 @exec scripts/perf/test-matched-latency.sh
 @exec scripts/tests/install-dry-run.sh
 @exec scripts/tests/live-update.sh

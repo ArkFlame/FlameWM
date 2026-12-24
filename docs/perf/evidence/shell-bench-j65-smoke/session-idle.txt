@@ -1,0 +1,8 @@
+scenario=session-idle window=1350x641+0+0 action_xy_start=26,625 display=:0
+# CPU ms are per 1 s sample (ticks x 10). Shares are of this scenario's sampled total, not of the machine.
+# wakeups_per_s = voluntary + nonvoluntary context switches in the sample (each is a scheduling wake).
+total_cpu_ms=0
+proc=compositor pid=1130 cpu_ms=0 share_pct=0.0 wakeups_per_s=2 ticks_before=72 ticks_after=72
+proc=shell pid=1174 cpu_ms=0 share_pct=0.0 wakeups_per_s=0 ticks_before=43 ticks_after=43
+proc=desktop pid=1175 cpu_ms=0 share_pct=0.0 wakeups_per_s=0 ticks_before=55 ticks_after=55
+proc=explorer pid=1176 cpu_ms=0 share_pct=0.0 wakeups_per_s=0 ticks_before=10 ticks_after=10
