@@ -531,8 +531,13 @@ impl CompositorHandler for State {
             } else {
                 CommitDamage::Unknown
             });
+            // The window-space rect this commit changed, when its damage names one. The scoped paint
+            // repaints that rect plus the halo instead of the whole window.
+            let changed = pixel_window
+                .and_then(|id| self.commit_damage_window_rect(id, surface, work.damage));
             self.invalidate_commit(
                 pixel_window,
+                changed,
                 Invalidation {
                     kind,
                     target: InvalidationTarget::Surface(surface.id()),

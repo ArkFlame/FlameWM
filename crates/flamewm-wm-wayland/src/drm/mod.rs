@@ -3165,10 +3165,15 @@ impl Drm {
             // A window on this output still holds a frame callback, judged by its rect on this output.
             // One rect lookup serves both this test and the bounded-damage gate below.
             let output_rect = state.output_rect_on(name);
+            // A pending screencopy of this output is served only by its paint, so a bounded scene paint
+            // must not skip that output (it would wait for an unrelated repaint).
             let owed = owing.iter().any(|frame| match *frame {
                 None => true,
                 Some(frame) => rects_overlap(frame, output_rect),
-            });
+            }) || state
+                .screencopy_pending
+                .iter()
+                .any(|copy| copy.output == out_name);
             // A bounded scene paint skips an output its damage cannot reach, unless the cursor or an
             // overlay touches it or a frame callback is owed there. A clean scene keeps today's behaviour.
             let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
