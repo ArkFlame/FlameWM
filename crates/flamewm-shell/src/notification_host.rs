@@ -9,6 +9,8 @@ pub(super) const NOTIFICATION_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification.rwr"));
 const NOTIFICATION_WIDTH: u32 = 360;
 const NOTIFICATION_HEIGHT: u32 = 148;
+/// Toast height without action buttons: a two-line body plus the timeout bar. Actions add the row below.
+const NOTIFICATION_COMPACT_HEIGHT: u32 = 112;
 const NOTIFICATION_CENTER_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification-center.rwr"));
 const NOTIFICATION_CENTER_WIDTH: u32 = 380;
@@ -149,7 +151,7 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
     use flamewm_session_core::diagnostics::{
-        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
     };
     let fallback = PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -406,6 +408,14 @@ impl NotificationHost {
 
     /// Installs the centre's opt-in desktop-layer backdrop. The runtime expects it before each
     /// first show, so the open path reapplies it as well as settings updates.
+    /// Toast rect for the visible notification: the compact height when it has no action row.
+    fn toast_rect(&self) -> flamewm_api::Rect {
+        match self.visible.as_ref() {
+            Some(notification) if notification.actions.is_empty() => self.placement.toast_compact,
+            _ => self.placement.toast,
+        }
+    }
+
     fn apply_backdrop(&self, runtime: &mut SurfaceRuntime) {
         let Some(center) = self.center else {
             return;
@@ -513,7 +523,7 @@ impl NotificationHost {
         if let Err(error) = update(
             runtime,
             self.surface,
-            placement.toast,
+            self.toast_rect(),
             self.visible.is_some(),
         ) {
             eprintln!("flamewm-shell: notification toast placement failed (nonfatal): {error:?}");
@@ -597,27 +607,29 @@ impl NotificationHost {
         if event.surface != self.surface {
             return false;
         }
+        // The card body carries no action: a click on it changes nothing, not even dismissal.
+        // Only the explicit close and mute controls and the client's own buttons act.
         if let Some(notification) = self.visible.as_ref() {
-            // Body click invokes `default` when the client sent one, else dismisses.
+            let id = notification.id;
+            let app_key = notification.app_key.clone();
             let outcome = match event.action.action.as_str() {
-                // Secondary release dismisses the card, like the centre's dismiss control.
-                action
-                    if notification_center::is_secondary_dismiss(action, event.action.button) =>
-                {
-                    self.provider.dismiss(notification.id)
+                "notification.close" => self.provider.dismiss(id).map(drop),
+                "notification.mute" => {
+                    if let Some(key) = app_key.as_deref() {
+                        self.set_source_muted(key, true);
+                    }
+                    Ok(())
                 }
-                "notification.dismiss" if notification.default_action => self
-                    .provider
-                    .invoke_action(notification.id, notifications::DEFAULT_ACTION_KEY),
-                "notification.dismiss" => self.provider.dismiss(notification.id),
-                action => match action
-                    .strip_prefix("notification.action.")
-                    .and_then(|index| index.parse::<usize>().ok())
-                    .and_then(|index| notification.actions.get(index.wrapping_sub(1)))
-                {
-                    Some(button) => self.provider.invoke_action(notification.id, &button.key),
-                    None => return false,
-                },
+                action => {
+                    let Some(button) = action
+                        .strip_prefix("notification.action.")
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| notification.actions.get(index.wrapping_sub(1)))
+                    else {
+                        return false;
+                    };
+                    self.provider.invoke_action(id, &button.key).map(drop)
+                }
             };
             if let Err(error) = outcome {
                 eprintln!(
@@ -625,7 +637,7 @@ impl NotificationHost {
                     error.message
                 );
             }
-        } else if event.action.action != "notification.dismiss" {
+        } else if event.action.action != "notification.close" {
             return false;
         }
         if let Err(error) = self.tick(runtime, None) {
@@ -647,6 +659,10 @@ impl NotificationHost {
             let _ = runtime.ungrab_pointer(center);
             if let Err(error) = runtime.destroy(center) {
                 eprintln!("flamewm-shell: notification center teardown failed: {error:?}");
+            }
+            // The toast returns now that the centre is closed.
+            if let Err(error) = self.tick(runtime, None) {
+                eprintln!("flamewm-shell: notification update failed: {error}");
             }
             return;
         }
@@ -686,6 +702,10 @@ impl NotificationHost {
         let active = self.center_open.then(|| self.provider.active());
         if let Err(error) = self.refresh_center(runtime, active.as_deref()) {
             eprintln!("flamewm-shell: notification center update failed: {error}");
+        }
+        // Hides the toast that the centre now covers.
+        if let Err(error) = self.tick(runtime, None) {
+            eprintln!("flamewm-shell: notification update failed: {error}");
         }
     }
 
@@ -736,6 +756,23 @@ impl NotificationHost {
         Ok(center)
     }
 
+    /// Mutes or unmutes one source by identity. Muting also closes its live popups; nothing else
+    /// (the source application, its tasks, other sources, history) is touched.
+    fn set_source_muted(&mut self, app_key: &str, muted: bool) {
+        if !self.provider.set_app_muted(app_key, muted) {
+            eprintln!("flamewm-shell: notification mute list is full");
+            return;
+        }
+        if muted {
+            if let Err(error) = self.provider.dismiss_app(app_key) {
+                eprintln!(
+                    "flamewm-shell: closing muted notifications failed: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
     fn apply_center_command(
         &mut self,
         command: notification_center::Command,
@@ -767,10 +804,23 @@ impl NotificationHost {
                 self.provider.set_dnd(enabled);
             }
             Command::ToggleGroupMute(index) => {
-                if let Some(group) = self.center_view.groups.get(index) {
-                    if !self.provider.set_app_muted(&group.app_name, !group.muted) {
-                        eprintln!("flamewm-shell: notification mute list is full");
-                    }
+                let target = self
+                    .center_view
+                    .groups
+                    .get(index)
+                    .and_then(|group| Some((group.app_key.clone()?, group.muted)));
+                if let Some((key, muted)) = target {
+                    self.set_source_muted(&key, !muted);
+                }
+            }
+            Command::UnmuteApp(index) => {
+                let key = self
+                    .center_view
+                    .muted_apps
+                    .get(index)
+                    .map(|app| app.app_key.clone());
+                if let Some(key) = key {
+                    self.set_source_muted(&key, false);
                 }
             }
             Command::DismissItem { group, item } => {
@@ -1271,10 +1321,12 @@ impl NotificationHost {
         // coalesced repeat keeps its id and place by design, and the centre lists history
         // newest-first, so both surfaces agree on newest-first ordering. Only an open centre
         // needs the whole active set; otherwise just the newest view is copied.
+        // An open centre hides the toast, as Windows does with the action centre: the
+        // notification stays in the centre list and the toast returns when the centre closes.
         let next = if self.center_open {
             let active = self.provider.active();
             self.refresh_center(runtime, Some(&active))?;
-            active.into_iter().last()
+            None
         } else {
             self.provider.newest_active()
         };
@@ -1284,12 +1336,14 @@ impl NotificationHost {
         self.visible.clone_from(&next);
         self.project_icon(runtime, next.as_ref())?;
         if let Some(notification) = next {
+            // "App · 18:34": the receive time of the newest toast, in local time.
+            let app_line = match self.provider.newest_active_received_ms().and_then(clock_text) {
+                Some(stamp) => format!("{} · {stamp}", display_text(&notification.app_name, 80)),
+                None => display_text(&notification.app_name, 80).into_owned(),
+            };
             runtime
                 .with_document(self.surface, |document| {
-                    document.text_ref(
-                        "notification-app",
-                        &display_text(&notification.app_name, 80),
-                    )?;
+                    document.text_ref("notification-app", &app_line)?;
                     document.text_ref(
                         "notification-summary",
                         &display_text(&notification.summary, 120),
@@ -1306,6 +1360,8 @@ impl NotificationHost {
                             None => document.visible(id, false)?,
                         }
                     }
+                    // Mute needs a stable identity; an unidentified source can only be closed.
+                    document.visible("notification-mute", notification.app_key.is_some())?;
                     document.visible("notification-progress", notification.progress.is_some())?;
                     document.visible(
                         "notification-urgency-critical",
@@ -1325,6 +1381,10 @@ impl NotificationHost {
                     Ok(())
                 })
                 .map_err(|error| format!("project notification: {error:?}"))?;
+            let rect = self.toast_rect();
+            runtime
+                .move_resize(self.surface, rect.x, rect.y, rect.width as u32, rect.height as u32)
+                .map_err(|error| format!("resize notification: {error:?}"))?;
             runtime
                 .show(self.surface)
                 .map_err(|error| format!("show notification: {error:?}"))?;
@@ -1335,6 +1395,12 @@ impl NotificationHost {
         }
         expiry_error.map_or(Ok(()), Err)
     }
+}
+
+/// Local `HH:MM` for a receive time in Unix milliseconds; `None` when it is out of range.
+fn clock_text(received_at_ms: u64) -> Option<String> {
+    let time = chrono::DateTime::from_timestamp_millis(i64::try_from(received_at_ms).ok()?)?;
+    Some(time.with_timezone(&chrono::Local).format("%H:%M").to_string())
 }
 
 pub(super) fn display_text(value: &str, max_chars: usize) -> Cow<'_, str> {
