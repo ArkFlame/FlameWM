@@ -75,6 +75,41 @@ pub(crate) const fn pointer_hit_suppressed_for(released: bool, keyboard_on: bool
     released && !keyboard_on
 }
 
+/// The surface that owns the hidden cursor: the pointer's surface, and only while the client asks for a
+/// hidden cursor and that same surface holds the keyboard. Any other combination owns nothing, so the
+/// desktop cursor shows. Pure, so every transition is testable without a seat.
+pub(crate) fn hidden_cursor_owner<T: PartialEq + Clone>(
+    requested_hidden: bool,
+    pointer: Option<&T>,
+    keyboard: Option<&T>,
+) -> Option<T> {
+    match (requested_hidden, pointer, keyboard) {
+        (true, Some(pointer), Some(keyboard)) if pointer == keyboard => Some(pointer.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a hidden image from the client is shown. It is shown only while a hidden-cursor owner holds
+/// it, unless the kill switch is off (then the old behaviour shows it unconditionally).
+pub(crate) const fn shows_hidden_cursor(owner_present: bool, clamp: bool) -> bool {
+    owner_present || !clamp
+}
+
+/// Whether an active lock or confine must end: it is active but its surface may no longer hold it.
+pub(crate) const fn constraint_must_release(active: bool, allowed: bool) -> bool {
+    active && !allowed
+}
+
+/// Whether a pointer constraint may be active for a surface. `managed` is `Some(focused)` for a managed
+/// window, `None` for an unmanaged or layer surface. Every surface needs the keyboard, as in KWin
+/// (`pointer_input.cpp:706-715`: constraints need the active window and its pointer surface).
+pub(crate) const fn constraint_allowed_for(managed: Option<bool>, keyboard_on: bool) -> bool {
+    match managed {
+        None => keyboard_on,
+        Some(focused) => focused && keyboard_on,
+    }
+}
+
 /// Kill switch: `FLAMEWM_POINTER_CAPTURE_CLAMP=0` turns the clamp, the lock-hint warp and the warped
 /// re-delivery off, restoring the behaviour from before commit 0118aaa62. Read once.
 pub(crate) fn clamp_enabled() -> bool {
@@ -192,10 +227,10 @@ pub(crate) fn capture_key_matches(
 }
 
 impl State {
-    /// Whether a constraint on `surface` may be active now: a managed window's constraint needs that
-    /// window to hold keyboard focus. A constraint on a managed window is wanted only while that window
-    /// holds keyboard focus. Other surfaces (layers, popups, unmanaged) keep the protocol rule: active
-    /// while the pointer is over them.
+    /// Whether a constraint on `surface` may be active now. Every surface needs the keyboard: a managed
+    /// window must also be the focused window, and layers, popups and unmanaged surfaces need the
+    /// keyboard themselves. A constraint is never active on a surface that is not the active window,
+    /// as KWin rules (`pointer_input.cpp:706-715`).
     /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
         self.constraint_focus_allowed_for(surface, self.window_for_surface_cached(surface))
@@ -215,10 +250,8 @@ impl State {
             return true;
         }
         // The lookup answers both "is this a managed window" and "does it hold focus".
-        match window {
-            None => true,
-            Some(window) => Some(window) == self.focused && self.keyboard_on(surface),
-        }
+        let focused = window.map(|window| Some(window) == self.focused);
+        constraint_allowed_for(focused, self.keyboard_on(surface))
     }
 
     /// Whether the seat's keyboard focus is exactly `surface`. A layer or popup holding the
@@ -229,12 +262,57 @@ impl State {
             .is_some_and(|keyboard| keyboard.current_focus().as_ref() == Some(surface))
     }
 
-    /// Whether the hidden-cursor owner still holds the keyboard. No owner, or an owner whose surface lost
-    /// the keyboard to any other surface (another window, desktop, layer, popup), is false: the desktop
-    /// cursor is then due, whatever the pointer hovers.
-    pub(crate) fn hidden_cursor_keeps_keyboard(&self) -> bool {
-        let owner = HIDDEN_CURSOR.with(|cell| cell.borrow().clone());
-        owner.is_some_and(|owner| self.keyboard_on(&owner))
+    /// Re-derives the hidden-cursor owner from the pointer's surface and the keyboard (`hidden_cursor_owner`)
+    /// and stores it. A change drops the cached capture and re-resolves the cursor image. Runs outside
+    /// smithay's pointer dispatch only: it reads the seat keyboard, and callers pass the pointer focus.
+    pub(crate) fn sync_hidden_cursor_owner(&mut self, pointer_focus: Option<&WlSurface>) {
+        if !clamp_enabled() {
+            return;
+        }
+        let requested = matches!(self.client_cursor_status, CursorImageStatus::Hidden);
+        let keyboard = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        let owner = hidden_cursor_owner(requested, pointer_focus, keyboard.as_ref());
+        let changed = HIDDEN_CURSOR.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let changed = *cell != owner;
+            *cell = owner;
+            changed
+        });
+        if changed {
+            self.clear_captured_rect();
+            self.refresh_cursor_status();
+        }
+    }
+
+    /// The client's cursor request as it is shown. A hidden image is shown only while a hidden-cursor
+    /// owner exists (see `shows_hidden_cursor`); otherwise the desktop cursor is due.
+    pub(crate) fn displayed_client_cursor(&self) -> CursorImageStatus {
+        let owner_present = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
+        match &self.client_cursor_status {
+            CursorImageStatus::Hidden if !shows_hidden_cursor(owner_present, clamp_enabled()) => {
+                CursorImageStatus::default_named()
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Releases the pointer focus surface's lock or confine when it is active but no longer allowed:
+    /// keyboard focus moved, the switcher opened, or a lock started. It only releases. Activation stays
+    /// with the motion sync, which also checks the region.
+    pub(crate) fn release_unwanted_pointer_constraint(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(surface) = pointer.current_focus() else {
+            return;
+        };
+        let active = self.constraint_active_on(&surface);
+        if constraint_must_release(active, self.constraint_focus_allowed(&surface)) {
+            self.release_constraint(&surface, &pointer);
+        }
     }
 
     /// Whether a hidden cursor may capture the window `id` now: fullscreen on any backend, or X11
@@ -344,9 +422,14 @@ impl State {
             let id = self.window_for_surface(&back.surface);
             let allowed = id.is_some_and(|id| self.hidden_capture_ok(id));
             if released_owner_restores_hidden(back.was_hidden, allowed) {
-                // The game kept its hidden cursor while away: the owner and its cursor come back.
-                HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = Some(back.surface));
+                // The game kept its hidden cursor while away. The request comes back, and the owner is
+                // re-derived: it returns only if the pointer is on the game as well as the keyboard.
                 self.client_cursor_status = CursorImageStatus::Hidden;
+                let pointer_focus = self
+                    .seat
+                    .get_pointer()
+                    .and_then(|pointer| pointer.current_focus());
+                self.sync_hidden_cursor_owner(pointer_focus.as_ref());
                 self.refresh_cursor_status();
             }
         }
@@ -483,16 +566,13 @@ impl State {
             self.capture_resync_pending = stale_resync_restamp(hidden, current);
             return false;
         }
-        let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
-            self.seat
-                .get_pointer()
-                .and_then(|pointer| pointer.current_focus())
-        } else {
-            None
-        };
         let was_owned = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
-        let owned = owner.is_some();
-        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = owner);
+        let pointer_focus = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus());
+        self.sync_hidden_cursor_owner(pointer_focus.as_ref());
+        let owned = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
         if owned || was_owned {
             self.apply_pointer_capture();
         }
@@ -1103,5 +1183,94 @@ mod tests {
         // The released record is unchanged by the repeat: suppression holds until return.
         assert!(pointer_hit_suppressed_for(true, false));
         assert!(!pointer_hit_suppressed_for(true, true));
+    }
+
+    /// Surface ids for the transition tests: a game, a desktop, a layer.
+    const GAME: u8 = 1;
+    const DESKTOP: u8 = 2;
+    const LAYER: u8 = 3;
+
+    /// `hidden_cursor_owner` with plain ids: `pointer` and `keyboard` are the surfaces under each focus.
+    fn owner(requested: bool, pointer: Option<u8>, keyboard: Option<u8>) -> Option<u8> {
+        hidden_cursor_owner(requested, pointer.as_ref(), keyboard.as_ref())
+    }
+
+    #[test]
+    fn hidden_cursor_needs_the_pointer_and_the_keyboard_on_the_same_surface() {
+        assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
+        assert_eq!(owner(true, Some(GAME), Some(DESKTOP)), None, "game unfocused");
+        assert_eq!(owner(true, Some(GAME), None), None, "no keyboard focus");
+        assert_eq!(owner(true, None, Some(GAME)), None, "pointer off every surface");
+        assert_eq!(owner(false, Some(GAME), Some(GAME)), None, "no hidden request");
+    }
+
+    #[test]
+    fn unfocused_game_that_hides_again_never_owns_the_cursor() {
+        // Keyboard moved to a layer while the game kept the pointer. The game re-sends its hidden image
+        // on every frame: the owner stays empty, so the desktop cursor is shown.
+        assert_eq!(owner(true, Some(GAME), Some(LAYER)), None);
+    }
+
+    #[test]
+    fn leaving_the_game_drops_the_owner_and_returning_restores_it() {
+        // Owned while the game has both pointer and keyboard.
+        assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
+        // Pointer moves to the desktop, keyboard still on the game: no owner, desktop cursor.
+        assert_eq!(owner(true, Some(DESKTOP), Some(GAME)), None);
+        // Pointer returns to the game: owned again without a new request.
+        assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
+    }
+
+    #[test]
+    fn keyboard_focus_moving_to_the_desktop_releases_the_owner() {
+        assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
+        // Desktop takes the keyboard while the pointer stays over the game: released.
+        assert_eq!(owner(true, Some(GAME), None), None);
+        // Keyboard returns to the game: the owner comes back with the pointer still on it.
+        assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
+    }
+
+    #[test]
+    fn withdrawing_the_hidden_request_ends_ownership() {
+        assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
+        assert_eq!(owner(false, Some(GAME), Some(GAME)), None);
+    }
+
+    #[test]
+    fn hidden_image_shows_only_with_an_owner_unless_the_kill_switch_is_off() {
+        assert!(shows_hidden_cursor(true, true), "owner present, clamp on");
+        assert!(!shows_hidden_cursor(false, true), "no owner, clamp on: desktop cursor");
+        assert!(shows_hidden_cursor(false, false), "kill switch off: old behaviour");
+        assert!(shows_hidden_cursor(true, false));
+    }
+
+    #[test]
+    fn constraint_is_released_only_when_active_and_no_longer_allowed() {
+        assert!(constraint_must_release(true, false), "active, focus lost");
+        assert!(!constraint_must_release(true, true), "active, still allowed");
+        assert!(!constraint_must_release(false, false), "nothing to release");
+        assert!(!constraint_must_release(false, true));
+    }
+
+    #[test]
+    fn every_surface_needs_the_keyboard_for_a_constraint() {
+        // Managed window: focused window and keyboard.
+        assert!(constraint_allowed_for(Some(true), true));
+        assert!(!constraint_allowed_for(Some(true), false), "focused but no keyboard");
+        assert!(!constraint_allowed_for(Some(false), true), "keyboard on a non-focused window");
+        // Unmanaged or layer surface: the keyboard alone decides. Before this fix it was always allowed.
+        assert!(constraint_allowed_for(None, true));
+        assert!(!constraint_allowed_for(None, false));
+    }
+
+    #[test]
+    fn switcher_or_lock_on_the_game_releases_its_constraint() {
+        // Switcher open: `constraint_blocked_by_switcher` denies every surface, so an active lock must go.
+        assert!(constraint_blocked_by_switcher(true, true));
+        let allowed_with_switcher = !constraint_blocked_by_switcher(true, true)
+            && constraint_allowed_for(Some(true), true);
+        assert!(constraint_must_release(true, allowed_with_switcher));
+        // Lock screen takes the keyboard: the game is no longer the focused window, so it is not allowed.
+        assert!(constraint_must_release(true, constraint_allowed_for(Some(false), false)));
     }
 }

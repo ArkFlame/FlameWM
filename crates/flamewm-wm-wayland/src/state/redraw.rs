@@ -611,7 +611,7 @@ impl State {
         let wanted = match self.decor_cursor {
             _ if titlebar_drag => CursorImageStatus::Named(CursorIcon::Grabbing),
             Some(icon) => CursorImageStatus::Named(icon),
-            None => self.client_cursor_status.clone(),
+            None => self.displayed_client_cursor(),
         };
         if wanted != self.cursor_status {
             self.cursor_status = wanted;
