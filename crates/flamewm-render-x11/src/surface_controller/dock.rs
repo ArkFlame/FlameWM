@@ -220,7 +220,10 @@ impl SurfaceController {
         bar: Option<u32>,
     ) -> Result<(), String> {
         let display = self.display;
-        let (root_w, root_h) = self.root_geometry();
+        // The strut is published in device pixels, like the window size and the bar thickness, and the
+        // WM divides it by the XWayland client scale. Root and origin must be device too: the logical
+        // `root_geometry()` with a device-sized window under-reserved every bar by the scale factor.
+        let (root_w, root_h) = crate::app::display_extent(self.display, self.screen);
         let instance = self.instance_mut(id)?;
         if instance.role != SurfaceRole::Dock {
             return Err("set_dock_frame requires a dock surface".to_string());
@@ -238,6 +241,7 @@ impl SurfaceController {
         instance.app.dock_corner_radius = corner_radius;
         publish_dock_corner_radius(display, instance.app.window, corner_radius);
         let (x, y) = instance.origin;
+        let (x, y) = (crate::device_scale::to_x(x), crate::device_scale::to_x(y));
         let (w, h) = (instance.app.width, instance.app.height);
         crate::app::apply_dock_strut(
             instance.app.display,

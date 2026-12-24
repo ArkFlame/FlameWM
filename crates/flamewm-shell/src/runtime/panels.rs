@@ -97,12 +97,17 @@ impl ShellSurfaces {
             );
             panel.set_logical_size(placement.panel.logical_size);
             panel.frame = frame;
-            let edge = frame.floating.then_some(match placement.panel.edge {
+            let declared_edge = match placement.panel.edge {
                 PanelEdge::Bottom => DockEdge::Bottom,
                 PanelEdge::Top => DockEdge::Top,
                 PanelEdge::Left => DockEdge::Left,
                 PanelEdge::Right => DockEdge::Right,
-            });
+            };
+            let edge = frame.floating.then_some(declared_edge);
+            // The strut always names the bar's edge. Without it a classic bar on a secondary output
+            // (not flush with the layout edge) matches no root-edge inference and reserves nothing,
+            // so maximize and tiling ran over it. The corner mask and band stay floating-only.
+            let strut_edge = Some(declared_edge);
             let radius = if frame.floating {
                 u32::try_from(panel.corner_radius()).unwrap_or(0)
             } else {
@@ -118,7 +123,7 @@ impl ShellSurfaces {
                 })
                 .map_err(|error| format!("panel corner paint: {error:?}"))?;
             runtime
-                .set_dock_frame(record.panel, edge, radius, None)
+                .set_dock_frame(record.panel, strut_edge, radius, None)
                 .map_err(|error| format!("panel dock frame: {error:?}"))?;
             // Floating: the window is the bar plus the margin strip, so shape it to the bar band and
             // route strip pointers to the entries. Classic: the whole window is the bar.
