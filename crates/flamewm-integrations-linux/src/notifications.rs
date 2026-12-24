@@ -148,6 +148,8 @@ struct Notification {
     sender: Option<String>,
     image_ticket: Option<Arc<()>>,
     expires_at: Option<Instant>,
+    /// Wall-clock receive time of the latest update, shown as the toast timestamp.
+    received_at_ms: u64,
     /// Resident notifications stay on screen after one of their actions is invoked.
     resident: bool,
 }
@@ -677,6 +679,14 @@ impl NotificationProvider {
     /// The newest active toast alone (highest server-assigned id): the one view the toast surface
     /// shows, without copying every other active view and its icon pixels.
     #[must_use]
+    /// Receive time of the newest active notification, in milliseconds since the Unix epoch.
+    pub fn newest_active_received_ms(&self) -> Option<u64> {
+        self.notifications
+            .values()
+            .next_back()
+            .map(|notification| notification.received_at_ms)
+    }
+
     pub fn newest_active(&self) -> Option<NotificationView> {
         self.notifications
             .values()
@@ -983,6 +993,7 @@ fn notify(
                 sender: sender.map(str::to_owned),
                 image_ticket,
                 expires_at: expiration(timeout, urgency).map(|duration| now + duration),
+                received_at_ms,
                 resident: parsed.resident,
             },
         );

@@ -475,6 +475,7 @@ fn id_allocation_wraps_without_reusing_live_ids() {
             image_ticket: None,
             expires_at: None,
             resident: false,
+            received_at_ms: 0,
         },
     );
     let mut next = u32::MAX;
@@ -515,6 +516,7 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
                 image_ticket: None,
                 expires_at: None,
                 resident: false,
+                received_at_ms: 0,
             },
         ),
         (
@@ -525,6 +527,7 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
                 image_ticket: None,
                 expires_at: Some(far),
                 resident: false,
+                received_at_ms: 0,
             },
         ),
         (
@@ -535,6 +538,7 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
                 image_ticket: None,
                 expires_at: Some(near),
                 resident: false,
+                received_at_ms: 0,
             },
         ),
     ]);
@@ -563,6 +567,7 @@ fn ui_queue_overflow_resets_to_authoritative_active_state() {
             image_ticket: None,
             expires_at: None,
             resident: false,
+            received_at_ms: 0,
         },
     )]);
     let mut updates = VecDeque::from(vec![
@@ -860,6 +865,7 @@ fn duplicate_id_matches_only_exact_content() {
         image_ticket: None,
         expires_at: None,
         resident: false,
+        received_at_ms: 0,
     };
     let active = BTreeMap::from([(7, notification(view.clone()))]);
     assert_eq!(duplicate_id(&active, &view, None), Some(7));

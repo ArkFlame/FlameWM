@@ -387,6 +387,7 @@ mod worker_tests {
                 image_ticket: Some(Arc::clone(&current)),
                 expires_at: None,
                 resident: false,
+                received_at_ms: 0,
             },
         )]);
         let mut updates = VecDeque::new();

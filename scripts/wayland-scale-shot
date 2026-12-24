@@ -81,6 +81,14 @@ RUST_BACKTRACE=1 \
   "$BIN_DIR/flamewm-wayland" >"$RUN/compositor.log" 2>&1 &
 wm_pid=$!
 timeout 3 tail -f /dev/null || true
+# SHOT_NOTIFY=1 sends three real notifications on the private bus, so the toast and the centre
+# have content to show. The app ids are fixed fixtures, not user data.
+if [[ "${SHOT_NOTIFY:-}" == 1 ]]; then
+  notify-send -a Mail -h string:desktop-entry:org.example.mail "New message" "Lunch at noon? Table for four by the window, if that works for everyone." || echo "FLAMEWM-SCALE-SHOT: notify-send failed (bus refused)" >&2
+  notify-send -a Chat -h string:desktop-entry:org.example.chat -u critical "Build failed" "Job 42 exited with status 1" || echo "FLAMEWM-SCALE-SHOT: notify-send failed (bus refused)" >&2
+  notify-send -a Updates -h string:desktop-entry:org.example.updates "3 updates available" "Restart to finish" || echo "FLAMEWM-SCALE-SHOT: notify-send failed (bus refused)" >&2
+  timeout 4 tail -f /dev/null || true
+fi
 
 # Optional driver: SHOT_ACTIONS=<script> runs inside the sandbox against this Xvfb (never :0), after
 # the settle, with xdotool on PATH when SHOT_TOOLS points at an unpacked xdotool tree. SHOT_DIR
