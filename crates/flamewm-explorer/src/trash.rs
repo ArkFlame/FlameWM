@@ -219,30 +219,10 @@ pub fn entry_for_stored(base: &Path, stored: &Path) -> io::Result<Option<TrashEn
     ))
 }
 
-/// Trash base of the filesystem mounted at `top` for uid `uid`, when that base already holds a `files`
-/// folder (so a sidebar row is shown only for a trash that exists). A symlinked base is never shown.
-#[must_use]
-pub fn mount_trash_base(top: &Path, uid: u32) -> Option<PathBuf> {
-    let base = flamewm_desktop_core::trash::top_directory_base(top, uid);
-    if fs::symlink_metadata(&base).ok()?.file_type().is_symlink() {
-        return None;
-    }
-    let meta = fs::symlink_metadata(base.join("files")).ok()?;
-    (meta.is_dir() && !meta.file_type().is_symlink()).then_some(base)
-}
-
 /// Refuses a trash base whose `info` or `files` folder, or (per-mount) the base itself, is unsafe to act on.
 /// A missing folder is not an error: it is an empty Trash.
 pub fn check_base(base: &Path) -> io::Result<()> {
     trash_dirs(base).map(|_| ())
-}
-
-/// Real uid of this process, read from `/proc/self/status`.
-#[must_use]
-pub fn current_uid() -> Option<u32> {
-    flamewm_desktop_core::trash::current_uid_from_proc(
-        &fs::read_to_string("/proc/self/status").ok()?,
-    )
 }
 
 /// Returns a destination path that does not exist, appending ` (restored N)` before the extension.
@@ -540,22 +520,7 @@ mod tests {
         fs::create_dir_all(&top).unwrap();
         fs::create_dir_all(elsewhere.join("files")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, top.join(".Trash-1000")).unwrap();
-        assert_eq!(mount_trash_base(&top, 1000), None);
         assert!(check_base(&top.join(".Trash-1000")).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mount_trash_base_needs_an_existing_files_folder() {
-        let root = std::env::temp_dir().join(format!("flamewm-trash-base-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert_eq!(mount_trash_base(&root, 1000), None);
-        fs::create_dir_all(root.join(".Trash-1000/files")).unwrap();
-        assert_eq!(
-            mount_trash_base(&root, 1000),
-            Some(root.join(".Trash-1000"))
-        );
         let _ = fs::remove_dir_all(&root);
     }
 

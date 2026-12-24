@@ -1251,24 +1251,26 @@ pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
     let mut places=base_places(home);
     // One mountinfo snapshot feeds both the removable and the network sections.
     let mountinfo=fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let uid=trash::current_uid();
-    for device in places::parse_mountinfo(&mountinfo) {
-        if probe::is_dir(&device.mount_point) {
-            let name=places::sanitize_label(&device.mount_point.file_name().unwrap_or_default().to_string_lossy());
-            // Nameless mounts are not listed, matching Dolphin's sidebar.
-            if name.is_empty() {continue;}
-            // A device with its own per-mount Trash (files deleted there, spec 1.0) gets a Trash row too.
-            let mount_trash=uid.and_then(|uid|trash::mount_trash_base(&device.mount_point,uid));
-            places.push(Place{name:name.clone(),path:device.mount_point,removable:true,group:PlaceGroup::Devices,icon:"usb",device:Some(format!("/dev/{}",device.block_name))});
-            if let Some(base)=mount_trash {
-                places.push(Place{name:format!("Trash ({name})"),path:base.join("files"),removable:false,group:PlaceGroup::Devices,icon:"trash",device:None});
-            }
-        }
-    }
+    places.extend(device_places(&mountinfo,probe::is_dir));
     places.extend(unmounted.iter().map(unmounted_place));
     // The network group stays hidden when nothing is mounted.
     places.extend(network_places(&mountinfo,&places::gvfs_root()));
     places
+}
+
+/// Devices-group rows for mounted removable media: one row per media mount (`/media`, `/run/media`,
+/// `/mnt`) whose mount point is a directory. A device's per-mount `.Trash-<uid>` never becomes a row:
+/// the Devices group lists drives only, so the sidebar shows Local Disk and the drives, nothing else.
+fn device_places(mountinfo:&str,is_dir:impl Fn(&Path)->bool)->Vec<Place> {
+    let mut out=Vec::new();
+    for device in places::parse_mountinfo(mountinfo) {
+        if !is_dir(&device.mount_point) {continue;}
+        let name=places::sanitize_label(&device.mount_point.file_name().unwrap_or_default().to_string_lossy());
+        // Nameless mounts are not listed, matching Dolphin's sidebar.
+        if name.is_empty() {continue;}
+        out.push(Place{name,path:device.mount_point,removable:true,group:PlaceGroup::Devices,icon:"usb",device:Some(format!("/dev/{}",device.block_name))});
+    }
+    out
 }
 
 /// Network locations from mountinfo text: cifs/nfs/sshfs/WebDAV mounts, and each share under the GVFS FUSE root.

@@ -34,6 +34,35 @@
         assert_eq!(row_slot_index(0, 0), -1);
         assert_eq!(row_slot_index(5, 3), 7);
     }
+    #[test] fn devices_group_lists_media_drives_and_no_trash_rows() {
+        // Real mount-table shape (user name replaced): root, EFI, an exfat stick and an ext4 SSD under
+        // /run/media, and a fuse GVFS mount. Each media mount also holds a `.Trash-1000` folder, which is
+        // not a mount and must not become a sidebar row.
+        let mountinfo = "\
+            34 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+            35 34 259:1 / /boot/efi rw,relatime shared:2 - vfat /dev/nvme0n1p1 rw\n\
+            1360 34 179:1 / /run/media/tester/Sandisk rw,nosuid,nodev,relatime shared:1074 - exfat /dev/mmcblk0p1 rw,uid=1000,gid=1000\n\
+            1567 34 8:1 / /run/media/tester/SDD rw,nosuid,nodev,noatime shared:1095 - ext4 /dev/sda1 rw,lazytime\n\
+            1801 34 0:61 / /run/user/1000/gvfs rw,nosuid,nodev,relatime shared:1200 - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000\n";
+        let rows = device_places(mountinfo, |_| true);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["Sandisk", "SDD"]);
+        for row in &rows {
+            assert_eq!(row.group, PlaceGroup::Devices);
+            assert_eq!(row.icon, "usb");
+            assert!(row.removable);
+            assert!(row.mounted());
+        }
+        assert_eq!(rows[0].device.as_deref(), Some("/dev/mmcblk0p1"));
+        assert_eq!(rows[1].device.as_deref(), Some("/dev/sda1"));
+        assert_eq!(rows[1].path, PathBuf::from("/run/media/tester/SDD"));
+        assert!(rows.iter().all(|row| row.icon != "trash" && !row.name.starts_with("Trash")));
+        // A mount whose directory is gone is dropped, not shown as an empty row.
+        let present = device_places(mountinfo, |path| path.ends_with("SDD"));
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].name, "SDD");
+    }
+
     #[test] fn lsblk_unmounted_partition_maps_to_unmounted_device_place() {
         let sample = r#"{"blockdevices":[{"name":"sdb","rm":true,"hotplug":true,"children":[
             {"name":"sdb1","rm":true,"hotplug":true,"fstype":"vfat","mountpoint":null,"label":"Backup"}]}]}"#;
