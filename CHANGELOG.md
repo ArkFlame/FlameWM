@@ -1,3 +1,10 @@
+## 0.2.62 — issues #469–#488
+
+- Wayland: pointer reaches secondary monitors, screencopy is no longer mirrored, minimize repaints at once (#471, #472, #488).
+- Wayland: accent colour and live cursor theme changes apply; taskbar icons resolve for mixed-case app IDs (#470, #475, #476).
+- Logout requests are delivered before the session exits (#473, #474).
+- Settings launches even without its desktop entry (#469).
+
 ## 0.2.61 — issues #447–#468
 
 - Dock: window state pills, hover previews, one icon per app (#451–#453).
