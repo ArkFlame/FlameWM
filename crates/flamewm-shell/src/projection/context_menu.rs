@@ -138,6 +138,22 @@ pub fn project_context_menu(
                         if checked { "✓" } else { "\u{200b}" }.to_owned(),
                     )?;
                 }
+                // A Wi-Fi row with a hardware-blocked radio is dimmed and marked; its click is refused.
+                let unavailable = menu_row.id == crate::taskbar::context_menu::STATUS_ROW_WIFI
+                    && !snapshot.system.network.wifi_hardware_enabled;
+                document.opacity(
+                    &id,
+                    if unavailable {
+                        DISABLED_ROW_OPACITY
+                    } else {
+                        1.0
+                    },
+                )?;
+                document.attribute(
+                    &id,
+                    "aria-disabled",
+                    if unavailable { "true" } else { "false" },
+                )?;
                 mark_menu_row(document, &id, overflow_highlight == Some(row))?;
             }
         }
@@ -290,6 +306,50 @@ mod tests {
                 Some(if checked { "true" } else { "false" })
             );
         }
+    }
+
+    #[test]
+    fn blocked_wifi_row_is_dimmed_and_marked_disabled() {
+        let mut snapshot = ShellSnapshot::default();
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .wifi_hardware_enabled = false;
+        let state = ContextMenuState {
+            kind: ContextMenuKind::StatusIndicator {
+                indicator: "network".to_owned(),
+            },
+            revision: 1,
+            output: None,
+            interaction: None,
+            anchor: None,
+        };
+        let mut inner = NullDocument;
+        let mut document = Recording::new(&mut inner);
+        project_context_menu(
+            &mut document,
+            &snapshot,
+            &SettingsSnapshot::new(1),
+            Some(&state),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            document.recorded.opacities["context-status-wifi"],
+            DISABLED_ROW_OPACITY
+        );
+        assert_eq!(
+            document
+                .recorded
+                .attribute("context-status-wifi", "aria-disabled"),
+            Some("true")
+        );
+        assert_eq!(
+            document
+                .recorded
+                .attribute("context-status-airplane", "aria-disabled"),
+            Some("false")
+        );
     }
 
     #[test]
