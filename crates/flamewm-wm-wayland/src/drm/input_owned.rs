@@ -18,12 +18,13 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
     DeviceCapability, Event, GestureBeginEvent, GestureEndEvent, GestureHoldBeginEvent,
     GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent,
-    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
-    PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent, TabletToolAxisEvent,
-    TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent,
-    TabletToolTipEvent, TabletToolTipState, TouchCancelEvent, TouchDownEvent, TouchEvent,
-    TouchFrameEvent, TouchMotionEvent, TouchSlot, TouchUpEvent, UnusedEvent,
+    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend,
+    InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionAbsoluteEvent, PointerMotionEvent, ProximityState, Switch, SwitchState,
+    SwitchToggleEvent, TabletToolAxisEvent, TabletToolButtonEvent, TabletToolDescriptor,
+    TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
+    TouchCancelEvent, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot,
+    TouchUpEvent, UnusedEvent,
 };
 use smithay::input::keyboard::Keycode;
 
@@ -144,7 +145,11 @@ pub enum TabletKind {
     Axis,
     Proximity(ProximityState),
     Tip(TabletToolTipState),
-    Button { button: u32, seat_count: u32, state: ButtonState },
+    Button {
+        button: u32,
+        seat_count: u32,
+        state: ButtonState,
+    },
 }
 
 /// Which touch event a [`Payload::Touch`] is.
@@ -176,8 +181,16 @@ pub enum Payload {
     DeviceAdded,
     DeviceRemoved,
     /// Evdev key code (`KEY_*`, without the xkb offset), its state, and the seat's pressed-key count.
-    Key { code: u32, state: KeyState, count: u32 },
-    Button { code: u32, state: ButtonState, count: u32 },
+    Key {
+        code: u32,
+        state: KeyState,
+        count: u32,
+    },
+    Button {
+        code: u32,
+        state: ButtonState,
+        count: u32,
+    },
     /// Per-axis values indexed by [`axis_index`]; `v120` is the high-resolution wheel value.
     Axis {
         amount: [Option<f64>; 2],
@@ -186,11 +199,24 @@ pub enum Payload {
         direction: [AxisRelativeDirection; 2],
     },
     /// Relative motion: accelerated and unaccelerated device deltas.
-    Motion { dx: f64, dy: f64, udx: f64, udy: f64 },
+    Motion {
+        dx: f64,
+        dy: f64,
+        udx: f64,
+        udy: f64,
+    },
     /// Absolute position, normalized to `0.0..=1.0` as libinput reports it.
-    Absolute { x: f64, y: f64 },
+    Absolute {
+        x: f64,
+        y: f64,
+    },
     /// A touch event. Up, cancel and frame carry no position; the fields are zero.
-    Touch { kind: TouchKind, slot: Option<u32>, x: f64, y: f64 },
+    Touch {
+        kind: TouchKind,
+        slot: Option<u32>,
+        x: f64,
+        y: f64,
+    },
     /// A gesture event. Fields a kind does not use are zero, and `scale` is `1.0` when unused.
     Gesture {
         kind: GestureKind,
@@ -203,9 +229,16 @@ pub enum Payload {
     },
     /// Any tablet tool event. Every tablet event also carries the tool axes, because smithay's
     /// `TabletToolEvent` trait (which each of them implements) includes all of them.
-    Tablet { tool: TabletToolDescriptor, axes: TabletAxes, kind: TabletKind },
+    Tablet {
+        tool: TabletToolDescriptor,
+        axes: TabletAxes,
+        kind: TabletKind,
+    },
     /// A switch toggle: the switch (`None` for a switch libinput does not name) and its new state.
-    Switch { switch: Option<Switch>, state: SwitchState },
+    Switch {
+        switch: Option<Switch>,
+        state: SwitchState,
+    },
 }
 
 /// Index of an axis in the two-element arrays of [`Payload::Axis`].
@@ -230,8 +263,12 @@ impl Ev {
     #[must_use]
     pub fn into_input_event(self) -> InputEvent<OwnedBackend> {
         match self.data {
-            Payload::DeviceAdded => InputEvent::DeviceAdded { device: self.device },
-            Payload::DeviceRemoved => InputEvent::DeviceRemoved { device: self.device },
+            Payload::DeviceAdded => InputEvent::DeviceAdded {
+                device: self.device,
+            },
+            Payload::DeviceRemoved => InputEvent::DeviceRemoved {
+                device: self.device,
+            },
             Payload::Key { .. } => InputEvent::Keyboard { event: self },
             Payload::Button { .. } => InputEvent::PointerButton { event: self },
             Payload::Axis { .. } => InputEvent::PointerAxis { event: self },
@@ -703,14 +740,26 @@ mod tests {
     }
 
     fn ev(device: &Dev, time_usec: u64, data: Payload) -> Ev {
-        Ev { device: device.clone(), time_usec, data }
+        Ev {
+            device: device.clone(),
+            time_usec,
+            data,
+        }
     }
 
     #[test]
     fn key_maps_to_xkb_keycode_and_keyboard_variant() {
         let keyboard = dev("kbd", &[DeviceCapability::Keyboard]);
-        let event = ev(&keyboard, 42, Payload::Key { code: 30, state: KeyState::Pressed, count: 1 })
-            .into_input_event();
+        let event = ev(
+            &keyboard,
+            42,
+            Payload::Key {
+                code: 30,
+                state: KeyState::Pressed,
+                count: 1,
+            },
+        )
+        .into_input_event();
         match event {
             InputEvent::Keyboard { event } => {
                 assert_eq!(event.key_code().raw(), 38, "evdev 30 is xkb 38");
@@ -726,24 +775,50 @@ mod tests {
     fn every_payload_maps_to_its_own_variant() {
         let d = dev("d", &[DeviceCapability::Pointer]);
         let cases: Vec<(Payload, fn(&InputEvent<OwnedBackend>) -> bool)> = vec![
-            (Payload::DeviceAdded, |e| matches!(e, InputEvent::DeviceAdded { .. })),
-            (Payload::DeviceRemoved, |e| matches!(e, InputEvent::DeviceRemoved { .. })),
+            (Payload::DeviceAdded, |e| {
+                matches!(e, InputEvent::DeviceAdded { .. })
+            }),
+            (Payload::DeviceRemoved, |e| {
+                matches!(e, InputEvent::DeviceRemoved { .. })
+            }),
             (
-                Payload::Button { code: 272, state: ButtonState::Pressed, count: 1 },
+                Payload::Button {
+                    code: 272,
+                    state: ButtonState::Pressed,
+                    count: 1,
+                },
                 |e| matches!(e, InputEvent::PointerButton { .. }),
             ),
-            (Payload::Motion { dx: 1.0, dy: 0.0, udx: 1.0, udy: 0.0 }, |e| {
-                matches!(e, InputEvent::PointerMotion { .. })
-            }),
+            (
+                Payload::Motion {
+                    dx: 1.0,
+                    dy: 0.0,
+                    udx: 1.0,
+                    udy: 0.0,
+                },
+                |e| matches!(e, InputEvent::PointerMotion { .. }),
+            ),
             (Payload::Absolute { x: 0.5, y: 0.5 }, |e| {
                 matches!(e, InputEvent::PointerMotionAbsolute { .. })
             }),
-            (Payload::Touch { kind: TouchKind::Down, slot: Some(0), x: 0.1, y: 0.2 }, |e| {
-                matches!(e, InputEvent::TouchDown { .. })
-            }),
-            (Payload::Touch { kind: TouchKind::Frame, slot: None, x: 0.0, y: 0.0 }, |e| {
-                matches!(e, InputEvent::TouchFrame { .. })
-            }),
+            (
+                Payload::Touch {
+                    kind: TouchKind::Down,
+                    slot: Some(0),
+                    x: 0.1,
+                    y: 0.2,
+                },
+                |e| matches!(e, InputEvent::TouchDown { .. }),
+            ),
+            (
+                Payload::Touch {
+                    kind: TouchKind::Frame,
+                    slot: None,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                |e| matches!(e, InputEvent::TouchFrame { .. }),
+            ),
             (
                 Payload::Gesture {
                     kind: GestureKind::PinchEnd,
@@ -757,13 +832,19 @@ mod tests {
                 |e| matches!(e, InputEvent::GesturePinchEnd { .. }),
             ),
             (
-                Payload::Switch { switch: Some(Switch::Lid), state: SwitchState::On },
+                Payload::Switch {
+                    switch: Some(Switch::Lid),
+                    state: SwitchState::On,
+                },
                 |e| matches!(e, InputEvent::SwitchToggle { .. }),
             ),
         ];
         for (payload, expect) in cases {
             let event = ev(&d, 1, payload.clone()).into_input_event();
-            assert!(expect(&event), "payload {payload:?} mapped to the wrong variant");
+            assert!(
+                expect(&event),
+                "payload {payload:?} mapped to the wrong variant"
+            );
         }
     }
 
@@ -771,7 +852,18 @@ mod tests {
     fn batch_keeps_libinput_order() {
         let d = dev("d", &[DeviceCapability::Pointer]);
         let batch: Vec<Ev> = (0..64)
-            .map(|i| ev(&d, i, Payload::Motion { dx: i as f64, dy: 0.0, udx: 0.0, udy: 0.0 }))
+            .map(|i| {
+                ev(
+                    &d,
+                    i,
+                    Payload::Motion {
+                        dx: i as f64,
+                        dy: 0.0,
+                        udx: 0.0,
+                        udy: 0.0,
+                    },
+                )
+            })
             .collect();
         let order: Vec<u64> = batch
             .into_iter()
@@ -793,13 +885,19 @@ mod tests {
                 amount: [None, Some(-15.0)],
                 v120: [None, Some(-120.0)],
                 source: AxisSource::Wheel,
-                direction: [AxisRelativeDirection::Identical, AxisRelativeDirection::Inverted],
+                direction: [
+                    AxisRelativeDirection::Identical,
+                    AxisRelativeDirection::Inverted,
+                ],
             },
         );
         assert_eq!(event.amount(Axis::Horizontal), None);
         assert_eq!(event.amount(Axis::Vertical), Some(-15.0));
         assert_eq!(event.amount_v120(Axis::Vertical), Some(-120.0));
-        assert_eq!(event.relative_direction(Axis::Vertical), AxisRelativeDirection::Inverted);
+        assert_eq!(
+            event.relative_direction(Axis::Vertical),
+            AxisRelativeDirection::Inverted
+        );
     }
 
     #[test]

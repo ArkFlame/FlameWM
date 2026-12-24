@@ -31,9 +31,12 @@ use smithay::backend::input::{
 };
 use smithay::backend::session::{AsErrno, Session};
 use smithay::input::keyboard::LedState;
-use smithay::reexports::input::{self as libinput, Device as LibDevice, Libinput, LibinputInterface};
+use smithay::reexports::input::{
+    self as libinput, Device as LibDevice, Libinput, LibinputInterface,
+};
 
 // The `input` crate exposes its accessors as traits; each one must be in scope to call it.
+use libinput::event::EventTrait;
 use libinput::event::gesture::{
     GestureEndEvent, GestureEventCoordinates, GestureEventTrait, GesturePinchEventTrait,
 };
@@ -42,11 +45,8 @@ use libinput::event::pointer::{Axis as LibAxis, PointerEventTrait, PointerScroll
 use libinput::event::switch::SwitchEventTrait;
 use libinput::event::tablet_tool::TabletToolEventTrait;
 use libinput::event::touch::{TouchEventPosition, TouchEventTrait};
-use libinput::event::{EventTrait};
 
-use super::input_owned::{
-    DeviceInfo, Dev, Ev, Payload, TabletAxes, TabletKind, TouchKind,
-};
+use super::input_owned::{Dev, DeviceInfo, Ev, Payload, TabletAxes, TabletKind, TouchKind};
 // Explicit, not `super::*`: the glob would bring smithay's `Event` trait into scope, which makes
 // `device()` on a libinput event ambiguous.
 use super::{Drm, input, outputs};
@@ -72,9 +72,16 @@ pub enum ToMain {
     /// The events of one dispatch, in libinput order.
     Events(Vec<Ev>),
     /// libinput asks for a device. Open it through the session and answer on `reply`.
-    Open { path: PathBuf, flags: i32, reply: SyncSender<Result<OwnedFd, i32>> },
+    Open {
+        path: PathBuf,
+        flags: i32,
+        reply: SyncSender<Result<OwnedFd, i32>>,
+    },
     /// libinput releases a device. Close it through the session.
     Close(OwnedFd),
+    /// libinput was suspended. Sent after the last batch that came before the suspend, so the main
+    /// loop releases what those events held: the releases never arrive from a closed device.
+    Suspended,
 }
 
 /// Commands from the main loop to the libinput thread.
@@ -178,6 +185,12 @@ fn on_message(state: &mut State, drm: &Rc<RefCell<Drm>>, message: ToMain) {
         ToMain::Close(fd) => {
             let _ = drm.borrow_mut().session.close(fd);
         }
+        ToMain::Suspended => {
+            // Every event from before the suspend has been handled above, so these are the keys and
+            // buttons still held when the devices went away.
+            state.release_all_pressed_keys();
+            state.release_all_pressed_buttons();
+        }
     }
 }
 
@@ -201,7 +214,11 @@ impl LibinputInterface for Bridge {
         let (reply, answer) = sync_channel(1);
         if self
             .to_main
-            .send(ToMain::Open { path: path.to_owned(), flags, reply })
+            .send(ToMain::Open {
+                path: path.to_owned(),
+                flags,
+                reply,
+            })
             .is_err()
         {
             return Err(libc_eio());
@@ -272,9 +289,15 @@ fn run(
     let realtime = flamewm_integrations_linux::realtime::boost_calling_thread_realtime();
     eprintln!(
         "flamewm-wayland: libinput thread {}",
-        if realtime { "realtime" } else { "normal priority" }
+        if realtime {
+            "realtime"
+        } else {
+            "normal priority"
+        }
     );
-    let mut libinput = Libinput::new_with_udev(Bridge { to_main: to_main.clone() });
+    let mut libinput = Libinput::new_with_udev(Bridge {
+        to_main: to_main.clone(),
+    });
     if libinput.udev_assign_seat(seat).is_err() {
         let _ = to_main.send(ToMain::SeatFailed);
         return;
@@ -348,6 +371,7 @@ impl Worker {
             Command::Suspend => {
                 if self.lifecycle.suspend() {
                     self.libinput.suspend();
+                    let _ = self.to_main.send(ToMain::Suspended);
                 }
             }
             Command::Resume => {
@@ -409,13 +433,21 @@ impl Worker {
                         keyboard: device.has_capability(libinput::DeviceCapability::Keyboard),
                         pointer: device.has_capability(libinput::DeviceCapability::Pointer),
                     });
-                    Some(Ev { device: dev, time_usec: 0, data: Payload::DeviceAdded })
+                    Some(Ev {
+                        device: dev,
+                        time_usec: 0,
+                        data: Payload::DeviceAdded,
+                    })
                 }
                 libinput::event::DeviceEvent::Removed(removed) => {
                     let device = removed.device();
                     let dev = self.dev_for(&device);
                     self.devices.retain(|known| known.handle != device);
-                    Some(Ev { device: dev, time_usec: 0, data: Payload::DeviceRemoved })
+                    Some(Ev {
+                        device: dev,
+                        time_usec: 0,
+                        data: Payload::DeviceRemoved,
+                    })
                 }
                 _ => None,
             },
@@ -452,7 +484,11 @@ impl Worker {
                     libinput::event::switch::SwitchState::Off => SwitchState::Off,
                     libinput::event::switch::SwitchState::On => SwitchState::On,
                 };
-                Some(Ev { device: dev, time_usec: toggle.time_usec(), data: Payload::Switch { switch, state } })
+                Some(Ev {
+                    device: dev,
+                    time_usec: toggle.time_usec(),
+                    data: Payload::Switch { switch, state },
+                })
             }
             // Tablet pad events are not surfaced, as smithay's libinput backend does not surface them.
             _ => None,
@@ -496,17 +532,19 @@ impl Worker {
                         code: button.button(),
                         state: match button.button_state() {
                             libinput::event::pointer::ButtonState::Pressed => ButtonState::Pressed,
-                            libinput::event::pointer::ButtonState::Released => ButtonState::Released,
+                            libinput::event::pointer::ButtonState::Released => {
+                                ButtonState::Released
+                            }
                         },
                         count: button.seat_button_count(),
                     },
                 })
             }
-            PointerEvent::ScrollWheel(scroll) => Some(self.axis_event(
-                &scroll,
-                AxisSource::Wheel,
-                |axis| Some(scroll.scroll_value_v120(axis)),
-            )),
+            PointerEvent::ScrollWheel(scroll) => {
+                Some(self.axis_event(&scroll, AxisSource::Wheel, |axis| {
+                    Some(scroll.scroll_value_v120(axis))
+                }))
+            }
             PointerEvent::ScrollFinger(scroll) => {
                 Some(self.axis_event(&scroll, AxisSource::Finger, |_| None))
             }
@@ -533,7 +571,10 @@ impl Worker {
         let mut amount = [None; 2];
         let mut wheel_v120 = [None; 2];
         let mut direction = [AxisRelativeDirection::Identical; 2];
-        for (index, axis) in [LibAxis::Horizontal, LibAxis::Vertical].into_iter().enumerate() {
+        for (index, axis) in [LibAxis::Horizontal, LibAxis::Vertical]
+            .into_iter()
+            .enumerate()
+        {
             if scroll.has_axis(axis) {
                 amount[index] = Some(scroll.scroll_value(axis));
                 wheel_v120[index] = v120(axis);
@@ -547,7 +588,12 @@ impl Worker {
         Ev {
             device: self.dev_for(&device),
             time_usec: scroll.time_usec(),
-            data: Payload::Axis { amount, v120: wheel_v120, source, direction },
+            data: Payload::Axis {
+                amount,
+                v120: wheel_v120,
+                source,
+                direction,
+            },
         }
     }
 
@@ -571,50 +617,106 @@ impl Worker {
                 motion.x_transformed(1),
                 motion.y_transformed(1),
             ),
-            TouchEvent::Up(up) => (TouchKind::Up, up.device(), up.time_usec(), up.slot(), 0.0, 0.0),
-            TouchEvent::Cancel(cancel) => {
-                (TouchKind::Cancel, cancel.device(), cancel.time_usec(), cancel.slot(), 0.0, 0.0)
-            }
-            TouchEvent::Frame(frame) => (TouchKind::Frame, frame.device(), frame.time_usec(), None, 0.0, 0.0),
+            TouchEvent::Up(up) => (
+                TouchKind::Up,
+                up.device(),
+                up.time_usec(),
+                up.slot(),
+                0.0,
+                0.0,
+            ),
+            TouchEvent::Cancel(cancel) => (
+                TouchKind::Cancel,
+                cancel.device(),
+                cancel.time_usec(),
+                cancel.slot(),
+                0.0,
+                0.0,
+            ),
+            TouchEvent::Frame(frame) => (
+                TouchKind::Frame,
+                frame.device(),
+                frame.time_usec(),
+                None,
+                0.0,
+                0.0,
+            ),
             _ => return None,
         };
         let dev = self.dev_for(&device);
-        Some(Ev { device: dev, time_usec, data: Payload::Touch { kind, slot, x, y } })
+        Some(Ev {
+            device: dev,
+            time_usec,
+            data: Payload::Touch { kind, slot, x, y },
+        })
     }
 
     fn convert_gesture(&mut self, gesture: libinput::event::GestureEvent) -> Option<Ev> {
-        use libinput::event::GestureEvent;
-        use libinput::event::gesture::{GesturePinchEvent, GestureSwipeEvent, GestureHoldEvent};
         use super::input_owned::GestureKind;
-        let gesture_payload = |kind, fingers, cancelled, dx, dy, scale, rotation| Payload::Gesture {
-            kind,
-            fingers,
-            cancelled,
-            dx,
-            dy,
-            scale,
-            rotation,
-        };
+        use libinput::event::GestureEvent;
+        use libinput::event::gesture::{GestureHoldEvent, GesturePinchEvent, GestureSwipeEvent};
+        let gesture_payload =
+            |kind, fingers, cancelled, dx, dy, scale, rotation| Payload::Gesture {
+                kind,
+                fingers,
+                cancelled,
+                dx,
+                dy,
+                scale,
+                rotation,
+            };
         let (device, time_usec, data) = match gesture {
             GestureEvent::Swipe(GestureSwipeEvent::Begin(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::SwipeBegin, event.finger_count() as u32, false, 0.0, 0.0, 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::SwipeBegin,
+                    event.finger_count() as u32,
+                    false,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
             ),
             GestureEvent::Swipe(GestureSwipeEvent::Update(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::SwipeUpdate, 0, false, event.dx(), event.dy(), 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::SwipeUpdate,
+                    0,
+                    false,
+                    event.dx(),
+                    event.dy(),
+                    1.0,
+                    0.0,
+                ),
             ),
             GestureEvent::Swipe(GestureSwipeEvent::End(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::SwipeEnd, 0, event.cancelled(), 0.0, 0.0, 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::SwipeEnd,
+                    0,
+                    event.cancelled(),
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
             ),
             GestureEvent::Pinch(GesturePinchEvent::Begin(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::PinchBegin, event.finger_count() as u32, false, 0.0, 0.0, 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::PinchBegin,
+                    event.finger_count() as u32,
+                    false,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
             ),
             GestureEvent::Pinch(GesturePinchEvent::Update(event)) => (
                 event.device(),
@@ -632,22 +734,50 @@ impl Worker {
             GestureEvent::Pinch(GesturePinchEvent::End(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::PinchEnd, 0, event.cancelled(), 0.0, 0.0, 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::PinchEnd,
+                    0,
+                    event.cancelled(),
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
             ),
             GestureEvent::Hold(GestureHoldEvent::Begin(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::HoldBegin, event.finger_count() as u32, false, 0.0, 0.0, 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::HoldBegin,
+                    event.finger_count() as u32,
+                    false,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
             ),
             GestureEvent::Hold(GestureHoldEvent::End(event)) => (
                 event.device(),
                 event.time_usec(),
-                gesture_payload(GestureKind::HoldEnd, 0, event.cancelled(), 0.0, 0.0, 1.0, 0.0),
+                gesture_payload(
+                    GestureKind::HoldEnd,
+                    0,
+                    event.cancelled(),
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
             ),
             _ => return None,
         };
         let dev = self.dev_for(&device);
-        Some(Ev { device: dev, time_usec, data })
+        Some(Ev {
+            device: dev,
+            time_usec,
+            data,
+        })
     }
 
     fn convert_tablet(&mut self, tablet: libinput::event::TabletToolEvent) -> Option<Ev> {
@@ -712,7 +842,11 @@ impl Worker {
         Some(Ev {
             device: dev,
             time_usec,
-            data: Payload::Tablet { tool: tablet_descriptor(&tool), axes, kind },
+            data: Payload::Tablet {
+                tool: tablet_descriptor(&tool),
+                axes,
+                kind,
+            },
         })
     }
 }
@@ -786,12 +920,27 @@ fn device_info(device: &LibDevice) -> DeviceInfo {
         syspath: None,
     };
     for (libinput_cap, seat_cap) in [
-        (libinput::DeviceCapability::Keyboard, DeviceCapability::Keyboard),
-        (libinput::DeviceCapability::Pointer, DeviceCapability::Pointer),
+        (
+            libinput::DeviceCapability::Keyboard,
+            DeviceCapability::Keyboard,
+        ),
+        (
+            libinput::DeviceCapability::Pointer,
+            DeviceCapability::Pointer,
+        ),
         (libinput::DeviceCapability::Touch, DeviceCapability::Touch),
-        (libinput::DeviceCapability::TabletTool, DeviceCapability::TabletTool),
-        (libinput::DeviceCapability::TabletPad, DeviceCapability::TabletPad),
-        (libinput::DeviceCapability::Gesture, DeviceCapability::Gesture),
+        (
+            libinput::DeviceCapability::TabletTool,
+            DeviceCapability::TabletTool,
+        ),
+        (
+            libinput::DeviceCapability::TabletPad,
+            DeviceCapability::TabletPad,
+        ),
+        (
+            libinput::DeviceCapability::Gesture,
+            DeviceCapability::Gesture,
+        ),
         (libinput::DeviceCapability::Switch, DeviceCapability::Switch),
     ] {
         if device.has_capability(libinput_cap) {
@@ -808,12 +957,21 @@ mod tests {
     #[test]
     fn suspend_and_resume_act_only_on_a_change() {
         let mut lifecycle = Lifecycle::default();
-        assert!(!lifecycle.resume(), "resume before any suspend changes nothing");
+        assert!(
+            !lifecycle.resume(),
+            "resume before any suspend changes nothing"
+        );
         assert!(lifecycle.suspend());
-        assert!(!lifecycle.suspend(), "a second pause does not suspend libinput again");
+        assert!(
+            !lifecycle.suspend(),
+            "a second pause does not suspend libinput again"
+        );
         assert!(lifecycle.suspended);
         assert!(lifecycle.resume());
-        assert!(!lifecycle.resume(), "a second activation does not resume libinput again");
+        assert!(
+            !lifecycle.resume(),
+            "a second activation does not resume libinput again"
+        );
         assert!(!lifecycle.suspended);
     }
 

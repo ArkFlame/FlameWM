@@ -2,9 +2,9 @@
 
 use super::input_owned::Ev;
 use super::input_thread::Command;
-use smithay::backend::input::InputBackend;
 use super::*;
 use flamewm_api::pointer_controls::PointerControls;
+use smithay::backend::input::InputBackend;
 use smithay::reexports::input::{
     AccelProfile, Device, DeviceCapability, DeviceConfigResult, ScrollMethod,
 };

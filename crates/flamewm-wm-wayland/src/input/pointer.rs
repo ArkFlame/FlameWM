@@ -2755,7 +2755,8 @@ mod relative_order_tests {
     #[test]
     fn libinput_non_motion_input_flushes_relative_motion_first() {
         let drm = include_str!("../drm/input.rs");
-        let handle = body_of(drm, "pub(super) fn handle_input(");
+        // The gate lives in `dispatch_event`, which both the in-loop and the thread path call.
+        let handle = body_of(drm, "fn dispatch_event<B: InputBackend>(");
         let flush_gate = at(&handle, "must_flush_before(is_motion)");
         assert!(flush_gate < dispatch_at(&handle));
         assert!(flush_gate < at(&handle, "InputEvent::Keyboard {"));

@@ -468,7 +468,8 @@ pub(super) fn init_backend(
     // to K_OFF, so without libinput nothing — not even Ctrl+Alt+Fn — reaches anyone.
     {
         let input_drm = Rc::clone(&drm);
-        drm.borrow_mut().start_input(&input_drm);
+        drm.borrow_mut()
+            .start_input(&input_drm, state.pointer_controls);
     }
 
     // 8. The first frame.

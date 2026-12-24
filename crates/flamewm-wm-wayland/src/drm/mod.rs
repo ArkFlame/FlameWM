@@ -4683,19 +4683,25 @@ impl Drm {
     ///
     /// With `FLAMEWM_INPUT_THREAD=1` libinput runs on its own thread; any failure to start that falls
     /// back to the in-loop path, which is the default.
-    fn start_input(&mut self, drm: &Rc<RefCell<Drm>>) {
+    fn start_input(
+        &mut self,
+        drm: &Rc<RefCell<Drm>>,
+        controls: flamewm_api::pointer_controls::PointerControls,
+    ) {
         if self.libinput.is_some() || self.input_thread.is_some() {
             return;
         }
         if input_thread::enabled() {
-            let controls = flamewm_api::pointer_controls::PointerControls::default();
+            // The live controls, so a device the thread configures at add time matches the in-loop path.
             match input_thread::spawn(drm, &self.handle, self.seat.clone(), controls, self.leds) {
                 Ok(thread) => {
                     self.input_thread = Some(thread);
                     return;
                 }
                 Err(error) => {
-                    eprintln!("flamewm-wayland: libinput thread not started ({error}); in-loop input");
+                    eprintln!(
+                        "flamewm-wayland: libinput thread not started ({error}); in-loop input"
+                    );
                 }
             }
         }
@@ -4783,11 +4789,11 @@ impl Drm {
         let again = Rc::clone(drm);
         if let Err(error) =
             self.handle
-                .insert_source(Timer::from_duration(delay), move |_, (), _state| {
+                .insert_source(Timer::from_duration(delay), move |_, (), state| {
                     // A paint or input handler never holds the borrow across a timer, so this only waits
                     // for the current callback; if it is busy the retry is skipped and reported.
                     match again.try_borrow_mut() {
-                        Ok(mut d) => d.start_input(&again),
+                        Ok(mut d) => d.start_input(&again, state.pointer_controls),
                         Err(_) => eprintln!("flamewm-wayland: input retry skipped: drm busy"),
                     }
                     TimeoutAction::Drop
