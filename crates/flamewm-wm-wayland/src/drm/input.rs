@@ -581,6 +581,109 @@ mod motion_batch_tests {
             ]
         );
     }
+
+    /// One thing the loop receives: a flushed motion total or one discrete event.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Delivered {
+        Motion(Motion),
+        Discrete(u32),
+    }
+
+    /// A main-loop stall loses no input. Reports keep arriving while nothing flushes, and a discrete
+    /// event closes every 97th report. The oracle is the segment each discrete event closes: the
+    /// motion summed since the previous one, delivered before it. The batch must reproduce those
+    /// segments exactly, on the accelerated and the unaccelerated path, and the totals must equal the
+    /// sum of every injected report.
+    #[test]
+    fn stalled_loop_keeps_total_displacement_and_discrete_order() {
+        const REPORTS: u32 = 5000;
+        const EVERY: u32 = 97;
+        let mut batch = MotionBatch::default();
+        let mut delivered = Vec::new();
+        let mut oracle = Vec::new();
+        let mut segment = Motion {
+            dx: 0.0,
+            dy: 0.0,
+            udx: 0.0,
+            udy: 0.0,
+            time: 0,
+        };
+        let mut segment_reports = 0u32;
+        for step in 0..REPORTS {
+            // Integer deltas in -3..=3: every sum below is exact in f64.
+            let d = f64::from(step % 7) - 3.0;
+            batch.push(d, -d, 2.0 * d, -2.0 * d, step);
+            segment.dx += d;
+            segment.dy -= d;
+            segment.udx += 2.0 * d;
+            segment.udy -= 2.0 * d;
+            segment.time = step;
+            segment_reports += 1;
+            if step % EVERY == EVERY - 1 {
+                // A discrete event flushes the motion before it, as `handle_input` does.
+                if must_flush_before(false) {
+                    if let Some(motion) = batch.take() {
+                        delivered.push(Delivered::Motion(motion));
+                    }
+                }
+                delivered.push(Delivered::Discrete(step));
+                oracle.push(Delivered::Motion(segment));
+                oracle.push(Delivered::Discrete(step));
+                segment_reports = 0;
+                segment.dx = 0.0;
+                segment.dy = 0.0;
+                segment.udx = 0.0;
+                segment.udy = 0.0;
+            }
+        }
+        if let Some(motion) = batch.take() {
+            delivered.push(Delivered::Motion(motion));
+        }
+        if segment_reports > 0 {
+            oracle.push(Delivered::Motion(segment));
+        }
+
+        assert_eq!(
+            delivered, oracle,
+            "every segment and discrete event, in order"
+        );
+        let discrete = delivered
+            .iter()
+            .filter(|item| matches!(item, Delivered::Discrete(_)))
+            .count();
+        assert_eq!(
+            discrete,
+            (REPORTS / EVERY) as usize,
+            "no discrete event lost"
+        );
+        let motions = delivered.len() - discrete;
+        assert_eq!(
+            motions,
+            discrete + 1,
+            "the stall coalesces: one motion per discrete event plus the trailing batch"
+        );
+
+        let (mut dx, mut dy, mut udx, mut udy) = (0.0, 0.0, 0.0, 0.0);
+        for item in &delivered {
+            if let Delivered::Motion(motion) = item {
+                dx += motion.dx;
+                dy += motion.dy;
+                udx += motion.udx;
+                udy += motion.udy;
+            }
+        }
+        let expected_dx: f64 = (0..REPORTS).map(|step| f64::from(step % 7) - 3.0).sum();
+        assert_eq!(
+            (dx, dy, udx, udy),
+            (
+                expected_dx,
+                -expected_dx,
+                2.0 * expected_dx,
+                -2.0 * expected_dx
+            ),
+            "total displacement equals the sum of every injected report"
+        );
+    }
 }
 
 #[cfg(test)]
