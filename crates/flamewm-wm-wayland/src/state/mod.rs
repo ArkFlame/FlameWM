@@ -661,7 +661,7 @@ pub struct State {
     /// Smithay, so it paints the shared amber veil at this strength; see `flamewm_api::blue_light`.
     pub blue_light_intensity: u8,
     /// Set per paint when every warm output takes the hardware gamma table (V16-121 stage 3); the
-    /// shared veil element is then not built. Always false with `FLAMEWM_GAMMA_LUT` unset.
+    /// shared veil element is then not built. Always false with `FLAMEWM_GAMMA_LUT=0`.
     pub blue_light_veil_suppressed: bool,
     /// Smithay toplevels keyed by the model identifier.
     pub toplevels: Vec<(WindowId, ToplevelSurface)>,
