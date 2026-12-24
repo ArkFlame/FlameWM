@@ -20,9 +20,28 @@ use crate::cursor_warp::{local_inside, warp_accepted};
 struct PendingScroll {
     frame: Option<AxisFrame>,
     scheduled: bool,
+    /// Sub-step fraction carried per axis (`[horizontal, vertical]`) into the next event. `take`
+    /// leaves it alone: a fraction must outlive the frame that produced it.
+    step_residual: [f64; 2],
+}
+
+/// A finger or continuous scroll ends with a zero amount on the axis it leaves. The protocol
+/// requires an explicit `axis_stop` for those sources; without it clients never see the end of
+/// the gesture and keep their smooth or kinetic scroll open.
+fn scroll_ends(source: AxisSource, amount: Option<f64>) -> bool {
+    matches!(source, AxisSource::Finger | AxisSource::Continuous) && amount == Some(0.0)
 }
 
 impl PendingScroll {
+    /// Scales one discrete wheel amount and returns the whole steps it yields now. The fraction
+    /// stays per axis, so a step scaled below one still arrives once enough events add up.
+    fn scaled_steps(&mut self, axis: usize, steps: f64, scale: f64) -> i32 {
+        let total = self.step_residual[axis] + steps * scale;
+        let whole = total.trunc();
+        self.step_residual[axis] = total - whole;
+        whole as i32
+    }
+
     fn push(&mut self, frame: AxisFrame) {
         let Some(pending) = self.frame.as_mut() else {
             self.frame = Some(frame);
@@ -1770,19 +1789,24 @@ impl State {
         let source = event.source();
         // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
         let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
-        let mut frame = AxisFrame::new(time).source(source);
-        for axis in [Axis::Horizontal, Axis::Vertical] {
-            if let Some(amount) = event.amount(axis) {
-                frame = frame.value(axis, amount * scale);
-            }
-            if source == AxisSource::Wheel
-                && let Some(steps) = event.amount_v120(axis)
-            {
-                frame = frame.v120(axis, (f64::from(steps as i32) * scale).round() as i32);
-            }
-        }
         let first = PENDING_SCROLL.with(|pending| {
             let mut pending = pending.borrow_mut();
+            let mut frame = AxisFrame::new(time).source(source);
+            for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
+                let amount = event.amount(axis);
+                if let Some(amount) = amount {
+                    frame = frame.value(axis, amount * scale);
+                }
+                if scroll_ends(source, amount) {
+                    frame = frame.stop(axis);
+                }
+                if source == AxisSource::Wheel
+                    && let Some(steps) = event.amount_v120(axis)
+                {
+                    // Accumulated, not rounded per event: `round` zeroed every sub-step scroll.
+                    frame = frame.v120(axis, pending.scaled_steps(index, steps, scale));
+                }
+            }
             let first = !pending.scheduled;
             pending.push(frame);
             pending.scheduled = true;
@@ -2221,6 +2245,60 @@ mod client_mapping_tests {
         );
         assert!(!redundant_motion(true, false, true));
         assert!(!redundant_motion(false, true, true));
+    }
+}
+
+#[cfg(test)]
+mod scroll_step_tests {
+    use super::*;
+
+    /// A quarter-speed scroll on one-step reports: each report is 0.25 steps and rounds to zero
+    /// on its own. Rounding per event lost every one; the carried fraction keeps all of them.
+    #[test]
+    fn sub_step_reports_accumulate_instead_of_rounding_to_zero() {
+        let mut pending = PendingScroll::default();
+        let total: i32 = (0..100).map(|_| pending.scaled_steps(1, 1.0, 0.25)).sum();
+        assert_eq!(total, 25);
+        assert_eq!(pending.step_residual[1], 0.0);
+    }
+
+    #[test]
+    fn axes_keep_separate_fractions() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(pending.scaled_steps(0, 2.0, 0.25), 0);
+        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 0);
+        assert_eq!(pending.scaled_steps(0, 2.0, 0.25), 1);
+        assert_eq!(pending.scaled_steps(1, 0.0, 0.25), 0);
+    }
+
+    #[test]
+    fn negative_steps_truncate_toward_zero_and_stay_symmetric() {
+        let mut up_state = PendingScroll::default();
+        let up: i32 = (0..10).map(|_| up_state.scaled_steps(1, 120.0, 0.25)).sum();
+        let mut down_state = PendingScroll::default();
+        let down: i32 = (0..10)
+            .map(|_| down_state.scaled_steps(1, -120.0, 0.25))
+            .sum();
+        assert_eq!(up, 300);
+        assert_eq!(down, -300);
+    }
+
+    #[test]
+    fn finger_and_continuous_zero_amounts_end_the_scroll() {
+        assert!(scroll_ends(AxisSource::Finger, Some(0.0)));
+        assert!(scroll_ends(AxisSource::Continuous, Some(0.0)));
+        assert!(!scroll_ends(AxisSource::Finger, Some(3.5)));
+        assert!(!scroll_ends(AxisSource::Finger, None));
+        assert!(!scroll_ends(AxisSource::Wheel, Some(0.0)));
+    }
+
+    #[test]
+    fn take_keeps_the_fraction_for_the_next_frame() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 0);
+        pending.scheduled = true;
+        pending.take();
+        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 1);
     }
 }
 
