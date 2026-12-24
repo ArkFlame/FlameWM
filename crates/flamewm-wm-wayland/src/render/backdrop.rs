@@ -2,6 +2,8 @@
 
 use super::*;
 
+use smithay::backend::renderer::gles::GlesMapping;
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::{
     DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
 };
@@ -786,14 +788,6 @@ struct ReduceTargets {
 
 thread_local! {
     static REDUCE_TARGETS: std::cell::RefCell<Option<ReduceTargets>> = const { std::cell::RefCell::new(None) };
-    /// Storage of the last replaced reduced capture, handed back to the next `read_reduced_gpu`.
-    static SPARE_CAPTURE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
-/// Keeps a replaced reduced capture's storage for the next capture to reuse. Only the newest is kept,
-/// so the spare is one capture's worth of memory.
-pub(super) fn recycle_capture(pixels: Vec<u8>) {
-    SPARE_CAPTURE.set(pixels);
 }
 
 /// Draws `source` into `target` at exactly half size. Linear filtering samples the midpoint of every 2x2
@@ -820,17 +814,42 @@ fn halve(
     Ok(())
 }
 
-/// Box-averages `texture` to the stored size. The whole 4x4 blocks are averaged on the GPU (two exact 2x2
-/// halvings, so no sample ever leaves the texture) and only the quarter-size result is read back: 16x fewer
-/// bytes cross to the CPU than the strip readback. A partial last column or row (at most 3 pixels, absent when
-/// the size is divisible by 4) is averaged on the CPU from a tiny readback with the same rounding.
-fn read_reduced_gpu(
+/// The reduced capture still on the GPU: asynchronous readbacks of its quarter-size image and of the
+/// remainder rows and columns, plus a fence that signals once every one of them has been copied out.
+/// Mapping before `sync` has signalled would block the render thread on the whole queued scene.
+struct ReducedReadback {
+    sync: SyncPoint,
+    quarter: GlesMapping,
+    /// Full-width rows left below the last whole 4-row block (output height not divisible by 4).
+    bottom: Option<GlesMapping>,
+    /// Columns right of the last whole 4-column block, above the bottom rows (width not divisible by 4).
+    right: Option<GlesMapping>,
+}
+
+impl ReducedReadback {
+    /// Whether every queued copy has landed, so [`read_back_reduced`] returns without waiting.
+    fn ready(&self) -> bool {
+        self.sync.is_reached()
+    }
+}
+
+/// CPU copies of the readbacks, in the layout [`assemble_reduced`] reads.
+struct ReducedBytes {
+    quarter: Vec<u8>,
+    bottom: Vec<u8>,
+    right: Vec<u8>,
+}
+
+/// Queues the reduced copy of `texture` and returns without waiting for the GPU: two exact halvings,
+/// then one asynchronous pixel-buffer readback per region, then a fence after the last of them.
+/// GL executes commands in order, so the readbacks see the rendered scene and `texture` may be reused
+/// as soon as this returns.
+fn issue_reduced_gpu(
     renderer: &mut GlowRenderer,
     texture: &mut GlesTexture,
     dims: (usize, usize),
-    clock: &mut PhaseClock,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let (sw, sh) = stored_size(dims);
+) -> Result<ReducedReadback, Box<dyn Error>> {
+    use smithay::backend::renderer::{Frame as _, Renderer as _};
     let (fw, fh) = (dims.0 / DESKTOP_SCALE, dims.1 / DESKTOP_SCALE);
     if fw == 0 || fh == 0 {
         return Err("capture smaller than one block".into());
@@ -865,53 +884,125 @@ fn read_reduced_gpu(
         &mut targets.quarter,
         (fw, fh),
     )?;
-    clock.split("gpu_downscale");
-    // The reduced image reuses the storage of the capture it replaces; only a size change allocates.
-    let mut stored = SPARE_CAPTURE.take();
-    stored.clear();
-    stored.resize(sw * sh * 4, 0);
-    {
+    let quarter = {
         let target = renderer.bind(&mut targets.quarter)?;
         let region =
             Rectangle::<i32, Buffer>::new(Point::from((0, 0)), Size::from((fw as i32, fh as i32)));
         // Same `Argb8888` request as the CPU path (see `read_reduced_cpu`): straight RGBA bytes.
-        let mapping = renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?;
-        clock.split("copy");
-        let bytes = renderer.map_texture(&mapping)?;
-        clock.split("map");
-        if bytes.len() != fw * fh * 4 {
-            return Err("quarter readback has an unexpected size".into());
-        }
-        for (row, source) in bytes.chunks_exact(fw * 4).enumerate() {
-            stored[row * sw * 4..][..fw * 4].copy_from_slice(source);
-        }
-    }
-    let target = renderer.bind(texture)?;
+        renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?
+    };
     let rest_rows = dims.1 - 4 * fh;
-    if rest_rows > 0 {
-        // Bottom rows, full width: one stored row, including the corner block.
-        let region = Rectangle::<i32, Buffer>::new(
-            Point::from((0, (4 * fh) as i32)),
-            Size::from((dims.0 as i32, rest_rows as i32)),
-        );
-        let mapping = renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?;
-        let strip = renderer.map_texture(&mapping)?;
-        downscale_strip(strip, (dims.0, 4 * fh, rest_rows), &mut stored, (sw, sh));
-    }
     let rest_cols = dims.0 - 4 * fw;
-    if rest_cols > 0 {
-        // Right columns above the bottom remainder: one stored column of whole 4-row blocks.
-        let region = Rectangle::<i32, Buffer>::new(
-            Point::from((4 * fw as i32, 0)),
-            Size::from((rest_cols as i32, (4 * fh) as i32)),
+    let (bottom, right) = {
+        let target = renderer.bind(texture)?;
+        let bottom = if rest_rows > 0 {
+            // Bottom rows, full width: one stored row, including the corner block.
+            let region = Rectangle::<i32, Buffer>::new(
+                Point::from((0, (4 * fh) as i32)),
+                Size::from((dims.0 as i32, rest_rows as i32)),
+            );
+            Some(renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?)
+        } else {
+            None
+        };
+        let right = if rest_cols > 0 {
+            // Right columns above the bottom remainder: one stored column of whole 4-row blocks.
+            let region = Rectangle::<i32, Buffer>::new(
+                Point::from((4 * fw as i32, 0)),
+                Size::from((rest_cols as i32, (4 * fh) as i32)),
+            );
+            Some(renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?)
+        } else {
+            None
+        };
+        (bottom, right)
+    };
+    // The fence goes last, so it signals only after every copy above. Same GL context, no draw calls.
+    let sync = {
+        let mut target = renderer.bind(&mut targets.quarter)?;
+        let frame = renderer.render(
+            &mut target,
+            Size::<i32, Physical>::from((fw as i32, fh as i32)),
+            Transform::Normal,
+        )?;
+        frame.finish()?
+    };
+    REDUCE_TARGETS.set(Some(targets));
+    Ok(ReducedReadback {
+        sync,
+        quarter,
+        bottom,
+        right,
+    })
+}
+
+/// Copies a ready [`ReducedReadback`] into CPU memory. Call only once `ready()` holds: each mapping then
+/// returns at once instead of waiting for the GPU.
+fn read_back_reduced(
+    renderer: &mut GlowRenderer,
+    readback: &ReducedReadback,
+) -> Result<ReducedBytes, Box<dyn Error>> {
+    let quarter = renderer.map_texture(&readback.quarter)?.to_vec();
+    let bottom = match &readback.bottom {
+        Some(mapping) => renderer.map_texture(mapping)?.to_vec(),
+        None => Vec::new(),
+    };
+    let right = match &readback.right {
+        Some(mapping) => renderer.map_texture(mapping)?.to_vec(),
+        None => Vec::new(),
+    };
+    Ok(ReducedBytes {
+        quarter,
+        bottom,
+        right,
+    })
+}
+
+/// Builds the stored (1/[`DESKTOP_SCALE`] linear) capture from the readback bytes: the quarter image of
+/// whole 4x4 blocks, then the bottom rows and right columns of an output whose size is not a multiple of
+/// 4, box-averaged on the CPU. Pure, so the host tests check it against the CPU reference.
+fn assemble_reduced(dims: (usize, usize), parts: &ReducedBytes) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (sw, sh) = stored_size(dims);
+    let (fw, fh) = (dims.0 / DESKTOP_SCALE, dims.1 / DESKTOP_SCALE);
+    if fw == 0 || fh == 0 {
+        return Err("capture smaller than one block".into());
+    }
+    let rest_rows = dims.1 - 4 * fh;
+    let rest_cols = dims.0 - 4 * fw;
+    let bottom_len = if rest_rows > 0 {
+        rest_rows * dims.0 * 4
+    } else {
+        0
+    };
+    let right_len = if rest_cols > 0 {
+        4 * fh * rest_cols * 4
+    } else {
+        0
+    };
+    if parts.quarter.len() != fw * fh * 4
+        || parts.bottom.len() != bottom_len
+        || parts.right.len() != right_len
+    {
+        return Err("readback has an unexpected size".into());
+    }
+    let mut stored = vec![0u8; sw * sh * 4];
+    for (row, source) in parts.quarter.chunks_exact(fw * 4).enumerate() {
+        stored[row * sw * 4..][..fw * 4].copy_from_slice(source);
+    }
+    if rest_rows > 0 {
+        downscale_strip(
+            &parts.bottom,
+            (dims.0, 4 * fh, rest_rows),
+            &mut stored,
+            (sw, sh),
         );
-        let mapping = renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?;
-        let strip = renderer.map_texture(&mapping)?;
+    }
+    if rest_cols > 0 {
         let count = (DESKTOP_SCALE * rest_cols) as u32;
         for sy in 0..fh {
             let mut sum = [0u32; 4];
             for y in sy * DESKTOP_SCALE..(sy + 1) * DESKTOP_SCALE {
-                let row = &strip[y * rest_cols * 4..(y + 1) * rest_cols * 4];
+                let row = &parts.right[y * rest_cols * 4..(y + 1) * rest_cols * 4];
                 for pixel in row.as_chunks::<4>().0 {
                     for (total, byte) in sum.iter_mut().zip(pixel) {
                         *total += u32::from(*byte);
@@ -924,13 +1015,232 @@ fn read_reduced_gpu(
             }
         }
     }
-    clock.split("remainder");
-    drop(target);
-    REDUCE_TARGETS.set(Some(targets));
     Ok(stored)
 }
 
-/// Reduced copy of `texture` for the blur: GPU downscale, falling back to the CPU strip path on any error.
+/// One blur on the worker thread: the readback bytes in, the blurred capture out on `reply`.
+struct BlurJob {
+    dims: (usize, usize),
+    blur_percent: u8,
+    parts: ReducedBytes,
+    reply: std::sync::mpsc::Sender<Vec<u8>>,
+    ping: smithay::reexports::calloop::ping::Ping,
+}
+
+/// The blur worker's queue, or `None` when no thread could be spawned (the capture then blurs inline).
+/// The worker pings the render loop after every job. A job that fails drops its `reply`, so the waiting
+/// capture sees the channel disconnect rather than hanging.
+fn blur_worker() -> Option<&'static std::sync::mpsc::Sender<BlurJob>> {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<BlurJob>>> =
+        std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<BlurJob>();
+            let spawned = std::thread::Builder::new()
+                .name("flamewm-backdrop-blur".into())
+                .spawn(move || {
+                    for job in rx {
+                        if let Ok(stored) = assemble_reduced(job.dims, &job.parts) {
+                            let blurred =
+                                blur_reduced(stored, stored_size(job.dims), job.blur_percent);
+                            let _ = job.reply.send(blurred);
+                        }
+                        job.ping.ping();
+                    }
+                });
+            spawned.ok().map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Settings and bookkeeping of one capture, kept while it is in flight and installed when it lands.
+struct CaptureMeta {
+    dims: (usize, usize),
+    scale: f64,
+    blur_percent: u8,
+    /// Stamp of the scene the capture drew, so a later commit that changed it still forces a recapture.
+    commits: Vec<StampEntry>,
+    /// Render-thread time spent on this capture so far. Sets the next recapture cadence.
+    cost: Duration,
+}
+
+/// The one capture in flight. The desktop it replaces stays on screen until this one is installed.
+enum PendingCapture {
+    /// Queued GPU readback, not yet mapped.
+    Readback {
+        readback: ReducedReadback,
+        meta: CaptureMeta,
+    },
+    /// Blur running on the worker thread.
+    Blur {
+        result: std::sync::mpsc::Receiver<Vec<u8>>,
+        meta: CaptureMeta,
+    },
+}
+
+impl PendingCapture {
+    fn meta(&self) -> &CaptureMeta {
+        match self {
+            Self::Readback { meta, .. } | Self::Blur { meta, .. } => meta,
+        }
+    }
+}
+
+thread_local! {
+    static PENDING_CAPTURE: std::cell::RefCell<Option<PendingCapture>> =
+        const { std::cell::RefCell::new(None) };
+    /// The calloop ping the blur worker wakes the render loop with. Registered on first use.
+    static CAPTURE_PING: std::cell::RefCell<Option<smithay::reexports::calloop::ping::Ping>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether a fence-poll timer is armed, so a pending readback has at most one.
+    static FENCE_POLL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How often a pending readback's fence is polled. The fence is usually signalled within a frame.
+const FENCE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Whether the desktop capture may be taken and shown at all right now.
+fn capture_permitted(state: &State) -> bool {
+    let covered =
+        !state.session_locked && !glass_flat() && crate::scene::backdrop_hidden_by_cover(state);
+    desktop_capture_allowed(state.session_locked, glass_flat(), covered)
+}
+
+/// Drops the capture in flight. A queued readback's mapping is released by its own `Drop`, and a blur
+/// still running finds its reply channel closed and discards its result.
+fn cancel_pending_capture() {
+    PENDING_CAPTURE.with_borrow_mut(|slot| *slot = None);
+}
+
+/// Replaces the desktop capture with a finished one and records the settings it was made with.
+fn install_capture(state: &State, meta: CaptureMeta, pixels: Vec<u8>) {
+    let mut decorations = state.decorations.borrow_mut();
+    decorations.set_desktop(meta.dims, meta.commits, pixels);
+    if let Some(desktop) = decorations.desktop.as_mut() {
+        desktop
+            .pending_damage
+            .set_capture_key(meta.scale, meta.blur_percent);
+        desktop.capture_cost = meta.cost;
+    }
+}
+
+/// The calloop ping for worker results, registered on first use. `None` only if the loop refuses it.
+fn capture_ping(state: &State) -> Option<smithay::reexports::calloop::ping::Ping> {
+    CAPTURE_PING.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            let (ping, source) = smithay::reexports::calloop::ping::make_ping().ok()?;
+            state
+                .loop_handle
+                .insert_source(source, |(), (), state| finish_pending_capture(state))
+                .ok()?;
+            *slot = Some(ping);
+        }
+        slot.clone()
+    })
+}
+
+/// Installs a blur the worker has finished. Runs on the render loop. A result that the lock, flat glass
+/// or an opaque cover no longer allows is dropped, so a locked session never shows the old desktop.
+fn finish_pending_capture(state: &mut State) {
+    let received = PENDING_CAPTURE.with_borrow_mut(|slot| {
+        let received = match slot.as_ref() {
+            Some(PendingCapture::Blur { result, .. }) => result.try_recv(),
+            _ => return None,
+        };
+        match received {
+            Ok(pixels) => match slot.take() {
+                Some(PendingCapture::Blur { meta, .. }) => Some((meta, pixels)),
+                _ => None,
+            },
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                None
+            }
+        }
+    });
+    if let Some((meta, pixels)) = received
+        && capture_permitted(state)
+    {
+        install_capture(state, meta, pixels);
+    }
+    state.request_redraw();
+}
+
+/// Arms the fence-poll timer while a readback is queued. It wakes the render loop once the fence has
+/// signalled, so the readback is mapped even on an idle desktop with no other frames.
+fn schedule_fence_poll(state: &State) {
+    if FENCE_POLL_ARMED.get() {
+        return;
+    }
+    FENCE_POLL_ARMED.set(true);
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(FENCE_POLL_INTERVAL),
+        |_, (), state| {
+            let (queued, ready) = PENDING_CAPTURE.with_borrow(|slot| match slot {
+                Some(PendingCapture::Readback { readback, .. }) => (true, readback.ready()),
+                _ => (false, false),
+            });
+            if queued && !ready {
+                return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                    FENCE_POLL_INTERVAL,
+                );
+            }
+            FENCE_POLL_ARMED.set(false);
+            if queued {
+                state.request_redraw();
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        FENCE_POLL_ARMED.set(false);
+    }
+}
+
+/// Maps a queued readback whose fence has signalled and hands its bytes to the blur worker. The desktop
+/// it replaces stays on screen until the worker's result is installed.
+fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Box<dyn Error>> {
+    let taken = PENDING_CAPTURE.with_borrow_mut(|slot| match slot {
+        Some(PendingCapture::Readback { readback, .. }) if readback.ready() => slot.take(),
+        _ => None,
+    });
+    let Some(PendingCapture::Readback { readback, mut meta }) = taken else {
+        return Ok(());
+    };
+    let started = Instant::now();
+    let parts = read_back_reduced(renderer, &readback)?;
+    drop(readback);
+    let Some(worker) = blur_worker() else {
+        // No worker thread: blur inline, as the capture did before the readback was asynchronous.
+        let stored = assemble_reduced(meta.dims, &parts)?;
+        let pixels = blur_reduced(stored, stored_size(meta.dims), meta.blur_percent);
+        meta.cost += started.elapsed();
+        install_capture(state, meta, pixels);
+        return Ok(());
+    };
+    let Some(ping) = capture_ping(state) else {
+        return Err("could not register the blur result ping".into());
+    };
+    let (reply, result) = std::sync::mpsc::channel();
+    let job = BlurJob {
+        dims: meta.dims,
+        blur_percent: meta.blur_percent,
+        parts,
+        reply,
+        ping,
+    };
+    meta.cost += started.elapsed();
+    if worker.send(job).is_err() {
+        return Err("blur worker stopped".into());
+    }
+    PENDING_CAPTURE.with_borrow_mut(|slot| *slot = Some(PendingCapture::Blur { result, meta }));
+    Ok(())
+}
+
+/// Reduced copy of `texture` for a caller that needs the pixels now (the dock capture). Blocks on the
+/// GPU; the desktop capture uses [`issue_reduced_gpu`] and never waits. Falls back to the CPU strip
+/// path on any GPU error.
 pub(super) fn read_reduced(
     renderer: &mut GlowRenderer,
     texture: &mut GlesTexture,
@@ -939,8 +1249,14 @@ pub(super) fn read_reduced(
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     // Measured against the CPU path on 55 live captures (1180x641 and 1350x641): at most 1 level per byte
     // apart, from rounding twice, and no byte off by more than 2.
-    match read_reduced_gpu(renderer, texture, dims, clock) {
-        Ok(stored) => Ok(stored),
+    match issue_reduced_gpu(renderer, texture, dims) {
+        Ok(readback) => {
+            let _ = readback.sync.wait();
+            clock.split("gpu_downscale");
+            let parts = read_back_reduced(renderer, &readback)?;
+            clock.split("map");
+            assemble_reduced(dims, &parts)
+        }
         Err(_) => read_reduced_cpu(renderer, texture, dims, clock),
     }
 }
@@ -1390,27 +1706,22 @@ fn desktop_consumer_regions(
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
 /// size, or desktop-layer damage reaches a region a consumer shows. A commit whose damage misses
 /// every consumer region (the marquee line moving across empty desktop) only advances the stored
-/// commits, so a rubber-band drag costs no readback or blur. Steady-state frames read nothing
-/// back. Called by both the winit and DRM render paths before they build the frame.
+/// commits, so a rubber-band drag costs no readback or blur. Steady-state frames read nothing back.
+///
+/// The render thread never waits for the GPU here. A recapture queues the scene render and an
+/// asynchronous readback, maps that readback once its fence has signalled, and blurs on a worker
+/// thread. Until the new capture is installed the previous desktop stays on screen. Called by both
+/// the winit and DRM render paths before they build the frame.
 pub(crate) fn refresh_desktop_backdrop(
     state: &State,
     renderer: &mut GlowRenderer,
     size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn Error>> {
-    // The blur only shows under window chrome and override-redirect surfaces. Desktop-kind X11
-    // windows are `below` entries that never read it, so an idle desktop (or one with only its own
-    // menus open) must not recapture on every desktop commit: drop the capture instead. Only a
-    // window that the scene actually paints consumes it: a minimized window or one on another
-    // workspace has no titlebar on screen.
-    // Flat (`reduceTransparency`, off by default, so this is the opt-in case) no material is translucent: nothing reads the blur,
-    // so the capture, its readback and the blur are skipped entirely. The lock client owns the
-    // screen, so nothing behind it reads the capture either.
-    // An opaque fullscreen window covers this output: nothing beneath it is painted, so the capture
-    // has no reader. The capture is dropped, not kept, because desktop commits are not tracked while
-    // covered; the first frame after the game ends recaptures.
-    let covered =
-        !state.session_locked && !glass_flat() && crate::scene::backdrop_hidden_by_cover(state);
-    if !desktop_capture_allowed(state.session_locked, glass_flat(), covered) {
+    // The blur only shows under window chrome and override-redirect surfaces, so a desktop with no
+    // such reader drops the capture instead of recapturing. A locked session, flat glass (no
+    // translucent material) and an opaque fullscreen cover all leave the capture without a reader.
+    if !capture_permitted(state) {
+        cancel_pending_capture();
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
     }
@@ -1418,6 +1729,19 @@ pub(crate) fn refresh_desktop_backdrop(
     let dims = (size.w.max(1) as usize, size.h.max(1) as usize);
     let scale = state.output_scale();
     let blur_percent = DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
+    // A capture in flight for another size or setting would not fit the output: drop it.
+    let stale = PENDING_CAPTURE.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|pending| {
+            let meta = pending.meta();
+            meta.dims != dims
+                || meta.scale.to_bits() != scale.to_bits()
+                || meta.blur_percent != blur_percent
+        })
+    });
+    if stale {
+        cancel_pending_capture();
+    }
+    advance_readback(renderer, state)?;
     // The cache check comes first: building elements imports textures and allocates, and a
     // steady frame only needs to compare a stamp.
     let cached = DESKTOP_CONSUMERS.with(|consumers| {
@@ -1470,11 +1794,19 @@ pub(crate) fn refresh_desktop_backdrop(
         cached
     });
     let Some(cached) = cached else {
+        cancel_pending_capture();
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
     };
     clock.split("commits");
     if cached {
+        // The desktop on screen matches the scene again, so a capture still in flight would only
+        // replace it with an older picture.
+        cancel_pending_capture();
+        return Ok(());
+    }
+    // A capture is already in flight. The stale desktop stays on screen until it lands.
+    if PENDING_CAPTURE.with_borrow(|slot| slot.is_some()) {
         return Ok(());
     }
     // Throttled: keep the stale capture and wake once the window reopens, so the final state lands.
@@ -1486,7 +1818,23 @@ pub(crate) fn refresh_desktop_backdrop(
         schedule_desktop_wake(state, wait);
         return Ok(());
     }
-    let capture_started = Instant::now();
+    start_capture(renderer, state, size, dims, scale, blur_percent, &mut clock)?;
+    clock.report(dims.1);
+    Ok(())
+}
+
+/// Renders the desktop scene into the capture texture and queues its readback. Only when the GPU
+/// readback cannot be queued does it fall back to a blocking capture on this thread.
+fn start_capture(
+    renderer: &mut GlowRenderer,
+    state: &State,
+    size: Size<i32, Physical>,
+    dims: (usize, usize),
+    scale: f64,
+    blur_percent: u8,
+    clock: &mut PhaseClock,
+) -> Result<(), Box<dyn Error>> {
+    let started = Instant::now();
     let elements = {
         let mut decorations = state.decorations.borrow_mut();
         desktop_elements(state, renderer, &mut decorations)
@@ -1519,31 +1867,48 @@ pub(crate) fn refresh_desktop_backdrop(
         clock.gpu_wait(&rendered.sync);
     }
     clock.split("render");
-    let stored = read_reduced(renderer, &mut texture, dims, &mut clock)?;
-    state.decorations.borrow_mut().scratch = Some((dims, texture));
-    let blurred = blur_reduced(stored, stored_size(dims), blur_percent);
-    clock.split("blur");
-    // Move the stamp into the capture and put the reusable Vec back afterwards: the next cache
-    // check clears and refills it, so copying it here was a wasted allocation and memcpy.
-    let stamp = DESKTOP_STAMP.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    let commits: Vec<StampEntry> = stamp
-        .iter()
-        .map(|entry| (entry.rect, entry.commit))
-        .collect();
-    {
-        let mut decorations = state.decorations.borrow_mut();
-        decorations.set_desktop(dims, commits, blurred);
-        if let Some(desktop) = decorations.desktop.as_mut() {
-            desktop.pending_damage.set_capture_key(scale, blur_percent);
-            desktop.capture_cost = capture_started.elapsed();
-        }
-    }
-    DESKTOP_STAMP.with(|slot| *slot.borrow_mut() = stamp);
+    // The stamp was collected by this frame's cache check, so it describes the scene drawn above.
+    let commits: Vec<StampEntry> = DESKTOP_STAMP.with(|slot| {
+        slot.borrow()
+            .iter()
+            .map(|entry| (entry.rect, entry.commit))
+            .collect()
+    });
     DESKTOP_TRACKER.with(|slot| {
         *slot.borrow_mut() = Some((dims, state.output.clone(), tracker));
     });
+    let mut meta = CaptureMeta {
+        dims,
+        scale,
+        blur_percent,
+        commits,
+        cost: Duration::ZERO,
+    };
+    match issue_reduced_gpu(renderer, &mut texture, dims) {
+        Ok(readback) => {
+            // GL keeps the queued readbacks ordered ahead of any later render into `texture`.
+            state.decorations.borrow_mut().scratch = Some((dims, texture));
+            meta.cost = started.elapsed();
+            let ready = readback.ready();
+            PENDING_CAPTURE.with_borrow_mut(|slot| {
+                *slot = Some(PendingCapture::Readback { readback, meta });
+            });
+            if ready {
+                advance_readback(renderer, state)?;
+            } else {
+                schedule_fence_poll(state);
+            }
+        }
+        Err(_) => {
+            // No GPU readback here: blur on this thread, as the capture did before.
+            let stored = read_reduced_cpu(renderer, &mut texture, dims, clock)?;
+            state.decorations.borrow_mut().scratch = Some((dims, texture));
+            let pixels = blur_reduced(stored, stored_size(dims), blur_percent);
+            meta.cost = started.elapsed();
+            install_capture(state, meta, pixels);
+        }
+    }
     clock.split("store");
-    clock.report(dims.1);
     Ok(())
 }
 
@@ -2209,5 +2574,225 @@ mod recapture_cadence_tests {
             recapture_interval(Duration::from_secs(60)),
             DESKTOP_RECAPTURE_MAX_INTERVAL
         );
+    }
+}
+
+#[cfg(test)]
+mod async_readback_tests {
+    use super::*;
+
+    /// Deterministic RGBA test image, every byte different enough to expose a misplaced block.
+    fn image((w, h): (usize, usize)) -> Vec<u8> {
+        (0..w * h * 4)
+            .map(|i| ((i * 37 + i / 7 * 11) % 251) as u8)
+            .collect()
+    }
+
+    /// The readback the GPU would deliver: whole 4x4 blocks box-averaged (rounded as the CPU strip
+    /// path rounds), the remainder rows and columns as raw pixels.
+    fn readback_parts(full: &[u8], (w, h): (usize, usize)) -> ReducedBytes {
+        let (fw, fh) = (w / DESKTOP_SCALE, h / DESKTOP_SCALE);
+        let px = |x: usize, y: usize| (y * w + x) * 4;
+        let mut quarter = Vec::with_capacity(fw * fh * 4);
+        for sy in 0..fh {
+            for sx in 0..fw {
+                let mut sum = [0u32; 4];
+                for y in 0..DESKTOP_SCALE {
+                    for x in 0..DESKTOP_SCALE {
+                        for (total, byte) in
+                            sum.iter_mut().zip(&full[px(sx * 4 + x, sy * 4 + y)..][..4])
+                        {
+                            *total += u32::from(*byte);
+                        }
+                    }
+                }
+                quarter.extend(sum.map(|total| ((total + 8) / 16) as u8));
+            }
+        }
+        let rest_rows = h - 4 * fh;
+        let bottom = if rest_rows > 0 {
+            full[px(0, 4 * fh)..px(0, h)].to_vec()
+        } else {
+            Vec::new()
+        };
+        let rest_cols = w - 4 * fw;
+        let mut right = Vec::new();
+        if rest_cols > 0 {
+            for y in 0..4 * fh {
+                right.extend_from_slice(&full[px(4 * fw, y)..px(w, y)]);
+            }
+        }
+        ReducedBytes {
+            quarter,
+            bottom,
+            right,
+        }
+    }
+
+    #[test]
+    fn assembled_readback_matches_the_cpu_box_average() {
+        // Multiples of 4, and sizes with a remainder row, a remainder column, or both.
+        for dims in [(16, 12), (13, 10), (17, 8), (9, 11), (1180, 641)] {
+            let full = image(dims);
+            let mut reference = vec![0u8; stored_size(dims).0 * stored_size(dims).1 * 4];
+            downscale_strip(
+                &full,
+                (dims.0, 0, dims.1),
+                &mut reference,
+                stored_size(dims),
+            );
+            let parts = readback_parts(&full, dims);
+            let assembled = assemble_reduced(dims, &parts).expect("well-sized readback");
+            assert_eq!(assembled, reference, "dims {dims:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_readback_is_rejected_not_indexed() {
+        let dims = (13, 10);
+        let mut parts = readback_parts(&image(dims), dims);
+        parts.bottom.pop();
+        assert!(assemble_reduced(dims, &parts).is_err());
+        let mut parts = readback_parts(&image(dims), dims);
+        parts.quarter.truncate(3);
+        assert!(assemble_reduced(dims, &parts).is_err());
+    }
+
+    #[test]
+    fn a_capture_smaller_than_one_block_is_rejected() {
+        let parts = ReducedBytes {
+            quarter: Vec::new(),
+            bottom: Vec::new(),
+            right: Vec::new(),
+        };
+        assert!(assemble_reduced((3, 40), &parts).is_err());
+    }
+}
+
+/// Scoped benchmark of one component: the render-thread cost of one desktop recapture. A synthetic
+/// scene of [`LAYERS`] full-output texture draws stands in for the element list, so the GPU has real
+/// work to queue. It is not the scene's content that is measured but the readback path around it.
+#[cfg(test)]
+mod recapture_bench {
+    use super::*;
+    use smithay::backend::allocator::gbm::GbmDevice;
+    use smithay::backend::egl::{EGLContext, EGLDisplay};
+    use smithay::backend::renderer::glow::GlowRenderer;
+    use smithay::backend::renderer::{Color32F, Frame as _, Renderer as _};
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 40;
+    const LAYERS: usize = 120;
+    const DIMS: (usize, usize) = (1920, 1080);
+
+    /// Headless GLES over a render node, as the DRM backend builds its renderer. `None` when this
+    /// machine has no usable render node, so the benchmark skips instead of failing.
+    #[allow(
+        unsafe_code,
+        reason = "test-only: EGL display and renderer creation are unsafe in smithay"
+    )]
+    fn open_renderer() -> Option<(EGLDisplay, GlowRenderer)> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/dri/renderD128")
+            .ok()?;
+        let gbm = GbmDevice::new(file).ok()?;
+        // SAFETY: the display is kept alive for the whole benchmark, next to the renderer built on it.
+        let egl = unsafe { EGLDisplay::new(gbm) }.ok()?;
+        let context = EGLContext::new(&egl).ok()?;
+        // SAFETY: the renderer is the only user of this context and runs on this thread.
+        let renderer = unsafe { GlowRenderer::new(context) }.ok()?;
+        Some((egl, renderer))
+    }
+
+    fn draw_scene(
+        renderer: &mut GlowRenderer,
+        target: &mut GlesTexture,
+        source: &GlesTexture,
+    ) -> Result<(), Box<dyn Error>> {
+        let size = Size::<i32, Physical>::from((DIMS.0 as i32, DIMS.1 as i32));
+        let dst = Rectangle::<i32, Physical>::from_size(size);
+        let src = Rectangle::<f64, Buffer>::from_size(Size::from((DIMS.0 as f64, DIMS.1 as f64)));
+        let mut bound = renderer.bind(target)?;
+        let mut frame = renderer.render(&mut bound, size, Transform::Normal)?;
+        frame.clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[dst])?;
+        for _ in 0..LAYERS {
+            frame.render_texture_from_to(source, src, dst, &[dst], &[], Transform::Normal, 1.0)?;
+        }
+        let _ = frame.finish()?;
+        Ok(())
+    }
+
+    /// Mean per-phase time of [`SAMPLES`] recaptures, phases: scene, issue, wait, readback, cpu (assemble +
+    /// blur). The caller decides which phases the render thread pays for in each order (see the test).
+    fn sample(
+        renderer: &mut GlowRenderer,
+        texture: &mut GlesTexture,
+        source: &GlesTexture,
+    ) -> [Duration; 5] {
+        let mut totals = [Duration::ZERO; 5];
+        for index in 0..WARMUP + SAMPLES {
+            let mut phase = [Duration::ZERO; 5];
+            let started = Instant::now();
+            draw_scene(renderer, texture, source).expect("scene draws");
+            phase[0] = started.elapsed();
+            let started = Instant::now();
+            let readback = issue_reduced_gpu(renderer, texture, DIMS).expect("readback issues");
+            phase[1] = started.elapsed();
+            let started = Instant::now();
+            let _ = readback.sync.wait();
+            phase[2] = started.elapsed();
+            let started = Instant::now();
+            let parts = read_back_reduced(renderer, &readback).expect("readback maps");
+            phase[3] = started.elapsed();
+            drop(readback);
+            let started = Instant::now();
+            let stored = assemble_reduced(DIMS, &parts).expect("assembles");
+            let blurred = blur_reduced(stored, stored_size(DIMS), 100);
+            std::hint::black_box(blurred);
+            phase[4] = started.elapsed();
+            if index >= WARMUP {
+                for (total, time) in totals.iter_mut().zip(phase) {
+                    *total += time;
+                }
+            }
+        }
+        totals.map(|time| time / SAMPLES as u32)
+    }
+
+    #[test]
+    #[ignore = "scoped GPU benchmark: needs /dev/dri/renderD128; run with --ignored --nocapture"]
+    fn recapture_render_thread_composition() {
+        let Some((_egl, mut renderer)) = open_renderer() else {
+            eprintln!("RECAPTURE_BENCH skipped: no GLES render node");
+            return;
+        };
+        let size: Size<i32, Buffer> = Size::from((DIMS.0 as i32, DIMS.1 as i32));
+        let mut texture = renderer
+            .create_buffer(Fourcc::Abgr8888, size)
+            .expect("capture texture");
+        let source = renderer
+            .create_buffer(Fourcc::Abgr8888, size)
+            .expect("source texture");
+        let names = ["scene", "issue", "gpu_wait", "readback", "cpu_blur"];
+        // One run, two accountings. Before: every phase runs on the render thread (the GPU wait inside
+        // the readback, the blur inline). After: the wait is a fence a later frame polls, the blur runs on
+        // the worker, so only scene, issue and the readback copy (issued once the fence signalled) remain.
+        let phase = sample(&mut renderer, &mut texture, &source);
+        let before: Duration = phase.iter().sum();
+        let after = phase[0] + phase[1] + phase[3];
+        let mut line = String::from("RECAPTURE_BENCH");
+        for (name, time) in names.iter().zip(phase) {
+            line.push_str(&format!(" {name}_ms={:.3}", time.as_secs_f64() * 1e3));
+        }
+        line.push_str(&format!(
+            " render_thread_before_ms={:.3} render_thread_after_ms={:.3} samples={SAMPLES} layers={LAYERS} dims={}x{}",
+            before.as_secs_f64() * 1e3,
+            after.as_secs_f64() * 1e3,
+            DIMS.0,
+            DIMS.1
+        ));
+        eprintln!("{line}");
     }
 }

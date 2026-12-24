@@ -497,10 +497,6 @@ impl Decorations {
         );
         self.surfaces.clear();
         let generation = self.desktop.as_ref().map_or(1, |d| d.generation + 1);
-        // The replaced capture's storage becomes the next capture's scratch (see `read_reduced_gpu`).
-        if let Some(old) = self.desktop.take() {
-            super::backdrop::recycle_capture(old.pixels);
-        }
         self.desktop = Some(DesktopBackdrop {
             width: size.0,
             height: size.1,
