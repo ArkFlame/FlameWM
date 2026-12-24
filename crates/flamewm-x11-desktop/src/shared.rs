@@ -218,7 +218,7 @@ pub fn text_from_bytes(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-/// The XWayland device scale the compositor publishes as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the
+/// The `XWayland` device scale the compositor publishes as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the
 /// root (issue #501). Absent or malformed means 1.0, so a plain X11 session is unchanged.
 fn root_device_scale(conn: &RustConnection, root: Window) -> f64 {
     let read = || -> Option<f64> {

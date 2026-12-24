@@ -359,7 +359,9 @@ fn chromium_shaped_entry_expands_field_codes_for_start_menu_and_uri_launches() {
     );
 
     // A DBus-activatable entry that still carries Exec is launched through Exec.
-    let plan = entry.spawn_plan(&ApplicationLaunchOptions::default()).unwrap();
+    let plan = entry
+        .spawn_plan(&ApplicationLaunchOptions::default())
+        .unwrap();
     assert_eq!(plan.argv[0], "/opt/helium/helium-browser");
     assert_eq!(plan.working_dir, None);
 }

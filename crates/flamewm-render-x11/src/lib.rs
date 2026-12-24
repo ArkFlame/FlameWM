@@ -31,12 +31,12 @@ pub use accel::{
     release_if_stale, render_acceleration, render_acceleration_status, render_backend_status,
     serve_gpu_helper, set_render_acceleration, stroke_rounded_rect,
 };
+pub use device_scale::{device_scale, from_x, from_x_u, to_x, to_x_u};
 pub use lamp::PanelEdge;
 pub use outline_overlay::OutlineOverlay;
 pub use overlay::{TransitionDirection, TransitionStyle, WarpOverlay, fade_alpha};
 pub use warp::WarpRect;
 pub use xcomposite::CapturedImage;
-pub use device_scale::{device_scale, from_x, from_x_u, to_x, to_x_u};
 pub use xlib::{release_free_heap, return_large_frees_to_system};
 
 pub mod backdrop;

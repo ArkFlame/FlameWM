@@ -548,9 +548,8 @@ impl SurfaceController {
         }
         let (w, h) = (instance.app.width, instance.app.height);
         let (device_x, device_y) = (to_x(x), to_x(y));
-        let status = unsafe {
-            XMoveResizeWindow(display, instance.app.window, device_x, device_y, w, h)
-        };
+        let status =
+            unsafe { XMoveResizeWindow(display, instance.app.window, device_x, device_y, w, h) };
         x_request_checked(status, "XMoveResizeWindow")?;
         if instance.role == SurfaceRole::Dock {
             sync_dock_geometry(display, instance, device_x, device_y, w, h);

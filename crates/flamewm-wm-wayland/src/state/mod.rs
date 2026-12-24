@@ -1558,7 +1558,9 @@ impl State {
             .unmanaged
             .iter()
             .filter_map(|entry| {
-                let strut = entry.strut?.map(|px| (f64::from(px) / scale).round() as i32);
+                let strut = entry
+                    .strut?
+                    .map(|px| (f64::from(px) / scale).round() as i32);
                 let geometry = entry.surface.geometry();
                 let rect = Rect::new(
                     geometry.loc.x,

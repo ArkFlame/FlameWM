@@ -276,9 +276,15 @@ mod tests {
 
     #[test]
     fn gamma_lut_is_on_unless_switched_off() {
-        assert!(gamma_lut_enabled_from(None), "the hardware path is the default");
+        assert!(
+            gamma_lut_enabled_from(None),
+            "the hardware path is the default"
+        );
         assert!(gamma_lut_enabled_from(Some("1")));
         assert!(!gamma_lut_enabled_from(Some("0")));
-        assert!(gamma_lut_enabled_from(Some("true")), "only the exact 0 switches it off");
+        assert!(
+            gamma_lut_enabled_from(Some("true")),
+            "only the exact 0 switches it off"
+        );
     }
 }

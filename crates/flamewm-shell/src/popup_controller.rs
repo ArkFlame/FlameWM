@@ -324,18 +324,18 @@ mod tests {
     use flamewm_shell_core::popup::START_ACTION_ROW_HEIGHT;
 
     #[test]
-    fn popup_device_size_encloses_fractional_extents() {
+    fn popup_size_encloses_fractional_extents() {
         for (scale, width, height) in [(1.0, 255, 253), (1.25, 319, 317), (1.5, 383, 380)] {
             assert_eq!(
-                enclosing_device_size((255.0 * scale, 253.0 * scale)),
+                enclosing_logical_size((255.0 * scale, 253.0 * scale)),
                 Ok(Size::new(width, height)),
                 "scale {scale}",
             );
         }
-        assert_eq!(enclosing_device_size((0.0, 0.5)), Ok(Size::new(1, 1)));
+        assert_eq!(enclosing_logical_size((0.0, 0.5)), Ok(Size::new(1, 1)));
         for measured in [(f32::NAN, 1.0), (1.0, f32::INFINITY)] {
             assert_eq!(
-                enclosing_device_size(measured),
+                enclosing_logical_size(measured),
                 Err(PopupError::PendingLayout)
             );
         }

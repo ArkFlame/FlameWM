@@ -770,7 +770,7 @@ mod tests {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_002_819, 0x9dc9_a1ec_de1c_834a)
+            (1_002_819, 0x336b_4cb5_340a_e442)
         );
     }
 

@@ -22,13 +22,13 @@ pub use event_source::{
     pump_events, run_surface_runtime_until, run_surface_runtime_with_reactor_access,
 };
 pub use flamewm_render_x11::install_default_layout_measure;
-pub use flamewm_render_x11::{device_scale, from_x, from_x_u, to_x, to_x_u};
 pub use flamewm_render_x11::set_live_backdrop_paused;
 pub use flamewm_render_x11::{
     DockEdge, GeometryTrace, RawPress, RawPressWatch, WindowGeometry, WindowGeometrySlot,
     X11WindowIdentity, apply_cursor_appearance, apply_cursor_theme, release_free_heap,
     return_large_frees_to_system, safe_file_name, valid_bus_name, valid_object_path,
 };
+pub use flamewm_render_x11::{device_scale, from_x, from_x_u, to_x, to_x_u};
 pub use flamewm_ui_document::appearance_tokens::{
     on_accent_color, project_appearance_tokens, project_nav_row_tokens, project_on_accent_token,
 };

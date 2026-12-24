@@ -433,7 +433,8 @@ impl State {
 /// hatch `FLAMEWM_XWAYLAND_SHARP=0` restores the old upscaled 1.0 buffers. Read once.
 pub fn xwayland_sharp_enabled() -> bool {
     static SHARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHARP.get_or_init(|| std::env::var("FLAMEWM_XWAYLAND_SHARP").map_or(true, |value| value != "0"))
+    *SHARP
+        .get_or_init(|| std::env::var("FLAMEWM_XWAYLAND_SHARP").map_or(true, |value| value != "0"))
 }
 
 #[cfg(test)]

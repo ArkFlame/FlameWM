@@ -234,7 +234,7 @@ impl SurfaceRuntime {
     /// output scale changes. Invalid scales fall back to 1.0; the document
     /// owns scale state and invalidates retained layout/paint on change.
     ///
-    /// The document rasterises at `scale * device scale` (issue #501): XWayland renders X pixels at
+    /// The document rasterises at `scale * device scale` (issue #501): `XWayland` renders X pixels at
     /// the device scale, so the same logical size stays sharp. The returned value is the logical
     /// (UI) scale, which callers use for their logical layout.
     pub fn apply_output_scale(

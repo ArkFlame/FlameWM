@@ -1,4 +1,4 @@
-//! KDE Breeze + KWin resize band and corner sizes, as device pixels at a fractional output scale.
+//! KDE Breeze + `KWin` resize band and corner sizes, as device pixels at a fractional output scale.
 //!
 //! Ported from `.vendor/` (read-only reference):
 //! - Breeze `Normal` border (the default when `BorderSize` is unset, see

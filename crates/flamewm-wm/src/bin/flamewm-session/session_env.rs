@@ -901,7 +901,7 @@ pub(super) fn sync_unit_identity() {
     };
     let identity = flamewm_session_core::identity_variables();
     let dirs = flamewm_session_core::unit_identity::SERVICE_DIRS.map(Path::new);
-    let pairs = identity.as_ref().map(|pairs| pairs.as_slice());
+    let pairs = identity.as_ref().map(<[(&str, &str); 3]>::as_slice);
     match flamewm_session_core::unit_identity::sync(&runtime, pairs, &dirs) {
         Ok(true) => reload_user_manager(),
         Ok(false) => (),

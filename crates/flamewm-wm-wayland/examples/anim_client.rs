@@ -38,7 +38,14 @@ struct App {
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for App {
-    fn event(s: &mut Self, _: &wl_output::WlOutput, e: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        s: &mut Self,
+        _: &wl_output::WlOutput,
+        e: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_output::Event::Scale { factor } = e {
             s.output_scale = Some(factor);
         }
@@ -46,7 +53,14 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
 }
 
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
-    fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        s: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        e: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e {
             s.preferred_120 = Some(scale);
         }
@@ -71,7 +85,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         _: &Connection,
         q: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = e {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = e
+        {
             match interface.as_str() {
                 "wl_compositor" => s.compositor = Some(r.bind(name, version.min(4), q, ())),
                 "wl_shm" => s.shm = Some(r.bind(name, 1, q, ())),
@@ -87,7 +106,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
 }
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
-    fn event(_: &mut Self, p: &xdg_wm_base::XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        _: &mut Self,
+        p: &xdg_wm_base::XdgWmBase,
+        e: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let xdg_wm_base::Event::Ping { serial } = e {
             p.pong(serial);
         }
@@ -95,7 +121,14 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for App {
-    fn event(s: &mut Self, p: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        s: &mut Self,
+        p: &xdg_surface::XdgSurface,
+        e: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let xdg_surface::Event::Configure { serial } = e {
             p.ack_configure(serial);
             s.configured = true;
@@ -104,7 +137,14 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
-    fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        s: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        e: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let xdg_toplevel::Event::Close = e {
             s.closed = true;
         }
@@ -112,7 +152,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
 }
 
 impl Dispatch<wl_callback::WlCallback, ()> for App {
-    fn event(s: &mut Self, _: &wl_callback::WlCallback, e: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        s: &mut Self,
+        _: &wl_callback::WlCallback,
+        e: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_callback::Event::Done { .. } = e {
             s.frame_done = true;
         }
@@ -126,7 +173,13 @@ macro_rules! ignore {
         }
     )*};
 }
-ignore!(wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer, wl_surface::WlSurface);
+ignore!(
+    wl_compositor::WlCompositor,
+    wl_shm::WlShm,
+    wl_shm_pool::WlShmPool,
+    wl_buffer::WlBuffer,
+    wl_surface::WlSurface
+);
 
 /// Paints frame `n` as ARGB8888 (little-endian bytes B, G, R, A): a vertical gradient with a bright
 /// 96-px bar whose x position advances 9 px per frame and wraps.
@@ -174,7 +227,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     top.set_title(title.clone());
     top.set_app_id("FlameWM-Anim-Client".into());
     surface.commit();
-    let _fractional = app.frac_mgr.clone().map(|m| m.get_fractional_scale(&surface, &qh, ()));
+    let _fractional = app
+        .frac_mgr
+        .clone()
+        .map(|m| m.get_fractional_scale(&surface, &qh, ()));
     while !app.configured {
         queue.blocking_dispatch(&mut app)?;
     }
@@ -182,21 +238,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     queue.roundtrip(&mut app)?;
     println!(
         "SCALE wl_output={} preferred_120={}",
-        app.output_scale.map_or_else(|| "none".to_owned(), |s| s.to_string()),
-        app.preferred_120.map_or_else(|| "none".to_owned(), |s| s.to_string())
+        app.output_scale
+            .map_or_else(|| "none".to_owned(), |s| s.to_string()),
+        app.preferred_120
+            .map_or_else(|| "none".to_owned(), |s| s.to_string())
     );
 
     let slot_bytes = w * h * 4;
     let runtime = std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);
     let path = runtime.join(format!("flamewm-anim-{}", std::process::id()));
-    let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
     std::fs::remove_file(path)?;
     file.set_len((slot_bytes * 2) as u64)?;
     let pool = shm.create_pool(file.as_fd(), (slot_bytes * 2) as i32, &qh, ());
     let stride = (w * 4) as i32;
     let bufs = [
-        pool.create_buffer(0, w as i32, h as i32, stride, wl_shm::Format::Argb8888, &qh, ()),
-        pool.create_buffer(slot_bytes as i32, w as i32, h as i32, stride, wl_shm::Format::Argb8888, &qh, ()),
+        pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        ),
+        pool.create_buffer(
+            slot_bytes as i32,
+            w as i32,
+            h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        ),
     ];
 
     let mut pixels = vec![0u8; slot_bytes];
@@ -223,9 +301,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frames = samples_us.len();
     let mut sorted = samples_us.clone();
     sorted.sort_unstable();
-    let mean_ms = if frames == 0 { 0.0 } else { samples_us.iter().sum::<u64>() as f64 / frames as f64 / 1000.0 };
-    let p95_ms = sorted.get(frames.saturating_mul(95) / 100).copied().unwrap_or(0) as f64 / 1000.0;
+    let mean_ms = if frames == 0 {
+        0.0
+    } else {
+        samples_us.iter().sum::<u64>() as f64 / frames as f64 / 1000.0
+    };
+    let p95_ms = sorted
+        .get(frames.saturating_mul(95) / 100)
+        .copied()
+        .unwrap_or(0) as f64
+        / 1000.0;
     let fps = frames as f64 / start.elapsed().as_secs_f64();
-    println!("ANIM frames={frames} mean_ms={mean_ms:.2} p95_ms={p95_ms:.2} fps={fps:.1} size={w}x{h}");
+    println!(
+        "ANIM frames={frames} mean_ms={mean_ms:.2} p95_ms={p95_ms:.2} fps={fps:.1} size={w}x{h}"
+    );
     Ok(())
 }

@@ -2985,7 +2985,10 @@ mod body_extent_tests {
     fn body_follows_a_smaller_committed_client_and_never_grows() {
         let configured = Rect::new(10, 20, 640, 420);
         // foot at 125%: the grid is 640x408 logical; the configured rect is 420 tall.
-        assert_eq!(body_extent(configured, Some((640, 408))), Rect::new(10, 20, 640, 408));
+        assert_eq!(
+            body_extent(configured, Some((640, 408))),
+            Rect::new(10, 20, 640, 408)
+        );
         // A client larger than the rect is clipped by the client's own clip, not stretched here.
         assert_eq!(body_extent(configured, Some((700, 500))), configured);
         // Before the first buffer there is no drawn size: the configured rect stands.

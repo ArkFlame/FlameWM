@@ -2,8 +2,8 @@ mod background_launch;
 mod directory_open;
 pub mod launch_feedback;
 pub mod launch_watch;
-pub mod session_teardown;
 mod opener;
+pub mod session_teardown;
 pub mod terminal;
 pub use background_launch::run_launch_in_background;
 pub use directory_open::{

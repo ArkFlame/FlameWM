@@ -22,7 +22,10 @@ pub fn root_geometry() -> Result<(u32, u32), String> {
         if width == 0 || height == 0 {
             return Err("X11 root geometry is empty".to_string());
         }
-        Ok((crate::device_scale::from_x_u(width), crate::device_scale::from_x_u(height)))
+        Ok((
+            crate::device_scale::from_x_u(width),
+            crate::device_scale::from_x_u(height),
+        ))
     }
 }
 
