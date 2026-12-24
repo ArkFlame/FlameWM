@@ -8,7 +8,10 @@
 </head>
 <body class="popup-body">
   <section id="task-menu" class="context-menu compact-context" role="menu" data-action="task.menu.surface">
-    <button id="context-status-disable" class="menu-row" role="menuitem" data-action="status.menu.disable"><img src="assets/breeze/edit-delete.svg" width="16" height="16"><span>Disable indicator</span></button>
+    <button id="context-status-battery-percent" class="menu-row" role="menuitemcheckbox" data-action="status.menu.battery-percent"><span id="context-status-battery-percent-check" class="menu-check-box">✓</span><span>Show battery percentage</span></button>
+    <button id="context-status-wifi" class="menu-row" role="menuitemcheckbox" data-action="status.menu.wifi"><span id="context-status-wifi-check" class="menu-check-box">✓</span><span>Wi-Fi</span></button>
+    <button id="context-status-airplane" class="menu-row" role="menuitemcheckbox" data-action="status.menu.airplane"><span id="context-status-airplane-check" class="menu-check-box">✓</span><span>Airplane mode</span></button>
+    <button id="context-status-disable" class="menu-row" role="menuitem" data-action="status.menu.disable"><img src="assets/breeze/edit-delete.svg" width="16" height="16"><span>Disable icon</span></button>
     <div id="context-confirm-text" class="menu-header context-confirm-text" role="alert">&#8203;</div>
     <button id="context-confirm-cancel" class="menu-row" role="menuitem" data-action="status.confirm.cancel"><img src="assets/breeze/window-close.svg" width="16" height="16"><span>Cancel</span></button>
     <button id="context-confirm-ok" class="menu-row" role="menuitem" data-action="status.confirm.ok"><img src="assets/breeze/go-next.svg" width="16" height="16"><span>Ok</span></button>

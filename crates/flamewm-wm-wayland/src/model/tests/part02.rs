@@ -78,15 +78,14 @@ fn configure_reaches_new_windows_and_clamps_a_negative_margin() {
     assert_eq!(model.get(2).unwrap().frame(), Rect::new(0, 0, 200, 200));
 }
 
-/// `windowMargin` parity with X11: a maximized frame is the work area inset by
-/// `flamewm_window_core::apply_window_margin`, and the titlebar band comes out of the client.
+/// Thin margins do not leave unreachable pixels around a maximized client.
 #[test]
 fn maximize_insets_the_work_area_by_the_window_margin() {
     let mut model = model_with(&[1]);
     model.configure(true, 2);
     model.toggle_maximize(1, WORK);
     let window = model.get(1).unwrap().clone();
-    let frame = Rect::new(2, 2, 996, 696);
+    let frame = Rect::new(0, 0, 1000, 700);
     assert_eq!(window.frame(), frame);
     assert_eq!(
         window.rect,
@@ -97,13 +96,9 @@ fn maximize_insets_the_work_area_by_the_window_margin() {
             frame.h - TITLEBAR_HEIGHT
         )
     );
-    // Same rectangle the shared policy produces for a tile that fills the work area.
+    // Both backends use the same maximized-frame policy.
     assert_eq!(
-        flamewm_window_core::apply_window_margin(
-            flamewm_api::Rect::new(0, 0, 1000, 700),
-            flamewm_api::Rect::new(0, 0, 1000, 700),
-            2
-        ),
+        flamewm_window_core::maximized_frame(flamewm_api::Rect::new(0, 0, 1000, 700), 2),
         flamewm_api::Rect::new(frame.x, frame.y, frame.w, frame.h)
     );
     // Leaving maximized restores the floating rect untouched by the margin.
@@ -140,7 +135,7 @@ fn maximize_without_titlebars_fills_the_margined_work_area() {
     model.toggle_maximize(1, WORK);
     let window = model.get(1).unwrap().clone();
     assert!(!window.decorated());
-    assert_eq!(window.rect, Rect::new(2, 2, 996, 696));
+    assert_eq!(window.rect, WORK);
     assert_eq!(window.frame(), window.rect);
 }
 
@@ -151,7 +146,7 @@ fn toggle_float_fills_the_margined_work_area() {
     model.configure(true, 2);
     model.toggle_float(1, WORK, WORK);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 996, 696));
+    assert_eq!(model.get(1).unwrap().frame(), WORK);
 }
 
 /// An output size change re-applies the margin through `refit_output`, for the live maximized
@@ -165,7 +160,7 @@ fn refit_output_reapplies_the_margin_after_an_output_change() {
     let resized = Rect::new(0, 0, 1280, 720);
     let usable = Rect::new(0, 0, 1280, 688);
     model.refit_output(1, usable);
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 1276, 684));
+    assert_eq!(model.get(1).unwrap().frame(), usable);
 
     // Fullscreen over the maximized layout: the saved maximize rect tracks the new margin too.
     model.set_fullscreen(1, resized, true);
@@ -178,7 +173,7 @@ fn refit_output_reapplies_the_margin_after_an_output_change() {
     );
     model.set_fullscreen(1, bigger_work, false);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 1596, 864));
+    assert_eq!(model.get(1).unwrap().frame(), bigger_work);
 }
 
 /// A live settings change reflows a maximized frame at once, the way X11 `reflow_titlebars`
@@ -188,7 +183,7 @@ fn configure_reflows_a_maximized_frame_immediately() {
     let mut model = model_with(&[1]);
     model.configure(true, 2);
     model.toggle_maximize(1, WORK);
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 996, 696));
+    assert_eq!(model.get(1).unwrap().frame(), WORK);
 
     // Margin change: same work area, new inset, no second maximize call.
     model.configure(true, 8);
@@ -476,14 +471,14 @@ fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
     model.snap_to(1, SnapTarget::LeftHalf, work, floating);
     let window = model.get(1).unwrap();
     assert_eq!(window.rect, preview);
-    assert_eq!(window.frame(), Rect::new(2, 2, 497, 696));
-    assert_eq!(window.rect.y, 2 + TITLEBAR_HEIGHT);
-    assert_eq!(window.rect.h, 696 - TITLEBAR_HEIGHT);
+    assert_eq!(window.frame(), Rect::new(0, 0, 499, 700));
+    assert_eq!(window.rect.y, TITLEBAR_HEIGHT);
+    assert_eq!(window.rect.h, 700 - TITLEBAR_HEIGHT);
     assert_eq!(window.restore, floating);
 
     model.configure(false, 2);
     model.snap_to(1, SnapTarget::BottomRightQuarter, work, floating);
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(501, 351, 497, 347));
+    assert_eq!(model.get(1).unwrap().frame(), Rect::new(501, 351, 499, 349));
     assert_eq!(model.get(1).unwrap().rect, model.get(1).unwrap().frame());
 
     let mut model = WindowModel::new(1);
@@ -494,5 +489,5 @@ fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
         .unwrap();
     model.maximize_to(1, work, floating);
     assert_eq!(model.get(1).unwrap().rect, preview);
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 996, 696));
+    assert_eq!(model.get(1).unwrap().frame(), work);
 }

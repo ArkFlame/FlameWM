@@ -8,7 +8,7 @@
 use super::{START_MENU_FAVORITE_ACTION, START_MENU_PROPERTIES_ACTION};
 use crate::runtime::{ContextMenuKind, ContextMenuState, ShellSnapshot};
 use crate::taskbar::context_menu::{
-    task_menu_for_entry, taskbar_menu, workspace_menu, TASK_OVERFLOW_MENU_ROWS,
+    TASK_OVERFLOW_MENU_ROWS, task_menu_for_entry, taskbar_menu, workspace_menu,
 };
 use crate::tray_host::{TRAY_MENU_ACTION_PREFIX, TRAY_MENU_ROWS};
 
@@ -50,8 +50,12 @@ pub(crate) fn menu_row_actions(
             .iter()
             .map(|row| taskbar_row_action(row.id))
             .collect(),
-        ContextMenuKind::StatusIndicator { .. } => {
-            vec![crate::taskbar::status::DISABLE_MENU_ACTION.to_owned()]
+        ContextMenuKind::StatusIndicator { indicator } => {
+            crate::taskbar::context_menu::status_indicator_menu(indicator)
+                .iter()
+                .filter_map(|row| crate::taskbar::context_menu::status_row_action(row.id))
+                .map(str::to_owned)
+                .collect()
         }
         ContextMenuKind::StatusDisableConfirm { .. } => vec![
             crate::taskbar::status::CONFIRM_CANCEL_ACTION.to_owned(),

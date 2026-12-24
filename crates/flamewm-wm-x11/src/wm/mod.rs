@@ -797,8 +797,7 @@ fn rehome_outer(
         }
         PlacementMode::Maximized => {
             let work_area = to_core_rect(work_area_for_rect_in(outputs, global, outer));
-            from_core_rect(flamewm_window_core::apply_window_margin(
-                work_area,
+            from_core_rect(flamewm_window_core::maximized_frame(
                 work_area,
                 window_margin,
             ))

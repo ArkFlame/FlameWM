@@ -601,7 +601,7 @@ fn snapped_zone_output_is_the_maximize_target_and_unmaximize_returns_to_the_snap
 }
 
 #[test]
-fn window_margin_insets_snapped_and_maximized_frames() {
+fn thin_margins_keep_snapped_and_maximized_screen_edges_reachable() {
     let s0 = floating_state().with_window_margin(2);
     let (snapped, _) = reduce(
         &s0,
@@ -610,9 +610,9 @@ fn window_margin_insets_snapped_and_maximized_frames() {
             work_area: WA,
         },
     );
-    assert_eq!(snapped.placement.current, RootRect::new(2, 2, 957, 1076));
+    assert_eq!(snapped.placement.current, RootRect::new(0, 0, 959, 1080));
     let (maximized, _) = reduce(&s0, FrameEvent::ToggleMax);
-    assert_eq!(maximized.placement.current, RootRect::new(2, 2, 1916, 1076));
+    assert_eq!(maximized.placement.current, WA);
 }
 
 #[test]

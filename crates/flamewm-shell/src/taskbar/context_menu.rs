@@ -2,12 +2,12 @@ use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::settings::{SettingValue, SettingsTransaction};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::WorkspaceSnapshot;
-use flamewm_ui_core::context_menu::{settings_row, MenuRow, MenuRowKind};
 use flamewm_ui_core::MenuEntry;
+use flamewm_ui_core::context_menu::{MenuRow, MenuRowKind, settings_row};
 
 pub use flamewm_shell_core::menu_policy::{
-    task_menu_for_entry, TASK_ROW_CLOSE, TASK_ROW_MOVE_OUTPUT, TASK_ROW_PIN, TASK_ROW_UNPIN,
-    WORKSPACE_ROW_ACTIVATE, WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE,
+    TASK_ROW_CLOSE, TASK_ROW_MOVE_OUTPUT, TASK_ROW_PIN, TASK_ROW_UNPIN, WORKSPACE_ROW_ACTIVATE,
+    WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE, task_menu_for_entry,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,23 +149,55 @@ pub const TASKBAR_ROW_TASK_MANAGER: &str = "taskbar-task-manager";
 /// One-row status-indicator menu. The row id is the element id suffix
 /// (`context-status-disable`); the action comes from `taskbar::status`.
 pub const STATUS_ROW_DISABLE: &str = "status-disable";
+pub const STATUS_ROW_BATTERY_PERCENT: &str = "status-battery-percent";
+pub const STATUS_ROW_WIFI: &str = "status-wifi";
+pub const STATUS_ROW_AIRPLANE: &str = "status-airplane";
 /// Confirmation nodes in `ui/shell/task-menu.html`. The text node is sized to
 /// two menu rows by the projection so the prompt wraps instead of clipping.
 pub const STATUS_CONFIRM_TEXT_ID: &str = "context-confirm-text";
 pub const STATUS_CONFIRM_CANCEL_ID: &str = "context-confirm-cancel";
 pub const STATUS_CONFIRM_OK_ID: &str = "context-confirm-ok";
 
-/// The single destructive row a status indicator's context menu shows.
+/// Status menus share the disable action and add controls for the selected indicator.
 #[must_use]
-pub fn status_indicator_menu() -> Vec<MenuRow> {
-    vec![MenuRow {
+pub fn status_indicator_menu(indicator: &str) -> Vec<MenuRow> {
+    let check = |id, label| MenuRow {
+        id,
+        label,
+        icon: None,
+        enabled: true,
+        visible: true,
+        kind: MenuRowKind::Action,
+    };
+    let mut rows = Vec::new();
+    match indicator {
+        "battery" => rows.push(check(STATUS_ROW_BATTERY_PERCENT, "Show battery percentage")),
+        "network" => {
+            rows.push(check(STATUS_ROW_WIFI, "Wi-Fi"));
+            rows.push(check(STATUS_ROW_AIRPLANE, "Airplane mode"));
+        }
+        _ => {}
+    }
+    rows.push(MenuRow {
         id: STATUS_ROW_DISABLE,
         label: "Disable icon",
         icon: Some("edit-delete"),
         enabled: true,
         visible: true,
         kind: MenuRowKind::Action,
-    }]
+    });
+    rows
+}
+
+#[must_use]
+pub fn status_row_action(id: &str) -> Option<&'static str> {
+    match id {
+        STATUS_ROW_BATTERY_PERCENT => Some("status.menu.battery-percent"),
+        STATUS_ROW_WIFI => Some("status.menu.wifi"),
+        STATUS_ROW_AIRPLANE => Some("status.menu.airplane"),
+        STATUS_ROW_DISABLE => Some(crate::taskbar::status::DISABLE_MENU_ACTION),
+        _ => None,
+    }
 }
 
 /// The one settings write a confirmed "Disable icon" makes: exactly one
@@ -223,7 +255,9 @@ pub fn visible_row_count_for_kind(
             workspaces.map_or(0, |snapshot| workspace_menu(snapshot, *index).len())
         }
         crate::ContextMenuKind::Taskbar => taskbar_menu().len(),
-        crate::ContextMenuKind::StatusIndicator { .. } => status_indicator_menu().len(),
+        crate::ContextMenuKind::StatusIndicator { indicator } => {
+            status_indicator_menu(indicator).len()
+        }
         // Two header rows (the wrapped prompt) plus Cancel and Ok.
         crate::ContextMenuKind::StatusDisableConfirm { .. } => 4,
         // Two rows: the favorite toggle ("Add to favorites" or "Remove from favorites") and
@@ -246,7 +280,7 @@ mod taskbar_menu_tests {
     use super::*;
     use flamewm_shell_core::popup::context_menu_size;
     use flamewm_ui_core::context_menu::{
-        settings_row, MenuRowKind, MENU_MIN_WIDTH, MENU_PADDING, ROW_HEIGHT, ROW_ICON_SIZE,
+        MENU_MIN_WIDTH, MENU_PADDING, MenuRowKind, ROW_HEIGHT, ROW_ICON_SIZE, settings_row,
     };
 
     const TASK_MENU_HTML: &str = include_str!("../../../../ui/shell/task-menu.html");
@@ -415,7 +449,7 @@ mod taskbar_menu_tests {
 
     #[test]
     fn status_menu_is_one_disable_row_and_confirms_one_write() {
-        let rows = status_indicator_menu();
+        let rows = status_indicator_menu("weather");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].label, "Disable icon");
         assert_eq!(rows[0].id, STATUS_ROW_DISABLE);
@@ -444,6 +478,26 @@ mod taskbar_menu_tests {
             Some(SettingValue::Boolean(false))
         );
         assert!(disable_request("future", 7).is_none());
+    }
+
+    #[test]
+    fn status_menus_offer_the_expected_toggles() {
+        let battery = status_indicator_menu("battery");
+        assert_eq!(battery[0].id, STATUS_ROW_BATTERY_PERCENT);
+        assert_eq!(
+            status_row_action(battery[0].id),
+            Some("status.menu.battery-percent")
+        );
+        let network = status_indicator_menu("network");
+        assert_eq!(
+            network.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![STATUS_ROW_WIFI, STATUS_ROW_AIRPLANE, STATUS_ROW_DISABLE]
+        );
+        assert_eq!(status_row_action(STATUS_ROW_WIFI), Some("status.menu.wifi"));
+        assert_eq!(
+            status_row_action(STATUS_ROW_AIRPLANE),
+            Some("status.menu.airplane")
+        );
     }
 
     #[test]

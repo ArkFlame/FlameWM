@@ -38,6 +38,9 @@ pub fn project_context_menu(
     }
     for id in [
         "context-status-disable",
+        "context-status-battery-percent",
+        "context-status-wifi",
+        "context-status-airplane",
         crate::taskbar::context_menu::STATUS_CONFIRM_TEXT_ID,
         crate::taskbar::context_menu::STATUS_CONFIRM_CANCEL_ID,
         crate::taskbar::context_menu::STATUS_CONFIRM_OK_ID,
@@ -99,14 +102,42 @@ pub fn project_context_menu(
                 mark_menu_row(document, &id, overflow_highlight == Some(row))?;
             }
         }
-        crate::ContextMenuKind::StatusIndicator { .. } => {
-            for (row, menu_row) in crate::taskbar::context_menu::status_indicator_menu()
+        crate::ContextMenuKind::StatusIndicator { indicator } => {
+            for (row, menu_row) in crate::taskbar::context_menu::status_indicator_menu(indicator)
                 .iter()
                 .enumerate()
             {
                 id.clear();
                 let _ = write!(id, "context-{}", menu_row.id);
                 document.visible(&id, true)?;
+                let checked = match menu_row.id {
+                    crate::taskbar::context_menu::STATUS_ROW_BATTERY_PERCENT => Some(!matches!(
+                        settings.values.get("taskbarShowBatteryPercentage"),
+                        Some(flamewm_api::settings::SettingValue::Boolean(false))
+                    )),
+                    crate::taskbar::context_menu::STATUS_ROW_WIFI => Some(
+                        snapshot
+                            .system
+                            .network
+                            .wifi_pending
+                            .unwrap_or(snapshot.system.network.wifi_enabled),
+                    ),
+                    crate::taskbar::context_menu::STATUS_ROW_AIRPLANE => {
+                        Some(crate::projection::airplane_active(&snapshot.system))
+                    }
+                    _ => None,
+                };
+                if let Some(checked) = checked {
+                    document.attribute(
+                        &id,
+                        "aria-checked",
+                        if checked { "true" } else { "false" },
+                    )?;
+                    document.text(
+                        &format!("{id}-check"),
+                        if checked { "✓" } else { "\u{200b}" }.to_owned(),
+                    )?;
+                }
                 mark_menu_row(document, &id, overflow_highlight == Some(row))?;
             }
         }
@@ -214,7 +245,7 @@ pub(super) fn mark_menu_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{project_context_menu, DISABLED_ROW_OPACITY};
+    use super::{DISABLED_ROW_OPACITY, project_context_menu};
     use crate::runtime::{ContextMenuKind, ContextMenuState, ShellSnapshot};
     use crate::test_recorder::{NullDocument, Recording};
     use flamewm_api::settings::SettingsSnapshot;
@@ -222,6 +253,44 @@ mod tests {
 
     const TASK_MENU_HTML: &str = include_str!("../../../../ui/shell/task-menu.html");
     const SHELL_CSS: &str = include_str!("../../../../ui/shell/flamewm.css");
+
+    #[test]
+    fn status_checkboxes_reflect_settings_and_pending_wifi_state() {
+        use flamewm_api::settings::SettingValue;
+
+        let mut snapshot = ShellSnapshot::default();
+        let network = &mut std::rc::Rc::make_mut(&mut snapshot.system).network;
+        network.wifi_enabled = true;
+        network.wifi_pending = Some(false);
+        let mut settings = SettingsSnapshot::new(1);
+        settings.values.insert(
+            "taskbarShowBatteryPercentage".to_owned(),
+            SettingValue::Boolean(false),
+        );
+        for (indicator, row, checked) in [
+            ("battery", "context-status-battery-percent", false),
+            ("network", "context-status-wifi", false),
+        ] {
+            let state = ContextMenuState {
+                kind: ContextMenuKind::StatusIndicator {
+                    indicator: indicator.to_owned(),
+                },
+                revision: 1,
+                output: None,
+                interaction: None,
+                anchor: None,
+            };
+            let mut inner = NullDocument;
+            let mut document = Recording::new(&mut inner);
+            project_context_menu(&mut document, &snapshot, &settings, Some(&state), &[], None)
+                .unwrap();
+            assert!(document.recorded.visible[row]);
+            assert_eq!(
+                document.recorded.attribute(row, "aria-checked"),
+                Some(if checked { "true" } else { "false" })
+            );
+        }
+    }
 
     #[test]
     fn active_workspace_activate_row_is_dimmed_and_marked_disabled() {

@@ -816,6 +816,53 @@ fn battery_tray_matrix_shows_one_glyph_and_charging_variant_only_while_charging(
     }
 }
 
+#[test]
+fn battery_percentage_tracks_the_setting_and_live_charge() {
+    let power = power_snapshot(
+        ServiceAvailability::Available,
+        true,
+        67,
+        PowerState::Discharging,
+    );
+    let mut document = decode_panel();
+    {
+        let mut recorded = crate::test_recorder::Recording::new(&mut document);
+        project_battery_tray(&mut recorded, &power, TaskbarItems::default()).unwrap();
+        assert_eq!(recorded.recorded.texts["tray-battery-percent"], "67%");
+        assert!(recorded.recorded.visible["tray-battery-overlay"]);
+        assert!(recorded.recorded.visible["tray-battery-percent"]);
+    }
+    let mut recorded = crate::test_recorder::Recording::new(&mut document);
+    project_battery_tray(
+        &mut recorded,
+        &power,
+        TaskbarItems {
+            battery_percentage: false,
+            ..TaskbarItems::default()
+        },
+    )
+    .unwrap();
+    assert!(recorded.recorded.visible["tray-battery"]);
+    assert!(!recorded.recorded.visible["tray-battery-overlay"]);
+    assert!(!recorded.recorded.visible["tray-battery-percent"]);
+}
+
+#[test]
+fn inactive_workspaces_keep_the_same_fill_with_or_without_windows() {
+    let mut snapshot = pager_snapshot(3, 0);
+    snapshot.occupancy = vec![1, 2, 0];
+    let mut document = flamewm_ui_x11::test_support::RecordingUiDoc::default();
+    project_pager(&mut document, Some(&snapshot)).unwrap();
+    let occupied = &document.backgrounds["workspace-2"];
+    let empty = &document.backgrounds["workspace-3"];
+    assert_eq!(occupied, empty);
+    assert_eq!(
+        document.hover_backgrounds["workspace-2"],
+        document.hover_backgrounds["workspace-3"]
+    );
+    assert_ne!(document.backgrounds["workspace-1"], *empty);
+}
+
 // Full cold-start panel pass against the real artifact: a refused write in
 // any scope (task slots, geometry, pager, tray, clock) aborts the pass
 // before the later nodes are written.
@@ -838,8 +885,8 @@ fn full_panel_projection_succeeds_on_real_artifact() {
 // TRIGGER: taskbar_css_size edge branches or project_taskbar_height sizing.
 #[test]
 fn floating_taskbar_bar_sits_on_the_far_side_of_its_margin_strip() {
-    use flamewm_api::panels::PanelSnapshot;
     use flamewm_api::PanelEdge;
+    use flamewm_api::panels::PanelSnapshot;
     // Bar and window rects as `OutputPanel::panel_rect` / `window_rect` produce them at 100%
     // with an 8 px margin on a 1920x1080 output.
     let panel = |edge, bar: (i32, i32, i32, i32), window: (i32, i32, i32, i32)| PanelSnapshot {
@@ -879,8 +926,8 @@ fn floating_taskbar_bar_sits_on_the_far_side_of_its_margin_strip() {
 
 #[test]
 fn taskbar_size_fills_panel_window_on_every_edge() {
-    use flamewm_api::panels::PanelSnapshot;
     use flamewm_api::PanelEdge;
+    use flamewm_api::panels::PanelSnapshot;
     let panel = |edge, width, height| PanelSnapshot {
         output: flamewm_api::OutputId::new("default"),
         edge,
