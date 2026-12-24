@@ -442,7 +442,8 @@ fn bluetooth_device_names<'a>(
 }
 
 /// Status line for the Bluetooth row in the network popup. `None` hides the row when no adapter
-/// exists. Connected devices lead, then paired devices.
+/// exists, and while a device is connected: each connected device is already its own list entry
+/// with a Disconnect button, so the row is removed and the device list takes its space.
 #[must_use]
 pub fn bluetooth_row_status(bluetooth: &flamewm_api::system::BluetoothSnapshot) -> Option<String> {
     if bluetooth.blocked {
@@ -460,10 +461,8 @@ pub fn bluetooth_row_status(bluetooth: &flamewm_api::system::BluetoothSnapshot) 
     if presence == flamewm_integrations_linux::bluetooth::BluetoothPresence::Off {
         return Some(presence.status_text().to_owned());
     }
-    let connected =
-        bluetooth_device_names(bluetooth.devices.iter().filter(|device| device.connected));
-    if !connected.is_empty() {
-        return Some(format!("Connected: {connected}"));
+    if bluetooth.devices.iter().any(|device| device.connected) {
+        return None;
     }
     let paired = bluetooth_device_names(bluetooth.devices.iter().filter(|device| device.paired));
     if !paired.is_empty() {
@@ -904,10 +903,12 @@ mod bluetooth_row_tests {
         assert_eq!(bluetooth_trust_action(&bluetooth), None);
     }
 
-    // REGRESSION: connected names lead the status; paired-only devices are a fallback.
-    // MUTATION: listing paired before connected, or ignoring the connected flag, fails here.
+    // REGRESSION: a connected device is its own list entry, so the status row is removed (no
+    // "Connected: <name>" text) and the device list takes its space.
+    // MUTATION: restoring a connected-name status, or showing the row while any device is
+    // connected, fails here.
     #[test]
-    fn connected_devices_lead_then_paired_devices() {
+    fn connected_device_removes_the_status_row() {
         let connected = snapshot(
             true,
             vec![
@@ -915,11 +916,11 @@ mod bluetooth_row_tests {
                 device("AA:BB:CC:DD:EE:01", "Headset", true, false, true),
             ],
         );
-        assert_eq!(
-            bluetooth_row_status(&connected).as_deref(),
-            Some("Connected: Headset")
-        );
+        assert_eq!(bluetooth_row_status(&connected), None);
+    }
 
+    #[test]
+    fn paired_only_and_bare_adapter_keep_their_status() {
         let paired = snapshot(
             true,
             vec![device("AA:BB:CC:DD:EE:02", "Mouse", true, false, false)],
@@ -937,14 +938,14 @@ mod bluetooth_row_tests {
     }
 
     #[test]
-    fn empty_alias_falls_back_to_address() {
+    fn empty_alias_falls_back_to_address_in_paired_status() {
         let bluetooth = snapshot(
             true,
-            vec![device("AA:BB:CC:DD:EE:03", "", true, false, true)],
+            vec![device("AA:BB:CC:DD:EE:03", "", true, false, false)],
         );
         assert_eq!(
             bluetooth_row_status(&bluetooth).as_deref(),
-            Some("Connected: AA:BB:CC:DD:EE:03")
+            Some("Paired: AA:BB:CC:DD:EE:03")
         );
     }
 
@@ -1300,6 +1301,67 @@ mod network_template_tests {
         assert_eq!(
             recorder.texts["network-bluetooth-status"],
             "Searching for devices…"
+        );
+    }
+
+    // REGRESSION: the list is connected, then known (paired, not connected), then to-pair. Inside
+    // each group the order follows the snapshot's device order, so a scan that adds a device or
+    // renames one does not move the other rows.
+    // MUTATION: sorting by name, or ranking by discovery order, reorders rows and fails here.
+    #[test]
+    fn bluetooth_list_order_is_connected_known_then_to_pair_and_stable() {
+        let device = |address: &str, paired, connected| BluetoothDevice {
+            path: format!("/org/bluez/hci0/dev_{}", address.replace(':', "_")),
+            adapter: "hci0".into(),
+            address: address.into(),
+            name: format!("Device {address}"),
+            icon: "input-mouse".into(),
+            paired,
+            trusted: false,
+            connected,
+        };
+        let names = |bluetooth: &BluetoothSnapshot| -> Vec<String> {
+            let page = BluetoothPage::default();
+            (1..=BLUETOOTH_SLOTS)
+                .filter_map(|slot| page.device(bluetooth, slot))
+                .map(|device| device.address.clone())
+                .collect()
+        };
+        // The snapshot is in D-Bus path order, which is the address order here: 02 < 05 < 07 < 09.
+        let mut bluetooth = BluetoothSnapshot {
+            available: true,
+            powered: true,
+            devices: vec![
+                device("AA:00:00:00:00:02", true, true),
+                device("AA:00:00:00:00:05", false, true),
+                device("AA:00:00:00:00:07", true, false),
+                device("AA:00:00:00:00:09", false, false),
+            ],
+            ..BluetoothSnapshot::default()
+        };
+        assert_eq!(
+            names(&bluetooth),
+            vec![
+                "AA:00:00:00:00:02", // connected, paired
+                "AA:00:00:00:00:05", // connected, not paired: still connected, so it leads
+                "AA:00:00:00:00:07", // known: paired, not connected
+                "AA:00:00:00:00:09", // to pair
+            ]
+        );
+        // A new discovery and a rename of an existing device leave the existing order intact.
+        bluetooth
+            .devices
+            .push(device("AA:00:00:00:00:04", false, false));
+        bluetooth.devices[1].name = "Renamed".into();
+        assert_eq!(
+            names(&bluetooth),
+            vec![
+                "AA:00:00:00:00:02",
+                "AA:00:00:00:00:05",
+                "AA:00:00:00:00:07",
+                "AA:00:00:00:00:09",
+                "AA:00:00:00:00:04",
+            ]
         );
     }
 

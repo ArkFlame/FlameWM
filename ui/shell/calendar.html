@@ -7,8 +7,7 @@
   <link rel="stylesheet" href="flamewm.css">
   <style>
     #clock-popup.clock-popup { box-sizing: border-box; width: 580px; height: 476px; padding: 17px; display: flex; flex-direction: column; }
-    #clock-popup .calendar-head { height: 40px; display: flex; align-items: center; justify-content: space-between; }
-    #clock-popup .popup-title { font-size: 14px; font-weight: 700; }
+    #clock-popup .popup-header { height: 40px; }
     #clock-popup .calendar-tabs { height: 34px; display: flex; gap: var(--sp-2); }
     #clock-popup .calendar-tab { flex: 1; height: 34px; display: flex; align-items: center; justify-content: center; border-radius: 6px; font-size: 14px; font-weight: 700; color: #f0f0f0; }
     #clock-popup .calendar-nav { height: 34px; display: flex; align-items: center; justify-content: center; gap: var(--sp-6); font-size: 14px; font-weight: 700; color: #f0f0f0; }
@@ -26,7 +25,7 @@
 <body class="popup-body">
   <!-- Measured open: projected first, then sized from intrinsic extent. -->
   <section id="clock-popup" class="tray-popup clock-popup" data-action="popup.surface">
-    <div class="calendar-head"><span id="calendar-month" class="popup-title">&#8203;</span><span id="calendar-year" class="calendar-year">&#8203;</span></div>
+    <div class="popup-header"><div id="calendar-title" class="popup-header-title">&#8203;</div></div>
     <div class="calendar-tabs">
       <div id="calendar-tab-days" class="calendar-tab" data-action="calendar.view.days">Days</div>
       <div id="calendar-tab-months" class="calendar-tab" data-action="calendar.view.months">Months</div>

@@ -54,10 +54,10 @@ pub fn project_calendar(
     // calendar action, and `format!`/`to_string` per tile allocated 24 Strings each time.
     let mut id = String::new();
     let mut label = String::new();
-    document.text_ref("calendar-month", month_name(state.month))?;
+    // One title for every view: "December 2026", in the shared popup header style.
     label.clear();
-    let _ = write!(label, "{}", state.year);
-    document.text_ref("calendar-year", &label)?;
+    let _ = write!(label, "{} {}", month_name(state.month), state.year);
+    document.text_ref("calendar-title", &label)?;
     match view {
         CalendarView::Days => {
             let key = GridKey {

@@ -487,11 +487,6 @@ pub fn route_helper_event(
     }
     if event.action.phase == ActionPhase::Release && event.action.inside {
         match action {
-            "audio.back" => {
-                reset_audio_drag_projection();
-                cancel_network_secret(snapshot, dispatcher);
-                surfaces.close(runtime);
-            }
             "audio.tab.devices" | "audio.tab.apps" => {
                 if select_audio_tab(snapshot, action) {
                     *reprojection = true;
