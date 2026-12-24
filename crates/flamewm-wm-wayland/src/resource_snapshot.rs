@@ -141,9 +141,16 @@ impl ResourceSnapshotBuilder {
                 .transpose()?,
             apps: apps.iter().map(|app| app_facts(app, views)).collect(),
         };
-        snapshot.generation = match &self.last {
-            Some(previous) if same_facts(previous, &snapshot) => previous.generation,
-            _ => {
+        // The loop calls this on every turn, most of them with unchanged facts. Only a change pays
+        // for the stored copy; an unchanged turn keeps `last` as it is (it already matches).
+        let unchanged_generation = self
+            .last
+            .as_ref()
+            .filter(|previous| same_facts(previous, &snapshot))
+            .map(|previous| previous.generation);
+        snapshot.generation = match unchanged_generation {
+            Some(generation) => generation,
+            None => {
                 let next = self
                     .issued
                     .checked_add(1)
@@ -152,7 +159,10 @@ impl ResourceSnapshotBuilder {
                 next
             }
         };
-        self.last = Some(snapshot.clone());
+        if unchanged_generation.is_none() {
+            // Store after the generation is set, so `last` carries the issued generation.
+            self.last = Some(snapshot.clone());
+        }
         Ok(snapshot)
     }
 
@@ -282,4 +292,33 @@ fn same_app(a: &App, b: &App) -> bool {
                 && p.kind == q.kind
                 && p.bounds == q.bounds
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(locked: Fact) -> SessionView<'static> {
+        SessionView {
+            id: "session-1",
+            enabled: true,
+            seat_active: Fact::Yes,
+            locked,
+        }
+    }
+
+    #[test]
+    fn generation_holds_while_facts_hold_and_advances_on_change() {
+        let mut builder = ResourceSnapshotBuilder::new();
+        let first = builder.build(session(Fact::No), None, &[]).unwrap();
+        let again = builder.build(session(Fact::No), None, &[]).unwrap();
+        assert_eq!(first.generation, again.generation);
+
+        let changed = builder.build(session(Fact::Yes), None, &[]).unwrap();
+        assert!(changed.generation > again.generation);
+
+        // Reverting to the earlier facts is a change against `last`, so it advances again.
+        let back = builder.build(session(Fact::No), None, &[]).unwrap();
+        assert!(back.generation > changed.generation);
+    }
 }
