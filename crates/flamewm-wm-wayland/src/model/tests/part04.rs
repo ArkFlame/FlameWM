@@ -40,7 +40,8 @@ fn clamp_into_output_handles_one_pixel_and_odd_outputs() {
 }
 
 /// Right and bottom handles never take the client's last pixels: a press 3 px inside either edge
-/// stays a client press (scrollbar), while the handle reaches outside the client rect.
+/// stays a client press (scrollbar). KWin's Normal border has no resize-only borders, so nothing
+/// reaches outside the frame.
 #[test]
 fn right_and_bottom_handles_leave_the_scrollbar_clickable() {
     let mut model = WindowModel::new(1);
@@ -55,9 +56,8 @@ fn right_and_bottom_handles_leave_the_scrollbar_clickable() {
     assert_eq!(model.hit(mid_x, bottom - 3.0), Some(Hit::Client(1)));
     assert_eq!(model.hit(right - 1.0, mid_y), Some(Hit::Resize(1)));
     assert_eq!(model.hit(mid_x, bottom - 1.0), Some(Hit::Resize(1)));
-    assert_eq!(model.hit(right + 3.0, mid_y), Some(Hit::Resize(1)));
-    assert_eq!(model.hit(mid_x, bottom + 3.0), Some(Hit::Resize(1)));
-    assert_eq!(model.hit(right + 6.0, mid_y), None, "reach ends at 6 px");
+    assert_eq!(model.hit(right + 3.0, mid_y), None, "no outside reach");
+    assert_eq!(model.hit(mid_x, bottom + 3.0), None, "no outside reach");
     // Bottom-right corner: both axes, inside and outside the client.
     let corner = resize_edge_at(frame, rect, right + 3.0, bottom + 3.0);
     assert_eq!(
@@ -70,10 +70,14 @@ fn right_and_bottom_handles_leave_the_scrollbar_clickable() {
         }
     );
     assert_eq!(model.hit(right - 1.0, bottom - 1.0), Some(Hit::Resize(1)));
-    // Left and top keep their 12 px client band.
+    // Left keeps its band: RESIZE_GRIP (4 px, Breeze Normal at 100 %).
     assert_eq!(
-        model.hit(f64::from(rect.x) + 5.0, mid_y),
+        model.hit(f64::from(rect.x) + f64::from(RESIZE_GRIP) - 1.0, mid_y),
         Some(Hit::Resize(1))
+    );
+    assert_eq!(
+        model.hit(f64::from(rect.x) + f64::from(RESIZE_GRIP), mid_y),
+        Some(Hit::Client(1))
     );
 }
 

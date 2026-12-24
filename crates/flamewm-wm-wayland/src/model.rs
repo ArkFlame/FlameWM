@@ -28,18 +28,20 @@ pub const BUTTON_SIZE: i32 = flamewm_skin::recipes::window_chrome::WINDOW_CHROME
     .metrics
     .button_width as i32;
 pub const BUTTON_GAP: i32 = 0;
-pub const RESIZE_GRIP: i32 = 12;
+/// Logical resize band on the left, top and bottom: Breeze `Normal` at 100 %
+/// (`flamewm_window_core::resize_chrome::resize_chrome(100).band_logical()`, `.vendor` refs there).
+pub const RESIZE_GRIP: i32 = 4;
 /// Client pixels a right or bottom handle may take. Scrollbars occupy the last client pixels, so
 /// these handles reach only this far inside the client and the rest of their reach lies outside.
 pub const RESIZE_EDGE_RB: i32 = 2;
-/// Outside reach of the right and bottom handles past the client rect. Hit-testing only: nothing
-/// of the client is covered, so its scrollbars keep their clicks.
-pub const RESIZE_OUTSIDE: i32 = 6;
-/// Logical square at each decorated-frame corner that starts a two-axis resize. It covers the
-/// titlebar band, where [`RESIZE_GRIP`] cannot reach. X11 mirrors this number for its own corner
-/// handles, so both sessions agree on where a corner begins; the close button is wider and taller
-/// than the square, so its centre stays a button press.
-pub const CORNER_GRIP: i32 = 16;
+/// Outside reach of the right and bottom handles past the client rect. KWin's `Normal` border has
+/// no resize-only borders (`.vendor/breeze-main/kdecoration/breezedecoration.cpp:429-441`), so
+/// the handles stay inside the frame.
+pub const RESIZE_OUTSIDE: i32 = 0;
+/// Logical corner zone length at 100 %: `2 * gridUnit` (`.vendor/kdecoration-master/src/decoration.cpp:215`).
+/// A corner is the side band meeting the top or bottom band; it never spans the titlebar buttons,
+/// and [`Model::hit`] tests the buttons before any corner.
+pub const CORNER_GRIP: i32 = 20;
 pub const MIN_CLIENT_W: i32 = 120;
 pub const MIN_CLIENT_H: i32 = 80;
 const DEFAULT_W: i32 = 640;
@@ -799,9 +801,15 @@ impl WindowModel {
             if !geometry::handle_reach(frame).contains(px, py) {
                 continue;
             }
-            // A frame corner resizes: it wins over the titlebar drag and, in the square it shares
-            // with the close button, over the button. The reach was just checked, so the corner
-            // test does not repeat it.
+            // Titlebar buttons win over every resize zone (KWin tests the titlebar before any border:
+            // `.vendor/kdecoration-master/src/decoration.cpp:209-212`).
+            if window.decorated()
+                && let Some(button) = button_at(frame, px, py)
+            {
+                return Some(Hit::Button(window.id, button));
+            }
+            // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,
+            // so the corner test does not repeat it.
             if geometry::corner_at_reached(frame, px, py).is_some() {
                 return Some(Hit::Resize(window.id));
             }
