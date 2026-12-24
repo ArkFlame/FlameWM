@@ -68,7 +68,7 @@ check_steps() {
     step cargo clippy --workspace --all-targets --all-features -- -D warnings
     export XDG_RUNTIME_DIR=/tmp/flamewm-xdg-runtime
     step start_pulse
-    step cargo test --workspace --all-features --all-targets
+    step cargo test --workspace --all-features --all-targets --no-fail-fast
 }
 
 # Builds the test image once, from packaging/ci-local, when it is missing.
@@ -94,7 +94,9 @@ run_check_in_container() {
     ensure_image
 
     mounts=(-v "$ROOT:$ROOT" -v "$target:/target" -v "$rustup_home:/rustup:ro"
-        -v "$cargo_home/registry:/cargo/registry")
+        -v "$cargo_home/registry:/cargo/registry"
+        # dbus-daemon refuses to start for a user ID with no passwd entry.
+        -v /etc/passwd:/etc/passwd:ro)
     # A worktree's .git is a file that points into the common git dir: mount it at the same path.
     git_common="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
     if [[ -n "$git_common" && "$git_common" != "$ROOT/.git" ]]; then
