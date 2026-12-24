@@ -1,7 +1,7 @@
 use super::*;
 use flamewm_api::system::{
-    AudioDefaultOutputAction, BluetoothDeviceAction, BluetoothDeviceOp, VpnConnectionAction,
-    VpnConnectionOp, VpnConnectionUuid,
+    AudioDefaultInputAction, AudioDefaultOutputAction, BluetoothDeviceAction, BluetoothDeviceOp,
+    VpnConnectionAction, VpnConnectionOp, VpnConnectionUuid,
 };
 
 pub(crate) fn workspace_index_request(
@@ -190,6 +190,17 @@ pub(crate) fn system_action_request(
             expect_arity(call, 4)?;
             (
                 SystemAction::SetDefaultOutput(AudioDefaultOutputAction {
+                    endpoint_id: required_u32(&call.args[0], "endpointId")?,
+                    generation: required_u64(&call.args[1], "generation")?,
+                    server_generation: required_u64(&call.args[2], "serverGeneration")?,
+                }),
+                required_u64(&call.args[3], "expectedRevision")?,
+            )
+        }
+        "SetDefaultInput" => {
+            expect_arity(call, 4)?;
+            (
+                SystemAction::SetDefaultInput(AudioDefaultInputAction {
                     endpoint_id: required_u32(&call.args[0], "endpointId")?,
                     generation: required_u64(&call.args[1], "generation")?,
                     server_generation: required_u64(&call.args[2], "serverGeneration")?,
@@ -406,6 +417,14 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
         ),
         SystemAction::SetDefaultOutput(action) => (
             "SetDefaultOutput",
+            vec![
+                WireValue::U32(action.endpoint_id),
+                WireValue::U64(action.generation),
+                WireValue::U64(action.server_generation),
+            ],
+        ),
+        SystemAction::SetDefaultInput(action) => (
+            "SetDefaultInput",
             vec![
                 WireValue::U32(action.endpoint_id),
                 WireValue::U64(action.generation),

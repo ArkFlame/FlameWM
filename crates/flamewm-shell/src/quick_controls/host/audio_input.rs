@@ -442,7 +442,7 @@ pub(crate) fn helper_control_request(
     }?;
     let command = action.rsplit('.').next()?;
     if command == "default" {
-        return crate::taskbar::status::audio::default_output_request(system, &row.id);
+        return crate::taskbar::status::audio::default_endpoint_request(system, &row.id);
     }
     let cap = crate::taskbar::status::audio::row_max_percent(snapshot.audio_settings, &row);
     let (percent, muted) = match command {

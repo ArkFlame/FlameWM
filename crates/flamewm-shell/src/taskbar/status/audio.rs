@@ -1,5 +1,5 @@
 use flamewm_api::applications::DesktopApplication;
-use flamewm_api::system::{AudioDefaultOutputAction, MAX_VOLUME_PERCENT};
+use flamewm_api::system::{AudioDefaultInputAction, AudioDefaultOutputAction, MAX_VOLUME_PERCENT};
 use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
     AudioTarget, AudioVolumeAction, ServiceAvailability, SystemAction, SystemSnapshot,
@@ -578,25 +578,46 @@ fn volume_action(
 }
 
 #[must_use]
-pub fn default_output_request(snapshot: &SystemSnapshot, row_id: &str) -> Option<ControlRequest> {
+/// The "Set as default" request for an output (`endpoint:sink:<id>`) or input
+/// (`endpoint:source:<id>`) row. `None` when the row is not a device or already is the default.
+#[must_use]
+pub fn default_endpoint_request(snapshot: &SystemSnapshot, row_id: &str) -> Option<ControlRequest> {
     if !audio_available(snapshot) {
         return None;
     }
-    let id = row_id.strip_prefix("endpoint:sink:")?.parse::<u32>().ok()?;
+    let (kind, id) = if let Some(id) = row_id.strip_prefix("endpoint:sink:") {
+        (AudioEndpointKind::Sink, id)
+    } else {
+        (
+            AudioEndpointKind::Source,
+            row_id.strip_prefix("endpoint:source:")?,
+        )
+    };
+    let id = id.parse::<u32>().ok()?;
     let endpoint = snapshot
         .audio
         .endpoints()
         .iter()
-        .find(|endpoint| endpoint.id == id && endpoint.kind == AudioEndpointKind::Sink)?;
+        .find(|endpoint| endpoint.id == id && endpoint.kind == kind)?;
     if endpoint.is_default {
         return None;
     }
-    Some(ControlRequest::SystemAction {
-        action: SystemAction::SetDefaultOutput(AudioDefaultOutputAction {
+    let (generation, server_generation) =
+        (snapshot.audio.generation, snapshot.audio.server_generation);
+    let action = match kind {
+        AudioEndpointKind::Sink => SystemAction::SetDefaultOutput(AudioDefaultOutputAction {
             endpoint_id: id,
-            generation: snapshot.audio.generation,
-            server_generation: snapshot.audio.server_generation,
+            generation,
+            server_generation,
         }),
+        AudioEndpointKind::Source => SystemAction::SetDefaultInput(AudioDefaultInputAction {
+            endpoint_id: id,
+            generation,
+            server_generation,
+        }),
+    };
+    Some(ControlRequest::SystemAction {
+        action,
         expected_revision: snapshot.revision,
     })
 }
@@ -913,6 +934,64 @@ mod tests {
         let row = default_endpoint_row(&snapshot).expect("default sink row");
         assert_eq!(row.id, "endpoint:sink:3");
         assert_eq!(row.volume_percent, 60);
+    }
+
+    #[test]
+    fn default_endpoint_request_selects_input_and_output_by_row_kind() {
+        let mut snapshot = SystemSnapshot {
+            revision: 5,
+            ..SystemSnapshot::default()
+        };
+        snapshot.audio.availability = ServiceAvailability::Available;
+        snapshot.audio.generation = 8;
+        snapshot.audio.server_generation = 9;
+        let endpoint = |id, kind, is_default| AudioEndpointSnapshot {
+            id,
+            kind,
+            name: format!("dev{id}"),
+            description: String::new(),
+            volume_percent: 50,
+            muted: false,
+            is_default,
+        };
+        snapshot
+            .audio
+            .endpoints
+            .push(endpoint(2, AudioEndpointKind::Sink, true));
+        snapshot
+            .audio
+            .endpoints
+            .push(endpoint(4, AudioEndpointKind::Source, false));
+        snapshot
+            .audio
+            .endpoints
+            .push(endpoint(6, AudioEndpointKind::Source, true));
+        let fenced = |action| ControlRequest::SystemAction {
+            action,
+            expected_revision: 5,
+        };
+        assert_eq!(
+            default_endpoint_request(&snapshot, "endpoint:source:4"),
+            Some(fenced(SystemAction::SetDefaultInput(
+                AudioDefaultInputAction {
+                    endpoint_id: 4,
+                    generation: 8,
+                    server_generation: 9,
+                }
+            )))
+        );
+        // The current default input and the current default output send nothing.
+        assert_eq!(
+            default_endpoint_request(&snapshot, "endpoint:source:6"),
+            None
+        );
+        assert_eq!(default_endpoint_request(&snapshot, "endpoint:sink:2"), None);
+        // An unknown id and a stream row are not devices.
+        assert_eq!(
+            default_endpoint_request(&snapshot, "endpoint:source:9"),
+            None
+        );
+        assert_eq!(default_endpoint_request(&snapshot, "stream:4"), None);
     }
 
     #[test]

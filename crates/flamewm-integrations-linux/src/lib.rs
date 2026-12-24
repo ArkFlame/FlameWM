@@ -484,7 +484,8 @@ impl LinuxIntegrationRuntime {
             SystemAction::SetBrightness(action) => self.set_brightness(action),
             SystemAction::SetVolume(_)
             | SystemAction::SetMute(_)
-            | SystemAction::SetDefaultOutput(_) => Err(flamewm_api::FlameError::new(
+            | SystemAction::SetDefaultOutput(_)
+            | SystemAction::SetDefaultInput(_) => Err(flamewm_api::FlameError::new(
                 flamewm_api::ErrorCode::Unsupported,
                 "system action is not a D-Bus integration action",
             )),

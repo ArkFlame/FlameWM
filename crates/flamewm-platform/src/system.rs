@@ -386,6 +386,17 @@ impl SystemService {
                     ));
                 }
             }
+            SystemAction::SetDefaultInput(action) => {
+                self.validate_audio_generation(action.generation, action.server_generation)?;
+                if !self.snapshot.audio.endpoints.iter().any(|endpoint| {
+                    endpoint.id == action.endpoint_id && endpoint.kind == AudioEndpointKind::Source
+                }) {
+                    return Err(FlameError::new(
+                        ErrorCode::InvalidArgument,
+                        "audio input endpoint is unavailable",
+                    ));
+                }
+            }
             SystemAction::SetPowerProfile(profile) => {
                 if !self.snapshot.power_profiles.tile_visible()
                     || !self.snapshot.power_profiles.profiles.contains(profile)
@@ -720,6 +731,7 @@ fn bypasses_revision_fence(action: &SystemAction) -> bool {
         SystemAction::SetVolume(_)
             | SystemAction::SetMute(_)
             | SystemAction::SetDefaultOutput(_)
+            | SystemAction::SetDefaultInput(_)
             | SystemAction::SetBrightness(_)
             | SystemAction::SetPowerProfile(_)
             | SystemAction::BluetoothDevice(_)
