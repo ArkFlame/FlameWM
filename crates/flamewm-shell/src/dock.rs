@@ -1504,20 +1504,19 @@ mod tests {
     #[test]
     fn dock_css_takes_no_hardcoded_colour() {
         const CSS: &str = include_str!("../../../ui/shell/flamewm.css");
-        for selector in [".dock-bar {"] {
-            let start = CSS
-                .find(selector)
-                .unwrap_or_else(|| panic!("{selector} rule"));
-            let rule = &CSS[start..start + CSS[start..].find('}').expect("rule end")];
-            assert!(
-                !rule.contains('#'),
-                "{selector} must not hardcode colour: {rule}"
-            );
-            assert!(
-                !rule.contains("var(--dock-"),
-                "{selector} must use shared tokens: {rule}"
-            );
-        }
+        let selector = ".dock-bar {";
+        let start = CSS
+            .find(selector)
+            .unwrap_or_else(|| panic!("{selector} rule"));
+        let rule = &CSS[start..start + CSS[start..].find('}').expect("rule end")];
+        assert!(
+            !rule.contains('#'),
+            "{selector} must not hardcode colour: {rule}"
+        );
+        assert!(
+            !rule.contains("var(--dock-"),
+            "{selector} must use shared tokens: {rule}"
+        );
     }
 
     #[test]
