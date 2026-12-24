@@ -497,10 +497,6 @@ impl Decorations {
         );
         self.surfaces.clear();
         let generation = self.desktop.as_ref().map_or(1, |d| d.generation + 1);
-        // The replaced capture's storage becomes the next capture's scratch (see `read_reduced_gpu`).
-        if let Some(old) = self.desktop.take() {
-            super::backdrop::recycle_capture(old.pixels);
-        }
         self.desktop = Some(DesktopBackdrop {
             width: size.0,
             height: size.1,
@@ -509,17 +505,18 @@ impl Decorations {
             generation,
             pixels,
             captured_at: Instant::now(),
+            capture_cost: Duration::ZERO,
         });
     }
 
     /// Time left before the cached capture may be replaced, or `None` when a recapture may run
-    /// now (no capture, output resized, or the capture is at least [`DESKTOP_RECAPTURE_INTERVAL`] old).
+    /// now (no capture, output resized, or the capture is at least [`recapture_interval`] old).
     pub(super) fn recapture_wait(&self, size: (usize, usize), now: Instant) -> Option<Duration> {
         let desktop = self.desktop.as_ref()?;
         if (desktop.width, desktop.height) != size {
             return None;
         }
-        DESKTOP_RECAPTURE_INTERVAL
+        recapture_interval(desktop.capture_cost)
             .checked_sub(now.duration_since(desktop.captured_at))
             .filter(|wait| !wait.is_zero())
     }
