@@ -77,9 +77,11 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         }
         // Stops the loop; the session wrapper reaps the compositor and tears the session down.
         // The marker tells the wrapper this is a requested logout, not a crash, so it exits
-        // without the recovery dialog even if teardown ends with a non-zero status.
+        // without the recovery dialog even if teardown ends with a non-zero status. Launched apps
+        // are stopped first, while the compositor still answers; only this deliberate path does it.
         Command::Logout => {
             super::session::record_intentional_logout();
+            flamewm_applications::session_teardown::stop_launched_apps();
             state.loop_signal.stop();
         }
     }

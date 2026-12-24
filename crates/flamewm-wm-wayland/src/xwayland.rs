@@ -2523,6 +2523,7 @@ impl XwmHandler for State {
             }
             return;
         }
+        flamewm_applications::launch_watch::OPENED_WINDOWS.note();
         // One batch serves both the route (kind) and the managed map's own facts and titles.
         let properties = self.props.as_ref().map(|props| props.map_properties(xid));
         let kind = properties

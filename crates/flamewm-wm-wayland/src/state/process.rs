@@ -172,7 +172,7 @@ impl State {
     pub fn spawn(&self, program: &str, args: &[&str]) {
         let mut command = Command::new(program);
         command.args(args);
-        self.start_child(&mut command, program, None);
+        self.start_child(&mut command, program, None, false);
     }
 
     /// Starts a desktop entry with the settings the X11 launcher applies: its `Path=` working
@@ -191,12 +191,23 @@ impl State {
         if let Some(id) = &launch.startup_id {
             command.env("DESKTOP_STARTUP_ID", id);
         }
-        self.start_child(&mut command, program, launch.startup_id.as_deref());
+        self.start_child(
+            &mut command,
+            program,
+            launch.startup_id.as_deref(),
+            launch.expects_window,
+        );
     }
 
     /// Spawns a prepared command with the compositor's display overrides and tracks the child.
     /// A launch that never starts cancels its startup-feedback ID.
-    fn start_child(&self, command: &mut Command, program: &str, startup_id: Option<&str>) {
+    fn start_child(
+        &self,
+        command: &mut Command,
+        program: &str,
+        startup_id: Option<&str>,
+        expects_window: bool,
+    ) {
         // Sweep children whose pidfd watch failed; they have no wake-up of their own.
         self.reap_children();
         // A loop of control-API launches must not become a process flood: refuse past a generous
@@ -242,7 +253,10 @@ impl State {
         // After the display overrides: the app sees the identity a Plasma session would give it.
         flamewm_session_core::apply_app_identity(command);
         export_wayland_socket(command, &self.socket_name);
-        match command.spawn() {
+        // Read before the spawn: a window opened during the spawn still belongs to this launch.
+        let window_baseline =
+            expects_window.then(|| flamewm_applications::launch_watch::OPENED_WINDOWS.count());
+        match flamewm_applications::session_teardown::spawn_in_own_group(command) {
             Ok(child) => {
                 // Children inherit the shell's nice value and OOM shield; the reset is queued to the
                 // priority worker so the `/proc` I/O never delays the shortcut that spawned it.
@@ -253,6 +267,7 @@ impl State {
                     program: program.to_owned(),
                     startup_id: startup_id.map(str::to_owned),
                     started: Instant::now(),
+                    window_baseline,
                 });
             }
             Err(error) => {
@@ -293,26 +308,47 @@ impl State {
     pub(super) fn notify_launch_failure(&self, program: &str, detail: &str) {
         let request = SignalRequest {
             program: "dbus-send".to_owned(),
-            args: vec![
-                "--session".to_owned(),
-                "--dest=org.freedesktop.Notifications".to_owned(),
-                "--type=method_call".to_owned(),
-                "/org/freedesktop/Notifications".to_owned(),
-                "org.freedesktop.Notifications.Notify".to_owned(),
-                "string:FlameWM".to_owned(),
-                "uint32:0".to_owned(),
-                "string:dialog-error".to_owned(),
-                format!("string:Could not start {program}"),
-                format!("string:{detail}"),
-                "array:string:".to_owned(),
-                "dict:string:variant:".to_owned(),
-                "int32:-1".to_owned(),
-            ],
+            args: flamewm_applications::launch_watch::failure_notification_args(program, detail),
             display: self.display_number,
             socket: self.socket_name.clone(),
         };
         if let Err(error) = signal_worker().try_send(request) {
             eprintln!("flamewm-wayland: launch failure for {program} not shown: {error}");
+        }
+    }
+
+    /// Watches a GUI launch whose child exited cleanly. A single-instance application that hands
+    /// its request to a copy running elsewhere exits 0 with no window here, so the clean exit is not
+    /// success. No window within the grace after `baseline` is reported and the feedback withdrawn.
+    /// The check is a one-shot loop timer; nothing polls.
+    pub(super) fn await_launch_window(
+        &self,
+        program: &str,
+        baseline: u64,
+        startup_id: Option<String>,
+    ) {
+        if flamewm_applications::launch_watch::OPENED_WINDOWS.count() > baseline {
+            return;
+        }
+        let program = program.to_owned();
+        let watched = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(
+                flamewm_applications::launch_watch::WINDOW_GRACE,
+            ),
+            move |_, (), state: &mut State| {
+                if flamewm_applications::launch_watch::OPENED_WINDOWS.count() <= baseline {
+                    eprintln!("flamewm-wayland: {program} exited without opening a window");
+                    state.notify_launch_failure(
+                        &program,
+                        flamewm_applications::launch_watch::WINDOWLESS_DETAIL,
+                    );
+                    cancel_feedback(startup_id.as_deref());
+                }
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if let Err(error) = watched {
+            eprintln!("flamewm-wayland: launch window not watched: {error}");
         }
     }
 

@@ -689,6 +689,8 @@ impl<C: Connection> Wm<'_, C> {
             }
             return Ok(());
         }
+        // A new client: a GUI launch that exits cleanly is judged by whether a window follows it.
+        flamewm_applications::launch_watch::OPENED_WINDOWS.note();
         // Attributes, window types and geometry leave together, then all three replies are
         // collected before any branch runs, so no cookie borrows `self` across a `&mut self` call.
         // Reply errors are raised in the old order (attributes, then types, then geometry), so a

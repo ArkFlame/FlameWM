@@ -1047,6 +1047,8 @@ impl XdgShellHandler for State {
             surface.send_close();
             return;
         }
+        // A GUI launch that exits cleanly is judged by whether a window like this one follows it.
+        flamewm_applications::launch_watch::OPENED_WINDOWS.note();
         let id = self.alloc_id();
         let workspace = self.model.current_workspace();
         // The window opens on one output, inside that output's work area. The surface's output and
