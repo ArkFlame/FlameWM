@@ -43,7 +43,7 @@ static void parse_xy(const char *s, int *x, int *y) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: e2e-input wheel|move|drag ...\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: e2e-input wheel|move|drag|click ...\n"); return 2; }
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "e2e-input: no DISPLAY\n"); return 2; }
     int scr = DefaultScreen(dpy);
@@ -98,6 +98,14 @@ int main(int argc, char **argv) {
             XTestFakeMotionEvent(dpy, scr, x0 + (int)((x1 - x0) * f), y0 + (int)((y1 - y0) * f), CurrentTime);
             XFlush(dpy);
         }
+        XTestFakeButtonEvent(dpy, 1, False, CurrentTime);
+        XFlush(dpy);
+    } else if (strcmp(argv[1], "click") == 0) {
+        /* One left click at --x/--y, for screenshot tests that open a surface. */
+        int x = atoi(opt(argc, argv, "--x", "0")), y = atoi(opt(argc, argv, "--y", "0"));
+        XTestFakeMotionEvent(dpy, scr, x, y, CurrentTime);
+        XFlush(dpy);
+        XTestFakeButtonEvent(dpy, 1, True, CurrentTime);
         XTestFakeButtonEvent(dpy, 1, False, CurrentTime);
         XFlush(dpy);
     } else {
