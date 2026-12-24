@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Bounded nested Wayland scale capture (issue #501). Runs flamewm-wayland on the winit backend inside
+# a private Xvfb, with the desktop and shell autostarted, at one output scale. After a 3 s settle the
+# Xvfb root (the nested compositor window) is written to PNG. Runs inside bwrap with a private HOME,
+# XDG_RUNTIME_DIR, /tmp, PID and network namespace: the host display, D-Bus and running sessions are
+# never touched. Stops only the PIDs it started.
+#
+# Usage: scripts/wayland-scale-shot <bin-dir> <scale-percent> <out.png> [WIDTHxHEIGHT]
+#   <bin-dir>: directory holding flamewm-wayland, flamewm-shell, flamewm-desktop (e.g. target/debug).
+# Needs: bwrap, Xvfb, xwd, convert, timeout. Logs and the private HOME stay under RUN (printed).
+set -Eeuo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: scripts/wayland-scale-shot <bin-dir> <scale-percent> <out.png> [WIDTHxHEIGHT]' >&2
+}
+
+if [[ "${FLAMEWM_SCALE_SHOT_INNER:-}" != 1 ]]; then
+  (( $# == 3 || $# == 4 )) || { usage; exit 2; }
+  for tool in bwrap Xvfb xwd convert timeout; do
+    command -v "$tool" >/dev/null || { echo "FLAMEWM-SCALE-SHOT: missing $tool" >&2; exit 2; }
+  done
+  BIN_DIR="$(readlink -f "$1")"
+  SCALE="$2"
+  OUT="$(readlink -m "$3")"
+  SIZE="${4:-1920x1080}"
+  [[ "$SCALE" =~ ^(100|110|115|120|125|130|133|140|150|175|200)$ ]] \
+    || { echo "FLAMEWM-SCALE-SHOT: unsupported scale percent $SCALE" >&2; exit 2; }
+  [[ "$SIZE" =~ ^[0-9]+x[0-9]+$ ]] || { echo "FLAMEWM-SCALE-SHOT: bad size $SIZE" >&2; exit 2; }
+  [[ -x "$BIN_DIR/flamewm-wayland" && -x "$BIN_DIR/flamewm-shell" && -x "$BIN_DIR/flamewm-desktop" ]] \
+    || { echo "FLAMEWM-SCALE-SHOT: $BIN_DIR lacks flamewm-wayland/-shell/-desktop" >&2; exit 2; }
+  RUN="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/flamewm-scale-shot-XXXXXXXX")"
+  mkdir -p "$RUN/home" "$RUN/xdg"
+  chmod 700 "$RUN/xdg"
+  mkdir -p "$(dirname "$OUT")"
+  printf 'FLAMEWM-SCALE-SHOT: run=%s out=%s\n' "$RUN" "$OUT"
+  exec bwrap --dev-bind / / --tmpfs /tmp --unshare-pid --unshare-net --die-with-parent \
+    --setenv FLAMEWM_SCALE_SHOT_INNER 1 \
+    --setenv HOME "$RUN/home" \
+    --setenv XDG_RUNTIME_DIR "$RUN/xdg" \
+    --setenv XDG_CONFIG_HOME "$RUN/home/.config" \
+    --setenv XDG_CACHE_HOME "$RUN/home/.cache" \
+    --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$RUN/xdg/no-bus" \
+    --setenv RUN "$RUN" \
+    --setenv BIN_DIR "$BIN_DIR" \
+    --setenv SCALE "$SCALE" \
+    --setenv OUT "$OUT" \
+    --setenv SIZE "$SIZE" \
+    bash "$0"
+fi
+
+# Inner stage: private world. DISPLAY :99 is this Xvfb only (private /tmp/.X11-unix, private netns).
+W="${SIZE%x*}"
+H="${SIZE#*x}"
+DISPLAY_NAME=':99'
+unset DISPLAY WAYLAND_DISPLAY
+
+Xvfb "$DISPLAY_NAME" -screen 0 "${W}x${H}x24" -nolisten tcp -noreset >"$RUN/xvfb.log" 2>&1 &
+xvfb_pid=$!
+# A private session bus: the control service (which applies the saved output scale) needs one.
+dbus-daemon --session --address="unix:path=$RUN/xdg/bus" --nofork --nopidfile >"$RUN/dbus.log" 2>&1 &
+dbus_pid=$!
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/xdg/bus"
+timeout 3 tail -f /dev/null || true
+
+printf 'FLAMEWM-SCALE-SHOT: scale.wayland-0=%s size=%s\n' "$SCALE" "$SIZE"
+printf 'revision=1\nscale.wayland-0=%s\n' "$SCALE" >"$RUN/home/settings.conf"
+DISPLAY="$DISPLAY_NAME" \
+FLAMEWM_SETTINGS_PATH="$RUN/home/settings.conf" \
+FLAMEWM_WAYLAND_BACKEND=winit \
+FLAMEWM_WAYLAND_SOCKET=flame-scale-shot \
+FLAMEWM_WAYLAND_WIDTH="$W" \
+FLAMEWM_WAYLAND_HEIGHT="$H" \
+FLAMEWM_WAYLAND_AUTOSTART="$BIN_DIR/flamewm-desktop:$BIN_DIR/flamewm-shell" \
+RUST_BACKTRACE=1 \
+  "$BIN_DIR/flamewm-wayland" >"$RUN/compositor.log" 2>&1 &
+wm_pid=$!
+timeout 3 tail -f /dev/null || true
+
+xwd -root -silent -display "$DISPLAY_NAME" | convert xwd:- "png:$OUT"
+printf 'FLAMEWM-SCALE-SHOT: captured %s\n' "$OUT"
+
+kill -TERM "$wm_pid" 2>/dev/null || true
+kill -TERM "$dbus_pid" "$xvfb_pid" 2>/dev/null || true
