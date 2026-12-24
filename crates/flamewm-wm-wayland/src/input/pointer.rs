@@ -281,13 +281,6 @@ pub(crate) const fn relative_deliverable_for(
     alive && relative_focus_allowed(managed, keyboard_owner)
 }
 
-/// Whether the client's hidden cursor must be replaced by the desktop cursor after an owner change:
-/// the cursor is hidden and its owner no longer holds the keyboard. The pointer's hover is not an input:
-/// a hover on the keyboard surface must not keep a hidden cursor that belongs to another surface.
-pub(crate) const fn cursor_reset_on_owner_change(hidden: bool, owner_keeps_keyboard: bool) -> bool {
-    hidden && !owner_keeps_keyboard
-}
-
 /// A queued lock position hint survives an owner change only while its surface still holds the keyboard.
 pub(crate) fn hint_owner_current<T: PartialEq>(hint_owner: &T, keyboard: Option<&T>) -> bool {
     keyboard == Some(hint_owner)
@@ -967,6 +960,13 @@ impl State {
         // Constraint sync reads only the surfaces it is given, never the pointer's current focus,
         // so it runs before motion takes ownership of `focus`.
         self.sync_pointer_constraints(&pointer, previous, focus.as_ref(), client_location);
+        if !same_surface && super::capture::clamp_enabled() {
+            // Protocol: a client sets its cursor in response to enter. A new pointer surface therefore starts
+            // with the default image, and a hidden image from the previous surface must not carry over.
+            self.client_cursor_status = CursorImageStatus::default_named();
+            self.sync_hidden_cursor_owner(focus.as_ref().map(|(surface, _)| surface));
+            self.refresh_cursor_status();
+        }
         // The same surface at the same client point with the same origin is what the pointer
         // already delivered: a repeated axis or clamped motion would only resend an empty frame.
         let same_location = pointer.current_location() == client_location;
@@ -1454,9 +1454,10 @@ impl State {
     }
 
     /// The one capture-owner transition, run after keyboard focus moved (window pick, Desktop, layer).
-    /// Order: bump the generation; drop a queued lock hint whose surface lost the keyboard; re-sync the
-    /// capture and pointer focus at the current global position (no motion, no warp); then, when the
-    /// client's hidden cursor is no longer under the keyboard owner, restore the desktop cursor.
+    /// Order: bump the generation; drop a queued lock hint whose surface lost the keyboard; re-derive the
+    /// hidden-cursor owner from the pointer and keyboard, so a hidden cursor shows only over the keyboard
+    /// surface; release a lock or confine that surface may no longer hold; then re-sync the capture and
+    /// pointer focus at the current global position (no motion, no warp).
     /// The old lock or confine is released by `on_keyboard_focus_changed`, which runs first.
     /// Never called from inside smithay's pointer dispatch (it re-enters the pointer through the sync).
     pub(crate) fn capture_owner_transition(&mut self) {
@@ -1472,12 +1473,13 @@ impl State {
         if stale_hint {
             self.lock_hint = None;
         }
+        let pointer_focus = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus());
+        self.sync_hidden_cursor_owner(pointer_focus.as_ref());
+        self.release_unwanted_pointer_constraint();
         self.apply_pointer_capture();
-        let hidden = matches!(self.client_cursor_status, CursorImageStatus::Hidden);
-        if cursor_reset_on_owner_change(hidden, self.hidden_cursor_keeps_keyboard()) {
-            self.client_cursor_status = CursorImageStatus::default_named();
-            self.refresh_cursor_status();
-        }
     }
 
     /// Applies a committed lock hint once its lock no longer exists. A lock that is merely inactive
@@ -3108,16 +3110,6 @@ mod capture_owner_tests {
         // The keyboard owner still gets its batch, and unmanaged surfaces are never gated.
         assert!(relative_deliverable_for(true, true, true));
         assert!(relative_deliverable_for(true, false, false));
-    }
-
-    #[test]
-    fn hidden_cursor_is_restored_only_when_its_owner_keeps_the_keyboard() {
-        // Desktop or another window holds the keyboard, hover anywhere: desktop cursor.
-        assert!(cursor_reset_on_owner_change(true, false));
-        // Owner still holds the keyboard: the game keeps its hidden cursor.
-        assert!(!cursor_reset_on_owner_change(true, true));
-        // A visible image is never touched.
-        assert!(!cursor_reset_on_owner_change(false, false));
     }
 
     #[test]
