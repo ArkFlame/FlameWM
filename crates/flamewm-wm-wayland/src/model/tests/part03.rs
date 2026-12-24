@@ -85,14 +85,14 @@ fn snapped_maximized_fullscreen_and_refit_keep_the_floating_restore() {
     assert_eq!(model.get(1).unwrap().rect, WORK);
     model.set_fullscreen(1, work, false);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
-    assert_eq!(model.get(1).unwrap().frame(), work);
+    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 1276, 756));
 
     model.toggle_maximize(1, work);
     assert_eq!(
         model.get(1).unwrap().mode,
         Mode::Snapped(SnapTarget::LeftHalf)
     );
-    assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 639, 760));
+    assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 637, 756));
     assert_ne!(
         model.get(1).unwrap().frame(),
         snapped,

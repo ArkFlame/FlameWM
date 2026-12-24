@@ -395,7 +395,7 @@ fn removed_output_rehomes_floating_snapped_and_maximized_clients() {
         global,
         2,
     );
-    assert_eq!(margined, Rect::new(0, 0, 1920, 1040));
+    assert_eq!(margined, Rect::new(2, 2, 1916, 1036));
     // Fullscreen fills the surviving output, including its taskbar area.
     let fullscreen = Rect::new(2000, 0, 1920, 1080);
     assert_eq!(

@@ -132,9 +132,11 @@ pub(super) fn release_tail(
 }
 
 pub(super) fn margined_rect(tile: RootRect, work_area: RootRect, margin: i32) -> RootRect {
-    let tile_rect = flamewm_api::Rect::new(tile.x, tile.y, tile.w, tile.h);
-    let work = flamewm_api::Rect::new(work_area.x, work_area.y, work_area.w, work_area.h);
-    let rect = flamewm_window_core::placed_frame(tile_rect, work, margin);
+    let rect = flamewm_window_core::apply_window_margin(
+        flamewm_api::Rect::new(tile.x, tile.y, tile.w, tile.h),
+        flamewm_api::Rect::new(work_area.x, work_area.y, work_area.w, work_area.h),
+        margin,
+    );
     RootRect::new(rect.x, rect.y, rect.width, rect.height)
 }
 

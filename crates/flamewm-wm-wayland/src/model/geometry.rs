@@ -51,10 +51,12 @@ pub(crate) fn clamp_point_into(x: f64, y: f64, output: Rect) -> (f64, f64) {
 /// Client rect of a window maximized into `work`: the frame fills the shared-margin work area.
 pub(super) fn maximized_client(work: Rect, titlebars: bool, margin: i32) -> Rect {
     let work = api_rect(work);
-    client_from_frame(
-        flamewm_window_core::maximized_frame(work, margin),
-        titlebars,
-    )
+    let tile = snap_geometry(
+        SnapTarget::Maximize,
+        work,
+        flamewm_api::Size::new(work.width, work.height),
+    );
+    client_from_frame(apply_window_margin(tile, work, margin), titlebars)
 }
 
 /// Client rect for a snapped placement. Preview and commit both call this one conversion path.
@@ -66,10 +68,7 @@ pub(super) fn snapped_client(
     margin: i32,
 ) -> Rect {
     let tile = snapped_frame(target, work, floating_restore);
-    client_from_frame(
-        flamewm_window_core::placed_frame(tile, api_rect(work), margin),
-        titlebars,
-    )
+    client_from_frame(apply_window_margin(tile, api_rect(work), margin), titlebars)
 }
 
 /// Un-margined tile frame of a snapped placement; the margin is applied on top of it.

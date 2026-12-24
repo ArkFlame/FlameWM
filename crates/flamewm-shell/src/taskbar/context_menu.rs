@@ -312,10 +312,15 @@ mod taskbar_menu_tests {
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
         // Move to next screen, pin, unpin, close, favorite add/remove, Properties, workspace x3,
-        // settings, task manager, plus the V30 status-indicator rows: Disable icon, Cancel and Ok.
-        assert_eq!(rows.len(), 15);
+        // settings, task manager, status controls, Disable icon, Cancel and Ok.
+        assert_eq!(rows.len(), 18);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
+            if line.contains("role=\"menuitemcheckbox\"") {
+                assert!(line.contains("class=\"menu-check-box\""), "{line}");
+                assert!(line.contains("data-action=\"status.menu."), "{line}");
+                continue;
+            }
             assert!(
                 line.contains(&format!(
                     "width=\"{ROW_ICON_SIZE}\" height=\"{ROW_ICON_SIZE}\""
@@ -329,6 +334,15 @@ mod taskbar_menu_tests {
     #[test]
     fn markup_rows_carry_policy_row_ids_and_actions() {
         let expected = [
+            (
+                format!("context-{STATUS_ROW_BATTERY_PERCENT}"),
+                "status.menu.battery-percent",
+            ),
+            (format!("context-{STATUS_ROW_WIFI}"), "status.menu.wifi"),
+            (
+                format!("context-{STATUS_ROW_AIRPLANE}"),
+                "status.menu.airplane",
+            ),
             (
                 format!("context-task-{TASK_ROW_MOVE_OUTPUT}"),
                 "task.menu.move-output",
@@ -531,6 +545,7 @@ mod taskbar_menu_tests {
                         && !line.contains("data-action=\"downloads.notice.")
                         && !line.contains("data-action=\"tray.menu.")
                         && !line.contains("data-action=\"task.overflow.")
+                        && !line.contains("role=\"menuitemcheckbox\"")
                 })
                 .collect();
             assert!(!rows.is_empty(), "{name} menu has rows");

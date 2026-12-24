@@ -1098,7 +1098,7 @@ impl<C: Connection> Wm<'_, C> {
             )
         });
         let core_work = to_core_rect(work);
-        let geometry = flamewm_window_core::placed_frame(
+        let geometry = flamewm_window_core::apply_window_margin(
             core_snap_geometry(
                 target,
                 core_work,

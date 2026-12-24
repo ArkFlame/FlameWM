@@ -206,48 +206,6 @@ pub fn apply_window_margin(tile: Rect, work_area: Rect, margin: i32) -> Rect {
     )
 }
 
-/// Keep placed clients reachable at work-area edges for one- or two-pixel
-/// margins. Preserve the gap between adjacent tiles and larger configured gaps.
-#[must_use]
-pub fn placed_frame(tile: Rect, work_area: Rect, margin: i32) -> Rect {
-    let inset = apply_window_margin(tile, work_area, margin);
-    if !(1..=2).contains(&margin) {
-        return inset;
-    }
-    let left = if tile.x <= work_area.x {
-        tile.x
-    } else {
-        inset.x
-    };
-    let top = if tile.y <= work_area.y {
-        tile.y
-    } else {
-        inset.y
-    };
-    let right = if tile.right() >= work_area.right() {
-        tile.right()
-    } else {
-        inset.right()
-    };
-    let bottom = if tile.bottom() >= work_area.bottom() {
-        tile.bottom()
-    } else {
-        inset.bottom()
-    };
-    Rect::new(
-        left,
-        top,
-        right.saturating_sub(left),
-        bottom.saturating_sub(top),
-    )
-}
-
-/// The maximized tile occupies the complete work area at thin margins.
-#[must_use]
-pub fn maximized_frame(work_area: Rect, margin: i32) -> Rect {
-    placed_frame(work_area, work_area, margin)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,31 +458,5 @@ mod tests {
         assert_eq!(apply_window_margin(work, work, 0), work);
         assert_eq!(apply_window_margin(work, work, -3), work);
         assert_eq!(apply_window_margin(work, work, 8), work);
-    }
-
-    #[test]
-    fn thin_placed_frames_reach_output_edges_and_keep_the_shared_gap() {
-        let work = Rect::new(-1000, 40, 1000, 700);
-        let size = Size::new(400, 300);
-        for margin in [1, 2] {
-            let left = placed_frame(
-                snap_geometry(SnapTarget::LeftHalf, work, size),
-                work,
-                margin,
-            );
-            let right = placed_frame(
-                snap_geometry(SnapTarget::RightHalf, work, size),
-                work,
-                margin,
-            );
-            assert_eq!(left.x, work.x);
-            assert_eq!(left.y, work.y);
-            assert_eq!(right.right(), work.right());
-            assert_eq!(right.bottom(), work.bottom());
-            assert_eq!(right.x - left.right(), margin);
-            assert_eq!(maximized_frame(work, margin), work);
-        }
-        assert_eq!(maximized_frame(work, 3), apply_window_margin(work, work, 3));
-        assert_eq!(maximized_frame(work, 0), work);
     }
 }

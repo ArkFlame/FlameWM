@@ -10,7 +10,7 @@ use flamewm_api::shortcuts::KeyBinding;
 use flamewm_api::workspace::{GridDirection, MAX_WORKSPACES, workspace_neighbor};
 use flamewm_window_core::edge_resize::{Axis, move_shared_edge};
 use flamewm_window_core::keyboard_tile::Direction;
-use flamewm_window_core::{SnapTarget, snap_geometry};
+use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
 
 mod geometry;
 pub mod occlusion;
@@ -1280,10 +1280,8 @@ impl WindowModel {
         for (wid, tile) in [(ids.0, a), (ids.1, b)] {
             if let Some(window) = self.get_mut(wid) {
                 window.snap_frame = tile;
-                window.rect = client_from_frame(
-                    flamewm_window_core::placed_frame(tile, work, margin),
-                    window.band_drawn(),
-                );
+                window.rect =
+                    client_from_frame(apply_window_margin(tile, work, margin), window.band_drawn());
             }
         }
         self.bump_revision();
