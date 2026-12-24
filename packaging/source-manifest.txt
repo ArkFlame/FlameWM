@@ -176,5 +176,7 @@ ui/
 @exec scripts/kab-wt
 @exec scripts/shot-scenario
 @exec scripts/shot-nested
+@exec scripts/screencopy-child-env-check
+@exec scripts/screencopy-nested-check
 @exec scripts/tests/wayland-prefix-bindir.sh
 @exec scripts/wayland-check
