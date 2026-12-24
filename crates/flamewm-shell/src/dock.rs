@@ -8,8 +8,8 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::dock::{
-    DockEntry, DockEntryState, DockIndicator, DockLayout, DockMenuAction, Edge, MAX_PREVIEW_CARDS,
-    MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID, TRASH_SLOT_ID, merge_dock,
+    merge_dock, DockEntry, DockEntryState, DockIndicator, DockLayout, DockMenuAction, Edge,
+    MAX_PREVIEW_CARDS, MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID, TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
 
@@ -1079,7 +1079,11 @@ pub fn pill_corner_radius(bar_css: f32, scale: f32) -> u32 {
 /// CSS radius (px) of the `dock-bar` pill, the layout twin of [`dock_corner_radius`].
 #[must_use]
 pub fn dock_bar_radius(bar_w: f32, bar_h: f32, squared: bool) -> f32 {
-    if squared { 0.0 } else { bar_w.min(bar_h) / 2.0 }
+    if squared {
+        0.0
+    } else {
+        bar_w.min(bar_h) / 2.0
+    }
 }
 
 /// Window corner radius (device px) of the dock: `dock.cornerStyle=squared` is zero, otherwise the pill.
@@ -1530,16 +1534,12 @@ mod tests {
         let split = dock_frame(&[true, true, false], Some(1), None, 44.0, Edge::Bottom);
         let sep = split.separators.first().copied().expect("separator");
         assert!((sep.x - (PAD + 2.0 * 50.0 - 0.5)).abs() < 1e-3);
-        assert!(
-            dock_frame(&[true], None, None, 44.0, Edge::Bottom)
-                .separators
-                .is_empty()
-        );
-        assert!(
-            dock_frame(&[true], Some(0), None, 44.0, Edge::Bottom)
-                .separators
-                .is_empty()
-        );
+        assert!(dock_frame(&[true], None, None, 44.0, Edge::Bottom)
+            .separators
+            .is_empty());
+        assert!(dock_frame(&[true], Some(0), None, 44.0, Edge::Bottom)
+            .separators
+            .is_empty());
     }
 
     #[test]

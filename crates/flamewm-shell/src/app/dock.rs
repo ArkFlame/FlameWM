@@ -774,9 +774,8 @@ impl ShellLoop {
                     Ok(reveal) => {
                         // The reveal target is invisible. Never paint the dock document
                         // into this input surface, even on its first map.
-                        let _ = runtime.with_document(reveal, |document| {
-                            document.visible("dock", false)
-                        });
+                        let _ = runtime
+                            .with_document(reveal, |document| document.visible("dock", false));
                         self.dock_stage.reveal = Some(reveal);
                         reveal
                     }
