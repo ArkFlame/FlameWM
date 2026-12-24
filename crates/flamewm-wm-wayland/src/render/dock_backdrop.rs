@@ -1378,19 +1378,14 @@ pub(crate) fn refresh_dock_backdrops(
             // stays on screen until that result is installed.
             let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
             let started = Instant::now();
-            let readback = match issue_dock_capture(
-                renderer,
-                &mut decorations,
-                elements,
-                region,
-                dims,
-            ) {
-                Ok(readback) => readback,
-                Err(error) => {
-                    give_scene_order(scene_order);
-                    return Err(error);
-                }
-            };
+            let readback =
+                match issue_dock_capture(renderer, &mut decorations, elements, region, dims) {
+                    Ok(readback) => readback,
+                    Err(error) => {
+                        give_scene_order(scene_order);
+                        return Err(error);
+                    }
+                };
             let capture = DockCapture {
                 site: site.site,
                 key,

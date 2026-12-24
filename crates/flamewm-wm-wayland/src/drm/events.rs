@@ -533,6 +533,26 @@ fn on_kept_fd_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, failed: u32) {
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Whether occlusion throttling applies. On by default. `FLAMEWM_OCCLUDED_THROTTLE=0` (or `off`/`false`)
+/// turns it off, so covered windows keep their output's refresh cadence: an A/B switch for a suspected
+/// callback starvation. Read once.
+pub(super) fn occluded_throttle_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        occluded_throttle_from_env(std::env::var("FLAMEWM_OCCLUDED_THROTTLE").ok().as_deref())
+    })
+}
+
+/// Pure parse of the switch: `0`, `off` or `false` (any case) disable it; unset or any other value keeps it on.
+pub(super) fn occluded_throttle_from_env(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
+}
+
 /// Frame-callback throttle for `output`'s own current refresh (see `render::throttle_for_millihertz`).
 fn refresh_throttle(output: &smithay::output::Output) -> Duration {
     throttle_for_millihertz(output_millihertz(output))
@@ -560,7 +580,6 @@ fn callback_primary(
 ) -> Option<smithay::output::Output> {
     (!limited).then(|| on.clone())
 }
-
 
 /// Whether a layer surface on an output gets its callback this pass: the output must be powered on
 /// and its rect must be one the pass answers (`answer`: `None` answers every output).
@@ -646,6 +665,9 @@ pub(super) fn remember_snap_outputs(names: Vec<String>) {
 /// `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. Computed only when the scene was rebuilt;
 /// a cursor-only paint reuses the answer (`Drm::paint`), since the window stack did not change.
 pub(super) fn occluded_windows(state: &State) -> Vec<WindowId> {
+    if !occluded_throttle_enabled() {
+        return Vec::new();
+    }
     // Both input lists live in a thread-local scratch, taken for the call and put back after it. Nothing
     // reached from `with_occluded` calls this function again, so the take never finds an empty slot in use.
     let mut scratch = OCCLUSION_INPUT.with(std::cell::RefCell::take);
@@ -890,6 +912,23 @@ fn unmanaged_home<'a>(state: &'a State, entry: &crate::xwayland::Unmanaged) -> (
     (name, home)
 }
 
+/// Home of a managed XWayland toplevel: the output holding most of its frame, read from the geometry it is
+/// drawn at. Its surface is never tagged in `surface_outputs`, so `home_rect` would name the primary output for
+/// a window on any other one (two outputs, or a secondary-output window at fractional scale). Falls back to
+/// `home_rect` when the window is not in the model.
+fn managed_x11_home<'a>(state: &'a State, id: WindowId, surface: &WlSurface) -> (&'a str, Rect) {
+    let name = match state.model.get(id) {
+        Some(window) => crate::output_layout::output_name_for_rect(
+            &state.pointer_layout,
+            &state.layout_outputs,
+            window.frame(),
+            state.primary_name.as_str(),
+        ),
+        None => state.output_name_ref(surface),
+    };
+    (name, state.output_rect_on(name))
+}
+
 /// The pure half of `pass_answer`: `seen` is `seen_frame`'s answer with a known window's frame
 /// replaced by its home output rect.
 fn pass_plan(seen: SeenFrame, answer: Option<&[Rect]>) -> Option<bool> {
@@ -1016,7 +1055,7 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
         let frame = match seen_frame(state, *id) {
             SeenFrame::Hidden => continue,
             SeenFrame::Unknown => None,
-            SeenFrame::At(_) => Some(home_rect(state, &surface)),
+            SeenFrame::At(_) => Some(managed_x11_home(state, *id, &surface).1),
         };
         owed.push(frame);
     }
@@ -1188,9 +1227,9 @@ fn send_frame_callbacks_with(
         if !has_pending_frame_callback(&surface) {
             return None;
         }
-        let home = home_rect(state, &surface);
+        let (name, home) = managed_x11_home(state, *id, &surface);
         let hidden = pass_answer(state, *id, home, answer)?;
-        let on = state.output_handle_of(&surface);
+        let on = state.output_handle_ref(name).clone();
         Some((
             hidden || throttled.binary_search(id).is_ok(),
             surface,
@@ -1203,7 +1242,9 @@ fn send_frame_callbacks_with(
     // needs a cover on every output: an entry is painted on any output the walk does not cover. Menus and
     // tooltips stay visible above the cover and keep the refresh cadence. Desktop entries are left as they
     // are: `xwayland_occlusion` suspends them. Computed only when an unmanaged entry exists.
-    let all_covered = !state.unmanaged.is_empty() && crate::scene::covered_on_every_output(state);
+    let all_covered = occluded_throttle_enabled()
+        && !state.unmanaged.is_empty()
+        && crate::scene::covered_on_every_output(state);
     let unmanaged_x11 = state.unmanaged.iter().filter_map(|entry| {
         let surface = entry.surface.wl_surface()?;
         // Only a surface that still holds a callback is answered below.
@@ -1248,8 +1289,9 @@ fn send_frame_callbacks_with(
         }
         // Only a genuinely opaque cover hides the lower layers visually. A translucent fullscreen
         // surface still needs those layers' normal callback cadence so their content can keep moving.
-        let opaque_cover = crate::scene::walk_cover_on(state, layer_output)
-            .is_some_and(|cover| super::surface_opaque(state, cover));
+        let opaque_cover = occluded_throttle_enabled()
+            && crate::scene::walk_cover_on(state, layer_output)
+                .is_some_and(|cover| super::surface_opaque(state, cover));
         // One refresh read for every layer of this output.
         let millihertz = output_millihertz(layer_output);
         let map = layer_map_for_output(layer_output);
@@ -1450,6 +1492,19 @@ mod tests {
             toplevel_throttle(true, 60_000),
             Some(OCCLUDED_FRAME_INTERVAL)
         );
+    }
+
+    /// `FLAMEWM_OCCLUDED_THROTTLE` is on unless set to 0, off or false, in any case, with surrounding space.
+    #[test]
+    fn occluded_throttle_switch_parses_off_values_only() {
+        use super::occluded_throttle_from_env as parse;
+        assert!(parse(None));
+        assert!(parse(Some("1")));
+        assert!(parse(Some("on")));
+        assert!(parse(Some("")));
+        assert!(!parse(Some("0")));
+        assert!(!parse(Some(" OFF ")));
+        assert!(!parse(Some("False")));
     }
 
     /// A secondary 144 Hz output is paced by its own vblank, not the 60 Hz primary's; 90% of a period.

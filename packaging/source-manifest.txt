@@ -28,9 +28,11 @@ ui/
 @exec scripts/build-deb
 @exec scripts/check-package-matrix
 @exec scripts/perf/scoped-scenarios
+@exec scripts/perf/e2e-bench
 @exec scripts/perf/build-input-helper
 @exec scripts/perf/matched-latency
 @exec scripts/perf/matched-marquee
+@exec scripts/perf/shell-bench
 @exec scripts/perf/test-matched-latency.sh
 @exec scripts/tests/install-dry-run.sh
 @exec scripts/tests/live-update.sh
@@ -174,6 +176,7 @@ ui/
 @exec scripts/check-unused-pub-fns
 @exec scripts/kab-land
 @exec scripts/kab-wt
+@exec scripts/slow-frames
 @exec scripts/shot-scenario
 @exec scripts/shot-nested
 @exec scripts/screencopy-child-env-check

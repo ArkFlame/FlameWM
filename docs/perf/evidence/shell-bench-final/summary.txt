@@ -1,0 +1,9 @@
+# shell-bench ranked hot spots (global share of each scenario's 1 s sample)
+# columns: scenario  global_share_pct  cpu_ms_1s  process  thread
+# excluded as low signal (total < 50 ms): desktop-idle explorer-idle session-idle shell-hover shell-idle shell-search shell-start
+explorer-scroll     62.70%   1140.6 ms  compositor llvmpipe
+desktop-select      56.69%     96.2 ms  compositor llvmpipe
+desktop-select      37.65%     64.0 ms  compositor flamewm-wayland
+explorer-scroll     25.27%    460.0 ms  explorer   flamewm-explore
+explorer-scroll      8.15%    148.2 ms  compositor flamewm-wayland
+desktop-select       5.88%     10.0 ms  desktop    flamewm-desktop
