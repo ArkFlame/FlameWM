@@ -78,6 +78,16 @@ fn about_links_map_to_the_fixed_product_uris_only() {
 }
 
 #[test]
+fn weather_attribution_opens_the_data_license() {
+    assert!(matches!(
+        crate::parse_action("settings.weather.license"),
+        Ok(crate::SettingsAction::OpenUri(
+            "https://creativecommons.org/licenses/by/4.0/"
+        ))
+    ));
+}
+
+#[test]
 fn lock_preview_action_parses_to_the_preview_request() {
     assert!(matches!(
         crate::parse_action("settings.lock.preview"),

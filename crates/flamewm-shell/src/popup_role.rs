@@ -230,8 +230,24 @@ mod popup_contract_tests {
 
     #[test]
     fn weather_search_spans_the_compact_popup() {
-        let document = flamewm_ui_x11::decode_document(artifact_bytes(PopupRole::Weather))
+        use flamewm_weather::weather::{WeatherSettings, WeatherState};
+
+        let mut document = flamewm_ui_x11::decode_document(artifact_bytes(PopupRole::Weather))
             .expect("weather artifact must decode");
+        crate::projection::project_weather_popup(
+            &mut document,
+            &WeatherState::Unconfigured,
+            &WeatherSettings::default(),
+            &crate::weather_host::LocationSearch::default(),
+            flamewm_ui_x11::UiColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            true,
+        )
+        .expect("weather projection must resolve every popup node");
         let size = expected_intrinsic(PopupRole::Weather);
         let viewport = (size.width as f32, size.height as f32);
         let (x, _, width, height) = document
@@ -257,6 +273,7 @@ mod popup_contract_tests {
             .rsplit_once("<div class=\"setting-block\">")
             .expect("Weather setting row");
         assert!(row.contains(flamewm_weather::weather::OPEN_METEO_ATTRIBUTION));
+        assert!(row.contains("data-action=\"settings.weather.license\""));
     }
 
     // CONTRACT-REGRESSION: bottom-panel popup placement matrix at 1350x641.

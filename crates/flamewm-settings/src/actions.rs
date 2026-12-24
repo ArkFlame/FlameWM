@@ -872,6 +872,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             key: "weatherUnits",
             value: "fahrenheit",
         }),
+        "settings.weather.license" => Ok(SettingsAction::OpenUri(
+            "https://creativecommons.org/licenses/by/4.0/",
+        )),
         "settings.assistant.key.focus" => Ok(SettingsAction::ApiKeyFocus),
         "settings.assistant.key.reset" => Ok(SettingsAction::ApiKeyReset),
         "settings.exclusions.focus" => Ok(SettingsAction::ExclusionsFocus),
