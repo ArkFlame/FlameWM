@@ -11,10 +11,10 @@ pub(super) fn set_startup_id(display: *mut Display, window: Window) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static USED: AtomicBool = AtomicBool::new(false);
-    let Ok(id) = std::env::var("DESKTOP_STARTUP_ID") else {
+    let Some(id) = flamewm_session_core::desktop_startup_id() else {
         return;
     };
-    if id.is_empty() || USED.swap(true, Ordering::Relaxed) {
+    if USED.swap(true, Ordering::Relaxed) {
         return;
     }
     let property = intern_atom(display, "_NET_STARTUP_ID");
