@@ -251,6 +251,24 @@ impl X11Surface {
         Ok(())
     }
 
+    /// Sets the ICCCM `WM_STATE` of the client window to `IconicState` (`true`) or `NormalState`
+    /// (`false`) without changing its mapping. A WM that hides a window itself (the window stays
+    /// mapped under XWayland) uses this so clients still read the iconic state.
+    pub fn set_iconic(&self, iconic: bool) -> Result<(), X11SurfaceError> {
+        if let Some(conn) = self.conn.upgrade() {
+            let state = if iconic { 3u32 /*IconicState*/ } else { 1u32 /*NormalState*/ };
+            conn.change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms.WM_STATE,
+                self.atoms.WM_STATE,
+                &[state, 0],
+            )?;
+            conn.flush()?;
+        }
+        Ok(())
+    }
+
     /// Returns if this window has the override redirect flag set or not
     pub fn is_override_redirect(&self) -> bool {
         self.state.lock().unwrap().override_redirect

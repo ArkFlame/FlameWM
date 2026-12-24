@@ -768,6 +768,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
         if state.drain_capture_resync() {
             state.request_cursor_paint();
         }
+        // Publishes EWMH/ICCCM minimized state for XWayland windows after any model change this turn.
+        state.sync_x11_minimized();
         if let Some(service) = state.control.clone() {
             service.after_dispatch(state);
             if let (Some(emitter), Some(snapshot)) =
