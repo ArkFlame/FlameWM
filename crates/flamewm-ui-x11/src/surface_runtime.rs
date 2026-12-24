@@ -235,10 +235,10 @@ impl SurfaceRuntime {
     /// owns scale state and invalidates retained layout/paint on change.
     ///
     /// One device factor, applied once (issue #501 double-scale fix). `scale` is the output scale, so
-    /// the document rasterises CSS px at `scale` X px. In sharp mode XWayland's device scale equals
+    /// the document rasterises CSS px at `scale` X px. In sharp mode `XWayland`'s device scale equals
     /// `scale`, so each logical px maps to `scale` device px and the window is not scaled twice.
     /// Logical layout is `scale / device`: 1.0 in sharp mode, `scale` when the device scale is 1.0
-    /// (non-sharp XWayland and plain X11 sessions, where the result is unchanged). The returned
+    /// (non-sharp `XWayland` and plain X11 sessions, where the result is unchanged). The returned
     /// value is that logical factor.
     pub fn apply_output_scale(
         &mut self,

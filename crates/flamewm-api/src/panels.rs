@@ -90,6 +90,29 @@ pub struct PanelsSnapshot {
     pub pinned_apps: Vec<DesktopAppId>,
 }
 
+/// Logical rect of a device-px panel rect at `percent` (the output's shell scale). The shell lays
+/// out in logical px and the device factor is applied once when the window is placed, so a
+/// panel window's `move_resize` takes this value. Identity at 100%.
+#[must_use]
+pub fn logical_rect(rect: Rect, percent: u16) -> Rect {
+    let percent = i64::from(percent.max(1));
+    let unscale = |value: i32| {
+        let value = i64::from(value);
+        let half = if value >= 0 {
+            percent / 2
+        } else {
+            -(percent / 2)
+        };
+        ((value * 100 + half) / percent) as i32
+    };
+    Rect::new(
+        unscale(rect.x),
+        unscale(rect.y),
+        unscale(rect.width),
+        unscale(rect.height),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TaskProgress, logical_rect};
@@ -112,27 +135,4 @@ mod tests {
         assert_eq!(TaskProgress::new(100).map(TaskProgress::percent), Some(100));
         assert_eq!(TaskProgress::new(101), None);
     }
-}
-
-/// Logical rect of a device-px panel rect at `percent` (the output's shell scale). The shell lays
-/// out in logical px and the device factor is applied once when the window is placed, so a
-/// panel window's `move_resize` takes this value. Identity at 100%.
-#[must_use]
-pub fn logical_rect(rect: Rect, percent: u16) -> Rect {
-    let percent = i64::from(percent.max(1));
-    let unscale = |value: i32| {
-        let value = i64::from(value);
-        let half = if value >= 0 {
-            percent / 2
-        } else {
-            -(percent / 2)
-        };
-        ((value * 100 + half) / percent) as i32
-    };
-    Rect::new(
-        unscale(rect.x),
-        unscale(rect.y),
-        unscale(rect.width),
-        unscale(rect.height),
-    )
 }
