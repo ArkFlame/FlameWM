@@ -28,14 +28,14 @@
 //! before it renders or submits again. `anvil` does exactly that in `anvil/src/udev.rs:1641-1643`
 //! (`PrimaryPlaneElement::Swapchain(element) => element.sync.wait()`).
 //!
-//! With `FLAMEWM_ASYNC_FENCE=1` the frame's `SyncPoint` (`PrimarySwapchainElement::sync`,
-//! `frame_result.rs:435`) is not waited on by the compositor thread (`RENDER_PATH_V2` S3,
-//! `docs/fusion/hunks/async-fence.md` Mode A). By default (flag off) `sync::frame_sync_wait` does a
-//! bounded blocking `client_wait` on the loop thread, up to about 1-2 vblanks. In async mode an
+//! By default the frame's `SyncPoint` (`PrimarySwapchainElement::sync`, `frame_result.rs:435`) is not
+//! waited on by the compositor thread (`RENDER_PATH_V2` S3, `docs/fusion/hunks/async-fence.md`
+//! Mode A). `FLAMEWM_ASYNC_FENCE=0` restores `sync::frame_sync_wait`, a bounded blocking
+//! `client_wait` on the loop thread, up to about 1-2 vblanks. In async mode an
 //! unsignaled `EGLFence` is exported as a `sync_file` (`EGLFence::export`) and watched by a calloop
 //! source (`sync::watch_render_fence`); the frame is **not** queued until the fence is ready, because
 //! an atomic commit cannot be retracted once it carries a fence. When the source fires, the held frame
-//! is queued as-is (`submit_held_frame`, same-frame submit, opt-in `FLAMEWM_ASYNC_FENCE=1`); only a
+//! is queued as-is (`submit_held_frame`, same-frame submit); only a
 //! refused or errored submit repaints through the planner at its `FrameClock` deadline. A hung guard
 //! (fence still unsignaled after `HUNG_FENCE_GUARD`) never queues: it repaints once, because the
 //! unsignaled fence must not be carried by a commit. Only an unexportable fence keeps the
@@ -3998,7 +3998,7 @@ impl Drm {
                 let interval_ns = out.frame_clock.interval_ns().max(1);
                 let input = pacing::PacingInput {
                     now_ns: flip_now,
-                    refresh_hz: u32::try_from(1_000_000_000 / interval_ns).unwrap_or(u32::MAX),
+                    vblank_ns: interval_ns,
                     mode: pacing::PresentationMode::VSync,
                     present_not_before_ns: None,
                     last_target_ns: out.frame_target.map_or(0, |t| {
