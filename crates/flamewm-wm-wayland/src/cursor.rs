@@ -263,6 +263,9 @@ struct Named {
 
 /// The session xcursor theme (then the system `default` theme) and the cursors decoded so far.
 pub struct Cursors {
+    theme_name: String,
+    requested_theme: Option<String>,
+    generation: u64,
     themes: Vec<xcursor::CursorTheme>,
     size: u32,
     /// `None` records a name the theme does not have, so it is not searched for again.
@@ -287,11 +290,11 @@ impl Cursors {
             .and_then(|size| size.trim().parse::<u32>().ok())
             .filter(|size| SIZE_RANGE.contains(size))
             .unwrap_or(DEFAULT_SIZE);
-        let mut themes = vec![xcursor::CursorTheme::load(&name)];
-        if name != "default" {
-            themes.push(xcursor::CursorTheme::load("default"));
-        }
+        let themes = load_themes(&name);
         let mut cursors = Self {
+            theme_name: name,
+            requested_theme: None,
+            generation: 0,
             themes,
             size,
             named: HashMap::new(),
@@ -309,6 +312,44 @@ impl Cursors {
         self.size
     }
 
+    /// The resolved theme used by compositor-owned named pointers.
+    pub fn theme_name(&self) -> &str {
+        &self.theme_name
+    }
+
+    /// Changes whenever named cursor pixels can change, including same-size theme changes.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Reload named pointers only when the resolved session theme changes.
+    pub fn set_theme(&mut self, name: &str) -> bool {
+        if self.theme_name == name {
+            return false;
+        }
+        self.themes = load_themes(name);
+        name.clone_into(&mut self.theme_name);
+        self.generation = self.generation.wrapping_add(1);
+        self.named.clear();
+        self.prewarm();
+        true
+    }
+
+    /// Apply a settings change without repeatedly probing the same theme. An
+    /// empty initial setting leaves the login environment's theme intact.
+    pub fn sync_theme(&mut self, requested: &str, search_path: &str) -> bool {
+        if self.requested_theme.as_deref() == Some(requested) {
+            return false;
+        }
+        let initial_empty = self.requested_theme.is_none() && requested.is_empty();
+        self.requested_theme = Some(requested.to_owned());
+        if initial_empty {
+            return false;
+        }
+        let resolved = flamewm_session_core::resolve_cursor_theme(requested, search_path);
+        self.set_theme(&resolved)
+    }
+
     /// Re-sizes the compositor's named cursors. Decoded frames are kept per size, so the cache is
     /// dropped and the standard shapes decode again at `size`; an unchanged size costs nothing.
     pub fn set_size(&mut self, size: u32) {
@@ -317,6 +358,7 @@ impl Cursors {
             return;
         }
         self.size = size;
+        self.generation = self.generation.wrapping_add(1);
         self.named.clear();
         self.prewarm();
     }
@@ -487,6 +529,14 @@ impl Cursors {
     }
 }
 
+fn load_themes(name: &str) -> Vec<xcursor::CursorTheme> {
+    let mut themes = vec![xcursor::CursorTheme::load(name)];
+    if name != "default" {
+        themes.push(xcursor::CursorTheme::load("default"));
+    }
+    themes
+}
+
 /// First frame of the image nearest `size` in the theme file for `icon` or one of its aliases.
 fn load(theme: &xcursor::CursorTheme, icon: CursorIcon, size: u32) -> Option<Named> {
     let path = std::iter::once(icon.name())
@@ -655,6 +705,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_theme_changes_invalidate_named_images_only_once() {
+        let mut cursors = Cursors::from_env();
+        let initial = cursors.generation();
+        assert!(!cursors.sync_theme("", ""));
+        assert_eq!(cursors.generation(), initial);
+        assert!(cursors.set_theme("flamewm-test-missing-cursor-theme"));
+        assert_ne!(cursors.generation(), initial);
+        let changed = cursors.generation();
+        assert!(!cursors.set_theme("flamewm-test-missing-cursor-theme"));
+        assert_eq!(cursors.generation(), changed);
+    }
+
+    #[test]
     fn hardware_is_the_default_when_the_output_has_a_cursor_plane() {
         assert_eq!(
             choose_cursor_path(None, true),
@@ -747,6 +810,9 @@ mod tests {
     #[test]
     fn prewarm_caches_every_shape_once_even_with_no_theme() {
         let mut cursors = Cursors {
+            theme_name: "flamewm-no-such-theme".to_owned(),
+            requested_theme: None,
+            generation: 0,
             themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
             size: DEFAULT_SIZE,
             named: HashMap::new(),
@@ -805,6 +871,9 @@ mod tests {
     #[test]
     fn a_missing_theme_still_yields_a_cursor() {
         let mut cursors = Cursors {
+            theme_name: "flamewm-no-such-theme".to_owned(),
+            requested_theme: None,
+            generation: 0,
             themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
             size: DEFAULT_SIZE,
             named: HashMap::new(),

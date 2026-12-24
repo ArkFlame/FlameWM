@@ -1,8 +1,7 @@
 //! Shake-to-locate on Wayland. libinput's unaccelerated horizontal deltas feed the pure detector from
 //! `flamewm-platform`, as the X11 raw-motion feed does. A shake enlarges the compositor's named
 //! cursors; the restore returns them to the size they had before the first enlarge, which is the
-//! size on screen (the live `cursorSize` is not applied to Wayland cursors). The only timer is the
-//! pending restore, a [`DeadlineTimer`].
+//! nominal size on screen. The only timer is the pending restore, a [`DeadlineTimer`].
 
 use std::time::Instant;
 
@@ -39,6 +38,25 @@ impl ShakeState {
 }
 
 impl State {
+    pub(crate) fn nominal_cursor_size(&self) -> u32 {
+        self.shake.restore_size.unwrap_or(self.cursors.size())
+    }
+
+    /// Apply a live size change without losing it if shake-to-locate is active.
+    pub(crate) fn configure_cursor_size(&mut self, size: u32) {
+        let previous = self.cursors.size();
+        let size = size.clamp(8, 256);
+        if let Some(nominal) = self.shake.restore_size.as_mut() {
+            *nominal = size;
+            self.cursors.set_size(enlarged_cursor_size(size));
+        } else {
+            self.cursors.set_size(size);
+        }
+        if self.cursors.size() != previous {
+            self.request_cursor_paint();
+        }
+    }
+
     /// Applies `shakeToLocate`. Turning the feature off while the cursor is enlarged restores it at
     /// once; the detector drops its history, as on X11.
     pub(crate) fn shake_configure(&mut self, enabled: bool) {
