@@ -627,6 +627,12 @@ unsafe fn query_tree(display: *mut Display, window: Window) -> (Vec<Window>, Win
 }
 
 impl LiveScene {
+    /// A surface can be sampled before its first map. The cached root stack
+    /// then has no anchor for it, so the composition contains only the desktop.
+    pub(crate) fn invalidate_stack(&self) {
+        self.cache.invalidate_stack();
+    }
+
     /// Prepares the live backdrop and subscribes to root stacking changes. `None` when the
     /// Composite, Damage or XRender transform support is missing; the caller keeps the desktop
     /// layer then.
@@ -1595,6 +1601,27 @@ mod tests {
         assert!(damage_relevant(Some(Some((50, 50, 60, 60))), backdrop));
         assert!(damage_relevant(Some(None), backdrop));
         assert!(damage_relevant(None, backdrop));
+    }
+
+    #[test]
+    fn mapping_invalidates_a_previously_clean_stack() {
+        let cache = LiveCache::default();
+        cache.clear_invalidation();
+        assert!(!cache.invalidated());
+        cache.invalidate_stack();
+        assert!(cache.invalidated());
+        let clean = CleanKey {
+            rect: (0, 0, 100, 80),
+            size: (25, 20),
+            blur_percent: 40,
+        };
+        assert!(!no_op_refresh(
+            Some(clean),
+            clean.rect,
+            clean.size,
+            clean.blur_percent,
+            cache.invalidated()
+        ));
     }
 
     #[test]
