@@ -30,6 +30,7 @@ depends=(
   'systemd-libs'
   'wayland'
   'xdg-utils'
+  'xclip'
   'xkeyboard-config'
   'xorg-xwayland'
 )
