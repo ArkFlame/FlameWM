@@ -89,9 +89,13 @@ mod tests {
         let mut snapshot = SettingsSnapshot::new(1);
         assert!(!usage_enabled(None));
         assert!(!usage_enabled(Some(&snapshot)));
-        snapshot.values.insert("usage.enabled".into(), SettingValue::Boolean(true));
+        snapshot
+            .values
+            .insert("usage.enabled".into(), SettingValue::Boolean(true));
         assert!(usage_enabled(Some(&snapshot)));
-        snapshot.values.insert("usage.enabled".into(), SettingValue::Boolean(false));
+        snapshot
+            .values
+            .insert("usage.enabled".into(), SettingValue::Boolean(false));
         assert!(!usage_enabled(Some(&snapshot)));
     }
 }
