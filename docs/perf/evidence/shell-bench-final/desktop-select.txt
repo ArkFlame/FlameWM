@@ -1,0 +1,6 @@
+scenario=desktop-select window=1350x641+0+0 action_xy_start=26,625 display=:0
+# CPU ms are per 1 s sample (ticks x 10). Shares are of this scenario's sampled total, not of the machine.
+# wakeups_per_s = voluntary + nonvoluntary context switches in the sample (each is a scheduling wake).
+total_cpu_ms=170
+proc=compositor pid=1346 cpu_ms=160 share_pct=94.1 wakeups_per_s=3858 ticks_before=57 ticks_after=73
+proc=desktop pid=1390 cpu_ms=10 share_pct=5.9 wakeups_per_s=89 ticks_before=60 ticks_after=61
