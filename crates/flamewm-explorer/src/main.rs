@@ -898,6 +898,8 @@ struct ExplorerApp {
     icon_theme_generation: u64,
     window: (f32, f32),
     last_click: Option<(PathBuf, Instant)>,
+    /// Mouse double-click window (`pointerDoubleClickMs`) from the last settings snapshot.
+    double_click: Duration,
     progress: Option<progress::Snapshot>,
     /// KIO `JobView` client and the path of the job currently published to the shell taskbar.
     /// `None` when the session bus/provider is unavailable; progress still fills the explorer's
@@ -1460,6 +1462,7 @@ fn run() -> Result<(), String> {
             let mut snapshot_changed = match settings_rx.try_recv() {
                 Ok(snapshot) if startup_settings_apply(wake_live_seen.get()) => {
                     app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                    app.apply_double_click(&snapshot);
                     app.apply_icon_theme(&snapshot);
                     document
                         .request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
@@ -1470,6 +1473,7 @@ fn run() -> Result<(), String> {
             if let Some(snapshot) = wake_snapshots.borrow_mut().take() {
                 wake_live_seen.set(true);
                 app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                app.apply_double_click(&snapshot);
                 app.apply_icon_theme(&snapshot);
                 document.request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
                 snapshot_changed = true;

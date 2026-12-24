@@ -102,6 +102,13 @@ impl PointerControls {
     }
 }
 
+/// The double-click window in milliseconds from `pointerDoubleClickMs`. Every surface that times a
+/// second press reads it here, so the Mouse setting applies to the desktop, finder and explorer alike.
+#[must_use]
+pub fn double_click_ms(snapshot: &SettingsSnapshot) -> u64 {
+    u64::from(PointerControls::from_snapshot(snapshot).double_click_ms)
+}
+
 fn integer(snapshot: &SettingsSnapshot, key: &str, default: i64) -> i64 {
     match effective_value(snapshot, key) {
         Some(SettingValue::Integer(value)) => value,

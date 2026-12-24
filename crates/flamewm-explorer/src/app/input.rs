@@ -596,7 +596,8 @@ impl ExplorerApp {
             let local_x = e.x - origin;
             let in_field = matches!(
                 (&self.edit, action),
-                (Some(EditMode::Path), "explorer.address") | (Some(EditMode::Search), "explorer.search")
+                (Some(EditMode::Path), "explorer.address")
+                    | (Some(EditMode::Search), "explorer.search")
             );
             if matches!(e.phase, UiActionPhase::Motion) && self.field_drag {
                 let at = field_char_at(&self.field.text, local_x);
@@ -832,15 +833,19 @@ impl ExplorerApp {
                     self.last_click = None;
                     self.context = None;
                 } else if e.button == 1 {
+                    // A second press inside the Mouse window opens; a slower one, within one more
+                    // second, starts rename. Both windows follow `pointerDoubleClickMs`.
+                    let window = self.double_click;
                     let double_click = self.model.tab().selected_paths.len() == 1
-                        && self.last_click.as_ref().is_some_and(|(prev, t)| {
-                            prev == &path && t.elapsed() < Duration::from_millis(500)
-                        });
+                        && self
+                            .last_click
+                            .as_ref()
+                            .is_some_and(|(prev, t)| prev == &path && t.elapsed() < window);
                     let slow_second_click = self.model.tab().selected_paths.len() == 1
                         && self.model.tab().selected_paths.contains(&path)
                         && self.last_click.as_ref().is_some_and(|(prev, t)| {
                             prev == &path
-                                && (Duration::from_millis(500)..Duration::from_millis(1500))
+                                && (window..window + Duration::from_millis(1000))
                                     .contains(&t.elapsed())
                         });
                     self.model.tab_mut().select_one(path.clone());
@@ -1246,7 +1251,8 @@ impl ExplorerApp {
                 // A selection collapses to its edge, as in any text input.
                 "left" | "right" if self.field.has_selection() => {
                     let (a, b) = self.field.selection.unwrap_or_default();
-                    self.field.move_caret(if name == "left" { a.min(b) } else { a.max(b) });
+                    self.field
+                        .move_caret(if name == "left" { a.min(b) } else { a.max(b) });
                     return;
                 }
                 _ => {}
@@ -1900,7 +1906,10 @@ impl ExplorerApp {
                 path,
                 failure,
             } => {
-                if self.model.finish_listing(generation, &path, self.column_sort, failure.is_none()) {
+                if self
+                    .model
+                    .finish_listing(generation, &path, self.column_sort, failure.is_none())
+                {
                     // One full sort for the whole listing if any streamed chunk broke the order.
                     let tab = self.model.tab_mut();
                     if !tab.sorted {
@@ -1922,7 +1931,10 @@ impl ExplorerApp {
                 path,
                 error,
             } => {
-                if self.model.finish_listing(generation, &path, self.column_sort, false) {
+                if self
+                    .model
+                    .finish_listing(generation, &path, self.column_sort, false)
+                {
                     let tab = self.model.tab_mut();
                     if !tab.sorted {
                         tab.sort_entries(self.column_sort);
@@ -2177,11 +2189,8 @@ impl ExplorerApp {
                 if let Some(sources) = cut_sources.as_ref() {
                     // Every source the cut did not move (failed, skipped or never reached) stays cut for a
                     // retry; the system list is spent, so its full copy is not moved a second time.
-                    self.model.clipboard = settle_cut(
-                        self.model.clipboard.take(),
-                        sources,
-                        report.unmoved.clone(),
-                    );
+                    self.model.clipboard =
+                        settle_cut(self.model.clipboard.take(), sources, report.unmoved.clone());
                     self.system_spent = Some(sources.clone());
                 }
                 self.progress = None;

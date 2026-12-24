@@ -122,12 +122,13 @@ pub const fn secondary_keeps_group(entry_selected: bool) -> bool {
     entry_selected
 }
 
-/// Double-click window: second press on the same item within 500ms and 4px.
-pub const DOUBLE_CLICK_TIMEOUT_MS: u64 = 500;
+/// Double-click distance: second press on the same item within this many pixels. The time window
+/// is the Mouse setting (`pointerDoubleClickMs`), passed in by the caller.
 pub const DOUBLE_CLICK_MAX_DIST_PX: f32 = 4.0;
 
 /// Pure double-click decision. Times are X event milliseconds; callers pass a
-/// monotonic fallback when the event carries no timestamp.
+/// monotonic fallback when the event carries no timestamp. `timeout_ms` is the
+/// double-click window, read with `flamewm_api::pointer_controls::double_click_ms`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn double_click_opens(
@@ -139,12 +140,13 @@ pub fn double_click_opens(
     next_x: f32,
     next_y: f32,
     next_time_ms: u64,
+    timeout_ms: u64,
 ) -> bool {
     if prev_id != next_id {
         return false;
     }
     let delta = next_time_ms.saturating_sub(prev_time_ms);
-    if delta > DOUBLE_CLICK_TIMEOUT_MS {
+    if delta > timeout_ms {
         return false;
     }
     (next_x - prev_x).hypot(next_y - prev_y) <= DOUBLE_CLICK_MAX_DIST_PX
@@ -180,16 +182,27 @@ mod tests {
     #[test]
     fn double_click_requires_same_item_within_time_and_distance() {
         assert!(double_click_opens(
-            "a", 10.0, 10.0, 1000, "a", 12.0, 11.0, 1200
+            "a", 10.0, 10.0, 1000, "a", 12.0, 11.0, 1200, 500
         ));
         assert!(!double_click_opens(
-            "a", 10.0, 10.0, 1000, "b", 10.0, 10.0, 1100
+            "a", 10.0, 10.0, 1000, "b", 10.0, 10.0, 1100, 500
         ));
         assert!(!double_click_opens(
-            "a", 10.0, 10.0, 1000, "a", 10.0, 10.0, 1600
+            "a", 10.0, 10.0, 1000, "a", 10.0, 10.0, 1600, 500
         ));
         assert!(!double_click_opens(
-            "a", 10.0, 10.0, 1000, "a", 20.0, 10.0, 1100
+            "a", 10.0, 10.0, 1000, "a", 20.0, 10.0, 1100, 500
+        ));
+    }
+
+    #[test]
+    fn double_click_window_is_the_passed_timeout() {
+        // A 250 ms setting closes the window that a 500 ms one would still accept.
+        assert!(double_click_opens(
+            "a", 10.0, 10.0, 1000, "a", 10.0, 10.0, 1300, 500
+        ));
+        assert!(!double_click_opens(
+            "a", 10.0, 10.0, 1000, "a", 10.0, 10.0, 1300, 250
         ));
     }
 

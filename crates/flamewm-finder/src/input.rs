@@ -211,9 +211,12 @@ impl Finder {
                     let position = self.first.saturating_add(slot);
                     if position < self.item_count() {
                         self.navigating = true;
-                        let repeat = self.last_click.is_some_and(|(prior, at)| {
-                            prior == position && at.elapsed() < DOUBLE_CLICK
-                        });
+                        let window = Duration::from_millis(
+                            flamewm_api::pointer_controls::double_click_ms(&self.theme),
+                        );
+                        let repeat = self
+                            .last_click
+                            .is_some_and(|(prior, at)| prior == position && at.elapsed() < window);
                         self.select(position);
                         self.last_click = Some((position, Instant::now()));
                         if repeat {
