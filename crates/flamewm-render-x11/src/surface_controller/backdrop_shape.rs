@@ -97,7 +97,7 @@ pub(super) fn popup_backdrop_words(
 
 impl SurfaceController {
     /// Sets (or clears with `None`) the `(opacity, blur)` percents of the backdrop installed for
-    /// the popup's next first show. Opaque popups (`opacity >= 100`) install none.
+    /// the popup's next show. Opaque popups (`opacity >= 100`) install none.
     pub fn set_popup_backdrop(
         &mut self,
         id: SurfaceId,
@@ -229,21 +229,19 @@ impl SurfaceController {
         opacity: u8,
         blur: u8,
     ) -> Option<Vec<u32>> {
-        let mut live = self.popup_live_backdrop(id, rect, blur).ok().flatten();
-        if matches!(live, Some(LiveSurfaceFrame::Unchanged)) {
-            // `Unchanged` means "the surface keeps its snapshot", and this popup has none yet. Taking
-            // the desktop layer here would paint the wallpaper over the windows beneath it, so
-            // compose again from scratch and use the window-inclusive pixels.
-            self.forget_popup_composition(id);
-            live = self.popup_live_backdrop(id, rect, blur).ok().flatten();
-        }
+        let instance = self.surfaces.get(&id)?;
+        let can_capture_root = !instance.shown && instance.overlay.is_none();
+        // A presentation may run before queued root events invalidate the old stack, geometry
+        // and pixmaps. Start from current X state; visible refreshes still use the damage cache.
+        self.release_popup_live(id);
+        let live = self.popup_live_backdrop(id, rect, blur).ok().flatten();
         if matches!(live, Some(LiveSurfaceFrame::Unchanged)) {
             return None;
         }
         // The root capture is window-inclusive only when nothing is redirected: then the windows
         // beneath are painted on the root. With redirected frames the live composition above is used,
         // so a capture never stands in for the real stack.
-        let capture = if live.is_none() {
+        let capture = if live.is_none() && can_capture_root {
             self.capture_popup_rect(rect)
         } else {
             None
@@ -257,10 +255,8 @@ impl SurfaceController {
         )
     }
 
-    /// Installs the real screen under an unmapped popup's translucent fills, rounded to its shape.
-    /// The popup is still unmapped here, so one root readback of exactly the popup rect is what
-    /// lies behind it. Capture failure (or a rect outside the root) keeps the desktop-layer
-    /// fallback.
+    /// Installs the current scene under a popup's translucent fills, rounded to its shape.
+    /// Root readback is a fallback only when neither the popup nor its transition is visible.
     pub(super) fn install_popup_backdrop(&mut self, id: SurfaceId) -> Result<(), String> {
         let Some((opacity, blur)) = self.instance_mut(id)?.popup_backdrop else {
             self.release_popup_live(id);
@@ -312,7 +308,7 @@ impl SurfaceController {
         // the popup's own corners use (see XWayland's corner-radius read).
         super::dock::publish_dock_corner_radius(instance.app.display, instance.app.window, radius);
         round_backdrop_words(&mut words, width, height, radius);
-        // SAFETY: the popup's display and backbuffer are live and the window is still unmapped.
+        // SAFETY: the popup's display and backbuffer are live.
         let installed =
             unsafe { instance.app.set_surface_backdrop(&words, width, height) }.map(|_changed| ());
         if installed.is_err() {

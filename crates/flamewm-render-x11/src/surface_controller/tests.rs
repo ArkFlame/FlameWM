@@ -1025,6 +1025,28 @@ mod popup_backdrop_selection_tests {
     use crate::backdrop::BackdropCapture;
 
     #[test]
+    fn reopening_samples_after_restack_and_before_map() {
+        let controller = include_str!("../surface_controller.rs");
+        let show = controller.split_once("pub fn show(").unwrap().1;
+        let before_capture = show.split_once("self.install_popup_backdrop(id)").unwrap().0;
+        assert!(
+            before_capture
+                .split_once("else if captures_backdrop")
+                .is_some_and(|(_, hidden)| hidden.contains("XRaiseWindow(display, window)"))
+                && !before_capture.contains("XMapWindow(display, window)"),
+            "an unmapped popup must be raised above newly raised frames before capture"
+        );
+        let backdrop = include_str!("backdrop_shape.rs");
+        let capture = backdrop.split_once("fn popup_backdrop_for(").unwrap().1;
+        assert!(
+            capture
+                .split_once("self.popup_live_backdrop(id, rect, blur)")
+                .is_some_and(|(before, _)| before.contains("self.release_popup_live(id)")),
+            "first composition must not reuse a stack cached before the raise"
+        );
+    }
+
+    #[test]
     fn popup_backdrop_prefers_the_captured_screen() {
         let capture = BackdropCapture {
             width: 1,

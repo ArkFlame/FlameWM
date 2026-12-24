@@ -261,14 +261,14 @@ impl SurfaceController {
     pub fn show(&mut self, id: SurfaceId) -> Result<(), String> {
         // First-show single present: project->measure->anchor->prepare->
         // paint->shape->commit->map+raise->present->grab->flush in one
-        // ordered cycle, no feature redraw. Second show sees clean damage
-        // and maps/presents without repainting.
+        // ordered cycle, no feature redraw. A repeated show still uses
+        // retained damage to decide whether anything needs repainting.
         let role = self.surface_role(id)?;
         let display = self.display;
         let taskbars = self.taskbar_windows();
         let key = id.get();
         let now = Instant::now();
-        let (slide, shown, size, origin, window) = {
+        let (slide, shown, size, origin, window, captures_backdrop) = {
             let instance = self.instance_mut(id)?;
             (
                 instance.slide,
@@ -276,22 +276,31 @@ impl SurfaceController {
                 (instance.app.width, instance.app.height),
                 instance.origin,
                 instance.app.window,
+                !instance.app.compositor_backdrop
+                    && instance
+                        .popup_backdrop
+                        .is_some_and(|(opacity, _)| opacity < 100),
             )
         };
         // A shown popup may have been covered by a managed frame since it was mapped: the WM
         // raises frames on focus/manage and does not track override-redirect menus. Raise it
         // before any early return so every show call restores the popup-above-frame invariant.
         // The first-show path raises again after the map, where the taskbars must stay above it.
-        if shown && surface_role_needs_popup_raise(role) {
-            let raise_status =
-                raise_above_taskbars(display, window, raise_targets(role, &taskbars));
-            x_request_checked(raise_status, "XRaiseWindow")?;
-        }
-        if !shown {
-            // Before any paint or map: the root under the unmapped popup is still clean.
-            if let Err(error) = self.install_popup_backdrop(id) {
-                eprintln!("flamewm-render-x11: popup backdrop skipped (nonfatal): {error}");
+        if surface_role_needs_popup_raise(role) {
+            if shown {
+                let raise_status =
+                    raise_above_taskbars(display, window, raise_targets(role, &taskbars));
+                x_request_checked(raise_status, "XRaiseWindow")?;
+            } else if captures_backdrop {
+                // Live capture samples only frames below the popup in the root stack. Restack
+                // the unmapped window first, or a newly raised frame is missing from its backdrop.
+                x_request_checked(unsafe { XRaiseWindow(display, window) }, "XRaiseWindow")?;
             }
+        }
+        if (!shown || captures_backdrop)
+            && let Err(error) = self.install_popup_backdrop(id)
+        {
+            eprintln!("flamewm-render-x11: popup backdrop skipped (nonfatal): {error}");
         }
         if let Some(config) = slide.filter(|config| config.transition != PopupTransition::Slide)
             && self.begin_overlay_show(id, config, shown, now)?
