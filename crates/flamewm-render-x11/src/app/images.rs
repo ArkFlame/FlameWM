@@ -102,6 +102,15 @@ fn copy_argb32_rows(
     Ok(())
 }
 
+/// XImage byte order is a property of the server, independent of host memory.
+fn image_needs_swap(byte_order: i32) -> Result<bool, String> {
+    match byte_order {
+        0 => Ok(cfg!(target_endian = "big")), // LSBFirst
+        1 => Ok(cfg!(target_endian = "little")), // MSBFirst
+        _ => Err("invalid XImage byte order".into()),
+    }
+}
+
 /// Uploads ARGB32 words into a pixmap using a temporary pixmap-bound GC.
 ///
 /// # Safety
@@ -162,15 +171,33 @@ pub(crate) unsafe fn upload_words_image_at(
         unsafe { XDestroyImage(ximage) };
         return Err(format!("{what}: XImage row stride is not word-aligned"));
     }
-    if depth < 32 && (head.red_mask != 0x00ff_0000 || head.blue_mask != 0xff) {
+    if head.bits_per_pixel != 32
+        || head.red_mask != 0x00ff_0000
+        || head.green_mask != 0x0000_ff00
+        || head.blue_mask != 0xff
+    {
         unsafe { XDestroyImage(ximage) };
         return Err(format!("{what}: non-standard channel layout"));
     }
+    let swap = match image_needs_swap(head.byte_order) {
+        Ok(swap) => swap,
+        Err(error) => {
+            unsafe { XDestroyImage(ximage) };
+            return Err(format!("{what}: {error}"));
+        }
+    };
     let stride = bytes_per_line / std::mem::size_of::<u32>();
     let raw = unsafe { std::slice::from_raw_parts_mut(head.data as *mut u32, total / 4) };
     if let Err(error) = copy_argb32_rows(argb, width as usize, height as usize, stride, raw) {
         unsafe { XDestroyImage(ximage) };
         return Err(format!("{what}: {error}"));
+    }
+    if swap {
+        for row in raw.chunks_exact_mut(stride).take(height as usize) {
+            for word in &mut row[..width as usize] {
+                *word = word.swap_bytes();
+            }
+        }
     }
     let pixmap_gc = unsafe { XCreateGC(display, pixmap, 0, ptr::null_mut()) };
     if pixmap_gc.is_null() {
@@ -800,6 +827,20 @@ mod tests {
     fn argb32_row_copy_rejects_short_source_and_stride() {
         assert!(copy_argb32_rows(&[1, 2, 3], 2, 2, 2, &mut [0; 4]).is_err());
         assert!(copy_argb32_rows(&[1, 2, 3, 4], 2, 2, 1, &mut [0; 2]).is_err());
+    }
+
+    #[test]
+    fn ximage_byte_order_preserves_argb_channels() {
+        for (order, expected) in [(0, [0x33, 0x22, 0x11, 0x80]), (1, [0x80, 0x11, 0x22, 0x33])] {
+            let word = 0x8011_2233_u32;
+            let encoded = if image_needs_swap(order).unwrap() {
+                word.swap_bytes()
+            } else {
+                word
+            };
+            assert_eq!(encoded.to_ne_bytes(), expected);
+        }
+        assert!(image_needs_swap(2).is_err());
     }
 
     #[test]
