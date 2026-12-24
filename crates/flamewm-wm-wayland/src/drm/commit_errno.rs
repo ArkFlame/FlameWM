@@ -2,7 +2,8 @@
 //! errno and whether the frame carried an in-fence, then acts on the returned [`CommitAction`].
 //!
 //! * `EACCES`: this process is not DRM master (VT switched away, or the session paused). The frame is
-//!   dropped and the output retried later. No teardown, no failure count.
+//!   skipped and retried later as a bounded wait, like `EBUSY`: it spends no retry budget while the
+//!   wait lasts, so a VT switch never escalates to a device reset. No teardown, no failure count.
 //! * `EPERM` with an in-fence: the kernel refused the fence. Retry once without it, and if that also
 //!   fails, stop using in-fences on this device.
 //! * `EBUSY`: the kernel still holds a flip of this CRTC. The frame waits for the paced retry without
@@ -13,7 +14,7 @@
 //! * Anything else: drop this frame and retry on the next pass.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use smithay::backend::drm::DrmError;
 use smithay::backend::drm::compositor::FrameError;
@@ -46,6 +47,9 @@ pub(crate) enum CommitAction {
     DeviceLost,
     /// The CRTC still holds a flip: retry on the paced clock without spending the retry budget.
     WaitForVblank,
+    /// `EACCES`: not DRM master (VT away or session paused). Retried like `WaitForVblank`, bounded by
+    /// the same consecutive-wait run, and logged once per run instead of once per frame.
+    NotMaster,
 }
 
 /// Consecutive `EBUSY` refusals a frame may wait out before it is treated as an ordinary dropped frame.
@@ -74,7 +78,7 @@ where
 #[must_use]
 pub(crate) fn decide(errno: Option<i32>, in_fence: bool, retried: bool) -> CommitAction {
     match errno {
-        Some(EACCES) => CommitAction::DropFrame,
+        Some(EACCES) => CommitAction::NotMaster,
         Some(EPERM) if in_fence && !retried => CommitAction::RetryWithoutInFence,
         Some(EPERM) if in_fence => CommitAction::DisableInFence,
         Some(ENODEV | ENXIO | EIO | ESHUTDOWN) => CommitAction::DeviceLost,
@@ -87,7 +91,7 @@ pub(crate) fn decide(errno: Option<i32>, in_fence: bool, retried: bool) -> Commi
 #[must_use]
 pub(crate) const fn busy_run_after(run: u32, action: CommitAction) -> u32 {
     match action {
-        CommitAction::WaitForVblank => run.saturating_add(1),
+        CommitAction::WaitForVblank | CommitAction::NotMaster => run.saturating_add(1),
         CommitAction::DropFrame
         | CommitAction::RetryWithoutInFence
         | CommitAction::DisableInFence
@@ -129,9 +133,10 @@ impl FenceState {
                 disabled: true,
                 retry_pending: true,
             },
-            CommitAction::DropFrame | CommitAction::DeviceLost | CommitAction::WaitForVblank => {
-                self
-            }
+            CommitAction::DropFrame
+            | CommitAction::DeviceLost
+            | CommitAction::WaitForVblank
+            | CommitAction::NotMaster => self,
         }
     }
 
@@ -186,12 +191,21 @@ pub(crate) fn fence_transition_line(before: FenceState, after: FenceState) -> Op
     }
 }
 
+/// One `EACCES` log line per run of refusals. A successful queue opens the next run.
+static NOT_MASTER_LOG_OPEN: AtomicBool = AtomicBool::new(true);
+
+/// True once per run of `EACCES` refusals, so the log shows the start of a run and not every frame.
+pub(crate) fn take_not_master_log() -> bool {
+    NOT_MASTER_LOG_OPEN.swap(false, Ordering::Relaxed)
+}
+
 /// Records a successful `queue_frame`.
 pub(crate) fn note_queued() {
     if let Ok(mut state) = FENCE_STATE.lock() {
         *state = state.after_queued();
     }
     BUSY_RUN.store(0, Ordering::Relaxed);
+    NOT_MASTER_LOG_OPEN.store(true, Ordering::Relaxed);
 }
 
 /// Whether the commit path may still wait out this `EBUSY` on the paced retry.
@@ -235,9 +249,28 @@ mod tests {
     }
 
     #[test]
-    fn eacces_is_a_dropped_frame_never_a_teardown() {
-        assert_eq!(decide(Some(EACCES), false, false), CommitAction::DropFrame);
-        assert_eq!(decide(Some(EACCES), true, true), CommitAction::DropFrame);
+    fn eacces_is_a_bounded_not_master_wait_never_a_teardown() {
+        assert_eq!(decide(Some(EACCES), false, false), CommitAction::NotMaster);
+        assert_eq!(decide(Some(EACCES), true, true), CommitAction::NotMaster);
+        // Like EBUSY, it opens a consecutive-wait run, so it spends no retry budget while the run lasts.
+        assert!(busy_run_after(0, CommitAction::NotMaster) > 0);
+        // It never changes the device-wide in-fence policy.
+        let start = FenceState::default();
+        assert_eq!(start.after(CommitAction::NotMaster), start);
+    }
+
+    #[test]
+    fn not_master_waits_are_bounded_then_drop_like_busy_waits() {
+        let mut run = 0;
+        for _ in 0..MAX_BUSY_WAITS {
+            assert!(busy_wait_allowed(run));
+            run = busy_run_after(run, CommitAction::NotMaster);
+        }
+        assert!(
+            !busy_wait_allowed(run),
+            "a VT switch that never ends must reach the bounded drop"
+        );
+        assert_eq!(busy_run_after(run, CommitAction::DropFrame), 0);
     }
 
     #[test]
