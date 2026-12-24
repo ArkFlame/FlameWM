@@ -563,17 +563,17 @@ fn appearance_actions_reject_unknown_targets_channels_and_steps() {
 }
 
 #[test]
-fn display_scale_slider_maps_only_quarter_steps_from_1x_to_2x() {
-    for percent in (100_u16..=200).step_by(25) {
+fn display_scale_slider_maps_only_five_percent_steps_from_1x_to_2x() {
+    for percent in (100_u16..=200).step_by(5) {
         assert_eq!(
             display_scale_from_slider(&(percent - 100).to_string()),
             Ok(percent)
         );
     }
-    assert_eq!(display_scale_from_slider("12.4"), Ok(100));
-    assert_eq!(display_scale_from_slider("12.5"), Ok(125));
-    assert_eq!(display_scale_from_slider("37.5"), Ok(150));
-    assert_eq!(display_scale_from_slider("62.5"), Ok(175));
+    assert_eq!(display_scale_from_slider("2.4"), Ok(100));
+    assert_eq!(display_scale_from_slider("2.5"), Ok(105));
+    assert_eq!(display_scale_from_slider("37.5"), Ok(140));
+    assert_eq!(display_scale_from_slider("62.5"), Ok(165));
     assert_eq!(display_scale_from_slider("100"), Ok(200));
     assert!(display_scale_from_slider("NaN").is_err());
     assert!(display_scale_from_slider("abc").is_err());

@@ -145,8 +145,8 @@ fn display_confirmation_keep_revert_and_errors_track_pending_state() {
 }
 
 #[test]
-fn focused_scale_slider_arrow_key_applies_one_quarter_step() {
-    for (initial_scale, expected_scale) in [(100, 125), (110, 125)] {
+fn focused_scale_slider_arrow_key_applies_one_five_percent_step() {
+    for (initial_scale, expected_scale) in [(100, 105), (110, 115)] {
         let (requests, mut transport) = recording_transport();
         let mut initial = display_snapshot();
         initial.outputs[0].shell_scale_percent = initial_scale;
@@ -194,7 +194,7 @@ fn arrow_keys_step_the_focused_slider_without_a_press() {
     let mut initial = display_snapshot();
     initial.outputs[0].shell_scale_percent = 100;
     let mut updated = display_snapshot();
-    updated.outputs[0].shell_scale_percent = 125;
+    updated.outputs[0].shell_scale_percent = 105;
     transport.responses.extend([
         Ok(ControlResponse::Displays(initial)),
         Ok(ControlResponse::Unit),
@@ -218,7 +218,7 @@ fn arrow_keys_step_the_focused_slider_without_a_press() {
         .expect("step focused display scale");
     assert!(requests.borrow().iter().any(|request| matches!(
         request,
-        ControlRequest::SetShellScale { percent, .. } if *percent == 125
+        ControlRequest::SetShellScale { percent, .. } if *percent == 105
     )));
 }
 

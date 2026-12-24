@@ -202,6 +202,16 @@ while read -r -a words || [[ -n ${words[0]:-} ]]; do
                 *) die "unknown window: $2" ;;
             esac
             windows+=("$child") ;;
+        settings)
+            (( $# == 2 || $# == 3 )) || die 'settings PAGE [WIDTHxHEIGHT]'
+            [[ $2 =~ ^[a-z-]+$ ]] || die "invalid settings page: $2"
+            if (( $# == 3 )); then
+                [[ $3 =~ ^[0-9]{3,5}x[0-9]{3,5}$ ]] || die 'settings PAGE [WIDTHxHEIGHT]'
+                launch flamewm-settings --page "$2" --window-size "$3"
+            else
+                launch flamewm-settings --page "$2"
+            fi
+            windows+=("$child") ;;
         close)
             ((${#windows[@]})) || die 'no scenario window to close'
             kill "${windows[-1]}"
