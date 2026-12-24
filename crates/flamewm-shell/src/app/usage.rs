@@ -599,11 +599,15 @@ mod tests {
 
     #[test]
     fn cold_start_with_the_setting_on_spawns_the_first_probe() {
-        // Fresh shell: no probe has run, so the widget is hidden. The setting alone must start one.
+        // Fresh shell: no probe has run, so the widget is hidden. Monitoring and the item must both be on.
         let snapshot = {
             let mut snapshot = flamewm_api::settings::SettingsSnapshot::new(1);
             snapshot.values.insert(
                 "taskbarShowUsage".to_owned(),
+                flamewm_api::settings::SettingValue::Boolean(true),
+            );
+            snapshot.values.insert(
+                "usage.enabled".to_owned(),
                 flamewm_api::settings::SettingValue::Boolean(true),
             );
             snapshot

@@ -872,9 +872,10 @@ mod tests {
             assert_eq!(head.bits_per_pixel, 32);
             let bytes = std::slice::from_raw_parts(head.data.cast::<u8>(), 12);
             let actual: Vec<u32> = bytes
-                .chunks_exact(4)
-                .map(|p| {
-                    let p: [u8; 4] = p.try_into().unwrap();
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&p| {
                     if head.byte_order == 0 {
                         u32::from_le_bytes(p)
                     } else {
