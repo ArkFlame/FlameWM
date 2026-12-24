@@ -542,11 +542,18 @@ impl ShellSurfaces {
     pub fn check_edge_consistent(&self) -> Result<(), String> {
         for record in &self.panels {
             let panel = record.placement.panel.geometry;
-            let output = record.placement.output.geometry;
             let edge = record.placement.panel.edge;
-            let effective_percent = (panel_ui_scale(record.placement.output.shell_scale_percent)
-                * 100.0)
-                .round() as u32;
+            // The panel rect is device px, so compare it with the output rect in device px too.
+            let ui_scale = panel_ui_scale(record.placement.output.shell_scale_percent);
+            let scale = |value: i32| (value as f32 * ui_scale).round() as i32;
+            let logical = record.placement.output.geometry;
+            let output = flamewm_api::Rect::new(
+                scale(logical.x),
+                scale(logical.y),
+                scale(logical.width),
+                scale(logical.height),
+            );
+            let effective_percent = (ui_scale * 100.0).round() as u32;
             let max_inset = (FLOATING_MARGIN_MAX_LOGICAL * effective_percent as i32 + 99) / 100;
             let consistent = edge_geometry_consistent(edge, panel, output, max_inset);
             debug_assert!(
@@ -616,7 +623,12 @@ impl ShellSurfaces {
     pub fn move_panel_to_synced(&self, runtime: &mut SurfaceRuntime) -> Result<bool, String> {
         let mut moved = false;
         for record in &self.panels {
-            let target = record.placement.panel.window;
+            // The snapshot window is device px; `move_resize` takes logical px and XWayland
+            // applies the device factor once, so the target is the logical rect.
+            let target = flamewm_api::panels::logical_rect(
+                record.placement.panel.window,
+                record.placement.output.shell_scale_percent,
+            );
             let current = runtime
                 .surface_device_rect(record.panel)
                 .map_or(target, |rect| {
