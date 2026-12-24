@@ -22,6 +22,8 @@ if [[ "${FLAMEWM_SCALE_SHOT_INNER:-}" != 1 ]]; then
   BIN_DIR="$(readlink -f "$1")"
   SCALE="$2"
   OUT="$(readlink -m "$3")"
+  # The sandbox's /tmp is a private tmpfs: a PNG written there never reaches the host.
+  [[ "$OUT" != /tmp/* ]] || { echo "FLAMEWM-SCALE-SHOT: out must not be under /tmp (private to the sandbox)" >&2; exit 2; }
   SIZE="${4:-1920x1080}"
   [[ "$SCALE" =~ ^(100|110|115|120|125|130|133|140|150|175|200)$ ]] \
     || { echo "FLAMEWM-SCALE-SHOT: unsupported scale percent $SCALE" >&2; exit 2; }
