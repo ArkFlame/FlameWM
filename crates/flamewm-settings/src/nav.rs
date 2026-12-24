@@ -8,7 +8,7 @@ pub(crate) const NAV_ROW_PITCH_PX: f32 = 30.0;
 pub(crate) const NAV_SEARCH_BLOCK_PX: f32 = 36.0;
 /// Sidebar pages in row order: slug, the title the search matches, and per-page keywords it also matches.
 /// Each keyword is matched on its own, so a query never matches across two keywords.
-pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 19] = [
+pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 20] = [
     (
         "theme",
         "Theme",
@@ -66,6 +66,20 @@ pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 19] = [
             "rotation",
             "output",
             "layout",
+        ],
+    ),
+    (
+        "mouse",
+        "Mouse & Touchpad",
+        &[
+            "pointer",
+            "cursor size",
+            "acceleration",
+            "scroll",
+            "touchpad",
+            "tap to click",
+            "double-click",
+            "left-handed",
         ],
     ),
     (

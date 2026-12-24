@@ -1,7 +1,10 @@
 //! libinput events: pointer motion, pointer acceleration, keyboard routing and the VT switch chord.
 
 use super::*;
-use smithay::reexports::input::{AccelProfile, Device, DeviceCapability};
+use flamewm_api::pointer_controls::PointerControls;
+use smithay::reexports::input::{
+    AccelProfile, Device, DeviceCapability, DeviceConfigResult, ScrollMethod,
+};
 
 /// Relative pointer motion accumulated between frames.
 ///
@@ -207,10 +210,10 @@ pub(super) fn handle_input(
                 device.led_update(d.leds.into());
                 d.keyboards.push(device.clone());
             }
-            // Every device is configured before the seat sees it, and a device whose pointer
-            // acceleration cannot be configured still registers: the failure is a diagnostic.
-            apply_pointer_acceleration(&mut device, state.pointer_controls);
+            // Every pointer is configured before the seat sees it, and a device that rejects a setting
+            // still registers: each failure is a diagnostic.
             if device.has_capability(DeviceCapability::Pointer) {
+                apply_pointer_controls(&mut device, &state.pointer_controls);
                 drm.borrow_mut().pointers.push(device.clone());
             }
             state.process_input::<LibinputInputBackend>(InputEvent::DeviceAdded { device });
@@ -252,43 +255,37 @@ fn sync_leds(state: &State, drm: &Rc<RefCell<Drm>>) {
     }
 }
 
-/// The pointer controls this backend applies to each pointer-capable device: `pointerSpeed` in
-/// percent of libinput's normalized range, and `pointerRawInput` as the profile choice.
-type PointerInput = (i8, bool);
-
-/// Pushes the live `pointerSpeed` / `pointerRawInput` (set by the settings sync) to every attached
-/// libinput pointer when they changed. A pointer attached later gets them at `DeviceAdded`.
+/// Pushes the live pointer controls (set by the settings sync) to every attached libinput pointer
+/// when they changed. A pointer attached later gets them at `DeviceAdded`.
 fn sync_pointer_controls(state: &State, drm: &Rc<RefCell<Drm>>) {
     let Ok(mut d) = drm.try_borrow_mut() else {
         return;
     };
-    if d.pointer_controls == state.pointer_controls {
+    if d.pointer_controls == Some(state.pointer_controls) {
         return;
     }
-    d.pointer_controls = state.pointer_controls;
+    d.pointer_controls = Some(state.pointer_controls);
     for device in &mut d.pointers {
-        apply_pointer_acceleration(device, state.pointer_controls);
+        apply_pointer_controls(device, &state.pointer_controls);
     }
 }
 
-/// Reads the pointer controls from `path`, falling back to the documented defaults (speed 0,
-/// adaptive profile) when the file is missing or a line does not parse. Test-only: the runtime
-/// read goes through `startup_settings`.
-///
-/// Split from `settings_path` so a test can feed a real file instead of the environment.
+/// Reads the pointer controls from `path`, with the product defaults when the file is missing or
+/// rejected. Test-only: the runtime read goes through `startup_settings`.
 #[cfg(test)]
-pub fn pointer_input_at(path: &std::path::Path) -> PointerInput {
-    std::fs::read_to_string(path)
+pub(crate) fn pointer_input_at(path: &std::path::Path) -> PointerControls {
+    let settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| {
             flamewm_platform::settings::ConfigStore::default()
                 .parse_snapshot(&text)
                 .ok()
         })
-        .map_or((0, false), |settings| {
-            let settings = settings.effective();
-            (settings.pointer_speed, settings.pointer_raw_input)
-        })
+        .map_or_else(
+            flamewm_platform::settings::ProductSettings::default,
+            |settings| settings.effective(),
+        );
+    crate::input::aids::pointer_from_settings(&settings)
 }
 
 /// libinput's normalized acceleration speed for a `pointerSpeed` percent value.
@@ -306,7 +303,7 @@ fn libinput_speed(percent: i64) -> f64 {
 /// `Flat` is libinput's "flat" acceleration profile: it applies one constant, device-specific
 /// factor to pointer motion instead of the speed-dependent curve, so the pointer does not get
 /// progressively faster with motion speed. `Adaptive` is the speed-dependent default of most
-/// devices. See [`apply_pointer_acceleration`] for what this deliberately does not do.
+/// devices. See [`apply_pointer_controls`] for what this deliberately does not do.
 fn accel_profile(raw_input: bool) -> AccelProfile {
     if raw_input {
         AccelProfile::Flat
@@ -315,7 +312,7 @@ fn accel_profile(raw_input: bool) -> AccelProfile {
     }
 }
 
-/// Applies [`PointerInput`] to one libinput device.
+/// Applies [`PointerControls`] to one libinput device.
 ///
 /// `pointerRawInput` is **not** a raw/unaccelerated device mode: libinput exposes no such switch,
 /// and neither the kernel evdev node nor libinput's filter chain can be bypassed from here. What is
@@ -323,31 +320,92 @@ fn accel_profile(raw_input: bool) -> AccelProfile {
 /// curve) instead of `Adaptive`. Acceleration is still applied, and `pointerSpeed` keeps working on
 /// top of either profile.
 ///
-/// Every call is guarded by libinput's own support check, so a device without pointer acceleration
-/// (a pure keyboard, a virtual/test device, a touchpad whose driver reports none) is skipped rather
-/// than driven into a libinput error. Failures are logged and never propagated: a device that
-/// rejects its configuration must still be handed to `process_input` and keep working, and this
-/// runs inside event delivery, where a panic would take the session down with it.
-fn apply_pointer_acceleration(device: &mut Device, (speed_percent, raw_input): PointerInput) {
-    if !device.config_accel_is_available() {
-        return;
-    }
-    let profile = accel_profile(raw_input);
-    if device.config_accel_profiles().contains(&profile) {
-        if let Err(error) = device.config_accel_set_profile(profile) {
+/// Each setting is guarded by the device's own support check, so a device without that feature (no
+/// tapping, no second finger, no middle emulation, no disable-while-typing) keeps its state rather
+/// than failing. Failures are logged and never propagated: a device that rejects its configuration
+/// must still be handed to `process_input`, and this runs inside event delivery, where a panic would
+/// take the session down with it.
+fn apply_pointer_controls(device: &mut Device, controls: &PointerControls) {
+    if device.config_accel_is_available() {
+        let profile = accel_profile(controls.raw_input);
+        if device.config_accel_profiles().contains(&profile) {
+            log_config(
+                &format!("acceleration profile {profile:?}"),
+                device.config_accel_set_profile(profile),
+            );
+        } else {
             eprintln!(
-                "flamewm-wayland: libinput acceleration profile {profile:?} not applied: {error:?}"
+                "flamewm-wayland: device does not offer the {profile:?} acceleration profile; \
+                 keeping its current one"
             );
         }
-    } else {
-        eprintln!(
-            "flamewm-wayland: device does not offer the {profile:?} acceleration profile; keeping \
-             its current one"
+        let speed = libinput_speed(i64::from(controls.speed));
+        log_config(
+            &format!("acceleration speed {speed}"),
+            device.config_accel_set_speed(speed),
         );
     }
-    let speed = libinput_speed(i64::from(speed_percent));
-    if let Err(error) = device.config_accel_set_speed(speed) {
-        eprintln!("flamewm-wayland: libinput acceleration speed {speed} not applied: {error:?}");
+    if device.config_scroll_has_natural_scroll() {
+        log_config(
+            "natural scrolling",
+            device.config_scroll_set_natural_scroll_enabled(controls.natural_scroll),
+        );
+    }
+    if device.config_left_handed_is_available() {
+        log_config(
+            "left-handed mode",
+            device.config_left_handed_set(controls.left_handed),
+        );
+    }
+    if device.config_middle_emulation_is_available() {
+        log_config(
+            "middle-button emulation",
+            device.config_middle_emulation_set_enabled(controls.middle_emulation),
+        );
+    }
+    if device.config_tap_finger_count() > 0 {
+        log_config(
+            "tap to click",
+            device.config_tap_set_enabled(controls.tap_to_click),
+        );
+    }
+    apply_scroll_method(device, controls.two_finger_scroll);
+    if device.config_dwt_is_available() {
+        log_config(
+            "disable while typing",
+            device.config_dwt_set_enabled(controls.disable_while_typing),
+        );
+    }
+}
+
+/// Two-finger scrolling on or off. Off hands a two-finger device to edge scrolling when the device
+/// has it, and to no scrolling otherwise. Devices that never offered two-finger scrolling (a mouse)
+/// are left as they are.
+fn apply_scroll_method(device: &mut Device, two_finger: bool) {
+    let methods = device.config_scroll_methods();
+    if !methods.contains(&ScrollMethod::TwoFinger) {
+        return;
+    }
+    let current = device.config_scroll_method();
+    let method = if two_finger {
+        ScrollMethod::TwoFinger
+    } else if current != Some(ScrollMethod::TwoFinger) {
+        return;
+    } else if methods.contains(&ScrollMethod::Edge) {
+        ScrollMethod::Edge
+    } else {
+        ScrollMethod::NoScroll
+    };
+    log_config(
+        &format!("scroll method {method:?}"),
+        device.config_scroll_set_method(method),
+    );
+}
+
+/// Logs a libinput configuration failure. A success is silent.
+fn log_config(what: &str, result: DeviceConfigResult) {
+    if let Err(error) = result {
+        eprintln!("flamewm-wayland: libinput {what} not applied: {error:?}");
     }
 }
 
@@ -460,6 +518,9 @@ mod motion_batch_tests {
 #[cfg(test)]
 mod tests {
     use super::{Motion, accel_profile, libinput_speed, pointer_input_at, relative_motion_target};
+    use crate::input::aids::pointer_from_settings;
+    use flamewm_api::pointer_controls::PointerControls;
+    use flamewm_platform::settings::ProductSettings;
     use smithay::reexports::input::AccelProfile;
 
     #[test]
@@ -524,7 +585,8 @@ mod tests {
         assert_eq!(accel_profile(false), AccelProfile::Adaptive);
     }
 
-    /// The readers must reach a real settings file, not only a string.
+    /// The readers must reach a real settings file, not only a string. A missing file and a file
+    /// whose value the schema rejects both fall back to the product defaults.
     #[test]
     fn pointer_settings_come_from_a_real_file_and_fall_back_to_defaults() {
         let dir = std::env::temp_dir().join(format!(
@@ -532,16 +594,29 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let defaults = PointerControls::default();
         let path = dir.join("settings.toml");
-        std::fs::write(&path, "pointerSpeed=-50\npointerRawInput=true\n").unwrap();
-        assert_eq!(pointer_input_at(&path), (-50, true));
+        std::fs::write(&path, "pointerSpeed=-50\npointerRawInput=false\n").unwrap();
+        let read = pointer_input_at(&path);
+        assert_eq!((read.speed, read.raw_input), (-50, false));
 
-        // A missing file, and a file whose value is rejected by the schema, keep the defaults.
-        assert_eq!(pointer_input_at(&dir.join("absent.toml")), (0, false));
+        assert_eq!(pointer_input_at(&dir.join("absent.toml")), defaults);
         let invalid = dir.join("invalid.toml");
         std::fs::write(&invalid, "pointerSpeed=101\n").unwrap();
-        assert_eq!(pointer_input_at(&invalid), (0, false));
+        assert_eq!(pointer_input_at(&invalid), defaults);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The shipped defaults are the Plasma values the issue compares against.
+    #[test]
+    fn shipped_pointer_defaults_match_the_plasma_reference() {
+        let defaults = pointer_from_settings(&ProductSettings::default());
+        assert_eq!(defaults, PointerControls::default());
+        assert_eq!(defaults.speed, -20);
+        assert!(defaults.raw_input, "flat profile");
+        assert!(!defaults.disable_while_typing);
+        assert_eq!(defaults.scroll_speed, 100);
+        assert_eq!(defaults.double_click_ms, 400);
     }
 }

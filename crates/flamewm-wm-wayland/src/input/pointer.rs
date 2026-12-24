@@ -1768,15 +1768,17 @@ impl State {
         // One read each: the source is consulted once per axis and the time twice per event.
         let time = event.time_msec();
         let source = event.source();
+        // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
+        let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
         let mut frame = AxisFrame::new(time).source(source);
         for axis in [Axis::Horizontal, Axis::Vertical] {
             if let Some(amount) = event.amount(axis) {
-                frame = frame.value(axis, amount);
+                frame = frame.value(axis, amount * scale);
             }
             if source == AxisSource::Wheel
                 && let Some(steps) = event.amount_v120(axis)
             {
-                frame = frame.v120(axis, steps as i32);
+                frame = frame.v120(axis, (f64::from(steps as i32) * scale).round() as i32);
             }
         }
         let first = PENDING_SCROLL.with(|pending| {

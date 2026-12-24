@@ -6,7 +6,7 @@ use super::*;
 /// A title-bar release that stayed inside the double-click slop, awaiting a possible second click.
 ///
 /// Mirrors the X11 engine: a release that did not move past the double-click distance counts, and
-/// a second one from the same window within [`DOUBLE_CLICK_TIMEOUT_MS`] at the same spot toggles
+/// a second one from the same window within `pointerDoubleClickMs` at the same spot toggles
 /// maximize.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TitleClick {
@@ -15,8 +15,6 @@ pub struct TitleClick {
     pub pointer: (f64, f64),
 }
 
-/// Double-click window and movement slop, matching the X11 engine so both sessions feel alike.
-pub(super) const DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
 /// Distance between the two title clicks that still counts as a double click.
 ///
 /// Deliberately larger than the 4 px move-activation threshold: a touchpad tap drifts a few
@@ -61,10 +59,11 @@ pub(super) fn completes_double_click(
     time_ms: u32,
     x: f64,
     y: f64,
+    timeout_ms: u32,
 ) -> bool {
     previous.is_some_and(|prev| {
         prev.id == id
-            && time_ms.wrapping_sub(prev.time_ms) <= DOUBLE_CLICK_TIMEOUT_MS
+            && time_ms.wrapping_sub(prev.time_ms) <= timeout_ms
             && within_double_click_slop(prev.pointer, (x, y))
     })
 }
@@ -194,6 +193,7 @@ impl State {
                         time_ms,
                         release.0,
                         release.1,
+                        u32::from(self.pointer_controls.double_click_ms),
                     );
                 if dragged && !completes {
                     let candidate = clamp_move_candidate(

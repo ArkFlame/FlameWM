@@ -548,6 +548,59 @@ fn pointer_raw_input_is_a_toggle_on_its_stable_key() {
     assert!(parse_action("settings.toggle.pointerSpeed").is_err());
 }
 
+/// Every touchpad and click toggle parses to its own schema key, and nothing else.
+#[test]
+fn pointer_touchpad_toggles_are_toggles_on_their_stable_keys() {
+    for key in [
+        "pointerNaturalScroll",
+        "pointerLeftHanded",
+        "pointerMiddleEmulation",
+        "pointerTapToClick",
+        "pointerTwoFingerScroll",
+        "pointerDisableWhileTyping",
+    ] {
+        match parse_action(&format!("settings.toggle.{key}")) {
+            Ok(SettingsAction::Toggle(found)) => assert_eq!(found, key),
+            Ok(_) | Err(_) => panic!("settings.toggle.{key} must be a toggle"),
+        }
+    }
+    assert!(parse_action("settings.toggle.pointerScrollSpeed").is_err());
+}
+
+/// The scroll and double-click segments write their own key, and only the offered values.
+#[test]
+fn pointer_scroll_and_double_click_segments_write_only_offered_values() {
+    for percent in flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES {
+        match parse_action(&format!("settings.pointer.scroll.{percent}")) {
+            Ok(SettingsAction::IntegerSelect { key, value }) => {
+                assert_eq!(key, "pointerScrollSpeed");
+                assert_eq!(value, i64::from(percent));
+            }
+            Ok(_) | Err(_) => panic!("scroll {percent} must parse to pointerScrollSpeed"),
+        }
+    }
+    for ms in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {
+        match parse_action(&format!("settings.pointer.doubleClick.{ms}")) {
+            Ok(SettingsAction::IntegerSelect { key, value }) => {
+                assert_eq!(key, "pointerDoubleClickMs");
+                assert_eq!(value, i64::from(ms));
+            }
+            Ok(_) | Err(_) => panic!("double-click {ms} must parse to pointerDoubleClickMs"),
+        }
+    }
+    for rejected in [
+        "settings.pointer.scroll.75",
+        "settings.pointer.scroll.",
+        "settings.pointer.doubleClick.123",
+        "settings.pointer.doubleClick.fast",
+    ] {
+        assert!(
+            parse_action(rejected).is_err(),
+            "{rejected} must be rejected"
+        );
+    }
+}
+
 #[test]
 fn appearance_actions_reject_unknown_targets_channels_and_steps() {
     for action in [

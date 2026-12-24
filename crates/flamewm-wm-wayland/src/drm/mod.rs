@@ -1991,10 +1991,10 @@ pub struct Drm {
     seat: String,
     /// libinput keyboards, so Caps/Num/Scroll Lock LEDs follow the seat's xkb state.
     keyboards: Vec<smithay::reexports::input::Device>,
-    /// libinput pointers, so `pointerSpeed` and `pointerRawInput` reach devices already attached.
+    /// libinput pointers, so the pointer controls reach devices already attached.
     pointers: Vec<smithay::reexports::input::Device>,
-    /// Pointer controls last written to `pointers`.
-    pointer_controls: (i8, bool),
+    /// Pointer controls last written to `pointers`; `None` until the first write.
+    pointer_controls: Option<flamewm_api::pointer_controls::PointerControls>,
     /// LED state last written to `keyboards`.
     leds: smithay::input::keyboard::LedState,
     /// Card name of the scanout GPU, for the first-frame marker's `detail` and the log.

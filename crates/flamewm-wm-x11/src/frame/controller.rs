@@ -128,8 +128,8 @@ pub struct TitleClick {
     pub pointer: RootPoint,
 }
 
-const TITLE_DOUBLE_CLICK_TIMEOUT_MS: u32 = 500;
-/// Distance between the two title clicks that still counts as a double click.
+/// Distance between the two title clicks that still counts as a double click. The time window is the
+/// `pointerDoubleClickMs` setting, read live from `pointer_input::double_click_ms`.
 ///
 /// Deliberately larger than the 4 px move-activation threshold: a touchpad tap drifts a few
 /// pixels, and a second click that crosses the drag threshold must still pair with the first one.

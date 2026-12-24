@@ -298,6 +298,24 @@ pub struct ProductSettings {
     /// `pointerRawInput`: use libinput's flat ("none") acceleration profile instead of the adaptive
     /// one. This changes the pointer curve only; it does not bypass libinput acceleration.
     pub pointer_raw_input: bool,
+    /// `pointerNaturalScroll`: invert the scroll direction (libinput natural scrolling).
+    pub pointer_natural_scroll: bool,
+    /// `pointerLeftHanded`: swap the primary and secondary buttons.
+    pub pointer_left_handed: bool,
+    /// `pointerMiddleEmulation`: a simultaneous left and right press sends a middle click.
+    pub pointer_middle_emulation: bool,
+    /// `pointerTapToClick`: a light touchpad tap sends a click.
+    pub pointer_tap_to_click: bool,
+    /// `pointerTwoFingerScroll`: two-finger touchpad drags scroll (libinput two-finger method).
+    pub pointer_two_finger_scroll: bool,
+    /// `pointerDisableWhileTyping`: ignore touchpad motion while keys are pressed.
+    pub pointer_disable_while_typing: bool,
+    /// `pointerScrollSpeed`: wheel and touchpad scroll multiplier in percent; `100` is 1x. Applied by
+    /// the Wayland compositor; libinput has no scroll-factor property, so X11 does not scale it.
+    pub pointer_scroll_speed: u16,
+    /// `pointerDoubleClickMs`: longest gap in milliseconds between two clicks that still counts as a
+    /// double click, as Plasma's `DoubleClickInterval`.
+    pub pointer_double_click_ms: u16,
     /// `keyboardLayout`: xkb layout name the Wayland seat compiles its keymap from; one of
     /// [`flamewm_api::settings::KEYBOARD_LAYOUTS`]. The X11 session's own X server layout wins there.
     pub keyboard_layout: String,
@@ -527,8 +545,16 @@ impl Default for ProductSettings {
             titlebar_button_style: "circle".to_owned(),
             cursor_theme: String::new(),
             cursor_size: 24,
-            pointer_speed: 0,
-            pointer_raw_input: false,
+            pointer_speed: flamewm_api::settings::DEFAULT_POINTER_SPEED,
+            pointer_raw_input: flamewm_api::settings::DEFAULT_POINTER_RAW_INPUT,
+            pointer_natural_scroll: false,
+            pointer_left_handed: false,
+            pointer_middle_emulation: false,
+            pointer_tap_to_click: true,
+            pointer_two_finger_scroll: true,
+            pointer_disable_while_typing: false,
+            pointer_scroll_speed: flamewm_api::settings::DEFAULT_POINTER_SCROLL_SPEED,
+            pointer_double_click_ms: flamewm_api::settings::DEFAULT_DOUBLE_CLICK_MS,
             keyboard_layout: flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT.to_owned(),
             animations_enabled: true,
             animation_speed: 100,

@@ -37,15 +37,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsPage::Taskbar => 7,
             SettingsPage::Dock => 8,
             SettingsPage::Displays => 9,
-            SettingsPage::Fonts => 10,
-            SettingsPage::Accessibility => 11,
-            SettingsPage::Hotkeys => 12,
-            SettingsPage::Startup => 13,
-            SettingsPage::Defaults => 14,
-            SettingsPage::Assistant => 15,
-            SettingsPage::Usage => 16,
-            SettingsPage::Performance => 17,
-            SettingsPage::About => 18,
+            SettingsPage::Mouse => 10,
+            SettingsPage::Fonts => 11,
+            SettingsPage::Accessibility => 12,
+            SettingsPage::Hotkeys => 13,
+            SettingsPage::Startup => 14,
+            SettingsPage::Defaults => 15,
+            SettingsPage::Assistant => 16,
+            SettingsPage::Usage => 17,
+            SettingsPage::Performance => 18,
+            SettingsPage::About => 19,
         }
     }
 
@@ -609,6 +610,30 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 document,
                 &flamewm_api::settings::pointer_speed_node(value),
                 speed == Some(value),
+                accent,
+            )?;
+        }
+        let scroll = self.integer_setting("pointerScrollSpeed").ok();
+        for value in flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES {
+            highlight_segment(
+                document,
+                &format!("pointer-scroll-{value}"),
+                scroll == Some(i64::from(value)),
+                accent,
+            )?;
+        }
+        // libinput scales wheel scrolling only in the Wayland compositor; X11 has no equivalent
+        // property, so the row is hidden there rather than offering a value that does nothing.
+        document.visible(
+            "pointer-scroll-row",
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        )?;
+        let double_click = self.integer_setting("pointerDoubleClickMs").ok();
+        for value in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {
+            highlight_segment(
+                document,
+                &format!("pointer-double-click-{value}"),
+                double_click == Some(i64::from(value)),
                 accent,
             )?;
         }

@@ -473,25 +473,75 @@ fn double_click_needs_the_same_window_spot_and_time() {
         time_ms: 1_000,
         pointer: (100.0, 50.0),
     };
-    assert!(completes_double_click(Some(first), 4, 1_200, 101.0, 51.0));
+    const WINDOW_MS: u32 = 500;
+    assert!(completes_double_click(
+        Some(first),
+        4,
+        1_200,
+        101.0,
+        51.0,
+        WINDOW_MS
+    ));
     // A touchpad tap drifts past the 4 px drag threshold and still pairs.
-    assert!(completes_double_click(Some(first), 4, 1_200, 106.0, 53.0));
+    assert!(completes_double_click(
+        Some(first),
+        4,
+        1_200,
+        106.0,
+        53.0,
+        WINDOW_MS
+    ));
     assert!(
-        !completes_double_click(Some(first), 4, 1_600, 100.0, 50.0),
+        !completes_double_click(Some(first), 4, 1_600, 100.0, 50.0, WINDOW_MS),
         "beyond the 500ms window"
     );
     assert!(
-        !completes_double_click(Some(first), 4, 1_200, 140.0, 50.0),
+        !completes_double_click(Some(first), 4, 1_200, 140.0, 50.0, WINDOW_MS),
         "beyond the movement slop"
     );
     assert!(
-        !completes_double_click(Some(first), 9, 1_200, 100.0, 50.0),
+        !completes_double_click(Some(first), 9, 1_200, 100.0, 50.0, WINDOW_MS),
         "a different window"
     );
     assert!(
-        !completes_double_click(None, 4, 1_200, 100.0, 50.0),
+        !completes_double_click(None, 4, 1_200, 100.0, 50.0, WINDOW_MS),
         "there must be a first click"
     );
+}
+
+/// `pointerDoubleClickMs` is the window: the same gap pairs under a longer setting and not a
+/// shorter one.
+#[test]
+fn double_click_window_follows_the_setting() {
+    let first = TitleClick {
+        id: 4,
+        time_ms: 1_000,
+        pointer: (100.0, 50.0),
+    };
+    assert!(!completes_double_click(
+        Some(first),
+        4,
+        1_500,
+        100.0,
+        50.0,
+        400
+    ));
+    assert!(completes_double_click(
+        Some(first),
+        4,
+        1_500,
+        100.0,
+        50.0,
+        500
+    ));
+    assert!(completes_double_click(
+        Some(first),
+        4,
+        2_000,
+        100.0,
+        50.0,
+        1_000
+    ));
 }
 
 /// The click/drag split uses the same larger slop, so a drifted second tap is a click while a

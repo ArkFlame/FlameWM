@@ -75,6 +75,30 @@ fn effective_is_idempotent_and_leaves_stored_values_alone() {
     assert!(once.lock_show_date);
 }
 
+/// Pointer behaviour is not cursor visuals: with the custom-cursor switch off, every pointer key
+/// and the cursor size still take the stored value, so Mouse & Touchpad always applies.
+#[test]
+fn pointer_settings_apply_with_the_cursor_switch_off() {
+    let off = parse(
+        "revision=1\ncursorCustom=0\ncursorSize=48\npointerSpeed=-40\npointerRawInput=0\n\
+         pointerNaturalScroll=1\npointerLeftHanded=1\npointerMiddleEmulation=1\n\
+         pointerTapToClick=0\npointerTwoFingerScroll=0\npointerDisableWhileTyping=1\n\
+         pointerScrollSpeed=200\npointerDoubleClickMs=600\n",
+    );
+    let effective = off.effective();
+    assert_eq!(effective.cursor_size, 48, "cursor size is not theme");
+    assert_eq!(effective.pointer_speed, -40);
+    assert!(!effective.pointer_raw_input);
+    assert!(effective.pointer_natural_scroll);
+    assert!(effective.pointer_left_handed);
+    assert!(effective.pointer_middle_emulation);
+    assert!(!effective.pointer_tap_to_click);
+    assert!(!effective.pointer_two_finger_scroll);
+    assert!(effective.pointer_disable_while_typing);
+    assert_eq!(effective.pointer_scroll_speed, 200);
+    assert_eq!(effective.pointer_double_click_ms, 600);
+}
+
 #[test]
 fn keyboard_layout_survives_a_cursor_switch_off() {
     let off = parse("revision=1\ncursorCustom=0\nkeyboardLayout=fr\n");

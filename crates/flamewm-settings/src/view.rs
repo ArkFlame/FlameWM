@@ -150,6 +150,7 @@ mod tests {
         "taskbar",
         "dock",
         "displays",
+        "mouse",
         "fonts",
         "accessibility",
         "hotkeys",
@@ -902,7 +903,7 @@ mod tests {
     /// be one the platform schema accepts: a segment outside `-100..=100` is dead on arrival.
     #[test]
     fn pointer_speed_segments_exist_and_parse_to_their_percent() {
-        let theme = page_between(HTML, "page-theme", "page-start-menu");
+        let theme = page_between(HTML, "page-mouse", "page-fonts");
         // One prefix branch serves every segment, so it is asserted once rather than per value.
         assert!(
             DISPATCH.contains("settings.pointer.speed."),
@@ -938,6 +939,54 @@ mod tests {
         }
     }
 
+    /// Scroll-speed and double-click segments: each offered value has its markup in the mouse card
+    /// and parses to its own key, and the markup offers nothing else.
+    #[test]
+    fn pointer_scroll_and_double_click_segments_exist_and_parse() {
+        let theme = page_between(HTML, "page-mouse", "page-fonts");
+        let rows = [
+            (
+                "settings.pointer.scroll.",
+                "pointer-scroll-",
+                "pointerScrollSpeed",
+                flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES.map(i64::from),
+            ),
+            (
+                "settings.pointer.doubleClick.",
+                "pointer-double-click-",
+                "pointerDoubleClickMs",
+                flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES.map(i64::from),
+            ),
+        ];
+        for (prefix, id_prefix, key, choices) in rows {
+            let mut offered = 0;
+            for value in choices {
+                let id = format!("{id_prefix}{value}");
+                let action = format!("{prefix}{value}");
+                assert!(
+                    theme.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
+                    "segment {id} must sit in the mouse/cursor card"
+                );
+                match crate::parse_action(&action) {
+                    Ok(crate::SettingsAction::IntegerSelect {
+                        key: parsed_key,
+                        value: parsed,
+                    }) => {
+                        assert_eq!(parsed_key, key);
+                        assert_eq!(parsed, value);
+                    }
+                    Ok(_) => panic!("{action} must select {key}"),
+                    Err(error) => panic!("{action} must parse: {error}"),
+                }
+                offered += 1;
+            }
+            assert_eq!(
+                HTML.matches(&format!("data-action=\"{prefix}")).count(),
+                offered
+            );
+        }
+    }
+
     /// The raw-input switch is one toggle row bound to `pointerRawInput`; its projected label is a
     /// text target so the running window can name the profile actually in use.
     #[test]
@@ -959,15 +1008,18 @@ mod tests {
             ),
             "the toggle must flip pointerRawInput"
         );
-        // It is not a raw-device mode: the note must not claim acceleration is off.
+        // Labels only, as on Plasma's pointer page: the row carries no explanatory note.
+        let start = HTML
+            .find("data-setting=\"pointerRawInput\"")
+            .expect("acceleration row");
+        let end = start
+            + HTML[start..]
+                .find("data-setting=\"pointerLeftHanded\"")
+                .expect("next row");
+        let row = &HTML[start..end];
         assert!(
-            HTML.contains("Flat uses libinput's flat profile"),
-            "the row must document what Flat means"
-        );
-        assert!(
-            HTML.contains("does not switch acceleration off")
-                && HTML.contains("does not read the device raw"),
-            "the row must not overclaim a true raw device mode"
+            !row.contains("setting-note"),
+            "the acceleration row must not carry an explanatory caption"
         );
     }
 }

@@ -321,14 +321,59 @@ mod pointer_tests {
     }
 
     #[test]
-    fn defaults_are_zero_speed_and_adaptive() {
+    fn defaults_follow_the_plasma_reference_session() {
         let defaults = ProductSettings::default();
-        assert_eq!(defaults.pointer_speed, 0);
-        assert!(!defaults.pointer_raw_input);
-        // Both are optional keys: the default file keeps its existing byte-for-byte shape.
+        assert_eq!(defaults.pointer_speed, -20);
+        assert!(defaults.pointer_raw_input);
+        assert!(defaults.pointer_tap_to_click);
+        assert!(defaults.pointer_two_finger_scroll);
+        assert!(!defaults.pointer_disable_while_typing);
+        assert_eq!(defaults.pointer_scroll_speed, 100);
+        assert_eq!(defaults.pointer_double_click_ms, 400);
+        // Every default is optional: the default file keeps its existing byte-for-byte shape.
         let text = ConfigStore::serialize(&defaults);
         assert!(!text.contains("pointerSpeed"), "{text}");
         assert!(!text.contains("pointerRawInput"), "{text}");
+        assert!(!text.contains("pointerScrollSpeed"), "{text}");
+    }
+
+    #[test]
+    fn a_file_without_pointer_keys_takes_the_new_defaults() {
+        // The existing user's file has no pointer keys, so it reads the shipped defaults.
+        let parsed = load("revision=1170\ncursorCustom=true\n");
+        assert_eq!(parsed.pointer_speed, -20);
+        assert!(parsed.pointer_raw_input);
+    }
+
+    #[test]
+    fn explicit_values_survive_the_new_defaults() {
+        let parsed = load("revision=2\npointerSpeed=0\npointerRawInput=false\n");
+        assert_eq!(parsed.pointer_speed, 0);
+        assert!(!parsed.pointer_raw_input);
+    }
+
+    #[test]
+    fn the_new_touchpad_and_click_keys_parse_and_reject_bad_values() {
+        let parsed = load(
+            "revision=2\npointerNaturalScroll=true\npointerLeftHanded=true\n\
+             pointerMiddleEmulation=true\npointerTapToClick=false\n\
+             pointerTwoFingerScroll=false\npointerDisableWhileTyping=true\n\
+             pointerScrollSpeed=300\npointerDoubleClickMs=600\n",
+        );
+        assert!(parsed.pointer_natural_scroll);
+        assert!(parsed.pointer_left_handed);
+        assert!(parsed.pointer_middle_emulation);
+        assert!(!parsed.pointer_tap_to_click);
+        assert!(!parsed.pointer_two_finger_scroll);
+        assert!(parsed.pointer_disable_while_typing);
+        assert_eq!(parsed.pointer_scroll_speed, 300);
+        assert_eq!(parsed.pointer_double_click_ms, 600);
+        assert_eq!(load(&ConfigStore::serialize(&parsed)), parsed);
+        assert!(rejected("pointerScrollSpeed=9"), "below 10 percent");
+        assert!(rejected("pointerScrollSpeed=2001"), "above 2000 percent");
+        assert!(rejected("pointerDoubleClickMs=99"), "below 100 ms");
+        assert!(rejected("pointerDoubleClickMs=2001"), "above 2000 ms");
+        assert!(rejected("pointerTapToClick=sometimes"));
     }
 
     #[test]
@@ -347,18 +392,17 @@ mod pointer_tests {
     }
 
     #[test]
-    fn raw_input_defaults_off_and_both_spellings_parse() {
-        assert!(!load("revision=2\n").pointer_raw_input);
+    fn raw_input_both_spellings_parse() {
         assert!(load("revision=2\npointerRawInput=true\n").pointer_raw_input);
         assert!(!load("revision=2\npointerRawInput=false\n").pointer_raw_input);
     }
 
     #[test]
     fn both_keys_round_trip_and_write_only_when_set() {
-        let parsed = load("revision=2\npointerSpeed=-50\npointerRawInput=true\n");
+        let parsed = load("revision=2\npointerSpeed=-50\npointerRawInput=false\n");
         let text = ConfigStore::serialize(&parsed);
         assert!(text.contains("pointerSpeed=-50\n"), "{text}");
-        assert!(text.contains("pointerRawInput=true\n"), "{text}");
+        assert!(text.contains("pointerRawInput=false\n"), "{text}");
         assert_eq!(load(&text), parsed);
     }
 

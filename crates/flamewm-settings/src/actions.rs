@@ -212,11 +212,12 @@ pub(crate) fn accent_color(value: &str) -> Result<UiColor, String> {
 }
 
 /// Every non-Appearance page by its `--page` / node slug: the one name table (Appearance has tabs).
-pub(crate) const PAGE_NAMES: [(&str, SettingsPage); 13] = [
+pub(crate) const PAGE_NAMES: [(&str, SettingsPage); 14] = [
     ("desktop", SettingsPage::Desktop),
     ("taskbar", SettingsPage::Taskbar),
     ("dock", SettingsPage::Dock),
     ("displays", SettingsPage::Displays),
+    ("mouse", SettingsPage::Mouse),
     ("fonts", SettingsPage::Fonts),
     ("accessibility", SettingsPage::Accessibility),
     ("hotkeys", SettingsPage::Hotkeys),
@@ -320,7 +321,7 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 87] = [
+pub(crate) const TOGGLE_KEYS: [&str; 93] = [
     "adaptivePriorityEnabled",
     "gameModeQuotasEnabled",
     "taskbar.enabled",
@@ -386,6 +387,12 @@ pub(crate) const TOGGLE_KEYS: [&str; 87] = [
     "start.showSearchBox",
     "focusFollowsMouse",
     "pointerRawInput",
+    "pointerNaturalScroll",
+    "pointerLeftHanded",
+    "pointerMiddleEmulation",
+    "pointerTapToClick",
+    "pointerTwoFingerScroll",
+    "pointerDisableWhileTyping",
     "outlines",
     "shareWallpaper",
     "titlebars",
@@ -754,6 +761,22 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
                 value,
             })
             .ok_or_else(|| format!("unknown pointer speed '{speed}'"));
+    }
+    if let Some(percent) = action.strip_prefix("settings.pointer.scroll.") {
+        return integer_choice_action(
+            "pointerScrollSpeed",
+            &flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES.map(i64::from),
+            percent,
+            "pointer scroll speed",
+        );
+    }
+    if let Some(ms) = action.strip_prefix("settings.pointer.doubleClick.") {
+        return integer_choice_action(
+            "pointerDoubleClickMs",
+            &flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES.map(i64::from),
+            ms,
+            "double-click time",
+        );
     }
     if let Some(minutes) = action.strip_prefix("settings.lock.timeout.") {
         return integer_choice_action(
