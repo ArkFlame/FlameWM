@@ -480,6 +480,7 @@ fn mirror_occupancy_counts_windows_per_workspace() {
     }
 
     let mirror = Mirror {
+        panel_coordinate_scale_percent: 100,
         windows: vec![window_on(1, 1), window_on(1, 2), window_on(-1, 3)],
         workspace_count: 3,
         ..Mirror::default()
@@ -537,6 +538,7 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
     };
     let desktop = WaylandDesktop {
         mirror: Rc::new(RefCell::new(Mirror {
+            panel_coordinate_scale_percent: 100,
             windows: vec![window],
             outputs: vec![
                 output_snapshot(&primary, "eDP-1", true, Rect::new(0, 0, 1600, 900)),

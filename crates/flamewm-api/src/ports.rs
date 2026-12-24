@@ -190,6 +190,11 @@ pub trait WorkspacePort {
 
 pub trait DisplayPort {
     fn display_snapshot(&self) -> FlameResult<DisplaySnapshot>;
+    /// Number of native X pixels per desktop-layout coordinate, in percent.
+    /// Plain X11 already uses X pixels for layout coordinates.
+    fn panel_coordinate_scale_percent(&self) -> u16 {
+        100
+    }
     fn apply_mode(&mut self, output: &OutputId, mode: ModeId) -> FlameResult<TransactionId>;
     fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()>;
     fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()>;

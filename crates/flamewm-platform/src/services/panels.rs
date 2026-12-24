@@ -13,9 +13,8 @@ use crate::panel::{OutputPanel, PanelManager, StartController, TaskbarFrame};
 use crate::scale::{effective_scale, scale_value};
 use crate::task::{TaskEntryKind, TaskStrip};
 
-/// Output geometry arrives in logical px (the compositor's layout space). The panel manager lays
-/// bars out in physical px, because the bar thickness is `logical * scale` physical. Scale the
-/// output rect up once here so both sides of the panel rect use the same unit.
+/// Convert desktop-layout coordinates to native X pixels. UI scale controls bar
+/// thickness separately; it must not rescale the desktop layout a second time.
 fn physical_rect(rect: Rect, scale_percent: u16) -> Rect {
     let scale = |value: i32| scale_value(value, effective_scale(scale_percent));
     Rect::new(
@@ -53,8 +52,14 @@ impl PanelService {
             .map(|panel| {
                 (
                     panel.output.clone(),
-                    flamewm_api::panels::logical_rect(panel.output_rect, panel.scale_percent),
-                    flamewm_api::panels::logical_rect(panel.work_area(), panel.scale_percent),
+                    flamewm_api::panels::logical_rect(
+                        panel.output_rect,
+                        panel.coordinate_scale_percent,
+                    ),
+                    flamewm_api::panels::logical_rect(
+                        panel.work_area(),
+                        panel.coordinate_scale_percent,
+                    ),
                     self.manager.primary_output() == Some(&panel.output),
                 )
             })
@@ -72,6 +77,15 @@ impl PanelService {
     }
 
     pub fn sync_outputs(&mut self, displays: &DisplaySnapshot) -> bool {
+        self.sync_outputs_with_coordinate_scale(displays, 100)
+    }
+
+    /// Reconcile layout coordinates using the backend's native pixel scale.
+    pub fn sync_outputs_with_coordinate_scale(
+        &mut self,
+        displays: &DisplaySnapshot,
+        coordinate_scale: u16,
+    ) -> bool {
         // Detect a change from the mutation counters instead of cloning the whole panel map
         // (ids, rects and taskbar frames) just to compare it afterwards.
         let generation_before = self.manager.generation();
@@ -107,10 +121,11 @@ impl PanelService {
                 );
             let mut panel = OutputPanel::new(
                 output.id.clone(),
-                physical_rect(output.geometry, output.shell_scale_percent),
+                physical_rect(output.geometry, coordinate_scale),
                 edge,
                 output.shell_scale_percent,
             );
+            panel.coordinate_scale_percent = effective_scale(coordinate_scale);
             panel.set_logical_size(logical_size);
             panel.frame = frame;
             panel.taskbar_enabled = taskbar_enabled;
@@ -546,8 +561,8 @@ mod tests {
                 pending: None,
             };
             let mut service = PanelService::default();
-            service.sync_outputs(&displays);
-            service.sync_outputs(&displays);
+            service.sync_outputs_with_coordinate_scale(&displays, scale);
+            service.sync_outputs_with_coordinate_scale(&displays, scale);
             let output = OutputId::new("eDP-1");
             let panel = service.manager().panel(&output).expect("panel exists");
             assert_eq!(panel.thickness(), thickness, "scale {scale}");
@@ -557,6 +572,74 @@ mod tests {
                 "scale {scale}"
             );
         }
+    }
+
+    #[test]
+    fn native_x11_pixels_and_ui_scale_do_not_scale_monitor_origins_or_widths() {
+        let output = |name: &str, rect: Rect, scale| OutputSnapshot {
+            id: OutputId::new(name),
+            connector: name.to_owned(),
+            edid_identity: String::new(),
+            connected: true,
+            primary: name == "HDMI-0",
+            geometry: rect,
+            current_mode: ModeId(1),
+            modes: Vec::new(),
+            shell_scale_percent: scale,
+            rotation: flamewm_api::display::Rotation::Normal,
+        };
+        let displays = DisplaySnapshot {
+            generation: 1,
+            outputs: vec![
+                output("VGA-0", Rect::new(0, 0, 1360, 768), 125),
+                output("HDMI-0", Rect::new(1360, 0, 1600, 900), 125),
+            ],
+            pending: None,
+        };
+        let mut service = PanelService::default();
+        assert!(service.sync_outputs_with_coordinate_scale(&displays, 100));
+        assert!(!service.sync_outputs_with_coordinate_scale(&displays, 100));
+        let panel = service.manager().panel(&OutputId::new("HDMI-0")).unwrap();
+        assert_eq!(panel.panel_rect(), Rect::new(1360, 845, 1600, 55));
+        assert_eq!(panel.work_area(), Rect::new(1360, 0, 1600, 845));
+        let areas = service.work_area_view();
+        assert!(
+            areas
+                .iter()
+                .any(|(id, output, work, _)| id.as_str() == "HDMI-0"
+                    && *output == Rect::new(1360, 0, 1600, 900)
+                    && *work == Rect::new(1360, 0, 1600, 845))
+        );
+    }
+
+    #[test]
+    fn native_coordinate_scale_is_independent_of_each_output_ui_scale() {
+        let displays = DisplaySnapshot {
+            generation: 1,
+            outputs: vec![OutputSnapshot {
+                id: OutputId::new("secondary"),
+                connector: "secondary".to_owned(),
+                edid_identity: String::new(),
+                connected: true,
+                primary: true,
+                geometry: Rect::new(1536, 0, 1280, 720),
+                current_mode: ModeId(1),
+                modes: Vec::new(),
+                shell_scale_percent: 150,
+                rotation: flamewm_api::display::Rotation::Normal,
+            }],
+            pending: None,
+        };
+        let mut service = PanelService::default();
+        service.sync_outputs_with_coordinate_scale(&displays, 125);
+        let panel = service
+            .manager()
+            .panel(&OutputId::new("secondary"))
+            .unwrap();
+        assert_eq!(panel.panel_rect(), Rect::new(1920, 834, 1600, 66));
+        let (_, output, work, _) = service.work_area_view().pop().unwrap();
+        assert_eq!(output, Rect::new(1536, 0, 1280, 720));
+        assert_eq!(work, Rect::new(1536, 0, 1280, 667));
     }
 
     #[test]

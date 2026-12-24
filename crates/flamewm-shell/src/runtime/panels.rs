@@ -548,9 +548,10 @@ impl ShellSurfaces {
         for record in &self.panels {
             let panel = record.placement.panel.geometry;
             let edge = record.placement.panel.edge;
-            // The panel rect is device px, so compare it with the output rect in device px too.
+            // Compare native panel pixels with the output in native pixels.
             let ui_scale = panel_ui_scale(record.placement.output.shell_scale_percent);
-            let scale = |value: i32| (value as f32 * ui_scale).round() as i32;
+            let native_scale = flamewm_ui_x11::device_scale() as f32;
+            let scale = |value: i32| (value as f32 * native_scale).round() as i32;
             let logical = record.placement.output.geometry;
             let output = flamewm_api::Rect::new(
                 scale(logical.x),
@@ -608,12 +609,12 @@ impl ShellSurfaces {
             key,
             self.panels
                 .iter()
-                .map(|record| (record.panel, record.placement.panel.geometry)),
+                .map(|record| (record.panel, record.placement.panel.window)),
             |panel| {
                 runtime.surface_device_rect(panel).ok().map(|rect| {
                     flamewm_api::Rect::new(
-                        rect.x as i32,
-                        rect.y as i32,
+                        flamewm_ui_x11::to_x(rect.x as i32),
+                        flamewm_ui_x11::to_x(rect.y as i32),
                         rect.width as i32,
                         rect.height as i32,
                     )
@@ -628,12 +629,10 @@ impl ShellSurfaces {
     pub fn move_panel_to_synced(&self, runtime: &mut SurfaceRuntime) -> Result<bool, String> {
         let mut moved = false;
         for record in &self.panels {
-            // The snapshot window is device px; `move_resize` takes logical px and XWayland
-            // applies the device factor once, so the target is the logical rect.
-            let target = flamewm_api::panels::logical_rect(
-                record.placement.panel.window,
-                record.placement.output.shell_scale_percent,
-            );
+            // The native controller's scale may differ from the per-output UI
+            // scale, especially in a plain X11 multi-monitor session.
+            let native = record.placement.panel.window;
+            let target = panel_native_logical_rect(native);
             let current = runtime
                 .surface_device_rect(record.panel)
                 .map_or(target, |rect| {
@@ -644,7 +643,11 @@ impl ShellSurfaces {
                         rect.height as i32,
                     )
                 });
-            if current == target {
+            if current.x == target.x
+                && current.y == target.y
+                && current.width == flamewm_ui_x11::to_x(target.width)
+                && current.height == flamewm_ui_x11::to_x(target.height)
+            {
                 continue;
             }
             let width = checked_size(target.width)?;
@@ -695,24 +698,31 @@ fn root_pointer_for_panel(
     y: f32,
 ) -> flamewm_api::Point {
     // The native window can include the floating margin outside the painted bar.
-    let window = panel.placement.panel.window;
+    let window = panel_native_logical_rect(panel.placement.panel.window);
     let origin = runtime
         .surface_device_rect(panel.panel)
         .map_or(flamewm_api::Point::new(window.x, window.y), |rect| {
             flamewm_api::Point::new(rect.x as i32, rect.y as i32)
         });
-    root_pointer_from_panel(origin, x, y, panel.placement.output.shell_scale_percent)
+    root_pointer_from_panel(
+        origin,
+        x,
+        y,
+        panel.placement.output.shell_scale_percent,
+        flamewm_ui_x11::device_scale() as f32,
+    )
 }
 
-/// Pointer actions use logical UI coordinates, while output and native window
-/// origins use root-space device pixels. Undo the UI scale before adding them.
+/// Convert UI-local pointer coordinates to desktop-layout coordinates. The
+/// surface origin is already in desktop-layout coordinates.
 pub(super) fn root_pointer_from_panel(
     origin: flamewm_api::Point,
     x: f32,
     y: f32,
     scale_percent: u16,
+    native_scale: f32,
 ) -> flamewm_api::Point {
-    let scale = panel_ui_scale(scale_percent);
+    let scale = panel_ui_scale(scale_percent) / native_scale.max(1.0);
     flamewm_api::Point::new(
         origin.x.saturating_add((x * scale).round() as i32),
         origin.y.saturating_add((y * scale).round() as i32),

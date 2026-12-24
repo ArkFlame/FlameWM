@@ -1397,6 +1397,7 @@ fn task_context_menu_uses_clicked_output_and_device_coordinates() {
             device_x as f32 / scale,
             device_y as f32 / scale,
             (scale * 100.0) as u16,
+            1.0,
         );
         assert_eq!(
             pointer,
@@ -1410,12 +1411,21 @@ fn task_context_menu_uses_clicked_output_and_device_coordinates() {
 }
 
 #[test]
+fn panel_pointer_converts_ui_scale_to_desktop_coordinates() {
+    let origin = flamewm_api::Point::new(1536, 0);
+    let pointer = panels::root_pointer_from_panel(origin, 80.0, 40.0, 150, 1.25);
+    assert_eq!(pointer, flamewm_api::Point::new(1632, 48));
+}
+
+#[test]
 fn secondary_monitor_swap_with_unchanged_generation_is_detected() {
     let previous = two_output_snapshot();
     let contexts = panel_contexts_for_snapshot(&previous, PanelEdge::Bottom);
-    assert!(contexts
-        .iter()
-        .all(|ctx| panel_context_is_current(ctx, &previous)));
+    assert!(
+        contexts
+            .iter()
+            .all(|ctx| panel_context_is_current(ctx, &previous))
+    );
     let mut moved = previous.clone();
     // KDE or xrandr may deliver CRTC geometry before changing the
     // generation/revision: secondary placement must not stay cached.

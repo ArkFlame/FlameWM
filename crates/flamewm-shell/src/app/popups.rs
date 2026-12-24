@@ -183,9 +183,9 @@ impl ShellLoop {
         &self,
         output: &flamewm_api::OutputId,
     ) -> Option<flamewm_api::Rect> {
-        self.surfaces
-            .placement_for_output(output)
-            .map(|placement| placement.panel.geometry)
+        self.surfaces.placement_for_output(output).map(|placement| {
+            flamewm_shell::runtime::panel_native_logical_rect(placement.panel.geometry)
+        })
     }
 
     /// F10: edge/geometry gate shared by every popup open path.
