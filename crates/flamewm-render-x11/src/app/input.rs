@@ -14,13 +14,18 @@ pub(crate) fn pointer_button_from_raw(button: u32) -> PointerButton {
     PointerButton::from_raw_x(button)
 }
 
-/// Wheel Button4/5 -> vertical scroll delta (Up = -1 line, Down = +1).
+/// Pixels in one scroll line. A wheel notch scrolls `WHEEL_LINES_PER_NOTCH` lines.
+const LINE: f32 = 24.0;
+/// Lines per wheel notch: Qt's default `QStyleHints::wheelScrollLines` (3), the KDE toolkit baseline.
+const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
+
+/// Wheel Button4/5 -> vertical scroll delta, one notch = `WHEEL_LINES_PER_NOTCH` lines (Up = negative).
 /// Returns None for non-wheel buttons.
 pub(crate) fn wheel_scroll_delta(button: PointerButton) -> Option<(f32, f32)> {
-    const LINE: f32 = 24.0;
+    let step = LINE * WHEEL_LINES_PER_NOTCH;
     match button {
-        PointerButton::WheelUp => Some((0.0, -LINE)),
-        PointerButton::WheelDown => Some((0.0, LINE)),
+        PointerButton::WheelUp => Some((0.0, -step)),
+        PointerButton::WheelDown => Some((0.0, step)),
         _ => None,
     }
 }
@@ -423,13 +428,14 @@ mod tests {
 
     #[test]
     fn wheel_maps_to_scroll_delta_only() {
+        // One notch is three lines (Qt's default wheelScrollLines), 72 px at 24 px per line.
         assert_eq!(
             wheel_scroll_delta(pointer_button_from_raw(4)),
-            Some((0.0, -24.0))
+            Some((0.0, -72.0))
         );
         assert_eq!(
             wheel_scroll_delta(pointer_button_from_raw(5)),
-            Some((0.0, 24.0))
+            Some((0.0, 72.0))
         );
         assert_eq!(wheel_scroll_delta(pointer_button_from_raw(1)), None);
     }
@@ -610,7 +616,7 @@ mod tests {
         // Fresh documents start with a Full latch; clear it so only the wheel tick's damage is seen.
         doc.take_damage();
         assert_eq!(wheel(&mut doc, down), Some(0));
-        assert_eq!(doc.scroll_offset(0).offset_y, 24.0);
+        assert_eq!(doc.scroll_offset(0).offset_y, 72.0);
         // A wheel tick damages the scroll viewport only, never the whole document.
         assert_eq!(
             doc.peek_damage(),

@@ -2614,6 +2614,79 @@ mod scroll_coalescing_tests {
         assert!(frame.stop.1);
         assert!(pending.take().is_none());
     }
+
+    /// One loop turn of wheel reports through the live path: each report is scaled the way
+    /// `on_axis` scales it, pushed into the turn's frame, and the frame's total vertical v120 is
+    /// returned. `pending` carries the sub-step residual across turns, as it does live.
+    fn wheel_turn(pending: &mut PendingScroll, scale: f64, reports: &[i32]) -> i32 {
+        for (time, &steps) in reports.iter().enumerate() {
+            let whole = pending.scaled_steps(1, f64::from(steps), scale);
+            pending.push(
+                AxisFrame::new(time as u32)
+                    .source(AxisSource::Wheel)
+                    .v120(Axis::Vertical, whole),
+            );
+        }
+        pending.take().and_then(|frame| frame.v120).map_or(0, |(_, y)| y)
+    }
+
+    #[test]
+    fn ten_notches_in_are_ten_notches_out_at_full_speed() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 1.0, &[120; 10]), 1200);
+    }
+
+    #[test]
+    fn ten_notches_at_half_speed_are_five_notches_out() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 0.5, &[120; 10]), 600);
+    }
+
+    #[test]
+    fn a_notch_sent_one_report_per_turn_is_never_lost_at_quarter_speed() {
+        // 40 turns of one notch each at 25 %: every 30-step report lands, 10 notches out.
+        let mut pending = PendingScroll::default();
+        let total: i32 = (0..40)
+            .map(|_| wheel_turn(&mut pending, 0.25, &[120]))
+            .sum();
+        assert_eq!(total, 1200);
+    }
+
+    #[test]
+    fn hi_res_wheel_quarter_notch_reports_sum_to_whole_notches() {
+        // A high-resolution wheel sends 30 per report, four reports per notch: 8 reports are 2 notches.
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 1.0, &[30; 8]), 240);
+        // At 50 % each report is 15 steps; 8 reports are still exactly 1 notch (120).
+        let mut half = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut half, 0.5, &[30; 8]), 120);
+    }
+
+    #[test]
+    fn eighth_notch_reports_at_half_speed_keep_every_step() {
+        // 15 per report at 50 % is 7.5 steps: 16 reports carry exactly 120, the residual alternates.
+        let mut pending = PendingScroll::default();
+        let total: i32 = (0..16)
+            .map(|_| wheel_turn(&mut pending, 0.5, &[15]))
+            .sum();
+        assert_eq!(total, 120);
+    }
+
+    #[test]
+    fn reverse_notches_mirror_forward_notches() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 0.5, &[-120; 10]), -600);
+        assert_eq!(wheel_turn(&mut pending, 1.0, &[120, -120]), 0);
+    }
+
+    #[test]
+    fn only_finger_and_continuous_zero_amounts_end_a_scroll() {
+        assert!(scroll_ends(AxisSource::Finger, Some(0.0)));
+        assert!(scroll_ends(AxisSource::Continuous, Some(0.0)));
+        assert!(!scroll_ends(AxisSource::Wheel, Some(0.0)));
+        assert!(!scroll_ends(AxisSource::Finger, Some(3.0)));
+        assert!(!scroll_ends(AxisSource::Finger, None));
+    }
 }
 
 #[cfg(test)]
