@@ -82,6 +82,13 @@ pub(super) fn must_flush_before(event_is_motion: bool) -> bool {
     !event_is_motion
 }
 
+/// Whether a relative report must schedule the end-of-dispatch flush. Only the first report of a batch
+/// does: the idle callback it queues runs after the libinput dispatch that delivered the batch, so one
+/// idle serves every report of that dispatch (KWin applies pointer motion per dispatch, not per paint).
+pub(super) fn schedules_dispatch_flush(batch_was_pending: bool) -> bool {
+    !batch_was_pending
+}
+
 /// Applies the accumulated pointer motion to the scene, once. A no-op when nothing is pending or the
 /// backend is mid-borrow (the batch then waits for the next flush point, never drops).
 pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
@@ -177,7 +184,7 @@ pub(super) fn handle_input(
                 // first report of a batch needs to wake the loop (the ping is a syscall). A paint
                 // that consumed the redraw without applying the batch (a deferred output) leaves
                 // the batch pending with no wake, so that case pings again.
-                let idle = !d.motion.is_pending();
+                let idle = schedules_dispatch_flush(d.motion.is_pending());
                 d.motion.push(
                     event.delta_x(),
                     event.delta_y(),
@@ -186,6 +193,15 @@ pub(super) fn handle_input(
                     event.time_msec(),
                 );
                 drop(d);
+                if idle {
+                    // Apply the batch when this libinput dispatch finishes, not at the next paint: a deferred
+                    // output no longer holds the pointer back by a vblank. A flush that finds the drm borrowed
+                    // leaves the batch pending, and the paint still applies it.
+                    let flush_drm = Rc::clone(drm);
+                    state.loop_handle.insert_idle(move |state| {
+                        flush_pending_motion(state, &flush_drm);
+                    });
+                }
                 if idle || !state.redraw_pending() {
                     state.request_cursor_paint();
                 }
@@ -431,6 +447,55 @@ fn vt_for_key(state: &State, event: &impl KeyboardKeyEvent<LibinputInputBackend>
 #[cfg(test)]
 mod motion_batch_tests {
     use super::*;
+
+    /// One libinput dispatch of motion, button, motion, motion: the end-of-dispatch flush is scheduled
+    /// once for the first report only, and the button flushes the motion that preceded it before it
+    /// is delivered. A model of `handle_input`'s order using the same predicates.
+    #[test]
+    fn dispatch_schedules_one_flush_and_button_flushes_motion_first() {
+        #[derive(Clone, Copy)]
+        enum Ev {
+            Motion(f64),
+            Button,
+        }
+        let mut batch = MotionBatch::default();
+        let mut scheduled = 0;
+        let mut delivered: Vec<&str> = Vec::new();
+        let mut total = 0.0;
+        for ev in [
+            Ev::Motion(1.0),
+            Ev::Motion(2.0),
+            Ev::Button,
+            Ev::Motion(4.0),
+            Ev::Motion(8.0),
+        ] {
+            match ev {
+                Ev::Motion(dx) => {
+                    if schedules_dispatch_flush(batch.is_pending()) {
+                        scheduled += 1;
+                    }
+                    batch.push(dx, 0.0, dx, 0.0, 1);
+                }
+                Ev::Button => {
+                    if must_flush_before(false) {
+                        if let Some(motion) = batch.take() {
+                            total += motion.dx;
+                            delivered.push("motion");
+                        }
+                    }
+                    delivered.push("button");
+                }
+            }
+        }
+        // The dispatch's idle flush takes the trailing batch.
+        if let Some(motion) = batch.take() {
+            total += motion.dx;
+            delivered.push("motion");
+        }
+        assert_eq!(scheduled, 2, "one schedule per batch: the first report and the one after the button");
+        assert_eq!(delivered, ["motion", "button", "motion"]);
+        assert_eq!(total, 15.0, "no delta is dropped, only merged");
+    }
 
     /// Deltas are merged exactly: nothing is lost, only combined into one flush.
     #[test]
