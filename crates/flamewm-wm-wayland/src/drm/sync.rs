@@ -9,12 +9,12 @@
 
 use super::fence_tracker::{FencePoll, classify_readiness};
 use super::*;
+use crate::commit_gate;
 use calloop::generic::Generic;
 use calloop::{Interest, Mode as CalloopMode, PostAction, RegistrationToken};
 use smithay::backend::renderer::sync::Fence;
-use smithay::reexports::wayland_server::Resource as _;
-use crate::commit_gate;
 use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::Resource as _;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{add_pre_commit_hook, with_states};
 use smithay::wayland::drm_syncobj::{DrmSyncPointSource, DrmSyncobjCachedState};

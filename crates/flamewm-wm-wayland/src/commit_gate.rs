@@ -149,8 +149,8 @@ mod tests {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use wayland_client::protocol::{
-        wl_buffer as client_buffer, wl_callback, wl_compositor as client_compositor,
-        wl_registry, wl_shm as client_shm, wl_shm_pool, wl_surface as client_surface,
+        wl_buffer as client_buffer, wl_callback, wl_compositor as client_compositor, wl_registry,
+        wl_shm as client_shm, wl_shm_pool, wl_surface as client_surface,
     };
     use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 
@@ -406,14 +406,11 @@ mod tests {
             let (shm_name, shm_version) = find("wl_shm");
             let compositor: client_compositor::WlCompositor =
                 registry.bind(compositor_name, compositor_version.min(6), &qh, ());
-            let shm: client_shm::WlShm =
-                registry.bind(shm_name, shm_version.min(1), &qh, ());
+            let shm: client_shm::WlShm = registry.bind(shm_name, shm_version.min(1), &qh, ());
 
             // The pool fd is passed over the socket, so the path can go as soon as it is open.
-            let path = std::env::temp_dir().join(format!(
-                "flamewm-commit-gate-{name}-{}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("flamewm-commit-gate-{name}-{}", std::process::id()));
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -484,8 +481,10 @@ mod tests {
         fn release(&mut self, barrier: &Barrier) {
             barrier.signal();
             let dh = self.display.handle();
-            let client_state =
-                <TestState as CompositorHandler>::client_compositor_state(&self.state, &self.server_client);
+            let client_state = <TestState as CompositorHandler>::client_compositor_state(
+                &self.state,
+                &self.server_client,
+            );
             client_state.blocker_cleared(&mut self.state, &dh);
             self.pump();
         }
@@ -548,6 +547,9 @@ mod tests {
         assert_eq!(h.state.applied[0].callbacks, 1);
         assert_eq!(h.state.applied[1].callbacks, 1);
         assert_eq!(h.client.callbacks_done, vec![20, 21]);
-        assert!(h.client.buffers_released.is_empty(), "the gated buffer is still applied");
+        assert!(
+            h.client.buffers_released.is_empty(),
+            "the gated buffer is still applied"
+        );
     }
 }

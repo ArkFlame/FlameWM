@@ -2808,7 +2808,10 @@ impl Drm {
     /// dump and sends frame callbacks. Idle outputs paint nothing.
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
         // Slow-frame pass: closes on every return path. Budget is the first output's frame period.
-        let budget = self.surfaces.first().map(|out| refresh_interval(&out.output));
+        let budget = self
+            .surfaces
+            .first()
+            .map(|out| refresh_interval(&out.output));
         let _slow = slow_frame::begin(budget);
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
         outputs::commit_power(self, state);
