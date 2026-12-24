@@ -63,3 +63,26 @@ Goal-driven issue work follows `docs/goals/GOAL-TEMPLATE.md` (reusable on other 
 - When the owner says merge: merge, push and close in one turn. Do not start local builds, test suites or extra passes first; CI checks `main`. Report what was not run.
 - Never hold the session on a long foreground or repeated full-suite run. Test at most once per batch, and only when not told to skip it.
 - Time-box root-cause hunts. If the cause is unproven, land the best fix, say so on the issue and close it.
+
+## Fix log: issue batch #489-#499
+
+Lint- and build-clean on X11 (`flamewm-wm-wayland` excluded). None of these has a visual check yet.
+
+- #489: capture the current scene behind a popup before mapping it; recapture only on open and reversal.
+- #490: a maximized window dropped on the top target stays maximized, keeping restore geometry and fullscreen.
+- #491: round popup device size outward so the right outline is not cut.
+- #492: the Wi-Fi list fills the popup (root cause unconfirmed until seen).
+- #493: the open AI Usage popup resizes on live refresh, capped to its output; Close button removed.
+- #494: Bluetooth popup matches the Wi-Fi list, with BlueZ device icons.
+- #495: interface font defaults to Liberation Sans; `fonts-liberation` added to Recommends.
+- #496: weather popup fits, forecast icons tinted, attribution is a button in Settings.
+- #497: global AI Usage master switch; stale results and startup I/O gated when off.
+- #498: installed-fonts rescan uses a refresh icon.
+- #499: ARK AI window sizes to the work area with a centred, responsive conversation column.
+
+Lessons:
+
+- The layout engine has no `text-align` or `flex-shrink`; the build scripts panic on them.
+- Staged Settings icons live under `assets/breeze/`, not `assets/web/breeze/`.
+- A new executable in `scripts/` must be listed in `packaging/source-manifest.txt`, or `scripts/build-deb` stops.
+- Run `cargo clippy` by itself (seconds when warm); chaining the test suite after it is what takes minutes.
