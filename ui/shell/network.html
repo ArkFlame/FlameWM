@@ -6,43 +6,25 @@
   <link rel="stylesheet" href="../base/tokens.css">
   <link rel="stylesheet" href="flamewm.css">
   <style>
-    #wifi-popup.network-popup { width:461px; height:470px; box-sizing:border-box; padding:14px; gap:var(--sp-3); background:transparent; border:1px solid #ffffff1f; border-radius:24px; overflow:hidden; }
-    #network-wifi-content { width:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-3); overflow:hidden; }
-    .network-header { width:100%; height:32px; display:flex; align-items:center; justify-content:space-between; }
-    .network-title { font-size:17px; font-weight:700; color:#f1f2f3; }
     .network-icon-button { width:24px; height:24px; display:flex; align-items:center; justify-content:center; padding:0px; background:transparent; border:0px solid #00000000; border-radius:var(--r-pill); color:#f1f2f3; }
     .network-controls { width:100%; height:30px; display:flex; align-items:center; gap:var(--sp-3); }
-    .network-toggle { height:30px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0px 6px; background:transparent; border:0px solid #00000000; color:#f1f2f3; }
     .network-search { width:153px; flex-grow:1; height:30px; display:flex; align-items:center; gap:6px; }
     .network-search-box { position:relative; flex-grow:1; height:30px; box-sizing:border-box; background:#1b1d20; border:1px solid #353638; border-radius:var(--r-sm); overflow:hidden; }
     .network-search-box input { position:absolute; left:0px; top:0px; width:100%; height:100%; box-sizing:border-box; background:transparent; color:transparent; border:0px solid #00000000; padding:0px var(--sp-3); }
     .network-filter-value { position:absolute; left:8px; top:0px; right:8px; height:100%; display:flex; align-items:center; color:#f1f2f3; }
     .network-filter-placeholder { position:absolute; left:8px; top:0px; right:8px; height:100%; display:flex; align-items:center; color:#aeb4bb; }
-    .network-group-title { width:100%; height:22px; color:#aeb4bb; font-size:var(--fs-md); font-weight:600; }
-    .network-connected-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:#ffffff14; border-radius:16px; }
-    .network-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:transparent; border:1px solid transparent; color:#f1f2f3; border-radius:16px; cursor:default; }
-    .network-row:hover { background:#ffffff14; }
-    .network-tile { width:30px; height:30px; padding:6px; box-sizing:border-box; border-radius:var(--r-pill); background:#ffffff24; }
-    .network-text { flex-grow:1; min-width:0; overflow:hidden; display:flex; flex-direction:column; justify-content:center; }
-    .network-name { font-size:14px; font-weight:500; color:#f1f2f3; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .network-status { font-size:var(--fs-xs); color:#aeb4bb; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .network-action { height:24px; padding:0px 10px; border:0px solid #00000000; border-radius:var(--r-pill); color:#f1f2f3; background:#ffffff24; }
     .network-connect { font-size:var(--fs-xs); color:var(--accent); }
     .network-chevron { width:12px; height:12px; }
     .network-details-toggle { display:flex; align-items:center; padding:var(--sp-2); border-radius:var(--r-pill); }
     .network-action-error { width:100%; height:16px; overflow:hidden; font-size:var(--fs-xs); color:#e8a0a0; }
     .network-forget-note { width:100%; height:16px; overflow:hidden; font-size:var(--fs-xs); color:#aeb4bb; }
-    /* The shell pages rows on wheel events. Avoid a second renderer scroll offset. */
-    #network-slots { width:100%; max-height:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-1); overflow:hidden; }
-    .network-wifi-track { position:relative; width:44px; height:24px; border-radius:var(--r-pill); background:#42474b; }
-    .network-wifi-knob { position:absolute; left:3px; top:3px; width:18px; height:18px; border-radius:var(--r-pill); background:#ffffff; }
   </style>
 </head>
 <body class="popup-body">
   <section id="wifi-popup" class="tray-popup wifi-popup network-popup" data-action="popup.surface">
     <div class="network-header"><div class="network-title">Wi-Fi</div><button id="network-scan" class="network-icon-button" data-action="network.scan" aria-label="Refresh network list"><img class="symbolic-icon" src="assets/breeze/view-refresh.svg"></button></div>
-    <div id="network-wifi-content">
-    <div class="network-controls"><button id="network-airplane-toggle" class="network-toggle" data-action="network.airplane.toggle" aria-label="Airplane mode, local radio policy"><img class="symbolic-icon" src="assets/breeze/airplane-mode.svg"><div id="network-airplane-track" class="network-wifi-track"><div id="network-airplane-knob" class="network-wifi-knob"></div></div></button><button id="network-wifi-toggle" class="network-toggle" data-action="network.wifi.toggle" aria-label="Wi-Fi power"><img class="symbolic-icon" src="assets/breeze/network-wireless.svg"><div id="network-wifi-track" class="network-wifi-track"><div id="network-wifi-knob" class="network-wifi-knob"></div></div></button><div class="network-search"><div class="network-search-box"><div id="network-filter-placeholder" class="network-filter-placeholder">Search</div><div id="network-filter-value" class="network-filter-value">&#8203;</div><input id="network-filter" type="text" aria-label="Search networks" data-action="network.filter.focus"></div></div></div>
+    <div id="network-wifi-content" class="network-content">
+    <div class="network-controls"><button id="network-airplane-toggle" class="network-toggle" data-action="network.airplane.toggle" aria-label="Airplane mode, local radio policy"><img class="symbolic-icon" src="assets/breeze/airplane-mode.svg"><div id="network-airplane-track" class="network-radio-track"><div id="network-airplane-knob" class="network-radio-knob"></div></div></button><button id="network-wifi-toggle" class="network-toggle" data-action="network.wifi.toggle" aria-label="Wi-Fi power"><img class="symbolic-icon" src="assets/breeze/network-wireless.svg"><div id="network-wifi-track" class="network-radio-track"><div id="network-wifi-knob" class="network-radio-knob"></div></div></button><div class="network-search"><div class="network-search-box"><div id="network-filter-placeholder" class="network-filter-placeholder">Search</div><div id="network-filter-value" class="network-filter-value">&#8203;</div><input id="network-filter" type="text" aria-label="Search networks" data-action="network.filter.focus"></div></div></div>
     <div class="popup-subtitle"><span id="wifi-connected-name">&#8203;</span></div>
     <div id="network-connected-row" class="network-connected-row"><img id="network-connected-tile" class="symbolic-icon network-tile" src="assets/breeze/network-wireless.svg"><div class="network-text"><div id="network-connected" class="network-name">&#8203;</div><div id="network-connected-status" class="network-status">&#8203;</div></div><button id="network-connected-forget" class="network-action" data-action="network.connected.forget">Forget</button><button id="network-disconnect" class="network-action" data-action="network.disconnect">Disconnect</button></div>
      <div id="network-slots" class="network-slots" data-scroll="network-slots">

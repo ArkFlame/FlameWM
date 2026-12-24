@@ -1416,6 +1416,8 @@ fn bluetooth_device_actions_round_trip_and_reject_malformed_input() {
     const MAC: &str = "AA:BB:CC:DD:EE:FF";
     for op in [
         BluetoothDeviceOp::Pair,
+        BluetoothDeviceOp::Connect,
+        BluetoothDeviceOp::Disconnect,
         BluetoothDeviceOp::SetTrusted(true),
         BluetoothDeviceOp::SetTrusted(false),
         BluetoothDeviceOp::Remove,
@@ -1560,6 +1562,7 @@ fn bluetooth_snapshot_round_trips_and_absent_keys_decode_to_default() {
             adapter: "hci0".to_owned(),
             address: "AA:BB:CC:DD:EE:01".to_owned(),
             name: "Head\tset".to_owned(),
+            icon: "audio-headset".to_owned(),
             paired: true,
             trusted: false,
             connected: true,
@@ -1571,6 +1574,7 @@ fn bluetooth_snapshot_round_trips_and_absent_keys_decode_to_default() {
     };
     let decoded = system_snapshot(&system_dict(&source)).expect("decode");
     assert_eq!(decoded.bluetooth.devices[0].name, "Head set");
+    assert_eq!(decoded.bluetooth.devices[0].icon, "audio-headset");
     assert_eq!(
         decoded.bluetooth.devices[0].address,
         bluetooth.devices[0].address
@@ -1579,7 +1583,10 @@ fn bluetooth_snapshot_round_trips_and_absent_keys_decode_to_default() {
     assert!(decoded.bluetooth.available);
     assert!(decoded.bluetooth.powered);
 
-    let mut legacy = system_dict(&system_fixture());
+    let mut legacy = system_dict(&source);
+    legacy.remove("bluetoothDeviceIcons");
+    let decoded = system_snapshot(&legacy).expect("decode legacy devices");
+    assert_eq!(decoded.bluetooth.devices[0].icon, "");
     legacy.remove("bluetoothAvailable");
     assert_eq!(
         system_snapshot(&legacy).expect("decode").bluetooth,

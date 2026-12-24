@@ -218,6 +218,8 @@ pub(crate) fn system_action_request(
             }
             let op = match required_string(&call.args[0], "op")? {
                 "pair" => BluetoothDeviceOp::Pair,
+                "connect" => BluetoothDeviceOp::Connect,
+                "disconnect" => BluetoothDeviceOp::Disconnect,
                 "trust" => BluetoothDeviceOp::SetTrusted(true),
                 "untrust" => BluetoothDeviceOp::SetTrusted(false),
                 "remove" => BluetoothDeviceOp::Remove,
@@ -417,6 +419,8 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
         SystemAction::BluetoothDevice(action) => {
             let op = match action.op {
                 BluetoothDeviceOp::Pair => "pair",
+                BluetoothDeviceOp::Connect => "connect",
+                BluetoothDeviceOp::Disconnect => "disconnect",
                 BluetoothDeviceOp::SetTrusted(true) => "trust",
                 BluetoothDeviceOp::SetTrusted(false) => "untrust",
                 BluetoothDeviceOp::Remove => "remove",

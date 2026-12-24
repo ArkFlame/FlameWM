@@ -417,6 +417,18 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         WireValue::String(device_records.join("\n")),
     );
     out.insert(
+        "bluetoothDeviceIcons".to_owned(),
+        WireValue::String(
+            snapshot
+                .bluetooth
+                .devices
+                .iter()
+                .map(|device| device.icon.replace(['\t', '\n'], " "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    );
+    out.insert(
         "brightnessAvailability".to_owned(),
         WireValue::String(availability_name(snapshot.brightness.availability).to_owned()),
     );

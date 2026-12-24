@@ -199,6 +199,8 @@ pub fn device_op_message(op: DeviceOp, adapter: &str, address: &str) -> FlameRes
     let device = device_object_path(adapter, address)?;
     match op {
         DeviceOp::Pair => method_call(&device, DEVICE_INTERFACE, "Pair"),
+        DeviceOp::Connect => method_call(&device, DEVICE_INTERFACE, "Connect"),
+        DeviceOp::Disconnect => method_call(&device, DEVICE_INTERFACE, "Disconnect"),
         DeviceOp::SetTrusted(trusted) => {
             let mut message = method_call(&device, PROPERTIES_INTERFACE, SET)?;
             message.append_items(&[
@@ -334,6 +336,7 @@ type Dict = [(MessageItem, MessageItem)];
 struct DeviceEntry {
     alias: Option<String>,
     name: Option<String>,
+    icon: String,
     paired: bool,
     trusted: bool,
     connected: bool,
@@ -359,6 +362,12 @@ impl DeviceEntry {
                 let next = (!sanitized.is_empty()).then_some(sanitized);
                 let changed = self.name != next;
                 self.name = next;
+                changed
+            }
+            ("Icon", MessageItem::Str(text)) => {
+                let icon = sanitize_device_name(text);
+                let changed = self.icon != icon;
+                self.icon = icon;
                 changed
             }
             ("Paired", MessageItem::Bool(on)) => {
@@ -772,6 +781,7 @@ impl BluetoothState {
                             changed |= match name.as_str() {
                                 "Alias" => entry.alias.take().is_some(),
                                 "Name" => entry.name.take().is_some(),
+                                "Icon" => !std::mem::take(&mut entry.icon).is_empty(),
                                 "Paired" => std::mem::take(&mut entry.paired),
                                 "Trusted" => std::mem::take(&mut entry.trusted),
                                 "Connected" => std::mem::take(&mut entry.connected),
@@ -964,6 +974,7 @@ impl BluetoothState {
                         .or(entry.name.as_deref())
                         .unwrap_or_default()
                         .to_owned(),
+                    icon: entry.icon.clone(),
                     paired: entry.paired,
                     trusted: entry.trusted,
                     connected: entry.connected,
@@ -1476,6 +1487,7 @@ mod tests {
                     props(vec![
                         ("Alias", strs("Keyboard")),
                         ("Name", strs("K")),
+                        ("Icon", strs("input-keyboard")),
                         ("Paired", MessageItem::Bool(true)),
                         ("Trusted", MessageItem::Bool(true)),
                         ("Connected", MessageItem::Bool(false)),
@@ -1631,6 +1643,7 @@ mod tests {
                     adapter: DEFAULT_ADAPTER.to_owned(),
                     address: "AA:BB:CC:DD:EE:01".to_owned(),
                     name: "Keyboard".to_owned(),
+                    icon: "input-keyboard".to_owned(),
                     paired: true,
                     trusted: true,
                     connected: false,
@@ -1640,6 +1653,7 @@ mod tests {
                     adapter: DEFAULT_ADAPTER.to_owned(),
                     address: "AA:BB:CC:DD:EE:02".to_owned(),
                     name: "Speaker".to_owned(),
+                    icon: String::new(),
                     paired: false,
                     trusted: false,
                     connected: false,

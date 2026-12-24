@@ -92,7 +92,8 @@ pub struct QuickControlSnapshot {
     pub network_action_error: Option<String>,
     /// Saved profile awaiting the user's second Forget activation.
     pub network_forget_confirmation: Option<(String, u64)>,
-    /// Paired device address and system revision awaiting the second Forget activation.
+    pub bluetooth_page: crate::projection::BluetoothPage,
+    /// Paired device object path and system revision awaiting the second Forget activation.
     pub bluetooth_forget_confirmation: Option<(String, u64)>,
     /// A Bluetooth discovery start was enqueued this visibility episode and no
     /// snapshot has confirmed it yet; suppresses duplicate starts while in flight.
@@ -151,6 +152,7 @@ impl QuickControlSnapshot {
             network_secret_submit_id: None,
             network_action_error: None,
             network_forget_confirmation: None,
+            bluetooth_page: crate::projection::BluetoothPage::default(),
             bluetooth_forget_confirmation: None,
             bluetooth_discovery_requested: false,
             bluetooth_start_enqueued_at: None,

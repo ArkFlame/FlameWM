@@ -310,6 +310,8 @@ impl PowerProfilesSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothDeviceOp {
     Pair,
+    Connect,
+    Disconnect,
     SetTrusted(bool),
     Remove,
 }
@@ -456,6 +458,8 @@ pub struct BluetoothDevice {
     pub address: String,
     /// `Alias`, falling back to `Name`; empty when `BlueZ` sent neither.
     pub name: String,
+    /// Icon theme name from `BlueZ`'s optional `Icon` property; empty when absent.
+    pub icon: String,
     pub paired: bool,
     pub trusted: bool,
     pub connected: bool,

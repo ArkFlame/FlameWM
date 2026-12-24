@@ -241,6 +241,12 @@ pub(crate) fn bluetooth_snapshot(
     if dict.get("bluetoothAvailable").is_none() {
         return Ok(flamewm_api::system::BluetoothSnapshot::default());
     }
+    // Keep icons parallel to the legacy device records so older clients can still decode them.
+    let mut icons = match dict.get("bluetoothDeviceIcons") {
+        Some(value) => required_string(value, "bluetoothDeviceIcons")?,
+        None => "",
+    }
+    .split('\n');
     let devices = dict_string(dict, "bluetoothDevices")?
         .split('\n')
         .filter(|record| !record.is_empty())
@@ -261,6 +267,7 @@ pub(crate) fn bluetooth_snapshot(
                 adapter: adapter.to_owned(),
                 address: address.to_owned(),
                 name: name.to_owned(),
+                icon: icons.next().unwrap_or_default().to_owned(),
                 paired: paired == "1",
                 trusted: trusted == "1",
                 connected: connected == "1",

@@ -316,33 +316,21 @@ pub(crate) fn helper_control_request(
         .and_then(|value| value.split_once('.'))
         .and_then(|(operation, slot)| slot.parse::<usize>().ok().map(|slot| (operation, slot)))
     {
-        if !(1..=5).contains(&slot) {
-            return None;
-        }
+        use flamewm_api::system::{BluetoothDeviceAction, BluetoothDeviceOp, SystemAction};
+        let device = snapshot.bluetooth_page.device(&system.bluetooth, slot)?;
+        let confirmed = snapshot
+            .bluetooth_forget_confirmation
+            .as_ref()
+            .is_some_and(|(path, revision)| path == &device.path && *revision == system.revision);
         let op = match operation {
-            "trust" => flamewm_api::system::BluetoothDeviceOp::SetTrusted(false),
-            "forget" => {
-                let device = system
-                    .bluetooth
-                    .devices
-                    .iter()
-                    .filter(|device| device.paired)
-                    .nth(slot.checked_sub(1)?)?;
-                let confirmed = snapshot.bluetooth_forget_confirmation.as_ref().is_some_and(
-                    |(address, revision)| {
-                        address == &device.address && *revision == system.revision
-                    },
-                );
-                if !confirmed {
-                    return None;
-                }
-                flamewm_api::system::BluetoothDeviceOp::Remove
-            }
+            "link" => crate::projection::bluetooth_link_action(device).1,
+            "trust" if device.paired => BluetoothDeviceOp::SetTrusted(!device.trusted),
+            "forget" if device.paired && confirmed => BluetoothDeviceOp::Remove,
             _ => return None,
         };
-        return crate::projection::bluetooth_row_action(&system.bluetooth, slot, op).map(
+        return BluetoothDeviceAction::new_on_adapter(op, &device.address, &device.adapter).map(
             |action| ControlRequest::SystemAction {
-                action,
+                action: SystemAction::BluetoothDevice(action),
                 expected_revision: system.revision,
             },
         );

@@ -116,7 +116,7 @@ pub(crate) fn tick_host(
                 if let Err(error) = open_request(
                     runtime,
                     &mut guard.surfaces,
-                    &guard.snapshot,
+                    &mut guard.snapshot,
                     &mut guard.audio_icons,
                     &request,
                     close_elapsed,

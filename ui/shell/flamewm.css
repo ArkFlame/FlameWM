@@ -191,7 +191,23 @@ input { cursor:text; }
 .volume-track-fill { width:0%; height:7px; background:var(--accent); border-radius:var(--radius-sm); }
 .wifi-row { width:100%; min-height:42px; padding:var(--sp-2) 7px; display:flex; align-items:center; gap:var(--space-lg); background:transparent; color:var(--text); border-radius:var(--r-sm); cursor:default; }
 .wifi-row:hover { background:var(--accent-soft); }.wifi-status { color:var(--c-9fa6ac); font-size:var(--font-xs); margin-top:2px; }
-.network-slots { width:100%; display:flex; flex-direction:column; gap:var(--sp-1); }
+.tray-popup.network-popup { width:461px; height:470px; box-sizing:border-box; padding:14px; gap:var(--sp-3); background:transparent; border:1px solid #ffffff1f; border-radius:24px; overflow:hidden; }
+.network-popup .network-content { width:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-3); overflow:hidden; }
+.network-popup .network-slots { width:100%; max-height:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-1); overflow:hidden; }
+.network-header { width:100%; height:32px; display:flex; align-items:center; justify-content:space-between; }
+.network-title { font-size:17px; font-weight:700; color:#f1f2f3; }
+.network-toggle { height:30px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0px 6px; background:transparent; border:0px solid #00000000; color:#f1f2f3; }
+.network-group-title { width:100%; height:22px; color:#aeb4bb; font-size:var(--fs-md); font-weight:600; }
+.network-connected-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:#ffffff14; border-radius:16px; }
+.network-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:transparent; border:1px solid transparent; color:#f1f2f3; border-radius:16px; cursor:default; }
+.network-row:hover { background:#ffffff14; }
+.network-tile { width:30px; height:30px; padding:6px; box-sizing:border-box; border-radius:var(--r-pill); background:#ffffff24; }
+.network-text { flex-grow:1; min-width:0; overflow:hidden; display:flex; flex-direction:column; justify-content:center; }
+.network-name { font-size:14px; font-weight:500; color:#f1f2f3; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.network-status { font-size:var(--fs-xs); color:#aeb4bb; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.network-action { height:24px; padding:0px 10px; border:0px solid #00000000; border-radius:var(--r-pill); color:#f1f2f3; background:#ffffff24; }
+.network-radio-track { position:relative; width:44px; height:24px; border-radius:var(--r-pill); background:#42474b; }
+.network-radio-knob { position:absolute; left:3px; top:3px; width:18px; height:18px; border-radius:var(--r-pill); background:#ffffff; }
 .audio-row { width:100%; display:flex; align-items:center; gap:var(--space-sm); }
 .audio-list { width:100%; display:flex; flex-direction:column; gap:var(--sp-1); overflow-x:hidden; overflow-y:auto; }
 .network-slots { width:100%; max-height:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; gap:var(--sp-1); overflow-x:hidden; overflow-y:auto; }

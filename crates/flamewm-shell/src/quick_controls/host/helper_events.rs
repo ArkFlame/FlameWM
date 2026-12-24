@@ -344,7 +344,9 @@ pub fn route_helper_event(
     if surfaces.open.is_none() {
         return true;
     }
-    if action == "scroll" && surfaces.open == Some(QuickControlKind::Network) {
+    if action == "scroll"
+        && matches!(surfaces.open, Some(QuickControlKind::Network | QuickControlKind::Bluetooth))
+    {
         if let Some(dy) = event
             .action
             .text
@@ -352,8 +354,15 @@ pub fn route_helper_event(
             .and_then(|text| text.split_once(','))
             .and_then(|(_, dy)| dy.parse::<f32>().ok())
         {
-            scroll_network_rows(snapshot, dy);
-            *reprojection = true;
+            if surfaces.open == Some(QuickControlKind::Bluetooth) {
+                if snapshot.bluetooth_page.scroll(&snapshot.system.bluetooth, dy) {
+                    snapshot.bluetooth_forget_confirmation = None;
+                    *reprojection = true;
+                }
+            } else {
+                scroll_network_rows(snapshot, dy);
+                *reprojection = true;
+            }
         }
         return true;
     }
@@ -537,26 +546,14 @@ pub fn route_helper_event(
                 return true;
             }
             value if value.starts_with("bluetooth.device.forget.") => {
-                let slot = value["bluetooth.device.forget.".len()..]
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|slot| slot.checked_sub(1))
-                    .filter(|slot| *slot < 5);
+                let slot = value["bluetooth.device.forget.".len()..].parse::<usize>().ok();
                 if let Some(device) = slot
-                    .filter(|_| {
-                        snapshot.system.bluetooth.available && snapshot.system.bluetooth.powered
-                    })
                     .and_then(|slot| {
-                        snapshot
-                            .system
-                            .bluetooth
-                            .devices
-                            .iter()
-                            .filter(|device| device.paired)
-                            .nth(slot)
+                        snapshot.bluetooth_page.device(&snapshot.system.bluetooth, slot)
                     })
+                    .filter(|device| device.paired)
                 {
-                    let identity = (device.address.clone(), snapshot.system.revision);
+                    let identity = (device.path.clone(), snapshot.system.revision);
                     if snapshot.bluetooth_forget_confirmation.as_ref() == Some(&identity) {
                         if let Some(request) = helper_control_request(action, snapshot) {
                             crate::control_actions::enqueue_action(dispatcher, request);

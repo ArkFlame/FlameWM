@@ -168,7 +168,7 @@ mod popup_contract_tests {
             PopupRole::Audio => flamewm_shell_core::AUDIO_POPOVER_SIZE,
             // ui/shell/network.html:9 `#wifi-popup` width:461px height:470px.
             PopupRole::Network => flamewm_shell_core::NETWORK_POPOVER_SIZE,
-            // ui/shell/bluetooth-popup.html:9 `#bluetooth-popup` width:461px height:420px.
+            // Both network cards use the shared `.network-popup` size.
             PopupRole::Bluetooth => flamewm_shell_core::BLUETOOTH_POPOVER_SIZE,
             // ui/shell/calendar.html:9 `#clock-popup` width:580px height:476px.
             PopupRole::Calendar => Size::new(580, 476),

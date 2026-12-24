@@ -221,6 +221,7 @@ pub(crate) fn project_snapshot(
                 QuickControlKind::Bluetooth => crate::projection::project_bluetooth_popup(
                     document,
                     &snapshot.system.bluetooth,
+                    snapshot.bluetooth_page,
                     snapshot.bluetooth_forget_confirmation.as_ref(),
                     snapshot.system.revision,
                 ),

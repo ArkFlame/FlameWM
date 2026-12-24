@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use flamewm_api::system::{BluetoothDevice, BluetoothDeviceOp, BluetoothSnapshot};
+
 use super::*;
 
 /// The truthful connection sentence for the popup subtitle. The template carries no fixed prefix,
@@ -470,45 +472,92 @@ pub fn bluetooth_row_status(bluetooth: &flamewm_api::system::BluetoothSnapshot) 
     Some("On, no paired devices".to_owned())
 }
 
-fn bluetooth_paired_device(
-    bluetooth: &flamewm_api::system::BluetoothSnapshot,
-    slot: usize,
-) -> Option<&flamewm_api::system::BluetoothDevice> {
-    if !bluetooth.available || !bluetooth.powered || !(1..=5).contains(&slot) {
-        return None;
-    }
-    bluetooth
-        .devices
-        .iter()
-        .filter(|device| device.paired)
-        .nth(slot - 1)
+const BLUETOOTH_SLOTS: usize = 6;
+
+/// The same row window is used to paint and to resolve actions on recycled slots.
+#[derive(Debug, Clone, Copy)]
+pub struct BluetoothPage {
+    first: usize,
+    rows: usize,
 }
 
-/// Builds a validated trust toggle or remove action for one paired row.
-#[must_use]
-pub fn bluetooth_row_action(
-    bluetooth: &flamewm_api::system::BluetoothSnapshot,
-    slot: usize,
-    op: flamewm_api::system::BluetoothDeviceOp,
-) -> Option<flamewm_api::system::SystemAction> {
-    let device = bluetooth_paired_device(bluetooth, slot)?;
-    let op = match op {
-        flamewm_api::system::BluetoothDeviceOp::SetTrusted(_) => {
-            flamewm_api::system::BluetoothDeviceOp::SetTrusted(!device.trusted)
+impl Default for BluetoothPage {
+    fn default() -> Self {
+        Self { first: 0, rows: BLUETOOTH_SLOTS }
+    }
+}
+
+impl BluetoothPage {
+    pub(crate) fn fit(&mut self, height: f32) -> bool {
+        use crate::taskbar::status::network::{NETWORK_ROW_GAP, NETWORK_ROW_PITCH};
+        let rows = ((height + NETWORK_ROW_GAP as f32) / NETWORK_ROW_PITCH as f32) as usize;
+        let rows = rows.clamp(1, BLUETOOTH_SLOTS);
+        let changed = self.rows != rows;
+        self.rows = rows;
+        changed
+    }
+
+    fn max_first(self, bluetooth: &BluetoothSnapshot) -> usize {
+        let count = if bluetooth.powered {
+            bluetooth.devices.len()
+        } else {
+            bluetooth.devices.iter().filter(|device| device.paired).count()
+        };
+        count.saturating_sub(self.rows)
+    }
+
+    pub(crate) fn scroll(&mut self, bluetooth: &BluetoothSnapshot, dy: f32) -> bool {
+        let max = self.max_first(bluetooth);
+        let current = self.first.min(max);
+        self.first = if dy > 0.0 {
+            current.saturating_add(1).min(max)
+        } else if dy < 0.0 {
+            current.saturating_sub(1)
+        } else {
+            current
+        };
+        self.first != current
+    }
+
+    fn devices(self, bluetooth: &BluetoothSnapshot) -> impl Iterator<Item = &BluetoothDevice> {
+        let first = self.first.min(self.max_first(bluetooth));
+        let powered = bluetooth.powered;
+        let devices = bluetooth.devices.iter();
+        devices
+            .clone()
+            .filter(|device| device.paired)
+            .chain(devices.filter(move |device| powered && !device.paired))
+            .skip(first)
+            .take(self.rows)
+    }
+
+    pub(crate) fn device(
+        self,
+        bluetooth: &BluetoothSnapshot,
+        slot: usize,
+    ) -> Option<&BluetoothDevice> {
+        if !bluetooth.available || !bluetooth.powered {
+            return None;
         }
-        other => other,
-    };
-    let action = flamewm_api::system::BluetoothDeviceAction::new_on_adapter(
-        op,
-        &device.address,
-        &device.adapter,
-    )?;
-    Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
+        self.devices(bluetooth).nth(slot.checked_sub(1)?)
+    }
+}
+
+pub(crate) fn bluetooth_link_action(
+    device: &BluetoothDevice,
+) -> (&'static str, BluetoothDeviceOp) {
+    if device.connected {
+        ("Disconnect", BluetoothDeviceOp::Disconnect)
+    } else if device.paired {
+        ("Connect", BluetoothDeviceOp::Connect)
+    } else {
+        ("Pair", BluetoothDeviceOp::Pair)
+    }
 }
 
 /// Primary device for the compatibility route: connected first, then paired. Unpaired,
 /// unconnected scan results are never a target: trusting one would pre-authorise a device
-/// the user never paired. The row action (`bluetooth_row_action`) only targets paired rows.
+/// the user never paired.
 fn bluetooth_primary_device(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Option<&flamewm_api::system::BluetoothDevice> {
@@ -625,119 +674,84 @@ pub fn project_bluetooth_row(
     )
 }
 
-/// Projects a bounded set of paired devices with identity-resolved trust and forget actions.
+/// Projects a page of devices with identity-resolved actions.
 pub fn project_bluetooth_devices(
     document: &mut impl UiDocumentAccess,
-    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+    bluetooth: &BluetoothSnapshot,
+    page: BluetoothPage,
     forget_confirmation: Option<&(String, u64)>,
     revision: u64,
 ) -> Result<(), String> {
-    let mut row_id = String::with_capacity(28);
-    let mut name_id = String::with_capacity(28);
-    let mut status_id = String::with_capacity(30);
-    let mut trust_id = String::with_capacity(30);
-    let mut forget_id = String::with_capacity(31);
-    let adapter_count = bluetooth
+    let multiple_adapters = bluetooth.devices.first().is_some_and(|first| {
+        bluetooth
         .devices
         .iter()
-        .filter(|device| device.paired)
-        .map(|device| device.adapter.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    let mut paired = bluetooth.devices.iter().filter(|device| device.paired);
-    for slot in 1..=5 {
-        let device = paired.next();
+            .any(|device| device.adapter != first.adapter)
+    });
+    let mut devices = page.devices(bluetooth);
+    let mut row_id = String::with_capacity(26);
+    let mut id = String::with_capacity(35);
+    for slot in 1..=BLUETOOTH_SLOTS {
+        let device = devices.next().filter(|_| bluetooth.available);
         row_id.clear();
         let _ = write!(row_id, "network-bluetooth-device-{slot}");
-        name_id.clear();
-        let _ = write!(name_id, "{row_id}-name");
-        status_id.clear();
-        let _ = write!(status_id, "{row_id}-status");
-        trust_id.clear();
-        let _ = write!(trust_id, "{row_id}-trust");
-        forget_id.clear();
-        let _ = write!(forget_id, "{row_id}-forget");
         document.visible(&row_id, device.is_some())?;
-        document.text_ref(
-            &name_id,
-            device.map_or("", |device| {
-                if device.name.is_empty() {
-                    device.address.as_str()
-                } else {
-                    device.name.as_str()
-                }
-            }),
-        )?;
-        let status = device.map_or("", |device| {
-            if device.connected {
-                "Connected"
-            } else {
-                "Paired"
-            }
-        });
-        if adapter_count > 1 {
-            let adapter = device.map_or("", |device| device.adapter.as_str());
-            document.text_ref(&status_id, &format!("{status} · {adapter}"))?;
-        } else {
-            document.text_ref(&status_id, status)?;
+        let Some(device) = device else { continue };
+        let icon = match device.icon.as_str() {
+            "audio-card" | "audio-headphones" | "audio-headset" | "audio-speakers"
+            | "multimedia-player" => "audio",
+            "input-keyboard" => "keyboard",
+            "computer" | "computer-laptop" => "computer",
+            _ => "generic",
+        };
+        for variant in ["generic", "audio", "keyboard", "computer"] {
+            id.clear();
+            let _ = write!(id, "{row_id}-{variant}");
+            document.visible(&id, icon == variant)?;
         }
-        document.text_ref(
-            &trust_id,
-            device.map_or(
-                "Trust",
-                |device| {
-                    if device.trusted {
-                        "Untrust"
-                    } else {
-                        "Trust"
-                    }
-                },
-            ),
-        )?;
-        let confirmed = device.is_some_and(|device| {
-            forget_confirmation.is_some_and(|(address, confirmed_revision)| {
-                address == &device.address && *confirmed_revision == revision
-            })
-        });
-        document.text_ref(&forget_id, if confirmed { "Confirm" } else { "Forget" })?;
-        document.attribute(
-            &trust_id,
-            "disabled",
-            if bluetooth.available && bluetooth.powered && device.is_some() {
-                "false"
-            } else {
-                "true"
-            },
-        )?;
-        document.attribute(
-            &forget_id,
-            "disabled",
-            if bluetooth.available && bluetooth.powered && device.is_some() {
-                "false"
-            } else {
-                "true"
-            },
-        )?;
-    }
-    let overflow = paired.next().is_some();
-    document.visible("network-bluetooth-overflow", overflow)?;
-    document.text_ref(
-        "network-bluetooth-overflow",
-        if overflow {
-            "Additional paired devices not shown"
+        id.clear();
+        let _ = write!(id, "{row_id}-name");
+        let name = if device.name.is_empty() { &device.address } else { &device.name };
+        document.text_ref(&id, name)?;
+        let status = if device.connected {
+            "Connected"
+        } else if device.paired {
+            "Paired"
         } else {
-            ""
-        },
-    )?;
+            "Available"
+        };
+        id.clear();
+        let _ = write!(id, "{row_id}-status");
+        if multiple_adapters {
+            document.text_ref(&id, &format!("{status} · {}", device.adapter))?;
+        } else {
+            document.text_ref(&id, status)?;
+        }
+        let confirmed = forget_confirmation.is_some_and(|(path, confirmed_revision)| {
+            path == &device.path && *confirmed_revision == revision
+        });
+        for (action, label, visible) in [
+            ("link", bluetooth_link_action(device).0, true),
+            ("trust", if device.trusted { "Untrust" } else { "Trust" }, device.paired),
+            ("forget", if confirmed { "Confirm" } else { "Forget" }, device.paired),
+        ] {
+            id.clear();
+            let _ = write!(id, "{row_id}-{action}");
+            document.visible(&id, visible)?;
+            document.text_ref(&id, label)?;
+            document.attribute(&id, "disabled", if bluetooth.powered { "false" } else { "true" })?;
+        }
+    }
     Ok(())
 }
 
 /// Projects the independent Bluetooth card (`ui/shell/bluetooth-popup.html`): the adapter
-/// power switch, the adapter/connected status row and the paired-device list. No Wi-Fi node
+/// power switch, the adapter/connected status row and the device list. No Wi-Fi node
 /// is touched: the document carries only Bluetooth nodes.
 pub fn project_bluetooth_popup(
     document: &mut impl UiDocumentAccess,
-    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+    bluetooth: &BluetoothSnapshot,
+    page: BluetoothPage,
     forget_confirmation: Option<&(String, u64)>,
     revision: u64,
 ) -> Result<(), String> {
@@ -753,7 +767,7 @@ pub fn project_bluetooth_popup(
         document.visible("network-bluetooth-row", true)?;
         document.text_ref("network-bluetooth-status", "Searching for devices…")?;
     }
-    project_bluetooth_devices(document, bluetooth, forget_confirmation, revision)
+    project_bluetooth_devices(document, bluetooth, page, forget_confirmation, revision)
 }
 
 #[cfg(test)]
@@ -809,6 +823,7 @@ mod bluetooth_row_tests {
             adapter: "hci0".to_owned(),
             address: address.to_owned(),
             name: name.to_owned(),
+            icon: String::new(),
             paired,
             trusted,
             connected,
@@ -1096,6 +1111,7 @@ mod network_template_tests {
                 adapter: "hci0".to_owned(),
                 address: "AA:BB:CC:DD:EE:FF".to_owned(),
                 name: "Headset".to_owned(),
+                icon: "audio-headset".to_owned(),
                 paired: true,
                 trusted: false,
                 connected: true,
@@ -1103,9 +1119,12 @@ mod network_template_tests {
             ..flamewm_api::system::BluetoothSnapshot::default()
         };
         let mut recorder = NetworkRecorder::new(&mut document);
-        project_bluetooth_popup(&mut recorder, &bluetooth, None, 7)
+        project_bluetooth_popup(&mut recorder, &bluetooth, BluetoothPage::default(), None, 7)
             .expect("bluetooth popup projects");
         assert_eq!(recorder.texts["network-bluetooth-device-1-name"], "Headset");
+        assert!(recorder.visible["network-bluetooth-device-1-audio"]);
+        assert!(!recorder.visible["network-bluetooth-device-1-generic"]);
+        assert_eq!(recorder.texts["network-bluetooth-device-1-link"], "Disconnect");
         assert_eq!(
             recorder.texts["network-bluetooth-device-1-forget"],
             "Forget"
@@ -1118,6 +1137,43 @@ mod network_template_tests {
             "Bluetooth card wrote a Wi-Fi target: {:?}",
             recorder.texts.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn bluetooth_page_shows_paired_first_and_scrolls_by_whole_rows() {
+        let device = |index: usize, paired: bool| flamewm_api::system::BluetoothDevice {
+            path: format!("/org/bluez/hci0/dev_{index}"),
+            adapter: "hci0".to_owned(),
+            address: format!("AA:BB:CC:DD:EE:{index:02X}"),
+            name: format!("Device {index}"),
+            icon: String::new(),
+            paired,
+            trusted: false,
+            connected: false,
+        };
+        let bluetooth = flamewm_api::system::BluetoothSnapshot {
+            available: true,
+            powered: true,
+            devices: (0..8).map(|index| device(index, index < 2)).collect(),
+            ..flamewm_api::system::BluetoothSnapshot::default()
+        };
+        let name = |page: BluetoothPage, slot: usize| {
+            page.device(&bluetooth, slot).map(|device| device.name.clone())
+        };
+        let mut page = BluetoothPage::default();
+        // Three rows occupy 3 * 48 px plus two 2 px gaps.
+        assert!(page.fit(3.0 * 48.0 + 2.0 * 2.0));
+        assert_eq!(name(page, 1).as_deref(), Some("Device 0"));
+        assert_eq!(name(page, 3).as_deref(), Some("Device 2"));
+        assert!(name(page, 4).is_none());
+        assert!(page.scroll(&bluetooth, 1.0));
+        assert_eq!(name(page, 1).as_deref(), Some("Device 1"));
+        assert_eq!(name(page, 3).as_deref(), Some("Device 3"));
+        for _ in 0..8 {
+            page.scroll(&bluetooth, 1.0);
+        }
+        assert_eq!(name(page, 3).as_deref(), Some("Device 7"));
+        assert!(name(page, 4).is_none());
     }
 
     // Forwards every write to the real decoded template while recording the

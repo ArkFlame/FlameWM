@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn open_request(
     runtime: &mut SurfaceRuntime,
     surfaces: &mut HelperSurfaces,
-    snapshot: &QuickControlSnapshot,
+    snapshot: &mut QuickControlSnapshot,
     icons: &mut crate::projection::AudioIcons,
     request: &OpenRequest,
     close_elapsed: Duration,
@@ -24,12 +24,39 @@ pub(crate) fn open_request(
     let ensure_elapsed = ensure_start.elapsed();
     let project_start = std::time::Instant::now();
     let _project = crate::runtime::shell_span("shell.quick.project").start();
+    if request.kind == QuickControlKind::Bluetooth {
+        snapshot.bluetooth_page = crate::projection::BluetoothPage::default();
+        snapshot.bluetooth_forget_confirmation = None;
+    }
     project_snapshot(runtime, surface, snapshot, icons, request.kind)
         .map_err(OpenFailure::refused)?;
     let project_elapsed = project_start.elapsed();
     drop(_project);
     let (rect, measure_elapsed, place_elapsed) =
         fitted_rect(runtime, surface, request).map_err(OpenFailure::refused)?;
+    if request.kind == QuickControlKind::Bluetooth {
+        let scale = runtime
+            .surface_ui_scale(surface)
+            .map_err(|error| OpenFailure::refused(format!("{error:?}")))?;
+        let viewport = (rect.width as f32 / scale, rect.height as f32 / scale);
+        runtime
+            .with_document(surface, |document| {
+                let (_, _, _, height) = document
+                    .layout_box("bluetooth-devices", viewport)
+                    .ok_or_else(|| "Bluetooth device list has no layout".to_owned())?;
+                if snapshot.bluetooth_page.fit(height) {
+                    crate::projection::project_bluetooth_devices(
+                        document,
+                        &snapshot.system.bluetooth,
+                        snapshot.bluetooth_page,
+                        None,
+                        snapshot.system.revision,
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|error| OpenFailure::refused(format!("{error:?}")))?;
+    }
     flamewm_debug::emit(POPUP_TRANSITION, Duration::from_millis(0), || {
         format!("quick-control fitted kind={:?} rect={rect:?}", request.kind)
     });

@@ -420,7 +420,10 @@ impl SystemService {
                     let Some(device) = bluetooth
                         .devices
                         .iter()
-                        .find(|device| device.address.eq_ignore_ascii_case(&action.address))
+                        .find(|device| {
+                            device.address.eq_ignore_ascii_case(&action.address)
+                                && (action.adapter.is_empty() || device.adapter == action.adapter)
+                        })
                     else {
                         return Err(FlameError::new(
                             ErrorCode::NotFound,
