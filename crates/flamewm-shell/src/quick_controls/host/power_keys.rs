@@ -5,7 +5,7 @@
 //! Precedent: WAI-ARIA APG toolbar and dialog (Tab moves between controls, Enter and Space
 //! activate the focused control) and the KDE Plasma tray popup, whose Tab walks its controls, as
 //! cited in `focus_keys`. KDE Plasma is not vendored under `.vendor/`; the Tab walk is shared with
-//! the usage and media cards and the notification centre through `focus_keys`.
+//! the media card and the notification centre through `focus_keys`.
 
 /// Focus stops on the card, in Tab order; the element id of each is the focus-ring target.
 pub(crate) const POWER_STOP_IDS: [&str; 3] = [

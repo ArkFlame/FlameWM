@@ -1,4 +1,4 @@
-//! Tab walk over a list of focus stops, shared by the usage card and the notification centre.
+//! Tab walk over a list of focus stops, shared by the media card and the notification centre.
 //! Tab moves focus forward and Shift+Tab backward, wrapping over the stops. Precedent: WAI-ARIA
 //! APG dialog (focus stays inside the popup and Tab cycles) and the KDE Plasma tray popup (Tab
 //! walks its focusable controls).

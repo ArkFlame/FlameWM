@@ -352,9 +352,13 @@ mod tests {
             updated_at: None,
         });
         let work_area = Rect::new(-800, 40, 800, 160);
-        let anchor = Rect::new(-40, work_area.bottom(), 30, 30);
-        let edge = PopoverEdge::Above;
-        let limits = usage_measure_area(anchor, work_area, edge, POPUP_GAP);
+        let bottom_anchor = Rect::new(-40, work_area.bottom(), 30, 30);
+        let top_anchor = Rect::new(-40, work_area.y - 30, 30, 30);
+        let limits = usage_measure_area(bottom_anchor, work_area, PopoverEdge::Above, POPUP_GAP);
+        assert_eq!(
+            usage_measure_area(top_anchor, work_area, PopoverEdge::Below, POPUP_GAP),
+            limits
+        );
         let node = PopupRole::Usage.intrinsic_node_id();
 
         for scale in [1.0, 1.25, 1.5] {
@@ -366,11 +370,30 @@ mod tests {
                     (width * scale).ceil() as i32,
                     (height * scale).ceil() as i32,
                 );
-                let rect =
-                    fit_popup(anchor, size, edge, PopoverAlign::End, work_area, POPUP_GAP).unwrap();
-                assert_eq!(rect.bottom(), anchor.y - POPUP_GAP);
-                assert_eq!(rect.right(), anchor.right());
-                rect.height
+                let bottom = fit_popup(
+                    bottom_anchor,
+                    size,
+                    PopoverEdge::Above,
+                    PopoverAlign::End,
+                    work_area,
+                    POPUP_GAP,
+                )
+                .unwrap();
+                let top = fit_popup(
+                    top_anchor,
+                    size,
+                    PopoverEdge::Below,
+                    PopoverAlign::End,
+                    work_area,
+                    POPUP_GAP,
+                )
+                .unwrap();
+                assert_eq!(bottom.bottom(), bottom_anchor.y - POPUP_GAP);
+                assert_eq!(top.y, top_anchor.bottom() + POPUP_GAP);
+                assert_eq!(bottom.right(), bottom_anchor.right());
+                assert_eq!(top.right(), top_anchor.right());
+                assert_eq!(top.height, bottom.height);
+                bottom.height
             });
             assert!(short < tall);
             assert_eq!(tall, limits.height);

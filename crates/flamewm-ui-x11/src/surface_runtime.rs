@@ -1234,10 +1234,13 @@ fn logical_intrinsic_to_device(
     if device_w <= 0.0 || device_h <= 0.0 {
         return Err("intrinsic device size must be positive".to_string());
     }
-    if device_w > max_device_w || device_h > max_device_h {
+    // A capped logical extent can round above its device limit when scaled back.
+    if (device_w > max_device_w && logical_w > max_device_w / scale)
+        || (device_h > max_device_h && logical_h > max_device_h / scale)
+    {
         return Err("intrinsic size exceeds constraint".to_string());
     }
-    Ok((device_w, device_h))
+    Ok((device_w.min(max_device_w), device_h.min(max_device_h)))
 }
 
 /// Document-only viewport for callers with no retained surface rect (keyboard
@@ -1448,6 +1451,15 @@ mod intrinsic_tests {
     fn device_result_over_constraint_refused() {
         assert!(logical_intrinsic_to_device(200.0, 100.0, 2.0, 300.0, 300.0).is_err());
         assert!(logical_intrinsic_to_device(100.0, 200.0, 1.0, 100.0, 100.0).is_err());
+    }
+
+    #[test]
+    fn device_result_at_fractional_scale_limit_is_accepted() {
+        let (logical_w, logical_h) = device_constraint_to_logical(328.0, 164.0, 1.05).unwrap();
+        assert_eq!(
+            logical_intrinsic_to_device(logical_w, logical_h, 1.05, 328.0, 164.0).unwrap(),
+            (328.0, 164.0)
+        );
     }
 
     /// Compact node measurement path through `LayoutEngine::measure_node`:

@@ -201,7 +201,7 @@ impl ShellSurfaces {
             self.usage,
             PopupSpec::from_role(PopupRole::Usage, PopoverAlign::End),
             panel.placement.work_area,
-            status_surface::role_edge(PopupRole::Usage, edge),
+            status_surface::edge_for_panel_edge(edge),
             edge,
             POPUP_GAP,
         )

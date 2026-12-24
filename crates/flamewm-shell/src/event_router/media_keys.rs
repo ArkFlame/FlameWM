@@ -5,7 +5,7 @@
 //! Escape closes the card through the generic keyboard path.
 //! Precedent: WAI-ARIA APG toolbar and dialog (Tab moves between controls, Enter and Space
 //! activate the focused control) and the KDE Plasma applet popup, whose Tab walks its controls.
-//! Tab walk shared with the usage card and the notification centre; see `focus_keys`.
+//! Tab walk shared with the notification centre; see `focus_keys`.
 
 use super::*;
 
@@ -16,7 +16,7 @@ pub(crate) const MEDIA_FOCUS_STOPS: usize = 3;
 pub(crate) const MEDIA_STOP_ACTIONS: [&str; MEDIA_FOCUS_STOPS] =
     ["media.previous", "media.playpause", "media.next"];
 
-/// Tab walk shared with the usage card and the notification centre.
+/// Tab walk shared with the notification centre.
 pub(crate) use flamewm_shell::focus_keys::tab_focus_after as media_focus_after_tab;
 
 /// Action of the focused stop when a typed Enter or Space activates it; `None` otherwise.
