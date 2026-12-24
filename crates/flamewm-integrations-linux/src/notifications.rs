@@ -18,7 +18,7 @@ use flamewm_dbus_reactor::{
 
 use crate::name_policy::{request_name_owned, session_name_request_policy};
 use crate::notification_history::{
-    HistoryWriter, NotificationHistory, PopupDecision, write_snapshot_file,
+    HistoryWriter, NotificationHistory, PopupDecision, SuppressReason, write_snapshot_file,
 };
 
 pub const NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
@@ -106,6 +106,10 @@ pub struct NotificationAction {
 pub struct NotificationView {
     pub id: u32,
     pub app_name: String,
+    /// Stable source identity: the validated `desktop-entry` hint. Mute and grouping key on it,
+    /// never on `app_name`. `None` when the sender gave no valid identity; such a source can be
+    /// closed but never muted, so a mute cannot reach unrelated applications.
+    pub app_key: Option<String>,
     pub summary: String,
     pub body: String,
     pub urgency: NotificationUrgency,
@@ -302,11 +306,36 @@ impl NotificationProvider {
         self.schedule_history_save(Instant::now());
     }
 
-    /// Returns false when the mute set is full and `app_name` cannot be added.
-    pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
-        let applied = self.history.set_app_muted(app_name, muted);
-        self.schedule_history_save(Instant::now());
+    /// Mutes or unmutes the source identified by `app_key` (a [`NotificationView::app_key`]).
+    /// Returns false when the mute set is full and `app_key` cannot be added. Idempotent: a repeat
+    /// does not rewrite the history file.
+    pub fn set_app_muted(&mut self, app_key: &str, muted: bool) -> bool {
+        let before = self.history.revision();
+        let applied = self.history.set_app_muted(app_key, muted);
+        if self.history.revision() != before {
+            self.schedule_history_save(Instant::now());
+        }
         applied
+    }
+
+    /// Muted source identities, sorted.
+    pub fn muted_apps(&self) -> impl Iterator<Item = &str> {
+        self.history.muted_apps()
+    }
+
+    /// Closes every active popup from the source `app_key`, reporting reason 2 for each. Other
+    /// sources and the underlying applications are untouched. Returns how many were closed.
+    pub fn dismiss_app(&mut self, app_key: &str) -> FlameResult<usize> {
+        let ids: Vec<u32> = self
+            .notifications
+            .iter()
+            .filter(|(_, notification)| notification.view.app_key.as_deref() == Some(app_key))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.dismiss(*id)?;
+        }
+        Ok(ids.len())
     }
 
     pub fn remove_history_entry(&mut self, seq: u64) -> bool {
@@ -844,14 +873,10 @@ fn notify(
     let replacing = notifications
         .get(&replaces_id)
         .is_some_and(|active| active.sender.as_deref() == sender);
-    let decision = if replacing {
-        PopupDecision::Show
-    } else {
-        history.popup_decision(app_name, urgency)
-    };
     let mut view = NotificationView {
         id: 0,
         app_name: app_name.to_owned(),
+        app_key: parsed.desktop_entry.and_then(valid_app_key),
         summary: sanitize_markup(summary),
         body: sanitize_markup(body),
         urgency,
@@ -861,6 +886,27 @@ fn notify(
         image: None,
         icon_name: icon_name_for(&parsed, app_icon),
     };
+    // A muted source never shows, even when it replaces an active toast; an unmuted replacement
+    // keeps the toast on screen (DND still lets progress updates through).
+    let decision = match history.popup_decision(view.app_key.as_deref(), urgency) {
+        PopupDecision::Suppress(SuppressReason::AppMuted) => {
+            PopupDecision::Suppress(SuppressReason::AppMuted)
+        }
+        _ if replacing => PopupDecision::Show,
+        decision => decision,
+    };
+    if decision != PopupDecision::Show && replacing && notifications.remove(&replaces_id).is_some()
+    {
+        // The suppressed replacement must not leave the old toast on screen.
+        push_update(
+            updates,
+            notifications,
+            NotificationUiUpdate::Close {
+                id: replaces_id,
+                reason: NotificationCloseReason::Dismissed,
+            },
+        );
+    }
     // A repeat of the same content without an explicit target coalesces into the
     // active toast instead of consuming another bounded slot. Explicit replaces_id
     // stays authoritative and is handled by `replacing` above.
@@ -1110,6 +1156,21 @@ fn closed_signal(id: u32, reason: NotificationCloseReason) -> Message {
 }
 
 /// Icon-theme names are plain names; absolute paths and URIs are not decoded here.
+/// Accepts a `desktop-entry` hint only when it is a plausible desktop file ID: 1 to 128 ASCII
+/// letters, digits, `.`, `-` or `_`, not starting with `.` and without `..`. Anything else is an
+/// unstable identity, so the source cannot be muted. Clients may spoof this hint, so it names the
+/// mute target only; it never grants any privilege.
+pub(crate) fn valid_app_key(name: &str) -> Option<String> {
+    let name = name.strip_suffix(".desktop").unwrap_or(name);
+    let plausible = (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    plausible.then(|| name.to_owned())
+}
+
 fn icon_name_hint(name: &str) -> Option<String> {
     if name.len() > 255 {
         return None;

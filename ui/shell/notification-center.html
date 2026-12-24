@@ -14,6 +14,12 @@
     .nc-toggles { height:48px; padding:6px 0px; display:flex; flex-direction:row; align-items:center; gap:10px; }
     .nc-toggle { flex:1; height:36px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; padding:0px var(--sp-4); background:#ffffff14; border-width:0px; border-radius:var(--r-lg); font-size:var(--fs-md); color:var(--text); }
     .nc-toggle-state { font-size:var(--fs-sm); font-weight:600; color:var(--text); }
+    .nc-muted { position:relative; margin:0px 0px 10px 0px; padding:8px var(--sp-4); background:#ffffff14; border-radius:16px; }
+    .nc-muted-header { height:24px; display:flex; flex-direction:row; align-items:center; }
+    .nc-muted-title { font-size:var(--fs-sm); font-weight:600; color:var(--text); }
+    .nc-muted-empty { height:28px; display:flex; align-items:center; font-size:var(--fs-sm); color:var(--text); }
+    .nc-muted-row { height:32px; display:flex; flex-direction:row; align-items:center; gap:var(--sp-3); }
+    .nc-muted-name { flex-grow:1; font-size:var(--fs-sm); color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .nc-list { position:relative; height:0px; flex-grow:1; overflow-y:auto; }
     .nc-empty { position:relative; padding:32px 0px; font-size:var(--fs-md); color:var(--text); }
     .nc-group { position:relative; margin:0px 0px 10px 0px; padding:10px var(--sp-4); background:#ffffff14; border-radius:16px; }
@@ -50,6 +56,14 @@
     <div class="nc-toggles">
       <button id="nc-dnd" class="nc-toggle" data-action="notification.center.dnd"><span class="nc-toggle-label">Do Not Disturb</span><span id="nc-dnd-state" class="nc-toggle-state">Off</span></button>
     </div>
+    <section id="nc-muted" class="nc-muted" aria-labelledby="nc-muted-title">
+      <div class="nc-muted-header"><span id="nc-muted-title" class="nc-muted-title">Muted applications</span></div>
+      <div id="nc-muted-empty" class="nc-muted-empty">No muted applications</div>
+      <div id="nc-muted-1" class="nc-muted-row"><span id="nc-muted-1-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-1-unmute" class="nc-group-mute" data-action="notification.center.muted.1.unmute">Unmute</button></div>
+      <div id="nc-muted-2" class="nc-muted-row"><span id="nc-muted-2-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-2-unmute" class="nc-group-mute" data-action="notification.center.muted.2.unmute">Unmute</button></div>
+      <div id="nc-muted-3" class="nc-muted-row"><span id="nc-muted-3-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-3-unmute" class="nc-group-mute" data-action="notification.center.muted.3.unmute">Unmute</button></div>
+      <div id="nc-muted-4" class="nc-muted-row"><span id="nc-muted-4-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-4-unmute" class="nc-group-mute" data-action="notification.center.muted.4.unmute">Unmute</button></div>
+    </section>
     <div id="nc-list" class="nc-list" data-scroll="nc-list" role="log" aria-label="Notifications">
       <div id="nc-empty" class="nc-empty">No notifications</div>
       <div id="nc-group-1" class="nc-group">

@@ -373,6 +373,7 @@ mod worker_tests {
                 view: NotificationView {
                     id: 1,
                     app_name: String::new(),
+                    app_key: None,
                     summary: String::new(),
                     body: String::new(),
                     urgency: NotificationUrgency::Normal,

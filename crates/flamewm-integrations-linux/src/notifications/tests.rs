@@ -376,6 +376,7 @@ fn actions_parse_pairs_with_default_and_visible_cap() {
     let view = NotificationView {
         id: 1,
         app_name: String::new(),
+        app_key: None,
         summary: String::new(),
         body: String::new(),
         urgency: NotificationUrgency::Normal,
@@ -460,6 +461,7 @@ fn id_allocation_wraps_without_reusing_live_ids() {
             view: NotificationView {
                 id: 1,
                 app_name: String::new(),
+                app_key: None,
                 summary: String::new(),
                 body: String::new(),
                 urgency: NotificationUrgency::Normal,
@@ -492,6 +494,7 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
     let view = NotificationView {
         id: 0,
         app_name: String::new(),
+        app_key: None,
         summary: String::new(),
         body: String::new(),
         urgency: NotificationUrgency::Normal,
@@ -546,6 +549,7 @@ fn ui_queue_overflow_resets_to_authoritative_active_state() {
             view: NotificationView {
                 id: 7,
                 app_name: "Files".to_owned(),
+                app_key: None,
                 summary: "Copying".to_owned(),
                 body: "one file".to_owned(),
                 urgency: NotificationUrgency::Normal,
@@ -591,6 +595,19 @@ fn close_signal_carries_id_and_standard_reason() {
         signal.get_items(),
         vec![MessageItem::UInt32(42), MessageItem::UInt32(1)]
     );
+}
+
+/// A notification whose sender declares the stable `desktop-entry` identity `key`.
+fn identified_call(app: &str, key: &str, summary: &str, urgency: u8) -> Message {
+    notify_call_with(
+        app,
+        summary,
+        0,
+        [
+            ("urgency", MessageItem::Byte(urgency)),
+            ("desktop-entry", MessageItem::Str(key.to_owned())),
+        ],
+    )
 }
 
 fn notify_call(app: &str, summary: &str, urgency: u8) -> Message {
@@ -704,7 +721,7 @@ fn muted_app_is_recorded_without_toast_even_when_critical() {
     history.set_app_muted("spam", true);
     let mut inbox = Inbox::new(history);
 
-    inbox.notify("spam", "urgent", 2);
+    inbox.call(&identified_call("spam", "spam", "urgent", 2));
     assert_eq!(inbox.notifications.len(), 0);
     assert_eq!(inbox.history.len(), 1);
     assert!(inbox.history.groups()[0].muted);
@@ -743,7 +760,7 @@ fn muted_loop_repeats_fold_into_one_history_entry() {
     history.set_app_muted("spam", true);
     let mut inbox = Inbox::new(history);
     for _ in 0..50 {
-        inbox.notify("spam", "same", 1);
+        inbox.call(&identified_call("spam", "spam", "same", 1));
     }
     assert_eq!(inbox.history.len(), 1);
     assert_eq!(inbox.notifications.len(), 0);
@@ -827,6 +844,7 @@ fn duplicate_id_matches_only_exact_content() {
     let view = NotificationView {
         id: 1,
         app_name: "mail".to_owned(),
+        app_key: None,
         summary: "hello".to_owned(),
         body: "body".to_owned(),
         urgency: NotificationUrgency::Normal,

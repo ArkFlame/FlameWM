@@ -149,7 +149,7 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
     use flamewm_session_core::diagnostics::{
-        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
     };
     let fallback = PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -597,27 +597,29 @@ impl NotificationHost {
         if event.surface != self.surface {
             return false;
         }
+        // The card body carries no action: a click on it changes nothing, not even dismissal.
+        // Only the explicit close and mute controls and the client's own buttons act.
         if let Some(notification) = self.visible.as_ref() {
-            // Body click invokes `default` when the client sent one, else dismisses.
+            let id = notification.id;
+            let app_key = notification.app_key.clone();
             let outcome = match event.action.action.as_str() {
-                // Secondary release dismisses the card, like the centre's dismiss control.
-                action
-                    if notification_center::is_secondary_dismiss(action, event.action.button) =>
-                {
-                    self.provider.dismiss(notification.id)
+                "notification.close" => self.provider.dismiss(id).map(drop),
+                "notification.mute" => {
+                    if let Some(key) = app_key.as_deref() {
+                        self.set_source_muted(key, true);
+                    }
+                    Ok(())
                 }
-                "notification.dismiss" if notification.default_action => self
-                    .provider
-                    .invoke_action(notification.id, notifications::DEFAULT_ACTION_KEY),
-                "notification.dismiss" => self.provider.dismiss(notification.id),
-                action => match action
-                    .strip_prefix("notification.action.")
-                    .and_then(|index| index.parse::<usize>().ok())
-                    .and_then(|index| notification.actions.get(index.wrapping_sub(1)))
-                {
-                    Some(button) => self.provider.invoke_action(notification.id, &button.key),
-                    None => return false,
-                },
+                action => {
+                    let Some(button) = action
+                        .strip_prefix("notification.action.")
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| notification.actions.get(index.wrapping_sub(1)))
+                    else {
+                        return false;
+                    };
+                    self.provider.invoke_action(id, &button.key).map(drop)
+                }
             };
             if let Err(error) = outcome {
                 eprintln!(
@@ -625,7 +627,7 @@ impl NotificationHost {
                     error.message
                 );
             }
-        } else if event.action.action != "notification.dismiss" {
+        } else if event.action.action != "notification.close" {
             return false;
         }
         if let Err(error) = self.tick(runtime, None) {
@@ -736,6 +738,23 @@ impl NotificationHost {
         Ok(center)
     }
 
+    /// Mutes or unmutes one source by identity. Muting also closes its live popups; nothing else
+    /// (the source application, its tasks, other sources, history) is touched.
+    fn set_source_muted(&mut self, app_key: &str, muted: bool) {
+        if !self.provider.set_app_muted(app_key, muted) {
+            eprintln!("flamewm-shell: notification mute list is full");
+            return;
+        }
+        if muted {
+            if let Err(error) = self.provider.dismiss_app(app_key) {
+                eprintln!(
+                    "flamewm-shell: closing muted notifications failed: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
     fn apply_center_command(
         &mut self,
         command: notification_center::Command,
@@ -767,10 +786,23 @@ impl NotificationHost {
                 self.provider.set_dnd(enabled);
             }
             Command::ToggleGroupMute(index) => {
-                if let Some(group) = self.center_view.groups.get(index) {
-                    if !self.provider.set_app_muted(&group.app_name, !group.muted) {
-                        eprintln!("flamewm-shell: notification mute list is full");
-                    }
+                let target = self
+                    .center_view
+                    .groups
+                    .get(index)
+                    .and_then(|group| Some((group.app_key.clone()?, group.muted)));
+                if let Some((key, muted)) = target {
+                    self.set_source_muted(&key, !muted);
+                }
+            }
+            Command::UnmuteApp(index) => {
+                let key = self
+                    .center_view
+                    .muted_apps
+                    .get(index)
+                    .map(|app| app.app_key.clone());
+                if let Some(key) = key {
+                    self.set_source_muted(&key, false);
                 }
             }
             Command::DismissItem { group, item } => {
@@ -1306,6 +1338,8 @@ impl NotificationHost {
                             None => document.visible(id, false)?,
                         }
                     }
+                    // Mute needs a stable identity; an unidentified source can only be closed.
+                    document.visible("notification-mute", notification.app_key.is_some())?;
                     document.visible("notification-progress", notification.progress.is_some())?;
                     document.visible(
                         "notification-urgency-critical",
