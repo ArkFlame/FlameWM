@@ -618,7 +618,7 @@ pub const POINTER_SPEED_MAX: i8 = 100;
 /// are exactly the granularity a user can tell apart, and libinput itself snaps a requested speed to
 /// the closest step it implements. Any value inside [`POINTER_SPEED_MIN`]`..=`[`POINTER_SPEED_MAX`]
 /// still validates, so a hand-edited profile is never rejected for being finer than the panel.
-pub const POINTER_SPEED_CHOICES: [i64; 6] = [-100, -50, -20, 0, 50, 100];
+pub const POINTER_SPEED_CHOICES: [i64; 5] = [-100, -20, 0, 50, 100];
 
 /// Node id of one `pointerSpeed` segment, the single source for the markup and its projection.
 #[must_use]
