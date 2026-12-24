@@ -13,11 +13,11 @@ use calloop::generic::Generic;
 use calloop::{Interest, Mode as CalloopMode, PostAction, RegistrationToken};
 use smithay::backend::renderer::sync::Fence;
 use smithay::reexports::wayland_server::Resource as _;
+use crate::commit_gate;
+use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::compositor::{Blocker, BlockerState, add_blocker, with_states};
-use smithay::wayland::drm_syncobj::{
-    DrmSyncPointBlocker, DrmSyncPointSource, DrmSyncobjCachedState,
-};
+use smithay::wayland::compositor::{add_pre_commit_hook, with_states};
+use smithay::wayland::drm_syncobj::{DrmSyncPointSource, DrmSyncobjCachedState};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -58,58 +58,36 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// Smithay's `DrmSyncPointBlocker` reports `Released` only when its eventfd source runs. If the
-/// source cannot be registered, a plain blocker would stay `Pending` and freeze the client's
-/// transaction forever. This wrapper keeps Smithay's blocker for the normal path and exposes an
-/// explicit release override for the failure path, which degrades that frame to implicit sync.
-struct RescuableBlocker {
-    inner: DrmSyncPointBlocker,
-    released: Arc<AtomicBool>,
+/// Registers the commit gate's pre-commit hook once per surface, from `new_surface`. The hook runs
+/// while the commit's own transaction is still open, so the acquire blocker it attaches gates this
+/// commit. Attaching it from `commit` instead gates the next one: smithay applies the commit and
+/// then calls `commit`, after its transaction has already been taken from the surface.
+pub(crate) fn register_surface(surface: &WlSurface) {
+    add_pre_commit_hook::<State, _>(surface, pre_commit_hook);
 }
 
-impl Blocker for RescuableBlocker {
-    fn state(&self) -> BlockerState {
-        rescuable_state(self.released.load(Ordering::SeqCst), self.inner.state())
-    }
-}
-
-fn rescuable_state(released: bool, inner: BlockerState) -> BlockerState {
-    if released {
-        BlockerState::Released
-    } else {
-        inner
-    }
-}
-
-/// Called from the compositor commit handler. A committed acquire point becomes a Smithay
-/// transaction `Blocker`, so the buffer's pending state is applied only after the fence signals;
-/// the eventfd source is kept alive in the loop and released when it fires. If eventfd waits are
-/// unavailable we attach nothing and Smithay's implicit `EGLFence` path remains authoritative.
-pub(crate) fn on_commit(surface: &WlSurface) {
-    let Some(point) = with_states(surface, |states| {
+/// Pre-commit hook body. A committed acquire point becomes a Smithay transaction `Blocker`, so the
+/// buffer's pending state is applied only after the fence signals. The eventfd source is kept alive
+/// in the loop and releases the blocker when it fires. If the source cannot be armed, the failure
+/// path releases the blocker explicitly and the commit degrades to implicit sync. The gate also
+/// supersedes older blocked commits of a lone surface when this commit brings a new buffer.
+fn pre_commit_hook(_state: &mut State, _dh: &DisplayHandle, surface: &WlSurface) {
+    let point = with_states(surface, |states| {
         let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
-        guard.current().acquire_point.clone()
-    }) else {
-        return;
-    };
-    if point.is_signaled() {
-        return;
-    }
-    let Ok((blocker, source)) = point.generate_blocker() else {
-        return;
-    };
-    let released = Arc::new(AtomicBool::new(false));
-    add_blocker(
-        surface,
-        RescuableBlocker {
-            inner: blocker,
-            released: Arc::clone(&released),
-        },
-    );
-    PENDING_SYNCOBJ.with(|pending| {
-        pending
-            .borrow_mut()
-            .push((surface.clone(), source, released));
+        guard.pending().acquire_point.clone()
+    });
+    commit_gate::pre_commit(surface, point.is_some(), |released| {
+        let point = point?;
+        if point.is_signaled() {
+            return None;
+        }
+        let (blocker, source) = point.generate_blocker().ok()?;
+        PENDING_SYNCOBJ.with(|pending| {
+            pending
+                .borrow_mut()
+                .push((surface.clone(), source, Arc::clone(released)));
+        });
+        Some(Box::new(blocker))
     });
 }
 
@@ -507,10 +485,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockerState, HeldFrame, Readiness, SyncWait, has_pending, held_frame_action,
-        legacy_wait_budget, legacy_wait_cap_from_env, rescuable_state, sync_wait_budget,
-        sync_wait_outcome,
+        HeldFrame, Readiness, SyncWait, has_pending, held_frame_action, legacy_wait_budget,
+        legacy_wait_cap_from_env, sync_wait_budget, sync_wait_outcome,
     };
+    use crate::commit_gate::gated_state;
+    use smithay::wayland::compositor::BlockerState;
     use std::time::Duration;
 
     #[test]
@@ -677,11 +656,11 @@ mod tests {
     #[test]
     fn a_failed_source_registration_releases_the_blocker() {
         assert_eq!(
-            rescuable_state(false, BlockerState::Pending),
+            gated_state(false, false, BlockerState::Pending),
             BlockerState::Pending
         );
         assert_eq!(
-            rescuable_state(true, BlockerState::Pending),
+            gated_state(false, true, BlockerState::Pending),
             BlockerState::Released
         );
     }
