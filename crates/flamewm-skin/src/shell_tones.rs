@@ -225,6 +225,18 @@ pub const FIXED_TONES: &[FixedTone] = &[
         a(0x0000_0000, 0x26),
     ),
     t(
+        "--c-ffffff14",
+        ToneRole::Hover,
+        a(0x00ff_ffff, 0x14),
+        a(0x0000_0000, 0x14),
+    ),
+    t(
+        "--c-ffffff24",
+        ToneRole::Hover,
+        a(0x00ff_ffff, 0x24),
+        a(0x0000_0000, 0x24),
+    ),
+    t(
         "--c-ffffff1f",
         ToneRole::Hover,
         a(0x00ff_ffff, 0x1f),
