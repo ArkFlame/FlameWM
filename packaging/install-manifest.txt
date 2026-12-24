@@ -15,6 +15,7 @@
 .target/release/flamewm-imageviewer      usr/bin/flamewm-imageviewer
 .target/release/flamewm-archiver           usr/bin/flamewm-archiver
 .target/release/flamewm-render-x11       usr/bin/flamewm-render-x11
+.target/release/flamewm-gpu-helper       usr/bin/flamewm-gpu-helper
 .target/release/flamewm-render-compile   usr/bin/flamewm-render-compile
 .target/release/flamewm-render-inspect   usr/bin/flamewm-render-inspect
 .target/release/flamewm-lock             usr/bin/flamewm-lock

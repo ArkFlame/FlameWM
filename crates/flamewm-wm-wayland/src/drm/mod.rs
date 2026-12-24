@@ -681,11 +681,19 @@ fn presentation_line(stats: &PresentationStats) -> String {
 }
 
 /// Whether a pass changed anything worth a log line. Frame counters move on every flip, so a pass that
-/// only presented a frame stays silent; every other counter still logs as before.
+/// only presented a frame stays silent. A rejection is steady-state on every desktop frame (`not_fullscreen`),
+/// so repeats of a reason already in the table only move its count and stay silent; a reason appearing for
+/// the first time still logs. Every other counter still logs as before.
 fn presentation_worth_logging(before: &PresentationStats, after: &PresentationStats) -> bool {
     let mut quiet = *after;
     quiet.frames_composited = before.frames_composited;
     quiet.frames_directly_presented = before.frames_directly_presented;
+    quiet.scanout_rejected = before.scanout_rejected;
+    for (slot, old) in quiet.rejections.iter_mut().zip(before.rejections.iter()) {
+        if slot.0 == old.0 {
+            slot.1 = old.1;
+        }
+    }
     quiet != *before
 }
 
@@ -5829,14 +5837,27 @@ mod presentation_log_tests {
     use super::{PresentationStats, presentation_worth_logging};
 
     #[test]
-    fn a_plain_flip_does_not_log_but_a_rejection_does() {
+    fn a_plain_flip_does_not_log_but_a_new_rejection_reason_does() {
         let before = PresentationStats::EMPTY;
         let mut flipped = before;
         flipped.frames_composited += 1;
         assert!(!presentation_worth_logging(&before, &flipped));
         let mut rejected = flipped;
         rejected.scanout_rejected += 1;
+        rejected.rejections[0] = ("not_fullscreen", 1);
         assert!(presentation_worth_logging(&flipped, &rejected));
+    }
+
+    #[test]
+    fn a_repeated_steady_rejection_reason_stays_silent() {
+        // Every desktop frame is `not_fullscreen`: 133k identical lines in one session before this gate.
+        let mut before = PresentationStats::EMPTY;
+        before.scanout_rejected = 5;
+        before.rejections[0] = ("not_fullscreen", 5);
+        let mut after = before;
+        after.scanout_rejected += 1;
+        after.rejections[0].1 += 1;
+        assert!(!presentation_worth_logging(&before, &after));
     }
 }
 
