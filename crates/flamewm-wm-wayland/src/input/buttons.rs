@@ -373,10 +373,7 @@ impl State {
     pub(super) fn run_titlebar_button(&mut self, id: WindowId, button: Button) {
         match button {
             Button::Close => self.close_window(id),
-            Button::Minimize => {
-                self.model.minimize(id);
-                self.refocus();
-            }
+            Button::Minimize => self.minimize_window(id),
             Button::Maximize => self.toggle_maximize(id),
         }
     }

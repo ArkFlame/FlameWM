@@ -1341,10 +1341,7 @@ impl XdgShellHandler for State {
             {
                 self.dismiss_popup_grab();
             }
-            self.model.minimize(id);
-            if self.focused == Some(id) {
-                self.refocus();
-            }
+            self.minimize_window(id);
         }
     }
 

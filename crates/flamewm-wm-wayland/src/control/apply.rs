@@ -24,10 +24,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.set_focus(Some(id));
         }
         Command::Minimize(id) => {
-            state.model.minimize(id);
-            if state.focused == Some(id) {
-                state.refocus();
-            }
+            state.minimize_window(id);
         }
         Command::Restore(id) => {
             state.model.restore(id);

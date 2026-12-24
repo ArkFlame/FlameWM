@@ -2622,6 +2622,19 @@ mod geometry_transaction_tests {
         assert!(!txn.is_waiting());
         assert!(!txn.is_duplicate(11, key));
     }
+
+    #[test]
+    fn hiding_one_window_does_not_cancel_another_windows_configure() {
+        let key = GeometryKey::new((640, 480), true, false, false, false);
+        let mut txn = GeometryTransaction::default();
+        txn.begin(12, key, 45, Instant::now());
+
+        // Refocus may already have issued a configure to the next visible window.
+        txn.forget(11);
+        assert_eq!(txn.waiting_id(), Some(12));
+        txn.forget(12);
+        assert!(!txn.is_waiting());
+    }
 }
 
 #[cfg(test)]
