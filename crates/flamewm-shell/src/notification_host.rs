@@ -151,7 +151,7 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
     use flamewm_session_core::diagnostics::{
-        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
+        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
     };
     let fallback = PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1337,7 +1337,11 @@ impl NotificationHost {
         self.project_icon(runtime, next.as_ref())?;
         if let Some(notification) = next {
             // "App · 18:34": the receive time of the newest toast, in local time.
-            let app_line = match self.provider.newest_active_received_ms().and_then(clock_text) {
+            let app_line = match self
+                .provider
+                .newest_active_received_ms()
+                .and_then(clock_text)
+            {
                 Some(stamp) => format!("{} · {stamp}", display_text(&notification.app_name, 80)),
                 None => display_text(&notification.app_name, 80).into_owned(),
             };
@@ -1383,7 +1387,13 @@ impl NotificationHost {
                 .map_err(|error| format!("project notification: {error:?}"))?;
             let rect = self.toast_rect();
             runtime
-                .move_resize(self.surface, rect.x, rect.y, rect.width as u32, rect.height as u32)
+                .move_resize(
+                    self.surface,
+                    rect.x,
+                    rect.y,
+                    rect.width as u32,
+                    rect.height as u32,
+                )
                 .map_err(|error| format!("resize notification: {error:?}"))?;
             runtime
                 .show(self.surface)
@@ -1400,7 +1410,11 @@ impl NotificationHost {
 /// Local `HH:MM` for a receive time in Unix milliseconds; `None` when it is out of range.
 fn clock_text(received_at_ms: u64) -> Option<String> {
     let time = chrono::DateTime::from_timestamp_millis(i64::try_from(received_at_ms).ok()?)?;
-    Some(time.with_timezone(&chrono::Local).format("%H:%M").to_string())
+    Some(
+        time.with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string(),
+    )
 }
 
 pub(super) fn display_text(value: &str, max_chars: usize) -> Cow<'_, str> {

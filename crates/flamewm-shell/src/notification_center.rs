@@ -1229,10 +1229,8 @@ mod keyboard_tests {
     #[test]
     fn centre_progress_track_is_a_progressbar() {
         let template = include_str!("../../../ui/shell/notification-center.html");
-        assert!(
-            template
-                .contains(r#"id="nc-item-1-2-progress" class="nc-progress" role="progressbar""#)
-        );
+        assert!(template
+            .contains(r#"id="nc-item-1-2-progress" class="nc-progress" role="progressbar""#));
     }
 }
 
