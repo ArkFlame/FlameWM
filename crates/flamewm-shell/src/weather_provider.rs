@@ -1,9 +1,8 @@
 //! Open-Meteo provider and `CurlFetcher` for the weather data layer.
 //!
 //! LICENSING: Open-Meteo's free API is for noncommercial use only and its data
-//! requires attribution ([`OPEN_METEO_ATTRIBUTION`]). Check the current terms
-//! before shipping commercially, and show the attribution wherever forecast data
-//! is displayed.
+//! requires attribution, shown with the Weather toggle in Settings. Check the current
+//! terms before shipping commercially.
 //!
 //! [`CurlFetcher`] runs the system curl binary directly (no shell) with bounded
 //! time and response size. URLs are never logged, and stderr is discarded.
@@ -16,7 +15,6 @@ use flamewm_weather::weather::{
     WeatherSnapshot,
 };
 
-pub use flamewm_weather::weather::OPEN_METEO_ATTRIBUTION;
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_FORECAST_DAYS: usize = 7;
 const SEARCH_RESULTS: usize = 5;

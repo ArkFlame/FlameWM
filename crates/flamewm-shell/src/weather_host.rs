@@ -1052,6 +1052,7 @@ mod flow_tests {
             &feed.settings,
             &LocationSearch::default(),
             VEIL,
+            true,
         )
         .unwrap();
         doc

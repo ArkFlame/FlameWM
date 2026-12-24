@@ -353,8 +353,7 @@ fn widget_slots() -> String {
 <div id=\"{w}-weather-head\" class=\"widget-weather-head\">\
 <div id=\"{w}-weather-left\" class=\"widget-weather-left\"><div id=\"{w}-weather-city\" class=\"widget-weather-city\">&#8203;</div><div id=\"{w}-weather-temp\" class=\"widget-weather-temp\">&#8203;</div></div>\
 <div id=\"{w}-weather-right\" class=\"widget-weather-right\"><div id=\"{w}-weather-condition\" class=\"widget-weather-condition\">&#8203;</div><div id=\"{w}-weather-range\" class=\"widget-weather-range\">&#8203;</div></div>\
-</div><div id=\"{w}-weather-hours\" class=\"widget-weather-hours\">{hours}</div>\
-<div id=\"{w}-weather-attr\" class=\"widget-weather-attr\" hidden>&#8203;</div></div>"
+</div><div id=\"{w}-weather-hours\" class=\"widget-weather-hours\">{hours}</div></div>"
             );
             let weekdays: String = WEEKDAY_INITIALS
                 .iter()

@@ -97,7 +97,6 @@ body#desktop-menu-popup { background:transparent; }
 .widget-weather-condition { font-size:14px; font-weight:600; white-space:nowrap; }
 .widget-weather-range { font-size:13px; font-weight:600; white-space:nowrap; opacity:0.85; }
 .widget-weather-hours { display:flex; flex-direction:row; justify-content:space-between; }
-.widget-weather-attr { font-size:10px; font-weight:600; white-space:normal; opacity:0.85; }
 .widget-weather-hour { display:flex; flex-direction:column; align-items:center; gap:2px; flex-grow:1; }
 .widget-weather-hour-time { font-size:12px; font-weight:600; white-space:nowrap; }
 .widget-weather-hour-temp { font-size:14px; font-weight:600; white-space:nowrap; }

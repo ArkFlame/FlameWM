@@ -3,8 +3,7 @@
 //! Providers implement [`WeatherProvider`]. The Open-Meteo provider lives in
 //! flamewm-shell (`weather_provider.rs`). LICENSING: Open-Meteo's free API is for noncommercial use
 //! only and its data requires attribution ([`OPEN_METEO_ATTRIBUTION`]). Check
-//! the current terms before shipping commercially, and show the attribution
-//! wherever forecast data is displayed.
+//! the current terms before shipping commercially. FlameWM shows attribution in Settings.
 //!
 //! Network access is isolated behind [`HttpGet`]; no network code lives here.
 //!
@@ -16,7 +15,7 @@ use std::fmt::Write as _;
 
 const NAME_MAX_CHARS: usize = 80;
 
-/// Attribution required wherever Open-Meteo forecast data is shown.
+/// Attribution shown beside the Weather toggle in Settings.
 pub const OPEN_METEO_ATTRIBUTION: &str = "Weather data by Open-Meteo.com (CC BY 4.0)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

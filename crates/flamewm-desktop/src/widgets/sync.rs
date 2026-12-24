@@ -524,7 +524,6 @@ pub(super) fn sync_weather(
     let temp_id = NodeId::new(format_args!("{id}-weather-temp"));
     let condition_id = NodeId::new(format_args!("{id}-weather-condition"));
     let range_id = NodeId::new(format_args!("{id}-weather-range"));
-    let attr_id = NodeId::new(format_args!("{id}-weather-attr"));
     document.text(
         city_id.as_str(),
         ellipsize(&view.location, 15.0, true, city_width),
@@ -536,8 +535,6 @@ pub(super) fn sync_weather(
     document.foreground(temp_id.as_str(), text)?;
     document.foreground(condition_id.as_str(), text)?;
     document.foreground(range_id.as_str(), text)?;
-    document.text_ref(attr_id.as_str(), view.attribution.unwrap_or(EMPTY_TEXT))?;
-    document.visible(attr_id.as_str(), view.attribution.is_some())?;
     // Cards under 300 px wide (one 2x2 cell) have no room beside the city name.
     document.visible(
         NodeId::new(format_args!("{id}-weather-right")).as_str(),

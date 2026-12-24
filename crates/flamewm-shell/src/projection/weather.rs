@@ -7,6 +7,7 @@
 use super::*;
 use crate::weather_host::{LocationSearch, SearchStatus};
 use flamewm_weather::weather::{TemperatureUnit, WeatherCondition, WeatherSettings, WeatherState};
+use flamewm_weather::weather_tint::icon_tint_variable;
 pub use flamewm_weather::weather_view::{
     condition_label, place_name, popup_view, tray_view, WEATHER_DAY_ROWS,
 };
@@ -20,12 +21,13 @@ pub fn icon_suffix(condition: WeatherCondition) -> &'static str {
         .unwrap_or("none-available")
 }
 
-/// One icon node per condition under `prefix`; only `active` is visible, and only when `shown`.
+/// Show and tint only the active glyph, clearing any old tint when state or settings change.
 fn set_icons(
     document: &mut impl UiDocumentAccess,
     prefix: &str,
     active: Option<WeatherCondition>,
     shown: bool,
+    tint: Option<&str>,
 ) -> Result<(), String> {
     // One buffer for the whole condition sweep: the id is rewritten in place, not reallocated.
     let mut id = String::with_capacity(prefix.len() + 24);
@@ -33,24 +35,9 @@ fn set_icons(
         id.clear();
         id.push_str(prefix);
         id.push_str(icon_suffix(condition));
-        document.visible(&id, shown && active == Some(condition))?;
-    }
-    Ok(())
-}
-
-/// Only the active icon carries a tint: its foreground is bound to the `--weather-*` variable
-/// (colours live in `:root` of the shell sheet). `None` clears it, so the glyph inherits the bar colour.
-fn set_icon_tints(
-    document: &mut impl UiDocumentAccess,
-    active: WeatherCondition,
-    tint: Option<&'static str>,
-) -> Result<(), String> {
-    let mut id = String::with_capacity(32);
-    for condition in WeatherCondition::ALL {
-        id.clear();
-        id.push_str("tray-weather-");
-        id.push_str(icon_suffix(condition));
-        match tint.filter(|_| condition == active) {
+        let visible = shown && active == Some(condition);
+        document.visible(&id, visible)?;
+        match tint.filter(|_| visible) {
             Some(name) => document.foreground_variable(&id, name)?,
             None => document.foreground_clear(&id)?,
         }
@@ -75,8 +62,8 @@ pub fn project_weather_tray(
         "tray-weather-",
         Some(view.condition),
         view.visible,
+        view.tint,
     )?;
-    set_icon_tints(document, view.condition, view.tint)?;
     document.text_ref("tray-weather-temp", &view.temperature)
 }
 
@@ -105,7 +92,7 @@ fn search_status_text(status: SearchStatus) -> &'static str {
     }
 }
 
-/// Weather popup body for every state, with the Open-Meteo attribution.
+/// Weather popup body for every state.
 /// `veil` is the surface colour used to dim an offline snapshot.
 pub fn project_weather_popup(
     document: &mut impl UiDocumentAccess,
@@ -113,6 +100,7 @@ pub fn project_weather_popup(
     settings: &WeatherSettings,
     search: &LocationSearch,
     veil: UiColor,
+    tint: bool,
 ) -> Result<(), String> {
     let view = popup_view(state, settings);
     let picker = picker_open(search);
@@ -120,7 +108,21 @@ pub fn project_weather_popup(
     document.text("weather-temp", view.temperature)?;
     document.text_ref("weather-condition", condition_label(view.condition))?;
     document.text("weather-state", view.status)?;
-    set_icons(document, "weather-icon-", Some(view.condition), true)?;
+    let is_day = match state {
+        WeatherState::Ready(snapshot) | WeatherState::Offline(Some(snapshot)) => snapshot.is_day,
+        _ => true,
+    };
+    set_icons(
+        document,
+        "weather-icon-",
+        Some(view.condition),
+        true,
+        if tint {
+            icon_tint_variable(view.condition, is_day)
+        } else {
+            None
+        },
+    )?;
     // One id buffer for the day and result rows: each id is written twice (text + visibility)
     // from the same buffer instead of formatting it twice per row.
     let mut id = String::with_capacity(32);
@@ -137,7 +139,14 @@ pub fn project_weather_popup(
         document.visible(&id, shown)?;
         id.clear();
         let _ = write!(id, "weather-day-{row}-icon-");
-        set_icons(document, &id, day.map(|d| d.condition), shown)?;
+        set_icons(
+            document,
+            &id,
+            day.map(|d| d.condition),
+            shown,
+            day.filter(|_| tint)
+                .and_then(|d| icon_tint_variable(d.condition, true)),
+        )?;
     }
     document.visible("weather-offline-veil", offline_dimmed(state))?;
     document.background("weather-offline-veil", UiColor { a: 160, ..veil })?;
@@ -162,11 +171,7 @@ pub fn project_weather_popup(
         ""
     };
     document.text_ref("weather-search-status", status)?;
-    document.visible("weather-search-status", !status.is_empty())?;
-    document.text_ref(
-        "weather-attribution",
-        crate::weather_provider::OPEN_METEO_ATTRIBUTION,
-    )
+    document.visible("weather-search-status", !status.is_empty())
 }
 
 #[cfg(test)]
@@ -348,30 +353,39 @@ mod tests {
     }
 
     #[test]
-    fn popup_projection_hides_unused_rows_and_shows_attribution() {
+    fn popup_projection_tints_current_and_visible_forecast_icons() {
         let mut doc = Recorder::default();
-        project_weather_popup(
-            &mut doc,
-            &WeatherState::Ready(snapshot(2)),
-            &settings(TemperatureUnit::Celsius),
-            &LocationSearch::default(),
-            UiColor {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255,
-            },
-        )
-        .unwrap();
+        let state = WeatherState::Ready(WeatherSnapshot {
+            condition: WeatherCondition::Clear,
+            is_day: false,
+            ..snapshot(2)
+        });
+        let settings = settings(TemperatureUnit::Celsius);
+        let search = LocationSearch::default();
+        let veil = UiColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        project_weather_popup(&mut doc, &state, &settings, &search, veil, true).unwrap();
         assert_eq!(doc.texts["weather-day-1-name"], "Fri");
         assert!(doc.visible["weather-day-1-icon-showers"]);
         assert_eq!(doc.texts["weather-day-3-name"], "");
         assert!(!doc.visible["weather-day-3-icon-showers"]);
         assert_eq!(
-            doc.texts["weather-attribution"],
-            crate::weather_provider::OPEN_METEO_ATTRIBUTION
+            doc.foreground_variables["weather-icon-clear"],
+            "--weather-clear-night"
         );
+        assert_eq!(
+            doc.foreground_variables["weather-day-1-icon-showers"],
+            "--weather-rain"
+        );
+        assert_eq!(doc.foreground_variables.len(), 3);
         assert_eq!(doc.texts["weather-state"], "");
+        let mut untinted = Recorder::default();
+        project_weather_popup(&mut untinted, &state, &settings, &search, veil, false).unwrap();
+        assert_eq!(untinted.foreground_variables.len(), 0);
     }
 
     #[test]
@@ -391,9 +405,14 @@ mod tests {
             &settings(TemperatureUnit::Celsius),
             &search,
             veil,
+            true,
         )
         .unwrap();
         assert!(!doc.visible["weather-day-1-name"]);
+        assert!(
+            !doc.foreground_variables
+                .contains_key("weather-day-1-icon-showers")
+        );
         assert_eq!(doc.texts["weather-result-1"], "Berlin, Germany");
         assert!(doc.visible["weather-result-1"]);
         assert!(!doc.visible["weather-result-2"]);
@@ -410,6 +429,7 @@ mod tests {
             &settings(TemperatureUnit::Celsius),
             &searching,
             veil,
+            true,
         )
         .unwrap();
         assert_eq!(busy.texts["weather-search-status"], "Searching...");

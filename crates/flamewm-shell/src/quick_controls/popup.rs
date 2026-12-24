@@ -184,17 +184,22 @@ mod tests {
 
     #[test]
     fn scaled_device_output_right_edge_is_exact() {
-        // 125% scale: device-pixel output 2400 wide; no rounding drift at the edge.
-        let output = Rect::new(0, 0, 2400, 1500);
-        let anchor = Rect::new(2000, 1456, 40, 44);
+        // 125% scale on a secondary output left of the primary.
+        let output = Rect::new(-2400, 0, 2400, 1456);
+        let anchor = Rect::new(-400, 1456, 40, 44);
         let req = request(
-            QuickControlKind::Calendar,
+            QuickControlKind::Weather,
             anchor,
             output,
             PanelEdge::Bottom,
         );
-        let rect = fit_helper(&req, Size::new(388, 275)).expect("fit");
-        assert_eq!(rect.right(), 2400);
+        let size = flamewm_shell_core::WEATHER_POPOVER_SIZE;
+        let rect = fit_helper(&req, Size::new(size.width * 5 / 4, size.height * 5 / 4))
+            .expect("fit");
+        assert_eq!(rect.right(), output.right());
+        assert!(rect.x >= output.x);
+        assert!(rect.y >= output.y);
+        assert!(rect.bottom() <= output.bottom());
     }
 
     #[test]

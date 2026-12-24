@@ -93,7 +93,7 @@ pub const BLUETOOTH_POPOVER_SIZE: Size = Size::new(461, 420);
 /// value is an oracle only; it still tracks the CSS declaration.
 pub const BATTERY_POPOVER_SIZE: Size = Size::new(300, 184);
 /// Weather popup: 300x320 logical px (matches ui/shell/weather.html root).
-pub const WEATHER_POPOVER_SIZE: Size = Size::new(300, 320);
+pub const WEATHER_POPOVER_SIZE: Size = Size::new(244, 300);
 /// AI usage card: two provider rows with a percent bar, reset text and last-updated line.
 pub const USAGE_POPOVER_SIZE: Size = Size::new(300, 280);
 

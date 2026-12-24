@@ -251,6 +251,7 @@ pub(crate) fn project_snapshot(
                     &snapshot.weather.settings,
                     &snapshot.weather_search,
                     crate::settings_projection::surface_background(&snapshot.settings),
+                    flamewm_weather::weather_tint::tint_enabled(Some(&snapshot.settings)),
                 ),
             }
         })

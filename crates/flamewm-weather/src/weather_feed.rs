@@ -2,9 +2,9 @@
 //!
 //! The shell owns fetching, refresh and the weather settings. The widget decodes the same
 //! [`WeatherFeed`] payload the tray reads and projects it through the shared `weather_view`
-//! rules, so temperature, units, status text and attribution cannot drift from the tray.
+//! rules, so temperature, units and status text cannot drift from the tray.
 
-use crate::weather::{OPEN_METEO_ATTRIBUTION, WeatherCondition, WeatherFeed, WeatherState};
+use crate::weather::{WeatherCondition, WeatherFeed, WeatherState};
 use crate::weather_view::{condition_label, popup_view, range_label, tray_view, weekday_label};
 use flamewm_api::weather::WeatherFeedSnapshot;
 
@@ -32,8 +32,6 @@ pub struct WeatherWidgetView {
     pub condition_text: String,
     pub range: String,
     pub days: Vec<WeatherStripDay>,
-    /// Open-Meteo attribution, present exactly when forecast data is shown.
-    pub attribution: Option<&'static str>,
 }
 
 impl WeatherWidgetView {
@@ -45,7 +43,6 @@ impl WeatherWidgetView {
             condition_text: NO_DATA_TEXT.to_owned(),
             range: "H:-- L:--".to_owned(),
             days: Vec::new(),
-            attribution: None,
         }
     }
 }
@@ -71,10 +68,6 @@ pub fn weather_widget_view(feed: &WeatherFeedSnapshot) -> WeatherWidgetView {
             .collect(),
         _ => Vec::new(),
     };
-    let has_data = matches!(
-        decoded.state,
-        WeatherState::Ready(_) | WeatherState::Offline(Some(_))
-    );
     WeatherWidgetView {
         location: if popup.location.is_empty() {
             DEFAULT_TITLE.to_owned()
@@ -90,7 +83,6 @@ pub fn weather_widget_view(feed: &WeatherFeedSnapshot) -> WeatherWidgetView {
         },
         range: range_label(&decoded.state, units),
         days,
-        attribution: has_data.then_some(OPEN_METEO_ATTRIBUTION),
     }
 }
 
@@ -98,8 +90,7 @@ pub fn weather_widget_view(feed: &WeatherFeedSnapshot) -> WeatherWidgetView {
 mod tests {
     use super::*;
     use crate::weather::{
-        DayForecast, OPEN_METEO_ATTRIBUTION, TemperatureUnit, WeatherLocation, WeatherSettings,
-        WeatherSnapshot,
+        DayForecast, TemperatureUnit, WeatherLocation, WeatherSettings, WeatherSnapshot,
     };
 
     fn feed_of(
@@ -154,7 +145,6 @@ mod tests {
             });
             assert_eq!(view.condition_text, NO_DATA_TEXT);
             assert_eq!(view.temperature, "--");
-            assert!(view.attribution.is_none());
             assert_eq!(view.days, []);
         }
     }
@@ -189,7 +179,6 @@ mod tests {
         assert_eq!(view.location, "Oslo, Norway");
         assert_eq!(view.condition_text, "Clear");
         assert_eq!(view.range, "H:68\u{b0} L:41\u{b0}");
-        assert_eq!(view.attribution, Some(OPEN_METEO_ATTRIBUTION));
     }
 
     #[test]
@@ -214,7 +203,6 @@ mod tests {
         ));
         assert_eq!(view.condition_text, "Offline");
         assert_eq!(view.temperature, "20\u{b0}");
-        assert_eq!(view.attribution, Some(OPEN_METEO_ATTRIBUTION));
     }
 
     #[test]
@@ -228,6 +216,5 @@ mod tests {
         assert_eq!(view.condition_text, "Loading...");
         assert_eq!(view.range, "H:-- L:--");
         assert_eq!(view.days, []);
-        assert!(view.attribution.is_none());
     }
 }

@@ -228,6 +228,37 @@ mod popup_contract_tests {
         }
     }
 
+    #[test]
+    fn weather_search_spans_the_compact_popup() {
+        let document = flamewm_ui_x11::decode_document(artifact_bytes(PopupRole::Weather))
+            .expect("weather artifact must decode");
+        let size = expected_intrinsic(PopupRole::Weather);
+        let viewport = (size.width as f32, size.height as f32);
+        let (x, _, width, height) = document
+            .layout_box_by_id("weather-popup", viewport)
+            .expect("popup box");
+        let (search_x, _, search_width, _) = document
+            .layout_box_by_id("weather-search", viewport)
+            .expect("search box");
+        assert!((width - viewport.0).abs() < 1.0);
+        assert!((height - viewport.1).abs() < 1.0);
+        assert!((search_x - x - 8.0).abs() <= 1.0);
+        assert!((x + width - search_x - search_width - 8.0).abs() <= 1.0);
+        assert!(!document.has_node("weather-attribution"));
+    }
+
+    #[test]
+    fn weather_attribution_is_in_the_enable_toggle_row() {
+        let markup = include_str!("../../../ui/settings.html");
+        let (before_toggle, _) = markup
+            .split_once("id=\"weather-enabled-on\"")
+            .expect("Weather toggle");
+        let (_, row) = before_toggle
+            .rsplit_once("<div class=\"setting-block\">")
+            .expect("Weather setting row");
+        assert!(row.contains(flamewm_weather::weather::OPEN_METEO_ATTRIBUTION));
+    }
+
     // CONTRACT-REGRESSION: bottom-panel popup placement matrix at 1350x641.
     // TRIGGER: anchor math or placement API changes in flamewm-shell-core::popup.
     // OBSERVABLE: every popup rect sits above panel top (y=597), right-side popups stay right of midpoint.
