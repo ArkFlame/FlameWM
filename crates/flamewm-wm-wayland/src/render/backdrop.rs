@@ -1658,6 +1658,12 @@ fn sampled_region(rect: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
     )
 }
 
+/// Whether the shared titlebar fill is see-through and so reads the desktop capture. An opaque fill
+/// (alpha 255) or flat glass covers what lies beneath, so no titlebar samples the capture.
+pub(super) fn titlebar_reads_desktop(alpha: u8, flat: bool) -> bool {
+    !flat && alpha < u8::MAX
+}
+
 /// Rects where the desktop capture is sampled, physical, widened by the blur kernel reach.
 ///
 /// Only two things read this capture: a decorated window's titlebar (cropped at the bar rect) and
@@ -1684,11 +1690,15 @@ fn desktop_consumer_regions(
             regions.push(clipped);
         }
     };
+    // An opaque or flat titlebar paints over whatever lies beneath it, so it reads nothing here. Listing
+    // its region anyway let every commit in that band (its own client, or a window above) recapture.
+    let (_, alpha) = titlebar_fill();
+    let titlebars_read_desktop = titlebar_reads_desktop(alpha, glass_flat());
     for id in state.model.visible_top_first_iter() {
         let Some(managed) = state.model.get(id) else {
             continue;
         };
-        if !managed.decorated() {
+        if !titlebars_read_desktop || !managed.decorated() {
             continue;
         }
         let frame = managed.frame();
@@ -2804,5 +2814,19 @@ mod recapture_bench {
             DIMS.1
         ));
         eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod titlebar_gate_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_see_through_titlebar_outside_flat_glass_reads_the_desktop() {
+        assert!(titlebar_reads_desktop(0, false));
+        assert!(titlebar_reads_desktop(254, false));
+        assert!(!titlebar_reads_desktop(u8::MAX, false));
+        assert!(!titlebar_reads_desktop(0, true));
+        assert!(!titlebar_reads_desktop(254, true));
     }
 }
