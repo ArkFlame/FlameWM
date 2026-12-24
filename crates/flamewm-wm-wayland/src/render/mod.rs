@@ -2478,6 +2478,34 @@ fn readback_elements<T>(elements: &[T], cursor_len: usize, overlay_cursor: bool)
     }
 }
 
+/// `FLAMEWM_SCREENCOPY_DIAG=1` prints one line per screencopy readback: the output, its element
+/// counts and the mean colour of the frame it read back. Read once and off by default, so the paint
+/// path pays a cached bool and nothing else.
+fn screencopy_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLAMEWM_SCREENCOPY_DIAG").is_some_and(|value| value != "0")
+    })
+}
+
+/// Mean `R`, `G`, `B` (0..=255) and the share of pixels with a non-zero colour channel, over one
+/// RGBA readback. An all-black capture reads back as zero means and a zero share.
+fn readback_summary(rgba: &[u8]) -> (u64, u64, u64, f64) {
+    let (mut r, mut g, mut b, mut lit) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let pixels = rgba.as_chunks::<4>().0;
+    for px in pixels {
+        r += u64::from(px[0]);
+        g += u64::from(px[1]);
+        b += u64::from(px[2]);
+        lit += u64::from((px[0] | px[1] | px[2]) != 0);
+    }
+    let count = pixels.len() as u64;
+    if count == 0 {
+        return (0, 0, 0, 0.0);
+    }
+    (r / count, g / count, b / count, lit as f64 / count as f64)
+}
+
 /// Answers queued screencopy requests from one readback of the frame about to be shown, for a frame
 /// whose elements start with `cursor_len` cursor entries. Does nothing (no GPU work) when no client
 /// asked for a copy. Copies
@@ -2517,11 +2545,23 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
             continue;
         }
         let draw = readback_elements(elements, cursor_len, overlay_cursor);
+        let copies = group.len();
         // The copies move into the closure only when the readback reaches it. A readback that
         // fails earlier leaves them in `waiting`, so they can still be failed below.
         let mut waiting = Some(group);
         let readback = with_offscreen_pixels(renderer, output, draw, size, |rgba| {
             if let Some(group) = waiting.take() {
+                if screencopy_diag() {
+                    let (r, g, b, lit) = readback_summary(rgba);
+                    eprintln!(
+                        "flamewm-screencopy-diag: output={} size={width}x{height} copies={copies} \
+                         overlay_cursor={overlay_cursor} cursor_prefix={cursor_len} \
+                         elements={} drawn={} mean_rgb={r},{g},{b} lit={lit:.4}",
+                        output.name(),
+                        elements.len(),
+                        draw.len(),
+                    );
+                }
                 crate::screencopy::serve(group, width, height, rgba);
             }
         });
@@ -3406,7 +3446,22 @@ mod outline_tests;
 
 #[cfg(test)]
 mod screencopy_routing_tests {
-    use super::{readback_elements, split_for_output};
+    use super::{readback_elements, readback_summary, split_for_output};
+
+    #[test]
+    fn readback_summary_reports_mean_and_lit_share_of_an_rgba_frame() {
+        // Two pixels: (255, 0, 0, 255) and (0, 0, 0, 255). Mean red 127, lit share one half.
+        let frame = [255, 0, 0, 255, 0, 0, 0, 255];
+        assert_eq!(readback_summary(&frame), (127, 0, 0, 0.5));
+    }
+
+    #[test]
+    fn readback_summary_of_a_black_frame_is_zero_and_empty_input_is_zero() {
+        // A black readback (the symptom under investigation) must read as exactly zero, not NaN.
+        let black = [0, 0, 0, 255].repeat(16);
+        assert_eq!(readback_summary(&black), (0, 0, 0, 0.0));
+        assert_eq!(readback_summary(&[]), (0, 0, 0, 0.0));
+    }
 
     #[test]
     fn copies_for_other_outputs_are_split_off_in_order() {

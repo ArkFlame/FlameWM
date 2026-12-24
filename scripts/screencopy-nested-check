@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Nested screencopy check: a winit FlameWM compositor (software GL) shows one solid Wayland test
+# window, a screenshot reads the desktop back, and the readback must not be black. Passing needs a
+# `flamewm-screencopy-diag` line with a non-zero mean and a lit share, and a written PNG.
+# Runs inside bwrap with a private PID namespace, network namespace and /tmp, under a private D-Bus.
+# Only PIDs this script starts are killed.
+# Usage: scripts/screencopy-nested-check BIN_DIR WORK_DIR
+#   BIN_DIR   debug output dir holding flamewm-wayland, flamewm-screenshot and examples/test_client
+#   WORK_DIR  existing, empty-or-reused directory for logs and the PNG (bound into the sandbox)
+set -uo pipefail
+[[ $# -eq 2 ]] || { sed -n '2,8p' "$0" >&2; exit 2; }
+bin=$(realpath -e "$1") || exit 2
+out=$(realpath -m "$2"); mkdir -p "$out" || exit 2
+command -v bwrap >/dev/null || { echo 'screencopy-nested-check: bwrap is required' >&2; exit 2; }
+
+bwrap --dev-bind / / --tmpfs /tmp --bind "$out" "$out" --proc /proc \
+    --unshare-pid --unshare-net --die-with-parent \
+    /usr/bin/env -i PATH="$bin:/usr/bin:/bin" LANG=C.UTF-8 BIN="$bin" OUT="$out" \
+    timeout 120 dbus-run-session -- bash -c '
+    R="$OUT/rt"; mkdir -p "$R/home" "$R/run"; chmod 700 "$R/run"
+    export HOME="$R/home" XDG_RUNTIME_DIR="$R/run"
+    Xvfb :97 -screen 0 2560x1440x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 & xvfb=$!
+    timeout 20 bash -c "until [ -S /tmp/.X11-unix/X97 ]; do :; done" || { kill "$xvfb"; exit 3; }
+    export DISPLAY=:97
+    FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_SCREENCOPY_DIAG=1 "$BIN/flamewm-wayland" >"$OUT/comp.log" 2>&1 & comp=$!
+    timeout 40 bash -c "until [ -S \$XDG_RUNTIME_DIR/wayland-flame ]; do :; done" || { kill "$comp" "$xvfb"; exit 3; }
+    env -u DISPLAY WAYLAND_DISPLAY=wayland-flame FLAMEWM_TEST_COLOR=FF8800 FLAMEWM_TEST_SIZE=640x400 \
+        FLAMEWM_TEST_HOLD_MS=60000 "$BIN/examples/test_client" >"$OUT/client.log" 2>&1 & client=$!
+    timeout 30 bash -c "until grep -q mapped \"$OUT/client.log\"; do :; done" || { kill "$client" "$comp" "$xvfb"; exit 3; }
+    env -u DISPLAY WAYLAND_DISPLAY=wayland-flame timeout 40 "$BIN/flamewm-screenshot" \
+        --full --no-save --output "$OUT/full.png" >"$OUT/shot.log" 2>&1
+    kill "$client" "$comp" "$xvfb" 2>/dev/null
+    wait 2>/dev/null
+' 2>/dev/null
+status=$?
+
+[[ -s "$out/full.png" ]] || { echo "FAIL: no screenshot written (sandbox exit $status)" >&2; exit 1; }
+# The screenshot takes the last readback served, so that line decides. Its lit share is the
+# decisive field: a black readback reports lit=0.0000 whatever its element list.
+diag=$(grep -a 'flamewm-screencopy-diag:' "$out/comp.log" | tail -n 1)
+echo "diag: ${diag:-none}"
+if [[ -z "$diag" ]] || grep -aq 'lit=0.0000$' <<<"$diag"; then
+    echo "FAIL: screencopy readback is black or missing" >&2
+    exit 1
+fi
+echo "PASS: screencopy readback is non-black ($out/full.png)"
