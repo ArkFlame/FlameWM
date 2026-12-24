@@ -163,6 +163,84 @@ fn flex_grow_fills_available_width() {
     assert!((layout.boxes[1].rect.width - 80.0).abs() < 0.01);
 }
 
+fn flex_test_node(
+    kind: NodeKind,
+    parent: Option<u32>,
+    first_child: Option<u32>,
+    next_sibling: Option<u32>,
+    style: Style,
+    text: &str,
+) -> CompiledNode {
+    CompiledNode {
+        kind,
+        parent,
+        first_child,
+        next_sibling,
+        id: std::borrow::Cow::Borrowed(""),
+        action: std::borrow::Cow::Borrowed(""),
+        text: text.to_string().into(),
+        image: None,
+        style: style.into(),
+        hover_style: None,
+        active_style: None,
+        focus_style: None,
+    }
+}
+
+#[test]
+fn wrapped_grow_item_sets_row_height_at_its_final_width() {
+    // A note in a zero-basis grow column wraps at the width the column gets (300 - 40 = 260),
+    // not at its 96 px minimum. The row and the column are as tall as that painted wrap.
+    let note = "Warning: caps eligible background applications at their CPU quota, so background work can run slower even when the machine has spare capacity.";
+    let row = Style {
+        display: Display::Flex,
+        width: Length::Px(300.0),
+        ..Style::default()
+    };
+    let copy = Style {
+        display: Display::Flex,
+        flex_direction: FlexDirection::Column,
+        width: Length::Px(0.0),
+        flex_grow: 1.0,
+        min_width: Length::Px(96.0),
+        ..Style::default()
+    };
+    let toggle = Style {
+        width: Length::Px(40.0),
+        height: Length::Px(20.0),
+        ..Style::default()
+    };
+    let note_style = Style {
+        text_wrap: crate::model::TextWrap::Wrap,
+        font_size: 14.0,
+        ..Style::default()
+    };
+    let document = CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes: vec![
+            flex_test_node(NodeKind::Element, None, Some(1), None, Style::default(), ""),
+            flex_test_node(NodeKind::Element, Some(0), Some(2), None, row, ""),
+            flex_test_node(NodeKind::Element, Some(1), Some(4), Some(3), copy, ""),
+            flex_test_node(NodeKind::Element, Some(1), None, None, toggle, ""),
+            flex_test_node(NodeKind::Text, Some(2), None, None, note_style, note),
+        ],
+    };
+    let runtime = RuntimeDocument::new(document).unwrap();
+    let layout = LayoutEngine::compute(&runtime, 300.0, 400.0, InteractionState::default());
+    let painted =
+        crate::text_layout::layout_text(note, 14.0, 260.0, crate::model::TextWrap::Wrap, false);
+    let narrow =
+        crate::text_layout::layout_text(note, 14.0, 96.0, crate::model::TextWrap::Wrap, false);
+    assert!(painted.lines.len() > 1);
+    assert!(painted.height < narrow.height);
+    // boxes: 0 root block, 1 row (300 px), 2 copy column, 3 toggle, 4 note text.
+    assert!((layout.boxes[2].rect.width - 260.0).abs() < 0.01);
+    assert!((layout.boxes[1].rect.height - painted.height).abs() < 0.01);
+}
+
 fn metrics(viewport_w: f32, content_w: f32) -> ScrollMetrics {
     LayoutResult::scroll_metrics(
         Rect {

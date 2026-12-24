@@ -169,6 +169,14 @@ impl<'a, 'b> Engine<'a, 'b> {
         )
     }
 
+    /// Size of a flex item whose width is forced to `width`: the main size a row gives it after
+    /// grow. Uncached, because the forced style is not part of the `(index, avail)` cache key.
+    fn measure_at_width(&self, index: u32, style: &Style, width: f32, avail_h: f32) -> (f32, f32) {
+        let mut forced = style.clone();
+        forced.width = Length::Px(width);
+        self.measure_node_uncached(index, width, avail_h, &forced)
+    }
+
     /// Intrinsic size of the flow children of `index` (absolute and hidden children excluded),
     /// ignoring the box's own explicit size. Shared by `measure_node` and `scroll_content_extent`.
     fn flow_extent(&self, index: u32, style: &Style, inner_w: f32, inner_h: f32) -> (f32, f32) {
@@ -178,6 +186,12 @@ impl<'a, 'b> Engine<'a, 'b> {
         match style.display {
             Display::None => return (0.0, 0.0),
             Display::Flex if style.flex_direction == FlexDirection::Row => {
+                // Each item's final width follows `layout_flex`: its base width plus its share of
+                // the free space. A grow item is measured at that width, so text wrapped inside it
+                // sets the row height as painted rather than at its zero-basis minimum.
+                let mut items = Vec::new();
+                let mut base_total = 0.0f32;
+                let mut grow_total = 0.0f32;
                 for child in self.children(index) {
                     let child_style = self.style(child);
                     if child_style.position == Position::Absolute
@@ -185,14 +199,31 @@ impl<'a, 'b> Engine<'a, 'b> {
                     {
                         continue;
                     }
-                    let (cw, ch) = self.measure_node_styled(child, inner_w, inner_h, &child_style);
+                    let measured = self.measure_node_styled(child, inner_w, inner_h, &child_style);
+                    let base = child_style.width.resolve(inner_w).unwrap_or(measured.0);
+                    base_total += base + child_style.margin.horizontal();
+                    grow_total += child_style.flex_grow.max(0.0);
+                    items.push((child, child_style, base, measured));
+                }
+                let gaps = style.gap * items.len().saturating_sub(1) as f32;
+                let free = (inner_w - base_total - gaps).max(0.0);
+                for (child, child_style, base, measured) in items {
+                    let grow = child_style.flex_grow.max(0.0);
+                    let (cw, ch) = if grow > 0.0 && grow_total > 0.0 {
+                        let final_w = clamp_length(
+                            base + free * grow / grow_total,
+                            child_style.min_width,
+                            child_style.max_width,
+                            inner_w,
+                        );
+                        self.measure_at_width(child, &child_style, final_w, inner_h)
+                    } else {
+                        measured
+                    };
                     content_w += cw + child_style.margin.horizontal();
                     content_h = content_h.max(ch + child_style.margin.vertical());
-                    if flow_count > 0 {
-                        content_w += style.gap;
-                    }
-                    flow_count += 1;
                 }
+                content_w += gaps;
             }
             // Block and column flex both stack children along the vertical axis.
             Display::Block | Display::Flex => {
@@ -518,7 +549,17 @@ impl<'a, 'b> Engine<'a, 'b> {
             } else {
                 child_style.width.resolve(width)
             };
-            let measured_cross = if is_row { measured.1 } else { measured.0 };
+            let measured_cross = if is_row {
+                if *flex_grow > 0.0 {
+                    let final_w =
+                        clamp_length(main, child_style.min_width, child_style.max_width, width);
+                    self.measure_at_width(*child, child_style, final_w, height).1
+                } else {
+                    measured.1
+                }
+            } else {
+                measured.0
+            };
             let available_cross =
                 (cross_available - margin_cross_before - margin_cross_after).max(0.0);
             let cross = match (explicit_cross, style.align_items) {
