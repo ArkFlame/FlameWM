@@ -135,6 +135,9 @@ mod default_tests {
         let defaults = PointerControls::default();
         assert_eq!(defaults.speed, 0);
         assert!(!defaults.raw_input);
-        assert_eq!(PointerControls::from_snapshot(&SettingsSnapshot::new(1)), defaults);
+        assert_eq!(
+            PointerControls::from_snapshot(&SettingsSnapshot::new(1)),
+            defaults
+        );
     }
 }
