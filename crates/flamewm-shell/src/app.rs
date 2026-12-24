@@ -55,6 +55,7 @@ mod settings;
 mod slow_op;
 mod start_session;
 mod start_view;
+pub(crate) use start_view::SessionRow;
 mod timers;
 mod tray;
 mod usage;

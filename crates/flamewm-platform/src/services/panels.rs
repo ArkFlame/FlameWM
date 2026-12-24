@@ -6,11 +6,25 @@ use flamewm_api::panels::{
 };
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::{
-    DesktopAppId, ErrorCode, FlameError, FlameResult, OutputId, PanelEdge, TaskEntryId,
+    DesktopAppId, ErrorCode, FlameError, FlameResult, OutputId, PanelEdge, Rect, TaskEntryId,
 };
 
 use crate::panel::{OutputPanel, PanelManager, StartController, TaskbarFrame};
+use crate::scale::{effective_scale, scale_value};
 use crate::task::{TaskEntryKind, TaskStrip};
+
+/// Output geometry arrives in logical px (the compositor's layout space). The panel manager lays
+/// bars out in physical px, because the bar thickness is `logical * scale` physical. Scale the
+/// output rect up once here so both sides of the panel rect use the same unit.
+fn physical_rect(rect: Rect, scale_percent: u16) -> Rect {
+    let scale = |value: i32| scale_value(value, effective_scale(scale_percent));
+    Rect::new(
+        scale(rect.x),
+        scale(rect.y),
+        scale(rect.width),
+        scale(rect.height),
+    )
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PanelService {
@@ -39,8 +53,8 @@ impl PanelService {
             .map(|panel| {
                 (
                     panel.output.clone(),
-                    panel.output_rect,
-                    panel.work_area(),
+                    flamewm_api::panels::logical_rect(panel.output_rect, panel.scale_percent),
+                    flamewm_api::panels::logical_rect(panel.work_area(), panel.scale_percent),
                     self.manager.primary_output() == Some(&panel.output),
                 )
             })
@@ -93,7 +107,7 @@ impl PanelService {
                 );
             let mut panel = OutputPanel::new(
                 output.id.clone(),
-                output.geometry,
+                physical_rect(output.geometry, output.shell_scale_percent),
                 edge,
                 output.shell_scale_percent,
             );
@@ -279,6 +293,7 @@ impl PanelService {
                 edge: panel.edge,
                 logical_size: panel.logical_size,
                 visible: true,
+                // Device px, as the taskbar's CSS width and floating gap expect.
                 geometry: panel.panel_rect(),
                 window: panel.window_rect(),
             })
@@ -507,7 +522,12 @@ mod tests {
 
     #[test]
     fn output_scale_converts_panel_thickness_once_and_is_stable_across_syncs() {
-        for (scale, thickness) in [(100_u16, 44_i32), (125, 55), (150, 66)] {
+        // Output geometry is logical: a 1920x1080 device output at 125% is 1536x864 logical.
+        for (scale, thickness, logical) in [
+            (100_u16, 44_i32, Rect::new(0, 0, 1920, 1080)),
+            (125, 55, Rect::new(0, 0, 1536, 864)),
+            (150, 66, Rect::new(0, 0, 1280, 720)),
+        ] {
             let displays = DisplaySnapshot {
                 generation: 1,
                 outputs: vec![OutputSnapshot {
@@ -516,7 +536,7 @@ mod tests {
                     edid_identity: "panel".to_owned(),
                     connected: true,
                     primary: true,
-                    geometry: Rect::new(0, 0, 1920, 1080),
+                    geometry: logical,
                     current_mode: ModeId(1),
                     modes: Vec::new(),
                     shell_scale_percent: scale,

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Summarise FlameWM DRM slow-frame diagnostics from the session log.
+#
+# Usage: scripts/slow-frames [LOG] [TOP]
+#   LOG  session log (default: ~/.local/state/flamewm/session.log)
+#   TOP  per-frame lines to show when FLAMEWM_FRAME_LOG=1 was set (default: 5)
+#
+# Reads two line shapes written by crates/flamewm-wm-wayland/src/drm/slow_frame.rs:
+#   flamewm-wayland: slow-frame window_s=10 ... (one per 10 s with a slow event)
+#   flamewm-wayland: frame total_us=... (one per frame, only with FLAMEWM_FRAME_LOG=1)
+# Prints the counts summed over all windows, the worst values seen, and the slowest frame lines.
+# Prints only numbers and fixed labels; the log holds no client data.
+set -euo pipefail
+
+log="${1:-$HOME/.local/state/flamewm/session.log}"
+top="${2:-5}"
+
+if [[ ! -r "$log" ]]; then
+    echo "slow-frames: cannot read $log" >&2
+    exit 1
+fi
+
+summary="$(rg -o 'flamewm-wayland: slow-frame .*' "$log" || true)"
+frames="$(rg -o 'flamewm-wayland: frame total_us=.*' "$log" || true)"
+
+# Sum one `key=N` field over every summary line.
+sum_key() {
+    local key="$1" total=0 value
+    while IFS= read -r value; do
+        total=$((total + value))
+    done < <(printf '%s\n' "$summary" | rg -o "\\b${key}=[0-9]+" | cut -d= -f2)
+    echo "$total"
+}
+
+# Largest `key=N` field over every summary line.
+max_key() {
+    local key="$1" best=0 value
+    while IFS= read -r value; do
+        if ((value > best)); then
+            best=$value
+        fi
+    done < <(printf '%s\n' "$summary" | rg -o "\\b${key}=[0-9]+" | cut -d= -f2)
+    echo "$best"
+}
+
+if [[ -z "$summary" && -z "$frames" ]]; then
+    echo "slow-frames: no slow-frame or frame lines in $log"
+    echo "  (quiet session, or the build predates slow_frame.rs; FLAMEWM_FRAME_LOG=0 disables)"
+    exit 0
+fi
+
+if [[ -n "$summary" ]]; then
+    windows="$(printf '%s\n' "$summary" | wc -l)"
+    echo "windows with slow events: $windows"
+    echo "frames counted:           $(sum_key frames)"
+    echo "slow frames:              $(sum_key slow_frames)"
+    echo "slow dispatches:          $(sum_key slow_dispatch)"
+    echo "missed vblanks:           $(sum_key missed_vblank)"
+    echo "deferred (async fence):   $(sum_key deferred)"
+    echo "worst frame total (us):   $(max_key worst_total_us)"
+    echo "worst prep (us):          $(max_key worst_prep_us)"
+    echo "worst render (us):        $(max_key worst_render_us)"
+    echo "worst fence (us):         $(max_key worst_fence_us)"
+    echo "worst submit (us):        $(max_key worst_submit_us)"
+    echo "worst input age (us):     $(max_key worst_input_age_us)"
+    echo "worst dispatch (us):      $(printf '%s\n' "$summary" | rg -o 'worst_dispatch=[a-z_]*:[0-9]+' | sort -t: -k2 -n | tail -1 | sed 's/^worst_dispatch=//' || true)"
+    echo
+    echo "last slow-frame lines:"
+    printf '%s\n' "$summary" | tail -3
+fi
+
+if [[ -n "$frames" ]]; then
+    echo
+    echo "per-frame lines: $(printf '%s\n' "$frames" | wc -l) (slowest $top by total_us):"
+    printf '%s\n' "$frames" | sort -t= -k2 -n -r | head -n "$top"
+fi

@@ -3,9 +3,8 @@
 //!
 //! Pure arithmetic: no DRM, no timers, no clocks. The caller supplies `now_ns`
 //! and keeps the returned `FrameTiming` / `PacingState` between frames.
-//! Times are monotonic nanoseconds. `KWin` keeps refresh in millihertz and its
-//! vblank divisor is `1e12 / mHz`; here refresh is whole Hz, so the divisor is
-//! `1e9 / Hz`.
+//! Times are monotonic nanoseconds. The caller passes the exact vblank period (`FrameClock::interval_ns`,
+//! `1e12 / mHz` as `KWin` computes it). Whole-Hz truncation would put 59.94 Hz on a 59 Hz grid, 1.6 % off.
 //!
 //! Wired into the DRM paint loop through `plan_frame_if_wanted` and `wait_for_render_start`;
 //! `PacingState::record_presentation` runs on each accepted flip.
@@ -166,7 +165,8 @@ pub(crate) fn clear_on_vblank(pending_count: u64) -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PacingInput {
     pub now_ns: u64,
-    pub refresh_hz: u32,
+    /// Exact vblank period in nanoseconds (never zero; the planner clamps to 1).
+    pub vblank_ns: u64,
     pub mode: PresentationMode,
     /// Earliest useful presentation, e.g. the damage or input time that triggered the repaint.
     /// `None` means "as soon as possible", which `KWin` spells as `now`.
@@ -233,7 +233,7 @@ fn round_div(numerator: u64, denominator: u64) -> u64 {
 /// Port of `RenderLoopPrivate::scheduleRepaint`. The outer
 /// `scheduleNextRepaint` guard (`preparingNewFrame`, terminating) belongs to the caller.
 pub(crate) fn plan_frame(state: &mut PacingState, input: PacingInput) -> Decision {
-    let vblank = 1_000_000_000u64 / u64::from(input.refresh_hz.max(1));
+    let vblank = input.vblank_ns.max(1);
     let now = input.now_ns;
     let last = state.last_presentation_ns;
     let not_before = input.present_not_before_ns.unwrap_or(now).max(now);
@@ -382,13 +382,14 @@ mod tests {
         assert_eq!(wait_for_render_start(decision, 1_000), None);
     }
 
-    const HZ: u32 = 60;
     const VBLANK: u64 = 1_000_000_000 / 60; // 16_666_666
+    /// 59.94 Hz: `1e12 / 59_940` ns, the exact NTSC-style period the frame clock hands the planner.
+    const VBLANK_NTSC: u64 = 16_683_350;
 
     fn base(now: u64) -> PacingInput {
         PacingInput {
             now_ns: now,
-            refresh_hz: HZ,
+            vblank_ns: VBLANK,
             mode: PresentationMode::VSync,
             present_not_before_ns: None,
             last_target_ns: 0,
@@ -403,6 +404,54 @@ mod tests {
             Decision::Reschedule(t) => t,
             Decision::KeepExisting { .. } => panic!("expected a reschedule"),
         }
+    }
+
+    /// Composition over one simulated second at 59.94 Hz: every planned present lands on the exact
+    /// vblank grid. Whole-Hz truncation (59 Hz) would present 1.6 % late, one vblank per ~60 frames.
+    #[test]
+    fn ntsc_refresh_keeps_the_exact_vblank_grid_for_one_second() {
+        let mut st = PacingState::default();
+        let mut last_target = 0u64;
+        for frame in 1..=60u64 {
+            let now = (frame - 1) * VBLANK_NTSC + 3_000_000; // render starts 3 ms after the last flip
+            let mut input = base(now);
+            input.vblank_ns = VBLANK_NTSC;
+            input.last_target_ns = last_target;
+            let t = timing(plan_frame(&mut st, input));
+            assert_eq!(
+                t.present_at_ns,
+                frame * VBLANK_NTSC,
+                "frame {frame} off the grid"
+            );
+            st.record_presentation(t.present_at_ns);
+            last_target = t.present_at_ns;
+        }
+        assert_eq!(st.last_presentation_ns, 60 * VBLANK_NTSC);
+    }
+
+    /// A 10-vblank stall (a dropped paint, a slow GPU) must not replay the missed frames: the next
+    /// frame presents on the first vblank after the stall, and the one after it on the next.
+    #[test]
+    fn stall_recovers_in_one_frame_without_replaying_missed_vblanks() {
+        let mut st = PacingState {
+            last_presentation_ns: 0,
+            ..Default::default()
+        };
+        let now = 10 * VBLANK + VBLANK / 4; // woke a quarter vblank into the 10th vblank
+        let t = timing(plan_frame(&mut st, base(now)));
+        assert_eq!(
+            t.present_at_ns,
+            11 * VBLANK,
+            "must present on the next vblank, not replay"
+        );
+        assert!(t.render_start_ns >= now);
+        st.record_presentation(t.present_at_ns);
+        let next = timing(plan_frame(&mut st, base(t.present_at_ns + 1_000_000)));
+        assert_eq!(
+            next.present_at_ns,
+            12 * VBLANK,
+            "back to one frame per vblank"
+        );
     }
 
     #[test]

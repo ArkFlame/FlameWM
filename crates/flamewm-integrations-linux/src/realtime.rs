@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use flamewm_dbus_reactor::{BusKind, BusPump, Message};
 use rustix::fs::{Mode, OFlags};
-use rustix::process::{Resource, getrlimit, setpriority_process};
+use rustix::process::{Resource, Rlimit, getrlimit, setpriority_process, setrlimit};
 use rustix::thread::gettid;
 
 const RTKIT_DEST: &str = "org.freedesktop.RealtimeKit1";
@@ -30,6 +30,22 @@ pub const REALTIME_PRIORITY: u32 = 5;
 pub const SHELL_NICE: i32 = -10;
 /// `oom_score_adj` of the shell: the OOM killer picks launched programs before the desktop.
 pub const SHELL_OOM_SCORE_ADJ: i32 = -900;
+/// `RLIMIT_RTTIME` ceiling, in microseconds, for a real-time shell. The kernel counts real-time CPU
+/// time since the last blocking call. The limit is soft and hard at once, so reaching it delivers
+/// `SIGKILL` (not a stop): a real-time main thread that runs this long without sleeping, for example
+/// a slow startup burst, takes the whole compositor down. The watchdog is therefore opt-in.
+pub const RTTIME_LIMIT_US: u64 = 200_000;
+
+/// Pure form of the `FLAMEWM_RTTIME_WATCHDOG` switch: only `1` installs the watchdog.
+#[must_use]
+pub fn rttime_watchdog_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether `FLAMEWM_RTTIME_WATCHDOG=1` asked for the `RLIMIT_RTTIME` watchdog. Off by default.
+fn rttime_watchdog_enabled() -> bool {
+    rttime_watchdog_from_env(std::env::var("FLAMEWM_RTTIME_WATCHDOG").ok().as_deref())
+}
 
 /// The rung that was granted. Ordered from strongest to none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +99,8 @@ pub struct Boost {
     pub rung: Rung,
     /// Whether the OOM shield was written (lowering `oom_score_adj` needs a capability).
     pub oom_shield: bool,
+    /// Whether the `RLIMIT_RTTIME` watchdog was installed (only ever with real-time).
+    pub rttime_guard: bool,
 }
 
 impl Boost {
@@ -95,13 +113,40 @@ impl Boost {
             Rung::DirectNice => format!("nice={SHELL_NICE} direct"),
             Rung::Denied => "default priority (denied)".to_owned(),
         };
+        let watchdog = if self.rttime_guard {
+            format!("; rttime={}ms", RTTIME_LIMIT_US / 1000)
+        } else {
+            String::new()
+        };
         let oom = if self.oom_shield {
             format!("oom_score_adj={SHELL_OOM_SCORE_ADJ}")
         } else {
             "oom_score_adj unchanged (denied)".to_owned()
         };
-        format!("flamewm-wayland: shell scheduling {grant}; {oom}")
+        format!("flamewm: shell scheduling {grant}{watchdog}; {oom}")
     }
+}
+
+/// The `RLIMIT_RTTIME` value to install given the process's current hard limit (`None` is
+/// unlimited). An unprivileged process may lower its hard limit but never raise it, so the result is
+/// the smaller of the two; a lower limit already in place (from `RealtimeKit`) is kept.
+#[must_use]
+pub fn rttime_guard_limit(current_hard: Option<u64>) -> u64 {
+    current_hard.map_or(RTTIME_LIMIT_US, |hard| hard.min(RTTIME_LIMIT_US))
+}
+
+/// Installs the real-time watchdog on this process. Real-time is per thread, but `RLIMIT_RTTIME`
+/// is per process, so it covers every real-time thread the shell owns. Returns `false` on refusal.
+fn install_rttime_guard() -> bool {
+    let limit = rttime_guard_limit(getrlimit(Resource::Rttime).maximum);
+    setrlimit(
+        Resource::Rttime,
+        Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        },
+    )
+    .is_ok()
 }
 
 /// Asks `RealtimeKit` for one thread priority over the system bus. `false` on any refusal or error.
@@ -154,8 +199,14 @@ pub fn boost_shell_thread() -> Boost {
         // A refused direct call is the `Denied` rung, reported by the line; nothing else to do.
         let _ = setpriority_process(Some(gettid()), SHELL_NICE);
     }
+    let rttime_guard =
+        rung == Rung::Realtime && rttime_watchdog_enabled() && install_rttime_guard();
     let oom_shield = write_oom_score_adj(SHELL_OOM_SCORE_ADJ).is_ok();
-    Boost { rung, oom_shield }
+    Boost {
+        rung,
+        oom_shield,
+        rttime_guard,
+    }
 }
 
 /// Soft `RLIMIT_NICE`, or `None` when the limit is unlimited or unreadable (then the direct rung
@@ -352,6 +403,7 @@ mod tests {
         let line = Boost {
             rung: Rung::Denied,
             oom_shield: false,
+            rttime_guard: false,
         }
         .line();
         assert!(line.contains("default priority (denied)"), "{line}");
@@ -364,13 +416,49 @@ mod tests {
         let line = Boost {
             rung: Rung::Realtime,
             oom_shield: true,
+            rttime_guard: false,
         }
         .line();
         assert_eq!(
             line,
-            "flamewm-wayland: shell scheduling realtime SCHED_RR prio=5; oom_score_adj=-900"
+            "flamewm: shell scheduling realtime SCHED_RR prio=5; oom_score_adj=-900"
         );
         assert!(!line.contains('\n'));
+    }
+
+    /// The watchdog is named in the line only when it was installed, so a log shows what is armed.
+    #[test]
+    fn startup_line_names_the_watchdog_when_armed() {
+        let line = Boost {
+            rung: Rung::Realtime,
+            oom_shield: true,
+            rttime_guard: true,
+        }
+        .line();
+        assert_eq!(
+            line,
+            "flamewm: shell scheduling realtime SCHED_RR prio=5; rttime=200ms; oom_score_adj=-900"
+        );
+    }
+
+    /// The watchdog never raises a hard limit (unprivileged processes cannot): unlimited and any
+    /// higher limit become the ceiling, a lower limit already in place is kept.
+    #[test]
+    fn rttime_guard_only_ever_lowers() {
+        assert_eq!(rttime_guard_limit(None), RTTIME_LIMIT_US);
+        assert_eq!(rttime_guard_limit(Some(u64::MAX)), RTTIME_LIMIT_US);
+        assert_eq!(rttime_guard_limit(Some(5_000_000)), RTTIME_LIMIT_US);
+        assert_eq!(rttime_guard_limit(Some(50_000)), 50_000);
+    }
+
+    /// The watchdog is opt-in: unset, empty and any value but `1` leave the kernel limit alone.
+    #[test]
+    fn rttime_watchdog_is_opt_in() {
+        assert!(!rttime_watchdog_from_env(None));
+        assert!(!rttime_watchdog_from_env(Some("")));
+        assert!(!rttime_watchdog_from_env(Some("0")));
+        assert!(!rttime_watchdog_from_env(Some("true")));
+        assert!(rttime_watchdog_from_env(Some("1")));
     }
 
     /// The kernel encodes `RLIMIT_NICE` as `20 - nice`: an unlimited or 40-soft limit reaches -20,

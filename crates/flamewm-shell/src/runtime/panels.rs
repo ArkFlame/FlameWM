@@ -97,12 +97,17 @@ impl ShellSurfaces {
             );
             panel.set_logical_size(placement.panel.logical_size);
             panel.frame = frame;
-            let edge = frame.floating.then_some(match placement.panel.edge {
+            let declared_edge = match placement.panel.edge {
                 PanelEdge::Bottom => DockEdge::Bottom,
                 PanelEdge::Top => DockEdge::Top,
                 PanelEdge::Left => DockEdge::Left,
                 PanelEdge::Right => DockEdge::Right,
-            });
+            };
+            let edge = frame.floating.then_some(declared_edge);
+            // The strut always names the bar's edge. Without it a classic bar on a secondary output
+            // (not flush with the layout edge) matches no root-edge inference and reserves nothing,
+            // so maximize and tiling ran over it. The corner mask and band stay floating-only.
+            let strut_edge = Some(declared_edge);
             let radius = if frame.floating {
                 u32::try_from(panel.corner_radius()).unwrap_or(0)
             } else {
@@ -118,7 +123,7 @@ impl ShellSurfaces {
                 })
                 .map_err(|error| format!("panel corner paint: {error:?}"))?;
             runtime
-                .set_dock_frame(record.panel, edge, radius, None)
+                .set_dock_frame(record.panel, strut_edge, radius, None)
                 .map_err(|error| format!("panel dock frame: {error:?}"))?;
             // Floating: the window is the bar plus the margin strip, so shape it to the bar band and
             // route strip pointers to the entries. Classic: the whole window is the bar.
@@ -542,11 +547,18 @@ impl ShellSurfaces {
     pub fn check_edge_consistent(&self) -> Result<(), String> {
         for record in &self.panels {
             let panel = record.placement.panel.geometry;
-            let output = record.placement.output.geometry;
             let edge = record.placement.panel.edge;
-            let effective_percent = (panel_ui_scale(record.placement.output.shell_scale_percent)
-                * 100.0)
-                .round() as u32;
+            // The panel rect is device px, so compare it with the output rect in device px too.
+            let ui_scale = panel_ui_scale(record.placement.output.shell_scale_percent);
+            let scale = |value: i32| (value as f32 * ui_scale).round() as i32;
+            let logical = record.placement.output.geometry;
+            let output = flamewm_api::Rect::new(
+                scale(logical.x),
+                scale(logical.y),
+                scale(logical.width),
+                scale(logical.height),
+            );
+            let effective_percent = (ui_scale * 100.0).round() as u32;
             let max_inset = (FLOATING_MARGIN_MAX_LOGICAL * effective_percent as i32 + 99) / 100;
             let consistent = edge_geometry_consistent(edge, panel, output, max_inset);
             debug_assert!(
@@ -616,7 +628,12 @@ impl ShellSurfaces {
     pub fn move_panel_to_synced(&self, runtime: &mut SurfaceRuntime) -> Result<bool, String> {
         let mut moved = false;
         for record in &self.panels {
-            let target = record.placement.panel.window;
+            // The snapshot window is device px; `move_resize` takes logical px and XWayland
+            // applies the device factor once, so the target is the logical rect.
+            let target = flamewm_api::panels::logical_rect(
+                record.placement.panel.window,
+                record.placement.output.shell_scale_percent,
+            );
             let current = runtime
                 .surface_device_rect(record.panel)
                 .map_or(target, |rect| {

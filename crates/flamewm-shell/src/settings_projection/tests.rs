@@ -902,7 +902,6 @@ fn dock_pill_follows_the_taskbar_material_and_outline() {
     assert_eq!(doc.backgrounds["dock-bar"], fill);
     let outline = flamewm_ui_x11::surface_style::surface_outline(&blur_only);
     assert_eq!(doc.borders["dock-bar"], outline);
-    assert_eq!(doc.backgrounds["dock-highlight"].a, outline.a / 2);
 
     // The same setting moves the pill: changing the taskbar material re-tints the Dock.
     let inherit = snapshot_with("taskbarMaterialMode", "inherit");

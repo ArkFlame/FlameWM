@@ -7,7 +7,8 @@
   <link rel="stylesheet" href="flamewm.css">
   <style>
     #bluetooth-popup { max-width:100%; max-height:100%; }
-    #bluetooth-devices .network-action:hover { background:#ffffff38; }
+    #bluetooth-devices .network-row { position:relative; }
+    .bluetooth-connected-fill { position:absolute; left:0px; top:0px; width:100%; height:100%; border-radius:16px; background:var(--c-ffffff14); }
   </style>
 </head>
 <body class="popup-body">
@@ -17,10 +18,10 @@
       <button id="network-bluetooth-power" class="network-toggle" data-action="bluetooth.power.toggle" aria-label="Bluetooth power"><img class="symbolic-icon" src="assets/breeze/bluetooth.svg"><div id="network-bluetooth-track" class="network-radio-track"><div id="network-bluetooth-knob" class="network-radio-knob"></div></div></button>
     </div>
     <div id="bluetooth-popup-content" class="network-content">
-      <div id="network-bluetooth-row" class="network-connected-row" role="status"><img class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true"><div class="network-text"><div id="network-bluetooth-status" class="network-status">&#8203;</div></div></div>
-      <div class="network-group-title">Devices</div>
+      <div id="network-bluetooth-row" class="popup-subtitle" role="status"><span id="network-bluetooth-status">&#8203;</span></div>
       <div id="bluetooth-devices" class="network-slots" data-scroll="bluetooth-devices">
         <div id="network-bluetooth-device-1" class="network-row">
+          <span id="network-bluetooth-device-1-connected" class="bluetooth-connected-fill" aria-hidden="true"></span>
           <img id="network-bluetooth-device-1-generic" class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true">
           <img id="network-bluetooth-device-1-audio" class="symbolic-icon network-tile" src="assets/breeze/audio-volume-high.svg" aria-hidden="true">
           <img id="network-bluetooth-device-1-keyboard" class="symbolic-icon network-tile" src="assets/breeze/input-keyboard.svg" aria-hidden="true">
@@ -29,11 +30,12 @@
           <img id="network-bluetooth-device-1-mouse" class="symbolic-icon network-tile" src="assets/breeze/input-mouse.svg" aria-hidden="true">
           <img id="network-bluetooth-device-1-gamepad" class="symbolic-icon network-tile" src="assets/breeze/input-gamepad.svg" aria-hidden="true">
           <div class="network-text"><div id="network-bluetooth-device-1-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-1-status" class="network-status">&#8203;</div></div>
-          <button id="network-bluetooth-device-1-link" class="network-action" data-action="bluetooth.device.link.1">Pair</button>
           <button id="network-bluetooth-device-1-trust" class="network-action" data-action="bluetooth.device.trust.1">Trust</button>
           <button id="network-bluetooth-device-1-forget" class="network-action" data-action="bluetooth.device.forget.1">Forget</button>
+          <button id="network-bluetooth-device-1-link" class="network-action" data-action="bluetooth.device.link.1">Pair</button>
         </div>
         <div id="network-bluetooth-device-2" class="network-row">
+          <span id="network-bluetooth-device-2-connected" class="bluetooth-connected-fill" aria-hidden="true"></span>
           <img id="network-bluetooth-device-2-generic" class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true">
           <img id="network-bluetooth-device-2-audio" class="symbolic-icon network-tile" src="assets/breeze/audio-volume-high.svg" aria-hidden="true">
           <img id="network-bluetooth-device-2-keyboard" class="symbolic-icon network-tile" src="assets/breeze/input-keyboard.svg" aria-hidden="true">
@@ -42,11 +44,12 @@
           <img id="network-bluetooth-device-2-mouse" class="symbolic-icon network-tile" src="assets/breeze/input-mouse.svg" aria-hidden="true">
           <img id="network-bluetooth-device-2-gamepad" class="symbolic-icon network-tile" src="assets/breeze/input-gamepad.svg" aria-hidden="true">
           <div class="network-text"><div id="network-bluetooth-device-2-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-2-status" class="network-status">&#8203;</div></div>
-          <button id="network-bluetooth-device-2-link" class="network-action" data-action="bluetooth.device.link.2">Pair</button>
           <button id="network-bluetooth-device-2-trust" class="network-action" data-action="bluetooth.device.trust.2">Trust</button>
           <button id="network-bluetooth-device-2-forget" class="network-action" data-action="bluetooth.device.forget.2">Forget</button>
+          <button id="network-bluetooth-device-2-link" class="network-action" data-action="bluetooth.device.link.2">Pair</button>
         </div>
         <div id="network-bluetooth-device-3" class="network-row">
+          <span id="network-bluetooth-device-3-connected" class="bluetooth-connected-fill" aria-hidden="true"></span>
           <img id="network-bluetooth-device-3-generic" class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true">
           <img id="network-bluetooth-device-3-audio" class="symbolic-icon network-tile" src="assets/breeze/audio-volume-high.svg" aria-hidden="true">
           <img id="network-bluetooth-device-3-keyboard" class="symbolic-icon network-tile" src="assets/breeze/input-keyboard.svg" aria-hidden="true">
@@ -55,11 +58,12 @@
           <img id="network-bluetooth-device-3-mouse" class="symbolic-icon network-tile" src="assets/breeze/input-mouse.svg" aria-hidden="true">
           <img id="network-bluetooth-device-3-gamepad" class="symbolic-icon network-tile" src="assets/breeze/input-gamepad.svg" aria-hidden="true">
           <div class="network-text"><div id="network-bluetooth-device-3-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-3-status" class="network-status">&#8203;</div></div>
-          <button id="network-bluetooth-device-3-link" class="network-action" data-action="bluetooth.device.link.3">Pair</button>
           <button id="network-bluetooth-device-3-trust" class="network-action" data-action="bluetooth.device.trust.3">Trust</button>
           <button id="network-bluetooth-device-3-forget" class="network-action" data-action="bluetooth.device.forget.3">Forget</button>
+          <button id="network-bluetooth-device-3-link" class="network-action" data-action="bluetooth.device.link.3">Pair</button>
         </div>
         <div id="network-bluetooth-device-4" class="network-row">
+          <span id="network-bluetooth-device-4-connected" class="bluetooth-connected-fill" aria-hidden="true"></span>
           <img id="network-bluetooth-device-4-generic" class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true">
           <img id="network-bluetooth-device-4-audio" class="symbolic-icon network-tile" src="assets/breeze/audio-volume-high.svg" aria-hidden="true">
           <img id="network-bluetooth-device-4-keyboard" class="symbolic-icon network-tile" src="assets/breeze/input-keyboard.svg" aria-hidden="true">
@@ -68,11 +72,12 @@
           <img id="network-bluetooth-device-4-mouse" class="symbolic-icon network-tile" src="assets/breeze/input-mouse.svg" aria-hidden="true">
           <img id="network-bluetooth-device-4-gamepad" class="symbolic-icon network-tile" src="assets/breeze/input-gamepad.svg" aria-hidden="true">
           <div class="network-text"><div id="network-bluetooth-device-4-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-4-status" class="network-status">&#8203;</div></div>
-          <button id="network-bluetooth-device-4-link" class="network-action" data-action="bluetooth.device.link.4">Pair</button>
           <button id="network-bluetooth-device-4-trust" class="network-action" data-action="bluetooth.device.trust.4">Trust</button>
           <button id="network-bluetooth-device-4-forget" class="network-action" data-action="bluetooth.device.forget.4">Forget</button>
+          <button id="network-bluetooth-device-4-link" class="network-action" data-action="bluetooth.device.link.4">Pair</button>
         </div>
         <div id="network-bluetooth-device-5" class="network-row">
+          <span id="network-bluetooth-device-5-connected" class="bluetooth-connected-fill" aria-hidden="true"></span>
           <img id="network-bluetooth-device-5-generic" class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true">
           <img id="network-bluetooth-device-5-audio" class="symbolic-icon network-tile" src="assets/breeze/audio-volume-high.svg" aria-hidden="true">
           <img id="network-bluetooth-device-5-keyboard" class="symbolic-icon network-tile" src="assets/breeze/input-keyboard.svg" aria-hidden="true">
@@ -81,11 +86,12 @@
           <img id="network-bluetooth-device-5-mouse" class="symbolic-icon network-tile" src="assets/breeze/input-mouse.svg" aria-hidden="true">
           <img id="network-bluetooth-device-5-gamepad" class="symbolic-icon network-tile" src="assets/breeze/input-gamepad.svg" aria-hidden="true">
           <div class="network-text"><div id="network-bluetooth-device-5-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-5-status" class="network-status">&#8203;</div></div>
-          <button id="network-bluetooth-device-5-link" class="network-action" data-action="bluetooth.device.link.5">Pair</button>
           <button id="network-bluetooth-device-5-trust" class="network-action" data-action="bluetooth.device.trust.5">Trust</button>
           <button id="network-bluetooth-device-5-forget" class="network-action" data-action="bluetooth.device.forget.5">Forget</button>
+          <button id="network-bluetooth-device-5-link" class="network-action" data-action="bluetooth.device.link.5">Pair</button>
         </div>
         <div id="network-bluetooth-device-6" class="network-row">
+          <span id="network-bluetooth-device-6-connected" class="bluetooth-connected-fill" aria-hidden="true"></span>
           <img id="network-bluetooth-device-6-generic" class="symbolic-icon network-tile" src="assets/breeze/bluetooth.svg" aria-hidden="true">
           <img id="network-bluetooth-device-6-audio" class="symbolic-icon network-tile" src="assets/breeze/audio-volume-high.svg" aria-hidden="true">
           <img id="network-bluetooth-device-6-keyboard" class="symbolic-icon network-tile" src="assets/breeze/input-keyboard.svg" aria-hidden="true">
@@ -94,9 +100,9 @@
           <img id="network-bluetooth-device-6-mouse" class="symbolic-icon network-tile" src="assets/breeze/input-mouse.svg" aria-hidden="true">
           <img id="network-bluetooth-device-6-gamepad" class="symbolic-icon network-tile" src="assets/breeze/input-gamepad.svg" aria-hidden="true">
           <div class="network-text"><div id="network-bluetooth-device-6-name" class="network-name">&#8203;</div><div id="network-bluetooth-device-6-status" class="network-status">&#8203;</div></div>
-          <button id="network-bluetooth-device-6-link" class="network-action" data-action="bluetooth.device.link.6">Pair</button>
           <button id="network-bluetooth-device-6-trust" class="network-action" data-action="bluetooth.device.trust.6">Trust</button>
           <button id="network-bluetooth-device-6-forget" class="network-action" data-action="bluetooth.device.forget.6">Forget</button>
+          <button id="network-bluetooth-device-6-link" class="network-action" data-action="bluetooth.device.link.6">Pair</button>
         </div>
       </div>
     </div>

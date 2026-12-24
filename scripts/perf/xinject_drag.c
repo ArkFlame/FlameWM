@@ -13,6 +13,7 @@
  *   xinject_drag down <x> <y> / xinject_drag up   (hold / release button 1)
  *   xinject_drag key <keysym>
  *   xinject_drag focus <window-id>
+ *   xinject_drag hover <x0> <y0> <x1> <y1> <steps> <delay_ms>   (pointer only, no button)
  *   xinject_drag drag <x0> <y0> <x1> <y1> <steps> <delay_ms>
  *   xinject_drag marquee <xmin> <ymin> <xmax> <ymax> <duration_ms> <step_ms> [reverse_every]
  *
@@ -149,6 +150,19 @@ int main(int argc, char **argv) {
         XTestFakeButtonEvent(display, 1, False, CurrentTime); XSync(display, False);
         fprintf(stderr, "XTEST drag display=%s %d,%d -> %d,%d steps=%d\n",
                 DisplayString(display), x1, y1, x2, y2, steps);
+    } else if (!strcmp(argv[1], "hover") && argc == 8) {
+        /* Pointer-only sweep, no button: hover x1 y1 x2 y2 steps delay_ms. */
+        int x1 = atoi(argv[2]), y1 = atoi(argv[3]);
+        int x2 = atoi(argv[4]), y2 = atoi(argv[5]);
+        int steps = atoi(argv[6]), delay_ms = atoi(argv[7]);
+        if (steps <= 0) { rc = 2; goto out; }
+        for (int i = 0; i <= steps; ++i) {
+            XTestFakeMotionEvent(display, screen, x1 + (x2 - x1) * i / steps,
+                                 y1 + (y2 - y1) * i / steps, CurrentTime);
+            XFlush(display);
+            usleep((useconds_t)delay_ms * 1000);
+        }
+        XSync(display, False);
     } else if (!strcmp(argv[1], "marquee")) {
         rc = marquee(display, screen, argv, argc);
     } else {

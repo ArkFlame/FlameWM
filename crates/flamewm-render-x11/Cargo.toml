@@ -8,6 +8,7 @@ description = "Minimal native X11 backend for FlameWM Render"
 
 [dependencies]
 flamewm-api = { path = "../flamewm-api" }
+flamewm-integrations-linux = { path = "../flamewm-integrations-linux" }
 flamewm-render-core = { path = "../flamewm-render-core" }
 flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-profiler = { path = "../flamewm-profiler" }

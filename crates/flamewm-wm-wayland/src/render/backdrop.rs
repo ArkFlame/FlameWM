@@ -2803,7 +2803,7 @@ mod async_readback_tests {
 /// Scoped benchmark of one component: the render-thread cost of one desktop recapture. A synthetic
 /// scene of [`LAYERS`] full-output texture draws stands in for the element list, so the GPU has real
 /// work to queue. It is not the scene's content that is measured but the readback path around it.
-#[cfg(test)]
+#[cfg(all(test, feature = "drm"))]
 mod recapture_bench {
     use super::*;
     use smithay::backend::allocator::gbm::GbmDevice;

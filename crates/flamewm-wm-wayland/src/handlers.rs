@@ -361,6 +361,14 @@ impl CompositorHandler for State {
         State::client_compositor_state(client)
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // The commit gate's pre-commit hook must be on the surface before its first commit.
+        #[cfg(feature = "drm")]
+        crate::drm::sync::register_surface(surface);
+        #[cfg(not(feature = "drm"))]
+        let _ = surface;
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         // Read before `on_commit_buffer_handler`, which takes the buffer and damage out of the state.
         let mut work = commit_changes_pixels(surface);
@@ -390,10 +398,6 @@ impl CompositorHandler for State {
         if had_buffer != has_buffer {
             self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
         }
-        // Explicit sync: attach the timeline blocker before anything can import or paint the
-        // new buffer. With no global/client support this is a no-op and implicit sync stays in use.
-        #[cfg(feature = "drm")]
-        crate::drm::sync::on_commit(surface);
         // Publish the current DMA-BUF feedback once per surface commit, never from
         // `dmabuf_imported` (that hook is per buffer-params and would churn the memfd).
         // The accessor is a no-op before `dmabuf::init` or after a failed refresh.
@@ -531,8 +535,13 @@ impl CompositorHandler for State {
             } else {
                 CommitDamage::Unknown
             });
+            // The window-space rect this commit changed, when its damage names one. The scoped paint
+            // repaints that rect plus the halo instead of the whole window.
+            let changed = pixel_window
+                .and_then(|id| self.commit_damage_window_rect(id, surface, work.damage));
             self.invalidate_commit(
                 pixel_window,
+                changed,
                 Invalidation {
                     kind,
                     target: InvalidationTarget::Surface(surface.id()),
@@ -713,7 +722,11 @@ struct SurfaceFacts {
     scale: i32,
     opaque: Option<RegionRects>,
     input: Option<RegionRects>,
-    delta: Option<(i32, i32)>,
+    /// Buffer offset of this commit. Smithay takes it out of the pending state on every commit, so
+    /// it is `None` after any commit that carries no `attach` offset. `None` and `(0, 0)` are the
+    /// same offset, so they must compare equal: otherwise an attach-every-frame client (Chromium,
+    /// Helium) flips this on each alternate commit and reads as protocol-state work.
+    delta: (i32, i32),
     /// Subsurface location, applied by an ancestor's commit for synchronized children.
     location: Option<(i32, i32)>,
 }
@@ -748,6 +761,22 @@ fn exchange_children<T: PartialEq>(scratch: &mut Vec<T>, recorded: &mut Option<V
     changed
 }
 
+/// Compares the last committed facts with this commit's, as `(subsurface moved, state changed)`.
+/// A move of one subsurface in its parent is tree work (subsurface sync). A change of the whole
+/// surface's own facts (region, transform, scale, buffer offset) is protocol state work. A
+/// location-only change never counts as state.
+fn facts_change(previous: &SurfaceFacts, now: &SurfaceFacts) -> (bool, bool) {
+    if previous == now {
+        return (false, false);
+    }
+    let moved = previous.location != now.location;
+    let without_location = SurfaceFacts {
+        location: previous.location,
+        ..now.clone()
+    };
+    (moved, without_location != *previous)
+}
+
 fn surface_facts(states: &SurfaceData) -> SurfaceFacts {
     let mut attrs = states.cached_state.get::<SurfaceAttributes>();
     let attrs = attrs.current();
@@ -758,7 +787,9 @@ fn surface_facts(states: &SurfaceData) -> SurfaceFacts {
         scale: attrs.buffer_scale,
         opaque: region_facts(attrs.opaque_region.as_ref()),
         input: region_facts(attrs.input_region.as_ref()),
-        delta: attrs.buffer_delta.map(|delta| (delta.x, delta.y)),
+        delta: attrs
+            .buffer_delta
+            .map_or((0, 0), |delta| (delta.x, delta.y)),
         location: Some((location.x, location.y)),
     }
 }
@@ -868,21 +899,10 @@ fn commit_changes_pixels(surface: &WlSurface) -> CommitPixels {
                     });
                 }
                 Some(previous) => {
-                    if previous.facts != now {
-                        if previous.facts.location != now.location {
-                            seen.children = true;
-                        }
-                        // A move of the whole surface's buffer offset is state work; a move
-                        // of one subsurface in its parent is tree work (subsurface sync).
-                        let without_location = SurfaceFacts {
-                            location: previous.facts.location,
-                            ..now.clone()
-                        };
-                        if without_location != previous.facts {
-                            seen.state = true;
-                        }
-                        previous.facts = now;
-                    }
+                    let (moved, state_changed) = facts_change(&previous.facts, &now);
+                    seen.children |= moved;
+                    seen.state |= state_changed;
+                    previous.facts = now;
                 }
             }
             found.set(seen);
@@ -2722,6 +2742,72 @@ mod tests {
             InvalidationReason::NoOp,
             true
         ));
+    }
+
+    use super::{SurfaceFacts, facts_change};
+
+    fn facts(delta: (i32, i32), location: Option<(i32, i32)>) -> SurfaceFacts {
+        SurfaceFacts {
+            delta,
+            location,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unchanged_surface_facts_are_no_work() {
+        let steady = facts((0, 0), None);
+        assert_eq!(facts_change(&steady, &steady.clone()), (false, false));
+    }
+
+    #[test]
+    fn subsurface_move_is_tree_work_not_state() {
+        let before = facts((0, 0), Some((0, 0)));
+        let after = facts((0, 0), Some((5, 5)));
+        assert_eq!(facts_change(&before, &after), (true, false));
+    }
+
+    #[test]
+    fn buffer_offset_region_or_transform_change_is_state_work() {
+        let base = facts((0, 0), None);
+        assert_eq!(facts_change(&base, &facts((3, 0), None)), (false, true));
+        let opaque = SurfaceFacts {
+            opaque: Some(vec![(0, 0, 0, 100, 100)]),
+            ..base.clone()
+        };
+        assert_eq!(facts_change(&base, &opaque), (false, true));
+        let rotated = SurfaceFacts {
+            transform: 1,
+            ..base.clone()
+        };
+        assert_eq!(facts_change(&base, &rotated), (false, true));
+    }
+
+    /// An opaque undecorated client that attaches and damages every frame: each commit with an
+    /// unchanged surface state must reach the invalidation as its own pixels, never as state work
+    /// (which takes the full scene build and bars the game fast path).
+    #[test]
+    fn attach_every_frame_opaque_client_classifies_as_own_pixels() {
+        let steady = facts((0, 0), None);
+        let mut previous = steady.clone();
+        for _frame in 0..120 {
+            let (moved, state_changed) = facts_change(&previous, &steady);
+            previous = steady.clone();
+            let work = CommitPixels {
+                content: true,
+                frame: true,
+                children: moved,
+                state: state_changed,
+                damage: CommitDamage::Rect((0, 0, 640, 360)),
+            };
+            assert_eq!(
+                classify_commit(work, false, false, false),
+                (
+                    InvalidationKind::SurfaceLocalPixels,
+                    InvalidationReason::BufferOrDamage
+                )
+            );
+        }
     }
 
     #[test]

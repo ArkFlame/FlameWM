@@ -21,7 +21,7 @@ const PROVIDER_KEYS: [(UsageProvider, &str); 5] = [
 /// Wait for authoritative startup settings before allowing AI usage.
 #[must_use]
 pub fn usage_enabled(snapshot: Option<&SettingsSnapshot>) -> bool {
-    snapshot.is_some_and(|snapshot| boolean_value(snapshot, "usage.enabled").unwrap_or(true))
+    snapshot.is_some_and(|snapshot| boolean_value(snapshot, "usage.enabled").unwrap_or(false))
 }
 
 /// Enabled providers and the refresh period, clamped to the supported range. A provider that is
@@ -80,5 +80,22 @@ mod tests {
         let (providers, interval) = usage_settings(None);
         assert_eq!(providers.len(), 5);
         assert_eq!(interval, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn usage_requires_an_explicit_opt_in() {
+        use flamewm_api::settings::SettingValue;
+
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert!(!usage_enabled(None));
+        assert!(!usage_enabled(Some(&snapshot)));
+        snapshot
+            .values
+            .insert("usage.enabled".into(), SettingValue::Boolean(true));
+        assert!(usage_enabled(Some(&snapshot)));
+        snapshot
+            .values
+            .insert("usage.enabled".into(), SettingValue::Boolean(false));
+        assert!(!usage_enabled(Some(&snapshot)));
     }
 }

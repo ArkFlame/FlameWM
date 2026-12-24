@@ -96,11 +96,29 @@ impl SurfaceController {
             return false;
         }
         let root = self.root_window();
-        // Our own map, unmap and destroy cannot change the windows behind the popup; configure can.
+        // A popup may have been sampled before its first map. Its position in
+        // the root stack is only meaningful after MapNotify.
         let own_root_change = unsafe { event.xany.window == root }
             && is_inert_own_root_child_change(unsafe { event.type_ })
             && self.windows.contains_key(&unsafe { event.xmap.window });
         if own_root_change {
+            if unsafe { event.type_ } == ROOT_CHILD_MAP_NOTIFY {
+                let window = unsafe { event.xmap.window };
+                let id = self.windows[&window];
+                if let Some(Some(scene)) = self.live_scene.as_ref() {
+                    scene.invalidate_stack();
+                }
+                if let Some(popup) = self.popup_live.get_mut(&id) {
+                    popup.scene.invalidate_stack();
+                    if self
+                        .surfaces
+                        .get(&id)
+                        .is_some_and(|surface| surface.popup_backdrop.is_some())
+                    {
+                        popup.refresh.invalidate(Instant::now());
+                    }
+                }
+            }
             return false;
         }
         let mut consumed = false;

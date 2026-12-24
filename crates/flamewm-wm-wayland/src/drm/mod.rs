@@ -28,14 +28,14 @@
 //! before it renders or submits again. `anvil` does exactly that in `anvil/src/udev.rs:1641-1643`
 //! (`PrimaryPlaneElement::Swapchain(element) => element.sync.wait()`).
 //!
-//! With `FLAMEWM_ASYNC_FENCE=1` the frame's `SyncPoint` (`PrimarySwapchainElement::sync`,
-//! `frame_result.rs:435`) is not waited on by the compositor thread (`RENDER_PATH_V2` S3,
-//! `docs/fusion/hunks/async-fence.md` Mode A). By default (flag off) `sync::frame_sync_wait` does a
-//! bounded blocking `client_wait` on the loop thread, up to about 1-2 vblanks. In async mode an
+//! By default the frame's `SyncPoint` (`PrimarySwapchainElement::sync`, `frame_result.rs:435`) is not
+//! waited on by the compositor thread (`RENDER_PATH_V2` S3, `docs/fusion/hunks/async-fence.md`
+//! Mode A). `FLAMEWM_ASYNC_FENCE=0` restores `sync::frame_sync_wait`, a bounded blocking
+//! `client_wait` on the loop thread, up to about 1-2 vblanks. In async mode an
 //! unsignaled `EGLFence` is exported as a `sync_file` (`EGLFence::export`) and watched by a calloop
 //! source (`sync::watch_render_fence`); the frame is **not** queued until the fence is ready, because
 //! an atomic commit cannot be retracted once it carries a fence. When the source fires, the held frame
-//! is queued as-is (`submit_held_frame`, same-frame submit, opt-in `FLAMEWM_ASYNC_FENCE=1`); only a
+//! is queued as-is (`submit_held_frame`, same-frame submit); only a
 //! refused or errored submit repaints through the planner at its `FrameClock` deadline. A hung guard
 //! (fence still unsignaled after `HUNG_FENCE_GUARD`) never queues: it repaints once, because the
 //! unsignaled fence must not be carried by a commit. Only an unexportable fence keeps the
@@ -197,6 +197,7 @@ mod gpu_select;
 mod render_budget;
 mod resume;
 mod scanout_hidden_layer;
+mod slow_frame;
 use resume::*;
 
 pub(crate) mod acquire;
@@ -681,13 +682,21 @@ fn presentation_line(stats: &PresentationStats) -> String {
 }
 
 /// Whether a pass changed anything worth a log line. Frame counters move on every flip, so a pass that
-/// only presented a frame stays silent. A rejection is steady-state on every desktop frame (`not_fullscreen`),
+/// only presented a frame stays silent; so does a steady direct-scanout pass (eligible, attempted,
+/// succeeded and overlay counters move on every such frame). A rejection is steady-state on every desktop frame (`not_fullscreen`),
 /// so repeats of a reason already in the table only move its count and stay silent; a reason appearing for
 /// the first time still logs. Every other counter still logs as before.
 fn presentation_worth_logging(before: &PresentationStats, after: &PresentationStats) -> bool {
     let mut quiet = *after;
+    // Per-frame counters: every eligible or direct-scanout frame bumps these, so a steady fullscreen
+    // game would otherwise log one line per frame. They stay visible in the next line that is logged
+    // for a real transition (enter, exit, rejection reason, VRR).
     quiet.frames_composited = before.frames_composited;
     quiet.frames_directly_presented = before.frames_directly_presented;
+    quiet.scanout_eligible = before.scanout_eligible;
+    quiet.scanout_attempted = before.scanout_attempted;
+    quiet.scanout_succeeded = before.scanout_succeeded;
+    quiet.overlay_plane_used = before.overlay_plane_used;
     quiet.scanout_rejected = before.scanout_rejected;
     for (slot, old) in quiet.rejections.iter_mut().zip(before.rejections.iter()) {
         if slot.0 == old.0 {
@@ -1605,6 +1614,9 @@ struct OutputSurface {
     /// The probe verdict for this CRTC's cursor plane (`outputs.rs`, device cursor size included).
     /// The cursor-only plan site applies `verdict_for_image` to it per frame.
     cursor_verdict: cursor_plane::CursorPlaneVerdict,
+    /// Set by the first failed `move_cursor_plane` commit on this output. The render path then owns
+    /// this output's pointer for the rest of the session (see `PlaneMoveGates::failed`).
+    plane_move_failed: bool,
     /// The primary-plane rung that succeeded at init, reused after resume to rebuild feedback.
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
@@ -2712,7 +2724,9 @@ impl Drm {
         let token = self
             .handle
             .insert_source(notifier, move |event, metadata, state| {
+                let started = Instant::now();
                 on_drm_event(state, &again, event, metadata.take());
+                slow_frame::note_dispatch("drm", started.elapsed());
             })?;
         self.drm_event_token = Some(token);
         Ok(())
@@ -2766,6 +2780,10 @@ impl Drm {
             out.vrr_candidate = false;
             out.vrr_exit_left = 0;
             out.cursor_change = CursorChange::None;
+            // The snapshot describes the plane as the last owner left it. Resume re-evaluates the planes,
+            // so the next pointer pass must not diff against it (a plan of Idle would leave the pointer
+            // off this output until the next motion). `None` makes that pass paint through the render path.
+            out.cursor_snapshot = None;
             out.last_present = None;
             out.frame_target = None;
             out.retry_attempts = 0;
@@ -2789,6 +2807,12 @@ impl Drm {
     /// One scheduling pass: plans every output, paints the ones that need it, writes a pending
     /// dump and sends frame callbacks. Idle outputs paint nothing.
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
+        // Slow-frame pass: closes on every return path. Budget is the first output's frame period.
+        let budget = self
+            .surfaces
+            .first()
+            .map(|out| refresh_interval(&out.output));
+        let _slow = slow_frame::begin(budget);
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
         outputs::commit_power(self, state);
         // A live shell scale change edits the outputs in place; re-place them and rebuild the layout
@@ -3165,10 +3189,15 @@ impl Drm {
             // A window on this output still holds a frame callback, judged by its rect on this output.
             // One rect lookup serves both this test and the bounded-damage gate below.
             let output_rect = state.output_rect_on(name);
+            // A pending screencopy of this output is served only by its paint, so a bounded scene paint
+            // must not skip that output (it would wait for an unrelated repaint).
             let owed = owing.iter().any(|frame| match *frame {
                 None => true,
                 Some(frame) => rects_overlap(frame, output_rect),
-            });
+            }) || state
+                .screencopy_pending
+                .iter()
+                .any(|copy| copy.output == out_name);
             // A bounded scene paint skips an output its damage cannot reach, unless the cursor or an
             // overlay touches it or a frame callback is owed there. A clean scene keeps today's behaviour.
             let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
@@ -3306,6 +3335,7 @@ impl Drm {
                 && !snap_drawn_any()
                 && marquee_now.is_empty()
                 && MARQUEE_OUTPUTS.with(|cell| cell.borrow().is_empty());
+            let paused = self.paused;
             for (index, out) in self.surfaces.iter_mut().enumerate() {
                 // The pointer as this output shows it: hidden unless it overlaps this output, so an output
                 // the pointer never touches plans Idle and is not repainted for this motion.
@@ -3355,30 +3385,34 @@ impl Drm {
                     continue;
                 };
                 let plan = cursor_plane::plan_update(out_path, &previous, &here);
-                // Opt-in (`FLAMEWM_CURSOR_PLANE_MOVE=1`): a hardware plane move is written with one atomic
-                // commit and needs no repaint. `false` or `Err` keeps the render path and the dirty flag.
+                // Default on (`FLAMEWM_CURSOR_PLANE_MOVE=0` disables): a hardware plane move is written with one
+                // atomic commit and needs no repaint. `false` keeps the render path and the dirty flag. `Err`
+                // also keeps it, and disables plane moves on this output for the rest of the session.
                 let mut plane_moved = false;
                 if let cursor_plane::CursorPlan::PlaneMove { origin } = plan {
                     let identity = out.output.current_transform() == Transform::Normal;
                     // A pending VRR transition (wanted and accepted state differ) is a guard, not a fact to ignore.
                     let vrr_changing = out.vrr_candidate != out.vrr_enabled;
+                    // The plane takes output-local physical pixels: the global origin less this output's
+                    // logical origin, at this output's own scale (see `cursor_plane::output_local_origin`).
+                    let out_name = out.output.name();
+                    let effective_scale = crate::output_layout::scale_for_output(
+                        &state.output_scales,
+                        Some(out_name.as_str()),
+                        output_scale,
+                    );
                     // Any flip in flight blocks a plane move at every depth: a cursor commit beside a queued flip is unproven.
-                    if cursor_plane::plane_move_may_bypass(
-                        cursor_plane::plane_move_opt_in(),
-                        path,
-                        &plan,
-                        identity,
-                        out.frames.queued,
+                    let gates = cursor_plane::PlaneMoveGates {
+                        enabled: cursor_plane::plane_move_enabled(),
+                        identity_transform: identity,
+                        frame_in_flight: out.frames.queued,
                         vrr_changing,
-                    ) {
-                        // The plane takes output-local physical pixels: the global origin less this output's
-                        // logical origin, at this output's own scale (see `cursor_plane::output_local_origin`).
-                        let out_name = out.output.name();
-                        let effective_scale = crate::output_layout::scale_for_output(
-                            &state.output_scales,
-                            Some(out_name.as_str()),
-                            output_scale,
-                        );
+                        paused,
+                        screencopy_pending: !state.screencopy_pending.is_empty(),
+                        scale_matches: effective_scale == output_scale,
+                        failed: out.plane_move_failed,
+                    };
+                    if cursor_plane::plane_move_may_bypass(gates, path, &plan) {
                         let local = cursor_plane::output_local_origin(
                             origin,
                             output_scale,
@@ -3394,7 +3428,8 @@ impl Drm {
                         match out.compositor.move_cursor_plane(location) {
                             Ok(moved) => plane_moved = moved,
                             Err(error) => {
-                                cursor_plane::log_plane_move_error_once(&out.output.name(), &error);
+                                out.plane_move_failed = true;
+                                cursor_plane::log_plane_move_error_once(&out_name, &error);
                             }
                         }
                     }
@@ -3972,7 +4007,7 @@ impl Drm {
                 let interval_ns = out.frame_clock.interval_ns().max(1);
                 let input = pacing::PacingInput {
                     now_ns: flip_now,
-                    refresh_hz: u32::try_from(1_000_000_000 / interval_ns).unwrap_or(u32::MAX),
+                    vblank_ns: interval_ns,
                     mode: pacing::PresentationMode::VSync,
                     present_not_before_ns: None,
                     last_target_ns: out.frame_target.map_or(0, |t| {
@@ -4116,10 +4151,15 @@ impl Drm {
                     let render_started = Instant::now();
                     // Gated scene-ready boundary: no clock read while profiling is off.
                     let scene_ready = crate::profile::phase_start();
-                    match out
-                        .compositor
-                        .render_frame($renderer, $elements, CLEAR, flags)
-                    {
+                    let rendered = {
+                        slow_frame::note_output(index, render_started);
+                        let rendered = out
+                            .compositor
+                            .render_frame($renderer, $elements, CLEAR, flags);
+                        slow_frame::note_render(render_started.elapsed());
+                        rendered
+                    };
+                    match rendered {
                         Ok(result) => {
                             note_frame_result(&result);
                             if result.cursor_element.is_some() {
@@ -4209,6 +4249,7 @@ impl Drm {
                                 // fence); the output repaints when the fence is ready, at its planned deadline.
                                 if let FenceGate::Watch(fence) = fence_gate(&result) {
                                     deferred += 1;
+                                    slow_frame::note_deferred();
                                     match arm_render_fence_watch(
                                         &self.handle,
                                         drm,
@@ -4296,6 +4337,7 @@ impl Drm {
                                 }
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
+                                slow_frame::note_fence(waited.saturating_sub(already_waited));
                                 cadence_diag::record_draw(
                                     paint_elapsed,
                                     waited.saturating_sub(already_waited),
@@ -4305,10 +4347,15 @@ impl Drm {
                                     SyncWait::Wait => {
                                         // Read after the bounded wait: a signaled frame carries no in-fence.
                                         let carried_in_fence = sync::in_fence_carried(&result);
-                                        match out
-                                            .compositor
-                                            .queue_frame(Some(feedback.into_inner()))
-                                        {
+                                        let submitted = {
+                                            let submit_started = Instant::now();
+                                            let result = out
+                                                .compositor
+                                                .queue_frame(Some(feedback.into_inner()));
+                                            slow_frame::note_submit(submit_started.elapsed());
+                                            result
+                                        };
+                                        match submitted {
                                         Ok(()) => {
                                             commit_errno::note_queued();
                                             crate::profile::phase_between(
@@ -4655,12 +4702,15 @@ impl Drm {
         if let Err(error) = self
             .handle
             .insert_source(input_backend, move |event, (), state| {
+                let started = Instant::now();
+                slow_frame::note_input();
                 input::handle_input(state, &input_drm, event);
                 // Paint runs only from vblank, and an output that is off has none: commit a queued DPMS
                 // wake here, or it waits until some other output paints.
                 if state.output_power.has_pending() {
                     outputs::commit_power(&mut input_drm.borrow_mut(), state);
                 }
+                slow_frame::note_dispatch("input", started.elapsed());
             })
         {
             eprintln!(
@@ -4738,10 +4788,15 @@ impl Drm {
             return;
         };
         // C4 lost: read before `apply_vblank` below, so the flip state is the one this vblank met.
-        cadence_diag::on_vblank(vblank.map(|m| m.sequence), || {
+        // Also feeds the slow-frame missed-vblank count, so it is read on every vblank.
+        let lost = {
             let out = &self.surfaces[index];
             out.flips.is_empty() && (out.frames.dirty || out.frames.needs_retry)
-        });
+        };
+        if lost {
+            slow_frame::note_missed_vblank();
+        }
+        cadence_diag::on_vblank(vblank.map(|m| m.sequence), || lost);
         // Every vblank (and a failed submission, which carries no sequence) clears the tracker, so a
         // skipped paint is re-armed by the retry debt set in `draw_pass`. Bookkeeping only when off.
         self.surfaces[index]
@@ -5879,6 +5934,22 @@ mod presentation_log_tests {
         after.scanout_rejected += 1;
         after.rejections[0].1 += 1;
         assert!(!presentation_worth_logging(&before, &after));
+    }
+
+    #[test]
+    fn steady_direct_scanout_frames_stay_silent() {
+        // A fullscreen game frame bumps eligible, attempted, succeeded and direct-presented each time.
+        let before = PresentationStats::EMPTY;
+        let mut after = before;
+        after.scanout_eligible += 1;
+        after.scanout_attempted += 1;
+        after.scanout_succeeded += 1;
+        after.frames_directly_presented += 1;
+        assert!(!presentation_worth_logging(&before, &after));
+        // A real transition still logs, and the line carries the per-frame counts.
+        let mut entered = after;
+        entered.scanout_enters += 1;
+        assert!(presentation_worth_logging(&after, &entered));
     }
 }
 

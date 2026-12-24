@@ -20,6 +20,16 @@ use crate::cursor_warp::{local_inside, warp_accepted};
 struct PendingScroll {
     frame: Option<AxisFrame>,
     scheduled: bool,
+    /// Sub-step fraction carried per axis (`[horizontal, vertical]`) into the next event. `take`
+    /// leaves it alone: a fraction must outlive the frame that produced it.
+    step_residual: [f64; 2],
+}
+
+/// A finger or continuous scroll ends with a zero amount on the axis it leaves. The protocol
+/// requires an explicit `axis_stop` for those sources; without it clients never see the end of
+/// the gesture and keep their smooth or kinetic scroll open.
+fn scroll_ends(source: AxisSource, amount: Option<f64>) -> bool {
+    matches!(source, AxisSource::Finger | AxisSource::Continuous) && amount == Some(0.0)
 }
 
 /// Continuous `wl_pointer.axis` value for one axis. Backends that report a wheel step only as
@@ -57,6 +67,15 @@ mod continuous_axis_tests {
 }
 
 impl PendingScroll {
+    /// Scales one discrete wheel amount and returns the whole steps it yields now. The fraction
+    /// stays per axis, so a step scaled below one still arrives once enough events add up.
+    fn scaled_steps(&mut self, axis: usize, steps: f64, scale: f64) -> i32 {
+        let total = self.step_residual[axis] + steps * scale;
+        let whole = total.trunc();
+        self.step_residual[axis] = total - whole;
+        whole as i32
+    }
+
     fn push(&mut self, frame: AxisFrame) {
         let Some(pending) = self.frame.as_mut() else {
             self.frame = Some(frame);
@@ -1804,20 +1823,27 @@ impl State {
         let source = event.source();
         // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
         let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
-        let mut frame = AxisFrame::new(time).source(source);
-        for axis in [Axis::Horizontal, Axis::Vertical] {
-            let steps = (source == AxisSource::Wheel)
-                .then(|| event.amount_v120(axis))
-                .flatten();
-            if let Some(value) = continuous_axis_value(event.amount(axis), steps) {
-                frame = frame.value(axis, value * scale);
-            }
-            if let Some(steps) = steps {
-                frame = frame.v120(axis, (f64::from(steps as i32) * scale).round() as i32);
-            }
-        }
         let first = PENDING_SCROLL.with(|pending| {
             let mut pending = pending.borrow_mut();
+            let mut frame = AxisFrame::new(time).source(source);
+            for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
+                let amount = event.amount(axis);
+                let steps = (source == AxisSource::Wheel)
+                    .then(|| event.amount_v120(axis))
+                    .flatten();
+                // A winit line step has no pixel amount: `continuous_axis_value` supplies one so
+                // clients that read `axis` scroll too.
+                if let Some(value) = continuous_axis_value(amount, steps) {
+                    frame = frame.value(axis, value * scale);
+                }
+                if scroll_ends(source, amount) {
+                    frame = frame.stop(axis);
+                }
+                if let Some(steps) = steps {
+                    // Accumulated, not rounded per event: `round` zeroed every sub-step scroll.
+                    frame = frame.v120(axis, pending.scaled_steps(index, steps, scale));
+                }
+            }
             let first = !pending.scheduled;
             pending.push(frame);
             pending.scheduled = true;
@@ -2260,6 +2286,60 @@ mod client_mapping_tests {
 }
 
 #[cfg(test)]
+mod scroll_step_tests {
+    use super::*;
+
+    /// A quarter-speed scroll on one-step reports: each report is 0.25 steps and rounds to zero
+    /// on its own. Rounding per event lost every one; the carried fraction keeps all of them.
+    #[test]
+    fn sub_step_reports_accumulate_instead_of_rounding_to_zero() {
+        let mut pending = PendingScroll::default();
+        let total: i32 = (0..100).map(|_| pending.scaled_steps(1, 1.0, 0.25)).sum();
+        assert_eq!(total, 25);
+        assert_eq!(pending.step_residual[1], 0.0);
+    }
+
+    #[test]
+    fn axes_keep_separate_fractions() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(pending.scaled_steps(0, 2.0, 0.25), 0);
+        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 0);
+        assert_eq!(pending.scaled_steps(0, 2.0, 0.25), 1);
+        assert_eq!(pending.scaled_steps(1, 0.0, 0.25), 0);
+    }
+
+    #[test]
+    fn negative_steps_truncate_toward_zero_and_stay_symmetric() {
+        let mut up_state = PendingScroll::default();
+        let up: i32 = (0..10).map(|_| up_state.scaled_steps(1, 120.0, 0.25)).sum();
+        let mut down_state = PendingScroll::default();
+        let down: i32 = (0..10)
+            .map(|_| down_state.scaled_steps(1, -120.0, 0.25))
+            .sum();
+        assert_eq!(up, 300);
+        assert_eq!(down, -300);
+    }
+
+    #[test]
+    fn finger_and_continuous_zero_amounts_end_the_scroll() {
+        assert!(scroll_ends(AxisSource::Finger, Some(0.0)));
+        assert!(scroll_ends(AxisSource::Continuous, Some(0.0)));
+        assert!(!scroll_ends(AxisSource::Finger, Some(3.5)));
+        assert!(!scroll_ends(AxisSource::Finger, None));
+        assert!(!scroll_ends(AxisSource::Wheel, Some(0.0)));
+    }
+
+    #[test]
+    fn take_keeps_the_fraction_for_the_next_frame() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 0);
+        pending.scheduled = true;
+        pending.take();
+        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 1);
+    }
+}
+
+#[cfg(test)]
 mod refocus_tests {
     use super::*;
 
@@ -2570,6 +2650,80 @@ mod scroll_coalescing_tests {
         assert_eq!(frame.time, 13);
         assert!(frame.stop.1);
         assert!(pending.take().is_none());
+    }
+
+    /// One loop turn of wheel reports through the live path: each report is scaled the way
+    /// `on_axis` scales it, pushed into the turn's frame, and the frame's total vertical v120 is
+    /// returned. `pending` carries the sub-step residual across turns, as it does live.
+    fn wheel_turn(pending: &mut PendingScroll, scale: f64, reports: &[i32]) -> i32 {
+        for (time, &steps) in reports.iter().enumerate() {
+            let whole = pending.scaled_steps(1, f64::from(steps), scale);
+            pending.push(
+                AxisFrame::new(time as u32)
+                    .source(AxisSource::Wheel)
+                    .v120(Axis::Vertical, whole),
+            );
+        }
+        pending
+            .take()
+            .and_then(|frame| frame.v120)
+            .map_or(0, |(_, y)| y)
+    }
+
+    #[test]
+    fn ten_notches_in_are_ten_notches_out_at_full_speed() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 1.0, &[120; 10]), 1200);
+    }
+
+    #[test]
+    fn ten_notches_at_half_speed_are_five_notches_out() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 0.5, &[120; 10]), 600);
+    }
+
+    #[test]
+    fn a_notch_sent_one_report_per_turn_is_never_lost_at_quarter_speed() {
+        // 40 turns of one notch each at 25 %: every 30-step report lands, 10 notches out.
+        let mut pending = PendingScroll::default();
+        let total: i32 = (0..40)
+            .map(|_| wheel_turn(&mut pending, 0.25, &[120]))
+            .sum();
+        assert_eq!(total, 1200);
+    }
+
+    #[test]
+    fn hi_res_wheel_quarter_notch_reports_sum_to_whole_notches() {
+        // A high-resolution wheel sends 30 per report, four reports per notch: 8 reports are 2 notches.
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 1.0, &[30; 8]), 240);
+        // At 50 % each report is 15 steps; 8 reports are still exactly 1 notch (120).
+        let mut half = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut half, 0.5, &[30; 8]), 120);
+    }
+
+    #[test]
+    fn eighth_notch_reports_at_half_speed_keep_every_step() {
+        // 15 per report at 50 % is 7.5 steps: 16 reports carry exactly 120, the residual alternates.
+        let mut pending = PendingScroll::default();
+        let total: i32 = (0..16).map(|_| wheel_turn(&mut pending, 0.5, &[15])).sum();
+        assert_eq!(total, 120);
+    }
+
+    #[test]
+    fn reverse_notches_mirror_forward_notches() {
+        let mut pending = PendingScroll::default();
+        assert_eq!(wheel_turn(&mut pending, 0.5, &[-120; 10]), -600);
+        assert_eq!(wheel_turn(&mut pending, 1.0, &[120, -120]), 0);
+    }
+
+    #[test]
+    fn only_finger_and_continuous_zero_amounts_end_a_scroll() {
+        assert!(scroll_ends(AxisSource::Finger, Some(0.0)));
+        assert!(scroll_ends(AxisSource::Continuous, Some(0.0)));
+        assert!(!scroll_ends(AxisSource::Wheel, Some(0.0)));
+        assert!(!scroll_ends(AxisSource::Finger, Some(3.0)));
+        assert!(!scroll_ends(AxisSource::Finger, None));
     }
 }
 
