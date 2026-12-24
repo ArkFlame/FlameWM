@@ -608,7 +608,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // property, so the row is hidden there rather than offering a value that does nothing.
         document.visible(
             "pointer-scroll-row",
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            flamewm_session_core::is_wayland_session(),
         )?;
         let double_click = self.integer_setting("pointerDoubleClickMs").ok();
         for value in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {

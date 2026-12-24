@@ -32,6 +32,13 @@ pub use exec_line::{tokenize_exec, unescape_string_value};
 /// Consumers must check the socket is live before using it.
 pub const WAYLAND_SOCKET_HINT_ENV: &str = "FLAMEWM_WAYLAND_DISPLAY";
 
+/// True inside a Wayland session, including for `XWayland` clients, which only see the hint.
+#[must_use]
+pub fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os(WAYLAND_SOCKET_HINT_ENV).is_some()
+}
+
 pub const CURSOR_THEME_ID: &str = "FlameWM-Breeze-Dark";
 /// The 15 names every complete cursor theme provides, raw or through [`CURSOR_ALIASES`].
 pub const STANDARD_CURSOR_NAMES: [&str; 15] = [
