@@ -29,9 +29,12 @@ pub(crate) fn press_dismisses_grab(
     grab_active && pressed && !inside_popup_tree
 }
 
-/// Titles of the shell's Start rail and flyout (`runtime/lifecycle.rs` in flamewm-shell). A press
-/// on one of them belongs to Start and never dismisses it.
-const SHELL_START_TITLES: [&str; 2] = ["FlameWM start", "FlameWM start flyout"];
+/// Titles of the shell's own X11 surfaces whose presses must not send a dismiss. The Start rail
+/// and flyout belong to Start. The panel hosts the Start button, whose release is the opener: a
+/// dismiss sent for the panel press can arrive after that release (the X11 release reaches the
+/// shell directly, the dismiss goes over the control bus), reopen Start and then close it again,
+/// so a fast click on Start did nothing (issue #532).
+const SHELL_START_TITLES: [&str; 3] = ["FlameWM start", "FlameWM start flyout", "FlameWM panel"];
 
 /// A press outside the shell's Start surfaces asks the shell to close Start. Native Wayland
 /// clients never reach the shell's X11 surfaces, so the shell cannot see these presses itself.
@@ -201,16 +204,16 @@ mod tests {
     #[test]
     fn press_on_client_window_or_desktop_dismisses_shell_start() {
         assert!(press_dismisses_shell_start(true, false, Some("Terminal")));
+        assert!(press_dismisses_shell_start(true, false, None));
         assert!(press_dismisses_shell_start(
             true,
             false,
-            Some("FlameWM panel")
+            Some("FlameWM dock")
         ));
-        assert!(press_dismisses_shell_start(true, false, None));
     }
 
     #[test]
-    fn press_on_start_rail_or_flyout_keeps_start() {
+    fn press_on_start_rail_flyout_or_panel_keeps_start() {
         assert!(!press_dismisses_shell_start(
             true,
             false,
@@ -220,6 +223,13 @@ mod tests {
             true,
             false,
             Some("FlameWM start flyout")
+        ));
+        // The Start button lives on the panel: its release is the opener, so the press must not
+        // send a dismiss that can race that release (issue #532).
+        assert!(!press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM panel")
         ));
     }
 
