@@ -6,8 +6,9 @@ pub fn pointer_button_from_raw(button: u32) -> PointerButton {
     PointerButton::from_raw_x(button)
 }
 
-/// Semantic vertical scroll step for Button4/5 wheel ticks.
-pub const WHEEL_SCROLL_STEP: f32 = 48.0;
+/// Semantic vertical scroll step for one Button4/5 wheel notch: three 24 px lines, Qt's default
+/// `wheelScrollLines`. Matches `render-x11`'s notch step, which maps the same buttons.
+pub const WHEEL_SCROLL_STEP: f32 = 72.0;
 
 /// Map a wheel button to its semantic scroll delta. Returns None for
 /// non-wheel buttons.
