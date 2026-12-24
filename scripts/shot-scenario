@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Guided visual scenarios on a private FlameWM X11 display.
+set -Eeuo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/shot-scenario OUT [100|125|both] [COMMANDS]
+Default: both scales. Use a fresh OUT. Read commands from stdin, or replay
+COMMANDS for each scale. Use separate runs for scale-specific coordinates.
+
+Commands (root pixels, as shown in the PNG):
+  click X Y [1|4|5] move X Y          key KEYSYM
+  drag X Y TO_X TO_Y                  wait SECONDS
+  open fonts|usage|taskbar|ark|window  close
+  shot NAME                           next
+Each shot saves a PNG and active-window EWMH state. Start from desktop.png;
+after opening a window, take another shot to locate its controls.
+
+Visual checklist (repeat at 100% and 125%):
+  #491 Click Start, shot start; hover a category, shot flyout. Inspect right borders.
+  #492 Click Wi-Fi, shot wifi; inspect list fill and scroll. Scroll with keys or
+       click X Y 4 (up) / click X Y 5 (down).
+  #494 Click Bluetooth, shot bluetooth; inspect device icons and row actions.
+  #496 Click Weather, shot weather; inspect width, search and colored forecast.
+       open taskbar, shot weather-settings for attribution; close.
+  #493 Open AI Usage, shot usage-before; leave open during a provider update,
+       then shot usage-after. Check resize without reopening.
+  #495/#498 open fonts, shot fonts; inspect default font and Installed Fonts
+       rescan icon. Scroll if needed, then close.
+  #497 open usage, shot usage-enabled; click master toggle, shot usage-disabled.
+       Check provider controls and panel item, restore the toggle, then close.
+  #499 open ark, shot ark-floating; drag titlebar to a side, shot ark-half.
+       Exercise model selector/composer, maximize, shot ark-maximized; close.
+  #489/#490 Open calendar on wallpaper, shot calendar-wallpaper; close popup.
+       open window; click its maximize button, shot maximized. Open calendar,
+       shot calendar-first, close and reopen, shot calendar-reopened, close.
+       Start on the maximized titlebar well off center, then drag to top
+       center: drag X Y CENTER_X 0. Shot drag-top; compare EWMH maximize flags.
+
+Inputs: prebuilt scripts/perf/.build/xinject_drag or XTEST_BIN. The existing
+scripts/perf/build-input-helper can prepare it; this harness never builds.
+Product binaries come from ${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target}/debug.
+SHOT_SIZE defaults to 1600x1000; SHOT_SETTLE defaults to 2 seconds.
+
+Fixtures: SHOT_SYSTEM_BUS may point at a private D-Bus with mock NetworkManager
+access points (#492) and BlueZ Adapter1/Device1 objects (#494). Without it the
+system-bus clients use the sandbox bus, never the host hardware. Missing tray
+items are fixture gaps, not passing shots. SHOT_FIXTURE can name an executable
+that seeds the disposable HOME before launch. Seed weatherLocation in settings
+and allow Open-Meteo data, or mock its weather responses (#496). Seed test-only
+credentials in HOME/.codex/auth.json and supply changing provider responses
+for #493/#497; never copy personal credentials. For #499, use a synthetic chat
+provider for history/send checks; a provider is not needed to inspect layout.
+EOF
+}
+
+die() { printf 'shot-scenario: %s\n' "$*" >&2; exit 1; }
+
+if [[ ${1:-} != --session ]]; then
+    if [[ ${1:-} == --help ]]; then usage; exit; fi
+    if (( $# < 1 || $# > 3 )); then usage >&2; exit 2; fi
+    script=$(realpath "$0")
+    out=$(realpath -m "$1")
+    case ${2:-both} in
+        100|125) scales=("$2") ;;
+        both) scales=(100 125) ;;
+        *) die 'scale must be 100, 125 or both' ;;
+    esac
+    bin=$(realpath -m "${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target}/debug")
+    input=$(realpath -m "${XTEST_BIN:-${script%/*}/perf/.build/xinject_drag}")
+    [[ -x $input ]] || die "missing input helper: $input (see --help)"
+    fixture=
+    if [[ -n ${SHOT_FIXTURE:-} ]]; then
+        fixture=$(realpath "$SHOT_FIXTURE")
+        [[ -x $fixture ]] || die "fixture is not executable: $fixture"
+    fi
+    for tool in Xvfb dbus-run-session import xrandr xprop xmessage; do
+        command -v "$tool" >/dev/null || die "missing $tool"
+    done
+    for tool in flamewm flamewm-desktop flamewm-shell flamewm-settings flamewm-assistant; do
+        [[ -x $bin/$tool ]] || die "missing binary: $bin/$tool"
+    done
+    size=${SHOT_SIZE:-1600x1000} settle=${SHOT_SETTLE:-2}
+    [[ $size =~ ^[1-9][0-9]*x[1-9][0-9]*$ && $settle =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+        die 'invalid SHOT_SIZE or SHOT_SETTLE'
+    mkdir -p "$out"
+    for scale in "${scales[@]}"; do
+        args=(--session "$out/$scale" "$scale" "$input" "$fixture")
+        env -i PATH="$bin:/usr/bin:/bin" LANG=C.UTF-8 \
+            SHOT_SIZE="$size" SHOT_SETTLE="$settle" SHOT_SYSTEM_BUS="${SHOT_SYSTEM_BUS:-}" \
+            dbus-run-session -- "$script" "${args[@]}" <"${3:-/dev/stdin}"
+    done
+    exit
+fi
+
+shift
+out=$1 scale=$2 input=$3 fixture=$4
+mkdir "$out"
+tmp=$(mktemp -d)
+pids=()
+cleanup() {
+    if ((${#pids[@]})); then kill "${pids[@]}" 2>/dev/null || :; fi
+    wait 2>/dev/null || :
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run"
+export DBUS_SYSTEM_BUS_ADDRESS="${SHOT_SYSTEM_BUS:-$DBUS_SESSION_BUS_ADDRESS}"
+config="$HOME/.config/flamewm"
+apps="$HOME/.local/share/applications"
+mkdir -p "$config" "$apps"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+mkfifo "$tmp/display"
+exec {ready}<>"$tmp/display"
+Xvfb -displayfd 3 -screen 0 "${SHOT_SIZE}x24" -nolisten tcp -noreset \
+    3>&"$ready" </dev/null >"$out/Xvfb.log" 2>&1 &
+pids+=("$!")
+read -r -t 15 -u "$ready" number && [[ $number =~ ^[0-9]+$ ]] || die "Xvfb not ready: $out/Xvfb.log"
+exec {ready}>&-
+export DISPLAY=":$number"
+baseline=$(xrandr --query)
+output=$(awk '$2 == "connected" {print $1; exit}' <<<"$baseline")
+[[ -n $output ]] || die 'no connected RandR output'
+printf 'revision=2\nautoLocationEnabled=false\nautoTimeZoneEnabled=false\n' >"$config/settings.toml"
+printf '[Desktop Entry]\nType=Application\nName=Scenario Window\nExec=xmessage Scenario\nCategories=Utility;\n' \
+    >"$apps/shot-scenario.desktop"
+if [[ -n $fixture ]]; then "$fixture" </dev/null; fi
+printf '\nscale.%s=%s\n' "$output" "$scale" >>"$config/settings.toml"
+
+launch() {
+    "$@" </dev/null >>"$out/session.log" 2>&1 &
+    child=$!
+    pids+=("$child")
+}
+
+active() {
+    local property
+    property=$(xprop -root _NET_ACTIVE_WINDOW)
+    [[ $property =~ (0x[1-9a-f][0-9a-f]*)$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+shot() {
+    local id
+    sleep "$SHOT_SETTLE"
+    import -window root "$out/$1.png"
+    if id=$(active); then
+        xprop -id "$id" WM_NAME WM_CLASS _NET_WM_STATE >"$out/$1.state"
+    else
+        printf 'No active window\n' >"$out/$1.state"
+    fi
+    printf '%s\n' "$out/$1.png"
+}
+
+launch flamewm
+sleep "$SHOT_SETTLE"
+[[ $(xprop -root _NET_SUPPORTING_WM_CHECK) =~ 0x[1-9a-f][0-9a-f]*$ ]] ||
+    die "WM not ready: $out/session.log"
+launch flamewm-desktop
+launch flamewm-shell
+shot desktop
+xrandr --verbose >"$out/randr.txt"
+if [[ $scale == 125 && $(xrandr --query) == "$baseline" ]]; then
+    printf 'Warning: 125%% requested but RandR geometry did not change; verify shell scale before comparison.\n' >&2
+fi
+printf 'Scale %s%%; enter commands (see --help), or next for the next scale.\n' "$scale" >&2
+
+coords() {
+    local n
+    for n; do [[ $n =~ ^[0-9]{1,5}$ ]] || die "invalid root coordinate: $n"; done
+}
+windows=()
+while read -r -a words || [[ -n ${words[0]:-} ]]; do
+    [[ -n ${words[0]:-} ]] || continue
+    set -- "${words[@]}"
+    case $1 in
+        \#*) ;;
+        click)
+            (( $# == 3 || $# == 4 )) && [[ ${4:-1} =~ ^[145]$ ]] || die 'click X Y [1|4|5]'
+            coords "$2" "$3"; "$input" click "$2" "$3" "${4:-1}" ;;
+        move)
+            (( $# == 3 )) || die 'move X Y'
+            coords "$2" "$3"; "$input" move "$2" "$3" ;;
+        drag)
+            (( $# == 5 )) || die 'drag X Y TO_X TO_Y'
+            coords "$2" "$3" "$4" "$5"; "$input" drag "$2" "$3" "$4" "$5" 24 25 ;;
+        key)
+            (( $# == 2 )) || die 'key KEYSYM'
+            "$input" key "$2" ;;
+        wait)
+            [[ $# == 2 && $2 =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'wait SECONDS'
+            sleep "$2" ;;
+        open)
+            (( $# == 2 )) || die 'open fonts|usage|taskbar|ark|window'
+            case $2 in
+                fonts|usage|taskbar) launch flamewm-settings --page "$2" ;;
+                ark) launch flamewm-assistant ;;
+                window) launch xmessage -title 'Scenario Window' -geometry 600x360+160+180 \
+                    'Backdrop fixture: maximize this window, then reopen the calendar.' ;;
+                *) die "unknown window: $2" ;;
+            esac
+            windows+=("$child") ;;
+        close)
+            ((${#windows[@]})) || die 'no scenario window to close'
+            kill "${windows[-1]}"
+            unset 'windows[-1]' ;;
+        shot)
+            [[ $# == 2 && $2 =~ ^[a-zA-Z0-9_-]+$ ]] || die 'shot NAME'
+            shot "$2" ;;
+        next) break ;;
+        *) die "unknown command: $1 (see --help)" ;;
+    esac
+done
