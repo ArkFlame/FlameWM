@@ -253,6 +253,19 @@ impl smithay::backend::renderer::element::RenderElement<GlowRenderer> for Transl
 /// and a rubber-band drag commits the desktop surface on every motion; the trailing wake
 /// ([`schedule_desktop_wake`]) recaptures the final state once the burst settles.
 pub(super) const DESKTOP_RECAPTURE_INTERVAL: Duration = Duration::from_millis(100);
+/// Duty-cycle cap for the recapture: after a capture that took `cost` on the render thread, the next
+/// one waits `cost * DESKTOP_CAPTURE_DUTY_DIVISOR`, so under a commit storm captures take at most
+/// 1/DIVISOR of the render thread. A cheap capture keeps the [`DESKTOP_RECAPTURE_INTERVAL`] cadence.
+pub(super) const DESKTOP_CAPTURE_DUTY_DIVISOR: u32 = 10;
+/// Upper bound on the cadence, so a slow capture never leaves the chrome tint stale for long.
+pub(super) const DESKTOP_RECAPTURE_MAX_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Minimum time between two desktop captures, given how long the previous one took.
+pub(super) fn recapture_interval(last_cost: Duration) -> Duration {
+    last_cost
+        .saturating_mul(DESKTOP_CAPTURE_DUTY_DIVISOR)
+        .clamp(DESKTOP_RECAPTURE_INTERVAL, DESKTOP_RECAPTURE_MAX_INTERVAL)
+}
 
 /// Physical rect of one stamp entry, `(x, y, w, h)`.
 pub(super) type StampRect = (i32, i32, i32, i32);
@@ -623,6 +636,9 @@ pub(super) struct DesktopBackdrop {
     /// Bumped by every capture, so a titlebar knows its uploaded copy is stale.
     pub(super) generation: u64,
     pub(super) captured_at: Instant,
+    /// Render-thread time the capture took (element build, scene render, readback, blur). Sets the
+    /// next recapture cadence via [`recapture_interval`].
+    pub(super) capture_cost: Duration,
 }
 
 /// Samples a reduced capture of a `src` physical-pixel region into a `w` x `h` logical buffer. The
@@ -1470,6 +1486,7 @@ pub(crate) fn refresh_desktop_backdrop(
         schedule_desktop_wake(state, wait);
         return Ok(());
     }
+    let capture_started = Instant::now();
     let elements = {
         let mut decorations = state.decorations.borrow_mut();
         desktop_elements(state, renderer, &mut decorations)
@@ -1518,6 +1535,7 @@ pub(crate) fn refresh_desktop_backdrop(
         decorations.set_desktop(dims, commits, blurred);
         if let Some(desktop) = decorations.desktop.as_mut() {
             desktop.pending_damage.set_capture_key(scale, blur_percent);
+            desktop.capture_cost = capture_started.elapsed();
         }
     }
     DESKTOP_STAMP.with(|slot| *slot.borrow_mut() = stamp);
@@ -2117,5 +2135,79 @@ mod consumer_region_tests {
         assert_eq!(grown.loc.y, 200 - DESKTOP_BLUR_MARGIN_PX);
         assert_eq!(grown.size.w, 50 + 2 * DESKTOP_BLUR_MARGIN_PX);
         assert_eq!(grown.size.h, 20 + 2 * DESKTOP_BLUR_MARGIN_PX);
+    }
+}
+
+/// Scoped benchmark of the desktop recapture cadence: the render-thread share spent capturing during a
+/// commit storm, composed from the capture cadence alone (no GPU, no frame content). Run with
+/// `cargo test -p flamewm-wm-wayland recapture_cadence -- --nocapture`.
+#[cfg(test)]
+mod recapture_cadence_tests {
+    use super::*;
+
+    /// One simulated second of a 60 Hz commit storm in which every frame wants a recapture. A capture
+    /// starts on a due frame and takes `cost`, and the next one is due after `interval(cost)`.
+    /// Returns `(captures, busy)`.
+    fn storm(cost: Duration, interval: impl Fn(Duration) -> Duration) -> (u32, Duration) {
+        let frame = Duration::from_micros(16_667);
+        let mut next_due = Duration::ZERO;
+        let (mut captures, mut busy) = (0u32, Duration::ZERO);
+        for n in 0..60u32 {
+            let now = frame * n;
+            if now < next_due {
+                continue;
+            }
+            captures += 1;
+            busy += cost;
+            next_due = now + cost + interval(cost);
+        }
+        (captures, busy)
+    }
+
+    #[test]
+    fn recapture_cadence_caps_capture_share_under_a_commit_storm() {
+        let fixed = |_: Duration| DESKTOP_RECAPTURE_INTERVAL;
+        for cost_ms in [2u64, 10, 20, 40, 80] {
+            let cost = Duration::from_millis(cost_ms);
+            let (before, before_busy) = storm(cost, fixed);
+            let (after, after_busy) = storm(cost, recapture_interval);
+            eprintln!(
+                "RECAPTURE_CADENCE cost_ms={cost_ms} before_captures_per_s={before} before_busy_share={:.0}% \
+                 after_captures_per_s={after} after_busy_share={:.0}%",
+                before_busy.as_secs_f64() * 100.0,
+                after_busy.as_secs_f64() * 100.0,
+            );
+            assert!(after <= before, "cost {cost_ms} ms");
+            // The cadence never lets captures exceed ~1/DIVISOR of the thread unless the 400 ms bound applies.
+            if cost * DESKTOP_CAPTURE_DUTY_DIVISOR <= DESKTOP_RECAPTURE_MAX_INTERVAL {
+                assert!(
+                    after_busy.as_secs_f64()
+                        <= 1.0 / f64::from(DESKTOP_CAPTURE_DUTY_DIVISOR)
+                            + 0.001
+                            + cost.as_secs_f64(),
+                    "cost {cost_ms} ms: busy {after_busy:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cheap_capture_keeps_the_base_cadence_and_a_slow_one_is_bounded() {
+        assert_eq!(
+            recapture_interval(Duration::ZERO),
+            DESKTOP_RECAPTURE_INTERVAL
+        );
+        assert_eq!(
+            recapture_interval(Duration::from_millis(3)),
+            DESKTOP_RECAPTURE_INTERVAL
+        );
+        assert_eq!(
+            recapture_interval(Duration::from_millis(25)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            recapture_interval(Duration::from_secs(60)),
+            DESKTOP_RECAPTURE_MAX_INTERVAL
+        );
     }
 }
