@@ -8,9 +8,7 @@
   <style>
     body { margin:0px; }
     .tray-popup.audio-popup { position:absolute; left:0px; top:0px; width:459px; height:460px; padding:0px; gap:0px; display:flex; flex-direction:column; border-radius:24px; background:transparent; }
-    .audio-header { position:relative; height:48px; display:flex; flex-direction:row; align-items:center; padding:0px 14px; gap:10px; }
-    .audio-back { width:28px; height:28px; background:transparent; border-width:0px; border-radius:6px; }
-    .audio-back .symbolic-icon { width:16px; height:16px; }
+    .audio-header { height:48px; }
     .audio-tabs { height:44px; padding:var(--sp-2) 14px 6px 14px; display:flex; flex-direction:row; gap:var(--sp-2); }
     .audio-tab { flex:1; height:34px; padding:0px; display:flex; align-items:center; justify-content:center; background:#ffffff1a; border-width:0px; border-radius:var(--r-pill); font-size:var(--fs-md); font-weight:600; color:#f0f0f0; }
     .audio-list { position:relative; height:336px; overflow-y:auto; }
@@ -38,9 +36,8 @@
 </head>
 <body class="popup-body">
   <section id="audio-popup" class="tray-popup audio-popup" data-action="popup.surface">
-    <div class="audio-header">
-      <button id="audio-back" class="audio-back" data-action="audio.back" aria-label="Back"><img class="symbolic-icon" src="assets/breeze/go-previous.svg"></button>
-      <div class="popup-title">Audio Volume</div>
+    <div class="audio-header popup-header">
+      <div class="popup-header-title">Audio Volume</div>
     </div>
     <div class="audio-tabs">
       <button id="audio-tab-devices" class="audio-tab" data-action="audio.tab.devices">Devices</button>

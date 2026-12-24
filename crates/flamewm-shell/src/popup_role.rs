@@ -366,10 +366,10 @@ mod tests {
 
     #[test]
     fn battery_role_is_sized_and_anchored_to_the_tray_battery_node() {
-        // Matches ui/shell/battery.html:10 root (300x184); the old 132 height was stale.
+        // Matches ui/shell/battery.html:10 root (300x216: the 32px header over the 184px card).
         assert_eq!(
             flamewm_shell_core::BATTERY_POPOVER_SIZE,
-            flamewm_api::Size::new(300, 184)
+            flamewm_api::Size::new(300, 216)
         );
         assert_eq!(PopupRole::Battery.source_node_id(), "tray-battery");
         assert_eq!(PopupRole::Battery.semantic_name(), "battery");

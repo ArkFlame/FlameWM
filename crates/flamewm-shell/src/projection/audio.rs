@@ -1093,15 +1093,17 @@ mod audio_list_css_tests {
             .contains(".audio-list { position:relative; height:336px;"));
     }
 
-    /// Icon-only controls need an accessible name: the back button has no text, only an icon.
+    /// The volume popup has no Back button: it closes only, so nothing is stranded behind it. Its
+    /// title is the shared popup header, the same one the Wi-Fi popup uses.
     #[test]
-    fn audio_back_button_has_accessible_name() {
+    fn audio_header_is_the_shared_title_without_back_button() {
         let html = include_str!("../../../../ui/shell/audio.html");
-        let tag = html
-            .lines()
-            .find(|line| line.contains(r#"id="audio-back""#))
-            .expect("audio-back button");
-        assert!(tag.contains(r#"aria-label="Back""#), "{tag}");
+        assert!(!html.contains("audio-back"), "back button must be removed");
+        assert!(!html.contains("audio.back"), "back action must be removed");
+        assert!(
+            html.contains(r#"<div class="popup-header-title">Audio Volume</div>"#),
+            "title must use the shared header"
+        );
     }
 }
 
@@ -1188,7 +1190,7 @@ mod audio_render_tests {
         .unwrap();
         flamewm_ui_x11::install_default_layout_measure();
         let mut runtime = SurfaceRuntime::new().unwrap();
-        let surface = runtime
+        runtime
             .create_surface(
                 UiTemplate::new(document),
                 SurfaceConfig {
@@ -1207,12 +1209,7 @@ mod audio_render_tests {
         flamewm_ui_x11::run_surface_runtime_with_reactor_access(
             &mut runtime,
             &mut reactor,
-            |event, runtime| {
-                if event.action.action == "audio.back" {
-                    runtime.destroy(surface)?;
-                }
-                Ok(())
-            },
+            |_event, _runtime| Ok(()),
             |_| Ok(()),
         )
         .unwrap();
