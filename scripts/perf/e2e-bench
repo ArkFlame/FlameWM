@@ -20,7 +20,8 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 HERE="$(dirname "$SELF")"
 ROOT="$(cd "$HERE/../.." && pwd -P)"
 SCALE=1
-ARMS="x11-flamewm,x11-bare,wayland-flamewm,wayland-kwin"
+ARMS="x11-flamewm,x11-bare,wayland-flamewm,wayland-kwin,wayland-native-flamewm,wayland-native-kwin"
+ALL_ARMS="x11-flamewm x11-bare wayland-flamewm wayland-kwin wayland-native-flamewm wayland-native-kwin"
 OUT=""
 KEEP=0
 SUMMARIZE=""
@@ -55,6 +56,16 @@ build_helper() { # src out libs...
 }
 build_helper "$HERE/e2e/scroll-client.c" scroll-client -lX11
 build_helper "$HERE/e2e/e2e-input.c" e2e-input -lX11 -lXtst -lm
+# Native Wayland client: xdg-shell bindings generated into the cache, then linked with libwayland-client.
+WL_GEN="$E2E_BIN/gen"; XDG_XML=/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+if [[ ! -x $E2E_BIN/wl-scroll-client || $HERE/e2e/wl-scroll-client.c -nt $E2E_BIN/wl-scroll-client ]]; then
+  mkdir -p "$WL_GEN"
+  { wayland-scanner client-header "$XDG_XML" "$WL_GEN/xdg-shell-client-protocol.h" &&
+    wayland-scanner private-code "$XDG_XML" "$WL_GEN/xdg-shell-protocol.c" &&
+    cc -O2 -Wall -Wno-unused-parameter -I"$WL_GEN" -o "$E2E_BIN/wl-scroll-client" \
+      "$HERE/e2e/wl-scroll-client.c" "$WL_GEN/xdg-shell-protocol.c" $(pkg-config --cflags --libs wayland-client) -lm; } ||
+    echo "e2e-bench: wl-scroll-client build failed; native arms will report it" >&2
+fi
 
 RUN="$(mktemp -d "${TMPDIR:-/tmp}/e2e-bench.XXXXXXXX")"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -87,7 +98,7 @@ category() {
   case "$(<"/proc/$1/comm")" in
     flamewm|flamewm-wayland|kwin_wayland|kwin_x11) echo compositor ;;
     Xvfb|Xwayland) echo xserver ;;
-    scroll-client) echo app ;;
+    scroll-client|wl-scroll-clien) echo app ;;  # comm is truncated to 15 chars
     *) echo other ;;
   esac
 }
@@ -138,13 +149,24 @@ scroll_geom() {
 }
 scroll_visible() { scroll_geom "$1" >/dev/null 2>&1; }
 
-# One arm: sets up private display(s) and compositor, runs the three scenarios, writes metrics.
+# Nested compositor window centre on display $1 ("x y"): the largest top-level child.
+nested_center() {
+  DISPLAY=$1 xwininfo -root -children 2>/dev/null | awk '
+    match($0, /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) { g=substr($0, RSTART, RLENGTH); split(g, a, /[x+]/)
+      if (a[1] * a[2] > best) { best = a[1] * a[2]; cx = a[3] + a[1] / 2; cy = a[4] + a[2] / 2 } }
+    END { if (best > 0) printf "%d %d\n", cx, cy }'
+}
+have_nested() { [[ -n $(nested_center "$1") ]]; }
+
+# One arm: private Xvfb, compositor (FlameWM or kwin), app client, then the three scenarios.
+# Native arms (wayland-native-*) run wl-scroll-client on the compositor socket; input is
+# XTest into the nested window, and the surface origin is derived from the pointer enter.
 run_arm() {
-  local arm=$1 kind=${1%%-*} comp_kind=${1#*-} app_disp comp_pid="" wm_kind
+  local arm=$1 app_disp="" comp_pid="" native=0 sock="" sock_path="" app_pid
   local adir="$OUT/$arm"; mkdir -p "$adir"
   local SCROLL_MS=$(( 1500 * SCALE )) DRAG_MS=$(( 1000 * SCALE )) PTR_MS=$(( 1000 * SCALE ))
   echo "arm $arm: starting" >&2
-  start_xvfb "$arm" || { echo "arm $arm: Xvfb did not start" >>"$adir/status"; return 0; }
+  start_xvfb "$arm" || { echo "xvfb did not start" >"$adir/status"; return 0; }
 
   case "$arm" in
     x11-bare)
@@ -155,91 +177,112 @@ run_arm() {
         FLAMEWM_CONFIG_DIR="$RUN/home/.config/flamewm" \
         "$BIN_DIR/flamewm" >"$adir/compositor.log" 2>&1 &
       comp_pid=$!; ARM_PIDS+=("$comp_pid"); TRACK+=("$comp_pid")
-      wait_for 50 wm_ready "$XDISP" || {
-        echo "arm $arm: WM did not claim the root window (see compositor.log)" >>"$adir/status"; return 0; }
+      wait_for 50 wm_ready "$XDISP" || { echo "WM did not claim the root window (see compositor.log)" >"$adir/status"; return 0; }
       app_disp=$XDISP ;;
-    wayland-flamewm|wayland-kwin)
-      local sock="wayland-e2e-$$-$arm" sock_path
-      sock_path="$RUN/rt/$sock"
-      if [[ $arm == wayland-flamewm ]]; then
-        env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=$XDISP HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" \
-          XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/home/.local/state" \
-          XDG_CACHE_HOME="$RUN/home/.cache" XDG_DATA_HOME="$RUN/home/.local/share" \
-          FLAMEWM_CONFIG_DIR="$RUN/home/.config/flamewm" FLAMEWM_WAYLAND_BACKEND=winit \
-          FLAMEWM_WAYLAND_SOCKET="$sock" FLAMEWM_WAYLAND_AUTOSTART='' \
-          "$BIN_DIR/flamewm-wayland" \
-          >"$adir/compositor.log" 2>&1 &
-      else
-        env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=$XDISP HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" \
-          XDG_CONFIG_HOME="$RUN/home/.config" \
-          kwin_wayland --x11-display "$XDISP" \
-          --socket "$sock" --no-lockscreen >"$adir/compositor.log" 2>&1 &
-      fi
+    wayland-native-flamewm|wayland-flamewm|wayland-native-kwin|wayland-kwin)
+      sock="wayland-e2e-$$-$arm"; sock_path="$RUN/rt/$sock"
+      [[ $arm == *native* ]] && native=1
+      case "$arm" in
+        *flamewm)
+          env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=$XDISP HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" \
+            XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/home/.local/state" \
+            XDG_CACHE_HOME="$RUN/home/.cache" XDG_DATA_HOME="$RUN/home/.local/share" \
+            FLAMEWM_CONFIG_DIR="$RUN/home/.config/flamewm" FLAMEWM_WAYLAND_BACKEND=winit \
+            FLAMEWM_WAYLAND_SOCKET="$sock" FLAMEWM_WAYLAND_AUTOSTART='' \
+            "$BIN_DIR/flamewm-wayland" >"$adir/compositor.log" 2>&1 & ;;
+        *kwin)
+          env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=$XDISP HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" \
+            XDG_CONFIG_HOME="$RUN/home/.config" \
+            kwin_wayland --x11-display "$XDISP" --xwayland --socket "$sock" --no-lockscreen \
+            >"$adir/compositor.log" 2>&1 & ;;
+      esac
       comp_pid=$!; ARM_PIDS+=("$comp_pid"); TRACK+=("$comp_pid")
-      wait_for 50 test -S "$sock_path" || { echo "arm $arm: compositor socket missing (see compositor.log)" >>"$adir/status"; return 0; }
-      # XWayland starts on the compositor's own display; the scroll client runs there.
-      local xw_pid="" xw_disp=""
-      for _ in $(seq 50); do
-        xw_pid=$(child_pid "$comp_pid" Xwayland)
-        [[ -n $xw_pid ]] && xw_disp=$(xwayland_display "$xw_pid") && [[ -n $xw_disp ]] && break
-        pause 0.1
-      done
-      [[ -n $xw_disp ]] || { echo "arm $arm: no XWayland child (see compositor.log)" >>"$adir/status"; return 0; }
-      ARM_PIDS+=("$xw_pid"); TRACK+=("$xw_pid")
-      app_disp=$xw_disp
-      ;;
+      wait_for 50 test -S "$sock_path" || { echo "compositor socket missing (see compositor.log)" >"$adir/status"; return 0; }
+      if (( native )); then
+        wait_for 50 have_nested "$XDISP" || { echo "nested window never appeared (see compositor.log)" >"$adir/status"; return 0; }
+      else
+        local xw_pid="" xw_disp=""
+        for _ in $(seq 50); do
+          xw_pid=$(child_pid "$comp_pid" Xwayland)
+          [[ -n $xw_pid ]] && xw_disp=$(xwayland_display "$xw_pid") && [[ -n $xw_disp ]] && break
+          pause 0.1
+        done
+        [[ -n $xw_disp ]] || { echo "no XWayland child (see compositor.log)" >"$adir/status"; return 0; }
+        ARM_PIDS+=("$xw_pid"); TRACK+=("$xw_pid")
+        app_disp=$xw_disp
+      fi ;;
     *) echo "unknown arm: $arm" >&2; return 2 ;;
   esac
 
-  # Scroll client on the arm's app display.
-  env DISPLAY="$app_disp" "$E2E_BIN/scroll-client" --run-ms $(( SCROLL_MS + DRAG_MS + PTR_MS + 3000 )) \
-    --log "$adir/frames.log" 2>/dev/null &
-  local app_pid=$!
-  ARM_PIDS+=("$app_pid")
-  TRACK+=("$app_pid")
-  wait_for 50 scroll_visible "$app_disp" || { echo "arm $arm: scroll client never mapped" >>"$adir/status"; return 0; }
-  pause 0.3
-  local geom0; geom0=$(scroll_geom "$app_disp") || geom0="?"
-  read -r gx gy gw gh <<<"${geom0:-0 0 0 0}"
-  local mx=$(( gx + gw / 2 )) my=$(( gy + gh / 2 ))
+  local APP_MS=$(( SCROLL_MS + DRAG_MS + PTR_MS + 3000 ))
+  local mx my gx gy gw gh ox oy
+  if (( native )); then
+    env -u DISPLAY WAYLAND_DISPLAY="$sock" XDG_RUNTIME_DIR="$RUN/rt" \
+      "$E2E_BIN/wl-scroll-client" --run-ms "$APP_MS" --log "$adir/frames.log" 2>"$adir/client.err" &
+    app_pid=$!; ARM_PIDS+=("$app_pid"); TRACK+=("$app_pid")
+    # Place the pointer on the nested window centre; the first enter gives the surface origin.
+    read -r mx my <<<"$(nested_center "$XDISP")"
+    env DISPLAY="$XDISP" "$E2E_BIN/e2e-input" move --ms 40 --step-ms 8 --x "$mx" --y "$my" --radius 0 2>/dev/null || true
+    wait_for 50 grep -q '^# enter' "$adir/frames.log" || { echo "pointer never entered the client surface" >"$adir/status"; return 0; }
+    local lx ly
+    read -r lx ly <<<"$(awk '/^# enter/{print $4, $5; exit}' "$adir/frames.log")"
+    ox=$(awk -v p="$mx" -v l="$lx" 'BEGIN{printf "%d", p - l}')
+    oy=$(awk -v p="$my" -v l="$ly" 'BEGIN{printf "%d", p - l}')
+    gx=$ox; gy=$oy
+  else
+    env DISPLAY="$app_disp" "$E2E_BIN/scroll-client" --run-ms "$APP_MS" --log "$adir/frames.log" 2>/dev/null &
+    app_pid=$!; ARM_PIDS+=("$app_pid"); TRACK+=("$app_pid")
+    wait_for 50 scroll_visible "$app_disp" || { echo "scroll client never mapped" >"$adir/status"; return 0; }
+    pause 0.3
+    read -r gx gy gw gh <<<"$(scroll_geom "$app_disp" || echo '0 0 0 0')"
+    mx=$(( gx + gw / 2 )); my=$(( gy + gh / 2 ))
+  fi
+  local INPUT_DISP=${app_disp:-$XDISP}
+  (( native )) && INPUT_DISP=$XDISP
 
   # Scenario 1: 60 Hz wheel scroll for SCROLL_MS.
-  local t_s0 t_s1 snapA snapB
-  snapA="$adir/cpu-scroll-A"
-  cpu_snap >"$snapA"; t_s0=$(now_ms)
-  env DISPLAY="$app_disp" "$E2E_BIN/e2e-input" wheel --clicks $(( SCROLL_MS / 16 )) --interval-ms 16 --x "$mx" --y "$my" \
-    --log "$adir/inject.log" 2>/dev/null || true
+  cpu_snap >"$adir/cpu-scroll-A"; local t_s0 t_s1; t_s0=$(now_ms)
+  env DISPLAY="$INPUT_DISP" "$E2E_BIN/e2e-input" wheel --clicks $(( SCROLL_MS / 16 )) --interval-ms 16 \
+    --x "$mx" --y "$my" --log "$adir/inject.log" 2>/dev/null || true
   t_s1=$(now_ms)
   cpu_snap >"$adir/cpu-scroll-B"
   echo "$(( t_s1 - t_s0 ))" >"$adir/scroll-ms"
+  if ! grep -q "^[0-9]" "$adir/frames.log"; then
+    echo "no wheel frames reached the client (input path not delivering axis events)" >"$adir/status"
+  fi
 
-  # Scenario 2: window drag on the titlebar (WM arms only).
-  local drag_before drag_after moved="n/a"
+  # Scenario 2: window drag. X11 WM: real titlebar, moved px measured. Native: press in the
+  # client header (y<40) makes xdg_toplevel.move; "move-request" is logged by the client.
+  local moved="n/a" bx by ax ay
   if [[ $arm != x11-bare ]]; then
-    drag_before=$(scroll_geom "$app_disp" || echo "? ? 0 0")
-    cpu_snap >"$adir/cpu-drag-A"; local t_d0; t_d0=$(now_ms)
-    local tx=$(( gx + 300 )) ty=$(( gy - 12 ))
-    env DISPLAY="$app_disp" "$E2E_BIN/e2e-input" drag --from "$tx,$ty" --to "$((tx + 200)),$((ty + 120))" --ms "$DRAG_MS" --step-ms 8 \
-      2>/dev/null || true
-    cpu_snap >"$adir/cpu-drag-B"; local t_d1; t_d1=$(now_ms)
-    echo "$(( t_d1 - t_d0 ))" >"$adir/drag-ms"
-    drag_after=$(scroll_geom "$app_disp" || echo "? ? 0 0")
-    read -r bx by _ _ <<<"$drag_before"; read -r ax ay _ _ <<<"$drag_after"
-    if [[ $bx =~ ^[0-9]+$ && $ax =~ ^[0-9]+$ ]]; then moved="$(( ax - bx )),$(( ay - by ))"; fi
+    if (( native )); then
+      cpu_snap >"$adir/cpu-drag-A"; local t_d0; t_d0=$(now_ms)
+      env DISPLAY="$XDISP" "$E2E_BIN/e2e-input" drag --from "$((ox + 500)),$((oy + 20))" \
+        --to "$((ox + 700)),$((oy + 140))" --ms "$DRAG_MS" --step-ms 8 2>/dev/null || true
+      cpu_snap >"$adir/cpu-drag-B"; echo "$(( $(now_ms) - t_d0 ))" >"$adir/drag-ms"
+      moved="requests=$(grep -c '^# move-request' "$adir/frames.log")"
+    else
+      read -r bx by _ _ <<<"$(scroll_geom "$app_disp" || echo '0 0 0 0')"
+      cpu_snap >"$adir/cpu-drag-A"; local t_d0; t_d0=$(now_ms)
+      env DISPLAY="$app_disp" "$E2E_BIN/e2e-input" drag --from "$((gx + 300)),$((gy - 12))" \
+        --to "$((gx + 500)),$((gy + 108))" --ms "$DRAG_MS" --step-ms 8 2>/dev/null || true
+      cpu_snap >"$adir/cpu-drag-B"; echo "$(( $(now_ms) - t_d0 ))" >"$adir/drag-ms"
+      read -r ax ay _ _ <<<"$(scroll_geom "$app_disp" || echo '0 0 0 0')"
+      if [[ $bx =~ ^[0-9]+$ && $ax =~ ^[0-9]+$ ]]; then moved="$(( ax - bx )),$(( ay - by ))"; fi
+    fi
   fi
   echo "$moved" >"$adir/window-moved"
 
   # Scenario 3: pointer motion (circle over the client) for PTR_MS.
-  cpu_snap >"$adir/cpu-ptr-A"; local t_p0 t_p1
-  t_p0=$(now_ms)
-  env DISPLAY="$app_disp" "$E2E_BIN/e2e-input" move --ms "$PTR_MS" --step-ms 8 --x "$mx" --y "$my" --radius 150 \
+  cpu_snap >"$adir/cpu-ptr-A"; local t_p0 t_p1; t_p0=$(now_ms)
+  env DISPLAY="$INPUT_DISP" "$E2E_BIN/e2e-input" move --ms "$PTR_MS" --step-ms 8 --x "$mx" --y "$my" --radius 150 \
     2>/dev/null || true
   t_p1=$(now_ms)
   cpu_snap >"$adir/cpu-ptr-B"
   echo "$(( t_p1 - t_p0 ))" >"$adir/ptr-ms"
 
   kill -TERM "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true
-  echo "ok" >"$adir/status"
+  [[ -f $adir/status ]] || echo ok >"$adir/status"
   echo "arm $arm: done" >&2
 }
 
@@ -303,11 +346,11 @@ arm_metrics() { # dir arm -> $dir/arm/metrics (key=value)
 }
 print_summary() { # dir
   local dir=$1 arm
-  for arm in x11-flamewm x11-bare wayland-flamewm wayland-kwin; do
+  for arm in $ALL_ARMS; do
     [[ -d $dir/$arm ]] && arm_metrics "$dir" "$arm"
   done
   printf '%-16s %6s %8s %8s %8s %7s %7s %8s | %7s %7s %7s %7s | %s\n' arm fps drawP50 drawP95 drawMax late% drop% MB/s comp xsrv app other "drag moved"
-  for arm in x11-flamewm x11-bare wayland-flamewm wayland-kwin; do
+  for arm in $ALL_ARMS; do
     [[ -f $dir/$arm/metrics ]] || continue
     if ! grep -q '^status=ok' "$dir/$arm/metrics"; then printf '%-16s %s\n' "$arm" "$(grep -o "status=.*" "$dir/$arm/metrics")"; continue; fi
     (
@@ -319,13 +362,13 @@ print_summary() { # dir
   done
   echo
   echo 'top threads, scroll window (ms CPU per s):'
-  for arm in x11-flamewm x11-bare wayland-flamewm wayland-kwin; do
+  for arm in $ALL_ARMS; do
     [[ -f $dir/$arm/metrics ]] && grep -q '^status=ok' "$dir/$arm/metrics" && echo "  $arm: $(grep '^top_threads=' "$dir/$arm/metrics" | cut -d= -f2-)"
   done
   echo
   echo 'RANKED GAPS (flamewm minus baseline, same scenario; positive = FlameWM costs more):'
   local pair fw bl
-  for pair in "x11-flamewm x11-bare" "wayland-flamewm wayland-kwin"; do
+  for pair in "x11-flamewm x11-bare" "wayland-flamewm wayland-kwin" "wayland-native-flamewm wayland-native-kwin"; do
     read -r fw bl <<<"$pair"
     grep -q '^status=ok' "$dir/$fw/metrics" 2>/dev/null && grep -q '^status=ok' "$dir/$bl/metrics" 2>/dev/null || { echo "  $fw vs $bl: not comparable (see status lines)"; continue; }
     (
