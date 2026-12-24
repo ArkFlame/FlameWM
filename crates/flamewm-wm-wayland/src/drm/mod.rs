@@ -204,6 +204,7 @@ pub(crate) mod acquire;
 pub(crate) mod device;
 mod hotplug;
 mod input;
+mod input_owned;
 
 use crate::render::{self, Elem};
 use crate::stage_line;
