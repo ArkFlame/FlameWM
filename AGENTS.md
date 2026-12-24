@@ -56,3 +56,10 @@ Goal-driven issue work follows `docs/goals/GOAL-TEMPLATE.md` (reusable on other 
 - One issue and one file owner per coder, each in its own worktree; coders do not build.
 - A different agent reviews every diff as compiler and tester before it merges.
 - After the batch check passes: push, check CI, then close with cause, fix and what was actually run. UI fixes wait for a screenshot.
+
+## Never stall a landing (owner order, permanent)
+
+- Fetch and check `main` and open PRs before writing a fix; another machine may have landed it. The landed fix wins.
+- When the owner says merge: merge, push and close in one turn. Do not start local builds, test suites or extra passes first; CI checks `main`. Report what was not run.
+- Never hold the session on a long foreground or repeated full-suite run. Test at most once per batch, and only when not told to skip it.
+- Time-box root-cause hunts. If the cause is unproven, land the best fix, say so on the issue and close it.
