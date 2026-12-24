@@ -2622,6 +2622,79 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The current refresh of `output` in millihertz, 60 Hz when no mode is set.
+pub(crate) fn output_millihertz(output: &smithay::output::Output) -> i32 {
+    output
+        .current_mode()
+        .map_or(60_000, |mode| mode.refresh.max(1))
+}
+
+/// The throttle for a refresh in millihertz (`60_000` is 60 Hz): nine tenths of one vblank period.
+/// smithay sends when the last callback is strictly more than the throttle old, and timestamps have
+/// millisecond precision, so a full period could skip a vblank; the slack keeps one per vblank.
+pub(crate) fn throttle_for_millihertz(millihertz: i32) -> Duration {
+    let period_ns = 1_000_000_000_000 / u64::try_from(millihertz.max(1)).unwrap_or(60_000);
+    Duration::from_nanos(period_ns * 9 / 10)
+}
+
+#[cfg(test)]
+mod frame_callback_cadence_tests {
+    use super::{OCCLUDED_FRAME_INTERVAL, throttle_for_millihertz};
+    use std::time::Duration;
+
+    /// Runs one simulated second of vblank passes at `millihertz` and counts the callbacks smithay
+    /// would send. A pass at `k * period` sends when nothing was sent yet or the last send is strictly
+    /// more than `throttle` old. Returns `(sent, passes)`.
+    fn one_second(millihertz: i32, throttle: Duration) -> (usize, usize) {
+        let period_ns = 1_000_000_000_000u64 / u64::try_from(millihertz).unwrap_or(60_000);
+        let throttle_ns = u64::try_from(throttle.as_nanos()).unwrap_or(u64::MAX);
+        let mut last: Option<u64> = None;
+        let (mut sent, mut passes) = (0, 0);
+        for k in 0u64.. {
+            let t = k * period_ns;
+            if t >= 1_000_000_000 {
+                break;
+            }
+            passes += 1;
+            let due = match last {
+                None => true,
+                Some(prev) => t - prev > throttle_ns,
+            };
+            if due {
+                last = Some(t);
+                sent += 1;
+            }
+        }
+        (sent, passes)
+    }
+
+    #[test]
+    fn visible_window_is_answered_on_every_vblank_of_its_own_output() {
+        for millihertz in [60_000, 144_000, 240_000] {
+            let (sent, passes) = one_second(millihertz, throttle_for_millihertz(millihertz));
+            assert_eq!(sent, passes, "{millihertz} mHz must answer each vblank");
+        }
+    }
+
+    #[test]
+    fn fixed_16ms_throttle_would_halve_a_144hz_output() {
+        // The regression this change removes: the old fixed 16 ms throttle answers about one vblank
+        // in three at 144 Hz (48 of 145) and about one in four at 240 Hz.
+        let (sent, passes) = one_second(144_000, Duration::from_millis(16));
+        assert!(sent * 2 < passes, "fixed 16 ms sent {sent} of {passes}");
+        let (sent, passes) = one_second(240_000, Duration::from_millis(16));
+        assert!(sent * 3 < passes, "fixed 16 ms sent {sent} of {passes}");
+    }
+
+    #[test]
+    fn covered_window_gets_one_callback_per_second_at_any_refresh() {
+        for millihertz in [60_000, 144_000, 240_000] {
+            let (sent, _) = one_second(millihertz, OCCLUDED_FRAME_INTERVAL);
+            assert_eq!(sent, 1, "{millihertz} mHz covered window");
+        }
+    }
+}
+
 type SurfaceCallback = (
     smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     Option<Duration>,
@@ -2717,7 +2790,9 @@ fn send_frame_callbacks(state: &State) {
     let time: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
         .now()
         .into();
-    let throttle = Some(Duration::from_millis(16));
+    // Visible windows are paced to this output's own refresh, as on the DRM path. A fixed 16 ms
+    // throttle answered a 144 Hz output at 48 Hz and a 240 Hz one at about 60 Hz.
+    let throttle = Some(throttle_for_millihertz(output_millihertz(&state.output)));
     let output = &state.output;
     let scale = state.output_scale();
     // Same visible area the frame builder culls against, so a window whose elements are skipped
