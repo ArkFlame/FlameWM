@@ -27,6 +27,11 @@ pub use exec_line::{tokenize_exec, unescape_string_value};
 
 /// Default cursor: the bundled Breeze theme (LGPL-3.0, `assets/cursors`).
 /// Also the final fallback, and the id used for explicit saved selections from earlier builds.
+/// Environment variable carrying the compositor's Wayland socket name to every child. Children that
+/// run on `XWayland` have `WAYLAND_DISPLAY` removed, so this is the only way they learn the socket.
+/// Consumers must check the socket is live before using it.
+pub const WAYLAND_SOCKET_HINT_ENV: &str = "FLAMEWM_WAYLAND_DISPLAY";
+
 pub const CURSOR_THEME_ID: &str = "FlameWM-Breeze-Dark";
 /// The 15 names every complete cursor theme provides, raw or through [`CURSOR_ALIASES`].
 pub const STANDARD_CURSOR_NAMES: [&str; 15] = [

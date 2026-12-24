@@ -645,10 +645,11 @@ fn run(args: &[String]) -> Result<(), String> {
     // the selection fits; X11 is used only when screencopy is unavailable (see --help).
     // The delay runs once, before the first capture attempt; the X11 fall-through must not repeat it.
     let mut delayed = false;
-    // Region selection on Wayland uses native fullscreen surfaces on each output. Capture
-    // before mapping them so the selection UI can never appear in the saved image. The
-    // X11 path below remains available for X11 sessions and recording.
-    if o.record.is_none() && o.mode == Mode::Region && wayland::configured() {
+    // Region selection on a native Wayland client uses fullscreen surfaces on each output. Capture
+    // before mapping them so the selection UI can never appear in the saved image. The X11 path
+    // below remains available for X11 sessions, recording, and clients that reach the compositor
+    // only through FLAMEWM_WAYLAND_DISPLAY: those take screencopy as the X11 overlay's backdrop.
+    if o.record.is_none() && o.mode == Mode::Region && wayland::native_configured() {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
         }
