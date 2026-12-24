@@ -1,4 +1,4 @@
-//! End-to-end hotplug test for a private PipeWire/Pulse server with WirePlumber.
+//! End-to-end hotplug test for a private PipeWire/Pulse server with `WirePlumber`.
 //! The server must have a null sink named `flamewm_internal` before running.
 #![cfg(feature = "pulse-audio")]
 
@@ -8,6 +8,16 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::system::AudioSnapshot;
 use flamewm_integrations_linux::pulse::PulseAdapter;
+
+struct Module(String);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        let _ = Command::new("pactl")
+            .args(["unload-module", &self.0])
+            .status();
+    }
+}
 
 #[test]
 #[ignore = "requires the isolated /tmp/flamewm-test-pulse audio server"]
@@ -48,14 +58,6 @@ fn private_server_hotplug_selects_and_removes_external_output() {
     };
     wait_for(&|s| s.sink_name == "flamewm_internal");
 
-    struct Module(String);
-    impl Drop for Module {
-        fn drop(&mut self) {
-            let _ = Command::new("pactl")
-                .args(["unload-module", &self.0])
-                .status();
-        }
-    }
     let module = Module(pactl(&[
         "load-module",
         "module-null-sink",

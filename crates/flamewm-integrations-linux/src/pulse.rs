@@ -547,10 +547,10 @@ fn consider_new_sink(hub: &Hub, index: u32) {
         if !is_external_output(info.proplist.get_str("device.bus").as_deref(), name) {
             return;
         }
-        if let Some(slot) = hub.context.upgrade() {
-            if let Some(context) = slot.borrow_mut().as_mut() {
-                select_default_sink(context, name, &hub);
-            }
+        if let Some(slot) = hub.context.upgrade()
+            && let Some(context) = slot.borrow_mut().as_mut()
+        {
+            select_default_sink(context, name, &hub);
         }
     });
 }
