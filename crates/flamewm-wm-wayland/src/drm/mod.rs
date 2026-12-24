@@ -681,13 +681,21 @@ fn presentation_line(stats: &PresentationStats) -> String {
 }
 
 /// Whether a pass changed anything worth a log line. Frame counters move on every flip, so a pass that
-/// only presented a frame stays silent. A rejection is steady-state on every desktop frame (`not_fullscreen`),
+/// only presented a frame stays silent; so does a steady direct-scanout pass (eligible, attempted,
+/// succeeded and overlay counters move on every such frame). A rejection is steady-state on every desktop frame (`not_fullscreen`),
 /// so repeats of a reason already in the table only move its count and stay silent; a reason appearing for
 /// the first time still logs. Every other counter still logs as before.
 fn presentation_worth_logging(before: &PresentationStats, after: &PresentationStats) -> bool {
     let mut quiet = *after;
+    // Per-frame counters: every eligible or direct-scanout frame bumps these, so a steady fullscreen
+    // game would otherwise log one line per frame. They stay visible in the next line that is logged
+    // for a real transition (enter, exit, rejection reason, VRR).
     quiet.frames_composited = before.frames_composited;
     quiet.frames_directly_presented = before.frames_directly_presented;
+    quiet.scanout_eligible = before.scanout_eligible;
+    quiet.scanout_attempted = before.scanout_attempted;
+    quiet.scanout_succeeded = before.scanout_succeeded;
+    quiet.overlay_plane_used = before.overlay_plane_used;
     quiet.scanout_rejected = before.scanout_rejected;
     for (slot, old) in quiet.rejections.iter_mut().zip(before.rejections.iter()) {
         if slot.0 == old.0 {
@@ -5879,6 +5887,22 @@ mod presentation_log_tests {
         after.scanout_rejected += 1;
         after.rejections[0].1 += 1;
         assert!(!presentation_worth_logging(&before, &after));
+    }
+
+    #[test]
+    fn steady_direct_scanout_frames_stay_silent() {
+        // A fullscreen game frame bumps eligible, attempted, succeeded and direct-presented each time.
+        let before = PresentationStats::EMPTY;
+        let mut after = before;
+        after.scanout_eligible += 1;
+        after.scanout_attempted += 1;
+        after.scanout_succeeded += 1;
+        after.frames_directly_presented += 1;
+        assert!(!presentation_worth_logging(&before, &after));
+        // A real transition still logs, and the line carries the per-frame counts.
+        let mut entered = after;
+        entered.scanout_enters += 1;
+        assert!(presentation_worth_logging(&after, &entered));
     }
 }
 
