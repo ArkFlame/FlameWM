@@ -320,21 +320,70 @@ pub(super) fn stamp_matches_damage(
     regions: &[Rectangle<i32, Physical>],
     cached: &mut [StampEntry],
     current: impl Iterator<Item = (StampRect, CommitCounter)>,
-    mut damage_since: impl FnMut(usize, CommitCounter) -> StampDamage,
+    damage_since: impl FnMut(usize, CommitCounter) -> StampDamage,
 ) -> Option<StampMatch> {
+    // Every entry and region at one position: the plain-region form, where all of them reach each other.
+    let samplers: Vec<Sampler> = regions
+        .iter()
+        .map(|rect| Sampler { rect: *rect, z: 0 })
+        .collect();
+    let matched = match_samplers(
+        &samplers,
+        cached,
+        current.map(|(rect, commit)| (rect, commit, 0)),
+        damage_since,
+    )?;
+    Some(StampMatch {
+        ignored: matched.ignored.into_iter().map(|(rect, _)| rect).collect(),
+    })
+}
+
+/// A region the desktop capture is read in, and the scene position of the surface that reads it.
+/// Position 0 is the top of the stack; a larger position lies further beneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sampler {
+    pub(super) rect: Rectangle<i32, Physical>,
+    pub(super) z: u32,
+}
+
+/// Whether a change at scene position `entry_z` can reach pixels a sampler at `sampler_z` shows. The
+/// capture holds what lies beneath the sampler and the sampler's own surface (the same position). A
+/// surface above the sampler is not in what it reads, so its commits cannot change its pixels.
+pub(super) fn reaches(entry_z: u32, sampler_z: u32) -> bool {
+    entry_z >= sampler_z
+}
+
+/// The ignored damage of a stamp match, each rect with the scene position it came from.
+pub(super) struct SampledMatch {
+    pub(super) ignored: Vec<(Rectangle<i32, Physical>, u32)>,
+}
+
+/// [`stamp_matches_damage`] with scene positions: an entry's commit or move forces a recapture only
+/// when it reaches a sampler (see [`reaches`]). Damage above a sampler is ignored and stored.
+pub(super) fn match_samplers(
+    samplers: &[Sampler],
+    cached: &mut [StampEntry],
+    current: impl Iterator<Item = (StampRect, CommitCounter, u32)>,
+    mut damage_since: impl FnMut(usize, CommitCounter) -> StampDamage,
+) -> Option<SampledMatch> {
+    let damage_reaches = |z: u32, damage: Rectangle<i32, Physical>| {
+        samplers
+            .iter()
+            .any(|s| reaches(z, s.z) && s.rect.overlaps(damage))
+    };
     let mut seen = 0;
     let mut ignored = Vec::new();
-    for (rect, commit) in current {
+    for (rect, commit, z) in current {
         let entry = cached.get_mut(seen)?;
         if entry.0 != rect {
-            if regions
+            if samplers
                 .iter()
-                .any(|region| move_touches(*region, entry.0, rect))
+                .any(|s| reaches(z, s.z) && move_touches(s.rect, entry.0, rect))
             {
                 return None;
             }
-            ignored.push(stamp_rectangle(entry.0));
-            ignored.push(stamp_rectangle(rect));
+            ignored.push((stamp_rectangle(entry.0), z));
+            ignored.push((stamp_rectangle(rect), z));
             entry.0 = rect;
             entry.1 = commit;
             seen += 1;
@@ -344,13 +393,10 @@ pub(super) fn stamp_matches_damage(
             match damage_since(seen, entry.1) {
                 StampDamage::None => {}
                 StampDamage::Rects(rects) => {
-                    if rects
-                        .iter()
-                        .any(|damage| regions.iter().any(|region| region.overlaps(*damage)))
-                    {
+                    if rects.iter().any(|damage| damage_reaches(z, *damage)) {
                         return None;
                     }
-                    ignored.extend(rects);
+                    ignored.extend(rects.into_iter().map(|damage| (damage, z)));
                 }
                 StampDamage::Unknown => return None,
             }
@@ -358,7 +404,7 @@ pub(super) fn stamp_matches_damage(
         }
         seen += 1;
     }
-    (seen == cached.len()).then_some(StampMatch { ignored })
+    (seen == cached.len()).then_some(SampledMatch { ignored })
 }
 
 /// Smallest rect covering both, for accumulating ignored damage.
@@ -404,21 +450,31 @@ impl CaptureKey {
 /// only over-approximate: a recapture it triggers is wasted, never a missed one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingDamage {
-    rects: Vec<Rectangle<i32, Physical>>,
-    /// Bounding box of every rect once the exact set overflowed.
+    /// Ignored damage rects, each with the highest scene position it came from.
+    rects: Vec<(Rectangle<i32, Physical>, u32)>,
+    /// Bounding box of every rect once the exact set overflowed, and the highest position among them.
     bounds: Option<Rectangle<i32, Physical>>,
+    bounds_z: u32,
     /// Settings that produced the current pixels; `None` until a capture records them.
     capture_key: Option<CaptureKey>,
 }
 
 impl PendingDamage {
-    /// Adds ignored damage, keeping the set exact until it overflows.
+    /// Adds ignored damage at scene position 0, which every sampler reaches.
     pub(super) fn add(&mut self, damage: Rectangle<i32, Physical>) {
+        self.add_at(damage, 0);
+    }
+
+    /// Adds ignored damage from scene position `z`, keeping the set exact until it overflows. A merged
+    /// rect keeps the highest position it absorbed: higher positions reach more samplers, so the merge
+    /// never reaches fewer than its parts did.
+    pub(super) fn add_at(&mut self, damage: Rectangle<i32, Physical>, z: u32) {
         if damage.size.w <= 0 || damage.size.h <= 0 {
             return;
         }
         if let Some(bounds) = self.bounds.as_mut() {
             *bounds = union_rect(*bounds, damage);
+            self.bounds_z = self.bounds_z.max(z);
             return;
         }
         // Covered damage adds nothing, and damage covering a stored rect subsumes it, so repeats
@@ -427,29 +483,55 @@ impl PendingDamage {
         if self
             .rects
             .iter()
-            .any(|rect| physical_rect(*rect).covers(damage_rect))
+            .any(|(rect, rect_z)| *rect_z >= z && physical_rect(*rect).covers(damage_rect))
         {
             return;
         }
-        self.rects
-            .retain(|rect| !damage_rect.covers(physical_rect(*rect)));
+        let mut merged_z = z;
+        self.rects.retain(|(rect, rect_z)| {
+            let absorbed = damage_rect.covers(physical_rect(*rect));
+            if absorbed {
+                merged_z = merged_z.max(*rect_z);
+            }
+            !absorbed
+        });
         if self.rects.len() < MAX_PENDING_DAMAGE_RECTS {
-            self.rects.push(damage);
+            self.rects.push((damage, merged_z));
         } else {
-            let bounds = self.rects.drain(..).fold(damage, union_rect);
+            let mut bounds_z = merged_z;
+            let bounds = self.rects.drain(..).fold(damage, |acc, (rect, rect_z)| {
+                bounds_z = bounds_z.max(rect_z);
+                union_rect(acc, rect)
+            });
             self.bounds = Some(bounds);
+            self.bounds_z = bounds_z;
         }
     }
 
-    /// Whether any pending damage intersects `region`.
-    pub(super) fn overlaps(&self, region: Rectangle<i32, Physical>) -> bool {
+    /// Whether pending damage from a position that reaches `sampler_z` intersects `region`.
+    pub(super) fn overlaps_at(&self, region: Rectangle<i32, Physical>, sampler_z: u32) -> bool {
         match self.bounds {
-            Some(bounds) => bounds.overlaps(region),
-            None => self.rects.iter().any(|rect| rect.overlaps(region)),
+            Some(bounds) => reaches(self.bounds_z, sampler_z) && bounds.overlaps(region),
+            None => self
+                .rects
+                .iter()
+                .any(|(rect, z)| reaches(*z, sampler_z) && rect.overlaps(region)),
         }
     }
 
-    /// Whether any pending damage intersects any of `regions`.
+    /// Whether pending damage that a sampler can see intersects its region.
+    pub(super) fn overlaps_samplers(&self, samplers: &[Sampler]) -> bool {
+        samplers
+            .iter()
+            .any(|sampler| self.overlaps_at(sampler.rect, sampler.z))
+    }
+
+    /// Whether any pending damage intersects `region`, as a plain region (every position reaches).
+    pub(super) fn overlaps(&self, region: Rectangle<i32, Physical>) -> bool {
+        self.overlaps_at(region, 0)
+    }
+
+    /// Whether any pending damage intersects any of `regions`, as plain regions.
     pub(super) fn overlaps_any(&self, regions: &[Rectangle<i32, Physical>]) -> bool {
         regions.iter().any(|region| self.overlaps(*region))
     }
@@ -470,6 +552,8 @@ impl PendingDamage {
 pub(super) struct DesktopStampEntry {
     pub(super) rect: StampRect,
     pub(super) commit: CommitCounter,
+    /// Scene position of the item this surface belongs to; see [`reaches`].
+    pub(super) z: u32,
     /// Surface origin in output physical pixels.
     location: Point<f64, Physical>,
     buffer_size: Size<i32, Buffer>,
@@ -518,7 +602,7 @@ fn desktop_damage(
     entry: &DesktopStampEntry,
     cached: CommitCounter,
     output_scale: f64,
-    regions: &[Rectangle<i32, Physical>],
+    samplers: &[Sampler],
 ) -> StampDamage {
     let Some(damage) = entry.damage.damage_since(Some(cached)) else {
         return StampDamage::Unknown;
@@ -535,7 +619,10 @@ fn desktop_damage(
             output_scale,
         )
     }) {
-        if regions.iter().any(|region| region.overlaps(rect)) {
+        if samplers
+            .iter()
+            .any(|s| reaches(entry.z, s.z) && s.rect.overlaps(rect))
+        {
             return StampDamage::Unknown;
         }
         ignored.push(rect);
@@ -739,7 +826,7 @@ struct CropScratch {
 }
 
 thread_local! {
-    static DESKTOP_CONSUMERS: std::cell::RefCell<Vec<Rectangle<i32, Physical>>> =
+    static DESKTOP_CONSUMERS: std::cell::RefCell<Vec<Sampler>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static CROP_SCRATCH: std::cell::RefCell<CropScratch> =
         std::cell::RefCell::new(CropScratch::default());
@@ -1514,7 +1601,11 @@ pub(super) fn schedule_desktop_wake(state: &State, wait: Duration) {
 fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
     use crate::scene::SceneItem;
     let scale = state.output_scale();
+    // Positions count every scene item, consumers included, so they match the consumer walk.
+    let mut z = 0u32;
     crate::scene::walk_front_to_back::<()>(state, |item| {
+        let this = z;
+        z += 1;
         if !captures_for_desktop(capture_role(state, &item)) {
             return None;
         }
@@ -1523,14 +1614,14 @@ fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
                 if let Some(geometry) = layer_map_for_output(&state.output).layer_geometry(&surface)
                 {
                     let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
-                    collect_tree_stamp(surface.wl_surface(), origin.to_f64(), scale, out);
+                    collect_tree_stamp(surface.wl_surface(), origin.to_f64(), scale, this, out);
                 }
             }
             SceneItem::Unmanaged(index) => {
                 if let Some(surface) = state.unmanaged[index].surface.wl_surface() {
                     let geometry = state.unmanaged[index].surface.geometry();
                     let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
-                    collect_tree_stamp(&surface, origin.to_f64(), scale, out);
+                    collect_tree_stamp(&surface, origin.to_f64(), scale, this, out);
                 }
             }
             // A window's location moves with its frame, so a move changes its stamp rect. Its
@@ -1545,7 +1636,7 @@ fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
                     let (gx, gy) = crate::handlers::xdg_window_geometry_offset(&surface);
                     physical_point(managed.rect.x - gx, managed.rect.y - gy, scale)
                 };
-                collect_tree_stamp(&surface, origin.to_f64(), scale, out);
+                collect_tree_stamp(&surface, origin.to_f64(), scale, this, out);
             }
             SceneItem::Popup { .. } => {}
         }
@@ -1559,6 +1650,7 @@ fn collect_tree_stamp(
     surface: &WlSurface,
     location: Point<f64, Physical>,
     scale: f64,
+    z: u32,
     out: &mut Vec<DesktopStampEntry>,
 ) {
     with_surface_tree_downward(
@@ -1601,6 +1693,7 @@ fn collect_tree_stamp(
             out.push(DesktopStampEntry {
                 rect: physical_rect_key(rect),
                 commit: data.current_commit(),
+                z,
                 location,
                 buffer_size: logical_size.to_buffer(buffer_scale, buffer_transform),
                 buffer_scale,
@@ -1672,55 +1765,65 @@ pub(super) fn titlebar_reads_desktop(alpha: u8, flat: bool) -> bool {
 /// made its own hover damage invalidate the desktop capture on every commit. A managed window's
 /// client area is likewise not sampled by its titlebar, which sits above it, so only the bar rect
 /// is listed. A desktop commit outside all these regions changes no pixel any consumer shows.
-fn desktop_consumer_regions(
-    state: &State,
-    size: Size<i32, Physical>,
-    regions: &mut Vec<Rectangle<i32, Physical>>,
-) {
+fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &mut Vec<Sampler>) {
+    use crate::scene::SceneItem;
     let scale = state.output_scale();
     // The capture is one output-sized texture: a sampled rect wholly outside it is never
     // read, so listing it only turned unrelated damage there into a false recapture.
     let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
-    let push_sampled = |rect: Rect, regions: &mut Vec<Rectangle<i32, Physical>>| {
+    let push_sampled = |rect: Rect, z: u32, regions: &mut Vec<Sampler>| {
         if let Some(clipped) =
             sampled_region(client_backdrop_rect(rect, scale)).intersection(output)
             && clipped.size.w > 0
             && clipped.size.h > 0
         {
-            regions.push(clipped);
+            regions.push(Sampler { rect: clipped, z });
         }
     };
-    // An opaque or flat titlebar paints over whatever lies beneath it, so it reads nothing here. Listing
-    // its region anyway let every commit in that band (its own client, or a window above) recapture.
+    // An opaque or flat titlebar paints over whatever lies beneath it, so it reads nothing here.
     let (_, alpha) = titlebar_fill();
     let titlebars_read_desktop = titlebar_reads_desktop(alpha, glass_flat());
-    for id in state.model.visible_top_first_iter() {
-        let Some(managed) = state.model.get(id) else {
-            continue;
-        };
-        if !titlebars_read_desktop || !managed.decorated() {
-            continue;
+    // Each reader carries its scene position, from the same front-to-back walk the stamp uses, so a
+    // surface above a reader can never dirty what the reader shows.
+    let mut z = 0u32;
+    crate::scene::walk_front_to_back::<()>(state, |item| {
+        let this = z;
+        z += 1;
+        match item {
+            SceneItem::Managed(id) if titlebars_read_desktop => {
+                let Some(managed) = state.model.get(id) else {
+                    return None;
+                };
+                if managed.decorated() {
+                    let frame = managed.frame();
+                    push_sampled(
+                        Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT),
+                        this,
+                        regions,
+                    );
+                }
+            }
+            SceneItem::Unmanaged(index) => {
+                let Some(entry) = state.unmanaged.get(index) else {
+                    return None;
+                };
+                if unmanaged_reads_desktop(
+                    entry.below,
+                    entry.strut.is_some(),
+                    entry.surface.wl_surface().is_some(),
+                ) {
+                    let rect = entry.visible_rect();
+                    push_sampled(
+                        Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+                        this,
+                        regions,
+                    );
+                }
+            }
+            _ => {}
         }
-        let frame = managed.frame();
-        push_sampled(
-            Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT),
-            regions,
-        );
-    }
-    for entry in &state.unmanaged {
-        if !unmanaged_reads_desktop(
-            entry.below,
-            entry.strut.is_some(),
-            entry.surface.wl_surface().is_some(),
-        ) {
-            continue;
-        }
-        let rect = entry.visible_rect();
-        push_sampled(
-            Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
-            regions,
-        );
-    }
+        None
+    });
 }
 
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
@@ -1786,18 +1889,20 @@ pub(crate) fn refresh_desktop_backdrop(
                 {
                     return false;
                 }
-                match stamp_matches_damage(
+                match match_samplers(
                     &consumer_regions,
                     &mut desktop.commits,
-                    stamp.iter().map(|entry| (entry.rect, entry.commit)),
+                    stamp
+                        .iter()
+                        .map(|entry| (entry.rect, entry.commit, entry.z)),
                     |index, cached| desktop_damage(&stamp[index], cached, scale, &consumer_regions),
                 ) {
                     Some(matched) => {
-                        for damage in matched.ignored {
-                            desktop.pending_damage.add(damage);
+                        for (damage, z) in matched.ignored {
+                            desktop.pending_damage.add_at(damage, z);
                         }
-                        // A consumer region that now covers ignored damage needs fresh pixels.
-                        !desktop.pending_damage.overlaps_any(&consumer_regions)
+                        // A reader that now sees ignored damage from beneath it needs fresh pixels.
+                        !desktop.pending_damage.overlaps_samplers(&consumer_regions)
                     }
                     // Also the damage-reaching-a-consumer case: keep the full capture. A local
                     // update (intersecting damage expanded by the blur radius) is not safe while
@@ -2046,7 +2151,7 @@ mod pending_damage_tests {
         assert_eq!(pending.bounds, None, "still exact at the bound");
         pending.add(rect(1000, 0, 5, 5));
         assert_eq!(pending.bounds, Some(rect(0, 0, 1005, 5)));
-        assert_eq!(pending.rects, [] as [Rectangle<i32, Physical>; 0]);
+        assert!(pending.rects.is_empty());
         // The box covers the gap, so this recaptures although no exact rect is hit: it can only
         // over-approximate, never miss the new damage.
         assert!(pending.overlaps(rect(500, 0, 1, 1)));
@@ -2058,9 +2163,15 @@ mod pending_damage_tests {
         let mut pending = PendingDamage::default();
         pending.add(rect(10, 10, 20, 20));
         pending.add(rect(12, 12, 5, 5));
-        assert_eq!(pending.rects, vec![rect(10, 10, 20, 20)]);
+        assert_eq!(
+            pending.rects.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![rect(10, 10, 20, 20)]
+        );
         pending.add(rect(0, 0, 100, 100));
-        assert_eq!(pending.rects, vec![rect(0, 0, 100, 100)]);
+        assert_eq!(
+            pending.rects.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![rect(0, 0, 100, 100)]
+        );
     }
 
     #[test]
@@ -2828,5 +2939,127 @@ mod titlebar_gate_tests {
         assert!(!titlebar_reads_desktop(u8::MAX, false));
         assert!(!titlebar_reads_desktop(0, true));
         assert!(!titlebar_reads_desktop(254, true));
+    }
+}
+
+/// Decision-level capture counters: a match that returns `None` is a recapture, anything else keeps the
+/// desktop capture. Each case drives one commit through [`match_samplers`] and counts the captures.
+#[cfg(test)]
+mod sampler_reach_tests {
+    use super::*;
+
+    fn bar() -> Rectangle<i32, Physical> {
+        rect(0, 0, 100, 30)
+    }
+
+    fn committed(counter: usize) -> CommitCounter {
+        // Smithay commit counters only compare for equality here, so a counter built from a fresh
+        // commit is enough. Mirrors the helper the plain-region tests use.
+        let mut counter_value = CommitCounter::default();
+        for _ in 0..counter {
+            counter_value.increment();
+        }
+        counter_value
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Captures one commit (damage `damage` at scene position `z`) against a sampler at `sampler_z`.
+    /// Returns 1 when the commit forces a recapture, 0 when the capture is kept.
+    fn captures_for_commit(
+        sampler_z: u32,
+        z: u32,
+        damage: Rectangle<i32, Physical>,
+        moved_to: Option<StampRect>,
+    ) -> u32 {
+        let samplers = [Sampler {
+            rect: bar(),
+            z: sampler_z,
+        }];
+        let stored = (0, 0, 100, 100);
+        let mut cached = vec![(stored, committed(1))];
+        let current = moved_to.unwrap_or(stored);
+        let outcome = match_samplers(
+            &samplers,
+            &mut cached,
+            std::iter::once((current, committed(2), z)),
+            |_, _| StampDamage::Rects(vec![damage]),
+        );
+        u32::from(outcome.is_none())
+    }
+
+    #[test]
+    fn a_window_above_the_sampler_never_captures() {
+        // Sampler at scene position 5; a commit from position 2 (above it) that overlaps its bar.
+        assert_eq!(captures_for_commit(5, 2, rect(10, 10, 20, 10), None), 0);
+    }
+
+    #[test]
+    fn a_window_beneath_the_sampler_captures_when_it_overlaps() {
+        assert_eq!(captures_for_commit(5, 7, rect(10, 10, 20, 10), None), 1);
+    }
+
+    #[test]
+    fn the_samplers_own_surface_captures_when_it_overlaps() {
+        // Same position: the sampler's own client sits under its titlebar.
+        assert_eq!(captures_for_commit(5, 5, rect(10, 10, 20, 10), None), 1);
+    }
+
+    #[test]
+    fn a_beneath_commit_outside_the_bar_does_not_capture() {
+        assert_eq!(captures_for_commit(5, 7, rect(300, 10, 20, 10), None), 0);
+    }
+
+    #[test]
+    fn a_window_above_that_moves_under_the_bar_never_captures() {
+        // The entry moves from far away onto the bar; it sits above the sampler.
+        let moved = Some((5, 5, 40, 20));
+        assert_eq!(captures_for_commit(5, 2, rect(0, 0, 0, 0), moved), 0);
+    }
+
+    #[test]
+    fn a_window_beneath_that_moves_under_the_bar_captures() {
+        let moved = Some((5, 5, 40, 20));
+        assert_eq!(captures_for_commit(5, 7, rect(0, 0, 0, 0), moved), 1);
+    }
+
+    #[test]
+    fn with_no_sampler_nothing_captures() {
+        let samplers: [Sampler; 0] = [];
+        let mut cached = vec![((0, 0, 100, 100), committed(1))];
+        let outcome = match_samplers(
+            &samplers,
+            &mut cached,
+            std::iter::once(((0, 0, 100, 100), committed(2), 7)),
+            |_, _| StampDamage::Rects(vec![rect(10, 10, 20, 10)]),
+        );
+        assert!(outcome.is_some());
+    }
+
+    #[test]
+    fn ignored_damage_keeps_its_position_and_only_beneath_damage_reaches_a_sampler() {
+        let mut pending = PendingDamage::default();
+        pending.add_at(rect(10, 10, 20, 10), 2);
+        let above = [Sampler { rect: bar(), z: 5 }];
+        assert!(
+            !pending.overlaps_samplers(&above),
+            "damage above the sampler"
+        );
+        pending.add_at(rect(10, 10, 20, 10), 7);
+        assert!(
+            pending.overlaps_samplers(&above),
+            "damage beneath the sampler"
+        );
+    }
+
+    #[test]
+    fn a_merged_rect_keeps_the_highest_position_so_it_never_reaches_fewer() {
+        let mut pending = PendingDamage::default();
+        pending.add_at(rect(10, 10, 20, 10), 2);
+        // A beneath commit covering the stored rect absorbs it; the merge must keep position 7.
+        pending.add_at(rect(0, 0, 60, 40), 7);
+        assert!(pending.overlaps_samplers(&[Sampler { rect: bar(), z: 5 }]));
     }
 }
