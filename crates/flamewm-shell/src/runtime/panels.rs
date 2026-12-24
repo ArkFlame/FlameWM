@@ -609,7 +609,21 @@ impl ShellSurfaces {
             key,
             self.panels
                 .iter()
-                .map(|record| (record.panel, record.placement.panel.window)),
+                .map(|record| {
+                    // Some native pixel edges cannot be expressed as an integer
+                    // desktop coordinate at fractional XWayland scale. Compare
+                    // against the same rounded rectangle the controller sends.
+                    let rect = panel_native_logical_rect(record.placement.panel.window);
+                    (
+                        record.panel,
+                        flamewm_api::Rect::new(
+                            flamewm_ui_x11::to_x(rect.x),
+                            flamewm_ui_x11::to_x(rect.y),
+                            flamewm_ui_x11::to_x(rect.width),
+                            flamewm_ui_x11::to_x(rect.height),
+                        ),
+                    )
+                }),
             |panel| {
                 runtime.surface_device_rect(panel).ok().map(|rect| {
                     flamewm_api::Rect::new(
