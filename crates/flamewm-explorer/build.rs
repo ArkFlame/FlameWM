@@ -1,4 +1,4 @@
-use flamewm_render_compiler::{CompileOptions, compile_file, encode};
+use flamewm_render_compiler::{CompileOptions, CompileOutput, compile_file, encode};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -59,9 +59,37 @@ fn main() {
         CompileOptions::default(),
     )
     .unwrap_or_else(|error| panic!("FlameWM Explorer UI compile: {error}"));
+    validate_text_targets(&compiled);
     fs::write(
         Path::new(&dest).join("flamewm-explorer.rwr"),
         encode(&compiled.document).expect("encode UI"),
     )
     .expect("write compiled UI");
+}
+
+/// The path bar and search field write their text with `set_text`, which needs a single text child
+/// even while the span is hidden. An empty span made the first click on the path bar panic and
+/// close the explorer, so each target must carry one zero-width text node (see ui/desktop/index.html).
+fn validate_text_targets(output: &CompileOutput) {
+    for base in ["address", "search"] {
+        for part in ["pre", "sel", "post"] {
+            let id = format!("{base}-{part}");
+            let position = output
+                .document
+                .nodes
+                .iter()
+                .position(|node| node.id == id)
+                .unwrap_or_else(|| panic!("explorer UI is missing runtime text target '{id}'"));
+            let first = output.document.nodes[position]
+                .first_child
+                .unwrap_or_else(|| panic!("explorer UI text target '{id}' has no text child"));
+            let child = &output.document.nodes[first as usize];
+            if child.first_child.is_some()
+                || child.next_sibling.is_some()
+                || !child.text.contains('\u{200b}')
+            {
+                panic!("explorer UI text target '{id}' is not a single zero-width text node");
+            }
+        }
+    }
 }
