@@ -235,3 +235,38 @@ fn strip_downscale_matches_the_reference_for_full_and_partial_blocks() {
         assert_eq!(fast, slow, "{width}x{height}");
     }
 }
+
+/// A translucent popup's blur tile is built at the popup's device rect. At 125% a 300x40 logical
+/// menu is 375x50 device px; a logical-size tile covered only 80% of it.
+#[test]
+fn popup_tile_uses_the_device_rect_at_125_and_150_percent() {
+    use crate::model::Rect;
+    let rect = Rect::new(100, 200, 300, 40);
+    let at_125 = super::client_backdrop_rect(rect, 1.25);
+    assert_eq!((at_125.loc.x, at_125.loc.y), (125, 250));
+    assert_eq!((at_125.size.w, at_125.size.h), (375, 50));
+    let at_150 = super::client_backdrop_rect(rect, 1.5);
+    assert_eq!((at_150.loc.x, at_150.loc.y), (150, 300));
+    assert_eq!((at_150.size.w, at_150.size.h), (450, 60));
+    let at_100 = super::client_backdrop_rect(rect, 1.0);
+    assert_eq!((at_100.size.w, at_100.size.h), (300, 40));
+}
+
+/// The device radius masks the device-size tile: the corners of a 375x50 tile at 125% (radius 10
+/// device px, from a 8 logical radius) are transparent and the centre stays opaque.
+#[test]
+fn popup_tile_mask_at_125_percent_uses_device_radius() {
+    let (w, h) = (375_usize, 50_usize);
+    let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [0x00, 0xff, 0x00, 255]).collect();
+    super::backdrop::round_popup_rgba(&mut rgba, w, h, 10);
+    let alpha = |x: usize, y: usize| rgba[(y * w + x) * 4 + 3];
+    for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        assert_eq!(
+            alpha(x, y),
+            0,
+            "corner ({x},{y}) is outside the rounded tile"
+        );
+    }
+    assert_eq!(alpha(w / 2, h / 2), 255, "centre stays opaque");
+    assert_eq!(alpha(w / 2, 0), 255, "edge midpoint stays opaque");
+}

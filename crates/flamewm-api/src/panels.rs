@@ -92,7 +92,19 @@ pub struct PanelsSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::TaskProgress;
+    use super::{TaskProgress, logical_rect};
+    use crate::Rect;
+
+    #[test]
+    fn logical_rect_inverts_device_px_once_and_is_identity_at_100() {
+        let device = Rect::new(0, 1025, 1920, 55);
+        assert_eq!(logical_rect(device, 100), device);
+        assert_eq!(logical_rect(device, 125), Rect::new(0, 820, 1536, 44));
+        assert_eq!(
+            logical_rect(Rect::new(0, 0, 1920, 66), 150),
+            Rect::new(0, 0, 1280, 44)
+        );
+    }
 
     #[test]
     fn task_progress_accepts_only_percentages_between_zero_and_one_hundred() {
@@ -100,4 +112,27 @@ mod tests {
         assert_eq!(TaskProgress::new(100).map(TaskProgress::percent), Some(100));
         assert_eq!(TaskProgress::new(101), None);
     }
+}
+
+/// Logical rect of a device-px panel rect at `percent` (the output's shell scale). The shell lays
+/// out in logical px and the device factor is applied once when the window is placed, so a
+/// panel window's `move_resize` takes this value. Identity at 100%.
+#[must_use]
+pub fn logical_rect(rect: Rect, percent: u16) -> Rect {
+    let percent = i64::from(percent.max(1));
+    let unscale = |value: i32| {
+        let value = i64::from(value);
+        let half = if value >= 0 {
+            percent / 2
+        } else {
+            -(percent / 2)
+        };
+        ((value * 100 + half) / percent) as i32
+    };
+    Rect::new(
+        unscale(rect.x),
+        unscale(rect.y),
+        unscale(rect.width),
+        unscale(rect.height),
+    )
 }

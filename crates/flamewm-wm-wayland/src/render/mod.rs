@@ -1624,11 +1624,20 @@ fn scene_elements_with(
                             // masked to the popup's published corner radius, so its corners are transparent
                             // and the scene beneath shows through there. A Dock (strut) blends over the
                             // scene beneath it instead, captured by `dock_backdrop`.
+                            // The origin is logical (the body is placed at `loc * scale`), but an XWayland
+                            // size is the X pixel size, which is device px in sharp mode. Divide the size
+                            // by the client scale so the tile, scaled once below, covers the same device px
+                            // as the body.
+                            let client_scale = if state.is_x11_surface(&surface) {
+                                state.xwayland_client_scale()
+                            } else {
+                                1.0
+                            };
                             let rect = Rect::new(
                                 geometry.loc.x,
                                 geometry.loc.y,
-                                geometry.size.w,
-                                geometry.size.h,
+                                (f64::from(geometry.size.w) / client_scale).round() as i32,
+                                (f64::from(geometry.size.h) / client_scale).round() as i32,
                             );
                             match unmanaged_backdrop_tile(
                                 entry.below,
