@@ -801,7 +801,7 @@ fn create_panel_surface(
 
 /// SurfaceController accepts desktop-layout coordinates and converts them to X
 /// pixels using its device scale. Panel snapshots already contain native pixels.
-pub(crate) fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
+pub fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
     flamewm_api::panels::logical_rect(
         rect,
         (flamewm_ui_x11::device_scale() * 100.0).round() as u16,
