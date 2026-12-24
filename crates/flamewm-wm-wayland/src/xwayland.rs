@@ -628,6 +628,20 @@ impl Props {
             AtomEnum::CARDINAL,
             &[thousandths],
         )?;
+        // Xlib and Xft clients read `Xft.dpi` from RESOURCE_MANAGER when they connect, so third-party
+        // apps get 96 x scale and their text matches the device-pixel window size. FlameWM's own text
+        // is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0 the
+        // property is left alone, so a user's own `xrdb` setting still applies.
+        if (scale - 1.0).abs() > f64::EPSILON {
+            let dpi = format!("Xft.dpi:\t{}\n", (96.0 * scale).round() as u32);
+            self.conn.change_property8(
+                PropMode::REPLACE,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                dpi.as_bytes(),
+            )?;
+        }
         self.conn.flush()?;
         Ok(())
     }
@@ -1550,6 +1564,15 @@ impl State {
 
     /// `XWayland` is serving: keep the WM and the properties connection, then start the session clients.
     pub fn xwayland_ready(&mut self, wm: X11Wm, display: u32) {
+        // Apply the saved output scale before any client spawns below (issue #501): the settings poll
+        // runs after this callback, so clients would otherwise start at 1.0 and stay blurry.
+        if let Some(saved) = crate::control::saved_primary_scale_percent(
+            self.drm_layout_initialized,
+            &self.primary_name,
+        ) && (self.output_scale() * 100.0).round() as u16 != saved
+        {
+            self.apply_output_percent(saved);
+        }
         self.props = match Props::connect(display) {
             Ok(mut props) => {
                 match props.claim_compositor() {

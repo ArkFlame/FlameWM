@@ -53,7 +53,7 @@ pub(super) fn preview_loop(
     // a fresh process, so this is a no-op there). Preview takes no grab and
     // never authenticates, so this cannot affect the lock boundary.
     flamewm_session_core::invalidate_session_probes();
-    let (width, height) = flamewm_ui_x11::root_geometry()?;
+    let (root_width, root_height) = flamewm_ui_x11::root_geometry()?;
     let template = document::template()?;
     let mut runtime =
         SurfaceRuntime::new().map_err(|error| format!("create UI runtime: {error:?}"))?;
@@ -63,8 +63,15 @@ pub(super) fn preview_loop(
         "FlameWM lock preview"
     };
     let surface = runtime
-        .create_surface(template, overlay_config(width, height, title))
+        .create_surface(template, overlay_config(root_width, root_height, title))
         .map_err(|error| format!("create preview surface: {error:?}"))?;
+    // The document lays out in css pixels at the saved UI scale and rasterises at ui x device (issue #501).
+    let ui = super::surface::lock_ui_scale();
+    runtime
+        .apply_output_scale(surface, ui)
+        .map_err(|error| format!("scale preview surface: {error:?}"))?;
+    let width = (root_width as f32 / ui).round().max(1.0) as u32;
+    let height = (root_height as f32 / ui).round().max(1.0) as u32;
     let started = Instant::now();
     let mut frames = ribbons.then(|| RibbonFrames::new(width, height, &settings.saver, started));
     // The first visible frame is a solid theme fill, exactly as the lock's

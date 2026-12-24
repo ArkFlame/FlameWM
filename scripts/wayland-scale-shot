@@ -78,6 +78,18 @@ RUST_BACKTRACE=1 \
 wm_pid=$!
 timeout 3 tail -f /dev/null || true
 
+# Optional driver: SHOT_ACTIONS=<script> runs inside the sandbox against this Xvfb (never :0), after
+# the settle, with xdotool on PATH when SHOT_TOOLS points at an unpacked xdotool tree. SHOT_DIR
+# receives the actions' own PNGs; it must not be under /tmp.
+if [[ -n "${SHOT_ACTIONS:-}" ]]; then
+  tools_env=()
+  if [[ -n "${SHOT_TOOLS:-}" ]]; then
+    tools_env=(PATH="$SHOT_TOOLS/usr/bin:$PATH" LD_LIBRARY_PATH="$SHOT_TOOLS/usr/lib/x86_64-linux-gnu")
+  fi
+  env DISPLAY="$DISPLAY_NAME" RUN="$RUN" SHOT_DIR="${SHOT_DIR:-$RUN}" "${tools_env[@]}" \
+    bash "$SHOT_ACTIONS" || printf 'FLAMEWM-SCALE-SHOT: actions exited %s\n' "$?"
+fi
+
 xwd -root -silent -display "$DISPLAY_NAME" | convert xwd:- "png:$OUT"
 printf 'FLAMEWM-SCALE-SHOT: captured %s\n' "$OUT"
 

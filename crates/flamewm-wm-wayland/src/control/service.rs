@@ -312,27 +312,12 @@ impl Service {
             self.scale_stamp.set(stamp);
             return;
         };
-        let Some(mode) = state.output.current_mode() else {
-            // Nothing to scale yet: keep the old stamp so the next bounded check retries the
-            // saved scale instead of losing it until the settings file changes again.
+        // Nothing to scale yet: keep the old stamp so the next bounded check retries the saved
+        // scale instead of losing it until the settings file changes again.
+        if !state.apply_output_percent(percent) {
             return;
-        };
+        }
         self.scale_stamp.set(stamp);
-        let before = crate::presentation_scale::scale_snapshot(state);
-        state.output.change_current_state(
-            None,
-            None,
-            Some(crate::presentation_scale::output_scale(percent)),
-            None,
-        );
-        state.sync_xwayland_client_scale();
-        let (w, h) =
-            crate::presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
-        state.output_size = (w, h).into();
-        state.bump_stamp_generation();
-        eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
-        crate::presentation_scale::notify_scale_change(state, &before);
-        state.request_redraw();
     }
 
     /// Applies saved scales to secondary outputs using their connector names. The primary is
