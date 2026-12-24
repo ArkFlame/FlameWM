@@ -153,10 +153,10 @@ impl Assistant {
                 doc.visible(&id.user, user.is_some())?;
                 doc.visible(&id.assistant, other.is_some())?;
                 if let Some(row) = user {
-                    doc.text_ref(&id.user_text, row.text)?;
+                    doc.text_ref(&id.user_text, &row.text)?;
                 }
                 if let Some(row) = other {
-                    doc.text_ref(&id.assistant_text, row.text)?;
+                    doc.text_ref(&id.assistant_text, &row.text)?;
                 }
             }
         }

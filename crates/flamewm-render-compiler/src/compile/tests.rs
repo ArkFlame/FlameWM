@@ -300,6 +300,20 @@ fn compiles_wrap_and_break_anywhere() {
 }
 
 #[test]
+fn break_word_wraps_at_words_and_only_splits_long_tokens() {
+    use flamewm_render_core::TextWrap;
+    let output = compile_body(
+        r#"<body><style>.w { white-space: normal; overflow-wrap: break-word; }</style><div class="w" id="w">text</div></body>"#,
+    );
+    let style = style_of(&output, "w");
+    assert_eq!(style.text_wrap, TextWrap::Wrap);
+    assert!(
+        !style.break_anywhere,
+        "break-word must not break every glyph; that splits words like nor/mal"
+    );
+}
+
+#[test]
 fn compiles_text_overflow_ellipsis_and_inherits_it() {
     use flamewm_render_core::TextOverflow;
     let output = compile_body(

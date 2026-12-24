@@ -61,8 +61,8 @@ const MODEL_ROWS: usize = 8;
 const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-assistant.rwr"));
 const WIDTH: u32 = 460;
 const HEIGHT: u32 = 780;
-/// Wheel notches move the viewport by this many messages.
-const WHEEL_STEP: isize = 3;
+/// Text lines a wheel notch moves the chat by.
+const WHEEL_LINES: isize = 3;
 /// A UI-thread step at or above this length is logged to stderr.
 const SEND_STALL_LOG: Duration = Duration::from_millis(50);
 /// Working-animation step. The label changes once per step, so this is also the repaint rate.
@@ -656,8 +656,18 @@ impl Assistant {
         if dy == 0.0 {
             return;
         }
-        let delta = if dy < 0.0 { -WHEEL_STEP } else { WHEEL_STEP };
-        if let Err(error) = self.history.scroll(&mut self.store, delta) {
+        let lines = if dy < 0.0 { -WHEEL_LINES } else { WHEEL_LINES };
+        self.scroll_lines(lines);
+    }
+
+    /// Moves the chat by one viewport of lines; `dir` is -1 for older, 1 for newer.
+    fn page(&mut self, dir: isize) {
+        let lines = self.history.page_lines() as isize;
+        self.scroll_lines(dir * lines);
+    }
+
+    fn scroll_lines(&mut self, lines: isize) {
+        if let Err(error) = self.history.scroll(&mut self.store, lines) {
             self.notice = error;
         }
     }
@@ -731,11 +741,11 @@ impl Assistant {
         if !self.model_menu {
             match key.key.as_str() {
                 "Page_Up" => {
-                    self.wheel(-1.0);
+                    self.page(-1);
                     return;
                 }
                 "Page_Down" => {
-                    self.wheel(1.0);
+                    self.page(1);
                     return;
                 }
                 _ => {}

@@ -2,10 +2,14 @@
 //! for the chat list and the key rules for the composer. No UI or I/O types live here, so
 //! every rule is unit-tested without an X11 session.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use flamewm_assistant_core::{Message, Provider, Role};
+use flamewm_render_core::text_layout::line_height;
+use flamewm_render_core::{TextLayout, TextLine, TextWrap, layout_text};
 
 /// Bubble slots that exist in the document. Node count stays bounded by this.
 pub const SLOTS: usize = 24;
@@ -34,19 +38,6 @@ impl Default for ListExtent {
             text_width: 314.0,
         }
     }
-}
-
-/// Bubble height in pixels for a message text, measured by the renderer's text layout. The whole
-/// text is measured: a long reply is taller than the budget and is clipped by the list, not cut.
-fn bubble_px(text: &str, text_width: f32) -> usize {
-    let layout = flamewm_render_core::layout_text(
-        text,
-        BODY_PX,
-        text_width,
-        flamewm_render_core::TextWrap::Wrap,
-        false,
-    );
-    layout.height.ceil() as usize + BUBBLE_PAD_PX
 }
 
 /// Composer input font size, and the one-line input box height the pill is designed around.
@@ -108,44 +99,31 @@ pub fn composer(text: &str, area_w: f32) -> Composer {
     }
 }
 
-/// How many messages, taken in order, fit `slots` and the budget after `base` pixels.
-fn fitting<'a>(
-    msgs: impl Iterator<Item = &'a Message>,
-    base: usize,
-    slots: usize,
-    extent: ListExtent,
-    cache: &RefCell<HashMap<u64, (usize, usize)>>,
-) -> usize {
-    let mut total = base;
-    let mut count = 0;
-    for msg in msgs {
-        if count >= slots {
-            break;
-        }
-        // Layout is the costly part and runs on every paint, so heights are cached per message.
-        let len = msg.text.len();
-        let cached = cache
-            .borrow()
-            .get(&msg.seq)
-            .filter(|(l, _)| *l == len)
-            .map(|(_, h)| *h);
-        let height = cached.unwrap_or_else(|| {
-            let h = bubble_px(&msg.text, extent.text_width);
-            let mut cache = cache.borrow_mut();
-            if cache.len() > 4 * MAX_LOADED {
-                cache.clear();
-            }
-            cache.insert(msg.seq, (len, h));
-            h
-        });
-        // The first message always gets a row, so a single reply taller than the budget still shows.
-        if count > 0 && total + height > extent.budget {
-            break;
-        }
-        total += height;
-        count += 1;
-    }
-    count
+/// Line height of the body text, the figure the renderer uses for `.bubble`.
+fn line_px() -> f32 {
+    line_height(BODY_PX)
+}
+
+/// Pixels of a bubble holding `lines` lines.
+fn lines_px(lines: usize) -> usize {
+    (lines as f32 * line_px()).ceil() as usize + BUBBLE_PAD_PX
+}
+
+/// How many of `avail` lines fit in `remaining` pixels, bubble padding included.
+fn lines_that_fit(avail: usize, remaining: usize) -> usize {
+    let room = remaining.saturating_sub(BUBBLE_PAD_PX) as f32;
+    ((room / line_px()) as usize).min(avail)
+}
+
+/// Lays out `text` at the body size, wrapping at words.
+fn layout_lines(text: &str, width: f32) -> Rc<TextLayout> {
+    layout_text(text, BODY_PX, width, TextWrap::Wrap, false)
+}
+
+/// Joins laid-out lines back into text. Each line already fits, so laying the joined text out
+/// again yields the same lines.
+fn join_lines<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Source of stored messages, oldest first. `before` is exclusive; `None` means the newest.
@@ -153,41 +131,45 @@ pub trait Pager {
     fn page(&mut self, before: Option<u64>, limit: usize) -> Result<Vec<Message>, String>;
 }
 
-/// One bubble to draw. The text is borrowed from the history, so repainting a streaming reply
-/// copies no message strings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One bubble to draw. Whole text is borrowed; a bubble cut at an edge owns its visible lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row<'a> {
     pub role: Role,
-    pub text: &'a str,
+    pub text: Cow<'a, str>,
 }
 
-/// Layout of the streaming reply kept between deltas. Text up to the last line break is finished:
-/// a break ends its paragraph, so that paragraph's line count never changes as more text arrives.
-/// `done` bytes of the pending text are counted in `lines`; only the open paragraph is laid out
-/// again on each delta.
-#[derive(Debug, Default, Clone, Copy)]
+/// Layout of the streaming reply kept between deltas. Finished paragraphs (text up to a line
+/// break) keep their lines: a break ends its paragraph, so those lines never change as more text
+/// arrives. Only the open paragraph is laid out again on each delta.
+#[derive(Debug, Default, Clone)]
 struct StreamLayout {
+    /// Bytes of the pending text whose paragraphs are in `finished`.
     done: usize,
-    lines: usize,
+    finished: Vec<TextLine>,
 }
 
 /// Loaded slice of the chat (`lo..hi` in seq numbers), the viewport, and the streaming reply.
+///
+/// The viewport is a line position: `top` is the item (a loaded message, or the streaming reply
+/// after the last one) that shows first, and `skip` is how many of its lines are scrolled above
+/// the viewport. Whole items fill the budget; the first and last shown items may be cut at a line.
 #[derive(Debug, Default)]
 pub struct History {
     msgs: VecDeque<Message>,
     lo: u64,
     hi: u64,
     total: u64,
-    /// Index into `msgs` of the first message in the viewport.
+    /// Index into `msgs` of the item at the top of the viewport.
     top: usize,
-    /// True when the viewport sits on the newest message and new messages should scroll in.
+    /// Lines of that item scrolled above the viewport.
+    skip: usize,
+    /// True when the viewport shows the newest line and new text should scroll in.
     follow: bool,
     /// Streaming assistant text for the turn in flight.
     pending: Option<String>,
     extent: ListExtent,
-    /// Bubble heights by seq: `(text length, pixels)`.
-    heights: RefCell<HashMap<u64, (usize, usize)>>,
-    /// Line count of the finished paragraphs of `pending`; reset whenever `pending` is replaced.
+    /// Line counts by seq: `(text length, lines)`.
+    line_counts: RefCell<HashMap<u64, (usize, usize)>>,
     stream: RefCell<StreamLayout>,
 }
 
@@ -201,12 +183,10 @@ impl History {
             lo: total.saturating_sub(len as u64),
             hi: total,
             total,
-            top: 0,
             follow: true,
-            pending: None,
             ..Self::default()
         };
-        history.top = history.max_top();
+        history.settle();
         Ok(history)
     }
 
@@ -214,97 +194,128 @@ impl History {
         self.msgs.is_empty() && !self.pending_visible()
     }
 
-    /// Reflow fitted rows while preserving the latest message or the current top row.
+    /// Reflows the lines for a new size. The newest line stays visible when following; otherwise
+    /// the viewport keeps its top item and clamps the line offset to the reflowed text.
     pub fn resize(&mut self, width: f32, height: f32) {
         let text_width = (width - BUBBLE_SIDE_PADDING).floor().max(1.0);
         let budget = height.max(0.0) as usize;
         if (text_width - self.extent.text_width).abs() >= 1.0 {
             self.extent.text_width = text_width;
-            self.heights.get_mut().clear();
+            self.line_counts.get_mut().clear();
             *self.stream.get_mut() = StreamLayout::default();
+            if self.top < self.items() {
+                self.skip = self.skip.min(self.item_lines(self.top) - 1);
+            }
         } else if budget == self.extent.budget {
             return;
         }
         self.extent.budget = budget;
-        if self.follow {
-            self.top = self.max_top();
-        }
+        self.settle();
     }
 
-    /// Bubbles the document can show: slots minus the streaming bubble when it has text.
-    fn capacity(&self) -> usize {
-        SLOTS - usize::from(self.pending_visible())
+    /// Items in the viewport's sequence: the loaded messages, then the streaming reply.
+    fn items(&self) -> usize {
+        self.msgs.len() + usize::from(self.pending_visible())
     }
 
     fn pending_visible(&self) -> bool {
-        self.pending.as_deref().is_some_and(|text| !text.is_empty())
+        self.pending_text().is_some()
     }
 
-    /// Smallest viewport start whose messages (and the streaming bubble) fit the list budget,
-    /// counted from the newest message. Keeps the newest message and the composer on screen.
-    fn max_top(&self) -> usize {
-        let base = self.pending_height();
-        let count = fitting(
-            self.msgs.iter().rev(),
-            base,
-            self.capacity(),
-            self.extent,
-            &self.heights,
-        );
-        self.msgs.len().saturating_sub(count)
+    fn pending_text(&self) -> Option<&str> {
+        self.pending.as_deref().filter(|text| !text.is_empty())
     }
 
-    /// Height of the streaming bubble: `bubble_px(text, width)`, but the finished paragraphs are
-    /// counted once: a delta lays out only the text after the last line break, not the whole reply.
-    fn pending_height(&self) -> usize {
-        let Some(text) = self.pending.as_deref().filter(|text| !text.is_empty()) else {
-            return 0;
-        };
-        let mut stream = self.stream.borrow_mut();
-        if stream.done > text.len() || !text.is_char_boundary(stream.done) {
-            *stream = StreamLayout::default();
-        }
-        let done = stream.done;
-        let mut lines = stream.lines;
-        let mut end = done;
-        if let Some(at) = text[done..].rfind('\n') {
-            let finished_end = done + at + 1;
-            let finished = &text[done..finished_end];
-            if !finished.contains('\r') {
-                // `finished` ends with the break: its last piece is the empty start of the next line.
-                let body = &finished[..finished.len() - 1];
-                lines += body
-                    .split('\n')
-                    .map(|paragraph| {
-                        flamewm_render_core::layout_text(
-                            paragraph,
-                            BODY_PX,
-                            self.extent.text_width,
-                            flamewm_render_core::TextWrap::Wrap,
-                            false,
-                        )
-                        .lines
-                        .len()
-                    })
-                    .sum::<usize>();
-                end = finished_end;
+    /// Viewport position that shows the newest line: the last items fill the budget from the
+    /// bottom, and the item the budget ends in shows only its last lines.
+    fn tail(&self) -> (usize, usize) {
+        let mut remaining = self.extent.budget;
+        for (shown, item) in (0..self.items()).rev().enumerate() {
+            if shown == SLOTS {
+                return (item + 1, 0);
             }
+            let lines = self.item_lines(item);
+            let whole = lines_px(lines);
+            let fit = if whole <= remaining {
+                lines
+            } else {
+                lines_that_fit(lines, remaining)
+            };
+            // The newest item always shows a line, as `visible` does.
+            let fit = if shown == 0 { fit.max(1) } else { fit };
+            if fit == 0 {
+                return (item + 1, 0);
+            }
+            if fit < lines {
+                return (item, lines - fit);
+            }
+            remaining = remaining.saturating_sub(whole);
         }
-        // A carriage return changes where paragraphs break, so text holding one is measured whole.
-        if text[end..].contains('\r') {
-            return bubble_px(text, self.extent.text_width);
+        (0, 0)
+    }
+
+    /// Re-applies the viewport after the content changed: a following viewport moves to the
+    /// newest line, and any position is clamped to the limit.
+    fn settle(&mut self) {
+        if self.follow {
+            (self.top, self.skip) = self.limit();
         }
-        let tail = flamewm_render_core::layout_text(
-            &text[end..],
-            BODY_PX,
-            self.extent.text_width,
-            flamewm_render_core::TextWrap::Wrap,
-            false,
-        );
-        stream.done = end;
-        stream.lines = lines;
-        let height = tail.line_height * (lines + tail.lines.len()) as f32;
-        height.ceil() as usize + BUBBLE_PAD_PX
+        self.clamp();
+    }
+
+    /// The furthest position down. This is the newest line once the newest message is loaded;
+    /// before that it is the loaded end, so scrolling down can still load more.
+    fn limit(&self) -> (usize, usize) {
+        if self.hi == self.total {
+            self.tail()
+        } else {
+            (self.items().saturating_sub(1), 0)
+        }
+    }
+
+    /// Keeps the viewport within its limit and records whether it now follows the newest line.
+    fn clamp(&mut self) {
+        let limit = self.limit();
+        if (self.top, self.skip) > limit {
+            (self.top, self.skip) = limit;
+        }
+        self.follow = self.hi == self.total && (self.top, self.skip) == limit;
+    }
+
+    /// Rows of the viewport as `(item, first line, lines)`, oldest first.
+    fn visible(&self) -> Vec<(usize, usize, usize)> {
+        let items = self.items();
+        let mut remaining = self.extent.budget;
+        let mut rows = Vec::new();
+        for item in self.top..items {
+            if rows.len() == SLOTS {
+                break;
+            }
+            let total = self.item_lines(item);
+            let first = if item == self.top {
+                self.skip.min(total - 1)
+            } else {
+                0
+            };
+            let avail = total - first;
+            let whole = lines_px(avail);
+            let shown = if whole <= remaining {
+                avail
+            } else {
+                lines_that_fit(avail, remaining)
+            };
+            // The first row always shows a line, so a reply taller than the viewport still shows.
+            let shown = if rows.is_empty() { shown.max(1) } else { shown };
+            if shown == 0 {
+                break;
+            }
+            rows.push((item, first, shown));
+            if shown < avail {
+                break;
+            }
+            remaining = remaining.saturating_sub(whole);
+        }
+        rows
     }
 
     /// Records a message that was just appended to the store with seq `msg.seq`.
@@ -316,10 +327,8 @@ impl History {
         }
         self.msgs.push_back(msg);
         self.hi += 1;
-        if self.follow {
-            self.top = self.max_top();
-        }
         self.trim();
+        self.settle();
     }
 
     /// Forgets every loaded message and the viewport, as after a clear.
@@ -335,48 +344,93 @@ impl History {
     pub fn set_pending(&mut self, text: Option<String>) {
         self.pending = text;
         *self.stream.get_mut() = StreamLayout::default();
-        if self.follow {
-            self.top = self.max_top();
-        }
+        self.settle();
     }
 
     pub fn append_pending(&mut self, delta: &str) {
         self.pending.get_or_insert_with(String::new).push_str(delta);
-        if self.follow {
-            self.top = self.max_top();
-        }
+        self.settle();
     }
 
     /// Ends the streaming turn and returns the text streamed so far.
     pub fn take_pending(&mut self) -> Option<String> {
         let text = self.pending.take();
         *self.stream.get_mut() = StreamLayout::default();
-        if self.follow {
-            self.top = self.max_top();
-        }
+        self.settle();
         text
     }
 
-    /// Moves the viewport by `delta` messages (negative is older). Loads a neighbour page when
-    /// the viewport reaches the edge of the loaded slice.
-    pub fn scroll(&mut self, pager: &mut impl Pager, delta: isize) -> Result<(), String> {
-        if delta < 0 && self.top <= NEAR_TOP && self.lo > 0 {
-            self.load_older(pager)?;
+    /// Lines in one page of scrolling: the viewport height less one line of overlap.
+    pub fn page_lines(&self) -> usize {
+        lines_that_fit(usize::MAX, self.extent.budget)
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    /// Moves the viewport by `lines` text lines; negative is older. Neighbouring messages load
+    /// first, so a move that spans many lines does not stop at the edge of the loaded slice.
+    pub fn scroll(&mut self, pager: &mut impl Pager, lines: isize) -> Result<(), String> {
+        let reach = lines.unsigned_abs() + NEAR_TOP;
+        if lines < 0 {
+            while self.lo > 0 && self.top < reach {
+                if self.load_older(pager)? == 0 {
+                    break;
+                }
+            }
+        } else {
+            while self.hi < self.total && self.items().saturating_sub(self.top) < reach + SLOTS {
+                if self.load_newer(pager)? == 0 {
+                    break;
+                }
+            }
         }
-        if delta > 0
-            && self.hi < self.total
-            && self.top + self.capacity() + NEAR_TOP >= self.msgs.len()
-        {
-            self.load_newer(pager)?;
-        }
-        let max = self.max_top() as isize;
-        self.top = (self.top as isize + delta).clamp(0, max) as usize;
-        self.follow = self.hi == self.total && self.top as isize >= max;
+        self.move_lines(lines);
         self.trim();
+        self.clamp();
         Ok(())
     }
 
-    fn load_older(&mut self, pager: &mut impl Pager) -> Result<(), String> {
+    /// Moves the viewport top by `lines` text lines, crossing item boundaries.
+    fn move_lines(&mut self, lines: isize) {
+        if self.items() == 0 {
+            return;
+        }
+        let mut n = lines.unsigned_abs();
+        if lines < 0 {
+            while n > 0 {
+                if self.skip >= n {
+                    self.skip -= n;
+                    return;
+                }
+                n -= self.skip;
+                self.skip = 0;
+                if self.top == 0 {
+                    return;
+                }
+                self.top -= 1;
+                self.skip = self.item_lines(self.top) - 1;
+                n -= 1;
+            }
+        } else {
+            while n > 0 {
+                let total = self.item_lines(self.top);
+                if self.skip + n < total {
+                    self.skip += n;
+                    return;
+                }
+                if self.top + 1 >= self.items() {
+                    self.skip = total - 1;
+                    return;
+                }
+                n -= total - self.skip;
+                self.top += 1;
+                self.skip = 0;
+            }
+        }
+    }
+
+    /// Loads the page before the loaded slice and returns how many messages arrived.
+    fn load_older(&mut self, pager: &mut impl Pager) -> Result<usize, String> {
         let page = pager.page(Some(self.lo), PAGE)?;
         let count = page.len();
         for msg in page.into_iter().rev() {
@@ -384,16 +438,18 @@ impl History {
         }
         self.lo -= count as u64;
         self.top += count;
-        Ok(())
+        Ok(count)
     }
 
-    fn load_newer(&mut self, pager: &mut impl Pager) -> Result<(), String> {
+    /// Loads the page after the loaded slice and returns how many messages arrived.
+    fn load_newer(&mut self, pager: &mut impl Pager) -> Result<usize, String> {
         let end = (self.hi + PAGE as u64).min(self.total);
         let want = (end - self.hi) as usize;
         let page = pager.page(Some(end), want)?;
-        self.hi += page.len() as u64;
+        let count = page.len();
+        self.hi += count as u64;
         self.msgs.extend(page);
-        Ok(())
+        Ok(count)
     }
 
     /// Drops loaded messages beyond `MAX_LOADED`. Messages above the viewport go first, then
@@ -419,33 +475,132 @@ impl History {
         }
     }
 
-    /// Bubbles for the viewport, oldest first, at most `SLOTS` in total.
+    /// Bubbles for the viewport, oldest first. A bubble at either edge may show only some lines.
     pub fn rows(&self) -> Vec<Row<'_>> {
-        let count = fitting(
-            self.msgs.iter().skip(self.top),
-            self.pending_height(),
-            self.capacity(),
-            self.extent,
-            &self.heights,
-        );
-        let mut rows: Vec<Row<'_>> = self
-            .msgs
-            .iter()
-            .skip(self.top)
-            .take(count)
-            .map(|msg| Row {
-                role: msg.role,
-                text: msg.text.as_str(),
+        self.visible()
+            .into_iter()
+            .map(|(item, first, lines)| Row {
+                role: self.msgs.get(item).map_or(Role::Assistant, |msg| msg.role),
+                text: self.item_text(item, first, lines),
             })
-            .collect();
-        if let Some(text) = self.pending.as_deref().filter(|text| !text.is_empty()) {
-            rows.push(Row {
-                role: Role::Assistant,
-                text,
-            });
-        }
-        rows
+            .collect()
     }
+
+    /// Laid-out lines of item `item`: a stored message, or the streaming reply after them.
+    fn item_lines(&self, item: usize) -> usize {
+        // An empty message still holds one line, so offsets never index past its end.
+        let lines = match self.msgs.get(item) {
+            Some(msg) => self.message_lines(msg),
+            None => self.pending_count(),
+        };
+        lines.max(1)
+    }
+
+    /// Lines of a stored message at the current width, cached per message.
+    fn message_lines(&self, msg: &Message) -> usize {
+        let len = msg.text.len();
+        let cached = self
+            .line_counts
+            .borrow()
+            .get(&msg.seq)
+            .filter(|(l, _)| *l == len)
+            .map(|(_, lines)| *lines);
+        if let Some(lines) = cached {
+            return lines;
+        }
+        let lines = layout_lines(&msg.text, self.extent.text_width).lines.len();
+        let mut cache = self.line_counts.borrow_mut();
+        if cache.len() > 4 * MAX_LOADED {
+            cache.clear();
+        }
+        cache.insert(msg.seq, (len, lines));
+        lines
+    }
+
+    /// The text of `lines` lines of item `item` from line `first`. Whole text is borrowed.
+    fn item_text(&self, item: usize, first: usize, lines: usize) -> Cow<'_, str> {
+        let Some(msg) = self.msgs.get(item) else {
+            return self.pending_window(first, lines);
+        };
+        if first == 0 && lines >= self.message_lines(msg) {
+            return Cow::Borrowed(msg.text.as_str());
+        }
+        let layout = layout_lines(&msg.text, self.extent.text_width);
+        Cow::Owned(join_lines(
+            layout
+                .lines
+                .iter()
+                .skip(first)
+                .take(lines)
+                .map(|line| &*line.text),
+        ))
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending_text().map_or(0, |text| {
+            self.with_stream(text, |finished, open| finished.len() + open.lines.len())
+        })
+    }
+
+    fn pending_window(&self, first: usize, lines: usize) -> Cow<'_, str> {
+        let Some(text) = self.pending_text() else {
+            return Cow::Borrowed("");
+        };
+        self.with_stream(text, |finished, open| {
+            if first == 0 && lines >= finished.len() + open.lines.len() {
+                return Cow::Borrowed(text);
+            }
+            Cow::Owned(join_lines(
+                finished
+                    .iter()
+                    .chain(open.lines.iter())
+                    .skip(first)
+                    .take(lines)
+                    .map(|line| &*line.text),
+            ))
+        })
+    }
+
+    /// Reads the streaming text's lines: the finished ones from the cache, then the layout of the
+    /// open paragraph. A carriage return in the open paragraph moves where paragraphs break, so
+    /// the whole text is laid out instead.
+    fn with_stream<R>(&self, text: &str, read: impl FnOnce(&[TextLine], &TextLayout) -> R) -> R {
+        let width = self.extent.text_width;
+        let mut stream = self.stream.borrow_mut();
+        sync_stream(&mut stream, text, width);
+        let carriage = text[stream.done..].contains('\r');
+        let open = if carriage {
+            layout_lines(text, width)
+        } else {
+            layout_lines(&text[stream.done..], width)
+        };
+        let finished: &[TextLine] = if carriage { &[] } else { &stream.finished };
+        read(finished, &open)
+    }
+}
+
+/// Extends the finished lines of the streaming `text` up to its last line break. A paragraph with
+/// a carriage return is not finished: the return changes where paragraphs break.
+fn sync_stream(stream: &mut StreamLayout, text: &str, width: f32) {
+    if stream.done > text.len() || !text.is_char_boundary(stream.done) {
+        *stream = StreamLayout::default();
+    }
+    let done = stream.done;
+    let Some(at) = text[done..].rfind('\n') else {
+        return;
+    };
+    let end = done + at + 1;
+    let finished = &text[done..end];
+    if finished.contains('\r') {
+        return;
+    }
+    // `finished` ends with the break: its last piece is the empty start of the next line.
+    for paragraph in finished[..finished.len() - 1].split('\n') {
+        stream
+            .finished
+            .extend(layout_lines(paragraph, width).lines.iter().cloned());
+    }
+    stream.done = end;
 }
 
 /// Composer input, decoded from a key press.
@@ -529,8 +684,13 @@ mod tests {
         history
             .rows()
             .into_iter()
-            .map(|row| row.text.to_owned())
+            .map(|row| row.text.into_owned())
             .collect()
+    }
+
+    /// Pixels of a bubble holding the whole `text`, measured as a single layout.
+    fn whole_px(text: &str, width: f32) -> usize {
+        lines_px(layout_lines(text, width).lines.len().max(1))
     }
 
     #[test]
@@ -549,11 +709,9 @@ mod tests {
         for delta in deltas {
             history.append_pending(delta);
             whole.push_str(delta);
-            assert_eq!(
-                history.pending_height(),
-                bubble_px(&whole, history.extent.text_width),
-                "after {whole:?}"
-            );
+            let width = history.extent.text_width;
+            let streamed = lines_px(history.item_lines(history.items() - 1));
+            assert_eq!(streamed, whole_px(&whole, width), "after {whole:?}");
         }
     }
 
@@ -672,24 +830,110 @@ mod tests {
         assert!(input.ends_with("abcdef"));
     }
 
+    /// A reply of `count` one-line paragraphs, `Point 1` to `Point count`.
+    fn points(count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("Point {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Message `seq` holding the reply `points(count)`.
+    fn long_reply(seq: u64, count: usize) -> Message {
+        Message {
+            seq,
+            text: points(count),
+            ..msg(seq)
+        }
+    }
+
+    /// Number of the first `Point` line in the top row.
+    fn first_point(history: &History) -> usize {
+        let rows = texts(history);
+        let first = rows[0].lines().next().unwrap();
+        first.trim_start_matches("Point ").parse().unwrap()
+    }
+
     #[test]
-    fn long_replies_are_kept_whole_and_the_newest_is_always_a_row() {
-        let long = "word ".repeat(2_000);
-        let mut store = Fake::new(3);
-        let mut history = History::open(&mut store, 3).unwrap();
-        history.push(Message {
-            seq: 3,
-            text: long.clone(),
-            ..msg(3)
-        });
-        history.set_pending(Some(long.clone()));
-        let rows = history.rows();
+    fn a_reply_taller_than_the_viewport_shows_its_newest_lines_by_default() {
+        let mut store = Fake::new(0);
+        let mut history = History::open(&mut store, 0).unwrap();
+        history.push(long_reply(0, 36));
+        history.resize(460.0, 300.0);
+        let rows = texts(&history);
+        assert_eq!(rows.len(), 1, "one reply fills the viewport");
+        assert!(rows[0].ends_with("Point 36"), "newest line is visible");
+        assert!(!rows[0].contains("Point 1\n"), "the top is scrolled away");
+    }
+
+    #[test]
+    fn scrolling_by_lines_reveals_the_top_of_a_long_reply() {
+        let mut store = Fake::new(0);
+        let mut history = History::open(&mut store, 0).unwrap();
+        history.push(long_reply(0, 36));
+        history.resize(460.0, 300.0);
+        history.scroll(&mut store, -1000).unwrap();
+        assert_eq!(first_point(&history), 1);
+        assert!(texts(&history)[0].starts_with("Point 1\n"));
+    }
+
+    #[test]
+    fn a_wheel_notch_moves_a_long_reply_by_its_lines() {
+        let mut store = Fake::new(0);
+        let mut history = History::open(&mut store, 0).unwrap();
+        history.push(long_reply(0, 36));
+        history.resize(460.0, 300.0);
+        let before = first_point(&history);
+        history.scroll(&mut store, -3).unwrap();
+        assert_eq!(first_point(&history), before - 3);
+        history.scroll(&mut store, 3).unwrap();
+        assert_eq!(first_point(&history), before);
+    }
+
+    #[test]
+    fn a_page_moves_about_one_viewport_of_lines() {
+        let mut store = Fake::new(0);
+        let mut history = History::open(&mut store, 0).unwrap();
+        history.push(long_reply(0, 36));
+        history.resize(460.0, 300.0);
+        let page = history.page_lines();
+        assert_eq!(page, 13, "14 lines fit beside the padding; one overlaps");
+        let before = first_point(&history);
+        history.scroll(&mut store, -(page as isize)).unwrap();
+        assert_eq!(first_point(&history), before - page);
+    }
+
+    #[test]
+    fn a_streamed_reply_taller_than_the_viewport_keeps_its_newest_line_visible() {
+        let mut store = Fake::new(0);
+        let mut history = History::open(&mut store, 0).unwrap();
+        history.resize(460.0, 300.0);
+        history.set_pending(Some(String::new()));
+        for n in 1..=36 {
+            history.append_pending(&format!("Point {n}\n"));
+        }
+        let rows = texts(&history);
         assert!(
-            rows.iter().any(|row| row.text == long.as_str()),
-            "reply text must not be cut"
+            rows.last().unwrap().contains("Point 36"),
+            "newest line shown"
         );
-        assert_eq!(rows.last().unwrap().role, Role::Assistant);
+        assert!(
+            !rows.last().unwrap().contains("Point 1\n"),
+            "top is scrolled away"
+        );
+    }
+
+    #[test]
+    fn long_replies_have_no_row_taller_than_the_budget() {
+        let mut store = Fake::new(0);
+        let mut history = History::open(&mut store, 0).unwrap();
+        history.push(long_reply(0, 36));
+        history.resize(460.0, 300.0);
+        let rows = history.rows();
         assert!(!rows.is_empty() && rows.len() <= SLOTS);
+        for row in &rows {
+            assert!(whole_px(&row.text, history.extent.text_width) <= history.extent.budget);
+        }
     }
 
     #[test]
@@ -699,7 +943,7 @@ mod tests {
         let heights: usize = history
             .rows()
             .iter()
-            .map(|row| bubble_px(row.text, history.extent.text_width))
+            .map(|row| whole_px(&row.text, history.extent.text_width))
             .sum();
         assert!(heights <= history.extent.budget);
         assert!(

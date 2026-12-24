@@ -145,10 +145,12 @@ impl Compiler<'_> {
                 other => return self.unsupported(format!("text-overflow: {other}")),
             },
             "overflow-wrap" | "word-wrap" => match value {
-                "normal" => {
+                // `break-word` wraps at word boundaries and splits only a token that is
+                // too long for a line; the engine does that when `break_anywhere` is off.
+                "normal" | "break-word" => {
                     style.break_anywhere = false;
                 }
-                "anywhere" | "break-word" => {
+                "anywhere" => {
                     style.break_anywhere = true;
                     style.text_wrap = TextWrap::Wrap;
                 }
