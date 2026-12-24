@@ -148,16 +148,15 @@ impl ResourceSnapshotBuilder {
             .as_ref()
             .filter(|previous| same_facts(previous, &snapshot))
             .map(|previous| previous.generation);
-        snapshot.generation = match unchanged_generation {
-            Some(generation) => generation,
-            None => {
-                let next = self
-                    .issued
-                    .checked_add(1)
-                    .ok_or(SnapshotError::GenerationExhausted)?;
-                self.issued = next;
-                next
-            }
+        snapshot.generation = if let Some(generation) = unchanged_generation {
+            generation
+        } else {
+            let next = self
+                .issued
+                .checked_add(1)
+                .ok_or(SnapshotError::GenerationExhausted)?;
+            self.issued = next;
+            next
         };
         if unchanged_generation.is_none() {
             // Store after the generation is set, so `last` carries the issued generation.

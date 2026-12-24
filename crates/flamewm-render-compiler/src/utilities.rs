@@ -766,12 +766,13 @@ mod tests {
     /// for the Settings weather attribution (#496), font rescan refresh icon (#498) and AI usage
     /// master switch (#497) rows in settings.html.
     /// Re-pinned for 0.2.64: captions removed and 5% scale slider (#500), Mouse & Touchpad page (#506).
+    /// Re-pinned for the later Settings layout fixes (content-edge and close-button work).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_002_819, 0x336b_4cb5_340a_e442)
+            (1_001_662, 0x2689_6d40_6784_853c)
         );
     }
 
