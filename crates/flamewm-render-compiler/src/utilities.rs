@@ -760,12 +760,15 @@ mod tests {
     /// Re-pinned for the screenshot shortcut labels and description in Settings.
     /// Re-pinned `1_049_092` / `0xd26e_ba1b_8954_e5bc` -> `1_052_024` / `0x9bbe_1631_925d_d397`
     /// for the restored Window shadows toggle row (#454).
+    /// Re-pinned `1_052_024` / `0x9bbe_1631_925d_d397` -> `1_055_418` / `0x5050_7899_ae8f_d689`
+    /// for the Settings weather attribution (#496), font rescan refresh icon (#498) and AI usage
+    /// master switch (#497) rows in settings.html.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_052_024, 0x9bbe_1631_925d_d397)
+            (1_055_418, 0x5050_7899_ae8f_d689)
         );
     }
 
