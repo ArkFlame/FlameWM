@@ -297,7 +297,11 @@ impl SurfaceController {
                 x_request_checked(unsafe { XRaiseWindow(display, window) }, "XRaiseWindow")?;
             }
         }
-        if (!shown || captures_backdrop)
+        // A reversed slide reopens without unmapping. Ordinary repeated shows must keep
+        // their live scene, damage subscriptions and pending refresh deadline.
+        let reopening =
+            captures_backdrop && self.slides.kind(key).is_some_and(|active| !active.opening);
+        if (!shown || reopening)
             && let Err(error) = self.install_popup_backdrop(id)
         {
             eprintln!("flamewm-render-x11: popup backdrop skipped (nonfatal): {error}");

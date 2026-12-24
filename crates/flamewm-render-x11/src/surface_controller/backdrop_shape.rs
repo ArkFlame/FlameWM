@@ -97,7 +97,7 @@ pub(super) fn popup_backdrop_words(
 
 impl SurfaceController {
     /// Sets (or clears with `None`) the `(opacity, blur)` percents of the backdrop installed for
-    /// the popup's next show. Opaque popups (`opacity >= 100`) install none.
+    /// the popup's next opening. Opaque popups (`opacity >= 100`) install none.
     pub fn set_popup_backdrop(
         &mut self,
         id: SurfaceId,
@@ -309,12 +309,17 @@ impl SurfaceController {
         super::dock::publish_dock_corner_radius(instance.app.display, instance.app.window, radius);
         round_backdrop_words(&mut words, width, height, radius);
         // SAFETY: the popup's display and backbuffer are live.
-        let installed =
-            unsafe { instance.app.set_surface_backdrop(&words, width, height) }.map(|_changed| ());
+        let installed = unsafe { instance.app.set_surface_backdrop(&words, width, height) };
         if installed.is_err() {
             instance.app.clear_surface_backdrop();
         }
-        installed?;
+        if installed? {
+            instance.app.mark_dirty(SurfaceDamage::Full);
+        }
+        // A reversing slide paints and restores its clip in repaint_moving_popup.
+        if instance.shown {
+            return Ok(());
+        }
         self.redraw(id)
     }
 
