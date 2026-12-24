@@ -66,6 +66,10 @@ timeout 3 tail -f /dev/null || true
 
 printf 'FLAMEWM-SCALE-SHOT: scale.wayland-0=%s size=%s\n' "$SCALE" "$SIZE"
 printf 'revision=1\nscale.wayland-0=%s\n' "$SCALE" >"$RUN/home/settings.conf"
+# Optional extra settings lines (key=value, newline-separated), e.g. a wallpaper: SHOT_SETTINGS=$'wallpaperMode=custom\nwallpaper=/path.jpg'
+if [[ -n "${SHOT_SETTINGS:-}" ]]; then
+  printf '%s\n' "$SHOT_SETTINGS" >>"$RUN/home/settings.conf"
+fi
 DISPLAY="$DISPLAY_NAME" \
 FLAMEWM_SETTINGS_PATH="$RUN/home/settings.conf" \
 FLAMEWM_WAYLAND_BACKEND=winit \
