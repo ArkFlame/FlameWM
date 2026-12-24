@@ -308,7 +308,17 @@ impl<C: Connection> Wm<'_, C> {
                 move_counters().record_snap_target(snap_target_bits(target));
                 match action {
                     ReleaseAction::None => {}
-                    ReleaseAction::Maximize => self.toggle_maximize(client_id)?,
+                    ReleaseAction::Maximize => {
+                        move_counters().record_toggle_max();
+                        self.reduce_and_execute(
+                            client_id,
+                            FrameEvent::Maximize {
+                                work_area: to_root_rect(zone_work),
+                            },
+                        )?;
+                        self.mark_windows();
+                        self.publish_window_state(client_id)?;
+                    }
                     ReleaseAction::Snap(target) => {
                         let work_area = to_root_rect(zone_work);
                         self.reduce_and_execute(client_id, FrameEvent::Snap { target, work_area })?;

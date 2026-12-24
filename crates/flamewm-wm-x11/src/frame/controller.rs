@@ -256,6 +256,10 @@ pub enum FrameEvent {
         target: SnapTarget,
         work_area: RootRect,
     },
+    /// Place the frame maximized on the selected output, without toggling it back to floating.
+    Maximize {
+        work_area: RootRect,
+    },
     /// Edge-tile resize: moves a snapped frame to the un-margined `tile`, keeping its snap mode.
     SnapTile {
         tile: RootRect,

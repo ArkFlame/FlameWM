@@ -5,6 +5,27 @@ use flamewm_api::{Rect as CoreRect, Size as CoreSize};
 use flamewm_window_core::{SnapTarget as CoreSnapTarget, snap_geometry};
 
 #[test]
+fn maximize_release_keeps_maximized_window_and_moves_it_to_selected_output() {
+    let state = maximized_state();
+    let (same_output, _) = reduce(
+        &state,
+        FrameEvent::Maximize {
+            work_area: state.work_area,
+        },
+    );
+    assert_eq!(same_output.placement.mode, PlacementMode::Maximized);
+    assert_eq!(same_output.placement.current, state.placement.current);
+
+    let other_output = RootRect::new(1920, 0, 1920, 1040);
+    let (moved, _) = reduce(&state, FrameEvent::Maximize { work_area: other_output });
+    assert_eq!(moved.placement.mode, PlacementMode::Maximized);
+    assert_eq!(moved.placement.current.x, other_output.x);
+    assert_eq!(moved.placement.current.y, other_output.y);
+    assert_eq!(moved.placement.current.w, other_output.w);
+    assert_eq!(moved.placement.current.h, other_output.h);
+}
+
+#[test]
 fn effect_order_manage_chrome_paint_retarget_first_flush_last() {
     use super::super::chrome::{effects_for, plan_scene};
     use super::super::resources::{CONTROL_ORDER, FrameResources, RESIZE_ORDER};

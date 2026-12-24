@@ -273,6 +273,20 @@ pub fn reduce_owned(
             effects.push(FrameEffect::Ungrab);
             (state, effects)
         }
+        FrameEvent::Maximize { work_area } => {
+            if state.placement.mode == PlacementMode::Maximized {
+                state.work_area = work_area;
+                let rect = state.layout_rect(work_area);
+                state.placement.current = rect;
+                let mut effects = full_configure(rect, state.extents);
+                effects.push(FrameEffect::Ungrab);
+                (state, effects)
+            } else {
+                state.work_area = work_area;
+                let rect = state.layout_rect(work_area);
+                toggle_placement(state, PlacementMode::Maximized, rect)
+            }
+        }
         FrameEvent::ToggleMax => toggle_max(state),
         FrameEvent::ToggleFullscreen => toggle_fullscreen(state),
         FrameEvent::Cancel => {
