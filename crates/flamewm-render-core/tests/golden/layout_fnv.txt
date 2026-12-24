@@ -52,9 +52,9 @@ shell/polkit.html 320x240 nodes=38 fnv=f0b2c12fadf58a99
 shell/usage.html 1280x800 nodes=56 fnv=e46be93b61382440
 shell/usage.html 701x438 nodes=56 fnv=83ae4a128c897a0c
 shell/usage.html 320x240 nodes=56 fnv=a3162b7787316ccb
-shell/wifi-password.html 1280x800 nodes=16 fnv=cbe81fb9c1c8fe74
-shell/wifi-password.html 701x438 nodes=16 fnv=43d08094c2c948bc
-shell/wifi-password.html 320x240 nodes=16 fnv=33add11441e35c01
+shell/wifi-password.html 1280x800 nodes=16 fnv=3c900b05de4f294c
+shell/wifi-password.html 701x438 nodes=16 fnv=efac12a0bc043e4c
+shell/wifi-password.html 320x240 nodes=16 fnv=74d7464de06291e1
 task-manager/task-manager.html 1280x800 nodes=6780 fnv=5ec577dc7355f15e
 task-manager/task-manager.html 701x438 nodes=6780 fnv=e35d70d98258085f
 task-manager/task-manager.html 320x240 nodes=6780 fnv=40396e8b772bfcdb

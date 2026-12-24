@@ -26,9 +26,11 @@ pub const NETWORK_ROW_GAP: u32 = 2;
 /// Effective row pitch. `VirtualListModel::row_height` is a pitch, so the
 /// gap is folded in here rather than modeled separately.
 pub const NETWORK_ROW_PITCH: u32 = NETWORK_ROW_HEIGHT + NETWORK_ROW_GAP;
-/// List height in the Wi-Fi card when a connection is present. Sized to the card's
-/// remaining flex height (470px popup): 250 left a row-high gap under the last row.
-pub const NETWORK_VIEWPORT_HEIGHT: u32 = 300;
+/// List height in the Wi-Fi card when a connection is present. Measured with the shell
+/// layout engine on the 470px popup (controls, subtitle and connected row shown, no VPN
+/// rows or unlisted note): `#network-slots` is 285.7px. 250 leaves a 37px gap under the
+/// fifth row; 300 gives six rows but no scroll headroom, so the sixth stays cut off.
+pub const NETWORK_VIEWPORT_HEIGHT: u32 = 286;
 
 /// True when a saved profile has no visible Forget row: it is out of range, or its
 /// active connection cannot be matched to exactly one profile. The popup states this
@@ -89,7 +91,7 @@ pub fn filtered_network_count(
 /// Rows the viewport covers: `ceil(viewport / pitch)`. The ceiling is the
 /// bounded overscan policy shared with `VirtualListModel` (and the audio
 /// popover): the partially visible bottom row is included, then the window is
-/// capped at [`NETWORK_SLOT_COUNT`]. With 300 / 50 this is 6.
+/// capped at [`NETWORK_SLOT_COUNT`]. With 286 / 50 this is 6.
 pub const NETWORK_VISIBLE_ROWS: usize = {
     let rows = NETWORK_VIEWPORT_HEIGHT.div_ceil(NETWORK_ROW_PITCH) as usize;
     if rows < NETWORK_SLOT_COUNT {

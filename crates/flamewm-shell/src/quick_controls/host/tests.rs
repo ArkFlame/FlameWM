@@ -123,7 +123,7 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
     system.network.active_access_point_path = "/ap/4".to_owned();
     system.network.access_points = (0..10)
         .map(|index| {
-            let ssid = if matches!(index, 1 | 3 | 4 | 6 | 7 | 8 | 9) {
+            let ssid = if matches!(index, 1 | 2 | 3 | 4 | 6 | 7 | 8 | 9) {
                 format!("match-{index}")
             } else {
                 format!("other-{index}")
@@ -150,16 +150,17 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
         ..blank_snapshot()
     };
 
-    // Filtering leaves seven rows; the connected provider index 4 is excluded
-    // (it has its own container), leaving six Available rows against a four-row
-    // viewport, so the list really scrolls. The one-row pitch scroll then makes
-    // provider index 3 the visible slot 0, not raw provider slot 0.
+    // Filtering leaves eight rows; the connected provider index 4 is excluded
+    // (it has its own container), leaving seven Available rows. With the measured
+    // 286px connected list (`NETWORK_VIEWPORT_HEIGHT`) they are 350px of content, so
+    // the list really scrolls by up to 64px. The one-row pitch scroll then makes
+    // provider index 2 the visible slot 0, not raw provider slot 0.
     let rows = crate::taskbar::status::network::project_visible_rows(
         &quick.system,
         &quick.network_query,
         quick.network_scroll_offset,
     );
-    assert_eq!(rows[0].path, "/ap/3");
+    assert_eq!(rows[0].path, "/ap/2");
     assert!(rows.iter().all(|row| row.path != "/ap/4"));
     let request = helper_control_request("network.connect.1", &quick)
         .expect("projected slot resolves to a connect request");

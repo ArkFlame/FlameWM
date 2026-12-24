@@ -287,20 +287,29 @@ pub(crate) fn scroll_network_rows(snapshot: &mut QuickControlSnapshot, dy: f32) 
     use crate::taskbar::status::network::{
         filtered_network_count, network_viewport_height, NETWORK_ROW_PITCH,
     };
+    use flamewm_ui_core::virtual_list::VirtualListModel;
     if dy == 0.0 {
         return;
     }
     let network = &snapshot.system.network;
-    let count = filtered_network_count(network, &snapshot.network_query);
-    let visible = (network_viewport_height(network) / NETWORK_ROW_PITCH).max(1) as usize;
-    let max_row = count.saturating_sub(visible);
+    // The projection's pixel model sets the limit: the last row can scroll fully into view
+    // and no further, even when the card is not a whole number of rows tall.
+    let max_offset = VirtualListModel {
+        row_count: filtered_network_count(network, &snapshot.network_query),
+        row_height: NETWORK_ROW_PITCH,
+        viewport_height: network_viewport_height(network),
+        scroll_offset: u32::MAX,
+    }
+    .clamped_offset();
     let row = (snapshot.network_scroll_offset / NETWORK_ROW_PITCH) as usize;
     let next = if dy > 0.0 {
-        row.saturating_add(1).min(max_row)
+        row.saturating_add(1)
     } else {
-        row.saturating_sub(1).min(max_row)
+        row.saturating_sub(1)
     };
-    snapshot.network_scroll_offset = (next as u32).saturating_mul(NETWORK_ROW_PITCH);
+    snapshot.network_scroll_offset = (next as u32)
+        .saturating_mul(NETWORK_ROW_PITCH)
+        .min(max_offset);
 }
 
 #[cfg(test)]
@@ -357,10 +366,9 @@ mod row_tests {
         for _ in 0..20 {
             scroll_network_rows(&mut snapshot, 1.0);
         }
-        assert_eq!(
-            snapshot.network_scroll_offset,
-            6 * crate::taskbar::status::network::NETWORK_ROW_PITCH
-        );
+        // 12 rows are 600px of content. The disconnected card list is 336px (286px plus one
+        // row), so scrolling stops at 264px, which brings the last row (ending at 598px) into view.
+        assert_eq!(snapshot.network_scroll_offset, 264);
         for _ in 0..20 {
             scroll_network_rows(&mut snapshot, -1.0);
         }

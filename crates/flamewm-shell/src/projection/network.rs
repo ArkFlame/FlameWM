@@ -712,7 +712,9 @@ pub fn project_bluetooth_devices(
             "input-gaming" => "gamepad",
             _ => "generic",
         };
-        for variant in ["generic", "audio", "keyboard", "computer", "phone", "mouse", "gamepad"] {
+        for variant in [
+            "generic", "audio", "keyboard", "computer", "phone", "mouse", "gamepad",
+        ] {
             id.clear();
             let _ = write!(id, "{row_id}-{variant}");
             document.visible(&id, icon == variant)?;

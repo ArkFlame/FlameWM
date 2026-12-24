@@ -1001,7 +1001,8 @@ mod tests {
         assert_eq!(PANEL.0, 0x001c_1c1c);
         assert_eq!(flamewm_skin::palette::TEXT.0, 0x00f1_f2f3);
         assert_eq!(scene.title_color, (0xf1, 0xf2, 0xf3));
-        assert_eq!(scene.title_family, "IBM Plex Sans");
+        // #495 made the interface font default Liberation Sans; the title scene follows the skin.
+        assert_eq!(scene.title_family, "Liberation Sans");
         assert_eq!(scene.title_family, Typography::RWR_0_0_9.family);
         assert_eq!(scene.title_size_px, 12);
         assert_eq!(scene.title_size_px, Typography::RWR_0_0_9.title.size_px);
@@ -1037,7 +1038,7 @@ mod tests {
             } => Some((*font, *size_px, *weight)),
             _ => None,
         });
-        assert_eq!(draw, Some(("IBM Plex Sans", 12.0, 600)));
+        assert_eq!(draw, Some(("Liberation Sans", 12.0, 600)));
     }
 
     #[test]
