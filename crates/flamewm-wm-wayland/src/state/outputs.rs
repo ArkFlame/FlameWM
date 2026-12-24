@@ -384,6 +384,42 @@ impl State {
         self.output.current_scale().fractional_scale()
     }
 
+    /// Applies an output scale in percent and re-sends the output. Shared by the settings poll and
+    /// the XWayland startup path (issue #501), which must apply the saved scale before any client
+    /// spawns. Returns false, changing nothing, while the output has no mode yet.
+    pub fn apply_output_percent(&mut self, percent: u16) -> bool {
+        let Some(mode) = self.output.current_mode() else {
+            return false;
+        };
+        let before = crate::presentation_scale::scale_snapshot(self);
+        self.output.change_current_state(
+            None,
+            None,
+            Some(crate::presentation_scale::output_scale(percent)),
+            None,
+        );
+        self.sync_xwayland_client_scale();
+        let (w, h) =
+            crate::presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
+        self.output_size = (w, h).into();
+        self.bump_stamp_generation();
+        eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
+        crate::presentation_scale::notify_scale_change(self, &before);
+        self.request_redraw();
+        true
+    }
+
+    /// Scale the XWayland clients render at (issue #501). Sharp mode runs XWayland at the output
+    /// scale, so each X pixel is a device pixel and X geometry is `logical * scale`; otherwise
+    /// XWayland stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses this.
+    pub fn xwayland_client_scale(&self) -> f64 {
+        if xwayland_sharp_enabled() {
+            self.output_scale()
+        } else {
+            1.0
+        }
+    }
+
     /// Physical pixels of the scanned-out mode, the size desktop captures and offscreen targets use.
     pub fn physical_output_size(&self) -> Size<i32, Physical> {
         self.output.current_mode().map_or_else(
@@ -391,6 +427,13 @@ impl State {
             |mode| mode.size,
         )
     }
+}
+
+/// XWayland runs at the output scale (issue #501), so X clients are sharp by default. The escape
+/// hatch `FLAMEWM_XWAYLAND_SHARP=0` restores the old upscaled 1.0 buffers. Read once.
+pub fn xwayland_sharp_enabled() -> bool {
+    static SHARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| std::env::var("FLAMEWM_XWAYLAND_SHARP").map_or(true, |value| value != "0"))
 }
 
 #[cfg(test)]

@@ -881,6 +881,8 @@ pub struct State {
     /// DISPLAY number of the running `XWayland` server.
     pub display_number: Option<u32>,
     pub props: Option<Props>,
+    /// The XWayland client, kept so the client scale can follow output scale changes (issue #501).
+    pub xwayland_client: Option<Client>,
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
     pub(crate) component_owner: Option<component_reload::ComponentOwner>,
@@ -1117,6 +1119,7 @@ impl State {
             cover_owners: RefCell::new(Vec::new()),
             display_number: None,
             props: None,
+            xwayland_client: None,
             autostart: std::env::var("FLAMEWM_WAYLAND_AUTOSTART")
                 .map(|value| {
                     value
@@ -1542,11 +1545,14 @@ impl State {
         if self.unmanaged.iter().all(|entry| entry.strut.is_none()) {
             return Vec::new();
         }
+        // `_NET_WM_STRUT*` are X pixels; XWayland runs at the client scale, so the layout (logical)
+        // reservation is the pixel value divided by that scale. Identity at 100% and when not sharp.
+        let scale = self.xwayland_client_scale();
         let owned: Vec<(Rect, [i32; 4])> = self
             .unmanaged
             .iter()
             .filter_map(|entry| {
-                let strut = entry.strut?;
+                let strut = entry.strut?.map(|px| (f64::from(px) / scale).round() as i32);
                 let geometry = entry.surface.geometry();
                 let rect = Rect::new(
                     geometry.loc.x,

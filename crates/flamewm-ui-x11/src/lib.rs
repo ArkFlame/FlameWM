@@ -22,6 +22,7 @@ pub use event_source::{
     pump_events, run_surface_runtime_until, run_surface_runtime_with_reactor_access,
 };
 pub use flamewm_render_x11::install_default_layout_measure;
+pub use flamewm_render_x11::{device_scale, from_x, from_x_u, to_x, to_x_u};
 pub use flamewm_render_x11::set_live_backdrop_paused;
 pub use flamewm_render_x11::{
     DockEdge, GeometryTrace, RawPress, RawPressWatch, WindowGeometry, WindowGeometrySlot,

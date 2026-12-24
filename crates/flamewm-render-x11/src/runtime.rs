@@ -7,7 +7,7 @@ pub fn run(document: RuntimeDocument, config: X11Config) -> Result<(), String> {
     })
 }
 
-/// Return default X screen root dimensions.
+/// Return the default X screen root dimensions in logical pixels (X pixels / device scale).
 pub fn root_geometry() -> Result<(u32, u32), String> {
     unsafe {
         let display = XOpenDisplay(ptr::null());
@@ -15,13 +15,14 @@ pub fn root_geometry() -> Result<(u32, u32), String> {
             return Err("XOpenDisplay failed; DISPLAY is unset or unreachable".to_string());
         }
         let screen = XDefaultScreen(display);
+        crate::device_scale::refresh(display);
         let width = XDisplayWidth(display, screen).max(0) as u32;
         let height = XDisplayHeight(display, screen).max(0) as u32;
         XCloseDisplay(display);
         if width == 0 || height == 0 {
             return Err("X11 root geometry is empty".to_string());
         }
-        Ok((width, height))
+        Ok((crate::device_scale::from_x_u(width), crate::device_scale::from_x_u(height)))
     }
 }
 

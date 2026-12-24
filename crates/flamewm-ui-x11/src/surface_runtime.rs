@@ -233,14 +233,20 @@ impl SurfaceRuntime {
     /// Call before first presentation and again when output assignment or
     /// output scale changes. Invalid scales fall back to 1.0; the document
     /// owns scale state and invalidates retained layout/paint on change.
+    ///
+    /// The document rasterises at `scale * device scale` (issue #501): XWayland renders X pixels at
+    /// the device scale, so the same logical size stays sharp. The returned value is the logical
+    /// (UI) scale, which callers use for their logical layout.
     pub fn apply_output_scale(
         &mut self,
         surface: SurfaceHandle,
         scale: f32,
     ) -> Result<f32, UiBackendError> {
         let scale = effective_output_scale(scale);
+        self.controller.refresh_device_scale();
+        let raster = scale * flamewm_render_x11::device_scale() as f32;
         self.document_mut(surface)?
-            .set_ui_scale(scale)
+            .set_ui_scale(raster)
             .map_err(UiBackendError::Document)?;
         Ok(scale)
     }

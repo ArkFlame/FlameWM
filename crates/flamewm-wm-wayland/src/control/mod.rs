@@ -239,6 +239,21 @@ pub struct Service {
 
 /// The product settings file. The precedence rule is shared with the X11 window manager in
 /// `flamewm_api::paths::settings_path`, so the two sessions cannot resolve different files.
+/// The saved scale of the primary output, read from disk now. XWayland clients spawned at `Ready`
+/// must see it before the settings poll runs (issue #501). `None` when no settings file is saved.
+pub(crate) fn saved_primary_scale_percent(
+    drm_layout_initialized: bool,
+    primary_name: &str,
+) -> Option<u16> {
+    let scales = settings::valid_shell_scales_at(&settings_path())?;
+    let key = if drm_layout_initialized {
+        crate::output_layout::connector_output_key(primary_name)
+    } else {
+        OUTPUT_NAME.to_owned()
+    };
+    Some(settings::scale_or_default(&scales, &key))
+}
+
 pub(crate) fn settings_path() -> PathBuf {
     flamewm_api::paths::settings_path().0
 }

@@ -355,7 +355,20 @@ impl WarpOverlay {
 
     /// Creates the window and its picture for the surface `warp_surface_for` picks. Each resource
     /// is recorded in `self` once it exists, so Drop releases it when a later step fails.
-    fn create_surface(&mut self, bx: i32, by: i32, bw: u32, bh: u32) -> Result<(), String> {
+    fn create_surface(
+        &mut self,
+        logical_x: i32,
+        logical_y: i32,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> Result<(), String> {
+        // The warp box is logical; the windows and the desktop backdrop capture are device pixels.
+        let (bx, by, bw, bh) = (
+            crate::device_scale::to_x(logical_x),
+            crate::device_scale::to_x(logical_y),
+            crate::device_scale::to_x_u(logical_w),
+            crate::device_scale::to_x_u(logical_h),
+        );
         let display = self.display;
         match warp_surface_for(
             argb_visual_available(display),
@@ -934,11 +947,12 @@ fn screen_rect(display: *mut Display) -> WarpRect {
         let screen = XDefaultScreen(display);
         crate::app::display_extent(display, screen)
     };
+    // Logical, like the warp boxes it is compared with (issue #501).
     WarpRect {
         x: 0.0,
         y: 0.0,
-        width: f64::from(w),
-        height: f64::from(h),
+        width: f64::from(crate::device_scale::from_x_u(w)),
+        height: f64::from(crate::device_scale::from_x_u(h)),
     }
 }
 

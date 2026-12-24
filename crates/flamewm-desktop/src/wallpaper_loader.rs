@@ -230,7 +230,13 @@ impl WallpaperLoader {
             wake_read,
             next_generation: 0,
             canvas: (width.max(1), height.max(1)),
-            state: WallpaperState::default(),
+            // Until the first decode lands the theme fill shows, not the black watermark: a
+            // decode can take seconds on a cold start, and a black desktop reads as a failure.
+            state: WallpaperState {
+                generation: 0,
+                presentation: WallpaperPresentation::Solid(DEFAULT_SOLID),
+                diagnostic: None,
+            },
             applied: None,
             requested: None,
         })

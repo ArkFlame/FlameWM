@@ -109,6 +109,22 @@ fn fetch_snapshot(deadline: Instant) -> Option<flamewm_api::settings::SettingsSn
 /// Returns connected output rectangles clipped to the X root. A full-root fallback keeps
 /// lock coverage when the display service is unavailable or has no usable outputs.
 #[must_use]
+/// The saved UI scale (issue #501): the lock lays out in css pixels at this scale, as the shell
+/// does. 1.0 when the display service does not answer.
+pub fn output_ui_scale() -> f32 {
+    within(SERVICE_BUDGET, fetch_displays)
+        .and_then(|displays| {
+            let output = displays
+                .outputs
+                .iter()
+                .find(|output| output.connected && output.primary)
+                .or_else(|| displays.outputs.iter().find(|output| output.connected))?;
+            Some(f32::from(output.shell_scale_percent) / 100.0)
+        })
+        .filter(|scale| (0.5..=4.0).contains(scale))
+        .unwrap_or(1.0)
+}
+
 pub fn lock_output_rects(root: Rect) -> Vec<Rect> {
     output_rects_from_snapshot(within(SERVICE_BUDGET, fetch_displays).as_ref(), root)
 }

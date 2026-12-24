@@ -452,13 +452,36 @@ pub(crate) fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Phy
     Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into())
 }
 
+/// The extent the frame body covers: the client's committed size when it is smaller than the
+/// configured rect. A cell-grid client (foot at 125%) draws its grid and leaves the rest of the
+/// configured rect empty; a body painted to the configured extent showed an opaque band below and
+/// right of the window. Never grows past the rect, and keeps the rect before the first buffer.
+fn body_extent(rect: Rect, drawn: Option<(i32, i32)>) -> Rect {
+    match drawn {
+        Some((w, h)) => Rect {
+            w: rect.w.min(w),
+            h: rect.h.min(h),
+            ..rect
+        },
+        None => rect,
+    }
+}
+
 /// Solid frame body in the window material, painted under a client that may not fill its rect.
 ///
 /// The body is cut out of the rounded corner squares (`radii`: top-left, top-right, bottom-right,
 /// bottom-left, physical px): a full rectangle painted black pixels outside the arcs, where the
 /// windows and desktop behind the frame must show through. The client's own rounded clip covers
 /// the arcs themselves.
-fn client_backdrop(id: WindowId, rect: Rect, scale: f64, radii: [u8; 4], out: &mut Vec<Elem>) {
+fn client_backdrop(
+    id: WindowId,
+    surface: &WlSurface,
+    rect: Rect,
+    scale: f64,
+    radii: [u8; 4],
+    out: &mut Vec<Elem>,
+) {
+    let rect = body_extent(rect, drawn_surface_size(surface));
     let rgb = current_titlebar_material() & 0x00ff_ffff;
     let channel = |shift: u32| f32::from(((rgb >> shift) & 0xff) as u8) / 255.0;
     let color = [channel(16), channel(8), channel(0), 1.0];
@@ -588,6 +611,19 @@ fn managed_client_elements(
 ) -> Vec<Elem> {
     let Some((sx, sy)) = client_stretch(state, id, surface, rect) else {
         let (gx, gy) = crate::handlers::xdg_window_geometry_offset(surface);
+        if state.xwayland_client_scale() != 1.0 && state.is_x11_surface(surface) {
+            // XWayland runs at the output scale (client scale == output scale), so each X pixel is one
+            // device pixel. Draw the buffer 1:1 at the physical origin instead of resampling it.
+            let location = physical_point(rect.x - gx, rect.y - gy, scale);
+            return render_elements_from_surface_tree::<_, Elem>(
+                renderer,
+                surface,
+                location,
+                smithay::utils::Scale::from(1.0),
+                1.0,
+                Kind::Unspecified,
+            );
+        }
         return surface_elements(renderer, surface, rect.x - gx, rect.y - gy, scale);
     };
     // G06 hunk 2: the element origin is the canonical presentation's client (0,0) in device px. Render
@@ -1748,7 +1784,7 @@ fn scene_elements_with(
                             // through the gap (KWin and xfwm4 paint a decorated window's body the same way).
                             // Pushed after the surface, so it sits below the client and the titlebar.
                             if !window_backdrop {
-                                client_backdrop(id, managed.rect, scale, radii, out);
+                                client_backdrop(id, &surface, managed.rect, scale, radii, out);
                             }
                             let focused = state.focused == Some(id);
                             let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
@@ -2940,6 +2976,22 @@ pub(crate) static GLASS_STATICS: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 mod gl_probe;
 pub use gl_probe::*;
+
+#[cfg(test)]
+mod body_extent_tests {
+    use super::{Rect, body_extent};
+
+    #[test]
+    fn body_follows_a_smaller_committed_client_and_never_grows() {
+        let configured = Rect::new(10, 20, 640, 420);
+        // foot at 125%: the grid is 640x408 logical; the configured rect is 420 tall.
+        assert_eq!(body_extent(configured, Some((640, 408))), Rect::new(10, 20, 640, 408));
+        // A client larger than the rect is clipped by the client's own clip, not stretched here.
+        assert_eq!(body_extent(configured, Some((700, 500))), configured);
+        // Before the first buffer there is no drawn size: the configured rect stands.
+        assert_eq!(body_extent(configured, None), configured);
+    }
+}
 
 #[cfg(test)]
 mod physical_point_guard {

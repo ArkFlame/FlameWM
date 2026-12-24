@@ -190,8 +190,12 @@ pub fn measure_node(
     node_id: &str,
     work_area: Rect,
 ) -> Result<Size, PopupError> {
-    let max_w = work_area.width.max(1) as f32;
-    let max_h = work_area.height.max(1) as f32;
+    // The document lays out in device pixels (css x ui x device, issue #501), while the work area and
+    // the popup size are logical. The constraint goes in as device pixels and the result comes back
+    // as logical, so a popup is sized once by the device scale, not twice.
+    let device = flamewm_ui_x11::device_scale() as f32;
+    let max_w = work_area.width.max(1) as f32 * device;
+    let max_h = work_area.height.max(1) as f32 * device;
     let measured = runtime
         .measure_node_outer_intrinsic_device_size_by_id(popup, node_id, max_w, max_h)
         .map_err(|error| {
@@ -202,10 +206,10 @@ pub fn measure_node(
                 PopupError::PendingLayout
             }
         })?;
-    enclosing_device_size(measured)
+    enclosing_logical_size((measured.0 / device, measured.1 / device))
 }
 
-fn enclosing_device_size(measured: (f32, f32)) -> Result<Size, PopupError> {
+fn enclosing_logical_size(measured: (f32, f32)) -> Result<Size, PopupError> {
     if !measured.0.is_finite() || !measured.1.is_finite() {
         return Err(PopupError::PendingLayout);
     }

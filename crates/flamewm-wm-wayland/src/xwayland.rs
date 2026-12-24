@@ -149,6 +149,8 @@ pub struct Props {
     cm_selection: Atom,
     /// `_FLAMEWM_COMPOSITOR_BACKDROP`, interned with the other startup atoms.
     compositor_backdrop: Atom,
+    /// `_FLAMEWM_DEVICE_SCALE` on the root: the XWayland client scale in thousandths (issue #501).
+    device_scale: Atom,
     /// Last X11 target given keyboard focus. Re-issuing `SetInputFocus` for the same window only
     /// flushes the connection again, so identical focus requests are dropped.
     last_focus: std::cell::Cell<Option<X11Window>>,
@@ -263,6 +265,7 @@ impl Props {
             net_wm_name,
             cm_selection,
             compositor_backdrop,
+            device_scale,
             menu,
             dropdown_menu,
             popup_menu,
@@ -287,6 +290,7 @@ impl Props {
                 "_NET_WM_NAME",
                 "_NET_WM_CM_S0",
                 "_FLAMEWM_COMPOSITOR_BACKDROP",
+                "_FLAMEWM_DEVICE_SCALE",
                 "_NET_WM_WINDOW_TYPE_MENU",
                 "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
                 "_NET_WM_WINDOW_TYPE_POPUP_MENU",
@@ -323,6 +327,7 @@ impl Props {
             net_wm_name,
             cm_selection,
             compositor_backdrop,
+            device_scale,
             last_focus: std::cell::Cell::new(None),
             _compositor_owner: None,
             event_driven: std::cell::Cell::new(false),
@@ -607,6 +612,38 @@ impl Props {
     fn discard_owner_window(&self, owner: X11Window) {
         let _ = self.conn.destroy_window(owner);
         let _ = self.conn.flush();
+    }
+
+    /// Publishes the XWayland client scale as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the root, so
+    /// FlameWM X11 clients lay out in logical units and rasterise at `ui * device` (issue #501).
+    /// Absent means 1.0. Fire and forget: a blocking `check()` could wait on XWayland.
+    fn publish_device_scale(&self, scale: f64) -> Result<(), Box<dyn Error>> {
+        let root = self.conn.setup().roots[0].root;
+        let thousandths = (scale * 1000.0).round() as u32;
+        PROPERTY_WRITES.hit();
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            self.device_scale,
+            AtomEnum::CARDINAL,
+            &[thousandths],
+        )?;
+        // Xlib and Xft clients read `Xft.dpi` from RESOURCE_MANAGER when they connect, so third-party
+        // apps get 96 x scale and their text matches the device-pixel window size. FlameWM's own text
+        // is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0 the
+        // property is left alone, so a user's own `xrdb` setting still applies.
+        if (scale - 1.0).abs() > f64::EPSILON {
+            let dpi = format!("Xft.dpi:\t{}\n", (96.0 * scale).round() as u32);
+            self.conn.change_property8(
+                PropMode::REPLACE,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                dpi.as_bytes(),
+            )?;
+        }
+        self.conn.flush()?;
+        Ok(())
     }
 
     fn publish_backdrop(&self) -> Result<(), Box<dyn Error>> {
@@ -1160,10 +1197,16 @@ pub fn spawn_xwayland(
             XWaylandEvent::Ready {
                 x11_socket,
                 display_number,
-            } => match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
-                Ok(wm) => state.xwayland_ready(wm, display_number),
-                Err(error) => state.xwayland_unavailable(error),
-            },
+            } => {
+                // KWin-style: XWayland runs at the output scale, so X pixels are device pixels and the
+                // X root is physical-sized. Re-send the output so the client sees the scaled logical size.
+                state.xwayland_client = Some(wm_client.clone());
+                state.sync_xwayland_client_scale();
+                match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
+                    Ok(wm) => state.xwayland_ready(wm, display_number),
+                    Err(error) => state.xwayland_unavailable(error),
+                }
+            }
             XWaylandEvent::Error => state.xwayland_unavailable("XWayland exited before ready"),
         }
     })?;
@@ -1500,8 +1543,36 @@ impl State {
         }
     }
 
+    /// Applies the XWayland client scale (issue #501). When it changes, the client scale is set and
+    /// the output is re-sent so XWayland sizes its root in device pixels. Unchanged calls do nothing.
+    /// Also refreshes `_FLAMEWM_DEVICE_SCALE` on the root once the properties connection exists.
+    pub fn sync_xwayland_client_scale(&mut self) {
+        let scale = self.xwayland_client_scale();
+        if let Some(client) = self.xwayland_client.clone() {
+            let compositor = State::client_compositor_state(&client);
+            if (compositor.client_scale() - scale).abs() > f64::EPSILON {
+                compositor.set_client_scale(scale);
+                self.output.change_current_state(None, None, None, None);
+            }
+        }
+        if let Some(props) = self.props.as_ref() {
+            if let Err(error) = props.publish_device_scale(scale) {
+                eprintln!("flamewm-wayland: cannot publish device scale: {error}");
+            }
+        }
+    }
+
     /// `XWayland` is serving: keep the WM and the properties connection, then start the session clients.
     pub fn xwayland_ready(&mut self, wm: X11Wm, display: u32) {
+        // Apply the saved output scale before any client spawns below (issue #501): the settings poll
+        // runs after this callback, so clients would otherwise start at 1.0 and stay blurry.
+        if let Some(saved) = crate::control::saved_primary_scale_percent(
+            self.drm_layout_initialized,
+            &self.primary_name,
+        ) && (self.output_scale() * 100.0).round() as u16 != saved
+        {
+            self.apply_output_percent(saved);
+        }
         self.props = match Props::connect(display) {
             Ok(mut props) => {
                 match props.claim_compositor() {
@@ -1524,6 +1595,7 @@ impl State {
                 None
             }
         };
+        self.sync_xwayland_client_scale();
         if let Some(props) = self.props.as_ref() {
             match props.strut_event_source() {
                 Ok(source) => {

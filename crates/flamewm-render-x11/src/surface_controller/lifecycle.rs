@@ -46,9 +46,21 @@ impl SurfaceController {
         unsafe { XConnectionNumber(self.display) as RawFd }
     }
 
-    /// Live root size; see `crate::app::display_extent` for why the cached Xlib size is not used.
+    /// Re-reads the XWayland device scale the compositor publishes (issue #501).
+    pub fn refresh_device_scale(&self) {
+        // SAFETY: `display` is the live connection this controller owns.
+        unsafe { crate::device_scale::refresh(self.display) };
+    }
+
+    /// Live root size in logical pixels; see `crate::app::display_extent` for why the cached Xlib size
+    /// is not used. Re-reads the device scale, since the compositor may have changed it.
     pub fn root_geometry(&self) -> (u32, u32) {
-        crate::app::display_extent(self.display, self.screen)
+        self.refresh_device_scale();
+        let (width, height) = crate::app::display_extent(self.display, self.screen);
+        (
+            crate::device_scale::from_x_u(width),
+            crate::device_scale::from_x_u(height),
+        )
     }
 
     /// Opt-in for surfaces created afterwards: wheel ticks over a node with an action also

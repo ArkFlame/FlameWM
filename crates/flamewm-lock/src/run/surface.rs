@@ -3,6 +3,20 @@
 use super::*;
 
 /// Config of the full-screen overlay surface shared by the lock and its previews.
+/// The saved UI scale, read once per lock (issue #501). Surfaces are created at logical rects, and
+/// their documents lay out in css pixels (logical / ui) that rasterise at ui x device.
+pub(super) fn lock_ui_scale() -> f32 {
+    static UI_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *UI_SCALE.get_or_init(crate::session::output_ui_scale)
+}
+
+/// The css size a logical rect lays out at under `ui`.
+pub(super) fn document_size(rect: Rect, ui: f32) -> (u32, u32) {
+    let width = (rect.width.max(1) as f32 / ui).round().max(1.0) as u32;
+    let height = (rect.height.max(1) as f32 / ui).round().max(1.0) as u32;
+    (width, height)
+}
+
 pub(super) fn overlay_config(width: u32, height: u32, title: &str) -> SurfaceConfig {
     overlay_at(
         Rect::new(0, 0, width as i32, height as i32),
@@ -114,9 +128,14 @@ pub(super) fn create_lock_surface_cheap(
             overlay_at(rect, title, SurfaceInputMode::Interactive),
         )
         .map_err(|error| format!("create {title} surface: {error:?}"))?;
+    let ui = lock_ui_scale();
+    runtime
+        .apply_output_scale(handle, ui)
+        .map_err(|error| format!("scale {title} surface: {error:?}"))?;
+    let (css_width, css_height) = document_size(rect, ui);
     runtime
         .with_document(handle, |view| {
-            document::apply_document(view, settings, width, height, background.clone())
+            document::apply_document(view, settings, css_width, css_height, background.clone())
         })
         .map_err(|error| format!("theme {title} surface: {error:?}"))?;
     Ok(LockSurface {
@@ -135,8 +154,6 @@ pub(super) fn create_lock_surface(
     title: &str,
 ) -> Result<LockSurface, String> {
     let template = document::template()?;
-    let width = rect.width.max(1) as u32;
-    let height = rect.height.max(1) as u32;
     let background = document::background_for_output(settings, root, rect, canvas);
     let handle = runtime
         .create_surface(
@@ -144,9 +161,14 @@ pub(super) fn create_lock_surface(
             overlay_at(rect, title, SurfaceInputMode::Interactive),
         )
         .map_err(|error| format!("create {title} surface: {error:?}"))?;
+    let ui = lock_ui_scale();
+    runtime
+        .apply_output_scale(handle, ui)
+        .map_err(|error| format!("scale {title} surface: {error:?}"))?;
+    let (css_width, css_height) = document_size(rect, ui);
     runtime
         .with_document(handle, |view| {
-            document::apply_document(view, settings, width, height, background.clone())
+            document::apply_document(view, settings, css_width, css_height, background.clone())
         })
         .map_err(|error| format!("theme {title} surface: {error:?}"))?;
     Ok(LockSurface {
