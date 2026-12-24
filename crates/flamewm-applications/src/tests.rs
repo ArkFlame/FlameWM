@@ -318,6 +318,52 @@ fn spawn_plan_carries_path_and_kde_environment_for_dolphin_only() {
     assert_eq!(plan.env.len(), 0);
 }
 
+/// A Chromium-shaped entry (`Exec` with a standalone `%U`, a `%%` escape, `StartupNotify`,
+/// `DBusActivatable`) must expand to the argv the compositor execs, with and without a URI.
+/// Pins the Exec contract behind the start-menu launch (issue #502).
+#[test]
+fn chromium_shaped_entry_expands_field_codes_for_start_menu_and_uri_launches() {
+    let entry = DesktopEntry::from_text(
+        Path::new("/apps/helium.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Helium\n\
+         Exec=/opt/helium/helium-browser --profile-directory=Default 100%% %U\n\
+         Icon=helium\nStartupWMClass=helium\nStartupNotify=true\nDBusActivatable=true\n",
+    )
+    .unwrap()
+    .unwrap();
+
+    let start_menu = entry.argv(&ApplicationLaunchOptions::default()).unwrap();
+    assert_eq!(
+        start_menu,
+        vec![
+            "/opt/helium/helium-browser",
+            "--profile-directory=Default",
+            "100%",
+        ]
+    );
+
+    let with_uri = entry
+        .argv(&ApplicationLaunchOptions {
+            uris: vec!["https://example.test/".to_owned()],
+            ..ApplicationLaunchOptions::default()
+        })
+        .unwrap();
+    assert_eq!(
+        with_uri,
+        vec![
+            "/opt/helium/helium-browser",
+            "--profile-directory=Default",
+            "100%",
+            "https://example.test/",
+        ]
+    );
+
+    // A DBus-activatable entry that still carries Exec is launched through Exec.
+    let plan = entry.spawn_plan(&ApplicationLaunchOptions::default()).unwrap();
+    assert_eq!(plan.argv[0], "/opt/helium/helium-browser");
+    assert_eq!(plan.working_dir, None);
+}
+
 fn app_with_icon(icon: &str) -> DesktopApplication {
     DesktopApplication {
         id: DesktopAppId::new("example.desktop"),
