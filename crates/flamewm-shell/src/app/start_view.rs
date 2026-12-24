@@ -1640,6 +1640,7 @@ mod tests {
             (SessionRow::Reboot, "reboot", SessionAction::Reboot),
             (SessionRow::Shutdown, "shutdown", SessionAction::Shutdown),
         ] {
+            assert_eq!(row.node_id(), format!("start-session-{node}"));
             let button = template
                 .split_once(&format!("id=\"start-session-{node}\""))
                 .and_then(|(_, rest)| rest.split_once('>'))
