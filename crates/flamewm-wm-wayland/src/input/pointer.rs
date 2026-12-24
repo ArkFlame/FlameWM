@@ -535,7 +535,6 @@ impl State {
     }
 
     pub(crate) fn on_motion(&mut self, location: Point<f64, Logical>, time: u32) -> Option<Hit> {
-        eprintln!("DBG motion {:.0},{:.0} grab={}", location.x, location.y, self.grab.is_some());
         self.settle_lock_hint();
         // One constraint lookup answers both lock and confine: both are recorded on the focused
         // surface and never apply together, so a second query would only repeat the same data.
@@ -596,9 +595,7 @@ impl State {
         self.hot_corner_sample();
         // A window held at an outer edge may cross to the neighbouring desktop. The arrival point
         // replaces the sampled one, so this motion does not move the window twice.
-        let location = self
-            .desktop_edge_sample()
-            .unwrap_or(location);
+        let location = self.desktop_edge_sample().unwrap_or(location);
         // Set when a live resize grab changed the rect, the one grab outcome that still needs the
         // generic scene repaint below; a move grab requests its own paint only when something moved.
         let mut resize_scene = false;

@@ -568,7 +568,6 @@ impl State {
         key_state: KeyState,
         time: u32,
     ) -> bool {
-        eprintln!("DBG key code={} state={key_state:?}", u32::from(keycode));
         let Some(keyboard) = self.seat.get_keyboard() else {
             return false;
         };

@@ -17,6 +17,7 @@ pub struct MoveAnchor {
     pub frac_den: u32,
     pub vertical_offset: i32,
     activated: bool,
+    carried: bool,
 }
 
 impl MoveAnchor {
@@ -27,6 +28,7 @@ impl MoveAnchor {
             frac_den,
             vertical_offset,
             activated: false,
+            carried: false,
         }
     }
 
@@ -37,6 +39,17 @@ impl MoveAnchor {
     #[must_use]
     pub(crate) const fn is_activated(self) -> bool {
         self.activated
+    }
+
+    /// The window changed desktop during this move (edge or shortcut carry). Its release ends a
+    /// drag, never a click, even when the pointer did not move since the arrival warp.
+    pub(crate) fn mark_carried(&mut self) {
+        self.carried = true;
+    }
+
+    #[must_use]
+    pub(crate) const fn is_carried(self) -> bool {
+        self.carried
     }
 
     /// Horizontal anchor fraction clamped to `0..=1`.

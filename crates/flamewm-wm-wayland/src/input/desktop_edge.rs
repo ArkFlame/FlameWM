@@ -1,6 +1,6 @@
 //! Desktop switching while a window is dragged: the pointer dwells on an outer edge of the layout
 //! and the grabbed window crosses to the adjacent desktop, and a workspace shortcut during a drag
-//! carries the window too (KWin: `ScreenEdges::handle` gives desktop switching priority while a
+//! carries the window too (`KWin`: `ScreenEdges::handle` gives desktop switching priority while a
 //! window moves, and `Workspace::updateWindowVisibilityOnDesktopChange` moves the grabbed window
 //! with any desktop change). The policy is shared with X11 in `flamewm_window_core::desktop_edge`.
 
@@ -59,7 +59,6 @@ impl State {
         let y = self.pointer.y.floor() as i32;
         let current = self.model.current_workspace();
         let count = self.model.workspace_count();
-        eprintln!("DBG edge-sample x={x} y={y} area={:?} edge={:?} cur={current} count={count}", self.desktop_edge_area(), edge_at(x, y, self.desktop_edge_area()));
         let Some(side) = edge_at(x, y, self.desktop_edge_area())
             .filter(|side| grid_target(current, count, *side).is_some())
         else {
@@ -68,7 +67,6 @@ impl State {
         };
         let now = Instant::now();
         let (pending, ready) = drag_edge_ready(self.desktop_edge.pending, id, side, now);
-        eprintln!("DBG edge-ready side={side:?} ready={ready}");
         self.desktop_edge.pending = pending;
         let mut arrival = None;
         if ready
@@ -108,7 +106,7 @@ impl State {
     }
 
     /// The outer boundary of every output in the pointer layout. Seams between outputs are inside it
-    /// and never count as an edge (KWin creates edges only where no other screen continues).
+    /// and never count as an edge (`KWin` creates edges only where no other screen continues).
     fn desktop_edge_area(&self) -> Area {
         let primary = [self.output_rect()];
         layout_area(crate::output_layout::pointer_layout(
@@ -215,13 +213,16 @@ impl State {
 }
 
 /// Bounding box of the outputs in the pointer layout. Edges are its outer sides only, so a seam
-/// between two monitors is never an edge (KWin creates edges only where no other screen continues).
+/// between two monitors is never an edge (`KWin` creates edges only where no other screen continues).
 pub(crate) fn layout_area(outputs: &[Rect]) -> Area {
     let Some(first) = outputs.first() else {
         return Area::new(0, 0, 0, 0);
     };
     let (mut left, mut top) = (first.x, first.y);
-    let (mut right, mut bottom) = (first.x.saturating_add(first.w), first.y.saturating_add(first.h));
+    let (mut right, mut bottom) = (
+        first.x.saturating_add(first.w),
+        first.y.saturating_add(first.h),
+    );
     for output in &outputs[1..] {
         left = left.min(output.x);
         top = top.min(output.y);
@@ -229,6 +230,12 @@ pub(crate) fn layout_area(outputs: &[Rect]) -> Area {
         bottom = bottom.max(output.y.saturating_add(output.h));
     }
     Area::new(left, top, right - left, bottom - top)
+}
+
+/// The dwell deadline arrived: the pointer decides again at its last known position.
+fn desktop_edge_timer_fired(state: &mut State) {
+    state.desktop_edge.timer.fired();
+    state.desktop_edge_sample();
 }
 
 #[cfg(test)]
@@ -290,10 +297,4 @@ mod tests {
         assert_eq!(edge_at(640, 0, area), Some(DragEdge::Top));
         assert_eq!(edge_at(640, 1599, area), Some(DragEdge::Bottom));
     }
-}
-
-/// The dwell deadline arrived: the pointer decides again at its last known position.
-fn desktop_edge_timer_fired(state: &mut State) {
-    state.desktop_edge.timer.fired();
-    state.desktop_edge_sample();
 }

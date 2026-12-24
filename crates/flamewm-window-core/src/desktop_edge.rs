@@ -1,5 +1,5 @@
 //! Desktop switching while a window is dragged into an outer screen edge, shared by the X11 and
-//! Wayland WMs. Timings are KWin's `ScreenEdges` defaults: a 75 ms dwell (`ElectricBorderDelay`),
+//! Wayland WMs. Timings are `KWin`'s `ScreenEdges` defaults: a 75 ms dwell (`ElectricBorderDelay`),
 //! a 350 ms cooldown between switches (`ElectricBorderCooldown`) and a 30 px reset distance
 //! (`DISTANCE_RESET`, `.vendor/kwin-master/src/screenedge.cpp`). Only the outer boundary of the
 //! whole layout counts, never a monitor seam. Pure state: the caller owns the clock and the timer.
@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::workspace::{WORKSPACE_ROWS, grid_index, grid_position, workspace_columns};
 
-/// KWin `ElectricBorderDelay` default: the pointer must stay on the edge this long.
+/// `KWin` `ElectricBorderDelay` default: the pointer must stay on the edge this long.
 pub const DRAG_EDGE_DWELL_MS: u32 = 75;
-/// KWin `ElectricBorderCooldown` default: minimum time between two mouse-driven switches.
+/// `KWin` `ElectricBorderCooldown` default: minimum time between two mouse-driven switches.
 pub const MOUSE_WORKSPACE_COOLDOWN_MS: u64 = 350;
-/// Hit band in pixels. KWin's 1 px edge plus pushback needs the pointer exactly on the border;
+/// Hit band in pixels. `KWin`'s 1 px edge plus pushback needs the pointer exactly on the border;
 /// a 4 px band tolerates hardware overshoot without changing the dwell.
 pub const DRAG_EDGE_HIT_PX: i32 = 4;
-/// KWin `DISTANCE_RESET`: a pointer that wanders farther than this from the dwell start restarts it.
+/// `KWin` `DISTANCE_RESET`: a pointer that wanders farther than this from the dwell start restarts
+/// it.
 pub const DRAG_EDGE_RESET_PX: i32 = 30;
 /// Arrival inset from the opposite edge, so the grabbed titlebar stays on screen.
 pub const DRAG_EDGE_INSET_PX: i32 = 24;
@@ -30,6 +31,7 @@ pub struct Area {
 }
 
 impl Area {
+    #[must_use]
     pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
         Self {
             x,
@@ -39,10 +41,12 @@ impl Area {
         }
     }
 
+    #[must_use]
     pub fn right(self) -> i32 {
         self.x.saturating_add(self.width)
     }
 
+    #[must_use]
     pub fn bottom(self) -> i32 {
         self.y.saturating_add(self.height)
     }
@@ -63,6 +67,7 @@ pub enum MouseWorkspaceAxis {
 }
 
 impl DragEdge {
+    #[must_use]
     pub fn axis(self) -> MouseWorkspaceAxis {
         match self {
             Self::Left | Self::Right => MouseWorkspaceAxis::Horizontal,
@@ -79,6 +84,7 @@ pub struct MouseWorkspaceCooldowns {
 
 impl MouseWorkspaceCooldowns {
     /// Time left before `axis` may switch again; zero when it may switch now.
+    #[must_use]
     pub fn remaining(self, axis: MouseWorkspaceAxis, now: Instant) -> Duration {
         let timestamp = match axis {
             MouseWorkspaceAxis::Horizontal => self.horizontal,
@@ -108,6 +114,7 @@ pub struct EdgeDragPending<C> {
 
 /// The outer edge of `area` that holds `(x, y)`, if any. At a corner the nearer edge wins; a
 /// Left/Right edge (the horizontal axis) wins an exact tie. Areas narrower or shorter than three insets get no edges.
+#[must_use]
 pub fn edge_at(x: i32, y: i32, area: Area) -> Option<DragEdge> {
     let right = area.right().saturating_sub(1);
     let bottom = area.bottom().saturating_sub(1);
@@ -142,6 +149,7 @@ pub fn edge_at(x: i32, y: i32, area: Area) -> Option<DragEdge> {
 /// Workspace reached by crossing `side` from `current`, or `None` when the crossing goes nowhere.
 /// Horizontal crossings wrap only inside the current row; vertical ones wrap between the rows of
 /// the same column (the two-row grid).
+#[must_use]
 pub fn grid_target(current: usize, count: usize, side: DragEdge) -> Option<usize> {
     let position = grid_position(current, count)?;
     let columns = workspace_columns(count);
@@ -163,6 +171,7 @@ pub fn grid_target(current: usize, count: usize, side: DragEdge) -> Option<usize
 /// Where the pointer re-appears after a switch across `side`: the opposite edge, inset so the
 /// grabbed window stays on screen. Horizontal arrivals keep the pointer's `y`; vertical arrivals
 /// keep its `x`. A tall window is placed so at least half of its frame stays visible.
+#[must_use]
 pub fn arrival_point(x: i32, y: i32, area: Area, side: DragEdge, frame_height: i32) -> (i32, i32) {
     let inset_x = DRAG_EDGE_INSET_PX.min(area.width.saturating_sub(1) / 3);
     let inset_y = DRAG_EDGE_INSET_PX.min(area.height.saturating_sub(1) / 3);
@@ -221,6 +230,7 @@ pub fn drag_edge_ready<C: Copy + PartialEq>(
 
 /// Frame x for a window that arrives from a horizontal crossing. The grab keeps the titlebar grip
 /// (about half the width, at most `DRAG_EDGE_INSET_PX - 8`) under the cursor on the arrival side.
+#[must_use]
 pub fn arrival_frame_x(pointer_x: i32, width: i32, side: DragEdge) -> i32 {
     let width = width.max(1);
     let grip = (width / 2).clamp(1, DRAG_EDGE_INSET_PX - 8);
@@ -233,6 +243,7 @@ pub fn arrival_frame_x(pointer_x: i32, width: i32, side: DragEdge) -> i32 {
 }
 
 /// Frame y for a window that arrives from a vertical crossing: the cursor stays in the titlebar.
+#[must_use]
 pub fn arrival_frame_y(pointer_y: i32, side: DragEdge) -> i32 {
     match side {
         DragEdge::Top | DragEdge::Bottom => pointer_y.saturating_sub(16),

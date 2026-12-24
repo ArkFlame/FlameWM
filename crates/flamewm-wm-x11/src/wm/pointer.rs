@@ -540,8 +540,6 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// Shared edge policy for live motion and the one-shot dwell deadline.
-    /// The pointer must still be at the edge of an activated titlebar move.
     /// Outer screen edge under the pointer that has a neighbouring desktop. A row with one
     /// workspace has no destination, so it never arms the dwell.
     fn desktop_edge_neighbour(&self, pointer: RootPoint) -> Option<DragEdge> {
@@ -553,6 +551,8 @@ impl<C: Connection> Wm<'_, C> {
         })
     }
 
+    /// Shared edge policy for live motion and the one-shot dwell deadline.
+    /// The pointer must still be at the edge of an activated titlebar move.
     pub(super) fn evaluate_edge_drag(
         &mut self,
         client_id: Window,
@@ -566,7 +566,8 @@ impl<C: Connection> Wm<'_, C> {
             self.desktop_edge_neighbour(pointer)
         } else {
             None
-        };        if let Some(side) = edge {
+        };
+        if let Some(side) = edge {
             let (pending, ready) = drag_edge_ready(self.edge_drag, client_id, side, now);
             self.edge_drag = pending;
             if ready

@@ -1,5 +1,5 @@
 //! Edge-drag workspace switching for the X11 WM: dwell, cooldown, and the arrival geometry. The
-//! policy is shared with Wayland in `flamewm_window_core::desktop_edge` (KWin's default timings);
+//! policy is shared with Wayland in `flamewm_window_core::desktop_edge` (`KWin`'s default timings);
 //! this module adapts the X11 geometry types and owns the reactor deadline and the arrival effects.
 use super::*;
 use flamewm_window_core::desktop_edge::{self as edge, Area};

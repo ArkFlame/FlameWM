@@ -127,21 +127,19 @@ impl<C: Connection> Wm<'_, C> {
                 rect: starting_rect,
             };
         }
+        // The window must land on the new desktop at the arrival even in outline mode: an outline
+        // step alone leaves the native frame where it was. The outline setting is restored below.
+        let outline_mode = !planned.contents_while_dragging;
+        planned.contents_while_dragging = true;
         let (mut next, commit) = interaction::step_owned(
             planned,
             FrameEvent::Motion {
                 pointer: new_pointer,
             },
         );
+        next.contents_while_dragging = !outline_mode;
         // The pure effect plan is kept intact except for the separate-X11-
         // connection repaint; reject newly introduced effects at this boundary.
-        // The drag outline draws on its own connection, so it waits for the ungrab like the paint.
-        let mut commit = commit;
-        let (outline, rest): (Vec<FrameEffect>, Vec<FrameEffect>) = commit
-            .effects
-            .drain(..)
-            .partition(|effect| matches!(effect, FrameEffect::DragOutline { .. }));
-        commit.effects = rest;
         let Some((commit, repaint)) = defer_drag_arrival_paint(commit) else {
             return Ok(());
         };
@@ -153,6 +151,8 @@ impl<C: Connection> Wm<'_, C> {
                 mode: PlacementMode::Floating,
                 rect: next.placement.current,
             };
+            // A release here ends a drag, not a click on the arrival point.
+            move_session.anchor.mark_carried();
         }
         self.snap_preview.hide(self.conn);
 
@@ -188,13 +188,10 @@ impl<C: Connection> Wm<'_, C> {
         if repaint {
             self.paint_chrome(client)?;
         }
-        if !outline.is_empty() {
-            self.execute_effects(client, &interaction::PointerCommit::plan(outline))?;
-        }
         self.finish_dragged_transfer(client, old, target)
     }
 
-    /// Keyboard workspace switch during an activated titlebar move. As in KWin, the dragged window
+    /// Keyboard workspace switch during an activated titlebar move. As in `KWin`, the dragged window
     /// follows the desktop: it keeps its frame and the pointer grab, and only the desktop changes.
     pub(super) fn switch_workspace_carrying(
         &mut self,
