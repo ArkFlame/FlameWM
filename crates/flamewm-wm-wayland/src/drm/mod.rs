@@ -205,6 +205,7 @@ pub(crate) mod device;
 mod hotplug;
 mod input;
 mod input_owned;
+mod input_thread;
 
 use crate::render::{self, Elem};
 use crate::stage_line;
@@ -2008,6 +2009,8 @@ pub struct Drm {
     formats: Vec<Format>,
     /// libinput, started at init. `None` only when the seat could not be assigned.
     libinput: Option<Libinput>,
+    /// The libinput thread, when `FLAMEWM_INPUT_THREAD=1` started it. Then `libinput` stays `None`.
+    input_thread: Option<input_thread::InputThread>,
     /// Seat name libinput is assigned to.
     seat: String,
     /// libinput keyboards, so Caps/Num/Scroll Lock LEDs follow the seat's xkb state.
@@ -2799,9 +2802,7 @@ impl Drm {
         // Restore desktop modes while the device is still ours (VT switch or suspend; G19/G21).
         self.end_all_mode_leases(lease::EndReason::Vt);
         self.paused = true;
-        if let Some(libinput) = self.libinput.as_mut() {
-            libinput.suspend();
-        }
+        self.suspend_input();
         self.device.pause();
     }
 
@@ -4678,8 +4679,46 @@ impl Drm {
         }
     }
 
-    /// Brings up libinput on the seat and registers its event source. Called once from [`init`].
+    /// Brings up libinput on the seat. Called once from [`init`], and again on each seat retry.
+    ///
+    /// With `FLAMEWM_INPUT_THREAD=1` libinput runs on its own thread; any failure to start that falls
+    /// back to the in-loop path, which is the default.
     fn start_input(&mut self, drm: &Rc<RefCell<Drm>>) {
+        if self.libinput.is_some() || self.input_thread.is_some() {
+            return;
+        }
+        if input_thread::enabled() {
+            let controls = flamewm_api::pointer_controls::PointerControls::default();
+            match input_thread::spawn(drm, &self.handle, self.seat.clone(), controls, self.leds) {
+                Ok(thread) => {
+                    self.input_thread = Some(thread);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("flamewm-wayland: libinput thread not started ({error}); in-loop input");
+                }
+            }
+        }
+        self.start_input_in_loop(drm);
+    }
+
+    /// Stops the libinput thread, if any, and brings libinput up on the main loop instead.
+    fn fall_back_to_in_loop_input(&mut self, drm: &Rc<RefCell<Drm>>) {
+        self.input_thread = None;
+        self.start_input_in_loop(drm);
+    }
+
+    /// Suspends libinput, on the thread or in the loop, releasing every input device.
+    fn suspend_input(&mut self) {
+        if let Some(thread) = self.input_thread.as_ref() {
+            thread.send(input_thread::Command::Suspend);
+        } else if let Some(libinput) = self.libinput.as_mut() {
+            libinput.suspend();
+        }
+    }
+
+    /// Brings libinput up on the main loop and registers its event source.
+    fn start_input_in_loop(&mut self, drm: &Rc<RefCell<Drm>>) {
         if self.libinput.is_some() {
             return;
         }
@@ -4762,6 +4801,10 @@ impl Drm {
     ///
     /// A no-op when libinput could not be started.
     fn resume_input(&mut self) {
+        if let Some(thread) = self.input_thread.as_ref() {
+            thread.send(input_thread::Command::Resume);
+            return;
+        }
         let Some(libinput) = self.libinput.as_mut() else {
             return;
         };

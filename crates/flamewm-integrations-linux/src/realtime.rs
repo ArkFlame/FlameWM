@@ -167,6 +167,23 @@ enum RtkitArg {
     Nice(i32),
 }
 
+/// Asks `RealtimeKit` for real-time priority for the calling thread only. Unlike
+/// [`boost_shell_thread`] it sets no OOM shield, no nice fallback and no rttime guard, because those
+/// are process-wide. `false` on any refusal, so the caller keeps its current priority.
+#[must_use]
+pub fn boost_calling_thread_realtime() -> bool {
+    let tid = u64::try_from(gettid().as_raw_nonzero().get()).unwrap_or(0);
+    let Ok(pump) = BusPump::connect(BusKind::System) else {
+        return false;
+    };
+    rtkit_grant(
+        &pump,
+        "MakeThreadRealtime",
+        tid,
+        RtkitArg::Realtime(REALTIME_PRIORITY),
+    )
+}
+
 /// Boosts the calling thread along the ladder and sets the OOM shield. Never fails: every refusal
 /// is a rung, not an error. Call once, from the shell's main thread, before the event loop runs.
 #[must_use]

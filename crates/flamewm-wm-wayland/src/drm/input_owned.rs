@@ -2,14 +2,13 @@
 //! `process_input`.
 //!
 //! libinput's event types borrow the libinput context and are not `Send`, so the input thread copies
-//! every field it needs into the plain values below before it sends them. A single [`Ev`] type serves
-//! every associated event type of [`OwnedBackend`]; its [`Payload`] names the kind, and the main thread
-//! matches on that kind before it hands the event to `process_input`. Each libinput event kind has its
-//! own payload variant, so no kind is dropped.
+//! every field it needs into the plain values below before it sends them. One [`Ev`] type serves every
+//! associated event type of [`OwnedBackend`]; its [`Payload`] names the kind, and [`Ev::into_input_event`]
+//! maps that kind onto the matching smithay [`InputEvent`] variant. Each kind smithay's libinput backend
+//! surfaces has its own payload, so none is dropped. Tablet pad events are not surfaced, as before.
 //!
-//! An accessor asked for a payload of another kind returns a neutral value. The main thread builds each
-//! smithay variant from the payload kind itself, so that never happens on the live path; the tests pin
-//! the mapping.
+//! An accessor asked for a payload of another kind returns a neutral value. `into_input_event` builds
+//! each variant from the payload kind itself, so that never happens on the live path.
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -19,13 +18,12 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
     DeviceCapability, Event, GestureBeginEvent, GestureEndEvent, GestureHoldBeginEvent,
     GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend,
+    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent,
     KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
-    PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent,
-    TabletToolAxisEvent, TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent,
-    TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState, TouchCancelEvent,
-    TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot, TouchUpEvent,
-    UnusedEvent,
+    PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent, TabletToolAxisEvent,
+    TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent,
+    TabletToolTipEvent, TabletToolTipState, TouchCancelEvent, TouchDownEvent, TouchEvent,
+    TouchFrameEvent, TouchMotionEvent, TouchSlot, TouchUpEvent, UnusedEvent,
 };
 use smithay::input::keyboard::Keycode;
 
@@ -47,7 +45,7 @@ fn cap_bit(capability: DeviceCapability) -> u8 {
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
-    /// Bit set of [`DeviceCapability`]; see [`DeviceInfo::with_capability`].
+    /// Bit set of capabilities; see [`DeviceInfo::with_capability`].
     pub caps: u8,
     pub usb_id: Option<(u32, u32)>,
     pub syspath: Option<PathBuf>,
@@ -62,16 +60,18 @@ impl DeviceInfo {
     }
 }
 
-/// A device as the seat sees it. Equality and hashing use the device id, as smithay expects of a
-/// device that is re-created on every hotplug.
+/// A device as the seat sees it. Equality and hashing use the device id, as for smithay's libinput
+/// device, which is re-created on every hotplug.
 #[derive(Debug, Clone)]
 pub struct Dev(Arc<DeviceInfo>);
 
 impl Dev {
+    #[must_use]
     pub fn new(info: DeviceInfo) -> Self {
         Self(Arc::new(info))
     }
 
+    #[must_use]
     pub fn info(&self) -> &DeviceInfo {
         &self.0
     }
@@ -113,9 +113,12 @@ impl Device for Dev {
     }
 }
 
-/// Tablet tool axis values and whether each one changed in this report.
+/// Tablet tool position, axis values, and whether each one changed in this report. Position is
+/// normalized, as libinput reports it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TabletAxes {
+    pub x: f64,
+    pub y: f64,
     pub delta_x: f64,
     pub delta_y: f64,
     pub distance: f64,
@@ -135,11 +138,43 @@ pub struct TabletAxes {
     pub wheel_changed: bool,
 }
 
+/// Which tablet tool event a [`Payload::Tablet`] is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabletKind {
+    Axis,
+    Proximity(ProximityState),
+    Tip(TabletToolTipState),
+    Button { button: u32, seat_count: u32, state: ButtonState },
+}
+
+/// Which touch event a [`Payload::Touch`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchKind {
+    Down,
+    Motion,
+    Up,
+    Cancel,
+    Frame,
+}
+
+/// Which gesture event a [`Payload::Gesture`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureKind {
+    SwipeBegin,
+    SwipeUpdate,
+    SwipeEnd,
+    PinchBegin,
+    PinchUpdate,
+    PinchEnd,
+    HoldBegin,
+    HoldEnd,
+}
+
 /// What one libinput event carried. Every kind the seat consumes has a variant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
-    /// A device added or removed event carries no per-event data; the device is in [`Ev::device`].
-    None,
+    DeviceAdded,
+    DeviceRemoved,
     /// Evdev key code (`KEY_*`, without the xkb offset), its state, and the seat's pressed-key count.
     Key { code: u32, state: KeyState, count: u32 },
     Button { code: u32, state: ButtonState, count: u32 },
@@ -154,17 +189,21 @@ pub enum Payload {
     Motion { dx: f64, dy: f64, udx: f64, udy: f64 },
     /// Absolute position, normalized to `0.0..=1.0` as libinput reports it.
     Absolute { x: f64, y: f64 },
-    /// A touch down or motion (position is normalized).
-    Touch { slot: Option<u32>, x: f64, y: f64 },
-    /// Touch up or cancel, which carry only the slot.
-    TouchSlot { slot: Option<u32> },
-    TouchFrame,
-    /// Swipe and pinch and hold gestures. Unused fields are zero.
-    Gesture { fingers: u32, cancelled: bool, dx: f64, dy: f64, scale: f64, rotation: f64 },
-    TabletAxis { tool: TabletToolDescriptor, axes: TabletAxes },
-    TabletProximity { tool: TabletToolDescriptor, state: ProximityState },
-    TabletTip { tool: TabletToolDescriptor, state: TabletToolTipState },
-    TabletButton { tool: TabletToolDescriptor, button: u32, seat_count: u32, state: ButtonState },
+    /// A touch event. Up, cancel and frame carry no position; the fields are zero.
+    Touch { kind: TouchKind, slot: Option<u32>, x: f64, y: f64 },
+    /// A gesture event. Fields a kind does not use are zero, and `scale` is `1.0` when unused.
+    Gesture {
+        kind: GestureKind,
+        fingers: u32,
+        cancelled: bool,
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    },
+    /// Any tablet tool event. Every tablet event also carries the tool axes, because smithay's
+    /// `TabletToolEvent` trait (which each of them implements) includes all of them.
+    Tablet { tool: TabletToolDescriptor, axes: TabletAxes, kind: TabletKind },
     /// A switch toggle: the switch (`None` for a switch libinput does not name) and its new state.
     Switch { switch: Option<Switch>, state: SwitchState },
 }
@@ -184,6 +223,46 @@ pub struct Ev {
     pub device: Dev,
     pub time_usec: u64,
     pub data: Payload,
+}
+
+impl Ev {
+    /// The smithay event this payload is. Consumes the event: the device and payload move into it.
+    #[must_use]
+    pub fn into_input_event(self) -> InputEvent<OwnedBackend> {
+        match self.data {
+            Payload::DeviceAdded => InputEvent::DeviceAdded { device: self.device },
+            Payload::DeviceRemoved => InputEvent::DeviceRemoved { device: self.device },
+            Payload::Key { .. } => InputEvent::Keyboard { event: self },
+            Payload::Button { .. } => InputEvent::PointerButton { event: self },
+            Payload::Axis { .. } => InputEvent::PointerAxis { event: self },
+            Payload::Motion { .. } => InputEvent::PointerMotion { event: self },
+            Payload::Absolute { .. } => InputEvent::PointerMotionAbsolute { event: self },
+            Payload::Touch { kind, .. } => match kind {
+                TouchKind::Down => InputEvent::TouchDown { event: self },
+                TouchKind::Motion => InputEvent::TouchMotion { event: self },
+                TouchKind::Up => InputEvent::TouchUp { event: self },
+                TouchKind::Cancel => InputEvent::TouchCancel { event: self },
+                TouchKind::Frame => InputEvent::TouchFrame { event: self },
+            },
+            Payload::Gesture { kind, .. } => match kind {
+                GestureKind::SwipeBegin => InputEvent::GestureSwipeBegin { event: self },
+                GestureKind::SwipeUpdate => InputEvent::GestureSwipeUpdate { event: self },
+                GestureKind::SwipeEnd => InputEvent::GestureSwipeEnd { event: self },
+                GestureKind::PinchBegin => InputEvent::GesturePinchBegin { event: self },
+                GestureKind::PinchUpdate => InputEvent::GesturePinchUpdate { event: self },
+                GestureKind::PinchEnd => InputEvent::GesturePinchEnd { event: self },
+                GestureKind::HoldBegin => InputEvent::GestureHoldBegin { event: self },
+                GestureKind::HoldEnd => InputEvent::GestureHoldEnd { event: self },
+            },
+            Payload::Tablet { kind, .. } => match kind {
+                TabletKind::Axis => InputEvent::TabletToolAxis { event: self },
+                TabletKind::Proximity(_) => InputEvent::TabletToolProximity { event: self },
+                TabletKind::Tip(_) => InputEvent::TabletToolTip { event: self },
+                TabletKind::Button { .. } => InputEvent::TabletToolButton { event: self },
+            },
+            Payload::Switch { .. } => InputEvent::SwitchToggle { event: self },
+        }
+    }
 }
 
 /// The smithay backend the owned events are replayed through.
@@ -332,6 +411,7 @@ impl AbsolutePositionEvent<OwnedBackend> for Ev {
     fn x(&self) -> f64 {
         match self.data {
             Payload::Absolute { x, .. } | Payload::Touch { x, .. } => x,
+            Payload::Tablet { axes, .. } => axes.x,
             _ => 0.0,
         }
     }
@@ -339,6 +419,7 @@ impl AbsolutePositionEvent<OwnedBackend> for Ev {
     fn y(&self) -> f64 {
         match self.data {
             Payload::Absolute { y, .. } | Payload::Touch { y, .. } => y,
+            Payload::Tablet { axes, .. } => axes.y,
             _ => 0.0,
         }
     }
@@ -428,7 +509,7 @@ impl GesturePinchUpdateEvent<OwnedBackend> for Ev {
 impl TouchEvent<OwnedBackend> for Ev {
     fn slot(&self) -> TouchSlot {
         match self.data {
-            Payload::Touch { slot, .. } | Payload::TouchSlot { slot } => TouchSlot::from(slot),
+            Payload::Touch { slot, .. } => TouchSlot::from(slot),
             _ => TouchSlot::from(None),
         }
     }
@@ -456,13 +537,27 @@ impl SwitchToggleEvent<OwnedBackend> for Ev {
     }
 }
 
+impl Ev {
+    /// The tablet axes of this event, or neutral values for any other kind.
+    fn axes(&self) -> TabletAxes {
+        match self.data {
+            Payload::Tablet { axes, .. } => axes,
+            _ => TabletAxes::default(),
+        }
+    }
+
+    fn tablet_kind(&self) -> Option<TabletKind> {
+        match self.data {
+            Payload::Tablet { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+}
+
 impl TabletToolEvent<OwnedBackend> for Ev {
     fn tool(&self) -> TabletToolDescriptor {
         match &self.data {
-            Payload::TabletAxis { tool, .. }
-            | Payload::TabletProximity { tool, .. }
-            | Payload::TabletTip { tool, .. }
-            | Payload::TabletButton { tool, .. } => tool.clone(),
+            Payload::Tablet { tool, .. } => tool.clone(),
             _ => tablet_fallback(),
         }
     }
@@ -536,16 +631,6 @@ impl TabletToolEvent<OwnedBackend> for Ev {
     }
 }
 
-impl Ev {
-    /// The tablet axes of this event, or neutral values for any other kind.
-    fn axes(&self) -> TabletAxes {
-        match self.data {
-            Payload::TabletAxis { axes, .. } => axes,
-            _ => TabletAxes::default(),
-        }
-    }
-}
-
 /// The descriptor a tablet event carries when it is not a tablet event. Never reached on the live path.
 fn tablet_fallback() -> TabletToolDescriptor {
     TabletToolDescriptor {
@@ -560,8 +645,8 @@ impl TabletToolAxisEvent<OwnedBackend> for Ev {}
 
 impl TabletToolProximityEvent<OwnedBackend> for Ev {
     fn state(&self) -> ProximityState {
-        match self.data {
-            Payload::TabletProximity { state, .. } => state,
+        match self.tablet_kind() {
+            Some(TabletKind::Proximity(state)) => state,
             _ => ProximityState::Out,
         }
     }
@@ -569,8 +654,8 @@ impl TabletToolProximityEvent<OwnedBackend> for Ev {
 
 impl TabletToolTipEvent<OwnedBackend> for Ev {
     fn tip_state(&self) -> TabletToolTipState {
-        match self.data {
-            Payload::TabletTip { state, .. } => state,
+        match self.tablet_kind() {
+            Some(TabletKind::Tip(state)) => state,
             _ => TabletToolTipState::Up,
         }
     }
@@ -578,23 +663,160 @@ impl TabletToolTipEvent<OwnedBackend> for Ev {
 
 impl TabletToolButtonEvent<OwnedBackend> for Ev {
     fn button(&self) -> u32 {
-        match self.data {
-            Payload::TabletButton { button, .. } => button,
+        match self.tablet_kind() {
+            Some(TabletKind::Button { button, .. }) => button,
             _ => 0,
         }
     }
 
     fn seat_button_count(&self) -> u32 {
-        match self.data {
-            Payload::TabletButton { seat_count, .. } => seat_count,
+        match self.tablet_kind() {
+            Some(TabletKind::Button { seat_count, .. }) => seat_count,
             _ => 0,
         }
     }
 
     fn button_state(&self) -> ButtonState {
-        match self.data {
-            Payload::TabletButton { state, .. } => state,
+        match self.tablet_kind() {
+            Some(TabletKind::Button { state, .. }) => state,
             _ => ButtonState::Released,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(id: &str, caps: &[DeviceCapability]) -> Dev {
+        let info = caps.iter().fold(
+            DeviceInfo {
+                id: id.to_owned(),
+                name: format!("name-{id}"),
+                caps: 0,
+                usb_id: None,
+                syspath: None,
+            },
+            |info, capability| info.with_capability(*capability),
+        );
+        Dev::new(info)
+    }
+
+    fn ev(device: &Dev, time_usec: u64, data: Payload) -> Ev {
+        Ev { device: device.clone(), time_usec, data }
+    }
+
+    #[test]
+    fn key_maps_to_xkb_keycode_and_keyboard_variant() {
+        let keyboard = dev("kbd", &[DeviceCapability::Keyboard]);
+        let event = ev(&keyboard, 42, Payload::Key { code: 30, state: KeyState::Pressed, count: 1 })
+            .into_input_event();
+        match event {
+            InputEvent::Keyboard { event } => {
+                assert_eq!(event.key_code().raw(), 38, "evdev 30 is xkb 38");
+                assert_eq!(KeyboardKeyEvent::state(&event), KeyState::Pressed);
+                assert_eq!(KeyboardKeyEvent::count(&event), 1);
+                assert_eq!(Event::time(&event), 42);
+            }
+            _ => panic!("key payload must map to the keyboard variant"),
+        }
+    }
+
+    #[test]
+    fn every_payload_maps_to_its_own_variant() {
+        let d = dev("d", &[DeviceCapability::Pointer]);
+        let cases: Vec<(Payload, fn(&InputEvent<OwnedBackend>) -> bool)> = vec![
+            (Payload::DeviceAdded, |e| matches!(e, InputEvent::DeviceAdded { .. })),
+            (Payload::DeviceRemoved, |e| matches!(e, InputEvent::DeviceRemoved { .. })),
+            (
+                Payload::Button { code: 272, state: ButtonState::Pressed, count: 1 },
+                |e| matches!(e, InputEvent::PointerButton { .. }),
+            ),
+            (Payload::Motion { dx: 1.0, dy: 0.0, udx: 1.0, udy: 0.0 }, |e| {
+                matches!(e, InputEvent::PointerMotion { .. })
+            }),
+            (Payload::Absolute { x: 0.5, y: 0.5 }, |e| {
+                matches!(e, InputEvent::PointerMotionAbsolute { .. })
+            }),
+            (Payload::Touch { kind: TouchKind::Down, slot: Some(0), x: 0.1, y: 0.2 }, |e| {
+                matches!(e, InputEvent::TouchDown { .. })
+            }),
+            (Payload::Touch { kind: TouchKind::Frame, slot: None, x: 0.0, y: 0.0 }, |e| {
+                matches!(e, InputEvent::TouchFrame { .. })
+            }),
+            (
+                Payload::Gesture {
+                    kind: GestureKind::PinchEnd,
+                    fingers: 0,
+                    cancelled: true,
+                    dx: 0.0,
+                    dy: 0.0,
+                    scale: 1.0,
+                    rotation: 0.0,
+                },
+                |e| matches!(e, InputEvent::GesturePinchEnd { .. }),
+            ),
+            (
+                Payload::Switch { switch: Some(Switch::Lid), state: SwitchState::On },
+                |e| matches!(e, InputEvent::SwitchToggle { .. }),
+            ),
+        ];
+        for (payload, expect) in cases {
+            let event = ev(&d, 1, payload.clone()).into_input_event();
+            assert!(expect(&event), "payload {payload:?} mapped to the wrong variant");
+        }
+    }
+
+    #[test]
+    fn batch_keeps_libinput_order() {
+        let d = dev("d", &[DeviceCapability::Pointer]);
+        let batch: Vec<Ev> = (0..64)
+            .map(|i| ev(&d, i, Payload::Motion { dx: i as f64, dy: 0.0, udx: 0.0, udy: 0.0 }))
+            .collect();
+        let order: Vec<u64> = batch
+            .into_iter()
+            .map(|e| match e.into_input_event() {
+                InputEvent::PointerMotion { event } => Event::time(&event),
+                _ => panic!("motion payload must map to motion"),
+            })
+            .collect();
+        assert_eq!(order, (0..64).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn scroll_axes_index_and_absent_axes_stay_none() {
+        let d = dev("m", &[DeviceCapability::Pointer]);
+        let event = ev(
+            &d,
+            0,
+            Payload::Axis {
+                amount: [None, Some(-15.0)],
+                v120: [None, Some(-120.0)],
+                source: AxisSource::Wheel,
+                direction: [AxisRelativeDirection::Identical, AxisRelativeDirection::Inverted],
+            },
+        );
+        assert_eq!(event.amount(Axis::Horizontal), None);
+        assert_eq!(event.amount(Axis::Vertical), Some(-15.0));
+        assert_eq!(event.amount_v120(Axis::Vertical), Some(-120.0));
+        assert_eq!(event.relative_direction(Axis::Vertical), AxisRelativeDirection::Inverted);
+    }
+
+    #[test]
+    fn hotplug_identity_and_capabilities_follow_the_device_id() {
+        let keyboard = dev("kbd0", &[DeviceCapability::Keyboard]);
+        assert!(keyboard.has_capability(DeviceCapability::Keyboard));
+        assert!(!keyboard.has_capability(DeviceCapability::Pointer));
+        // A re-announced device with the same id is the same seat device, whatever its name says.
+        let again = Dev::new(DeviceInfo {
+            id: "kbd0".to_owned(),
+            name: "renamed".to_owned(),
+            caps: 0,
+            usb_id: None,
+            syspath: None,
+        });
+        assert_eq!(keyboard, again);
+        assert_ne!(keyboard, dev("kbd1", &[DeviceCapability::Keyboard]));
+        assert_eq!(keyboard.info().name, "name-kbd0");
     }
 }

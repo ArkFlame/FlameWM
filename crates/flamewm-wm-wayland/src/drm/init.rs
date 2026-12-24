@@ -212,6 +212,7 @@ pub(super) fn init_backend(
         formats,
         // Deliberately not opened yet: see the module docs on input.
         libinput: None,
+        input_thread: None,
         seat,
         keyboards: Vec::new(),
         pointers: Vec::new(),
