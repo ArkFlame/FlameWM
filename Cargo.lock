@@ -1072,6 +1072,7 @@ dependencies = [
  "flamewm-profiler",
  "flamewm-reactor",
  "flamewm-render-core",
+ "flamewm-session-core",
  "x11rb 0.14.0",
 ]
 

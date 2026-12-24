@@ -9,6 +9,17 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
+/// Startup notification identifier supplied by the desktop launcher.
+pub const DESKTOP_STARTUP_ID_ENV: &str = "DESKTOP_STARTUP_ID";
+
+/// Return the launch notification ID when the launcher supplied one.
+#[must_use]
+pub fn desktop_startup_id() -> Option<String> {
+    std::env::var(DESKTOP_STARTUP_ID_ENV)
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 /// Apply Plasma's identity to a command about to start an application or a user shell.
 ///
 /// Nothing changes without `KWallet`, with `FLAMEWM_WALLET=off`, when the launch already names a

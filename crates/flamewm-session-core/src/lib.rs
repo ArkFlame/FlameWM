@@ -24,7 +24,9 @@ pub use appearance::{
     resolve_startup_appearance,
 };
 mod app_identity;
-pub use app_identity::{apply_app_identity, identity_variables};
+pub use app_identity::{
+    DESKTOP_STARTUP_ID_ENV, apply_app_identity, desktop_startup_id, identity_variables,
+};
 pub use exec_line::{tokenize_exec, unescape_string_value};
 
 /// Default cursor: the bundled Breeze theme (LGPL-3.0, `assets/cursors`).
