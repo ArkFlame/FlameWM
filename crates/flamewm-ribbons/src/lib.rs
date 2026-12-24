@@ -13,6 +13,7 @@ mod profile;
 mod raster;
 mod rng;
 mod sim;
+mod upsample;
 
 pub use colour::palette;
 pub use config::{Config, Rect};

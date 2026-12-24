@@ -72,6 +72,7 @@ pub(super) fn preview_loop(
         .map_err(|error| format!("scale preview surface: {error:?}"))?;
     let width = (root_width as f32 / ui).round().max(1.0) as u32;
     let height = (root_height as f32 / ui).round().max(1.0) as u32;
+    let interval = crate::ribbons::frame_interval(u64::from(width) * u64::from(height));
     let started = Instant::now();
     let mut frames = ribbons.then(|| RibbonFrames::new(width, height, &settings.saver, started));
     // The first visible frame is a solid theme fill, exactly as the lock's
@@ -88,7 +89,7 @@ pub(super) fn preview_loop(
             pixels: crate::background::flat(width, height, settings.background_color),
         },
     };
-    let mut next_frame = started + FRAME_INTERVAL;
+    let mut next_frame = started + interval;
     // Ribbons shows the background alone: its lock projection is never built.
     let lock_ui = preview_lock_ui(ribbons, || {
         (
@@ -149,7 +150,7 @@ pub(super) fn preview_loop(
     // Ribbons needs its own frame cadence; sampling input is not part of a frame.
     if ribbons {
         reactor
-            .register_timer(FRAME_INTERVAL, true, || {})
+            .register_timer(interval, true, || {})
             .map_err(|error| format!("register preview frames: {error}"))?;
     }
     reactor
@@ -191,7 +192,7 @@ pub(super) fn preview_loop(
             {
                 let (width, height) = frames.size();
                 let pixels = frames.frame_shared(now);
-                next_frame = now + FRAME_INTERVAL;
+                next_frame = now + interval;
                 runtime
                     .with_document(surface, |view| {
                         document::set_background_shared(

@@ -1,6 +1,6 @@
 //! Dev tool: renders the Ribbons instrument at 1280x720, N=6, to binary PPM (P6) frames.
 //!
-//! Usage: `cargo run -p flamewm-ribbons --release --example render_frames -- <out_dir> [seed]`
+//! Usage: `cargo run -p flamewm-ribbons --release --example render_frames -- <out_dir> [seed] [fluid]`
 //! Frames are written as `frame_t03.ppm`, `frame_t06.ppm`, `frame_t09.ppm`, `frame_t12.ppm`.
 
 use std::fs;
@@ -20,17 +20,20 @@ fn main() -> std::io::Result<()> {
         std::process::exit(2);
     };
     let seed: u64 = args.next().map_or(42, |s| s.parse().unwrap_or(42));
+    let fluid = args.next().is_some_and(|s| s == "fluid");
     fs::create_dir_all(&dir)?;
 
-    let mut state = Ribbons::new(
-        Config {
-            num: 6,
-            width_px: 11.0,
-            span_rects: Vec::new(),
-            seed,
-        },
-        0.0,
-    );
+    let config = Config {
+        num: 6,
+        width_px: 11.0,
+        span_rects: Vec::new(),
+        seed,
+    };
+    let mut state = if fluid {
+        Ribbons::new_fluid_style(config, 0.0)
+    } else {
+        Ribbons::new(config, 0.0)
+    };
     let mut rast = Rasterizer::new(Quality::Half);
     let mut bgra = vec![0u8; (W * H * 4) as usize];
     let mut next = FRAME_TIMES.iter().peekable();
