@@ -4,12 +4,11 @@ fn load(text: &str) -> FlameResult<ProductSettings> {
     ConfigStore::default().parse_snapshot(text)
 }
 
-// OBSERVABLE: both providers are on and the refresh is five minutes by default; defaults are not written.
-// MUTATION: a default of false or a different interval fails here, or a written default fails the text check.
+// OBSERVABLE: monitoring is off, providers are ready to enable and the interval is five minutes.
 #[test]
 fn usage_defaults_are_both_providers_and_five_minutes_and_not_written() {
     let defaults = ProductSettings::default();
-    assert!(defaults.usage_enabled);
+    assert!(!defaults.usage_enabled);
     assert!(defaults.usage_claude && defaults.usage_command_code);
     assert_eq!(defaults.usage_refresh_seconds, 300);
     let text = ConfigStore::serialize(&defaults);
