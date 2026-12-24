@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
@@ -417,15 +418,7 @@ impl PulseAdapter {
         }
         let name = endpoint.name.clone();
         self.with_ready_context(|context| {
-            let hub = self.hub.clone();
-            let _operation = context.set_default_sink(&name, move |succeeded| {
-                if !succeeded {
-                    eprintln!(
-                        "flamewm-integrations-linux: PulseAudio default output write rejected"
-                    );
-                }
-                mark_full(&hub);
-            });
+            select_default_sink(context, &name, &self.hub);
             Ok(())
         })
     }
@@ -447,6 +440,119 @@ impl PulseAdapter {
         mainloop.unlock();
         result
     }
+}
+
+/// Match Plasma's default-device behavior: update the server default and the
+/// stream-restore entries, and move currently playing streams to the selection.
+/// The optional restore extension may be unavailable on a particular server.
+fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
+    let mut pending = Some((
+        context.stream_restore(),
+        context.stream_restore(),
+        context.introspect(),
+        context.introspect(),
+    ));
+    let target = name.to_owned();
+    let hub = hub.clone();
+    let _operation = context.set_default_sink(name, move |succeeded| {
+        if !succeeded {
+            eprintln!("flamewm-integrations-linux: PulseAudio default output write rejected");
+            mark_full(&hub);
+            return;
+        }
+        let Some((mut restore_reader, mut restore_writer, stream_list, mut stream_mover)) =
+            pending.take()
+        else {
+            return;
+        };
+        let restore_target = target.clone();
+        let _restore = restore_reader.read(move |result| match result {
+            ListResult::Item(info)
+                if info
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("sink-input-by")) =>
+            {
+                let mut entry = info.to_owned();
+                entry.device = Some(Cow::Owned(restore_target.clone()));
+                let _write = restore_writer.write(
+                    pulse::proplist::UpdateMode::Replace,
+                    &[&entry],
+                    true,
+                    |ok| {
+                        if !ok {
+                            eprintln!("flamewm-integrations-linux: stream restore update rejected");
+                        }
+                    },
+                );
+            }
+            ListResult::Error => {
+                eprintln!("flamewm-integrations-linux: stream restore unavailable");
+            }
+            _ => {}
+        });
+        let stream_target = target.clone();
+        let _streams = stream_list.get_sink_input_info_list(move |result| {
+            if let ListResult::Item(info) = result {
+                let _move = stream_mover.move_sink_input_by_name(
+                    info.index,
+                    &stream_target,
+                    Some(Box::new(|ok| {
+                        if !ok {
+                            eprintln!("flamewm-integrations-linux: playback stream move rejected");
+                        }
+                    })),
+                );
+            }
+        });
+        mark_full(&hub);
+    });
+}
+
+/// Only auto-select newly connected physical external outputs. Leave virtual
+/// sinks and internal profile changes to the sound server's policy.
+fn is_external_output(bus: Option<&str>, name: &str) -> bool {
+    matches!(bus, Some("usb" | "bluetooth"))
+        || name.starts_with("bluez_output.")
+        || name.starts_with("bluez_sink.")
+}
+
+fn consider_new_sink(hub: &Hub, index: u32) {
+    let snapshot = lock(&hub.controller).snapshot();
+    if !snapshot
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint.kind == AudioEndpointKind::Sink)
+        || snapshot
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.kind == AudioEndpointKind::Sink && endpoint.id == index)
+    {
+        return;
+    }
+    let Some(slot) = hub.context.upgrade() else {
+        return;
+    };
+    let Some(introspector) = slot.borrow().as_ref().map(Context::introspect) else {
+        return;
+    };
+    let hub = hub.clone();
+    let _query = introspector.get_sink_info_by_index(index, move |result| {
+        let ListResult::Item(info) = result else {
+            return;
+        };
+        let Some(name) = info.name.as_deref() else {
+            return;
+        };
+        if !is_external_output(info.proplist.get_str("device.bus").as_deref(), name) {
+            return;
+        }
+        if let Some(slot) = hub.context.upgrade() {
+            if let Some(context) = slot.borrow_mut().as_mut() {
+                select_default_sink(context, name, &hub);
+            }
+        }
+    });
 }
 
 impl PulseAdapter {
@@ -517,6 +623,12 @@ fn install_context_locked(
 
     let subscription_hub = hub.clone();
     context.set_subscribe_callback(Some(Box::new(move |facility, operation, index| {
+        if matches!(
+            (facility, operation),
+            (Some(Facility::Sink), Some(SubscribeOperation::New))
+        ) {
+            consider_new_sink(&subscription_hub, index);
+        }
         let touch = match operation {
             Some(SubscribeOperation::Removed) => Touch::Remove,
             _ => Touch::Refresh,
@@ -525,6 +637,16 @@ fn install_context_locked(
             let mut dirty = lock(&subscription_hub.dirty);
             match facility {
                 Some(Facility::Server) => dirty.full = true,
+                // A topology change can also change the default and related
+                // endpoints. Rebuild the complete list for hotplug events.
+                Some(Facility::Sink | Facility::Source)
+                    if matches!(
+                        operation,
+                        Some(SubscribeOperation::New | SubscribeOperation::Removed)
+                    ) =>
+                {
+                    dirty.full = true;
+                }
                 Some(Facility::Sink) => {
                     dirty.sinks.insert(index, touch);
                 }
@@ -1452,6 +1574,94 @@ mod tests {
     use flamewm_integrations_core::pulse::BackoffConfig;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn only_external_physical_outputs_are_auto_selected() {
+        assert!(is_external_output(Some("usb"), "alsa_output.usb-device"));
+        assert!(is_external_output(Some("bluetooth"), "device"));
+        assert!(is_external_output(None, "bluez_output.device"));
+        assert!(is_external_output(None, "bluez_sink.device"));
+        assert!(!is_external_output(Some("pci"), "alsa_output.pci-device"));
+        assert!(!is_external_output(None, "auto_null"));
+    }
+
+    /// Requires a private PipeWire/Pulse server with a session manager. Never
+    /// run this against the user's audio server.
+    #[test]
+    #[ignore = "requires the isolated /tmp/flamewm-test-pulse audio server"]
+    fn private_server_hotplug_selects_and_removes_external_output() {
+        use std::process::Command;
+        use std::time::Instant;
+
+        assert_eq!(
+            std::env::var("PULSE_SERVER").as_deref(),
+            Ok("unix:/tmp/flamewm-test-pulse/pulse/native")
+        );
+        let pactl = |args: &[&str]| {
+            let output = Command::new("pactl").args(args).output().expect("pactl");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .expect("UTF-8 output")
+                .trim()
+                .to_owned()
+        };
+        pactl(&["set-default-sink", "flamewm_internal"]);
+        let (tx, rx) = mpsc::channel();
+        let adapter = PulseAdapter::connect(move |snapshot| {
+            let _ = tx.send(snapshot);
+        })
+        .expect("connect to private server");
+        let wait_for = |matches: &dyn Fn(&AudioSnapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let snapshot = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("expected audio snapshot before deadline");
+                if matches(&snapshot) {
+                    return snapshot;
+                }
+            }
+        };
+        wait_for(&|s| s.sink_name == "flamewm_internal");
+
+        struct Module(String);
+        impl Drop for Module {
+            fn drop(&mut self) {
+                let _ = Command::new("pactl")
+                    .args(["unload-module", &self.0])
+                    .status();
+            }
+        }
+        let module = Module(pactl(&[
+            "load-module",
+            "module-null-sink",
+            "sink_name=flamewm_hotplug_test",
+            "sink_properties=device.bus=usb",
+        ]));
+        let selected = wait_for(&|s| s.sink_name == "flamewm_hotplug_test");
+        assert!(
+            selected
+                .endpoints
+                .iter()
+                .any(|e| e.name == "flamewm_hotplug_test" && e.is_default)
+        );
+        drop(module);
+        let removed = wait_for(&|s| {
+            !s.endpoints.iter().any(|e| e.name == "flamewm_hotplug_test")
+                && s.sink_name == "flamewm_internal"
+        });
+        assert!(
+            removed
+                .endpoints
+                .iter()
+                .any(|e| e.name == "flamewm_internal" && e.is_default)
+        );
+        drop(adapter);
+    }
 
     #[test]
     fn stream_identity_maps_proplist_keys_and_sanitizes_text() {
