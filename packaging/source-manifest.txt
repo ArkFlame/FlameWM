@@ -180,6 +180,9 @@ ui/
 @exec scripts/slow-frames
 @exec scripts/shot-scenario
 @exec scripts/shot-nested
+@exec scripts/anim-frame-bench
+@exec scripts/wayland-scale-shot
+@exec scripts/xwayland-minimize-check
 @exec scripts/screencopy-child-env-check
 @exec scripts/screencopy-nested-check
 @exec scripts/tests/wayland-prefix-bindir.sh
