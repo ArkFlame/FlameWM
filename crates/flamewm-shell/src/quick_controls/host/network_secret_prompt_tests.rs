@@ -159,3 +159,16 @@ fn css_rule<'a>(html: &'a str, selector: &str) -> &'a str {
     let start = html.split_once(selector).expect("CSS selector").1;
     start.split_once('}').expect("CSS rule").0
 }
+
+#[test]
+fn every_bluetooth_slot_declares_every_device_glyph() {
+    let html = include_str!("../../../../../ui/shell/bluetooth-popup.html");
+    for slot in 1..=6 {
+        for kind in [
+            "generic", "audio", "keyboard", "computer", "phone", "mouse", "gamepad",
+        ] {
+            let id = format!("id=\"network-bluetooth-device-{slot}-{kind}\"");
+            assert!(html.contains(&id), "missing {id}");
+        }
+    }
+}
