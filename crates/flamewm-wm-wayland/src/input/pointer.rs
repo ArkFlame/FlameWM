@@ -2627,7 +2627,10 @@ mod scroll_coalescing_tests {
                     .v120(Axis::Vertical, whole),
             );
         }
-        pending.take().and_then(|frame| frame.v120).map_or(0, |(_, y)| y)
+        pending
+            .take()
+            .and_then(|frame| frame.v120)
+            .map_or(0, |(_, y)| y)
     }
 
     #[test]
@@ -2666,9 +2669,7 @@ mod scroll_coalescing_tests {
     fn eighth_notch_reports_at_half_speed_keep_every_step() {
         // 15 per report at 50 % is 7.5 steps: 16 reports carry exactly 120, the residual alternates.
         let mut pending = PendingScroll::default();
-        let total: i32 = (0..16)
-            .map(|_| wheel_turn(&mut pending, 0.5, &[15]))
-            .sum();
+        let total: i32 = (0..16).map(|_| wheel_turn(&mut pending, 0.5, &[15])).sum();
         assert_eq!(total, 120);
     }
 
