@@ -1,6 +1,6 @@
 //! Keyboard input: shortcuts, inline rename, the typed-line tracker and key encoding for the focused child.
 
-use super::{App, View};
+use super::{App, Pane, View};
 use crate::keys;
 use crate::keys::Mods;
 use crate::keys::Shortcut;
@@ -219,6 +219,15 @@ impl App {
     /// line sends the suggestion's suffix instead of the key. Enter records the line when the shell is at its prompt.
     fn track_key(&mut self, event: &UiKeyEvent, bytes: Vec<u8>) -> Vec<u8> {
         self.history.refresh();
+        // Enter and Ctrl+C end the line: the next line may start in another directory, so its suggestion is recomputed.
+        let ends_line = matches!(
+            event.key.to_ascii_lowercase().as_str(),
+            "return" | "enter" | "kp_enter"
+        ) || (Mods::from_names(event.modifiers.iter()).ctrl
+            && event.key.eq_ignore_ascii_case("c"));
+        if ends_line {
+            self.completion.get_mut().invalidate();
+        }
         // The child may have toggled its line discipline since the last output batch; one ioctl per key press keeps
         // the prompt check exact without costing a syscall per frame.
         if let Some(pane) = self.focused_pane_mut() {
@@ -231,7 +240,7 @@ impl App {
             && !mods.shift
             && matches!(name.as_str(), "right" | "tab")
             && self.at_prompt()
-            && let Some(suffix) = self.ghost().map(str::to_owned)
+            && let Some(suffix) = self.ghost()
         {
             if let Some(pane) = self.focused_pane_mut() {
                 pane.input.insert_str(&suffix);
@@ -242,6 +251,11 @@ impl App {
         let Some(pane) = self.focused_pane_mut() else {
             return bytes;
         };
+        // A key sent while the shell is not at its prompt (a password, a child program's input) taints the line: it
+        // is never recorded or suggested, even if the prompt returns before Enter.
+        if !at_prompt {
+            pane.input.taint();
+        }
         if let Some(line) = pane.input.key(&name, mods, event.text.as_deref())
             && at_prompt
         {
@@ -250,20 +264,9 @@ impl App {
         bytes
     }
 
-    /// The shell reads keys at its prompt: no full-screen program, the line discipline is not canonical, and the
-    /// terminal does not echo. A password prompt (canonical, no echo) and a program that reads keys with echo on are
-    /// both excluded, so what is typed there is never recorded. Reads the session's cached flags; the key path
-    /// refreshes them first.
+    /// Whether the focused pane's shell is at its prompt. See [`pane_at_prompt`].
     pub(super) fn at_prompt(&self) -> bool {
-        let Some(pane) = self.focused_pane() else {
-            return false;
-        };
-        #[cfg(test)]
-        if let Some(prompt) = pane.prompt {
-            return prompt;
-        }
-        let (canonical, echoing) = pane.session.line_modes();
-        !pane.session.screen.alt_active() && !canonical && !echoing
+        self.focused_pane().is_some_and(pane_at_prompt)
     }
 
     fn shortcut(&mut self, shortcut: Shortcut) {
@@ -408,4 +411,18 @@ impl App {
             self.refresh_focused_search();
         }
     }
+}
+
+/// Whether `pane`'s shell is at its prompt: no full-screen program, the shell's own process group owns the terminal,
+/// the line discipline is not canonical, and the terminal does not echo. Line editors clear ECHO at the prompt, so ECHO
+/// alone cannot tell a prompt from a password read; the foreground group can. A password prompt (canonical, no echo)
+/// and a child program in the foreground are both excluded, so what is typed there is never recorded or suggested.
+/// Reads the pane's cached state; the key path refreshes it first.
+pub(super) fn pane_at_prompt(pane: &Pane) -> bool {
+    #[cfg(test)]
+    if let Some(prompt) = pane.prompt {
+        return prompt;
+    }
+    let modes = pane.session.line_modes();
+    !pane.session.screen.alt_active() && modes.shell_foreground && !modes.canonical && !modes.echo
 }

@@ -215,7 +215,7 @@ impl App {
                 self.grid_frame(banner, &mut rows);
                 self.draw_find(&mut rows, banner);
                 if let Some(suffix) = self.ghost() {
-                    self.draw_ghost(&mut rows, suffix);
+                    self.draw_ghost(&mut rows, &suffix);
                 }
                 if let Some((row, col)) = self.menu {
                     self.draw_menu(&mut rows, row, col);

@@ -34,6 +34,7 @@ use crate::themes::Theme;
 use crate::view::RunCache;
 use crate::view::Span;
 use flamewm_api::settings::SettingsSnapshot;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -161,6 +162,9 @@ pub struct App {
     pub rename: Option<Rename>,
     /// Global "most used" command store, shared with other terminal windows through its file.
     pub history: History,
+    /// File and history completion for the focused line, with the ghost suffix cache. Behind a cell because drawing
+    /// reads the ghost through `&self`.
+    pub completion: RefCell<crate::path_suggest::Completion>,
     /// Grid runs of each pane, rebuilt only for the rows that changed. Panes that closed drop out each frame.
     pane_runs: HashMap<u64, RunCache>,
     /// Title each pane last reported, so an output batch copies a title only when it changed.
@@ -261,6 +265,7 @@ impl App {
             menu: None,
             rename: None,
             history: History::open_default(),
+            completion: RefCell::default(),
             banner: false,
             window,
             pending_window: None,

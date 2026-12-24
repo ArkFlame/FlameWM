@@ -126,7 +126,7 @@ pub(super) fn menu_width() -> usize {
 impl App {
     /// Suffix of the typed line that the most used command completes. Drawn only at the shell prompt, on the live
     /// grid, with no menu or rename open and the line exact with the cursor at its end.
-    pub(super) fn ghost(&self) -> Option<&str> {
+    pub(super) fn ghost(&self) -> Option<String> {
         let pane = self.focused_pane()?;
         if pane.view_offset != 0
             || !matches!(self.view, View::Terminal)
@@ -138,8 +138,16 @@ impl App {
         if !pane.input.is_ready() || !self.at_prompt() {
             return None;
         }
-        // Borrowed: the ghost is computed on every frame, and a clone per frame would allocate for nothing.
-        self.history.suggest(pane.input.as_str())
+        // The cache answers a typed continuation of the shown suffix without recomputing; a full recompute only
+        // runs when the input diverges or a new word starts.
+        let mut completion = self.completion.borrow_mut();
+        let suffix = completion.suffix(
+            pane.session.id,
+            pane.input.as_str(),
+            || pane.session.working_directory(),
+            &self.history,
+        );
+        (!suffix.is_empty()).then(|| suffix.to_owned())
     }
 
     /// Draws the suggestion after the cursor cell of the focused pane, 40% of the way from the foreground colour to
