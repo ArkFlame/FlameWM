@@ -382,6 +382,43 @@ impl ShellLoop {
                 let flyout_inside = runtime
                     .surface_device_rect(self.surfaces.start_flyout)
                     .is_ok_and(|r| inside(r.x, r.y, r.width, r.height));
+                // The rail owns the pointer grab. A release over the separate
+                // Power flyout can therefore arrive as an outside release on
+                // the rail. Resolve the actual row before consuming it.
+                if flyout_inside
+                    && event.action.button == 1
+                    && self.start_category == flamewm_shell::start::StartCategory::Power
+                    && self.start_query.trim().is_empty()
+                    && self.start_model.view
+                        != flamewm_shell_core::start_menu::StartView::AllPrograms
+                {
+                    let flyout = runtime.surface_device_rect(self.surfaces.start_flyout)?;
+                    let scale = runtime
+                        .surface_ui_scale(self.surfaces.start_flyout)?
+                        .max(0.01);
+                    let viewport = (flyout.width / scale, flyout.height / scale);
+                    let point = ((x - flyout.x) / scale, (y - flyout.y) / scale);
+                    let capabilities = self.shell.snapshot().session;
+                    let row = runtime.with_document(self.surfaces.start_flyout, |document| {
+                        Ok(crate::entry::app::SessionRow::ALL.into_iter().find(|row| {
+                            row.available(capabilities)
+                                && document.layout_box(row.node_id(), viewport).is_some_and(
+                                    |(x, y, w, h)| {
+                                        point.0 >= x
+                                            && point.0 < x + w
+                                            && point.1 >= y
+                                            && point.1 < y + h
+                                    },
+                                )
+                        }))
+                    })?;
+                    if let Some(row) = row {
+                        self.shell
+                            .dispatch_with_context(row.action_id(), interaction.clone());
+                        self.apply_controls(runtime)?;
+                    }
+                    return Ok(());
+                }
                 if start_inside || flyout_inside {
                     return Ok(());
                 }
