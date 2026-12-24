@@ -934,7 +934,7 @@ mod tests {
         }
         let modes = line_modes_after(
             "/bin/bash",
-            "set -m; echo ready; stty -icanon -echo; sleep 30",
+            "set -m; echo ready; stty -icanon -echo; sleep 30; true",
             |modes| !modes.echo && !modes.canonical && !modes.shell_foreground,
         );
         assert!(!modes.echo && !modes.canonical, "raw child read: {modes:?}");

@@ -104,7 +104,7 @@ run_check_in_container() {
     fi
 
     step "$ENGINE" run --rm -u "$(id -u):$(id -g)" \
-        -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+        -e FLAMEWM_LAYOUT_UPDATE -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
         -e "PATH=/rustup/toolchains/$nightly/bin:/usr/local/bin:/usr/bin:/bin" \
         "${mounts[@]}" -w "$ROOT" "$IMAGE" ./scripts/ci-local --job check --steps-inside
 }
