@@ -58,10 +58,7 @@ fn flush_does_not_wait_on_a_silent_writer() {
 fn a_discrete_write_waits_behind_a_silent_drag_write() {
     let (mut application, requests, _keep) = session_with_silent_writer();
     application
-        .submit_job(
-            set_setting("x", SettingValue::Integer(1)),
-            JobFollow::None,
-        )
+        .submit_job(set_setting("x", SettingValue::Integer(1)), JobFollow::None)
         .expect("submit");
     assert_eq!(application.deferred_writes.len(), 1, "deferred, not sent");
     assert!(
@@ -74,10 +71,7 @@ fn a_discrete_write_waits_behind_a_silent_drag_write() {
 fn a_silent_writer_is_dropped_and_writes_land_in_order() {
     let (mut application, requests, _keep) = session_with_silent_writer();
     application
-        .submit_job(
-            set_setting("x", SettingValue::Integer(1)),
-            JobFollow::None,
-        )
+        .submit_job(set_setting("x", SettingValue::Integer(1)), JobFollow::None)
         .expect("submit");
     // Age the flush window past its deadline, as a quiet writer would after the timeout.
     application.drag_flush_started = Some(
@@ -100,14 +94,14 @@ fn a_silent_writer_is_dropped_and_writes_land_in_order() {
 fn a_writer_inside_its_window_keeps_the_discrete_write_deferred() {
     let (mut application, requests, _keep) = session_with_silent_writer();
     application
-        .submit_job(
-            set_setting("x", SettingValue::Integer(1)),
-            JobFollow::None,
-        )
+        .submit_job(set_setting("x", SettingValue::Integer(1)), JobFollow::None)
         .expect("submit");
     let (_, errors) = application.poll_drag_writes();
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(application.drag_writer.is_some(), "not yet silent long enough");
+    assert!(
+        application.drag_writer.is_some(),
+        "not yet silent long enough"
+    );
     assert_eq!(application.deferred_writes.len(), 1);
     assert!(applied_writes(&requests).is_empty());
 }

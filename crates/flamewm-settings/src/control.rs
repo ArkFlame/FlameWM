@@ -163,8 +163,11 @@ impl DragWriter {
 impl DragWriter {
     /// A writer whose thread never replies. The channel ends are returned so the test keeps them
     /// alive: a dropped reply sender would read as a writer that exited, not one that is silent.
-    pub(crate) fn silent_for_test() -> (Self, Sender<DragWriteReply>, Receiver<(String, SettingValue)>)
-    {
+    pub(crate) fn silent_for_test() -> (
+        Self,
+        Sender<DragWriteReply>,
+        Receiver<(String, SettingValue)>,
+    ) {
         let (commands, command_rx) = mpsc::channel();
         let (reply_tx, replies) = mpsc::channel();
         (Self { commands, replies }, reply_tx, command_rx)

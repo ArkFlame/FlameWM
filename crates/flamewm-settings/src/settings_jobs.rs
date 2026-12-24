@@ -117,7 +117,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Queues one job now, without the drag-write ordering check. `show_planned` ran when the job was
     /// first submitted, so it is not repeated here.
-    pub(crate) fn submit_job_now(&mut self, job: SettingsJob, follow: JobFollow) -> Result<(), String> {
+    pub(crate) fn submit_job_now(
+        &mut self,
+        job: SettingsJob,
+        follow: JobFollow,
+    ) -> Result<(), String> {
         if self.settings_worker.is_none() && self.settings_worker_enabled {
             self.settings_worker = SettingsWorker::start().ok();
         }

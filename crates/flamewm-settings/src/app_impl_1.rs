@@ -585,9 +585,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // A discrete write still queued on the control worker lands first: this sample follows it on
         // the worker's queue instead of racing it on the writer's own connection.
         // A deferred discrete write also goes first: this sample queues behind it, never ahead.
-        let writer = self.drag_writer.as_ref().filter(|_| {
-            self.queued_settings.is_empty() && self.deferred_writes.is_empty()
-        });
+        let writer = self
+            .drag_writer
+            .as_ref()
+            .filter(|_| self.queued_settings.is_empty() && self.deferred_writes.is_empty());
         let Some(writer) = writer else {
             self.submit_job(
                 SettingsJob::SetSetting {
@@ -652,9 +653,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         // A writer that stays silent past the flush window is dropped, so the writes waiting on it
         // are not held forever. Checked here, on each poll: the UI thread never blocks on it.
-        let silent = self.drag_flush_started.is_some_and(|since| {
-            since.elapsed() >= crate::control::DRAG_FLUSH_TIMEOUT
-        });
+        let silent = self
+            .drag_flush_started
+            .is_some_and(|since| since.elapsed() >= crate::control::DRAG_FLUSH_TIMEOUT);
         if silent && self.drag_writer.is_some() && !self.drag_pending.is_empty() {
             changed = true;
             if let Err(error) = self.fall_back_to_sync_drag_writes() {
