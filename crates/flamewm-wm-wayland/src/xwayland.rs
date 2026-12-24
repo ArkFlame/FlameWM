@@ -2022,6 +2022,34 @@ impl State {
         self.request_redraw();
     }
 
+    /// Publishes the minimized state of managed X11 windows: EWMH `_NET_WM_STATE_HIDDEN` and ICCCM
+    /// `WM_STATE`. Every minimize path (titlebar, taskbar, show desktop, shortcut, client request) ends
+    /// in the model, so one pass keyed on the model revision covers them all. A minimized window stays
+    /// mapped under XWayland (the scene skips it), so this never unmaps: an unmap would reach smithay's
+    /// `unmapped_window`, which unmanages the window.
+    pub(crate) fn sync_x11_minimized(&mut self) {
+        let revision = self.model.revision();
+        if revision == self.x11_minimized_revision {
+            return;
+        }
+        let mut synced = true;
+        for (id, window) in &self.x11 {
+            let minimized = self.model.get(*id).is_some_and(|managed| managed.minimized);
+            if window.is_minimized() == minimized {
+                continue;
+            }
+            // WM_STATE first. On failure the revision stays stale, so the next turn retries.
+            if window.set_iconic(minimized).is_ok() {
+                let _ = window.set_suspended(minimized);
+            } else {
+                synced = false;
+            }
+        }
+        if synced {
+            self.x11_minimized_revision = revision;
+        }
+    }
+
     /// Refresh current Dock reservations at a layout boundary, then reflow every placed window.
     /// The cached value stays untouched during pointer motion, so property reads are never on the
     /// drag hot path.
@@ -2722,6 +2750,23 @@ impl XwmHandler for State {
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         self.x11_fullscreen_or_state(&window, false);
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        // ICCCM `WM_CHANGE_STATE(IconicState)` (XIconifyWindow): the same entry point as the xdg
+        // request. The EWMH/ICCCM publication follows the model in `sync_x11_minimized`.
+        if let Some(id) = self.x11_id(&window) {
+            self.minimize_window(id);
+        }
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        // ICCCM `WM_CHANGE_STATE(NormalState)`: deiconify in place. Focus and desktop stay as they
+        // are, as in the native X11 WM's `restore_minimized_in_place`.
+        if let Some(id) = self.x11_id(&window) {
+            self.model.restore(id);
+            self.request_redraw();
+        }
     }
 
     fn send_selection(

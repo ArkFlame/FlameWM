@@ -877,6 +877,8 @@ pub struct State {
     pub retired_xwm: Option<X11Wm>,
     /// Managed X11 windows, keyed by the model identifier.
     pub x11: Vec<(WindowId, X11Surface)>,
+    /// Model revision at the last `sync_x11_minimized` pass; a pass runs only when it moved.
+    pub x11_minimized_revision: u64,
     /// Titles cached on map; never roundtrip to `XWayland` in the renderer hot path.
     pub titles: HashMap<WindowId, String>,
     /// Override-redirect windows, docks and the desktop; the last entry is the topmost.
@@ -1120,6 +1122,7 @@ impl State {
             xwm: None,
             retired_xwm: None,
             x11: Vec::new(),
+            x11_minimized_revision: 0,
             titles: HashMap::new(),
             unmanaged: Vec::new(),
             cover_owners: RefCell::new(Vec::new()),

@@ -96,6 +96,8 @@ wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client", "unstable", "staging"] }
 # wlr-layer-shell client bindings for examples/layer_client.rs (same crate as the server side above).
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
+# Real X client for tests/xwayland_minimize.rs (sends ICCCM WM_CHANGE_STATE like XIconifyWindow).
+x11rb = { workspace = true }
 
 # The workspace forbids unsafe code; this crate denies it so the drm module (feature `drm`) can allow it
 # for smithay's EGL initialisation. A module-level allow cannot override `forbid`.
