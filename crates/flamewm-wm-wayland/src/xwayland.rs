@@ -1221,6 +1221,8 @@ struct FitKey {
     drawn: Option<(i32, i32)>,
     rect: (i32, i32, i32, i32),
     scaling: flamewm_api::settings::FullscreenScaling,
+    /// The scale of the window's output: the integer policy is taken in its physical pixels.
+    output_scale: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -1283,6 +1285,19 @@ impl State {
         self.window_fit(id).map(|fit| fit.stretch)
     }
 
+    /// Scale of the output a managed window sits on. The primary's scale when the window has no
+    /// surface or its output has no recorded scale.
+    fn window_output_scale(&self, id: WindowId) -> f64 {
+        let name = self
+            .window_wl_surface(id)
+            .map(|surface| self.output_name_of(&surface));
+        crate::output_layout::scale_for_output(
+            &self.output_scales,
+            name.as_deref(),
+            self.output_scale(),
+        )
+    }
+
     /// The fullscreen fit of a managed window under the `fullscreenScaling` setting (`None` for every
     /// window that keeps the 1:1 path). Render, pointer, scene and capture all read this one value.
     pub fn window_fit(&self, id: WindowId) -> Option<crate::presentation::FullscreenFit> {
@@ -1294,6 +1309,7 @@ impl State {
             drawn,
             rect: (r.x, r.y, r.w, r.h),
             scaling: self.fullscreen_scaling,
+            output_scale: self.window_output_scale(id),
         };
         let hit = FIT_MEMO.with(|memo| {
             memo.borrow()
@@ -1304,7 +1320,7 @@ impl State {
         if let Some(fit) = hit {
             return fit;
         }
-        let fit = crate::fullscreen_stretch::fullscreen_fit_for(
+        let fit = crate::fullscreen_stretch::fullscreen_fit_scaled(
             key.fullscreen,
             drawn,
             (
@@ -1314,6 +1330,7 @@ impl State {
                 f64::from(r.h),
             ),
             crate::fullscreen_stretch::aspect_policy(key.scaling),
+            key.output_scale,
         );
         FIT_MEMO.with(|memo| {
             let mut memo = memo.borrow_mut();

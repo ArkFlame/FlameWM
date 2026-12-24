@@ -659,6 +659,31 @@ fn fit_uniform(client: Size<ClientUnits>, target: Rect<GlobalLogical>, k: f64) -
     }
 }
 
+/// `AspectPolicy::Integer` on an output with a fractional scale. The whole-number factor is taken in
+/// physical pixels: a client that fits at `k` physical pixels per client pixel is drawn at exactly
+/// `k`. A factor taken from logical units (the target is logical) lands between physical pixels
+/// at 125% (1280x720 on 1536x864 logical would draw at 1.25x physical), which is blurred. Falls
+/// back to the `Fit` factor when the client does not fit at 1x.
+pub fn fit_integer_physical(
+    client: Size<ClientUnits>,
+    target: Rect<GlobalLogical>,
+    output_scale: f64,
+) -> Result<FullscreenFit, &'static str> {
+    // Validates the client and target sizes and origin, the same checks every policy makes.
+    fit(client, target, AspectPolicy::Fit)?;
+    if !(output_scale.is_finite() && output_scale > 0.0) {
+        return Err("output scale must be positive");
+    }
+    let physical_min =
+        (target.size.w * output_scale / client.w).min(target.size.h * output_scale / client.h);
+    let physical_factor = if physical_min >= 1.0 {
+        physical_min.floor()
+    } else {
+        physical_min
+    };
+    Ok(fit_uniform(client, target, physical_factor / output_scale))
+}
+
 /// The placement a fullscreen fit produces: client (0,0) at the fit rect, bounded to the client.
 pub fn fullscreen_placement(
     fitted: &FullscreenFit,
