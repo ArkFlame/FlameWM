@@ -231,7 +231,7 @@ mod tests {
                 };
                 let damage = current.damage.len();
                 current.damage.clear();
-                let callbacks: Vec<_> = current.frame_callbacks.drain(..).collect();
+                let callbacks = std::mem::take(&mut current.frame_callbacks);
                 let count = callbacks.len();
                 for callback in callbacks {
                     callback.done(0);
@@ -282,7 +282,7 @@ mod tests {
             state: &mut Self,
             _: &wl_registry::WlRegistry,
             event: wl_registry::Event,
-            _: &(),
+            &(): &(),
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {

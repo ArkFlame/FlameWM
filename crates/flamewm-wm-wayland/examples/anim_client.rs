@@ -42,7 +42,7 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
         s: &mut Self,
         _: &wl_output::WlOutput,
         e: wl_output::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -57,7 +57,7 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
         s: &mut Self,
         _: &wp_fractional_scale_v1::WpFractionalScaleV1,
         e: wp_fractional_scale_v1::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -70,7 +70,7 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
 macro_rules! ignore_proto {
     ($($t:ty),*) => {$(
         impl Dispatch<$t, ()> for App {
-            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, &(): &(), _: &Connection, _: &QueueHandle<Self>) {}
         }
     )*};
 }
@@ -81,7 +81,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         s: &mut Self,
         r: &wl_registry::WlRegistry,
         e: wl_registry::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         q: &QueueHandle<Self>,
     ) {
@@ -110,7 +110,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
         _: &mut Self,
         p: &xdg_wm_base::XdgWmBase,
         e: xdg_wm_base::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -125,7 +125,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
         s: &mut Self,
         p: &xdg_surface::XdgSurface,
         e: xdg_surface::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -141,7 +141,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
         s: &mut Self,
         _: &xdg_toplevel::XdgToplevel,
         e: xdg_toplevel::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -156,7 +156,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for App {
         s: &mut Self,
         _: &wl_callback::WlCallback,
         e: wl_callback::Event,
-        _: &(),
+        &(): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -169,7 +169,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for App {
 macro_rules! ignore {
     ($($t:ty),*) => {$(
         impl Dispatch<$t, ()> for App {
-            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, &(): &(), _: &Connection, _: &QueueHandle<Self>) {}
         }
     )*};
 }
@@ -187,7 +187,7 @@ fn draw(pixels: &mut [u8], w: usize, h: usize, n: u64) {
     let bar = ((n * 9) as usize) % (w + 96);
     for (y, row) in pixels.chunks_exact_mut(w * 4).enumerate() {
         let g = (y * 255 / h) as u8;
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (r, gg, b) = if x >= bar && x < bar + 96 {
                 (255, 200, 40)
             } else {

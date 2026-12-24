@@ -39,7 +39,7 @@ impl Writer {
         self.u8(value.to_wire());
     }
     pub(super) fn opt_style(&mut self, style: Option<&Style>, version: u16) {
-        self.u8(style.is_some() as u8);
+        self.u8(u8::from(style.is_some()));
         if let Some(style) = style {
             self.style(style, version);
         }

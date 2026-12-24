@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Local run of .github/workflows/ci.yml: the same commands, in the same order, as its jobs.
+# This script is the single copy of those commands; keep it in step with ci.yml.
+#
+#   check  Architecture guard, fmt, check, clippy (-D warnings), headless PulseAudio, tests with
+#          all features. Runs in the pinned Debian baseline container (CI_LOCAL_IMAGE, default
+#          flamewm-ci-local:jammy = baseline + PulseAudio, built from packaging/ci-local on first
+#          use). The container needs the host's rustup home for the nightly toolchain.
+#   cpak   scripts/build-cpak --engine docker --image flamewm-terminal (needs docker on the host).
+#
+# Usage: nice -n 19 scripts/ci-local [--job check|cpak|all] [--host] [--engine docker|podman]
+#   --host   run the check job on this machine instead of the container. It needs the native build
+#            dependencies from scripts/install-deps-ubuntu.sh, a nightly rustup toolchain and
+#            pulseaudio/pactl on PATH. CI's `apt-get install` lines are not repeated here.
+# Env:     CARGO_TARGET_DIR (default $ROOT/.target), RUSTUP_HOME (default $HOME/.rustup),
+#          CARGO_HOME (default $HOME/.cargo), CI_LOCAL_IMAGE, CI_LOCAL_ENGINE.
+# Exit:    non-zero at the first failing command, as in CI.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+cd "$ROOT"
+
+fail() { printf 'ci-local: %s\n' "$*" >&2; exit 1; }
+
+JOB=all
+HOST=0
+INSIDE=0
+ENGINE="${CI_LOCAL_ENGINE:-}"
+IMAGE="${CI_LOCAL_IMAGE:-flamewm-ci-local:jammy}"
+BASE_IMAGE="${CI_LOCAL_BASE_IMAGE:-flamewm-deb-baseline:jammy}"
+
+while (($#)); do
+    case "$1" in
+        --job) JOB="${2:?--job needs check, cpak or all}"; shift 2 ;;
+        --host) HOST=1; shift ;;
+        --engine) ENGINE="${2:?--engine needs docker or podman}"; shift 2 ;;
+        --steps-inside) INSIDE=1; shift ;;
+        -h | --help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) fail "unknown argument: $1" ;;
+    esac
+done
+case "$JOB" in check | cpak | all) ;; *) fail "unknown job: $JOB" ;; esac
+
+step() {
+    printf '\n== ci-local: %s\n' "$*"
+    "$@"
+}
+
+# --- check job: the steps of ci.yml, in order -------------------------------------------------
+
+start_pulse() {
+    mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+    pulseaudio --daemonize=yes --exit-idle-time=-1 --fail=true -n \
+        -L "module-native-protocol-unix" \
+        -L "module-null-sink sink_name=ci_null sink_properties=device.description=CI_Null"
+    pactl set-default-sink ci_null
+    test "$(pactl get-default-sink)" = ci_null
+    pactl info
+}
+
+check_steps() {
+    export CARGO_TERM_COLOR=always
+    export RUSTUP_TOOLCHAIN=nightly
+    step python3 -I tools/architecture_guard.py
+    step python3 -I -m unittest discover -s tools -p 'test_architecture_guard.py' -q
+    step cargo fmt --all -- --check
+    step cargo check --workspace --all-targets
+    step cargo clippy --workspace --all-targets --all-features -- -D warnings
+    export XDG_RUNTIME_DIR=/tmp/flamewm-xdg-runtime
+    step start_pulse
+    step cargo test --workspace --all-features --all-targets
+}
+
+# Builds the test image once, from packaging/ci-local, when it is missing.
+ensure_image() {
+    "$ENGINE" image inspect "$IMAGE" >/dev/null 2>&1 && return 0
+    "$ENGINE" image inspect "$BASE_IMAGE" >/dev/null 2>&1 \
+        || fail "base image $BASE_IMAGE is missing; build it with scripts/build-deb (see packaging/debian/builder.Dockerfile)"
+    step "$ENGINE" build --build-arg "BASE_IMAGE=$BASE_IMAGE" -t "$IMAGE" \
+        -f "$ROOT/packaging/ci-local/Dockerfile" "$ROOT/packaging/ci-local"
+}
+
+run_check_in_container() {
+    local rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+    local cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    local target="${CARGO_TARGET_DIR:-$ROOT/.target}"
+    local nightly git_common
+    local -a mounts
+
+    [[ -d "$rustup_home/toolchains" ]] || fail "no rustup toolchains in $rustup_home (set RUSTUP_HOME)"
+    nightly="$(cd "$rustup_home/toolchains" && ls -d nightly-* 2>/dev/null | head -n1 || true)"
+    [[ -n "$nightly" ]] || fail "no nightly toolchain in $rustup_home/toolchains (rustup toolchain install nightly)"
+    mkdir -p "$target" "$cargo_home/registry"
+    ensure_image
+
+    mounts=(-v "$ROOT:$ROOT" -v "$target:/target" -v "$rustup_home:/rustup:ro"
+        -v "$cargo_home/registry:/cargo/registry")
+    # A worktree's .git is a file that points into the common git dir: mount it at the same path.
+    git_common="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$git_common" && "$git_common" != "$ROOT/.git" ]]; then
+        mounts+=(-v "$git_common:$git_common")
+    fi
+
+    step "$ENGINE" run --rm -u "$(id -u):$(id -g)" \
+        -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+        -e "PATH=/rustup/toolchains/$nightly/bin:/usr/local/bin:/usr/bin:/bin" \
+        "${mounts[@]}" -w "$ROOT" "$IMAGE" ./scripts/ci-local --job check --steps-inside
+}
+
+# --- cpak job ---------------------------------------------------------------------------------
+
+cpak_job() {
+    step env FLAMEWM_CPAK_CARGO_JOBS=2 ./scripts/build-cpak --engine docker --image flamewm-terminal
+}
+
+# --- dispatch ----------------------------------------------------------------------------------
+
+if ((INSIDE)); then
+    check_steps
+    exit 0
+fi
+
+if [[ "$JOB" == check || "$JOB" == all ]]; then
+    if ((HOST)); then
+        check_steps
+    else
+        if [[ -z "$ENGINE" ]]; then
+            if command -v docker >/dev/null 2>&1; then ENGINE=docker
+            elif command -v podman >/dev/null 2>&1; then ENGINE=podman
+            else fail "no docker or podman; use --host to run the check job here"; fi
+        fi
+        run_check_in_container
+    fi
+fi
+if [[ "$JOB" == cpak || "$JOB" == all ]]; then
+    cpak_job
+fi
+echo "ci-local: $JOB passed"

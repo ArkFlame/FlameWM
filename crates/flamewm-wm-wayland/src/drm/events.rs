@@ -912,7 +912,7 @@ fn unmanaged_home<'a>(state: &'a State, entry: &crate::xwayland::Unmanaged) -> (
     (name, home)
 }
 
-/// Home of a managed XWayland toplevel: the output holding most of its frame, read from the geometry it is
+/// Home of a managed `XWayland` toplevel: the output holding most of its frame, read from the geometry it is
 /// drawn at. Its surface is never tagged in `surface_outputs`, so `home_rect` would name the primary output for
 /// a window on any other one (two outputs, or a secondary-output window at fractional scale). Falls back to
 /// `home_rect` when the window is not in the model.

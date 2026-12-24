@@ -149,7 +149,7 @@ pub struct Props {
     cm_selection: Atom,
     /// `_FLAMEWM_COMPOSITOR_BACKDROP`, interned with the other startup atoms.
     compositor_backdrop: Atom,
-    /// `_FLAMEWM_DEVICE_SCALE` on the root: the XWayland client scale in thousandths (issue #501).
+    /// `_FLAMEWM_DEVICE_SCALE` on the root: the `XWayland` client scale in thousandths (issue #501).
     device_scale: Atom,
     /// Last X11 target given keyboard focus. Re-issuing `SetInputFocus` for the same window only
     /// flushes the connection again, so identical focus requests are dropped.
@@ -614,9 +614,9 @@ impl Props {
         let _ = self.conn.flush();
     }
 
-    /// Publishes the XWayland client scale as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the root, so
-    /// FlameWM X11 clients lay out in logical units and rasterise at `ui * device` (issue #501).
-    /// Absent means 1.0. Fire and forget: a blocking `check()` could wait on XWayland.
+    /// Publishes the `XWayland` client scale as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the root, so
+    /// `FlameWM` X11 clients lay out in logical units and rasterise at `ui * device` (issue #501).
+    /// Absent means 1.0. Fire and forget: a blocking `check()` could wait on `XWayland`.
     fn publish_device_scale(&self, scale: f64) -> Result<(), Box<dyn Error>> {
         let root = self.conn.setup().roots[0].root;
         let thousandths = (scale * 1000.0).round() as u32;
@@ -1543,8 +1543,8 @@ impl State {
         }
     }
 
-    /// Applies the XWayland client scale (issue #501). When it changes, the client scale is set and
-    /// the output is re-sent so XWayland sizes its root in device pixels. Unchanged calls do nothing.
+    /// Applies the `XWayland` client scale (issue #501). When it changes, the client scale is set and
+    /// the output is re-sent so `XWayland` sizes its root in device pixels. Unchanged calls do nothing.
     /// Also refreshes `_FLAMEWM_DEVICE_SCALE` on the root once the properties connection exists.
     pub fn sync_xwayland_client_scale(&mut self) {
         let scale = self.xwayland_client_scale();
@@ -1555,10 +1555,10 @@ impl State {
                 self.output.change_current_state(None, None, None, None);
             }
         }
-        if let Some(props) = self.props.as_ref() {
-            if let Err(error) = props.publish_device_scale(scale) {
-                eprintln!("flamewm-wayland: cannot publish device scale: {error}");
-            }
+        if let Some(props) = self.props.as_ref()
+            && let Err(error) = props.publish_device_scale(scale)
+        {
+            eprintln!("flamewm-wayland: cannot publish device scale: {error}");
         }
     }
 

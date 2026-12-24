@@ -385,7 +385,7 @@ impl State {
     }
 
     /// Applies an output scale in percent and re-sends the output. Shared by the settings poll and
-    /// the XWayland startup path (issue #501), which must apply the saved scale before any client
+    /// the `XWayland` startup path (issue #501), which must apply the saved scale before any client
     /// spawns. Returns false, changing nothing, while the output has no mode yet.
     pub fn apply_output_percent(&mut self, percent: u16) -> bool {
         let Some(mode) = self.output.current_mode() else {
@@ -409,9 +409,9 @@ impl State {
         true
     }
 
-    /// Scale the XWayland clients render at (issue #501). Sharp mode runs XWayland at the output
+    /// Scale the `XWayland` clients render at (issue #501). Sharp mode runs `XWayland` at the output
     /// scale, so each X pixel is a device pixel and X geometry is `logical * scale`; otherwise
-    /// XWayland stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses this.
+    /// `XWayland` stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses this.
     pub fn xwayland_client_scale(&self) -> f64 {
         if xwayland_sharp_enabled() {
             self.output_scale()
@@ -429,7 +429,7 @@ impl State {
     }
 }
 
-/// XWayland runs at the output scale (issue #501), so X clients are sharp by default. The escape
+/// `XWayland` runs at the output scale (issue #501), so X clients are sharp by default. The escape
 /// hatch `FLAMEWM_XWAYLAND_SHARP=0` restores the old upscaled 1.0 buffers. Read once.
 pub fn xwayland_sharp_enabled() -> bool {
     static SHARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

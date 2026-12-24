@@ -999,7 +999,7 @@ fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(
             *slot = Some(DockPending {
                 capture,
                 stage: DockStage::Blur(result),
-            })
+            });
         }),
     }
     Ok(())
@@ -1397,7 +1397,7 @@ pub(crate) fn refresh_dock_backdrops(
                 *slot = Some(DockPending {
                     capture,
                     stage: DockStage::Readback(readback),
-                })
+                });
             });
             schedule_fence_poll(state);
         } else {

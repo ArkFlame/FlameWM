@@ -465,7 +465,11 @@ mod tests {
         l.cur.outputs = 0b11;
         l.cur.render = Duration::from_millis(9);
         l.cur.fence = Duration::from_millis(2);
-        l.input_since = Some(start - Duration::from_millis(3));
+        l.input_since = Some(
+            start
+                .checked_sub(Duration::from_millis(3))
+                .expect("test clock is more than 3 ms past its origin"),
+        );
         let mut before = PresentationStats::default();
         before.rejections[0] = ("not_fullscreen", 0);
         let mut after = before;
@@ -504,7 +508,7 @@ mod tests {
             &before,
             &after,
         );
-        assert!(l.window.refusals.is_empty());
+        assert_eq!(l.window.refusals.len(), 0);
     }
 
     #[test]
@@ -513,7 +517,12 @@ mod tests {
         let start = l.pass_started;
         l.window.slow_frames = 3;
         l.window.start(start);
-        window_end(&mut l, start + WINDOW - Duration::from_millis(1));
+        window_end(
+            &mut l,
+            (start + WINDOW)
+                .checked_sub(Duration::from_millis(1))
+                .expect("window end is more than 1 ms past its origin"),
+        );
         assert_eq!(
             l.window.slow_frames, 3,
             "window must stay open inside its length"
