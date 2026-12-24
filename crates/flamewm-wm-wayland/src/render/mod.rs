@@ -291,8 +291,8 @@ fn lock_cover_placeholder(state: &State, output: &smithay::output::Output) -> El
 }
 
 // Shared Xephyr skin metrics and palette, never per-backend coloured-square placeholders.
-/// Titlebar fill from `surface::titlebar_fill`, packed as `alpha << 24 | rgb`. The default is the
-/// flat opaque solid (`reduceTransparency` defaults on), so nothing paints translucent before settings arrive.
+/// Titlebar fill from `surface::titlebar_fill`, packed as `alpha << 24 | rgb`. Opaque until the committed
+/// settings arrive, so nothing paints translucent first; then `reduceTransparency` (default off) decides.
 static TITLEBAR_FILL: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0xff00_0000 | flamewm_ui_core::glass::STANDARD_RGB);
 /// Desktop blur percent from `surface::surface_blur_percent`; 0 when flat.
