@@ -1,13 +1,14 @@
-//! Hardware gamma LUT for the blue-light veil (V16-121 stages 2 and 3).
+//! Hardware gamma LUT for the blue-light filter (V16-121 stages 2 and 3).
 //!
-//! Opt-in only: the whole path stays off unless `FLAMEWM_GAMMA_LUT=1` is set, and then an output
-//! takes it only when its CRTC has `GAMMA_LUT`. The kernel reads the table as an array of
+//! On by default, as KWin's night light is: an output takes the path when its CRTC has
+//! `GAMMA_LUT`, and any failed commit drops that output back to the software veil. Set
+//! `FLAMEWM_GAMMA_LUT=0` to keep the veil everywhere. The kernel reads the table as an array of
 //! `struct drm_color_lut { __u16 red, green, blue, reserved; }`, eight bytes per entry, one
 //! entry per `GAMMA_LUT_SIZE`. The commit side lives in `outputs.rs` next to the power writes.
 
 #![allow(dead_code)] // some helpers are only reached from tests on non-DRM builds
 
-/// Environment switch for the hardware `GAMMA_LUT` path. Unset or any value but `1` means off.
+/// Environment switch for the hardware `GAMMA_LUT` path. Only the exact value `0` turns it off.
 pub(super) const GAMMA_LUT_ENV: &str = "FLAMEWM_GAMMA_LUT";
 
 /// Bytes per `drm_color_lut` entry.
@@ -17,12 +18,12 @@ const _: () = assert!(std::mem::size_of::<ColorLut>() == LUT_ENTRY_BYTES);
 // The blob is built from the in-memory struct, so the byte order must be little-endian.
 const _: () = assert!(cfg!(target_endian = "little"));
 
-/// Pure form of the opt-in check: only the exact value `1` enables the path.
+/// Pure form of the switch: the path is on unless the value is exactly `0`.
 pub(super) fn gamma_lut_enabled_from(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
-/// Whether the hardware gamma path may be used at all. Off unless `FLAMEWM_GAMMA_LUT=1`. The
+/// Whether the hardware gamma path may be used at all. On unless `FLAMEWM_GAMMA_LUT=0`. The
 /// environment is read once per process, so the answer cannot change between paints.
 pub(super) fn gamma_lut_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -50,14 +51,14 @@ pub(super) enum BlueLightPath {
     Lut,
 }
 
-/// Pure path choice. `Lut` needs the opt-in, a usable CRTC table, and no commit failure remembered
+/// Pure path choice. `Lut` needs the switch on, a usable CRTC table, and no commit failure remembered
 /// for this output. Every other combination keeps the software veil.
 pub(super) const fn decide_blue_light_path(
-    opt_in: bool,
+    enabled: bool,
     has_props: bool,
     last_commit_failed: bool,
 ) -> BlueLightPath {
-    if opt_in && has_props && !last_commit_failed {
+    if enabled && has_props && !last_commit_failed {
         BlueLightPath::Lut
     } else {
         BlueLightPath::Veil
@@ -186,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_off_always_keeps_the_veil() {
+    fn switch_off_always_keeps_the_veil() {
         for has in [false, true] {
             for failed in [false, true] {
                 assert_eq!(
@@ -206,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_with_table_takes_the_lut() {
+    fn enabled_with_table_takes_the_lut() {
         assert_eq!(
             decide_blue_light_path(true, true, false),
             BlueLightPath::Lut
@@ -274,10 +275,10 @@ mod tests {
     }
 
     #[test]
-    fn gamma_lut_env_value_parses_only_one() {
+    fn gamma_lut_is_on_unless_switched_off() {
+        assert!(gamma_lut_enabled_from(None), "the hardware path is the default");
         assert!(gamma_lut_enabled_from(Some("1")));
         assert!(!gamma_lut_enabled_from(Some("0")));
-        assert!(!gamma_lut_enabled_from(Some("true")));
-        assert!(!gamma_lut_enabled_from(None));
+        assert!(gamma_lut_enabled_from(Some("true")), "only the exact 0 switches it off");
     }
 }

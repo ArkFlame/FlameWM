@@ -8,7 +8,7 @@ use super::gamma::{
     BlueLightLut, BlueLightPath, ColorLut, decide_blue_light_path, gamma_lut_enabled,
     lut_write_due, pack_lut,
 };
-use flamewm_api::blue_light::gamma_lut;
+use flamewm_api::blue_light::gamma_ramp;
 
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
 /// preferred: it blanks the panel without touching the CRTC. `ACTIVE` on the CRTC is the fallback.
@@ -62,7 +62,7 @@ pub(super) fn scan_power_props(
 }
 
 /// CRTC `GAMMA_LUT` handle and `GAMMA_LUT_SIZE` value, looked up once per scan (V16-121 stage 2).
-/// Empty when the path is off (`FLAMEWM_GAMMA_LUT` unset) or the CRTC lacks either property, so
+/// Empty when the path is off (`FLAMEWM_GAMMA_LUT=0`) or the CRTC lacks either property, so
 /// no output can reach the hardware table by accident.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct GammaProps {
@@ -260,8 +260,10 @@ pub(super) fn gamma_commit(
 }
 
 /// Settles one output's blue-light path for this paint (V16-121 stage 3). The table is written only
-/// when the intensity changes, and a failed write is remembered: the output then takes the veil and
-/// the table is cleared back to identity, best effort, so a stale tint is never left behind.
+/// when the intensity changes. The curve is the X11 one (`gamma_ramp`), so both sessions warm the
+/// same way and black stays black. A failed write is logged with its step and remembered: the
+/// output then takes the veil and the table is cleared back to identity, best effort, so a stale
+/// tint is never left behind.
 pub(super) fn sync_blue_light(
     device: &DrmDevice,
     crtc: crtc::Handle,
@@ -273,13 +275,22 @@ pub(super) fn sync_blue_light(
     if decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed) == BlueLightPath::Lut
         && lut_write_due(*lut, intensity)
     {
-        let curves = (intensity > 0).then(|| gamma_lut(intensity, gamma.size as usize));
-        if gamma_commit(device, crtc, gamma, curves.as_ref()).is_ok() {
-            lut.applied = Some(intensity);
-        } else {
-            lut.failed = true;
-            lut.applied = None;
-            let _ = gamma_commit(device, crtc, gamma, None);
+        let curves = (intensity > 0).then(|| {
+            let (red, green, blue) = gamma_ramp(gamma.size as usize, intensity, false);
+            [red, green, blue]
+        });
+        match gamma_commit(device, crtc, gamma, curves.as_ref()) {
+            Ok(()) => lut.applied = Some(intensity),
+            Err(step) => {
+                eprintln!(
+                    "flamewm-wayland: blue light LUT not applied to crtc {:?} (step {step}); \
+                     using the veil on this output",
+                    crtc
+                );
+                lut.failed = true;
+                lut.applied = None;
+                let _ = gamma_commit(device, crtc, gamma, None);
+            }
         }
     }
     decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed)

@@ -1573,7 +1573,7 @@ struct OutputSurface {
     vrr_retry: VrrRetry,
     /// Power property handles looked up once at scan time (V16-063 item 9); empty falls back to a scan.
     power_props: outputs::PowerProps,
-    /// CRTC gamma table handles (V16-121 stage 2); empty unless `FLAMEWM_GAMMA_LUT=1`.
+    /// CRTC gamma table handles (V16-121 stage 2); empty with `FLAMEWM_GAMMA_LUT=0` or no `GAMMA_LUT`.
     gamma: outputs::GammaProps,
     /// Blue-light table state: the intensity in the table and any remembered commit failure.
     blue_light: gamma::BlueLightLut,

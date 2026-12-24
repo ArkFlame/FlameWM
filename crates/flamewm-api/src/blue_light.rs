@@ -354,7 +354,7 @@ pub fn gamma_ramp(size: usize, intensity: u8, invert: bool) -> (Vec<u16>, Vec<u1
 ///
 /// `0` intensity returns `[0.0, 0.0, 0.0, 0.0]`, so an off filter never tints the output.
 /// Amber tint of the veil as `[R, G, B]`: full red, a little green, no blue, which is what a
-/// 3400K-ish look reads as. Shared by [`overlay_rgba`] and [`gamma_lut`].
+/// 3400K-ish look reads as. Used by [`overlay_rgba`].
 pub const VEIL_TINT: [f32; 3] = [1.0, 0.62, 0.18];
 
 /// Veil opacity added per intensity step, so intensity 100 is alpha 0.25.
@@ -385,34 +385,6 @@ pub fn overlay_rgba(intensity: u8) -> [f32; 4] {
         VEIL_TINT[2],
         veil_alpha(intensity),
     ]
-}
-
-/// Per-channel hardware ramps (R, G, B) of `size` entries that reproduce the veil exactly.
-///
-/// Entry `i` of channel `c` is `round(65535 * ((1 - a) * i / (size - 1) + a * T_c))`, where `a` is
-/// [`veil_alpha`] and `T_c` is [`VEIL_TINT`]. That is the veil's per-channel affine, which a
-/// per-channel LUT can express and a 3x3 matrix cannot (it has no offset term). Intensity `0` gives
-/// the identity ramp. Values are monotonic and clamped to `0..=65535`. Returns three empty vectors
-/// when `size < 2`.
-#[must_use]
-pub fn gamma_lut(intensity: u8, size: usize) -> [Vec<u16>; 3] {
-    if size < 2 {
-        return [Vec::new(), Vec::new(), Vec::new()];
-    }
-    let alpha = veil_alpha_exact(intensity);
-    let last = (size - 1) as f64;
-    let full = f64::from(u16::MAX);
-    let ramp = |tint: f32| -> Vec<u16> {
-        let tint = f64::from(tint);
-        (0..size)
-            .map(|index| {
-                let level = (1.0 - alpha) * index as f64 / last + alpha * tint;
-                let scaled = (level * full).round().clamp(0.0, full);
-                scaled as u16
-            })
-            .collect()
-    };
-    [ramp(VEIL_TINT[0]), ramp(VEIL_TINT[1]), ramp(VEIL_TINT[2])]
 }
 
 #[cfg(test)]
@@ -782,48 +754,16 @@ mod tests {
     }
 
     #[test]
-    fn gamma_lut_is_identity_at_zero_intensity() {
-        let [red, green, blue] = gamma_lut(0, 256);
-        // 65535 / 255 == 257 exactly, so the identity ramp is 257 * index.
-        for index in 0..256_u16 {
-            let expected = 257 * index;
-            assert_eq!(red[usize::from(index)], expected);
-            assert_eq!(green[usize::from(index)], expected);
-            assert_eq!(blue[usize::from(index)], expected);
-        }
-    }
-
-    #[test]
-    fn gamma_lut_endpoints_match_the_veil_at_forty() {
-        // Intensity 40 gives a = 0.1. Start is 65535 * a * T_c; end is 65535 * (1 - a + a * T_c).
-        let [red, green, blue] = gamma_lut(40, 256);
-        assert_eq!(red[0], 6554);
-        assert_eq!(red[255], 65535);
-        assert_eq!(green[0], 4063);
-        assert_eq!(green[255], 63045);
-        assert_eq!(blue[0], 1180);
-        assert_eq!(blue[255], 60161);
-    }
-
-    #[test]
-    fn gamma_lut_is_monotonic_and_full_scale_at_every_size() {
-        for size in [256, 1024] {
-            for intensity in [0, 40, 100, 250] {
-                let channels = gamma_lut(intensity, size);
-                for ramp in &channels {
-                    assert_eq!(ramp.len(), size);
-                    assert!(ramp.windows(2).all(|pair| pair[0] <= pair[1]));
-                }
-                assert_eq!(channels[0][size - 1], u16::MAX);
-            }
-        }
-    }
-
-    #[test]
-    fn gamma_lut_is_empty_below_two_entries() {
-        for size in [0, 1] {
-            let channels = gamma_lut(40, size);
-            assert!(channels.iter().all(Vec::is_empty));
+    fn hardware_ramp_full_scale_is_the_x11_curve() {
+        // At full intensity the top entry is full scale for red and the X11 warmth for the rest:
+        // green 1000 - 180 and blue 1000 - 450 permille. Black (entry 0) stays black.
+        let (red, green, blue) = gamma_ramp(256, 100, false);
+        assert_eq!(red[255], u16::MAX);
+        assert_eq!(green[255], 53738);
+        assert_eq!(blue[255], 36044);
+        assert_eq!((red[0], green[0], blue[0]), (0, 0, 0));
+        for ramp in [&red, &green, &blue] {
+            assert!(ramp.windows(2).all(|pair| pair[0] <= pair[1]));
         }
     }
 
