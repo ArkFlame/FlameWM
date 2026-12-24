@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Per-frame cost of the nested compositor while one client animates (every frame has damage).
+# Usage: scripts/anim-frame-bench [SCALE=125] [SECS=8] [BACKEND=opengl] [ACCEL=cpu]
+#   SCALE    output scale percent written to the private settings file (scale.wayland-0)
+#   BACKEND  renderBackend in the private settings file; ACCEL is renderAcceleration.
+# Needs CARGO_TARGET_DIR with release/flamewm-wayland and release/examples/anim_client built:
+#   cargo build --release -p flamewm-wm-wayland --bin flamewm-wayland --example anim_client
+# Isolation: runs inside `bwrap --tmpfs /tmp --unshare-pid` on a private Xvfb display (never :0),
+# with private HOME, XDG dirs, runtime dir and DBus address, and a private settings file.
+# Output: the client's `ANIM` line and the compositor's `FLAMEWM-WAYLAND-COMPOSE` stage report.
+set -Eeuo pipefail
+SCALE=${1:-125} SECS=${2:-8} BACKEND=${3:-opengl} ACCEL=${4:-cpu}
+[[ $SCALE =~ ^[0-9]+$ && $SECS =~ ^[0-9]+$ ]] || { echo 'usage: anim-frame-bench [SCALE] [SECS] [BACKEND] [ACCEL]' >&2; exit 2; }
+T=${CARGO_TARGET_DIR:?CARGO_TARGET_DIR must name the build directory}
+
+if [[ -z ${ANIM_BENCH_INNER:-} ]]; then
+  command -v bwrap >/dev/null || { echo 'anim-frame-bench: bwrap required' >&2; exit 2; }
+  exec env ANIM_BENCH_INNER=1 bwrap --ro-bind / / --dev-bind /dev /dev --proc /proc \
+    --tmpfs /tmp --tmpfs /run/user --unshare-pid --die-with-parent \
+    "$0" "$SCALE" "$SECS" "$BACKEND" "$ACCEL"
+fi
+
+# Private world: everything writable lives on the sandbox tmpfs.
+export HOME=/tmp/home XDG_CONFIG_HOME=/tmp/config XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data
+export XDG_RUNTIME_DIR=/tmp/rt DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/rt/no-bus
+export FLAMEWM_SETTINGS_PATH=/tmp/config/flamewm/settings.toml
+unset WAYLAND_DISPLAY DISPLAY
+W=/tmp/bench
+mkdir -p "$HOME" "$XDG_CONFIG_HOME/flamewm" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$W"
+chmod 700 "$XDG_RUNTIME_DIR"
+printf 'revision=2\nrenderAcceleration=%s\nrenderBackend=%s\nscale.wayland-0=%s\n' \
+  "$ACCEL" "$BACKEND" "$SCALE" > "$FLAMEWM_SETTINGS_PATH"
+
+# Bounded pause without sleep: a FIFO held open read-write lasts the full interval.
+pause() {
+  local d fd
+  d=$(mktemp -d "$W/pause.XXXX"); mkfifo "$d/f"
+  exec {fd}<>"$d/f"
+  read -rt "$1" -u "$fd" || true
+  exec {fd}>&-
+  rm -rf "$d"
+}
+
+Xvfb -displayfd 3 -screen 0 1920x1080x24 -nolisten tcp -noreset 3>"$W/display" >"$W/xvfb.log" 2>&1 &
+XPID=$!
+pause 2
+[[ -s $W/display ]] || { echo "anim-frame-bench: Xvfb did not start; see $W/xvfb.log" >&2; exit 1; }
+export DISPLAY=":$(<"$W/display")"
+
+SOCK=wayland-anim-$$
+T_BIN="$T/release"
+FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET=$SOCK FLAMEWM_WAYLAND_AUTOSTART='' \
+  FLAMEWM_PROFILE_COMPOSE=1 timeout --kill-after=2s "$((SECS + 15))s" "$T_BIN/flamewm-wayland" \
+  >"$W/compositor.log" 2>&1 &
+CPID=$!
+pause 3
+WAYLAND_DISPLAY=$SOCK FLAMEWM_ANIM_SECS=$SECS FLAMEWM_ANIM_SIZE=${ANIM_SIZE:-640x480} \
+  "$T_BIN/examples/anim_client" >"$W/anim.out" 2>&1 &
+APID=$!
+wait "$APID" || true
+kill "$CPID" "$XPID" 2>/dev/null || true
+wait "$CPID" 2>/dev/null || true
+wait "$XPID" 2>/dev/null || true
+
+echo "scale=$SCALE backend=$BACKEND accel=$ACCEL secs=$SECS"
+grep -h '^ANIM' "$W/anim.out" || { echo 'anim-frame-bench: no ANIM line'; cat "$W/anim.out"; }
+grep -h -i 'scale' "$W/compositor.log" | head -n 3 | sed 's/^/compositor scale line: /'
+grep -h 'FLAMEWM-WAYLAND-FRAMES' "$W/compositor.log" || echo 'anim-frame-bench: no FRAMES stage report in compositor output'
