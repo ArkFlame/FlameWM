@@ -892,6 +892,42 @@ fn report_display_order(result: std::io::Result<Output>) {
     }
 }
 
+/// Gives each `SystemdService=` D-Bus unit the Plasma identity for this session, when a wallet is
+/// installed, and reloads the user manager if a drop-in changed. Without a wallet it removes
+/// leftovers from an earlier session instead.
+pub(super) fn sync_unit_identity() {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let identity = flamewm_session_core::identity_variables();
+    let dirs = flamewm_session_core::unit_identity::SERVICE_DIRS.map(Path::new);
+    let pairs = identity.as_ref().map(|pairs| pairs.as_slice());
+    match flamewm_session_core::unit_identity::sync(&runtime, pairs, &dirs) {
+        Ok(true) => reload_user_manager(),
+        Ok(false) => (),
+        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: unit identity not written: {error}"),
+    }
+}
+
+/// Removes the drop-ins this session wrote, at session end.
+pub(super) fn withdraw_unit_identity() {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        return;
+    };
+    match flamewm_session_core::unit_identity::remove(&runtime) {
+        Ok(true) => reload_user_manager(),
+        Ok(false) => (),
+        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: unit identity not removed: {error}"),
+    }
+}
+
+fn reload_user_manager() {
+    let arguments = ["--user".to_owned(), "daemon-reload".to_owned()];
+    if let Err(error) = run_bounded_activation_command("systemctl", &arguments) {
+        eprintln!("{SESSION_LOG_PREFIX}: user manager reload failed: {error}");
+    }
+}
+
 /// Runs the pre-WM probes, the activation publish and the saved monitor layout as dependency
 /// waves. Returns the activation baseline when the user manager was synchronized; the restore
 /// path uses it. Replaces the serial `sync_activation_environment` and the old display restore.
@@ -942,6 +978,7 @@ pub(super) fn run_pre_wm_commands(
     if let Some(result) = done.remove(&PreWmStep::DisplayApply) {
         report_display_order(result);
     }
+    sync_unit_identity();
     if activation.is_none() {
         for (step, name) in [
             (PreWmStep::BusctlProbe, "busctl --version"),

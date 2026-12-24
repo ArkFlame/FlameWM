@@ -14,18 +14,33 @@ use std::process::Command;
 /// Nothing changes without `KWallet`, with `FLAMEWM_WALLET=off`, when the launch already names a
 /// desktop, or when the program is part of `FlameWM`.
 pub fn apply_app_identity(command: &mut Command) {
-    if std::env::var_os("FLAMEWM_WALLET").is_some_and(|value| value == "off") {
-        return;
-    }
-    apply(command, crate::installed_kwallet_generations());
+    apply(command, identity_variables());
 }
 
-fn apply(command: &mut Command, (kwallet5, kwallet6): (bool, bool)) {
+/// The identity variables a launched application receives, or `None` when nothing applies.
+#[must_use]
+pub fn identity_variables() -> Option<[(&'static str, &'static str); 3]> {
+    if std::env::var_os("FLAMEWM_WALLET").is_some_and(|value| value == "off") {
+        return None;
+    }
+    identity_for(crate::installed_kwallet_generations())
+}
+
+fn identity_for((kwallet5, kwallet6): (bool, bool)) -> Option<[(&'static str, &'static str); 3]> {
     let version = match (kwallet5, kwallet6) {
         (_, true) => "6",
         (true, false) => "5",
-        (false, false) => return,
+        (false, false) => return None,
     };
+    Some([
+        ("XDG_CURRENT_DESKTOP", "KDE"),
+        ("KDE_FULL_SESSION", "true"),
+        ("KDE_SESSION_VERSION", version),
+    ])
+}
+
+fn apply(command: &mut Command, identity: Option<[(&'static str, &'static str); 3]>) {
+    let Some(identity) = identity else { return };
     let own = Path::new(command.get_program())
         .file_name()
         .and_then(OsStr::to_str)
@@ -36,10 +51,9 @@ fn apply(command: &mut Command, (kwallet5, kwallet6): (bool, bool)) {
     if own || named {
         return;
     }
-    command
-        .env("XDG_CURRENT_DESKTOP", "KDE")
-        .env("KDE_FULL_SESSION", "true")
-        .env("KDE_SESSION_VERSION", version);
+    for (key, value) in identity {
+        command.env(key, value);
+    }
 }
 
 #[cfg(test)]
@@ -62,7 +76,7 @@ mod tests {
     fn every_application_gets_the_plasma_identity_however_it_is_wrapped() {
         for program in ["helium", "nice", "code", "/bin/bash"] {
             let mut command = Command::new(program);
-            apply(&mut command, (true, true));
+            apply(&mut command, identity_for((true, true)));
             assert_eq!(
                 identity(&command),
                 [
@@ -78,16 +92,16 @@ mod tests {
     #[test]
     fn own_processes_named_desktops_and_walletless_systems_are_left_alone() {
         let mut own = Command::new("/usr/bin/flamewm-explorer");
-        apply(&mut own, (true, true));
+        apply(&mut own, identity_for((true, true)));
         assert!(identity(&own).is_empty());
 
         let mut named = Command::new("app");
         named.env("XDG_CURRENT_DESKTOP", "GNOME");
-        apply(&mut named, (true, true));
+        apply(&mut named, identity_for((true, true)));
         assert_eq!(identity(&named).len(), 1);
 
         let mut walletless = Command::new("app");
-        apply(&mut walletless, (false, false));
+        apply(&mut walletless, identity_for((false, false)));
         assert!(identity(&walletless).is_empty());
     }
 }
