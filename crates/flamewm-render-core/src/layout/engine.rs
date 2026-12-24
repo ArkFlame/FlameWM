@@ -209,19 +209,25 @@ impl<'a, 'b> Engine<'a, 'b> {
                 let free = (inner_w - base_total - gaps).max(0.0);
                 for (child, child_style, base, measured) in items {
                     let grow = child_style.flex_grow.max(0.0);
-                    let (cw, ch) = if grow > 0.0 && grow_total > 0.0 {
+                    let mut width = measured.0;
+                    let mut height = measured.1;
+                    if grow > 0.0 && grow_total > 0.0 {
                         let final_w = clamp_length(
                             base + free * grow / grow_total,
                             child_style.min_width,
                             child_style.max_width,
                             inner_w,
                         );
-                        self.measure_at_width(child, &child_style, final_w, inner_h)
-                    } else {
-                        measured
-                    };
-                    content_w += cw + child_style.margin.horizontal();
-                    content_h = content_h.max(ch + child_style.margin.vertical());
+                        height = self.measure_at_width(child, &child_style, final_w, inner_h).1;
+                        // A zero-basis item (`width: 0; flex-grow`) takes the row's free space, so
+                        // the row reports that width. An auto-basis item reports only its content
+                        // width, or a wrapper around a grow input would inflate to the full row.
+                        if child_style.width.resolve(inner_w) == Some(0.0) {
+                            width = final_w;
+                        }
+                    }
+                    content_w += width + child_style.margin.horizontal();
+                    content_h = content_h.max(height + child_style.margin.vertical());
                 }
                 content_w += gaps;
             }

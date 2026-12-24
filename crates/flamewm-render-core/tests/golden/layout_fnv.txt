@@ -10,9 +10,9 @@ assistant/osd.html 320x240 nodes=9 fnv=266c1a9a43b41ec9
 desktop/drop-confirm.html 1280x800 nodes=28 fnv=8f1860a6743d3c21
 desktop/drop-confirm.html 701x438 nodes=28 fnv=c7238e3d94003921
 desktop/drop-confirm.html 320x240 nodes=28 fnv=776277dece1c3f0d
-explorer/explorer.html 1280x800 nodes=1714 fnv=00117a236e28c464
-explorer/explorer.html 701x438 nodes=1714 fnv=8bd765dffde1d7d3
-explorer/explorer.html 320x240 nodes=1714 fnv=aa448ddc22cb8982
+explorer/explorer.html 1280x800 nodes=1714 fnv=84dfbff5723f73f9
+explorer/explorer.html 701x438 nodes=1714 fnv=77bbfd15f74205b3
+explorer/explorer.html 320x240 nodes=1714 fnv=ee9701a94c147380
 finder/finder.html 1280x800 nodes=668 fnv=d2b7ec110d692c7d
 finder/finder.html 701x438 nodes=668 fnv=b1fabcdffd109b70
 finder/finder.html 320x240 nodes=668 fnv=c42e5e3855e14915
@@ -55,9 +55,9 @@ shell/usage.html 320x240 nodes=56 fnv=a3162b7787316ccb
 shell/wifi-password.html 1280x800 nodes=16 fnv=3c900b05de4f294c
 shell/wifi-password.html 701x438 nodes=16 fnv=efac12a0bc043e4c
 shell/wifi-password.html 320x240 nodes=16 fnv=74d7464de06291e1
-task-manager/task-manager.html 1280x800 nodes=6780 fnv=0c25768b144146fd
-task-manager/task-manager.html 701x438 nodes=6780 fnv=5c73583e5c7c3350
-task-manager/task-manager.html 320x240 nodes=6780 fnv=3b4e341cb7e1a720
+task-manager/task-manager.html 1280x800 nodes=6780 fnv=821bbe187f7fd72d
+task-manager/task-manager.html 701x438 nodes=6780 fnv=0f5f4ec23e9cc268
+task-manager/task-manager.html 320x240 nodes=6780 fnv=563b0e34a5b6e3d0
 terminal/terminal.html 1280x800 nodes=2 fnv=e9e1e91e20b0b9bb
 terminal/terminal.html 701x438 nodes=2 fnv=674580ec571a3b93
 terminal/terminal.html 320x240 nodes=2 fnv=4d73f09a3d9f1f13
