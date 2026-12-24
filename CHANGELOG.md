@@ -7,7 +7,7 @@
 - Explorer lists drives only, without per-drive Trash rows (#503).
 - `xclip` is a dependency so CLI tools can read pasted screenshots (#505).
 - The GPU helper is packaged; the per-frame log flood is gone (#507, partial).
-- A failed program launch shows a notification (#502, partial).
+- Wayland: clicks inside the Start menu no longer count as outside clicks, so applications launch from it (#502).
 
 ## 0.2.63 — issues #489–#499
 
