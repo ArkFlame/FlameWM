@@ -702,6 +702,7 @@ impl ExplorerApp {
                         self.last_click = None;
                         let p = self.clamp_to_list(e.x, e.y);
                         self.rubber = Some((p, p));
+                        self.rubber_deferred = false;
                         // Ctrl/Shift keep the selection as the band's base (blank_press_clears in
                         // flamewm-desktop-core); a plain press clears it and the band replaces it.
                         self.model
@@ -710,19 +711,34 @@ impl ExplorerApp {
                     }
                     UiActionPhase::Motion => {
                         if let Some((start, _)) = self.rubber {
-                            self.rubber = Some((start, self.clamp_to_list(e.x, e.y)));
+                            let point = self.clamp_to_list(e.x, e.y);
+                            self.rubber = Some((start, point));
                             self.drag_autoscroll(e.x, e.y);
-                            let p = self
-                                .rubber
-                                .map_or_else(|| self.clamp_to_list(e.x, e.y), |(_, p)| p);
-                            let top = list_top(self.model.tabs.len() > 1);
-                            let rows = self.visible_rows();
-                            self.model
-                                .tab_mut()
-                                .band_update(rubber_rows(start, p, top, rows), rows);
+                            // The newest point is always kept in `rubber`; only the band apply (rows,
+                            // overlay) is gated to one per frame. A held point is applied by the trailing wake.
+                            let now = Instant::now();
+                            if self.rubber_gate.due(now) {
+                                self.rubber_gate.mark(now);
+                                self.rubber_deferred = false;
+                                self.apply_rubber_band(start, point);
+                            } else {
+                                self.rubber_deferred = true;
+                                let delay = self.rubber_gate.next_due().map_or(
+                                    std::time::Duration::ZERO,
+                                    |due| due.saturating_duration_since(now),
+                                );
+                                if !self.schedule_rubber_flush(delay) {
+                                    // No event loop to wake (headless use): apply now so the band cannot stall.
+                                    self.rubber_gate.mark(now);
+                                    self.rubber_deferred = false;
+                                    self.apply_rubber_band(start, point);
+                                }
+                            }
                         }
                     }
                     UiActionPhase::Release => {
+                        // Release applies its exact final point below; a held motion is superseded.
+                        self.rubber_deferred = false;
                         if let Some((start, _)) = self.rubber.take() {
                             // The band ends where the button was released, not at the last Motion.
                             let end = self.clamp_to_list(e.x, e.y);
@@ -1581,6 +1597,45 @@ impl ExplorerApp {
         self.sync_preview();
     }
 
+    /// Applies the band from `start` to `point`: the rows it covers and their selection.
+    fn apply_rubber_band(&mut self, start: (f32, f32), point: (f32, f32)) {
+        let top = list_top(self.model.tabs.len() > 1);
+        let rows = self.visible_rows();
+        self.model
+            .tab_mut()
+            .band_update(rubber_rows(start, point, top, rows), rows);
+    }
+
+    /// Arms the trailing wake that applies a held band point after `delay`. Returns false when no
+    /// event loop can deliver it, so the caller applies the point itself.
+    fn schedule_rubber_flush(&mut self, delay: std::time::Duration) -> bool {
+        if self.rubber_flush_scheduled {
+            return true;
+        }
+        self.rubber_flush_scheduled = self.spawn_background(move || {
+            std::thread::sleep(delay);
+            WorkerResult::RubberFlush
+        });
+        self.rubber_flush_scheduled
+    }
+
+    /// Trailing edge of the band gate: applies the newest held point. Returns true when the band
+    /// was applied, so the caller repaints the overlay and the rows whose selection flipped.
+    pub(crate) fn flush_rubber_band(&mut self, now: Instant) -> bool {
+        self.rubber_flush_scheduled = false;
+        let Some((start, point)) = self.rubber else {
+            self.rubber_deferred = false;
+            return false;
+        };
+        if !self.rubber_deferred {
+            return false;
+        }
+        self.rubber_deferred = false;
+        self.rubber_gate.mark(now);
+        self.apply_rubber_band(start, point);
+        true
+    }
+
     pub(crate) fn wake(&mut self, event: WorkerResult) {
         self.wake_event(event);
         self.sync_preview();
@@ -2075,6 +2130,8 @@ impl ExplorerApp {
             }
             WorkerResult::ScrollTick => self.step_scroll(),
             WorkerResult::ResizeFlush => self.flush_resize(),
+            // Handled by the wake closure with the document (`flush_rubber_band`); never a projection here.
+            WorkerResult::RubberFlush => {}
             WorkerResult::SpringLoadDue { generation } => self.spring_due(generation),
             WorkerResult::HiddenCacheDue => {
                 let now = Instant::now();

@@ -11,6 +11,7 @@ pub mod model;
 pub mod paste;
 pub mod persistence;
 pub mod presentation;
+pub mod rubber_gate;
 pub mod selection;
 pub mod sticky;
 pub mod sticky_persistence;
