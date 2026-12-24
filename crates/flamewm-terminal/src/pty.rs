@@ -664,6 +664,7 @@ fn spawn_child(launch: &Launch, slave: &File) -> io::Result<Child> {
         .arg(&launch.program)
         .args(&launch.args);
     env(&mut wrapped);
+    flamewm_session_core::apply_app_identity(&mut wrapped);
     stdio(&mut wrapped)?;
     match wrapped.spawn() {
         Ok(child) => Ok(child),
@@ -678,6 +679,7 @@ fn spawn_child(launch: &Launch, slave: &File) -> io::Result<Child> {
             };
             direct.args(&launch.args);
             env(&mut direct);
+            flamewm_session_core::apply_app_identity(&mut direct);
             stdio(&mut direct)?;
             direct.spawn()
         }

@@ -21,7 +21,7 @@ re-encrypt or lock out an existing wallet (`~/.local/share/kwalletd/*.kwl`, `*.s
 ## What FlameWM never does
 
 - Never runs `rm`, `unlink` or `remove_*` on `~/.local/share/kwalletd`, `kwalletrc`, or `~/.local`/`~/.config` roots.
-  The only user-file removal in the compat layer deletes a FlameWM-owned Brave overlay marked by its own header.
+  The only user-file removal in the compat layer deletes a retired FlameWM-generated application overlay that carries FlameWM's own marker header.
 - Packaging has no maintainer scripts (`postinst`/`prerm`/`purge`). `apt purge` and `pacman -R` never touch user data.
 - Never starts `gnome-keyring-daemon` or ships a `pam_gnome_keyring` module, which would shadow
   `org.freedesktop.secrets` and create a second, empty keyring.
@@ -39,6 +39,6 @@ python3 -I tools/tests/test_kwallet_contract.py
 python3 -I tools/test_flamewm_package_dependencies.py
 ```
 
-Static tests prove the repo contract only. Real unlock, Brave/Telegram credential reads and
+Static tests prove the repo contract only. Real unlock, application credential reads and
 Plasma-to-FlameWM logout continuity need a non-sensitive test profile on the user's machine. Do not
 delete `~/.local/share/kwalletd` to "reset" a test.

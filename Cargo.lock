@@ -1201,6 +1201,7 @@ dependencies = [
  "flamewm-image-core",
  "flamewm-profiler",
  "flamewm-render-compiler",
+ "flamewm-session-core",
  "flamewm-ui-core",
  "flamewm-ui-x11",
  "rustix 1.1.6",

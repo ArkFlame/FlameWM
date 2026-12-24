@@ -283,6 +283,7 @@ pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             apply_session_environment(&mut command, &environment);
+            flamewm_session_core::apply_app_identity(&mut command);
             match command.spawn() {
                 Ok(mut child) => {
                     // Reap on a detached thread: autostart apps run for the whole session.

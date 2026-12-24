@@ -6,20 +6,6 @@ use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-pub(super) fn add_app_compatibility_environment(
-    processes: &mut [ProcessPlan],
-    existing_env: &BTreeMap<String, String>,
-) {
-    let selection = existing_env.get("FLAMEWM_BRAVE_PASSWORD_STORE");
-    for process in processes {
-        if let Some(selection) = selection {
-            process
-                .environment
-                .insert("FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(), selection.clone());
-        }
-    }
-}
-
 pub(super) fn add_keyring_environment(
     processes: &mut [ProcessPlan],
     keyring_environment: &BTreeMap<String, String>,
@@ -78,7 +64,7 @@ pub(super) fn start_session_keyring_with(
         },
         Keyring::Absent => {
             eprintln!(
-                "{SESSION_LOG_PREFIX}: keyring: none installed; browsers use their own store"
+                "{SESSION_LOG_PREFIX}: keyring: none installed; applications use their own store"
             );
             BTreeMap::new()
         }

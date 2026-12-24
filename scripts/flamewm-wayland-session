@@ -1081,9 +1081,8 @@ fi
 
 # Session identity is stated here instead of inherited: a display manager hands the greeter's own
 # values to the login session, and a stale `XDG_SESSION_TYPE=x11` or another desktop's name would
-# make clients pick the wrong toolkit path or the wrong integration.
-# Browser profile encryption cannot be inferred from the greeter's identity.
-# Preserve an explicit FLAMEWM_BRAVE_PASSWORD_STORE if supplied.
+# make clients pick the wrong toolkit path or the wrong integration. Applications receive the Plasma
+# identity per launch (flamewm_session_core::apply_app_identity), not from this session.
 unset KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID
 export XDG_SESSION_TYPE=wayland
 desktop_note=""

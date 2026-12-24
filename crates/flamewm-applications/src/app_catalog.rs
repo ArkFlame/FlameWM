@@ -1291,9 +1291,8 @@ pub fn launch_application_resolved(
 
 /// Splits [`launch_application_resolved`] at its slow part. Resolution errors (unknown app,
 /// invalid argv) and the coalescing permit are decided on the calling thread, so the caller
-/// still gets them as its result. The returned job runs the browser secret probe (which can
-/// block on a locked wallet) and the spawn; it holds the permit until it finishes. `None`
-/// means an identical activation is already in flight and is coalesced.
+/// still gets them as its result. The returned job runs the spawn; it holds the permit until it
+/// finishes. `None` means an identical activation is already in flight and is coalesced.
 pub fn prepare_application_launch(
     app: &DesktopAppId,
     options: &ApplicationLaunchOptions,
