@@ -1,6 +1,6 @@
 # Wayland compositor scoped hot-spot ranking (2026-12-24)
 
-Harness: `scripts/bench-wayland-hotspots`. Release `flamewm-wayland` (`CARGO_TARGET_DIR=/home/linsaftw/.cache/cargo-target-bc`, `cargo build --release -p flamewm-wm-wayland --bin flamewm-wayland -j3`, git base `kab/bugs65r`). Each scenario: one private Xvfb, the compositor on the winit backend, one workload client, and one busy one-second composition tick from `FLAMEWM_PROFILE_COMPOSE=1`. Raw logs: `/home/linsaftw/.cache/flamewm/bench-wayland-run1/` and `/home/linsaftw/.cache/flamewm/bench-wayland-run2/`.
+Harness: `scripts/bench-wayland-hotspots`. Release `flamewm-wayland` (`CARGO_TARGET_DIR=$HOME/.cache/cargo-target-bc`, `cargo build --release -p flamewm-wm-wayland --bin flamewm-wayland -j3`, git base `kab/bugs65r`). Each scenario: one private Xvfb, the compositor on the winit backend, one workload client, and one busy one-second composition tick from `FLAMEWM_PROFILE_COMPOSE=1`. Raw logs: `$HOME/.cache/flamewm/bench-wayland-run1/` and `$HOME/.cache/flamewm/bench-wayland-run2/`.
 
 ## Measurement limits (read first)
 

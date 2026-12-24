@@ -197,6 +197,7 @@ mod gpu_select;
 mod render_budget;
 mod resume;
 mod scanout_hidden_layer;
+mod slow_frame;
 use resume::*;
 
 pub(crate) mod acquire;
@@ -2723,7 +2724,9 @@ impl Drm {
         let token = self
             .handle
             .insert_source(notifier, move |event, metadata, state| {
+                let started = Instant::now();
                 on_drm_event(state, &again, event, metadata.take());
+                slow_frame::note_dispatch("drm", started.elapsed());
             })?;
         self.drm_event_token = Some(token);
         Ok(())
@@ -2804,6 +2807,12 @@ impl Drm {
     /// One scheduling pass: plans every output, paints the ones that need it, writes a pending
     /// dump and sends frame callbacks. Idle outputs paint nothing.
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
+        // Slow-frame pass: closes on every return path. Budget is the first output's frame period.
+        let budget = self
+            .surfaces
+            .first()
+            .map(|out| refresh_interval(&out.output));
+        let _slow = slow_frame::begin(budget);
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
         outputs::commit_power(self, state);
         // A live shell scale change edits the outputs in place; re-place them and rebuild the layout
@@ -4142,10 +4151,15 @@ impl Drm {
                     let render_started = Instant::now();
                     // Gated scene-ready boundary: no clock read while profiling is off.
                     let scene_ready = crate::profile::phase_start();
-                    match out
-                        .compositor
-                        .render_frame($renderer, $elements, CLEAR, flags)
-                    {
+                    let rendered = {
+                        slow_frame::note_output(index, render_started);
+                        let rendered = out
+                            .compositor
+                            .render_frame($renderer, $elements, CLEAR, flags);
+                        slow_frame::note_render(render_started.elapsed());
+                        rendered
+                    };
+                    match rendered {
                         Ok(result) => {
                             note_frame_result(&result);
                             if result.cursor_element.is_some() {
@@ -4235,6 +4249,7 @@ impl Drm {
                                 // fence); the output repaints when the fence is ready, at its planned deadline.
                                 if let FenceGate::Watch(fence) = fence_gate(&result) {
                                     deferred += 1;
+                                    slow_frame::note_deferred();
                                     match arm_render_fence_watch(
                                         &self.handle,
                                         drm,
@@ -4322,6 +4337,7 @@ impl Drm {
                                 }
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
+                                slow_frame::note_fence(waited.saturating_sub(already_waited));
                                 cadence_diag::record_draw(
                                     paint_elapsed,
                                     waited.saturating_sub(already_waited),
@@ -4331,10 +4347,15 @@ impl Drm {
                                     SyncWait::Wait => {
                                         // Read after the bounded wait: a signaled frame carries no in-fence.
                                         let carried_in_fence = sync::in_fence_carried(&result);
-                                        match out
-                                            .compositor
-                                            .queue_frame(Some(feedback.into_inner()))
-                                        {
+                                        let submitted = {
+                                            let submit_started = Instant::now();
+                                            let result = out
+                                                .compositor
+                                                .queue_frame(Some(feedback.into_inner()));
+                                            slow_frame::note_submit(submit_started.elapsed());
+                                            result
+                                        };
+                                        match submitted {
                                         Ok(()) => {
                                             commit_errno::note_queued();
                                             crate::profile::phase_between(
@@ -4681,12 +4702,15 @@ impl Drm {
         if let Err(error) = self
             .handle
             .insert_source(input_backend, move |event, (), state| {
+                let started = Instant::now();
+                slow_frame::note_input();
                 input::handle_input(state, &input_drm, event);
                 // Paint runs only from vblank, and an output that is off has none: commit a queued DPMS
                 // wake here, or it waits until some other output paints.
                 if state.output_power.has_pending() {
                     outputs::commit_power(&mut input_drm.borrow_mut(), state);
                 }
+                slow_frame::note_dispatch("input", started.elapsed());
             })
         {
             eprintln!(
@@ -4764,10 +4788,15 @@ impl Drm {
             return;
         };
         // C4 lost: read before `apply_vblank` below, so the flip state is the one this vblank met.
-        cadence_diag::on_vblank(vblank.map(|m| m.sequence), || {
+        // Also feeds the slow-frame missed-vblank count, so it is read on every vblank.
+        let lost = {
             let out = &self.surfaces[index];
             out.flips.is_empty() && (out.frames.dirty || out.frames.needs_retry)
-        });
+        };
+        if lost {
+            slow_frame::note_missed_vblank();
+        }
+        cadence_diag::on_vblank(vblank.map(|m| m.sequence), || lost);
         // Every vblank (and a failed submission, which carries no sequence) clears the tracker, so a
         // skipped paint is re-armed by the retry debt set in `draw_pass`. Bookkeeping only when off.
         self.surfaces[index]
