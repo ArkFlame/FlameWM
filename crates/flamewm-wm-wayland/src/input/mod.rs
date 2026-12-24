@@ -106,6 +106,7 @@ mod capture;
 pub(crate) mod deadline_timer;
 pub(crate) mod gestures;
 mod hit_cache;
+pub(crate) mod desktop_edge;
 pub(crate) mod hot_corner;
 pub(crate) mod shake_locate;
 pub(crate) mod sticky_keys;

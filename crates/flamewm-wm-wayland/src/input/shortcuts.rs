@@ -22,8 +22,10 @@ impl State {
             self.dispatch_media_key(key);
             return;
         }
+        // During an activated titlebar move the dragged window goes along (see `desktop_edge`).
         if let Some(direction) = workspace_direction(action) {
             if let Some(target) = self.model.workspace_step(direction, self.workspace_wrap)
+                && !self.carry_grabbed_to_workspace(target)
                 && self.model.switch_workspace(target)
             {
                 self.refocus();
@@ -34,7 +36,7 @@ impl State {
         // activation/move and directional focus/move. An out-of-range index or a missing
         // neighbour is a no-op, exactly as in the X11 engine.
         if let Some(index) = workspace_activate_index(action) {
-            if self.model.switch_workspace(index) {
+            if !self.carry_grabbed_to_workspace(index) && self.model.switch_workspace(index) {
                 self.refocus();
             }
             return;

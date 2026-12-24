@@ -763,6 +763,7 @@ pub struct State {
     pub(crate) shake: crate::input::shake_locate::ShakeState,
     /// `hotCorner.*`: dwell detection and the actions run when a dwell completes.
     pub(crate) hot_corner: crate::input::hot_corner::HotCornerState,
+    pub(crate) desktop_edge: crate::input::desktop_edge::DesktopEdgeState,
     /// `colourFilter`: the compositor colour filter (none by default). Synced from settings.
     pub colour_filter: crate::colour_filter::ColourFilter,
     /// Compiled colour-filter shader; `Some(Err(()))` after a failed compile, so it is not retried.
@@ -1062,6 +1063,7 @@ impl State {
             workspace_wrap: aids.workspace_wrap,
             shake: crate::input::shake_locate::ShakeState::new(aids.shake_to_locate),
             hot_corner: crate::input::hot_corner::HotCornerState::new(aids.hot_corners),
+            desktop_edge: crate::input::desktop_edge::DesktopEdgeState::default(),
             colour_filter: Default::default(),
             colour_program: None,
             zoom_level: flamewm_api::settings::ZOOM_LEVEL_MIN,
