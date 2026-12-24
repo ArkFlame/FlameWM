@@ -180,3 +180,4 @@ ui/
 @exec scripts/screencopy-nested-check
 @exec scripts/tests/wayland-prefix-bindir.sh
 @exec scripts/wayland-check
+@exec scripts/bench-wayland-hotspots
