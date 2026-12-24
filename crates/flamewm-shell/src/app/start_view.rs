@@ -32,7 +32,7 @@ impl SessionRow {
 
     /// Whether the session advertises this row (mirrors the flyout projection's
     /// per-row `visible` flags in `project_start_power`).
-    fn available(self, session: flamewm_api::session::SessionCapabilities) -> bool {
+    pub(crate) fn available(self, session: flamewm_api::session::SessionCapabilities) -> bool {
         match self {
             Self::Lock => session.lock,
             Self::Logout => session.logout,
@@ -70,6 +70,17 @@ impl SessionRow {
             Self::Hibernate => "session.hibernate",
             Self::Reboot => "session.reboot",
             Self::Shutdown => "session.shutdown",
+        }
+    }
+
+    pub(crate) fn node_id(self) -> &'static str {
+        match self {
+            Self::Lock => "start-session-lock",
+            Self::Logout => "start-session-logout",
+            Self::Suspend => "start-session-suspend",
+            Self::Hibernate => "start-session-hibernate",
+            Self::Reboot => "start-session-reboot",
+            Self::Shutdown => "start-session-shutdown",
         }
     }
 }
