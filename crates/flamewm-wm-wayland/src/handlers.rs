@@ -361,6 +361,14 @@ impl CompositorHandler for State {
         State::client_compositor_state(client)
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // The commit gate's pre-commit hook must be on the surface before its first commit.
+        #[cfg(feature = "drm")]
+        crate::drm::sync::register_surface(surface);
+        #[cfg(not(feature = "drm"))]
+        let _ = surface;
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         // Read before `on_commit_buffer_handler`, which takes the buffer and damage out of the state.
         let mut work = commit_changes_pixels(surface);
@@ -390,10 +398,6 @@ impl CompositorHandler for State {
         if had_buffer != has_buffer {
             self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
         }
-        // Explicit sync: attach the timeline blocker before anything can import or paint the
-        // new buffer. With no global/client support this is a no-op and implicit sync stays in use.
-        #[cfg(feature = "drm")]
-        crate::drm::sync::on_commit(surface);
         // Publish the current DMA-BUF feedback once per surface commit, never from
         // `dmabuf_imported` (that hook is per buffer-params and would churn the memfd).
         // The accessor is a no-op before `dmabuf::init` or after a failed refresh.

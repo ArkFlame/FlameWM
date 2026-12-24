@@ -81,6 +81,7 @@ mod control;
 mod cursor;
 mod cursor_warp;
 mod debug_outputs;
+mod commit_gate;
 mod dmabuf;
 mod dnd_icon;
 #[cfg(feature = "drm")]
